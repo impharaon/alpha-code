@@ -1,13 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
-use codepuppy_contracts::entities::{AccountEpoch, McpAppViewId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId};
 use codepuppy_contracts::primitives::Redacted;
 
 use super::super::{
-    HTML_PREVIEW_CSP, ManagedWebSurfaceCarrier, McpAppBinding, SurfaceBounds, SurfaceSpec, WebOrigin, WebSurfaceError,
-    policy_for, preview_document_url,
+    BackendOperation, HTML_PREVIEW_CSP, ManagedWebSurfaceCarrier, McpAppBinding, SurfaceBounds, SurfaceSpec,
+    WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError, policy_for, preview_document_url,
 };
 use super::*;
 use crate::hardening::owner_only_effective;
@@ -99,6 +101,24 @@ fn header<'a>(headers: &'a [(&'static str, String)], name: &str) -> Option<&'a s
     headers.iter().find(|(known, _)| *known == name).map(|(_, value)| value.as_str())
 }
 
+fn account(name: &str) -> AccountId {
+    AccountId::new(name).unwrap()
+}
+
+/// Opens the wallet of the account of `epoch`; the directory its session is kept in.
+fn open_wallet(carrier: &ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>, epoch: u64) -> PathBuf {
+    let handle = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(epoch)).unwrap();
+    carrier.backend().surface(handle).unwrap().storage.unwrap()
+}
+
+/// What the wallet's web view leaves in `storage` while an account is signed in to it.
+fn sign_wallet_in(storage: &Path) -> PathBuf {
+    let cookies = storage.join("Cookies");
+    fs::create_dir(&cookies).unwrap();
+    fs::write(cookies.join("session"), "the session of an account").unwrap();
+    cookies.join("session")
+}
+
 const ON_SCREEN: SurfacePlacement =
     SurfacePlacement::Attached { bounds: SurfaceBounds { x: 0, y: 0, width: 320, height: 200 }, focused: true };
 
@@ -120,44 +140,151 @@ fn only_a_wallet_session_leaves_anything_on_disk_and_only_its_owner_can_read_it(
     }
     assert!(!root.0.exists(), "{:?}", root.holds());
 
-    let wallet = carrier.open_surface(&SurfaceSpec::WalletSession, epoch).unwrap();
-    assert_eq!(root.holds(), ["Partitions", "Partitions/wallet-epoch-1"]);
-    let storage = carrier.backend().surface(wallet).unwrap().storage.unwrap();
+    let storage = open_wallet(&carrier, 1);
+    let name = storage.file_name().unwrap().to_str().unwrap();
+    assert_eq!(root.holds(), ["Partitions".to_owned(), format!("Partitions/{name}")]);
     for directory in [&root.0, &root.partitions(), &storage] {
         assert_ne!(owner_only_effective(directory).unwrap(), Some(false), "{}", directory.display());
     }
 }
 
 #[test]
-fn a_session_outlives_its_view_and_a_new_account_never_gets_the_one_of_an_earlier_run() {
+fn a_restored_account_keeps_its_session_until_it_signs_out() {
     let root = DataRoot::new();
-    let session = root.partitions().join("wallet-epoch-2/Cookies/session");
+    let ours = || WalletOwner::Restored(account("a"));
     // The first run signs in under epoch 2 and quits.
-    let first = root.run(2);
+    let first = root.run(1);
+    first.begin_account_epoch(AccountEpoch::new(2), WalletOwner::SignedIn(account("a")));
     let wallet = first.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(2)).unwrap();
-    fs::create_dir(session.parent().unwrap()).unwrap();
-    fs::write(&session, "the earlier account").unwrap();
-    super::super::WebSurfaceCarrier::close(&first, wallet).unwrap();
+    let storage = first.backend().surface(wallet).unwrap().storage.unwrap();
+    let session = sign_wallet_in(&storage);
+    first.close(wallet).unwrap();
     assert!(session.exists(), "closing the view keeps the session");
     drop(first);
     // What is not a wallet session is not the carrier's to wipe.
-    fs::create_dir(root.partitions().join("wallet-epoch-02")).unwrap();
     fs::create_dir(root.partitions().join("other")).unwrap();
 
-    // The second run restores that account, never opens its wallet, and signs it out.
+    // The second run restores that account and never opens its wallet; the third does.
     let second = root.run(1);
-    assert_eq!(second.on_account_epoch_changed(AccountEpoch::new(2)).wiped, []);
+    second.begin_account_epoch(AccountEpoch::new(2), ours());
+    assert_eq!(second.wipe_ended_wallets().wiped, []);
     assert!(session.exists(), "the restored account keeps its session");
-    let report = second.on_account_epoch_changed(AccountEpoch::new(3));
-    assert_eq!((report.wiped, report.failures), (vec![partition("wallet-epoch-2")], Vec::new()));
-    assert_eq!(root.holds(), ["Partitions", "Partitions/other", "Partitions/wallet-epoch-02"]);
     drop(second);
-
-    // The third run starts at the first epoch again: another account signs in under epoch 2.
     let third = root.run(1);
-    third.on_account_epoch_changed(AccountEpoch::new(2));
-    third.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(2)).unwrap();
-    assert_eq!(fs::read_dir(root.partitions().join("wallet-epoch-2")).unwrap().count(), 0);
+    third.begin_account_epoch(AccountEpoch::new(2), ours());
+    assert_eq!(open_wallet(&third, 2), storage, "and goes on with it");
+    assert_eq!(third.wipe_ended_wallets().wiped, []);
+    assert!(session.exists());
+
+    // It signs out: nothing of it is left, whatever comes next.
+    third.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
+    let report = third.wipe_ended_wallets();
+    assert_eq!((report.wiped, report.failures), (vec![partition("wallet-epoch-2")], Vec::new()));
+    assert_eq!(root.holds(), ["Partitions", "Partitions/other"]);
+}
+
+/// Epochs start over with every run. Account A leaves a session under epoch 2 and never signs out; in
+/// the next run the epoch goes from 1 to 2 again.
+#[test]
+fn a_session_an_earlier_run_left_is_opened_by_nobody_but_its_restored_account() {
+    let (a, b) = (account("a"), account("b"));
+    let next = [
+        ("another account signs in", WalletOwner::SignedIn(b.clone())),
+        ("the same account signs in again", WalletOwner::SignedIn(a.clone())),
+        ("another account is restored", WalletOwner::Restored(b)),
+        ("nobody says who it is", WalletOwner::Nobody),
+    ];
+    for (case, owner) in next {
+        let root = DataRoot::new();
+        let first = root.run(1);
+        first.begin_account_epoch(AccountEpoch::new(2), WalletOwner::SignedIn(a.clone()));
+        let session = sign_wallet_in(&open_wallet(&first, 2));
+        drop(first);
+
+        let second = root.run(1);
+        second.begin_account_epoch(AccountEpoch::new(2), owner);
+        let storage = open_wallet(&second, 2);
+        assert_eq!(fs::read_dir(&storage).unwrap().count(), 0, "{case}: it starts with nothing");
+        fs::write(storage.join("own"), "").unwrap();
+        assert_eq!(second.wipe_ended_wallets().failures, []);
+        assert!(!session.exists(), "{case}: what was left is gone");
+        assert!(storage.join("own").exists(), "{case}: what is open stays");
+    }
+}
+
+/// An earlier build named the directory by its epoch alone; nobody can say whose it is.
+#[test]
+fn a_session_without_an_owner_is_opened_by_nobody() {
+    let root = DataRoot::new();
+    let left = root.partitions().join("wallet-epoch-2");
+    fs::create_dir_all(&left).unwrap();
+    let session = sign_wallet_in(&left);
+    let carrier = root.run(1);
+    carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Restored(account("a")));
+    assert_eq!(fs::read_dir(open_wallet(&carrier, 2)).unwrap().count(), 0);
+    assert_eq!(carrier.wipe_ended_wallets().wiped, [partition("wallet-epoch-2")]);
+    assert!(!session.exists());
+}
+
+/// A sign-out is heard on the thread that draws: the session ends there in memory, and only the wipe,
+/// which has a thread of its own, uses the disk.
+#[test]
+fn ending_a_session_uses_no_disk_and_the_next_one_has_a_directory_of_its_own() {
+    let root = DataRoot::new();
+    let carrier = root.run(1);
+    let session = sign_wallet_in(&open_wallet(&carrier, 1));
+    let used = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&used);
+    carrier.backend().watch_disk(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let report = carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::SignedIn(account("b")));
+    assert_eq!((report.closed.len(), report.wiped, report.failures), (1, Vec::new(), Vec::new()));
+    assert_eq!(used.load(Ordering::SeqCst), 0, "the thread that draws uses no disk");
+    assert!(session.exists(), "it waits for the wipe");
+    let next = open_wallet(&carrier, 2);
+    assert_eq!(fs::read_dir(&next).unwrap().count(), 0);
+
+    let before = used.load(Ordering::SeqCst);
+    assert_eq!(carrier.wipe_ended_wallets().wiped, [partition("wallet-epoch-1")]);
+    assert!(used.load(Ordering::SeqCst) > before, "the wipe is seen");
+    assert!(!session.exists() && next.is_dir());
+}
+
+/// A disk that does not answer holds up the wipe and nothing else.
+#[test]
+fn a_wipe_that_waits_for_the_disk_holds_up_no_surface() {
+    let root = DataRoot::new();
+    let carrier = Arc::new(root.run(1));
+    open_wallet(&carrier, 1);
+    let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(1)).unwrap();
+    let (reached, at_the_disk) = mpsc::channel();
+    let (answer, answered) = mpsc::channel::<()>();
+    let answered = Mutex::new(answered);
+    carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
+    carrier.backend().watch_disk(move || {
+        reached.send(()).ok();
+        answered.lock().unwrap().recv_timeout(Duration::from_secs(5)).ok();
+    });
+    let wiping = Arc::clone(&carrier);
+    let wipe = std::thread::spawn(move || wiping.wipe_ended_wallets());
+    // The first use reads what is there, the second removes it.
+    at_the_disk.recv_timeout(Duration::from_secs(5)).unwrap();
+    answer.send(()).unwrap();
+    at_the_disk.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let (closed, seen) = mpsc::channel();
+    let closing = Arc::clone(&carrier);
+    std::thread::spawn(move || {
+        closing.close(preview).unwrap();
+        closing.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
+        closed.send(()).ok();
+    });
+    let undisturbed = seen.recv_timeout(Duration::from_secs(5));
+    drop(answer);
+    assert_eq!(wipe.join().unwrap().wiped, [partition("wallet-epoch-1")]);
+    assert_eq!(undisturbed, Ok(()), "closing a view and the next sign-out do not wait for the disk");
 }
 
 #[test]
@@ -365,6 +492,6 @@ fn a_wallet_that_cannot_be_stored_is_not_open() {
     fs::write(root.partitions(), "a file").unwrap();
     let carrier = root.run(1);
     let refused = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1));
-    assert_eq!(refused, Err(WebSurfaceError::Backend(super::super::BackendOperation::Create)));
+    assert_eq!(refused, Err(WebSurfaceError::Backend(BackendOperation::Create)));
     assert_eq!(fs::read(root.partitions()).unwrap(), b"a file");
 }

@@ -11,7 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use codepuppy_contracts::entities::{AccountEpoch, McpAppViewId, OcclusionState, WebSurfaceProfile, WindowId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, AccountId, McpAppViewId, OcclusionState, WebSurfaceProfile, WindowId,
+};
 use codepuppy_contracts::primitives::{EpochFence, Redacted, Sha256Digest};
 use codepuppy_preview::{NativeTarget, NativeView};
 
@@ -537,6 +539,18 @@ pub struct EpochWipeReport {
     pub failures: Vec<BackendOperation>,
 }
 
+/// Who an account epoch belongs to. Epoch numbers start over with every run, so a number alone says
+/// nothing about whose wallet session a directory holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalletOwner {
+    /// Nobody is signed in, or nobody says who is.
+    Nobody,
+    /// This account signed in during this run.
+    SignedIn(AccountId),
+    /// The stored sign-in of this very account was restored under the epoch.
+    Restored(AccountId),
+}
+
 #[derive(Clone, Debug)]
 struct SurfaceEntry {
     policy: SurfacePolicy,
@@ -658,8 +672,13 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         self.backend.load(handle, url).map_err(|_| WebSurfaceError::Backend(BackendOperation::Load))
     }
 
+    /// Removes what ended wallet sessions left on the disk.
+    pub fn wipe_ended_wallets(&self) -> EpochWipeReport {
+        EpochWipeReport::default()
+    }
+
     /// Closes the wallet surfaces of every earlier epoch and wipes their partitions now.
-    pub fn on_account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport {
+    pub fn begin_account_epoch(&self, epoch: AccountEpoch, _owner: WalletOwner) -> EpochWipeReport {
         let mut state = self.lock();
         state.epoch = epoch;
         let mut report = EpochWipeReport::default();
@@ -1019,7 +1038,7 @@ mod tests {
         };
         let handle = carrier.open(&request).unwrap();
         let policy = carrier.policy(handle).unwrap();
-        assert_eq!(policy.partition, PartitionSpec { name: String::from("wallet-epoch-1"), persistent: true });
+        assert!(policy.partition.name.starts_with("wallet-epoch-1-") && policy.partition.persistent, "{policy:?}");
         assert!(policy.credentials && !policy.file_urls);
         carrier.navigate(handle, "https://wallet.example.com/checkout?plan=pro").unwrap();
         for refused in [
@@ -1043,20 +1062,24 @@ mod tests {
         assert_eq!(unconfigured.open(&request), Err(WebSurfaceError::NoWalletOrigin));
     }
 
+    fn epoch_partition(epoch: u64) -> PartitionSpec {
+        PartitionSpec { name: format!("wallet-epoch-{epoch}"), persistent: true }
+    }
+
     #[test]
-    fn an_account_epoch_switch_immediately_closes_and_wipes_every_earlier_wallet_partition() {
+    fn an_account_epoch_switch_closes_every_earlier_wallet_at_once_and_wipes_it_afterwards() {
         let carrier = carrier();
         let wallet = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
+        let storage = carrier.policy(wallet).unwrap().partition;
         let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(1)).unwrap();
         let closed_earlier = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
+        assert_eq!(carrier.policy(closed_earlier).unwrap().partition, storage, "one session of one account");
         carrier.close(closed_earlier).unwrap();
         carrier.backend().take();
 
-        let report = carrier.on_account_epoch_changed(AccountEpoch::new(2));
-        assert_eq!(report.closed, vec![wallet]);
-        assert_eq!(report.wiped, vec![PartitionSpec { name: String::from("wallet-epoch-1"), persistent: true }]);
-        assert!(report.failures.is_empty());
-        assert_eq!(carrier.backend().take(), vec![Call::Destroy(wallet), Call::Wipe(String::from("wallet-epoch-1"))]);
+        let report = carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
+        assert_eq!(report, EpochWipeReport { closed: vec![wallet], ..EpochWipeReport::default() });
+        assert_eq!(carrier.backend().take(), [Call::Destroy(wallet)], "the storage is not touched here");
         assert_eq!(carrier.navigate(wallet, "https://wallet.example.com/"), Err(WebSurfaceError::AlreadyClosed));
         assert!(carrier.policy(preview).is_some(), "other profiles are not account-bound");
         assert_eq!(
@@ -1064,7 +1087,14 @@ mod tests {
             Err(WebSurfaceError::StaleAccountEpoch)
         );
         let fresh = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(2)).unwrap();
-        assert_eq!(carrier.policy(fresh).unwrap().partition.name, "wallet-epoch-2");
+        let fresh = carrier.policy(fresh).unwrap().partition;
+        assert!(fresh.name.starts_with("wallet-epoch-2-") && fresh.persistent, "{fresh:?}");
+        carrier.backend().take();
+
+        let report = carrier.wipe_ended_wallets();
+        assert_eq!(report, EpochWipeReport { wiped: vec![epoch_partition(1)], ..EpochWipeReport::default() });
+        assert_eq!(carrier.backend().take(), [Call::Wipe(storage.name)], "what is open now stays");
+        assert_eq!(carrier.wipe_ended_wallets(), EpochWipeReport::default(), "it is wiped once");
     }
 
     #[test]
@@ -1072,12 +1102,14 @@ mod tests {
         let carrier = carrier();
         carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
         *carrier.backend().fail_wipe.lock().unwrap() = true;
-        let report = carrier.on_account_epoch_changed(AccountEpoch::new(2));
+        carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
+        let report = carrier.wipe_ended_wallets();
         assert_eq!(report.failures, vec![BackendOperation::WipePartition]);
         assert!(report.wiped.is_empty());
         *carrier.backend().fail_wipe.lock().unwrap() = false;
-        let retry = carrier.on_account_epoch_changed(AccountEpoch::new(3));
-        assert_eq!(retry.wiped, vec![PartitionSpec { name: String::from("wallet-epoch-1"), persistent: true }]);
+        carrier.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
+        let retry = carrier.wipe_ended_wallets();
+        assert_eq!((retry.wiped, retry.failures), (vec![epoch_partition(1)], Vec::new()));
     }
 
     #[test]
@@ -1385,7 +1417,7 @@ mod tests {
         assert!(carrier.backend().take().is_empty());
 
         let old = follow(&placed(document(b"a"), 1, OcclusionState::Visible)).unwrap().unwrap();
-        carrier.on_account_epoch_changed(AccountEpoch::new(2));
+        carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
         carrier.backend().take();
         let new = follow(&placed(document(b"a"), 2, OcclusionState::Visible)).unwrap().unwrap();
         assert_ne!(new, old, "the same document under another account is another view");

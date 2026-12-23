@@ -74,7 +74,7 @@ pub use signature::{CatalogSignatureVerifier, ED25519_PUBLIC_KEY_BYTES, ED25519_
 pub use wake::{DEFAULT_WAKE_THRESHOLD, WakeDetector};
 pub use web_surface::{
     ManagedWebSurfaceCarrier, NativeWebViewBackend, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfacePolicy,
-    SurfaceSpec, WebOrigin, WebSurfaceCarrier, WebSurfaceError, WebSurfaceHandle, WebSurfaceRequest,
+    SurfaceSpec, WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError, WebSurfaceHandle, WebSurfaceRequest,
 };
 
 /// Operating system the binary was built for.

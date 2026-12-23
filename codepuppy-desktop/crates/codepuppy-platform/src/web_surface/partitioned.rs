@@ -103,9 +103,13 @@ struct Open {
     surfaces: BTreeMap<WebSurfaceHandle, WebSurfaceState>,
 }
 
+/// Hears of every use of the disk, on the thread that is about to make it.
+type DiskWatch = Arc<dyn Fn() + Send + Sync>;
+
 /// Web surfaces over the `Partitions/` directory of one channel data root.
 pub struct PlatformWebSurfaceBackend {
     partitions: PathBuf,
+    disk: Mutex<Option<DiskWatch>>,
     documents: Mutex<Option<Arc<dyn PreviewDocumentSource>>>,
     open: Mutex<Open>,
 }
@@ -123,7 +127,19 @@ impl PlatformWebSurfaceBackend {
     /// A backend that keeps persistent partitions below `partitions`. Nothing is created or read
     /// before a surface is opened.
     pub fn new(partitions: PathBuf) -> Self {
-        Self { partitions, documents: Mutex::default(), open: Mutex::default() }
+        Self { partitions, disk: Mutex::default(), documents: Mutex::default(), open: Mutex::default() }
+    }
+
+    /// Has `watch` called before every use of the disk, on the thread that makes it.
+    pub fn watch_disk(&self, watch: impl Fn() + Send + Sync + 'static) {
+        *self.disk.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(watch));
+    }
+
+    fn note_disk(&self) {
+        let watch = self.disk.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(watch) = watch {
+            watch();
+        }
     }
 
     /// Registers where preview documents come from. Without a source none can be loaded.
@@ -157,6 +173,7 @@ impl PlatformWebSurfaceBackend {
     /// Creates the directory of the partition `name`, or takes the one an earlier run left.
     fn create_storage(&self, name: &str) -> io::Result<PathBuf> {
         let directory = self.storage_of(name)?;
+        self.note_disk();
         if let Some(root) = self.partitions.parent().filter(|root| !root.exists()) {
             fs::create_dir_all(root)?;
             restrict_directory_to_owner(root)?;
@@ -170,6 +187,7 @@ impl PlatformWebSurfaceBackend {
     /// Removes the directory of the partition `name` from the disk. One that is not there is wiped.
     fn remove_storage(&self, name: &str) -> io::Result<()> {
         let directory = self.storage_of(name)?;
+        self.note_disk();
         let Some(root) = existing(&self.partitions)? else { return Ok(()) };
         if !root.is_dir() {
             return Err(io::Error::from(io::ErrorKind::NotADirectory));
@@ -349,6 +367,7 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
     }
 
     fn stored_partitions(&self) -> Result<Vec<PartitionSpec>, BackendFailure> {
+        self.note_disk();
         let entries = match fs::read_dir(&self.partitions) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

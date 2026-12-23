@@ -22,7 +22,7 @@ use codepuppy_engine::{
     ProjectionReport, project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
-use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend};
+use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend, WalletOwner};
 use codepuppy_platform::{
     OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, SecretSource, SystemClock,
 };
@@ -343,7 +343,7 @@ pub trait AccountEpochSink: Send + Sync {
 
 impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
     fn account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport {
-        self.on_account_epoch_changed(epoch)
+        self.begin_account_epoch(epoch, WalletOwner::Nobody)
     }
 }
 

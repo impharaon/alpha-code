@@ -3,8 +3,12 @@
 //! `verify-t12.ts` copies this file into a crate outside the repository, builds it against the pinned upstream source
 //! and starts it once per scenario. The first line of standard input is the job, the last line of standard output is
 //! what the SDK reported. What went over the wire is judged by the endpoint in the other process, not here.
+//!
+//! A job `{"bridge":true}` turns the process into the Rust half of the seam that `rust-bridge.ts` drives: many calls in
+//! one process, the host's HTTP hooks asked over standard output and input, every event handed to the host as the JSON
+//! the SDK gives it. Each call is one `Client::stream`. Tools are declared to the model and never given a handler.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::IntoFuture;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,13 +19,15 @@ use bytes::{Bytes, BytesMut};
 use opencode_ai::providers::{anthropic::Anthropic, google::Google, openai_compatible::OpenAiCompatible};
 use opencode_ai::transport::{BodyStream, BoxFuture};
 use opencode_ai::{
-    AiError, AuthSource, Client, EventStream, HttpRequest, HttpResponse, Model, Request, StreamEvent, ToolDefinition,
-    Transport, TransportError, middleware_fn,
+    AiError, AuthSource, Client, EventStream, HttpRequest, HttpResponse, Message, Model, Request, StreamEvent,
+    ToolDefinition, Transport, TransportError, middleware_fn,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -33,11 +39,17 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 struct Loopback {
     sends: Arc<AtomicUsize>,
     to_other_hosts: Arc<AtomicUsize>,
+    /// Written on every request of a bridged call, below the SDK and out of reach of the host's hooks, so the endpoint
+    /// can tell which requests this process sent.
+    call: Option<String>,
 }
 
 impl Transport for Loopback {
-    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+    fn send(&self, mut request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
         self.sends.fetch_add(1, Ordering::SeqCst);
+        if let Some(call) = &self.call {
+            request.set_header("x-t12-rust-call", call);
+        }
         let target = url::Url::parse(&request.url).ok();
         match target.filter(|url| url.scheme() == "http" && url.host_str() == Some("127.0.0.1")) {
             Some(target) => Box::pin(exchange(target, request)),
@@ -204,6 +216,160 @@ async fn told(lines: &mut UnboundedReceiver<String>, wanted: &str) -> Result<(),
     }
 }
 
+// ── the bridge ──────────────────────────────────────────────────────────────────────────────
+
+/// One bridged call: the questions it put to the host and has no answer to yet.
+#[derive(Default)]
+struct Seam {
+    call: String,
+    asked: AtomicUsize,
+    waiting: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+}
+
+impl Seam {
+    /// Runs one hook of the host, which may refuse. The call waits here, and dropping the call drops the wait.
+    async fn ask(&self, hook: &str, facts: Value) -> Result<Value, TransportError> {
+        let number = self.asked.fetch_add(1, Ordering::SeqCst) as u64;
+        let (answer, answered) = oneshot::channel();
+        self.waiting.lock().unwrap().insert(number, answer);
+        println!("{}", json!({ "call": self.call, "ask": number, "hook": hook, "facts": facts }));
+        let answer = answered.await.map_err(|_| broken("the host went away"))?;
+        answer["refuse"].as_str().map_or(Ok(answer.clone()), |reason| Err(broken(reason)))
+    }
+
+    fn answer(&self, said: &Value) {
+        let waiting = said["ask"].as_u64().and_then(|number| self.waiting.lock().unwrap().remove(&number));
+        if let Some(waiting) = waiting {
+            let _ = waiting.send(said["answer"].clone());
+        }
+    }
+}
+
+fn headers(value: &Value) -> BTreeMap<String, String> {
+    let given = value["headers"].as_object().into_iter().flatten();
+    given.map(|(name, value)| (name.to_ascii_lowercase(), value.as_str().unwrap_or_default().to_owned())).collect()
+}
+
+fn status(value: &Value) -> Result<u16, TransportError> {
+    let status = value["status"].as_u64().and_then(|status| u16::try_from(status).ok());
+    status.ok_or_else(|| broken("the host gave no status"))
+}
+
+/// The host's `http.request` and `http.response` around one exchange. The host may change the request, or answer it
+/// itself, in which case nothing reaches the transport.
+async fn hooked(
+    seam: Arc<Seam>,
+    mut request: HttpRequest,
+    next: opencode_ai::Next,
+) -> Result<HttpResponse, TransportError> {
+    let body = request.body.as_ref().map(|body| String::from_utf8_lossy(body).into_owned());
+    let facts = json!({ "method": request.method, "url": request.url, "headers": request.headers, "body": body });
+    let answer = seam.ask("http.request", facts).await?;
+    if let Some(direct) = answer.get("respond") {
+        let body = Bytes::from(direct["body"].as_str().unwrap_or_default().to_owned());
+        let body: BodyStream = Box::pin(futures_util::stream::iter([Ok(body)]));
+        return Ok(HttpResponse { status: status(direct)?, headers: headers(direct), body });
+    }
+    let sent = &answer["send"];
+    request.url = sent["url"].as_str().ok_or_else(|| broken("the host gave no url"))?.to_owned();
+    request.headers = headers(sent);
+    if let Some(body) = sent["body"].as_str() {
+        request.body = Some(Bytes::from(body.to_owned()));
+    }
+    let mut response = next.run(request).await?;
+    let facts = json!({ "status": response.status, "headers": response.headers });
+    let seen = seam.ask("http.response", facts).await?;
+    response.status = status(&seen)?;
+    response.headers = headers(&seen);
+    Ok(response)
+}
+
+async fn bridged(job: &Value, seam: &Arc<Seam>, transport: &Loopback) -> Result<Option<AiError>, Failure> {
+    let client = Client::builder().transport(Arc::new(transport.clone())).build()?;
+    let messages: Vec<Message> = serde_json::from_value(job["messages"].clone())?;
+    let tools: Vec<ToolDefinition> = serde_json::from_value(job["tools"].clone())?;
+    let mut request = Request::messages(model(job)?, messages).tools(tools);
+    if let Some(system) = job["system"].as_str() {
+        request = request.system(system);
+    }
+    if let Some(limit) = job["maxTokens"].as_u64() {
+        request = request.max_tokens(limit);
+    }
+    let hooks = Arc::clone(seam);
+    let call = client.stream(request).middleware(middleware_fn(move |request, next| hooked(Arc::clone(&hooks), request, next)));
+    let mut stream = match call.await {
+        Ok(stream) => stream,
+        Err(error) => return Ok(Some(error)),
+    };
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(event) => println!("{}", json!({ "call": seam.call, "event": event })),
+            Err(error) => return Ok(Some(error)),
+        }
+    }
+    Ok(None)
+}
+
+/// The name upstream gives the reason in both languages, such as `RateLimit`.
+fn reason(error: &AiError) -> String {
+    format!("{:?}", error.reason()).chars().take_while(char::is_ascii_alphanumeric).collect()
+}
+
+fn described(error: &AiError) -> Value {
+    json!({
+        "reason": reason(error),
+        "message": error.message(),
+        "status": error.status(),
+        "retryable": error.is_retryable(),
+        "retryAfterMs": error.retry_after().map(|after| after.as_millis() as u64),
+    })
+}
+
+/// Runs calls until the host closes its end. Aborting the task of a call drops everything the SDK holds for it.
+async fn bridge(mut lines: UnboundedReceiver<String>) -> Result<(), Failure> {
+    let mut calls: HashMap<String, (Arc<Seam>, JoinHandle<()>)> = HashMap::new();
+    while let Some(line) = lines.recv().await {
+        let said: Value = serde_json::from_str(&line)?;
+        let id = text(&said, "call")?;
+        match said["do"].as_str() {
+            Some("start") => {
+                let seam = Arc::new(Seam { call: id.clone(), ..Seam::default() });
+                let (asking, job, call) = (Arc::clone(&seam), said["job"].clone(), id.clone());
+                let task = tokio::spawn(async move {
+                    let transport = Loopback { call: Some(call.clone()), ..Loopback::default() };
+                    let (error, failure) = match bridged(&job, &asking, &transport).await {
+                        Ok(error) => (error.as_ref().map(described), None),
+                        Err(failure) => (None, Some(failure.to_string())),
+                    };
+                    println!("{}", json!({ "call": call, "end": {
+                        "sends": transport.sends.load(Ordering::SeqCst),
+                        "sendsToOtherHosts": transport.to_other_hosts.load(Ordering::SeqCst),
+                        "error": error,
+                        "failure": failure,
+                    } }));
+                });
+                calls.insert(id, (seam, task));
+            }
+            Some("answer") => {
+                if let Some((seam, _)) = calls.get(&id) {
+                    seam.answer(&said);
+                }
+            }
+            Some("cancel") => {
+                if let Some((_, task)) = calls.remove(&id) {
+                    task.abort();
+                    // The task is over only when its future, and with it the socket, is gone.
+                    let cancelled = task.await.is_err_and(|ended| ended.is_cancelled());
+                    let alive = tokio::runtime::Handle::current().metrics().num_alive_tasks();
+                    println!("{}", json!({ "call": id, "dropped": { "cancelled": cancelled, "tasksAlive": alive } }));
+                }
+            }
+            other => return Err(format!("the host said {other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Failure> {
     // A plain thread reads the orchestrator, so that every task of the runtime is one the SDK started.
@@ -216,6 +382,9 @@ async fn main() -> Result<(), Failure> {
         }
     });
     let job: Value = serde_json::from_str(&lines.recv().await.ok_or("no job")?)?;
+    if job["bridge"] == true {
+        return bridge(lines).await;
+    }
 
     let transport = Loopback::default();
     let client = Client::builder().transport(Arc::new(transport.clone())).build()?;

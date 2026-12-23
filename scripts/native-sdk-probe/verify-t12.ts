@@ -4,7 +4,8 @@
 //
 // It takes packages/ai-rs out of the pinned upstream commit into a temporary directory, builds t12-client.rs against it
 // there, and lets that client call endpoints on 127.0.0.1 that this process owns. The answers are recordings of real
-// providers from the same upstream commit. The last scenario runs the desktop's own engine proof, which shows where
+// providers from the same upstream commit. `switch-axes.ts` then puts the client behind the engine's hooks, tools,
+// approvals and storage, all of them in this process and none in the managed engine. The last scenario runs the desktop's own engine proof, which shows where
 // production sends its model requests today. The receipt holds nothing that differs between two runs: no time, port,
 // path or token. Nothing is written to the repository but the receipt.
 import assert from "node:assert/strict"
@@ -16,6 +17,8 @@ import { createInterface } from "node:readline"
 import { AC03_PENDING, collectG9Violations, readG9Options, T12_EVIDENCE, T12_ROUTES } from "../native-architecture/g9"
 import { capabilityInventory, cite } from "./capability-inventory"
 import { LoopbackEndpoint, type Answer } from "./loopback-endpoint"
+import { RustBridge } from "./rust-bridge"
+import { switchAxes } from "./switch-axes"
 
 const root = resolve(import.meta.dir, "../..")
 const options = readG9Options(root)
@@ -167,14 +170,16 @@ async function call(binary: string, job: Job, reported: () => void, during?: (te
 
 // ── the answers ─────────────────────────────────────────────────────────────────────────────
 
-/** A response a real provider gave, from the recordings upstream tests against, and what a reader finds in it. */
-function recorded(file: string, index: number, says: { text: string; usage: Usage }) {
-  const recording = JSON.parse(git("show", `${pin}:packages/ai/test/fixtures/recordings/${file}`)) as {
-    interactions: Array<{ response: { status: number; headers: Record<string, string>; body: string } }>
+/** A response a real provider gave, from the recordings upstream tests against, and the request it answered. */
+function recording(file: string, index: number) {
+  const { interactions } = JSON.parse(git("show", `${pin}:packages/ai/test/fixtures/recordings/${file}`)) as {
+    interactions: Array<{ request: { body: string }; response: { status: number; headers: Record<string, string>; body: string } }>
   }
-  const { status, headers, body } = recording.interactions[index]!.response
-  return { status, headers, first: body, says, origin: `packages/ai/test/fixtures/recordings/${file}#${index}` }
+  const { request, response: { status, headers, body } } = interactions[index]!
+  return { status, headers, first: body, request: JSON.parse(request.body), origin: `packages/ai/test/fixtures/recordings/${file}#${index}` }
 }
+/** A recording and what a reader finds in it. */
+const recorded = (file: string, index: number, says: { text: string; usage: Usage }) => ({ ...recording(file, index), says })
 const answers = {
   platform: recorded("vercel-native/continues-chat-muse-reasoning-and-tools.json", 0,
     { text: "I'll look up the weather in Paris for you.", usage: { input: 566, output: 156, total: 722 } }),
@@ -183,9 +188,14 @@ const answers = {
   custom: recorded("deepinfra-chat/deepinfra-llama-3-3-70b-text.json", 0, { text: "Hello!", usage: { input: 25, output: 3, total: 28 } }),
 }
 /** Refusals in the shape upstream classifies; packages/ai/test/provider-error.test.ts holds the originals. */
+const NAMES: Record<number, { anthropic: string; google: string }> = {
+  401: { anthropic: "authentication_error", google: "UNAUTHENTICATED" },
+  429: { anthropic: "rate_limit_error", google: "RESOURCE_EXHAUSTED" },
+  503: { anthropic: "overloaded_error", google: "UNAVAILABLE" },
+}
 const REFUSALS = {
-  anthropic: (status: number) => ({ type: "error", error: { type: status === 429 ? "rate_limit_error" : "overloaded_error", message: "Try again" } }),
-  google: (status: number) => ({ error: { code: status, status: status === 429 ? "RESOURCE_EXHAUSTED" : "UNAVAILABLE", message: "Try again" } }),
+  anthropic: (status: number) => ({ type: "error", error: { type: NAMES[status]!.anthropic, message: "Try again" } }),
+  google: (status: number) => ({ error: { code: status, status: NAMES[status]!.google, message: "Try again" } }),
 }
 const refusal = (provider: keyof typeof REFUSALS, status: number): Answer => ({
   status, headers: { "content-type": "application/json", ...(status === 429 ? { "retry-after": "1" } : {}) },
@@ -376,7 +386,7 @@ async function reversal(product: string) {
     engineStarts, promptsSent, turnRequests, titleRequests,
     outboundRequestsPerTurn: turnRequests / promptsSent,
     duplicateTurnRequests: turnRequests - promptsSent,
-    undoingAnActiveNativeLayer: "not testable: there is no native layer to undo. The gate for that belongs to the switch (ADR-037#switch).",
+    undoingAnActiveNativeLayer: "not testable in the product: there is no native layer to undo. switchAxes.approvals.inversion undoes the bridge of the probe. The gate at the user's entry belongs to the switch (ADR-037#switch).",
   }
 }
 
@@ -384,6 +394,7 @@ async function reversal(product: string) {
 
 function cleanUp() {
   for (const child of children) child.kill("SIGKILL")
+  for (const bridge of RustBridge.running) bridge.kill()
   rmSync(work, { recursive: true, force: true })
 }
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(signal, () => { cleanUp(); process.exit(1) })
@@ -398,8 +409,9 @@ async function verify() {
   const { binary, sdk } = await buildClient()
   console.log("T12 client built against", sdk.crate, sdk.version, "@", pin)
 
-  const [scenarios, reversed, control] = await Promise.all([
+  const [scenarios, axes, reversed, control] = await Promise.all([
     Promise.all([platformGateway(binary), byok(binary, "anthropic"), byok(binary, "google"), customEndpoint(binary), cancellation(binary)]),
+    switchAxes({ root, pin, work: join(work, "axes"), binary, ambient: { env: AMBIENT_ENV, canary: AMBIENT }, keys: KEYS, recorded: recording, refusal, within }),
     reversal(product),
     controls(binary),
   ])
@@ -415,18 +427,22 @@ async function verify() {
     transport: {
       kind: "loopback-tcp", protocol: "HTTP/1.1 with chunked SSE",
       client: "a Transport of the probe on tokio TcpStream that dials 127.0.0.1 only; ReqwestTransport was not used",
-      sendsToOtherHosts,
+      sendsToOtherHosts: sendsToOtherHosts + axes.sendsToOtherHosts,
     },
-    harness: options.evidence.harness,
+    // git lists files it does not track yet apart from the others, and a commit must not change the receipt.
+    harness: Object.fromEntries(Object.entries(options.evidence.harness).sort()),
     scenarios: { platformGateway: platform, byok: { anthropic, google }, customEndpoint: custom, cancellation: cancelled, reversal: reversed },
     controls: control,
+    switchAxes: axes.proofs,
     capabilityInventory: inventory,
     notVerified: [
       "Production does not use the Rust SDK. No route of this receipt went through the managed engine, a Node-API module or the user's Send.",
+      "switchAxes ran the engine's own modules in the process of the probe. The managed engine has no seam for the bridge, and its database, Permission.assert and plugin host did not take part.",
+      "A hook that reads or replaces the body of a response: the bridge gives the host its status and headers, and the body stays in Rust",
       "Windows, the packaged application and a real provider or gateway on the network",
       "ReqwestTransport, TLS, proxies and redirects",
-      "The request that returns a tool result, OpenAI Responses, WebSocket, Bedrock and Vertex",
-      "Equality of the Rust and TypeScript request and event JSON",
+      "OpenAI Responses, WebSocket, Bedrock and Vertex",
+      "Equality of the Rust and TypeScript request and event JSON beyond the recordings of switchAxes.events",
     ],
   }
   const raw = JSON.stringify(receipt, null, 2) + "\n"
@@ -436,7 +452,7 @@ async function verify() {
   mkdirSync(dirname(join(root, T12_EVIDENCE)), { recursive: true })
   writeFileSync(join(root, T12_EVIDENCE), raw)
   console.log("T12 three routes, both cancellations and the refusals: one request each. Reversal:", reversed.promptsSent, "prompts,",
-    reversed.turnRequests, "requests through", reversed.modelPath + ". AC-03:", AC03_PENDING)
+    reversed.turnRequests, "requests through", reversed.modelPath + ". Isolated axes:", Object.keys(axes.proofs).join(", ") + ". AC-03:", AC03_PENDING)
 }
 
 try {

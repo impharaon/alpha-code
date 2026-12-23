@@ -1,6 +1,7 @@
 // The model or gateway of one T12 scenario: a raw TCP server on 127.0.0.1 that speaks HTTP/1.1 and SSE. It is the
 // witness of the verification. It runs in another process than the SDK, counts every request that reaches the socket,
 // and sees for itself when the other side hangs up. It serves one route, method, path and query; anything else is a 404.
+// Given a list of answers it gives one to each request, in order, and a 404 to a request nobody expected.
 import { createServer, type AddressInfo, type Server, type Socket } from "node:net"
 
 export type ReceivedRequest = {
@@ -37,16 +38,17 @@ export class LoopbackEndpoint {
   disconnectedWhileHeld = false
   heldPartSent = false
   #server: Server
+  #sockets = new Set<Socket>()
   #release = Promise.withResolvers<void>()
   #disconnected = Promise.withResolvers<void>()
   #received = Promise.withResolvers<void>()
 
-  private constructor(private readonly route: string, private readonly answer: Answer) {
+  private constructor(private readonly route: string, private readonly answers: Answer | readonly Answer[]) {
     this.#server = createServer(socket => this.#serve(socket))
   }
 
   /** `route` is the one request line it answers, such as `POST /v1/messages?beta=true`. */
-  static async start(route: string, answer: Answer) {
+  static async start(route: string, answer: Answer | readonly Answer[]) {
     const endpoint = new LoopbackEndpoint(route, answer)
     await new Promise<void>((resolve, reject) => {
       endpoint.#server.once("error", reject)
@@ -71,21 +73,25 @@ export class LoopbackEndpoint {
     this.#release.resolve()
   }
 
-  close() {
+  /** Waits until every connection is gone. `fetch` keeps its own open for a next request, so `hangUp` ends those. */
+  close(hangUp = false) {
     this.release()
+    if (hangUp) for (const socket of this.#sockets) socket.destroy()
     return new Promise<void>(resolve => this.#server.close(() => resolve()))
   }
 
   #serve(socket: Socket) {
     this.connections += 1
     this.open += 1
-    let answering = false
+    this.#sockets.add(socket)
+    let answering: Answer | undefined
     let bytes = Buffer.alloc(0)
-    const waiting = () => answering && (this.answer.held !== undefined || this.answer.silent) && !this.heldPartSent
+    const waiting = () => answering && (answering.held !== undefined || answering.silent) && !this.heldPartSent
     // A reset is a hang-up too; `close` follows it.
     socket.on("error", () => undefined)
     socket.on("close", () => {
       this.open -= 1
+      this.#sockets.delete(socket)
       if (waiting()) this.disconnectedWhileHeld = true
       this.#disconnected.resolve()
     })
@@ -93,12 +99,16 @@ export class LoopbackEndpoint {
       bytes = Buffer.concat([bytes, data])
       for (let request = takeRequest(bytes); request; request = takeRequest(bytes)) {
         bytes = bytes.subarray(request.length)
-        this.requests.push(request.received)
-        answering = true
         const known = request.received.method + " " + request.received.path === this.route
-        void this.#reply(socket, known ? this.answer : NOT_FOUND)
+        answering = (known ? this.#answerTo(this.requests.length) : undefined) ?? NOT_FOUND
+        this.requests.push(request.received)
+        void this.#reply(socket, answering)
       }
     })
+  }
+
+  #answerTo(request: number): Answer | undefined {
+    return "status" in this.answers ? this.answers : this.answers[request]
   }
 
   async #reply(socket: Socket, answer: Answer) {

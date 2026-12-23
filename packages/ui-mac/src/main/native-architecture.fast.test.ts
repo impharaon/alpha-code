@@ -1171,6 +1171,28 @@ const g5Mutations: Array<{ name: string; expected: string | RegExp; apply: (tree
     expected: /the application makes the verdict SettingsWriteError::RevisionConflict itself; codepuppy-settings decides it/,
     apply: appendSource("apps/desktop/src/application/mod.rs", "use codepuppy_contracts::settings::SettingsWriteError;\nfn save(base: u8, current: u8) -> Result<(), SettingsWriteError> {\n    if base != current {\n        return Err(SettingsWriteError::RevisionConflict);\n    }\n    Ok(())\n}"),
   },
+  // Neither does a binding, which only translates.
+  {
+    name: "verdict made in a binding",
+    expected: /G5 apps\/desktop\/src\/bindings\/account\.rs:\d+: the binding makes the verdict PreflightBlockReason::NotReady itself; codepuppy-models decides it/,
+    apply: appendSource("apps/desktop/src/bindings/account.rs", "use codepuppy_contracts::models::PreflightBlockReason;\npub fn blocked(known: Option<PreflightBlockReason>) -> PreflightBlockReason {\n    known.unwrap_or(PreflightBlockReason::NotReady)\n}"),
+  },
+  {
+    name: "settings conflict decided in a binding",
+    expected: /G5 apps\/desktop\/src\/bindings\/account\.rs:\d+: the binding makes the verdict SettingsWriteError::RevisionConflict itself; codepuppy-settings decides it/,
+    apply: appendSource("apps/desktop/src/bindings/account.rs", "use codepuppy_contracts::settings::SettingsWriteError;\npub fn save(base: u8, current: u8) -> Result<(), SettingsWriteError> {\n    if base == current { Ok(()) } else { Err(SettingsWriteError::RevisionConflict) }\n}"),
+  },
+  {
+    name: "recovery table in a binding",
+    expected: /G5 apps\/desktop\/src\/bindings\/account\.rs:\d+: the binding decides what follows from PreflightBlockReason; that is codepuppy-models's recovery/,
+    apply: appendSource("apps/desktop/src/bindings/account.rs", "use codepuppy_contracts::models::PreflightBlockReason;\npub fn page(reason: PreflightBlockReason) -> Option<u8> {\n    match reason {\n        PreflightBlockReason::NotReady => None,\n        PreflightBlockReason::ByokNotRegistered => Some(1),\n    }\n}"),
+  },
+  {
+    name: "verdict made in a binding under the application's alias",
+    expected: /G5 apps\/desktop\/src\/bindings\/account\.rs:\d+: the binding makes the verdict PreflightBlockReason::NotReady itself/,
+    apply: tree => appendSource("apps/desktop/src/bindings/account.rs", "pub fn blocked() -> crate::application::Why {\n    crate::application::Why::NotReady\n}")(
+      appendSource("apps/desktop/src/application/mod.rs", "pub type Why = codepuppy_contracts::models::PreflightBlockReason;")(tree)),
+  },
 ]
 
 /** Other ways to write the same, none of which is a violation. */
@@ -1233,6 +1255,13 @@ test("G5: re-exported ports, private helpers, storage records, implementations a
     "use codepuppy_contracts::settings::SettingsWriteError;\nfn lost() -> SettingsWriteError {\n    SettingsWriteError::WriteFailed\n}\n" +
       "#[cfg(test)]\nmod tests {\n    fn conflict() -> super::SettingsWriteError {\n        super::SettingsWriteError::RevisionConflict\n    }\n}")(tree)
   expect(collectG5Violations(reported, rules, moduleStandards)).toEqual([])
+  // A binding may ask for a verdict, report a failed write and expect verdicts in its tests just the same.
+  const asked = appendSource("apps/desktop/src/bindings/account.rs",
+    "use codepuppy_contracts::models::PreflightBlockReason;\nuse codepuppy_contracts::settings::SettingsWriteError;\n" +
+      "pub fn waits(stopped: Option<PreflightBlockReason>) -> bool {\n    stopped == Some(PreflightBlockReason::NotReady) || matches!(stopped, Some(PreflightBlockReason::ByokNotRegistered))\n}\n" +
+      "pub fn lost() -> SettingsWriteError {\n    SettingsWriteError::WriteFailed\n}\n" +
+      "#[cfg(test)]\nmod verdicts {\n    fn conflict() -> super::SettingsWriteError {\n        super::SettingsWriteError::RevisionConflict\n    }\n}")(tree)
+  expect(collectG5Violations(asked, rules, moduleStandards)).toEqual([])
 })
 
 test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real conversation page shows reasoning by the committed preference, and a literal in its place fails", () => {
@@ -1243,6 +1272,19 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real convers
   const decided = edit("apps/desktop/src/application/models.rs", "(SendCheck::Ready { .. }, None) => Some(SendNotice::EngineOffline)",
     "(SendCheck::Ready { .. }, None) => Some(SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
+})
+
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real bindings only pass verdicts on, and one made in either of them fails", () => {
+  const tree = realSources()
+  for (const [file, code, line] of [
+    ["models.rs", "fn unknown() -> SendBlockReason {\n    SendBlockReason::Preflight(codepuppy_contracts::models::PreflightBlockReason::NotReady)\n}", "makes the verdict PreflightBlockReason::NotReady"],
+    ["settings.rs", "fn refused() -> SettingsEffect {\n    SettingsEffect::Refused(SettingsWriteError::InvalidInput)\n}", "makes the verdict SettingsWriteError::InvalidInput"],
+  ] as const) {
+    const path = "apps/desktop/src/bindings/" + file
+    const found = collectG5Violations(appendSource(path, code)(tree), rules, moduleStandards)
+    expect(found.map(item => item.rule), file).toEqual(["application-policy"])
+    expect(found[0]!.message, file).toContain("the binding " + line)
+  }
 })
 
 // ---------------------------------------------------------------------------------------------------------------

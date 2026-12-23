@@ -435,6 +435,11 @@ impl DesktopHost {
         resumed
     }
 
+    /// Has this host take the launches that reach `instance`, the place of this process on its data root.
+    pub fn answer_launches(&self, instance: RunningInstance) {
+        self.core.borrow_mut().instance = Some(instance);
+    }
+
     /// Ends the host's background work: waiting requests are told, engines and terminals this process
     /// started stop and other engines are only disconnected, settings and memory writes land and the
     /// lanes finish what they hold. All of it shares the one deadline `within` from now. What is not done by then is

@@ -20,7 +20,8 @@ mod wave2;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Program, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -59,17 +60,20 @@ use codepuppy_desktop::runtime::{
     RuntimeDiagnostics, RuntimeInvariantReport, SnapshotVersions, StartContext, StartFailure, StopReport, TaskExecutor,
     TaskSubmitError, WaiterId, WaiterPoll, ZeroPerRun,
 };
-use codepuppy_desktop::{CompositionProfile, DesktopHost, HostError, Surface, WindowShell};
+use codepuppy_desktop::{
+    CompositionProfile, DesktopHost, HostError, LaunchMode, LaunchOptions, Surface, WindowShell, claim_data_root,
+};
 use codepuppy_engine::EngineLiveNotification;
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_permissions::ApprovalReplyPort;
+use codepuppy_platform::{HostTarget, InstanceClaim, host_target};
 use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, TimelineEvent};
 use codepuppy_session::{EngineControl, EngineControlPort, PromptReceipt, PromptReconcilePort, ReconcileOutcome};
 use codepuppy_storage::packages_db::PackageKey;
 use codepuppy_ui::host::{CloseResponse, Env, Key, KeyEvent, LaunchArgs, Mods, Runtime, Tx};
 use codepuppy_ui::{Command, ThemeChoice};
 use feature_models::FeatureAction as ModelsAction;
-use feature_settings::FeatureAction as SettingsAction;
+use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
 use packages::{content, definition, install, pid};
 use production::*;
 use serde_json::Value;
@@ -1241,7 +1245,7 @@ fn a_link_reaches_the_running_application_and_lands_without_a_restart() {
 
     live.link("codepuppy://settings?section=memory");
     assert_eq!(host.window(window).unwrap().surface, Surface::Settings);
-    assert_eq!(host.settings_section(window), Some(feature_settings::SettingsSectionTab::Memory));
+    assert_eq!(host.settings_section(window), Some(SettingsSectionTab::Memory));
     assert!(host.is_stale(window), "the window draws what the link opened");
 
     host.account_action(window, feature_account::FeatureAction::SignIn(feature_account::AccountEditionChoice::Intl))
@@ -1306,7 +1310,7 @@ fn another_window_shares_the_host_and_either_may_close() {
     assert_ne!(host.chat(third).unwrap().workspace, host.chat(first).unwrap().workspace);
 
     // The user closes the only window that could be shown: macOS keeps it for the Dock.
-    let kept = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
+    let kept = host_target() == HostTarget::MacOs;
     assert_eq!(live.rt.request_close() == CloseResponse::Defer, kept);
     assert_eq!(host.window(first).is_some(), kept);
     let closed = live.closed;
@@ -1314,6 +1318,169 @@ fn another_window_shares_the_host_and_either_may_close() {
     assert_eq!(host.window(first), None, "the host forgets a window that has gone");
     assert_eq!(host.run_command(first, Command::WindowNew), Err(HostError::UnknownWindow));
     assert_eq!(host.draft(second), "另一个窗口", "closing one takes nothing from another");
+    assert_eq!(host.shutdown(Duration::from_secs(10)).owned_children_remaining, 0);
+}
+
+// ── one process per data root ───────────────────────────────────────────────────────────────
+
+/// What a program started by a test may not reach on macOS: the window server, so that it never shows a
+/// window to whoever sits at this computer or takes the focus from them, and their key chain.
+const NO_SCREEN: &str = r#"(version 1)(allow default)(deny mach-lookup (global-name-regex #"(?i)windowserver|launchservices|coreservicesd|dock|appleevents|securityd|securityserver"))"#;
+
+/// How long a launch may take to end by itself. One that opened a second host does not.
+const ENDS_WITHIN: Duration = Duration::from_secs(20);
+
+/// A process of a test. It ends with the test.
+struct Started(Child);
+
+impl Started {
+    /// How it ended, or `None` when it still runs after `within`. `meanwhile` is run until then.
+    fn ended(&mut self, within: Duration, mut meanwhile: impl FnMut()) -> Option<ExitStatus> {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return Some(status);
+            }
+            meanwhile();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+/// Opens the application at `program` for a window on `data_root`, as a user or the system does.
+fn open_application(program: &Path, data_root: &str, link: &str) -> Started {
+    let mut command = if host_target() == HostTarget::MacOs {
+        let mut confined = Program::new("/usr/bin/sandbox-exec");
+        confined.args(["-p", NO_SCREEN]).arg(program);
+        confined
+    } else {
+        Program::new(program)
+    };
+    command.args(["--data-root", data_root, link]);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Started(command.spawn().unwrap())
+}
+
+/// The first process of `data_root`, whose window nobody sees.
+fn first_process(host: &DesktopHost, data_root: &str) -> (WindowId, Runtime<WindowShell>) {
+    let options = LaunchOptions {
+        mode: LaunchMode::Window,
+        data_root: Some(PathBuf::from(data_root)),
+        workspace: None,
+        deep_links: Vec::new(),
+    };
+    let claim = claim_data_root(&options).unwrap();
+    let InstanceClaim::First(instance) = claim else { panic!("no other process runs here: {claim:?}") };
+    host.answer_launches(instance);
+    let shell = host.open_window(Surface::Models);
+    let window = shell.window();
+    let mut rt = shell.app("Code Puppy (test)").headless_runtime(VIEWPORT, Env::new(false, 2.0));
+    rt.frame(0.0);
+    (window, rt)
+}
+
+/// Another way to the directory at `path`, through a link beside it where the system has them.
+fn linked_beside(path: &Path) -> TempRoot {
+    let link = TempRoot::new("g7-one-process-link", BuildChannel::Dev);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(path, &link.path).unwrap();
+    if !link.path.exists() { TempRoot::borrowed(path.to_owned(), BuildChannel::Dev) } else { link }
+}
+
+/// AC-06: a data root has one process, whichever way its path is written. The real program, opened again
+/// with a link, brings that link to the process that runs and ends well; it opens no second host.
+#[test]
+fn a_second_launch_reaches_the_first_however_the_data_root_is_spelled() {
+    let root = TempRoot::new("g7-one-process", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let host = outside.start(&root);
+    let plain = root.path.to_str().unwrap().to_owned();
+    let (window, mut rt) = first_process(&host, &plain);
+    let link = linked_beside(&root.path);
+    let spellings = [
+        (format!("{plain}/"), "models", SettingsSectionTab::Models),
+        (link.path.to_str().unwrap().to_owned(), "notifications", SettingsSectionTab::Notifications),
+        (plain.clone(), "memory", SettingsSectionTab::Memory),
+    ];
+    let program = Path::new(env!("CARGO_BIN_EXE_codepuppy-desktop"));
+    for (spelled, section, shown) in spellings {
+        let mut second = open_application(program, &spelled, &format!("codepuppy://settings?section={section}"));
+        let ended = second.ended(ENDS_WITHIN, || {
+            rt.frame(0.1);
+        });
+        let handed_over = ended.is_some_and(|status| status.success());
+        assert!(handed_over, "{spelled} opened a second host beside the one of {plain}: {ended:?}");
+        assert_eq!(host.window(window).unwrap().surface, Surface::Settings, "{spelled}");
+        assert_eq!(host.settings_section(window), Some(shown), "{spelled}: the link is with the first process");
+    }
+    assert_eq!(host.open_windows().len(), 1);
+    assert_eq!(host.shutdown(Duration::from_secs(10)).owned_children_remaining, 0);
+}
+
+/// Tells this test binary, by a data root, to be the first process of it.
+const PLAYS_FIRST: &str = "CODEPUPPY_G7_PLAYS_FIRST";
+
+/// What that process says once it runs.
+const RUNS: &str = "the first process runs";
+
+/// AC-06, G10: macOS keeps a package to one process only when it is opened through the Finder. A program
+/// started right in `Contents/MacOS` hands over all the same.
+#[test]
+fn a_second_launch_inside_an_application_folder_reaches_the_first() {
+    if let Ok(data_root) = std::env::var(PLAYS_FIRST) {
+        return play_first(&data_root);
+    }
+    let folder = TempRoot::new("g7-application", BuildChannel::Dev);
+    let programs = folder.path.join("Fake.app/Contents/MacOS");
+    std::fs::create_dir_all(&programs).unwrap();
+    let placed = |built: &Path| {
+        let program = programs.join(built.file_name().unwrap());
+        std::fs::copy(built, &program).unwrap();
+        program
+    };
+    let launcher = placed(&std::env::current_exe().unwrap());
+    let program = placed(Path::new(env!("CARGO_BIN_EXE_codepuppy-desktop")));
+    let data_root = folder.path.join("cp").to_str().unwrap().to_owned();
+
+    let mut first = Program::new(launcher);
+    first.args(["a_second_launch_inside_an_application_folder_reaches_the_first", "--exact", "--nocapture"]);
+    first.env(PLAYS_FIRST, &data_root).stdin(Stdio::null()).stdout(Stdio::piped());
+    let mut first = Started(first.spawn().unwrap());
+    // Read to the end of the test: a process nobody listens to fails to say how it went.
+    let said = std::io::BufReader::new(first.0.stdout.take().unwrap());
+    let mut said = std::io::BufRead::lines(said).map_while(Result::ok);
+    assert!(said.any(|line| line.contains(RUNS)), "the first process did not start");
+
+    let mut second = open_application(&program, &data_root, "codepuppy://settings?section=memory");
+    let ended = second.ended(ENDS_WITHIN, || {});
+    assert!(ended.is_some_and(|status| status.success()), "the second launch opened a second host: {ended:?}");
+    let ended = first.ended(ENDS_WITHIN, || {});
+    assert!(ended.is_some_and(|status| status.success()), "the first process never got the link: {ended:?}");
+}
+
+/// The first process of `data_root`: it runs until a link opened the memory settings.
+fn play_first(data_root: &str) {
+    let root = TempRoot::borrowed(PathBuf::from(data_root), BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let host = outside.start(&root);
+    let (window, mut rt) = first_process(&host, data_root);
+    println!("{RUNS}");
+    let deadline = Instant::now() + ENDS_WITHIN * 2;
+    while host.settings_section(window) != Some(SettingsSectionTab::Memory) {
+        assert!(Instant::now() < deadline, "no link arrived");
+        rt.frame(0.1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(host.window(window).unwrap().surface, Surface::Settings);
+    assert_eq!(host.open_windows().len(), 1);
     assert_eq!(host.shutdown(Duration::from_secs(10)).owned_children_remaining, 0);
 }
 

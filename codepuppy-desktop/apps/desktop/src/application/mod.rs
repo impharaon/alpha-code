@@ -32,7 +32,7 @@ use codepuppy_models::{
     EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot, preferred_model_ref,
 };
 use codepuppy_platform::web_surface::EpochWipeReport;
-use codepuppy_platform::{ProxyFence, PtySupervisor, SecretSource};
+use codepuppy_platform::{ProxyFence, PtySupervisor, RunningInstance, SecretSource};
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
     PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, SessionTimeline,
@@ -671,6 +671,8 @@ struct HostCore {
     submitted: u64,
     /// What keeps a live application going while no window draws.
     ticker: Option<ScheduleTicker>,
+    /// This process as the one of its data root: where later launches arrive.
+    instance: Option<RunningInstance>,
     /// What the start still has to restore.
     start: StagedStart,
     diagnostics: Arc<RuntimeDiagnostics>,
@@ -921,6 +923,7 @@ impl DesktopHost {
             connector_sign_ins: SerialLane::start("codepuppy-connector-sign-in", crate::runtime::DEFAULT_CAPACITY),
             submitted: 0,
             ticker: None,
+            instance: None,
             start: StagedStart::new(order, credential_files),
             diagnostics,
             clock,

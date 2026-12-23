@@ -12,6 +12,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_models::{AccountFacts, CatalogFacts};
+use codepuppy_platform::{InstanceClaim, RunningInstance};
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{Env, single_instance, url_schemes};
 use feature_settings::SettingsSectionTab;
@@ -223,13 +224,14 @@ fn chosen_folder(path: &Path) -> Result<CanonicalDirectory, IdError> {
 /// Makes this process the only one of its data root, and says whether it is. When another one runs
 /// already, this launch's links and folder are with it by now. macOS does the same for a package by
 /// itself. Copies on data roots of their own run side by side.
-fn claim_data_root(options: &LaunchOptions) -> Result<bool, LaunchError> {
+pub fn claim_data_root(options: &LaunchOptions) -> Result<InstanceClaim, LaunchError> {
     // Every argument is read here, the ones of a later launch by `later_launch`. The window toolkit
     // would hand on the links among them a second time, so it is told that none is one. Links the
     // system opens in a running application do not come as arguments and are not affected.
     url_schemes(std::iter::empty::<&str>());
     let root = channel_layout(options.data_root.as_deref())?.root;
-    Ok(single_instance(&instance_id(root.as_path())))
+    let first = single_instance(&instance_id(root.as_path()));
+    Ok(if first { InstanceClaim::First(RunningInstance) } else { InstanceClaim::HandedOver })
 }
 
 /// The name under which the process of `data_root` is found. It names a socket, whose path is short.
@@ -408,10 +410,9 @@ pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchErro
 pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
     match options.mode {
         LaunchMode::Window => {
-            if !claim_data_root(options)? {
-                return Ok(());
-            }
+            let InstanceClaim::First(instance) = claim_data_root(options)? else { return Ok(()) };
             let host = production_host(options.data_root.as_deref(), options.workspace.as_deref())?;
+            host.answer_launches(instance);
             // A refused link changes nothing; the window still opens.
             hand_over_links(&host, &options.deep_links);
             host.open_window(Surface::Models).app(WINDOW_TITLE).run();

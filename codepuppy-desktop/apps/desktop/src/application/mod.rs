@@ -142,7 +142,7 @@ pub struct EpochPropagation {
     pub epoch: AccountEpoch,
     /// The epoch the models domain holds afterwards.
     pub models_epoch: AccountEpoch,
-    /// Wallet sessions of earlier epochs closed and their storage wiped.
+    /// Wallet sessions of earlier epochs closed, and their storage once the account lane has wiped it.
     pub wiped: EpochWipeReport,
     /// Egress tunnels of the previous fence that were revoked.
     pub revoked_tunnels: usize,
@@ -519,9 +519,23 @@ struct AccountScope {
     host: Option<AccountHost>,
     published_epoch: AccountEpoch,
     epoch_log: Vec<EpochPropagation>,
+    /// The epoch the stored sign-in was restored under. Any later one is of a sign-in of this run.
+    restored_epoch: Option<AccountEpoch>,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    wipe: EpochWipe,
     wallet_page: Option<Arc<dyn WalletPagePort>>,
     egress: Option<Arc<EngineEgress>>,
+}
+
+/// How far the wipe of what ended account epochs left on the disk is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EpochWipe {
+    /// Everything known of is wiped, or the account lane has it.
+    Settled,
+    /// The account lane is still to be asked.
+    Due,
+    /// Something could not be removed. The next account change and the end of the host try again.
+    Failed,
 }
 
 /// The server scope (`LifecycleScope::Server`): the engine generation and what reaches the engine.
@@ -835,7 +849,9 @@ impl DesktopHost {
             host: account_host,
             published_epoch: start_epoch,
             epoch_log: Vec::new(),
+            restored_epoch: None,
             web_surfaces,
+            wipe: EpochWipe::Settled,
             wallet_page,
             egress,
         };

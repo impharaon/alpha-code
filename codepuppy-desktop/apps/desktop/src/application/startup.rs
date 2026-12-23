@@ -457,13 +457,14 @@ impl DesktopHost {
         let end_terminals = || terminals.as_ref().map_or(0, |pty| pty.shutdown(deadline));
         end_terminals();
         core.finish_lanes(deadline);
+        let unwiped = core.finish_epoch_wipe(deadline);
         core.stop_lanes(deadline);
         // A lane may have opened one that was asked for before.
         let terminals = end_terminals();
         ShutdownReport {
             owned_children_remaining: engines.owned_children_remaining + terminals,
             // Asked again: what landed while another lane was waited for is confirmed too.
-            unconfirmed_work: core.finish_lanes(deadline),
+            unconfirmed_work: core.finish_lanes(deadline) + usize::from(unwiped),
             ..engines
         }
     }

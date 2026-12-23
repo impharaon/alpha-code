@@ -6,9 +6,15 @@
 //!
 //! What a signed-in account has in the cloud (membership, balance, tasks) and its wallet session are
 //! asked for on the cloud lane, so an answer that takes its time never holds up a sign-out.
+//!
+//! A new epoch ends the wallet session of the one before where it is published, in memory. What that
+//! session left on the disk is removed on the account lane, before the next change of the sign-in.
+
+use std::time::Instant;
 
 use codepuppy_account::AuthState;
 use codepuppy_contracts::entities::EnginePurpose;
+use codepuppy_platform::WalletOwner;
 use codepuppy_ui::Message;
 
 use super::background::HostApply;
@@ -25,7 +31,7 @@ enum AccountChange {
 
 /// What a change of the sign-in, or the restore of the stored one, came to.
 pub(super) enum AccountDone {
-    Restored { unreadable: Vec<LayoutKey>, pending_nonce: Option<String> },
+    Restored { unreadable: Vec<LayoutKey>, pending_nonce: Option<String>, epoch: AccountEpoch },
     Started { edition: AccountEditionChoice, nonce: String },
     Cancelled,
     SignedOut,
@@ -104,8 +110,8 @@ impl HostCore {
         let queued = self.queue_job(None, HostJob::Account, move || {
             let report = source.read_restored();
             let pending_nonce = report.restored.pending_sign_in.as_ref().map(|pending| pending.state_nonce.clone());
-            service.restore_signed_in(report.restored);
-            HostOutcome::Account(Ok(AccountDone::Restored { unreadable: report.unreadable, pending_nonce }))
+            let epoch = service.restore_signed_in(report.restored).epoch;
+            HostOutcome::Account(Ok(AccountDone::Restored { unreadable: report.unreadable, pending_nonce, epoch }))
         });
         if queued.is_err() {
             self.start.account_due(files);
@@ -127,9 +133,12 @@ impl HostCore {
                 account.pending_nonce = Some(nonce);
                 return Ok(None);
             }
-            Ok(AccountDone::Restored { unreadable, pending_nonce }) => {
+            Ok(AccountDone::Restored { unreadable, pending_nonce, epoch }) => {
                 account.unreadable = unreadable;
                 account.pending_nonce = pending_nonce;
+                self.account.restored_epoch = Some(epoch);
+                // Now it is known whose the wallet sessions of earlier runs are, if anybody's.
+                self.account.wipe = EpochWipe::Due;
                 None
             }
             Ok(AccountDone::SignedIn { stored }) => Some(LinkOutcome::SignedIn { stored }),
@@ -256,8 +265,9 @@ impl HostCore {
                 .account
                 .web_surfaces
                 .as_ref()
-                .map(|sink| sink.account_epoch_changed(snapshot.epoch))
+                .map(|sink| sink.account_epoch_changed(snapshot.epoch, self.wallet_owner(&snapshot)))
                 .unwrap_or_default();
+            self.account.wipe = EpochWipe::Due;
             let revoked_tunnels =
                 self.account.egress.as_ref().map_or(0, |egress| egress.account_changed(snapshot.epoch));
             self.account.published_epoch = snapshot.epoch;
@@ -293,12 +303,70 @@ impl HostCore {
                 preview_effects,
             });
         }
+        self.wipe_ended_epochs();
         self.sync_custom_credentials();
         if let Some(engine) = &self.server.engine {
             // A renewed credential reaches a turn that still runs.
             engine.refresh_models();
         }
         self.generation += 1;
+    }
+
+    /// Whose wallet the epoch of `snapshot` opens.
+    fn wallet_owner(&self, snapshot: &AccountSnapshot) -> WalletOwner {
+        match snapshot.account.clone() {
+            None => WalletOwner::Nobody,
+            Some(account) if self.account.restored_epoch == Some(snapshot.epoch) => WalletOwner::Restored(account),
+            Some(account) => WalletOwner::SignedIn(account),
+        }
+    }
+
+    /// Hands the wipe that is due to the account lane of a staged start, else does it here. A lane that
+    /// refuses it is asked again by the next poll and at the end of the host.
+    pub(super) fn wipe_ended_epochs(&mut self) {
+        if self.account.wipe != EpochWipe::Due {
+            return;
+        }
+        self.account.wipe = EpochWipe::Settled;
+        let Some(sink) = self.account.web_surfaces.clone() else { return };
+        let epoch = self.account.published_epoch;
+        if !self.start.is_staged() {
+            return self.epochs_wiped(epoch, sink.wipe_ended_epochs());
+        }
+        let interrupted = |core: &mut HostCore, _: &ReceiptTag| core.account.wipe = EpochWipe::Failed;
+        let queued = self.submit_lane_work_or(None, LaneName::Account, interrupted, move || -> HostApply {
+            let wiped = sink.wipe_ended_epochs();
+            Box::new(move |core, _, _| {
+                core.epochs_wiped(epoch, wiped);
+                None
+            })
+        });
+        if queued.is_err() {
+            self.account.wipe = EpochWipe::Due;
+        }
+    }
+
+    /// Notes with the change to `epoch` what the wipe that followed it removed.
+    fn epochs_wiped(&mut self, epoch: AccountEpoch, report: EpochWipeReport) {
+        if !report.failures.is_empty() && self.account.wipe == EpochWipe::Settled {
+            self.account.wipe = EpochWipe::Failed;
+        }
+        if let Some(change) = self.account.epoch_log.iter_mut().rfind(|change| change.epoch == epoch) {
+            change.wiped.wiped.extend(report.wiped);
+            change.wiped.failures.extend(report.failures);
+        }
+    }
+
+    /// Tries what is still to be wiped once more and waits for it until `deadline`: no session of an
+    /// ended epoch outlives the host. Returns whether something is left on the disk.
+    pub(super) fn finish_epoch_wipe(&mut self, deadline: Instant) -> bool {
+        if self.account.wipe == EpochWipe::Failed {
+            self.account.wipe = EpochWipe::Due;
+        }
+        self.wipe_ended_epochs();
+        let ended = self.accounts.finish_until(deadline).ended;
+        self.absorb_jobs(ended);
+        self.account.wipe != EpochWipe::Settled
     }
 
     /// A new engine generation started: requests, previews and tunnels of the earlier one can no

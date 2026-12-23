@@ -523,8 +523,9 @@ impl DesktopHost {
     pub fn poll_background(&self) -> bool {
         let mut core = self.core.borrow_mut();
         core.restore_after_frame();
-        // A fence advance the lane refused earlier is offered again first.
+        // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
         core.submit_due_fence();
+        core.wipe_ended_epochs();
         for window in core.windows.ids() {
             if core.windows.get(&window).is_some_and(|state| state.links_ready) {
                 core.open_waiting(window);

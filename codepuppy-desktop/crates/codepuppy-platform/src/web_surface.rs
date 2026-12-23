@@ -2,11 +2,16 @@
 //! web view library directly; they open one of four closed profiles here.
 //!
 //! [`ManagedWebSurfaceCarrier`] turns each profile into a fixed [`SurfacePolicy`] (partition,
-//! network reach, CSP, navigation scope), enforces it on every open and navigation, wipes
-//! wallet partitions when the account epoch changes, and is the single coordinator of native
+//! network reach, CSP, navigation scope), enforces it on every open and navigation, ends wallet
+//! sessions when the account epoch changes, and is the single coordinator of native
 //! placement: occluded surfaces are detached at once and restored with their focus when the
 //! region is visible again. The operating system web view sits behind
 //! [`NativeWebViewBackend`], which performs mechanics and decides nothing.
+//!
+//! A wallet session ends in two steps. [`ManagedWebSurfaceCarrier::begin_account_epoch`] ends it in
+//! memory, on the thread that draws: its views close and its partition is never opened again.
+//! [`ManagedWebSurfaceCarrier::wipe_ended_wallets`] removes it from the disk, on any other thread.
+//! Each session has a partition name of its own, so the next one never waits for that.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -17,7 +22,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::primitives::{EpochFence, Redacted, Sha256Digest};
 use codepuppy_preview::{NativeTarget, NativeView};
 
-use crate::crypto::{constant_time_eq, decode_hex, encode_hex};
+use crate::crypto::{OsSecretSource, constant_time_eq, decode_hex, encode_hex, mint_token, sha256};
 use crate::proxy::{EgressHost, parse_authority, parse_host};
 
 mod partitioned;
@@ -116,8 +121,12 @@ pub const CAPTURE_SCALE_PERCENT: std::ops::RangeInclusive<u16> = 50..=400;
 /// Longest offscreen capture timeout.
 pub const MAX_CAPTURE_TIMEOUT_MS: u32 = 60_000;
 
+/// What the name of every wallet partition begins with, those of earlier builds included.
+const WALLET: &str = "wallet-";
 /// Name of a wallet partition before its account epoch.
 const WALLET_PARTITION: &str = "wallet-epoch-";
+/// Hex digits that name a session, and as many that name its owner.
+const SESSION_DIGITS: usize = 32;
 
 /// Scheme, host and port of a URL, when it has an authority.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -488,10 +497,18 @@ fn wallet_partition(epoch: AccountEpoch) -> PartitionSpec {
     PartitionSpec { name: format!("{WALLET_PARTITION}{}", epoch.get()), persistent: true }
 }
 
-/// Whether `partition` is the wallet storage of some account epoch.
+/// Whether `partition` is wallet storage, of whichever account, run or build.
 fn is_wallet_partition(partition: &PartitionSpec) -> bool {
-    let epoch = partition.name.strip_prefix(WALLET_PARTITION).and_then(|epoch| epoch.parse().ok());
-    epoch.is_some_and(|epoch| wallet_partition(AccountEpoch::new(epoch)) == *partition)
+    partition.persistent && partition.name.starts_with(WALLET)
+}
+
+/// The partition named `name` without the owner and session in it, for a report.
+fn epoch_partition(name: &str) -> PartitionSpec {
+    let epoch = name.strip_prefix(WALLET_PARTITION).and_then(|rest| rest.split('-').next()?.parse().ok());
+    epoch.map_or_else(
+        || PartitionSpec { name: name.to_owned(), persistent: true },
+        |epoch| wallet_partition(AccountEpoch::new(epoch)),
+    )
 }
 
 /// A rectangle in device-independent window coordinates.
@@ -515,7 +532,8 @@ pub enum SurfacePlacement {
 pub struct BackendFailure;
 
 /// Operating system web view mechanics. Implementations apply the policy they are handed and
-/// must not call back into the carrier.
+/// must not call back into the carrier. While a partition is wiped or the stored ones are listed,
+/// which waits for the disk, every other call is answered.
 pub trait NativeWebViewBackend: Send + Sync {
     fn create(&self, handle: WebSurfaceHandle, policy: &SurfacePolicy) -> Result<(), BackendFailure>;
     fn load(&self, handle: WebSurfaceHandle, url: &str) -> Result<(), BackendFailure>;
@@ -530,8 +548,8 @@ pub trait NativeWebViewBackend: Send + Sync {
 }
 
 /// Outcome of an account epoch change: every wallet surface of an earlier epoch is closed and
-/// its partition wiped, whichever run left it. Failed wipes stay pending and are retried on the next
-/// change.
+/// its partition wiped, whichever run left it. A wiped partition is named by its epoch. Failed wipes
+/// stay pending and are retried on the next change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EpochWipeReport {
     pub closed: Vec<WebSurfaceHandle>,
@@ -545,16 +563,31 @@ pub struct EpochWipeReport {
 pub enum WalletOwner {
     /// Nobody is signed in, or nobody says who is.
     Nobody,
-    /// This account signed in during this run.
+    /// This account signed in during this run. Its wallet starts with nothing.
     SignedIn(AccountId),
-    /// The stored sign-in of this very account was restored under the epoch.
+    /// The stored sign-in of this very account was restored under the epoch. Its wallet goes on with
+    /// the session it left under the same epoch.
     Restored(AccountId),
+}
+
+impl WalletOwner {
+    /// What the partitions of this owner under `epoch` begin with. Without an account nobody can take
+    /// them up later. The name says which account it is only to who knows the account already.
+    fn partition_prefix(&self, epoch: AccountEpoch) -> String {
+        let partition = wallet_partition(epoch).name;
+        match self {
+            Self::Nobody => format!("{partition}-"),
+            Self::SignedIn(account) | Self::Restored(account) => {
+                let digest = sha256(format!("codepuppy wallet owner\n{}", account.as_str()).as_bytes()).to_hex();
+                format!("{partition}-{}-", digest.get(..SESSION_DIGITS).unwrap_or(&digest))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct SurfaceEntry {
     policy: SurfacePolicy,
-    epoch: AccountEpoch,
     view: Option<McpAppViewId>,
     bounds: Option<SurfaceBounds>,
     placement: SurfacePlacement,
@@ -568,7 +601,25 @@ struct CarrierState {
     occlusion: OcclusionState,
     focused: Option<WebSurfaceHandle>,
     surfaces: BTreeMap<WebSurfaceHandle, SurfaceEntry>,
-    wallet_partitions: BTreeMap<AccountEpoch, PartitionSpec>,
+    /// Who the epoch belongs to.
+    owner: WalletOwner,
+    /// The wallet partition of the epoch, once its wallet was opened.
+    wallet: Option<PartitionSpec>,
+    /// Wallet partitions of ended sessions that are not wiped yet. None is ever opened again.
+    ended: BTreeSet<PartitionSpec>,
+}
+
+impl CarrierState {
+    /// The partition the restored account left under this epoch, among the `stored` ones. Of several
+    /// nobody can say which is the last, so there is none then.
+    fn left_by_owner(&self, stored: &[PartitionSpec]) -> Option<PartitionSpec> {
+        let WalletOwner::Restored(_) = self.owner else { return None };
+        let prefix = self.owner.partition_prefix(self.epoch);
+        let mut left = stored.iter().filter(|partition| {
+            is_wallet_partition(partition) && partition.name.starts_with(&prefix) && !self.ended.contains(partition)
+        });
+        left.next().filter(|_| left.next().is_none()).cloned()
+    }
 }
 
 /// Policy-enforcing carrier over a native web view backend.
@@ -606,7 +657,9 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
                 occlusion: OcclusionState::Visible,
                 focused: None,
                 surfaces: BTreeMap::new(),
-                wallet_partitions: BTreeMap::new(),
+                owner: WalletOwner::Nobody,
+                wallet: None,
+                ended: BTreeSet::new(),
             }),
         }
     }
@@ -638,11 +691,15 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
             }
         }
         let handle = WebSurfaceHandle(state.next_handle.saturating_add(1));
-        let policy = policy_for(spec, epoch, handle, self.wallet_origin.as_ref())?;
-        self.backend.create(handle, &policy).map_err(|_| WebSurfaceError::Backend(BackendOperation::Create))?;
+        let mut policy = policy_for(spec, epoch, handle, self.wallet_origin.as_ref())?;
+        let refused = |_: BackendFailure| WebSurfaceError::Backend(BackendOperation::Create);
+        if policy.partition.persistent {
+            policy.partition = self.wallet_session(&state).map_err(refused)?;
+        }
+        self.backend.create(handle, &policy).map_err(refused)?;
         state.next_handle = handle.0;
         if policy.partition.persistent {
-            state.wallet_partitions.insert(epoch, policy.partition.clone());
+            state.wallet = Some(policy.partition.clone());
         }
         let view = match spec {
             SurfaceSpec::McpAppSandbox(binding) => Some(binding.view.clone()),
@@ -652,7 +709,6 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
             handle,
             SurfaceEntry {
                 policy,
-                epoch,
                 view,
                 bounds: None,
                 placement: SurfacePlacement::Detached,
@@ -672,23 +728,42 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         self.backend.load(handle, url).map_err(|_| WebSurfaceError::Backend(BackendOperation::Load))
     }
 
-    /// Removes what ended wallet sessions left on the disk.
-    pub fn wipe_ended_wallets(&self) -> EpochWipeReport {
-        EpochWipeReport::default()
+    /// The partition the wallet of the current epoch is opened in: the one it has, the one its
+    /// restored account left, or one with a name no session ever had.
+    fn wallet_session(&self, state: &CarrierState) -> Result<PartitionSpec, BackendFailure> {
+        if let Some(open) = &state.wallet {
+            return Ok(open.clone());
+        }
+        if matches!(state.owner, WalletOwner::Restored(_))
+            && let Some(left) = self.backend.stored_partitions().ok().and_then(|stored| state.left_by_owner(&stored))
+        {
+            return Ok(left);
+        }
+        let token = mint_token(&OsSecretSource).map_err(|_| BackendFailure)?;
+        let session = token.expose_secret().get(..SESSION_DIGITS).ok_or(BackendFailure)?;
+        Ok(PartitionSpec { name: format!("{}{session}", state.owner.partition_prefix(state.epoch)), persistent: true })
     }
 
-    /// Closes the wallet surfaces of every earlier epoch and wipes their partitions now.
-    pub fn begin_account_epoch(&self, epoch: AccountEpoch, _owner: WalletOwner) -> EpochWipeReport {
+    /// Begins `epoch`, which belongs to `owner`: ends the wallet session of the epoch before it. Its
+    /// views are closed and nothing opens its partition again. Uses no disk, so the thread that draws
+    /// may call it; [`Self::wipe_ended_wallets`] removes what is there.
+    pub fn begin_account_epoch(&self, epoch: AccountEpoch, owner: WalletOwner) -> EpochWipeReport {
         let mut state = self.lock();
-        state.epoch = epoch;
         let mut report = EpochWipeReport::default();
-        let stale: Vec<WebSurfaceHandle> = state
+        if (epoch, &owner) == (state.epoch, &state.owner) {
+            return report;
+        }
+        state.epoch = epoch;
+        state.owner = owner;
+        let ended = state.wallet.take();
+        state.ended.extend(ended);
+        let wallets: Vec<WebSurfaceHandle> = state
             .surfaces
             .iter()
-            .filter(|(_, entry)| entry.policy.profile == WebSurfaceProfile::WalletSession && entry.epoch != epoch)
+            .filter(|(_, entry)| entry.policy.profile == WebSurfaceProfile::WalletSession)
             .map(|(handle, _)| *handle)
             .collect();
-        for handle in stale {
+        for handle in wallets {
             state.surfaces.remove(&handle);
             if state.focused == Some(handle) {
                 state.focused = None;
@@ -698,18 +773,30 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
             }
             report.closed.push(handle);
         }
-        // Epochs start over once nobody is signed in, so a session an earlier run left behind would be
-        // the next account's: what the disk holds counts, not only what this run opened.
-        let mut earlier: BTreeSet<PartitionSpec> = state.wallet_partitions.values().cloned().collect();
-        match self.backend.stored_partitions() {
-            Ok(stored) => earlier.extend(stored.into_iter().filter(is_wallet_partition)),
-            Err(BackendFailure) => report.failures.push(BackendOperation::WipePartition),
-        }
-        earlier.remove(&wallet_partition(epoch));
-        for partition in earlier {
+        report
+    }
+
+    /// Removes the storage of every ended wallet session from the disk, whichever run left it: all but
+    /// what the current epoch has open, or its restored account may still open. What cannot be removed
+    /// is tried again by the next call. Waits for the disk, so never from a frame; what else the
+    /// carrier is asked meanwhile does not wait for it.
+    pub fn wipe_ended_wallets(&self) -> EpochWipeReport {
+        let mut report = EpochWipeReport::default();
+        let stored = self.backend.stored_partitions().unwrap_or_else(|BackendFailure| {
+            report.failures.push(BackendOperation::WipePartition);
+            Vec::new()
+        });
+        let ended = {
+            let mut state = self.lock();
+            let kept = state.wallet.clone().or_else(|| state.left_by_owner(&stored));
+            let left = stored.into_iter().filter(|found| is_wallet_partition(found) && Some(found) != kept.as_ref());
+            state.ended.extend(left);
+            state.ended.clone()
+        };
+        for partition in ended {
             if self.backend.wipe_partition(&partition).is_ok() {
-                state.wallet_partitions.retain(|_, held| *held != partition);
-                report.wiped.push(partition);
+                self.lock().ended.remove(&partition);
+                report.wiped.push(epoch_partition(&partition.name));
             } else {
                 report.failures.push(BackendOperation::WipePartition);
             }
@@ -1062,10 +1149,6 @@ mod tests {
         assert_eq!(unconfigured.open(&request), Err(WebSurfaceError::NoWalletOrigin));
     }
 
-    fn epoch_partition(epoch: u64) -> PartitionSpec {
-        PartitionSpec { name: format!("wallet-epoch-{epoch}"), persistent: true }
-    }
-
     #[test]
     fn an_account_epoch_switch_closes_every_earlier_wallet_at_once_and_wipes_it_afterwards() {
         let carrier = carrier();
@@ -1092,7 +1175,10 @@ mod tests {
         carrier.backend().take();
 
         let report = carrier.wipe_ended_wallets();
-        assert_eq!(report, EpochWipeReport { wiped: vec![epoch_partition(1)], ..EpochWipeReport::default() });
+        assert_eq!(
+            report,
+            EpochWipeReport { wiped: vec![wallet_partition(AccountEpoch::new(1))], ..EpochWipeReport::default() }
+        );
         assert_eq!(carrier.backend().take(), [Call::Wipe(storage.name)], "what is open now stays");
         assert_eq!(carrier.wipe_ended_wallets(), EpochWipeReport::default(), "it is wiped once");
     }
@@ -1109,7 +1195,7 @@ mod tests {
         *carrier.backend().fail_wipe.lock().unwrap() = false;
         carrier.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
         let retry = carrier.wipe_ended_wallets();
-        assert_eq!((retry.wiped, retry.failures), (vec![epoch_partition(1)], Vec::new()));
+        assert_eq!((retry.wiped, retry.failures), (vec![wallet_partition(AccountEpoch::new(1))], Vec::new()));
     }
 
     #[test]

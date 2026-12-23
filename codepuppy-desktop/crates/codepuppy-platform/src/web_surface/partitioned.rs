@@ -2,8 +2,8 @@
 //! the surface policy enforced a second time, and the documents of the two registered schemes.
 //!
 //! What it does itself, on every target and without `unsafe`:
-//! - a wallet session owns `<Partitions>/wallet-epoch-<N>`, readable by its owner only, and a wipe
-//!   removes that directory from the disk; every other profile leaves nothing there;
+//! - a wallet session owns the directory of its partition below `Partitions/`, readable by its owner
+//!   only, and a wipe removes that directory from the disk; every other profile leaves nothing there;
 //! - a load is answered from the bytes registered for it, with the response headers its policy
 //!   demands, and is refused outside the policy's scope whatever the caller checked before;
 //! - each on-screen surface has a [`NativeSlotToken`] and its placement, and an offscreen capture has
@@ -16,7 +16,7 @@
 //! admitted address and not a drawn page, and a [`CaptureFrame`] is a layout without pixels. No
 //! browser process is started in its place.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{fmt, fs, io};
@@ -101,6 +101,8 @@ pub struct WebSurfaceState {
 struct Open {
     slots: u64,
     surfaces: BTreeMap<WebSurfaceHandle, WebSurfaceState>,
+    /// The partitions being removed from the disk now: no surface may open one.
+    wiping: BTreeSet<String>,
 }
 
 /// Hears of every use of the disk, on the thread that is about to make it.
@@ -286,7 +288,8 @@ fn is_origin_root(url: &str) -> bool {
 impl NativeWebViewBackend for PlatformWebSurfaceBackend {
     fn create(&self, handle: WebSurfaceHandle, policy: &SurfacePolicy) -> Result<(), BackendFailure> {
         let mut open = self.open();
-        if open.surfaces.contains_key(&handle) || !is_closed_profile(policy) {
+        let taken = open.surfaces.contains_key(&handle) || open.wiping.contains(&policy.partition.name);
+        if taken || !is_closed_profile(policy) {
             return Err(BackendFailure);
         }
         let storage = if policy.partition.persistent {
@@ -358,12 +361,21 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
     }
 
     fn wipe_partition(&self, partition: &PartitionSpec) -> Result<(), BackendFailure> {
-        let open = self.open();
-        // Storage a surface still writes to would be back after the wipe.
-        if open.surfaces.values().any(|state| state.policy.partition.name == partition.name) {
-            return Err(BackendFailure);
+        if !partition.persistent {
+            return Ok(());
         }
-        if partition.persistent { self.remove_storage(&partition.name).map_err(|_| BackendFailure) } else { Ok(()) }
+        {
+            let mut open = self.open();
+            // Storage a surface still writes to would be back after the wipe.
+            let used = open.surfaces.values().any(|state| state.policy.partition.name == partition.name);
+            if used || !open.wiping.insert(partition.name.clone()) {
+                return Err(BackendFailure);
+            }
+        }
+        // The disk may take its time: no other surface waits for it.
+        let removed = self.remove_storage(&partition.name);
+        self.open().wiping.remove(&partition.name);
+        removed.map_err(|_| BackendFailure)
     }
 
     fn stored_partitions(&self) -> Result<Vec<PartitionSpec>, BackendFailure> {

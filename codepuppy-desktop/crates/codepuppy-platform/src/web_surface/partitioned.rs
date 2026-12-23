@@ -4,6 +4,9 @@
 //! What it does itself, on every target and without `unsafe`:
 //! - a wallet session owns the directory of its partition below `Partitions/`, readable by its owner
 //!   only, and a wipe removes that directory from the disk; every other profile leaves nothing there;
+//! - the cookie a wallet is signed in with is kept in that directory, sealed with a key that only this
+//!   process has: other processes of the same user, those the engine starts included, can read files
+//!   below the data root, and learn nothing from this one;
 //! - a load is answered from the bytes registered for it, with the response headers its policy
 //!   demands, and is refused outside the policy's scope whatever the caller checked before;
 //! - each on-screen surface has a [`NativeSlotToken`] and its placement, and an offscreen capture has
@@ -12,27 +15,34 @@
 //! What it does not do: it draws no page. The operating system's web view (`WKWebView`, `WebView2`)
 //! is a child of the native container the shell reserves for a slot, and creating one needs the
 //! system's own foreign interface, which this `#![forbid(unsafe_code)]` crate cannot call. That
-//! adapter attaches to the slot and reads [`WebSurfaceState`]. Until it exists a wallet page is an
+//! adapter attaches to the slot, reads [`WebSurfaceState`] and gives its cookie store what
+//! [`PlatformWebSurfaceBackend::session_cookie`] answers. Until it exists a wallet page is an
 //! admitted address and not a drawn page, and a [`CaptureFrame`] is a layout without pixels. No
 //! browser process is started in its place.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{fmt, fs, io};
 
+use codepuppy_account::{CredentialSealer, SealError};
 use codepuppy_contracts::entities::WebSurfaceProfile;
-use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
 
 use super::{
     BackendFailure, HTML_PREVIEW_CSP, MCP_APP_SCHEME, NativeWebViewBackend, NavigationScope, NetworkAccess,
-    OffscreenCaptureSpec, PartitionSpec, SurfacePlacement, SurfacePolicy, WebSurfaceHandle, preview_document_digest,
+    OffscreenCaptureSpec, PartitionSpec, SessionCookie, SurfacePlacement, SurfacePolicy, WebOrigin, WebSurfaceHandle,
+    preview_document_digest,
 };
-use crate::crypto::sha256;
-use crate::hardening::{restrict_directory_to_owner, sync_directory};
+use crate::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, PlatformCredentialSealer};
+use crate::crypto::{OsSecretSource, sha256};
+use crate::hardening::{restrict_directory_to_owner, restrict_file_to_owner, sync_directory};
 
 /// Longest partition directory name.
 const MAX_PARTITION_NAME: usize = 128;
+/// The file of a wallet partition with its sealed session cookie.
+const SESSION_FILE: &str = "session";
 
 /// The verified documents a preview may show, by the digest of their bytes.
 pub trait PreviewDocumentSource: Send + Sync {
@@ -120,6 +130,9 @@ pub struct PlatformWebSurfaceBackend {
     partitions: PathBuf,
     disk: Mutex<Option<DiskWatch>>,
     documents: Mutex<Option<Arc<dyn PreviewDocumentSource>>>,
+    /// Its key was made in this process and is written nowhere. What an earlier run sealed stays sealed:
+    /// its wallet is signed in anew.
+    sealer: Option<PlatformCredentialSealer>,
     open: Mutex<Open>,
 }
 
@@ -136,7 +149,10 @@ impl PlatformWebSurfaceBackend {
     /// A backend that keeps persistent partitions below `partitions`. Nothing is created or read
     /// before a surface is opened.
     pub fn new(partitions: PathBuf) -> Self {
-        Self { partitions, disk: Mutex::default(), documents: Mutex::default(), open: Mutex::default() }
+        let label = KeyStoreLabel::new("com.tide.codepuppy.desktop.wallet", "session").ok();
+        let keys = Arc::new(InMemoryMasterKeyStore::new());
+        let sealer = label.map(|label| PlatformCredentialSealer::new(keys, label, Arc::new(OsSecretSource)));
+        Self { partitions, disk: Mutex::default(), documents: Mutex::default(), sealer, open: Mutex::default() }
     }
 
     /// Has `watch` called before every use of the disk, on the thread that makes it.
@@ -174,6 +190,26 @@ impl PlatformWebSurfaceBackend {
             }
         }
         Some(state)
+    }
+
+    /// The cookie the open wallet `handle` is signed in with, for the web view that shows it and for no
+    /// page; `None` without one, for a surface of another profile and once it closed. Reads a file.
+    pub fn session_cookie(&self, handle: WebSurfaceHandle) -> Option<SessionCookie> {
+        let state = self.surface(handle)?;
+        self.note_disk();
+        let sealed = fs::read(state.storage?.join(SESSION_FILE)).ok()?;
+        let opened = Redacted::new(String::from_utf8(self.sealer.as_ref()?.open(&sealed).ok()?).ok()?);
+        let mut parts = opened.expose_secret().splitn(3, '\n');
+        let origin = WebOrigin::parse(parts.next()?).ok()?;
+        let expires_at = UtcTimestamp::from_epoch_millis(parts.next()?.parse().ok()?);
+        let cookie = SessionCookie::new(origin, Redacted::new(parts.next()?.to_owned()), expires_at).ok()?;
+        is_pinned_to(&state.policy, cookie.origin()).then_some(cookie)
+    }
+
+    fn sealed(&self, cookie: &SessionCookie) -> Result<Vec<u8>, SealError> {
+        let SessionCookie { origin, value, expires_at } = cookie;
+        let text = format!("{}\n{}\n{}", origin.serialize(), expires_at.epoch_millis(), value.expose_secret());
+        self.sealer.as_ref().ok_or(SealError::Unavailable)?.seal(text.as_bytes())
     }
 
     fn open(&self) -> MutexGuard<'_, Open> {
@@ -249,6 +285,22 @@ fn own_directory(path: &Path) -> io::Result<()> {
         return Err(io::Error::from(io::ErrorKind::NotADirectory));
     }
     restrict_directory_to_owner(path)
+}
+
+/// Puts `bytes` in the file at `path`, which only its owner can read. A link in its place is not followed.
+fn own_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if existing(path)?.is_some() {
+        fs::remove_file(path)?;
+    }
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    restrict_file_to_owner(path)?;
+    file.write_all(bytes)
+}
+
+/// Whether `policy` is the wallet's and its web view may go to `origin` and nowhere else.
+fn is_pinned_to(policy: &SurfacePolicy, origin: &WebOrigin) -> bool {
+    policy.profile == WebSurfaceProfile::WalletSession
+        && matches!(&policy.navigation, NavigationScope::Origin(pinned) if pinned == origin)
 }
 
 /// Whether `policy` is one of the four closed profiles. The carrier builds only those; the backend
@@ -402,6 +454,14 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
         let removed = self.remove_storage(&partition.name);
         self.open().wiping.remove(&partition.name);
         removed.map_err(|_| BackendFailure)
+    }
+
+    fn store_cookie(&self, handle: WebSurfaceHandle, cookie: &SessionCookie) -> Result<(), BackendFailure> {
+        let state = self.surface(handle).filter(|state| is_pinned_to(&state.policy, cookie.origin()));
+        let storage = state.and_then(|state| state.storage).ok_or(BackendFailure)?;
+        let sealed = self.sealed(cookie).map_err(|_| BackendFailure)?;
+        self.note_disk();
+        own_file(&storage.join(SESSION_FILE), &sealed).map_err(|_| BackendFailure)
     }
 
     fn stored_partitions(&self) -> Result<Vec<PartitionSpec>, BackendFailure> {

@@ -162,6 +162,8 @@ pub struct ViewProps {
     pub state: AccountViewState,
     /// Cloud tasks of the signed-in account, newest first.
     pub cloud_runs: Vec<CloudRunSummary>,
+    /// The address of the wallet that is open and signed in for this account.
+    pub wallet: Option<String>,
     /// The region the next sign-in uses.
     pub edition: AccountEditionChoice,
     /// Manual service endpoints are in effect.
@@ -343,6 +345,19 @@ fn signed_in(
     nodes
 }
 
+/// The open wallet. No view of this build draws its page, so this says so, and where the account's
+/// wallet is.
+fn open_wallet(address: &str) -> Node {
+    Node::Section {
+        key: "account/wallet-session",
+        title_message: Message::AccountWalletOpen.key(),
+        children: vec![
+            Node::Notice { key: "account/wallet-not-drawn", message: Message::AccountWalletUnavailable.key() },
+            Node::Text { key: "account/wallet-address", text: address.to_owned() },
+        ],
+    }
+}
+
 pub fn view(props: &ViewProps) -> Node {
     let mut children = vec![Node::Heading { key: "account/title", message: Message::AccountTitle.key() }];
     children.extend(match &props.state {
@@ -368,6 +383,7 @@ pub fn view(props: &ViewProps) -> Node {
         ),
     });
     if matches!(props.state, AccountViewState::SignedIn { .. }) {
+        children.extend(props.wallet.as_deref().map(open_wallet));
         children.push(cloud_tasks(&props.cloud_runs));
     }
     children.push(endpoints_status(props.manual_endpoints));

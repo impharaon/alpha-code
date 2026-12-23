@@ -38,8 +38,7 @@ use codepuppy_account::PlatformPurposeScope;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec};
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 use codepuppy_contracts::entities::{
-    AccountEpoch, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId,
-    PreviewResourceRef,
+    AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId, PreviewResourceRef,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, SelectedInvalidReason, SendBlockReason};
@@ -56,7 +55,7 @@ use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{StartContext, StartFailure, StopReport};
-use codepuppy_desktop::{AccountEpochSink, DesktopHost, Surface, WindowShell};
+use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{
     CloudCallReply, CloudCallTool, HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError,
     HostCodeRequestId,
@@ -64,17 +63,13 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_engine::{HostReply, ManagedLimits, ManagedNodeRuntime, ProjectionOutcome, SidecarInbound};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
-use codepuppy_platform::{
-    ManagedWebSurfaceCarrier, PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor,
-    SurfaceSpec, WebOrigin,
-};
+use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_conversation::COMPOSER;
-use fixtures::NullWebViews;
 use packages::{PLUGIN_ENTRY, host_code, install, pid};
 use production::account_of;
 use serde_json::{Value, json};
@@ -93,12 +88,8 @@ fn window(host: &DesktopHost, surface: Surface) -> Runtime<WindowShell> {
 #[test]
 fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     let world = World::new("g8-account");
-    let mut composed = world.compose();
-    // This build has no native web view: its place is taken by one that does what it is told, so the
-    // host's own part, wiping the wallet of the account that left, has something to wipe.
-    let wallets = WebOrigin::parse("https://wallet.example.test").ok();
-    let carrier = Arc::new(ManagedWebSurfaceCarrier::new(NullWebViews, wallets, AccountEpoch::new(1)));
-    composed.environment.web_surfaces = Some(carrier.clone() as Arc<dyn AccountEpochSink>);
+    let composed = world.compose();
+    let partitions = composed.composition.layout.path(LayoutKey::Partitions).to_path_buf();
     let egress = composed.environment.egress.clone().unwrap();
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Account);
@@ -114,10 +105,16 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     assert!(offered.iter().any(|model| model.key.model_id.as_str() == "deepseek-v4-flash"), "{offered:?}");
     assert_eq!(world.platform.askers("GET /v1/models"), ["acct_a"]);
 
-    // The wallet opens in the browser, for a session the website itself vouched for.
+    // The wallet opens with a session the website itself vouched for, in a partition of this account.
+    // The browser, which may be signed in as somebody else, is not asked for anything.
+    let kept = || std::fs::read_dir(&partitions).into_iter().flatten().count();
+    let pages = world.browser.opened();
+    assert_eq!((kept(), text_of(&rt, "account/wallet-address")), (0, None));
     press(&mut rt, "account/wallet");
     assert_eq!(world.platform.count("POST /api/auth/desktop-session"), 1);
-    assert_eq!(world.browser.opened().pop().unwrap(), format!("{}/wallet", world.platform.url));
+    assert_eq!(world.browser.opened(), pages, "no page but the one of the sign-in");
+    assert_eq!(text_of(&rt, "account/wallet-address"), Some(format!("{}/wallet", world.platform.url)));
+    assert_eq!(kept(), 1);
 
     // The user's dispatch and three tools of an engine are refused at the same moment. One renewal
     // serves them all, and each is sent again.
@@ -153,8 +150,7 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     assert_eq!(world.platform.state().dispatched.len(), 1, "a refused dispatch had no effect");
     assert_eq!(host.account_snapshot().unwrap().epoch, epoch_a, "a renewal is not another account");
 
-    // Account a has a wallet page, a tunnel of its engine and a dispatch under way.
-    let wallet = carrier.open_surface(&SurfaceSpec::WalletSession, epoch_a).unwrap();
+    // Account a has its wallet, a tunnel of its engine and a dispatch under way.
     let generation = egress.proxy(EnginePurpose::Interactive).current_fence().engine_generation;
     let (purpose, cancel) = (EnginePurpose::Interactive, CancelFlag::default());
     let start = EngineStart { purpose, account_epoch: epoch_a, generation, cancel };
@@ -181,9 +177,10 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     let change = host.epoch_log().last().cloned().unwrap();
     assert!(change.epoch > epoch_a, "{change:?}");
     assert_eq!(change.models_epoch, change.epoch);
-    assert_eq!(change.wiped.closed, [wallet]);
+    assert_eq!(change.wiped.closed.len(), 1, "the wallet of account a is closed: {change:?}");
     assert_eq!(change.wiped.wiped.len(), 1, "the wallet's partition is gone: {change:?}");
     assert_eq!(change.wiped.failures, []);
+    assert_eq!((kept(), text_of(&rt, "account/wallet-address")), (0, None), "account b has opened none");
     assert_eq!(change.revoked_tunnels, 1);
     assert_eq!(change.frozen_cloud_runs, 2, "the task it had and the one it asked for");
     assert!(!carries(&mut tunnel), "the tunnel of account a is closed");

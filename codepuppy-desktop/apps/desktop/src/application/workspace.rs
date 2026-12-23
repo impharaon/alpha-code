@@ -21,10 +21,12 @@ use codepuppy_platform::{
     ContainmentError, NativeWebViewBackend, PreviewDocumentSource, PtyError, PtySessionHandle, PtySize,
     WebSurfaceError, resolve_contained_file, sync_directory,
 };
+use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::{WriteHardening, write_durable};
 use codepuppy_ui::Message;
 use codepuppy_workspace::{
-    CommandOutcome, DomainError, DraftKey, FileDraft, FolderChange, IdentityError, SaveState, TypedLine, WindowWork,
+    CommandOutcome, DomainError, DraftKey, FileDraft, FolderChange, IdentityError, ParkedPage, SaveState, TypedLine,
+    WindowWork,
 };
 use feature_workspace::{ChangeAction, WorkspaceTab};
 
@@ -36,8 +38,6 @@ use crate::windows::WorkspaceWindow;
 const TERMINAL_SIZE: PtySize = PtySize { columns: 120, rows: 30 };
 /// How long what runs in a terminal may take to end once the host gives the terminal back itself.
 const TERMINAL_GRACE: Duration = Duration::from_secs(2);
-/// The largest file the page edits. It is held in memory whole, once as it is and once as it is typed.
-const EDITED_BYTES: u64 = 4 * 1024 * 1024;
 /// How often the last folder is stored again when another change of the application state came first.
 const STORE_ATTEMPTS: usize = 3;
 
@@ -126,12 +126,17 @@ fn is_protected(root: &CanonicalDirectory, path: &str, roots: &ProtectedRoots) -
         || below.is_ok_and(|below| roots.closes(&below))
 }
 
+/// The bytes of the file of `key` as it is now, however many: an edit needs all of them.
+fn read_whole(key: &DraftKey) -> Result<Vec<u8>, PreviewReadError> {
+    read_pinned_file(&key.directory, &key.path, u64::MAX)
+}
+
 /// What the file of `key` holds now, for an edit. Off the frame only.
 fn read_draft(key: &DraftKey, roots: &ProtectedRoots) -> Result<FileDraft, HostError> {
     if is_protected(&key.directory, &key.path, roots) {
         return Err(PROTECTED);
     }
-    let bytes = read_pinned_file(&key.directory, &key.path, EDITED_BYTES).map_err(|_| NOT_DONE)?;
+    let bytes = read_whole(key).map_err(|_| NOT_DONE)?;
     FileDraft::open(bytes).ok_or(NOT_DONE)
 }
 
@@ -155,20 +160,19 @@ fn write_file(key: &DraftKey, base: &[u8], bytes: &[u8], roots: &ProtectedRoots)
     if is_protected(&key.directory, &key.path, roots) {
         return Err(PROTECTED);
     }
-    let holds = || read_pinned_file(&key.directory, &key.path, EDITED_BYTES);
     let root = Path::new(key.directory.as_str());
     let file = resolve_contained_file(root, Path::new(&key.path)).map_err(|_| NOT_SAVED)?;
     let real = file.file.strip_prefix(&file.root).ok().and_then(Path::to_str).ok_or(NOT_SAVED)?;
     if is_protected(&key.directory, real, roots) {
         return Err(PROTECTED);
     }
-    if bytes.len() as u64 > EDITED_BYTES || holds().map_err(|_| NOT_SAVED)? != base {
+    if read_whole(key).map_err(|_| NOT_SAVED)? != base {
         return Err(NOT_SAVED);
     }
     // `OwnerOnly` hands the new file over before anything is in it; it then gets what the old one had.
     let written = write_durable(&file.file, bytes, Confidentiality::OwnerOnly, &InPlaceOf(&file.file));
     // Nobody could confirm that it survives a power cut, but it is there.
-    written.or_else(|_| if holds().is_ok_and(|now| now == bytes) { Ok(()) } else { Err(NOT_SAVED) })
+    written.or_else(|_| if read_whole(key).is_ok_and(|now| now == bytes) { Ok(()) } else { Err(NOT_SAVED) })
 }
 
 /// Writes one thing down for the next start. The lanes write to the same document, so one that was
@@ -244,8 +248,9 @@ impl HostCore {
         self.submit_lane_work(None, LaneName::Folder, find).ok();
     }
 
-    /// Lets the windows the last folder was looked up for into it. One that closed, or is in another
-    /// folder meanwhile, leaves it again; one that still waits for another goes on to that from it.
+    /// Lets the windows the last folder was looked up for into it. One that closed leaves it again, one
+    /// that is in another folder meanwhile stays there; one that still waits for another goes on to that
+    /// from it.
     fn last_folder_found(&mut self, found: Vec<(WindowId, (WorkspaceId, CanonicalDirectory))>) {
         self.sync_roots();
         for (window, (workspace, directory)) in found {
@@ -259,11 +264,8 @@ impl HostCore {
                     self.enter_chat(window, workspace, directory, None);
                 }
                 Some(chat) if chat.workspace != workspace && state.opening.is_empty() => {
-                    let left = self.workspace.service.handle(WorkspaceCommand::Detach { workspace, window });
-                    if let Ok(outcome) = left {
-                        self.forget_released(&outcome);
-                    }
-                    self.sync_roots();
+                    let stays = chat.workspace.clone();
+                    self.show_only(window, stays);
                 }
                 Some(_) => {}
             }
@@ -594,10 +596,20 @@ impl HostCore {
         Ok(Some((feature_workspace::ViewProps { typed, ..drawn.props.clone() }, stays)))
     }
 
+    /// Of the workspaces `window` is attached to it shows `workspace` now. The terminals it has in the
+    /// others go on running.
+    fn show_only(&mut self, window: WindowId, workspace: WorkspaceId) {
+        // Showing a workspace the window is attached to cannot fail.
+        if let Ok(outcome) = self.workspace.service.handle(WorkspaceCommand::SwitchActive { workspace, window }) {
+            self.forget_released(&outcome);
+        }
+        self.sync_roots();
+    }
+
     /// Switches `window` to a chat in `workspace`, which it is attached to: the session `session`
-    /// (`None` is the new-chat slot). Leaving a workspace detaches the window from it; the drafts it
-    /// left behind stay with their own keys, and the preview pane follows the window into its new
-    /// workspace.
+    /// (`None` is the new-chat slot). The workspace it leaves waits for it with its terminals and its
+    /// page as they are, until the window closes it or is closed itself; the drafts it left behind stay
+    /// with their own keys, and the preview pane follows the window into its new workspace.
     pub(super) fn enter_chat(
         &mut self,
         window: WindowId,
@@ -606,38 +618,48 @@ impl HostCore {
         session: Option<SessionId>,
     ) {
         let Some(current) = self.windows.get(&window).map(|state| state.chat.clone()) else { return };
-        let moved = current.as_ref().is_none_or(|chat| chat.workspace != workspace);
-        if moved {
-            // A file that is edited keeps what was typed in it, for when the window is back in its folder.
-            self.type_for_page(window);
-            self.workspace.service.with_work(window, |work| work.left.clear());
-            self.workspace.service.last_folder_is(Some(directory.clone()));
-            self.store_last_folder();
-        }
-        if let Some(previous) = current.filter(|chat| chat.workspace != workspace) {
-            // Leaving a workspace the window was attached to cannot fail for an attached window.
-            let detach = WorkspaceCommand::Detach { workspace: previous.workspace, window };
-            if let Ok(outcome) = self.workspace.service.handle(detach) {
-                self.forget_released(&outcome);
+        if current.as_ref().is_some_and(|chat| chat.workspace == workspace) {
+            if let Some(state) = self.windows.get_mut(&window) {
+                state.chat = Some(ChatSlot { workspace, directory, session });
             }
-            self.sync_roots();
+            return;
         }
-        if let Some(state) = self.windows.get_mut(&window) {
-            if moved {
-                // What was opened and selected names files and terminals of the folder it left.
-                state.workspace_view = WorkspaceWindow { tab: state.workspace_view.tab, ..Default::default() };
-                state.workspace_folder_input.clear();
+        let previewed = self.shown_file(window).map(|key| key.path);
+        // A file that is edited keeps what was typed in it, for when the window is back in its folder.
+        self.type_for_page(window);
+        self.workspace.service.with_work(window, |work| work.left.clear());
+        self.workspace.service.last_folder_is(Some(directory.clone()));
+        self.store_last_folder();
+        self.show_only(window, workspace.clone());
+        let Some(state) = self.windows.get_mut(&window) else { return };
+        state.chat = Some(ChatSlot { workspace: workspace.clone(), directory, session });
+        // What was opened, selected and typed is of the folder it was done in, and is there again when
+        // the window is.
+        let (view, typed) = (std::mem::take(&mut state.workspace_view), &mut state.workspace_folder_input);
+        let tab = view.tab;
+        let page = self.workspace.service.with_work(window, |work| {
+            if let Some(left) = &current {
+                work.parked.insert(left.workspace.clone(), park_page(view, previewed, std::mem::take(typed)));
             }
-            state.chat = Some(ChatSlot { workspace: workspace.clone(), directory, session });
+            work.parked.remove(&workspace).unwrap_or_default()
+        });
+        typed.clone_from(&page.typed);
+        let previewed = page.previewed.clone();
+        state.workspace_view = unpark_page(page, tab);
+        if let Some(left) = current.filter(|left| self.views_of(&left.workspace).next().is_none()) {
+            // Whoever comes back looks at the folder as it is then.
+            self.workspace.facts.remove(&left.workspace);
         }
-        if moved {
-            if self.engine_reachable() {
-                self.look_for_chats(window).ok();
-            }
-            // What the pane shows is authorised again in the workspace the window is in now; a file
-            // of the one it left is blocked by the preview domain itself.
-            let changed = codepuppy_preview::Command::WorkspaceChanged { window, workspace: Some(workspace) };
-            self.preview(changed).ok();
+        if self.engine_reachable() {
+            self.look_for_chats(window).ok();
+        }
+        // What the pane shows is authorised again in the workspace the window is in now; a file
+        // of the one it left is blocked by the preview domain itself.
+        let changed = codepuppy_preview::Command::WorkspaceChanged { window, workspace: Some(workspace.clone()) };
+        self.preview(changed).ok();
+        let is_shown = |path: &String| self.shown_file(window).is_some_and(|shown| shown.path == *path);
+        if let Some(path) = previewed.filter(|path| !is_shown(path)) {
+            self.open_file(window, workspace, path).ok();
         }
     }
 
@@ -835,12 +857,9 @@ impl HostCore {
         self.look_again(window)
     }
 
-    /// Keeps what a look found while its workspace is still open.
+    /// Keeps what a look found while some window still shows its workspace.
     fn show_found(&mut self, workspace: &WorkspaceId, found: Found) -> Option<HostError> {
-        let open = self.workspace.service.snapshot().open.iter().any(|open| open.id == *workspace);
-        if !open {
-            return None;
-        }
+        self.views_of(workspace).next()?;
         let facts = self.workspace.facts.entry(workspace.clone()).or_default();
         match found {
             Found::Tree(Ok((rows, closed))) => facts.files = workspace_binding::tree_items(rows, &closed),
@@ -1201,6 +1220,42 @@ impl HostCore {
             self.generation += 1;
         }
         changed
+    }
+}
+
+/// `view` as a window leaves it, with the file its preview was on and what it had `typed`.
+fn park_page(view: WorkspaceWindow, previewed: Option<String>, typed: String) -> ParkedPage {
+    let WorkspaceWindow {
+        tab: _,
+        expanded_folders,
+        folder_limits,
+        tree_row_limit,
+        selected_file,
+        selected_change,
+        selected_terminal,
+    } = view;
+    ParkedPage {
+        expanded_folders,
+        folder_limits,
+        tree_row_limit,
+        selected_file,
+        selected_change,
+        selected_terminal,
+        previewed,
+        typed,
+    }
+}
+
+/// `page` as the window finds it again. The `tab` is the window's own, whatever folder it is in.
+fn unpark_page(page: ParkedPage, tab: WorkspaceTab) -> WorkspaceWindow {
+    WorkspaceWindow {
+        tab,
+        expanded_folders: page.expanded_folders,
+        folder_limits: page.folder_limits,
+        tree_row_limit: page.tree_row_limit,
+        selected_file: page.selected_file,
+        selected_change: page.selected_change,
+        selected_terminal: page.selected_terminal,
     }
 }
 
@@ -2046,7 +2101,7 @@ mod tests {
     }
 
     #[test]
-    fn an_open_folder_is_switched_for_another_from_the_page_and_nothing_of_the_first_stays() {
+    fn an_open_folder_is_switched_for_another_from_the_page_and_its_terminal_waits_for_the_window() {
         let first = Folder::repository("switch-first", &[("one.md", "of the first\n")]);
         let second = Folder::repository("switch-second", &[("two.md", "of the second\n")]);
         let host = real_host(Some(&first), |_| {});
@@ -2080,15 +2135,32 @@ mod tests {
         assert_eq!((host.job_error(window), props(&host, window).switching), (None, false));
         assert_eq!(files(&host, window), ["two.md"]);
         assert_eq!(page_state(&host, window), PreviewPaneState::NotAuthorised, "the first folder's file went with it");
-        let open = host.workspaces_snapshot().open;
-        assert_eq!(open.iter().map(|open| &open.directory).collect::<Vec<_>>(), [&second.directory()]);
-        assert!(host.window_leases(window).is_empty() && open.iter().all(|open| open.id != left));
+        assert!(props(&host, window).terminals.is_empty(), "the page has nothing of the first folder");
+        let kept = host.window_leases(window);
+        assert_eq!(kept.len(), 1, "the terminal of the first folder is still the window's");
+        let open_as = |id: &WorkspaceId| {
+            let open = host.workspaces_snapshot().open.into_iter().find(|open| open.id == *id);
+            open.map(|open| (open.windows, open.terminals))
+        };
+        assert_eq!(open_as(&left), Some((Vec::new(), kept.clone())), "nobody looks at it, but it has a terminal");
         let next = host.open_window(Surface::Workspace).window();
         assert_eq!(
             host.chat(next).unwrap().directory,
             second.directory(),
             "new windows start in the folder chosen last"
         );
+
+        // Closing the second folder is not closing the first one, and the way back leads to the same one.
+        press(&mut rt, "workspace/close");
+        assert_eq!((host.chat(window), host.window_leases(window)), (None, kept.clone()));
+        type_text(&mut rt, first.0.to_str().unwrap());
+        press(&mut rt, "workspace/choose");
+        assert_eq!(host.chat(window).unwrap().workspace, left);
+        assert_eq!(props(&host, window).terminals.len(), 1);
+        assert_eq!(props(&host, window).selected_terminal, Some(kept[0].lease_id));
+        assert_eq!(shown_text(&host, window).as_deref(), Some("of the first\n"));
+        press(&mut rt, "workspace/close");
+        assert_eq!((host.window_leases(window), open_as(&left)), (Vec::new(), None));
     }
 
     #[test]
@@ -2380,6 +2452,32 @@ mod tests {
     }
 
     #[test]
+    fn a_text_of_any_size_is_edited_and_saved_whole() {
+        let folder = Folder::new("large", &[]);
+        let lines = 400_000;
+        let make = format!("yes 'a line of text' | head -n {lines} >log.txt");
+        run_tool("/bin/sh", &["-c", &make], &folder.0);
+        let host = real_host(Some(&folder), |_| {});
+        let window = host.open_window(Surface::Workspace).window();
+        settle(&host);
+        let act = |action: WorkspaceAction| {
+            host.record_intent_result(window, host.workspace_action(window, action));
+            settle(&host);
+            assert_eq!(host.job_error(window), None);
+        };
+        act(WorkspaceAction::OpenFile { path: String::from("log.txt") });
+        act(WorkspaceAction::EditFile);
+        assert_eq!(props(&host, window).draft.unwrap().line_count, lines);
+        act(WorkspaceAction::EditLine { index: lines - 1 });
+        host.core.borrow_mut().windows.get_mut(&window).unwrap().workspace_folder_input = String::from("the end");
+        act(WorkspaceAction::SaveFile);
+        let saved = folder.read("log.txt");
+        assert!(saved.len() > 4 * 1024 * 1024 && saved.starts_with("a line of text\n"));
+        assert!(saved.ends_with("a line of text\nthe end\n"));
+        assert_eq!(saved.lines().count(), lines);
+    }
+
+    #[test]
     fn a_file_outside_the_folder_or_of_version_control_is_never_written() {
         let outside = Folder::new("outside", &[("secret.txt", "outside\n")]);
         let folder = Folder::repository("inside", &[("a.txt", "a\n")]);
@@ -2618,13 +2716,13 @@ mod tests {
         gone(one);
         ask(&host, second, "echo alive=$$.", &format!("alive={two}."));
 
-        // Going to another folder ends the terminals the window had in the one it left.
+        // A window that goes to another folder shows none of its terminals there and ends none.
         let path = elsewhere.0.to_str().unwrap().to_owned();
         host.workspace_action(third, WorkspaceAction::OpenDirectory { path }).unwrap();
         host.flush_background();
-        gone(three);
-        assert!(props(&host, third).terminals.is_empty() && host.window_leases(third).is_empty());
+        assert!(props(&host, third).terminals.is_empty() && host.window_leases(third).len() == 1);
         ask(&host, second, "echo still=$$.", &format!("still={two}."));
+        assert!(runs(three));
 
         // A program that ends by itself leaves its text and a terminal that takes nothing more.
         ask(&host, second, "echo last=$((0+1)).; exit", "last=1.");
@@ -2640,10 +2738,93 @@ mod tests {
         let again = process_of(&host, second);
 
         host.close_window(second);
-        host.close_window(third);
         gone(again);
+        // The terminal it left in the first folder ends with the window.
+        assert!(runs(three));
+        host.close_window(third);
+        gone(three);
         assert_eq!(host.shutdown(LONG).owned_children_remaining, 0);
         assert!([one, two, three, again].into_iter().all(|process| !runs(process)));
+    }
+
+    #[test]
+    fn a_window_finds_its_terminal_and_page_as_they_were_when_it_comes_back_to_a_folder() {
+        if codepuppy_platform::host_target() != codepuppy_platform::HostTarget::MacOs {
+            return;
+        }
+        let first = Folder::new("back-first", &[("src/one.md", "of the first")]);
+        let second = Folder::new("back-second", &[("two.md", "of the second")]);
+        let host = real_host(Some(&first), |environment| {
+            let shells = PlainShells(codepuppy_platform::pty::SystemPtySupervisor::new(|_| Ok(Default::default())));
+            environment.pty = Some(Arc::new(shells));
+        });
+        let [window, other] = [(); 2].map(|()| host.open_window(Surface::Workspace).window());
+        settle(&host);
+        let go = |window, folder: &Folder| {
+            let path = folder.0.to_str().unwrap().to_owned();
+            host.workspace_action(window, WorkspaceAction::OpenDirectory { path }).unwrap();
+            settle(&host);
+        };
+        let act = |action| {
+            host.workspace_action(window, action).unwrap();
+            settle(&host);
+        };
+        let type_line = |line: &str| {
+            host.core.borrow_mut().windows.get_mut(&window).unwrap().workspace_folder_input = line.to_owned();
+        };
+        act(WorkspaceAction::ToggleFolder { path: String::from("src"), expand: true });
+        act(WorkspaceAction::OpenFile { path: String::from("src/one.md") });
+        act(WorkspaceAction::NewTerminal);
+        let process = process_of(&host, window);
+        ask(&host, window, "echo before=$((1+1)).", "before=2.");
+        // It goes on once a file is there, which is only after the window left.
+        type_line("until [ -e gate ]; do sleep 0.05; done; echo away=$((2+2)).");
+        host.workspace_intent(window, UiIntent::Command(feature_workspace::SEND_TERMINAL_COMMAND)).unwrap();
+        type_line("half a li");
+        let left = props(&host, window);
+        let lease = left.selected_terminal.unwrap();
+
+        go(window, &second);
+        let there = props(&host, window);
+        assert_eq!((there.terminals.len(), there.terminal_output, there.typed.as_str()), (0, None, ""));
+        assert_eq!(files(&host, window), ["two.md"]);
+        assert_eq!(page_state(&host, window), PreviewPaneState::NotAuthorised);
+        act(WorkspaceAction::OpenFile { path: String::from("two.md") });
+        // Nobody shows the first folder any more, and what runs there still does and is still heard.
+        go(other, &second);
+        first.put("gate", "");
+        let heard = || host.core.borrow().workspace.service.terminal_text(lease).unwrap_or_default();
+        let deadline = Instant::now() + LONG;
+        while !heard().contains("away=4.") {
+            assert!(Instant::now() < deadline, "{:?}", heard());
+            host.poll_background();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        go(window, &first);
+        let back = props(&host, window);
+        assert_eq!((back.terminals, back.selected_terminal), (left.terminals, Some(lease)));
+        let output = back.terminal_output.unwrap();
+        assert!(output.contains("before=2.") && output.contains("away=4."), "{output:?}");
+        assert_eq!(back.typed, "half a li");
+        assert_eq!(files(&host, window), ["src", "src/one.md", "gate"], "opened as it was, listed anew");
+        assert_eq!(shown_text(&host, window).as_deref(), Some("of the first"));
+        assert_eq!(process_of(&host, window), process, "the same shell answers");
+        assert!(props(&host, other).terminals.is_empty(), "the window that stayed has no part in it");
+
+        // Closing the folder ends what the window has there, and keeps nothing of its page.
+        act(WorkspaceAction::CloseWorkspace);
+        let deadline = Instant::now() + LONG;
+        while runs(process) {
+            assert!(Instant::now() < deadline, "{process} still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(host.window_leases(window).is_empty());
+        go(window, &first);
+        let anew = props(&host, window);
+        assert_eq!((anew.terminals.len(), anew.terminal_output, anew.typed.as_str()), (0, None, ""));
+        assert_eq!(files(&host, window), ["src", "gate"]);
+        assert_eq!(host.shutdown(LONG).owned_children_remaining, 0);
     }
 
     #[test]

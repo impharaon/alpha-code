@@ -491,3 +491,72 @@ test("golden vectors: the engine end of the pipe takes, ignores and refuses the 
     rmSync(scratch, { recursive: true, force: true })
   }
 })
+
+// R2: the header alone routes and fences a control message, so one that is not whole ends the process instead of being
+// guessed at. Rust reads the same header in `ControlEnvelopeHeader::parse`.
+test("a control message whose envelope header is malformed is refused as a pipe-protocol error, never delivered or ignored", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "wire-header-"))
+  try {
+    const entry = join(scratch, "entry.mjs")
+    writeFileSync(entry, 'process.parentPort.on("message", ({ data }) => console.error(JSON.stringify(data)))\n')
+    const whole = { v: 1, generation: GENERATION, requestId: 3, kind: "note", type: "note", note: "frame" }
+    const text = (changed: Record<string, unknown>): FrameInput => ({ kind: 1, text: JSON.stringify({ ...whole, ...changed }) })
+    expect(received(entry, [text({})]), "the whole header").toBe("delivered")
+    expect(received(entry, [text({ requestId: 0 })]), "request 0 is a request id").toBe("delivered")
+    expect(received(entry, [text({ generation: 0xffffffff })]), "the last generation is another one, not a malformed one").toBe("nothing")
+    const malformed: Record<string, FrameInput> = {
+      "version missing": text({ v: undefined }),
+      "version of another protocol": text({ v: 2 }),
+      "version as text": text({ v: "1" }),
+      "generation missing": text({ generation: undefined }),
+      "generation 0": text({ generation: 0 }),
+      "generation negative": text({ generation: -1 }),
+      "generation fractional": text({ generation: 2.5 }),
+      "generation as text": text({ generation: "2" }),
+      "generation null": text({ generation: null }),
+      "generation beyond 32 bits": text({ generation: 2 ** 32 }),
+      "requestId missing": text({ requestId: undefined }),
+      "requestId negative": text({ requestId: -1 }),
+      "requestId fractional": text({ requestId: 0.5 }),
+      "requestId as text": text({ requestId: "3" }),
+      "requestId null": text({ requestId: null }),
+      "requestId beyond what JSON numbers keep apart": text({ requestId: 2 ** 53 }),
+      "kind missing": text({ kind: undefined }),
+      "kind empty": text({ kind: "" }),
+      "kind a number": text({ kind: 7 }),
+      "kind a list": text({ kind: ["note"] }),
+      "kind with a control character": text({ kind: "note\n" }),
+      "kind longer than 128": text({ kind: "k".repeat(129) }),
+      "null instead of an object": { kind: 1, text: "null" },
+      "a list instead of an object": { kind: 1, text: JSON.stringify([1, GENERATION, 3, "note"]) },
+      "an empty list": { kind: 1, text: "[]" },
+      "a number instead of an object": { kind: 1, text: "1" },
+      "text instead of an object": { kind: 1, text: '"note"' },
+      "a truth value instead of an object": { kind: 1, text: "true" },
+    }
+    const outcome = (frame: FrameInput) => {
+      try {
+        return received(entry, [frame])
+      } catch {
+        return "crashed without saying why"
+      }
+    }
+    const outcomes = Object.fromEntries(Object.entries(malformed).map(([name, frame]) => [name, outcome(frame)]))
+    expect(outcomes).toEqual(Object.fromEntries(Object.keys(malformed).map(name => [name, "refused"])))
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}, 60_000)
+
+test("the first control message sets the generation only with a whole header", () => {
+  const bridge = readFileSync(join(import.meta.dir, "../../../../codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs"), "utf8")
+  const first = (changed: Record<string, unknown>) => {
+    const secret = "sk-first-message"
+    const text = JSON.stringify({ v: 1, generation: GENERATION, requestId: 1, kind: "start", type: "start", password: secret, ...changed })
+    const run = spawnSync("node", ["--eval", bridge, "--", "/nowhere/entry.mjs"], { input: bytesOf({ kind: 1, text }), timeout: 10_000 })
+    expect(run.stdout.toString("utf8") + run.stderr.toString("utf8")).not.toContain(secret)
+    return { status: run.status, said: JSON.parse(run.stdout.subarray(5, 5 + run.stdout.readUInt32BE(1)).toString("utf8")) }
+  }
+  for (const changed of [{ generation: undefined }, { generation: "2" }, { generation: 0 }, { requestId: -1 }, { kind: 5 }])
+    expect(first(changed), JSON.stringify(changed)).toMatchObject({ status: 1, said: { v: 1, kind: "fatal-startup-error", code: "pipe-protocol" } })
+}, 30_000)

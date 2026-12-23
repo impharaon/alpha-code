@@ -404,6 +404,27 @@ function broken(what) {
 
 const LOOPBACK = ["127.0.0.1", "localhost", "::1"]
 
+/** Generations count from 1 in 32 bits. */
+const MAX_GENERATION = 0xffffffff
+/** Kinds are printable ASCII, as `ControlEnvelopeHeader::parse` reads them. */
+const KIND = /^[!-~]{1,128}$/
+
+/**
+ * Takes an envelope apart, or says what is wrong with its header. The values are not quoted: a
+ * message this side cannot read may hold credentials anywhere.
+ */
+function openEnvelope(message) {
+  if (message === null || typeof message !== "object" || Array.isArray(message)) return { fault: "a control message that is not an object" }
+  const { v, generation: sent, requestId, kind, ...body } = message
+  if (v !== ENVELOPE_VERSION) return { fault: `a control message that is not of envelope version ${ENVELOPE_VERSION}` }
+  if (!Number.isSafeInteger(sent) || sent < 1 || sent > MAX_GENERATION) return { fault: "a control message without a valid generation" }
+  // Known from here on, so that even the refusal of the first message says whose it is.
+  generation ??= sent
+  if (!Number.isSafeInteger(requestId) || requestId < 0) return { fault: "a control message without a valid requestId" }
+  if (typeof kind !== "string" || !KIND.test(kind)) return { fault: "a control message without a valid kind" }
+  return { sent, requestId, kind, body }
+}
+
 function receiveControl(payload) {
   let message
   try {
@@ -412,9 +433,8 @@ function receiveControl(payload) {
     // The parser's own message quotes the payload, which may hold credentials.
     return broken("a control message that is not JSON")
   }
-  const { v, generation: sent, requestId, kind, ...body } = message
-  if (v !== ENVELOPE_VERSION) return broken(`envelope version ${v}`)
-  generation ??= sent
+  const { fault, sent, requestId, kind, body } = openEnvelope(message)
+  if (fault) return broken(fault)
   // A process serves one generation.
   if (sent !== generation) return
   if (requestId >= RANGE) body.id = requestId % RANGE

@@ -3,9 +3,13 @@ id: DESIGN-child-process-write-fence
 title: 子进程写入围栏技术设计
 summary: 保留既有围栏、Homebrew 与 Cargo 裁决；v4.2 将 Go 的 GOPATH/sumdb 缓存迁入应用数据，并固定原生 GOBIN，保持全局安装目标与校验语义；v4.4 让 Homebrew 节点只能由实际执行到的语法叶领取；v4.5 以 PID 加进程启动时间认定根 Shell，跨 exec 不变；v6 增量（SPEC v7，I-55）从命令报错里认出被拦的完整路径，经同一张 external_directory 卡与 R4 事后放行，R6 增 ineligible 与 realDirectory；R1 修订补上取消撤回、合并拒绝传递、后台完成路径与按完整调用键记录；v7 增量（SPEC v8，I-56）让直接位于主目录下、此刻还不存在的那一个路径经同一张卡获准：一份批准范围判定供 R6/R4/tracker/planner 共用，扩展直接签给不存在的路径（真 sandbox-exec 探针证实），不预建，换代以 subpath 携带；v8 增量（SPEC v9，I-58）让文档用的 LibreOffice 程序目录对整棵围栏树拒写：暂存副本挪进程序目录，一条 subpath 走既有的 main 自有程序身份通道（planProtectedLocations + renderConfigFence），R6 由此答 protected，两个入口都不出卡；作业目录照旧可写，真 sandbox-exec 与真 LibreOffice 探针证实。
 kind: tech-design
-status: frozen
+status: approved
 spec: SPEC-child-process-write-fence
-spec_version: 10
+spec_version: 9
+coverage:
+  - {spec_version: 10, clauses: [BR-03, AC-05], evidence: "本设计的机制继续有效"}
+  - {spec_version: 10, clauses: [BR-03, AC-05], by: DESIGN-safety-4tier-scheme-b, evidence: "四档设计 §4.6、§4.7、§10"}
+  - {spec_version: 10, clauses: [BR-09, BR-10, BR-11, AC-10, AC-11, AC-12, AC-13, AC-14], unaffected: "只改档位名称，机制不变"}
 review:
   rounds: 1
   reviewed_sha: "33a2ec3a08b936b9171ed9f757f097d0705e630d"
@@ -15,6 +19,13 @@ last_reviewed: 2026-11-30
 ---
 
 # DESIGN-child-process-write-fence｜用户亲手打开的项目当场可写 技术设计
+
+> **状态与适用范围（2026-12-23 登记）**　原状态 `frozen` 指「技术设计审查后由编排器冻结」，契约 1.1 不再使用这个词，改记为 `approved`，含义不变，也不是新的 owner 批准。
+>
+> - 历史基线：按规格 v9 冻结（2026-11-30），历次审查见文首 `review` 与各增量 §10。
+> - 已批准的要求：规格 v10，owner 2026-11-30 批准。v9 之后，BR-03、AC-05 的改动由本设计和四档设计共同承接，另八条只改档位名称。
+> - 现在怎么用：引擎侧执行单元与围栏内容两端共用。桌面侧的写入方、界面和进程接法只适用于旧端，原生端由 EP-01、EP-04、EP-12 承接。
+
 
 > **规格 v9 → v10 差量（2026-12-23 登记）**　差量：四档命名、执行单元边界，以及已有终端或连接器需新开或重连、不静默终止。承接：[四档设计](../../design/safety-4tier-scheme-b.md) §4.6、§4.7、§10。实现：`4ea3f8e21b`（#1872）。旧端场景：`project-writable.engine.cases.ts`。运行期放行改为推送围栏修订，其余不变。本次只登记对应关系，没有重跑场景。
 >

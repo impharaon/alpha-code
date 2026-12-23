@@ -3,7 +3,7 @@ id: DESIGN-connector-launchers
 title: 连接器启动器与失败处理 技术设计
 summary: 统一连接器启动器与固定文件准备；v2 接纳两平台文档 Node 读取及受管第一方 MCP 的运行期按 ID 准备，核验声明身份与逐调用进度归属。
 kind: tech-design
-status: frozen
+status: approved
 version: "2.4"
 spec: SPEC-connector-launchers
 spec_version: 1
@@ -28,6 +28,13 @@ last_reviewed: 2026-11-27
 ---
 
 # DESIGN-connector-launchers｜连接器启动器与失败处理 技术设计
+
+> **状态与适用范围（2026-12-23 登记）**　原状态 `frozen` 指「技术设计审查后由编排器冻结」，契约 1.1 不再使用这个词，改记为 `approved`，含义不变，也不是新的 owner 批准。
+>
+> - 历史基线：v1 至 v2.4 各增量分别冻结（2026-11-25 至 11-27），审查记录见文首与各增量 §10。
+> - 已批准的要求：规格 v1，owner 2026-11-26 批准。此后规格只有引用写法变化。
+> - 现在怎么用：启动器、固定文件和失败分类继续有效，实现是 `aedea8af9f`（#1830）。旧端主进程的接线只适用于旧端，原生端由 `codepuppy-extensions` 在 T19 承接，尚未在候选包证明。
+
 
 版本适用：以下 v1 正文与 R1 收据保持冻结，基线为 #1766 合入提交 `173122a8e955f97d830fe53fccd3400d079d9488`；文末 v2 增量仅替代其明确点名的条款，状态为 **frozen**，已按本增量 R1 与 owner 平台澄清修正，收据见文末 §10。 v2 已合入 `f7424aa45225a6d02d1958f4b4f72d247f99acc4`；文末 v2.1 仅补充可信 Node 命令槽及启动前准备，状态 **frozen**，v1/v2 正文和审查收据保留为各自版本的冻结基线。 v2.1 最终 R1 裁决见其 §10；文末 v2.2 仅补第一方持久缓存根的同一命令槽投影，状态 **frozen**，历史正文与裁决继续保留。
 

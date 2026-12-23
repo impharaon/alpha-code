@@ -1309,6 +1309,11 @@ fn an_engine_process_that_asks_for_one_kind_of_item_gets_no_other() {
     let mut rt = window(&host, Surface::Models);
     install_plugin(&world, &host, &guard);
     press(&mut rt, "models/picker");
+    // The user's own key of the provider, which is the first one listed.
+    press(&mut rt, "models/byok-missing#0:edit");
+    fill(&mut rt, "models/custom-key", "sk-own");
+    press(&mut rt, "models/byok-save");
+    until(&mut rt, "the key", |rt| rt.find("models/byok-configured#0:edit").is_some());
     press(&mut rt, "models/picker-option-byok");
     fill(&mut rt, "models/draft", "hello engine");
     press(&mut rt, "models/send");

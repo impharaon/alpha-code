@@ -1,6 +1,7 @@
-//! The form a custom endpoint is added or edited with (T14). The window owns what was typed; the
-//! models domain decides whether it is an endpoint, and the host saves it. The key is only ever shown
-//! as dots: no node of this page holds it.
+//! The form a custom endpoint is added or edited with, and the one that takes the key of a built-in
+//! provider (T14). A window has one of them open at a time and owns what was typed. The models domain
+//! decides whether it is an endpoint, and the host saves it. A key is only ever shown as dots: no node of
+//! this page holds it.
 
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
@@ -11,6 +12,7 @@ use crate::picker::PickerAction;
 /// Command ids of the form's own buttons. They belong to this page and have no keybind.
 pub const SAVE_CUSTOM_PROVIDER_COMMAND: &str = "models.custom.save";
 pub const CANCEL_CUSTOM_PROVIDER_COMMAND: &str = "models.custom.cancel";
+pub const SAVE_BYOK_KEY_COMMAND: &str = "models.byok.save";
 
 const FORM_KEY: &str = "models/custom-form";
 const PROTOCOL_KEY: &str = "models/custom-protocol";
@@ -19,6 +21,11 @@ const PROBLEM_KEY: &str = "models/custom-problem";
 const BUTTONS_KEY: &str = "models/custom-buttons";
 const SAVE_KEY: &str = "models/custom-save";
 const CANCEL_KEY: &str = "models/custom-cancel";
+const BYOK_FORM_KEY: &str = "models/byok-form";
+const BYOK_PROVIDER_KEY: &str = "models/byok-provider";
+const BYOK_BUTTONS_KEY: &str = "models/byok-buttons";
+const BYOK_SAVE_KEY: &str = "models/byok-save";
+const BYOK_CANCEL_KEY: &str = "models/byok-cancel";
 
 /// What stands for one character of a typed key.
 const KEY_DOT: &str = "•";
@@ -92,9 +99,11 @@ pub enum FormProblem {
     NotSaved,
 }
 
-/// What a window typed into the custom endpoint form and has not saved.
+/// What a window typed into the open form and has not saved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustomProviderForm {
+    /// The built-in provider whose key the form takes, and nothing else; `None` for a custom endpoint.
+    pub built_in: Option<ProviderId>,
     /// The endpoint being edited; `None` adds a new one. Its id stays: the key and the engine know it
     /// by that.
     pub editing: Option<ProviderId>,
@@ -111,6 +120,11 @@ pub struct CustomProviderForm {
 }
 
 impl CustomProviderForm {
+    /// The form that takes the key of the built-in provider `provider`.
+    pub fn for_key_of(provider: ProviderId) -> Self {
+        Self { built_in: Some(provider), ..Self::default() }
+    }
+
     pub fn text(&self, field: CustomProviderField) -> &str {
         match field {
             CustomProviderField::Id => &self.id,
@@ -121,9 +135,11 @@ impl CustomProviderForm {
         }
     }
 
-    /// Takes what the user typed. The id of an endpoint that exists does not change.
+    /// Takes what the user typed. The id of an endpoint that exists does not change, and a built-in
+    /// provider has nothing but its key.
     pub fn set_text(&mut self, field: CustomProviderField, text: String) {
         match field {
+            field if self.built_in.is_some() && field != CustomProviderField::ApiKey => return,
             CustomProviderField::Id if self.editing.is_some() => return,
             CustomProviderField::Id => self.id = text,
             CustomProviderField::Name => self.name = text,
@@ -132,6 +148,12 @@ impl CustomProviderForm {
             CustomProviderField::ApiKey => self.api_key = Redacted::new(text),
         }
         self.changed();
+    }
+
+    /// Whether the form still has exactly what save `seq` stores: of the key of `built_in`, or of a
+    /// custom endpoint without one.
+    pub fn is_saving(&self, built_in: Option<&ProviderId>, seq: u64) -> bool {
+        self.built_in.as_ref() == built_in && self.saving == Some(seq)
     }
 
     pub const fn set_protocol(&mut self, protocol: EndpointProtocol) {
@@ -173,8 +195,40 @@ fn protocol_node(chosen: EndpointProtocol) -> Node {
     Node::Tabs { key: PROTOCOL_KEY, label_message: Message::ModelsCustomProtocolLabel.key(), tabs }
 }
 
+fn button(key: &'static str, message: Message, command: &'static str, enabled: bool) -> Node {
+    Node::Button { key, message: message.key(), command, enabled }
+}
+
+/// The form that takes the key of the built-in provider `provider`.
+fn view_key_form(form: &CustomProviderForm, provider: &ProviderId) -> Node {
+    let mut children = vec![
+        Node::Text { key: BYOK_PROVIDER_KEY, text: provider.as_str().to_owned() },
+        Node::Textbox {
+            key: CustomProviderField::ApiKey.key(),
+            message: Message::ModelsByokKeyPlaceholder.key(),
+            value: form.shown(CustomProviderField::ApiKey),
+            preedit: None,
+        },
+    ];
+    children.extend(form.problem.map(|problem| match problem {
+        FormProblem::Refused(_) => problem_node(Message::SettingsErrorInvalidInput),
+        FormProblem::NotSaved => problem_node(Message::SettingsErrorWriteFailed),
+    }));
+    children.push(Node::Row {
+        key: BYOK_BUTTONS_KEY,
+        children: vec![
+            button(BYOK_SAVE_KEY, Message::ModelsByokSave, SAVE_BYOK_KEY_COMMAND, form.saving.is_none()),
+            button(BYOK_CANCEL_KEY, Message::ModelsCustomCancel, CANCEL_CUSTOM_PROVIDER_COMMAND, true),
+        ],
+    });
+    Node::Section { key: BYOK_FORM_KEY, title_message: Message::ModelsByokLabel.key(), children }
+}
+
 /// The open form.
 pub(crate) fn view_form(form: &CustomProviderForm) -> Node {
+    if let Some(provider) = &form.built_in {
+        return view_key_form(form, provider);
+    }
     let mut children = Vec::new();
     for field in CustomProviderField::ALL {
         children.push(form.field_node(field));
@@ -188,8 +242,6 @@ pub(crate) fn view_form(form: &CustomProviderForm) -> Node {
     if form.problem == Some(FormProblem::NotSaved) {
         children.push(problem_node(Message::SettingsErrorWriteFailed));
     }
-    let button =
-        |key, message: Message, command, enabled| Node::Button { key, message: message.key(), command, enabled };
     children.push(Node::Row {
         key: BUTTONS_KEY,
         children: vec![
@@ -203,9 +255,11 @@ pub(crate) fn view_form(form: &CustomProviderForm) -> Node {
 
 /// The action a control of the open form asks for.
 pub(crate) fn form_intent_action(form: &CustomProviderForm, intent: UiIntent) -> Option<PickerAction> {
+    let (key_only, saving) = (form.built_in.is_some(), form.saving.is_some());
     match intent {
-        UiIntent::Command(SAVE_CUSTOM_PROVIDER_COMMAND) => {
-            form.saving.is_none().then_some(PickerAction::SaveCustomProvider)
+        UiIntent::Command(SAVE_BYOK_KEY_COMMAND) if key_only && !saving => Some(PickerAction::SaveByokKey),
+        UiIntent::Command(SAVE_CUSTOM_PROVIDER_COMMAND) if !key_only && !saving => {
+            Some(PickerAction::SaveCustomProvider)
         }
         UiIntent::Command(CANCEL_CUSTOM_PROVIDER_COMMAND) => Some(PickerAction::CancelCustomProvider),
         UiIntent::Choose { listbox: PROTOCOL_KEY, index } => {

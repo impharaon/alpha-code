@@ -20,7 +20,7 @@ use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId, ServerOwner,
     SessionId, StagedPromptRef,
 };
-use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::layout::{BuildChannel, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, EpochFence, LeaseGeneration, LeaseOwner, MutationFailure, ResourceLease,
@@ -35,7 +35,7 @@ use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, Un
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineLiveNotification, EngineReadError, UnattendedDelivery,
 };
-use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
+use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
@@ -624,6 +624,8 @@ pub struct LazyEngine {
     unattended: Mutex<BTreeSet<SessionId>>,
     /// Conversations and automation runs share one engine: a request for another is refused.
     single: bool,
+    /// Whose keys, and which data root, tell the models without an engine.
+    at_rest: Option<(Arc<AccountLink>, ResolvedDataLayout)>,
 }
 
 /// The engine a turn keeps: one that runs, until an event of the same generation ends it, or one
@@ -725,6 +727,7 @@ impl LazyEngine {
             turns: Mutex::new(BTreeMap::new()),
             unattended: Mutex::new(BTreeSet::new()),
             single: false,
+            at_rest: None,
         }
     }
 
@@ -733,6 +736,19 @@ impl LazyEngine {
     #[must_use]
     pub fn primary_only(self) -> Self {
         Self { single: true, ..self }
+    }
+
+    /// The same that can tell the models without starting an engine: those an earlier run left in
+    /// `layout`, with the keys of `account`.
+    #[must_use]
+    pub fn with_models_at_rest(self, account: Arc<AccountLink>, layout: ResolvedDataLayout) -> Self {
+        Self { at_rest: Some((account, layout)), ..self }
+    }
+
+    /// What an earlier run left of the models ([`AccountLink::stored_models`]). Starts nothing. Reads
+    /// files, so it is never called from a frame, and only once the stored credentials were restored.
+    pub fn stored_models(&self) -> StoredModels {
+        self.at_rest.as_ref().map(|(account, layout)| account.stored_models(layout)).unwrap_or_default()
     }
 
     /// Hands `answers` to what starts the engines, before the first of them is started.

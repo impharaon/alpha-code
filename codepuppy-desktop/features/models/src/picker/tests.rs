@@ -53,8 +53,13 @@ fn props() -> PickerProps {
         send_block: None,
         recovery: None,
         custom_providers: vec![custom("lab", "实验室网关", true), custom("home-lab", "家里的节点", false)],
+        byok_providers: vec![byok("deepseek", true), byok("zhipuai", false), byok("minimax", false)],
         form: None,
     }
+}
+
+fn byok(id: &str, configured: bool) -> ByokProviderRow {
+    ByokProviderRow { provider_id: ProviderId::new(id).unwrap(), configured }
 }
 
 /// The form as it opens for the stored endpoint `lab`.
@@ -67,6 +72,11 @@ fn editing_lab() -> CustomProviderForm {
         model: String::from("qwen3-coder, glm-5"),
         ..CustomProviderForm::default()
     }
+}
+
+/// The form that takes the key of the built-in provider `id`.
+fn key_of(id: &str) -> CustomProviderForm {
+    CustomProviderForm::for_key_of(ProviderId::new(id).unwrap())
 }
 
 fn names(tree: &Node, list: &str) -> Vec<String> {
@@ -106,6 +116,11 @@ fn every_state_validates_and_every_key_resolves_in_both_locales() {
         PickerProps { form: Some(editing_lab()), ..props() },
         PickerProps {
             form: Some(CustomProviderForm { problem: Some(FormProblem::NotSaved), ..editing_lab() }),
+            ..props()
+        },
+        PickerProps { form: Some(key_of("zhipuai")), ..props() },
+        PickerProps {
+            form: Some(CustomProviderForm { problem: Some(FormProblem::NotSaved), ..key_of("deepseek") }),
             ..props()
         },
     ];
@@ -365,6 +380,9 @@ fn the_rendered_picker_exposes_aria_roles_and_its_presses_map_to_actions() {
         ("models/custom-enabled#0", "listitem", Some("实验室网关")),
         ("models/custom-disabled#0", "listitem", Some("家里的节点")),
         ("models/custom-add", "button", None),
+        ("models/byok", "group", Some("内置服务商密钥")),
+        ("models/byok-configured#0", "listitem", Some("deepseek")),
+        ("models/byok-missing#1", "listitem", Some("minimax")),
     ] {
         let info = element(&rt, key);
         assert_eq!(info.role, role, "{key}");
@@ -399,6 +417,9 @@ fn the_rendered_picker_exposes_aria_roles_and_its_presses_map_to_actions() {
     );
     let intent = press(&mut rt, "models/custom-add").unwrap();
     assert_eq!(picker_intent_action(&props, intent), Some(PickerAction::AddCustomProvider));
+    let intent = press(&mut rt, "models/byok-configured#0:remove").unwrap();
+    let deepseek = ProviderId::new("deepseek").unwrap();
+    assert_eq!(picker_intent_action(&props, intent), Some(PickerAction::RemoveByokKey(deepseek)));
     let intent = press(&mut rt, "models/picker-recovery").unwrap();
     assert_eq!(intent.command(), Some(Command::AccountSignIn), "the recovery is the shell's sign-in");
     assert_eq!(picker_intent_action(&props, intent), None);
@@ -575,6 +596,84 @@ fn a_refused_field_is_named_right_after_it_until_the_text_changes() {
         );
         form.set_text(field, String::from("x"));
         assert!(view_form(&form).find("models/custom-problem").is_none(), "{field:?}");
+    }
+}
+
+/// The entries of an action list with the parts of the buttons each has; `None` when it is not drawn.
+fn listed(tree: &Node, list: &str) -> Option<(Vec<String>, Vec<&'static str>)> {
+    match tree.find(list)? {
+        Node::ActionList { entries, buttons, .. } => {
+            Some((entries.clone(), buttons.iter().map(|button| button.part).collect()))
+        }
+        other => panic!("{list} is not an action list: {other:?}"),
+    }
+}
+
+#[test]
+fn every_built_in_provider_is_listed_by_whether_it_has_a_key() {
+    let tree = view_picker(&props());
+    assert!(
+        matches!(tree.find("models/byok"), Some(Node::Section { title_message, .. }) if *title_message == "models.byok.label")
+    );
+    let named = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    assert_eq!(listed(&tree, "models/byok-configured"), Some((named(&["deepseek"]), vec!["edit", "remove"])));
+    assert_eq!(listed(&tree, "models/byok-missing"), Some((named(&["zhipuai", "minimax"]), vec!["edit"])));
+    for (list, says) in
+        [("models/byok-configured", "models.byok.configured"), ("models/byok-missing", "models.byok.not-configured")]
+    {
+        assert!(matches!(tree.find(list), Some(Node::ActionList { label_message, .. }) if *label_message == says));
+    }
+
+    let choose = |listbox, index| picker_intent_action(&props(), UiIntent::Choose { listbox, index });
+    let id = |id: &str| ProviderId::new(id).unwrap();
+    assert_eq!(choose("models/byok-configured", 0), Some(PickerAction::EditByokKey(id("deepseek"))));
+    assert_eq!(choose("models/byok-configured", 1), Some(PickerAction::RemoveByokKey(id("deepseek"))));
+    assert_eq!(choose("models/byok-configured", 2), None, "one provider, two buttons");
+    assert_eq!(choose("models/byok-missing", 1), Some(PickerAction::EditByokKey(id("minimax"))), "nothing to remove");
+    assert_eq!(choose("models/byok-missing", 2), None);
+
+    // Until it is known who has a key nobody is said to lack one.
+    let unknown = view_picker(&PickerProps { byok_providers: Vec::new(), ..props() });
+    assert!(unknown.find("models/byok").is_none());
+}
+
+#[test]
+fn the_key_form_takes_one_key_shows_it_as_dots_and_asks_for_its_own_save() {
+    let mut form = key_of("zhipuai");
+    for field in CustomProviderField::ALL {
+        form.set_text(field, String::from("sk-秘密1"));
+    }
+    let only_the_key = CustomProviderForm { api_key: form.api_key.clone(), ..key_of("zhipuai") };
+    assert_eq!(form, only_the_key, "it has no other field");
+    let open = PickerProps { form: Some(form.clone()), ..props() };
+    let tree = view_picker(&open);
+    assert!(matches!(tree.find("models/byok-provider"), Some(Node::Text { text, .. }) if text == "zhipuai"));
+    assert!(matches!(
+        tree.find("models/custom-key"),
+        Some(Node::Textbox { message: "models.byok.key.placeholder", value, .. }) if value == "••••••"
+    ));
+    assert!(!drawn_text(&open).contains("sk-") && !drawn_text(&open).contains("秘密"));
+    let others = CustomProviderField::ALL.into_iter().filter(|field| *field != CustomProviderField::ApiKey);
+    assert!(others.into_iter().all(|field| tree.find(field.key()).is_none()));
+    assert!(tree.find("models/custom-form").is_none() && tree.find("models/custom-add").is_some());
+
+    let (save, cancel) = (UiIntent::Command("models.byok.save"), UiIntent::Command("models.custom.cancel"));
+    assert_eq!(picker_intent_action(&open, save), Some(PickerAction::SaveByokKey));
+    assert_eq!(picker_intent_action(&open, cancel), Some(PickerAction::CancelCustomProvider));
+    assert_eq!(picker_intent_action(&open, UiIntent::Command("models.custom.save")), None, "it saves no endpoint");
+    let endpoint = PickerProps { form: Some(editing_lab()), ..props() };
+    for props in [&props(), &endpoint] {
+        assert_eq!(picker_intent_action(props, save), None, "no key form is open");
+    }
+
+    let saving = PickerProps { form: Some(CustomProviderForm { saving: Some(1), ..form.clone() }), ..props() };
+    assert_eq!(picker_intent_action(&saving, save), None, "it is on its way");
+    assert!(matches!(view_picker(&saving).find("models/byok-save"), Some(Node::Button { enabled: false, .. })));
+    for problem in [FormProblem::Refused(CustomProviderField::ApiKey), FormProblem::NotSaved] {
+        let mut refused = CustomProviderForm { problem: Some(problem), ..form.clone() };
+        assert!(view_form(&refused).find("models/custom-problem").is_some(), "{problem:?}");
+        refused.set_text(CustomProviderField::ApiKey, String::from("sk-2"));
+        assert!(view_form(&refused).find("models/custom-problem").is_none(), "{problem:?}");
     }
 }
 

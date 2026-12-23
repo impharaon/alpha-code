@@ -27,6 +27,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use codepuppy_account::Command as AccountCommand;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 
 use codepuppy_contracts::entities::{
@@ -34,10 +35,10 @@ use codepuppy_contracts::entities::{
     MessageId, PackageId, RequestId, ServerOwner, SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::BuildChannel;
-use codepuppy_contracts::models::ModelSource;
+use codepuppy_contracts::models::{ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{
-    AmbiguousCause, EpochFence, LeaseOwner, RevisionToken, Sha256Digest, UtcTimestamp,
+    AmbiguousCause, EpochFence, LeaseOwner, Redacted, RevisionToken, Sha256Digest, UtcTimestamp,
 };
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, ActivationState, AuthorizationState, InstallationState,
@@ -392,6 +393,17 @@ impl Seen {
     }
 }
 
+/// Saves the user's own key of the provider whose models the engine of these tests registers: without one
+/// nothing is sent to it.
+fn save_own_key(host: &DesktopHost) {
+    let (provider, api_key) = (ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("sk-own")));
+    let account = host.account_service().unwrap();
+    // Off the thread that draws, as the page saves it.
+    let save = move || account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
+    std::thread::spawn(save).join().unwrap();
+    host.account_changed();
+}
+
 // ── 1. idle packages cost nothing ───────────────────────────────────────────────────────────
 
 #[test]
@@ -421,6 +433,7 @@ fn installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing() {
         }
         assert_eq!(outside.engine.start_count(), started);
 
+        save_own_key(&host);
         let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
         host.models_action(window, ModelsAction::Select(model)).unwrap();
         press_send(&host, window, "one");
@@ -882,6 +895,7 @@ fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_con
     let host = composed.desktop_host(outside.config());
     let (window, rt) = open_drawn(&host, Surface::Models);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    save_own_key(&host);
     host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
     // An engine that never answers a prompt, and two edits the disk keeps.
     let prompts = outside.engine.prompts.hold();

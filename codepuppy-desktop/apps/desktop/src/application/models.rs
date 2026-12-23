@@ -3,15 +3,20 @@
 //!
 //! An endpoint the user saves goes to two places, one after the other: its document on the host lane,
 //! then its key into the account's key table on the account lane, behind the restore of the stored
-//! keys. The window's form stays open until both are stored, so nothing typed is lost before that.
+//! keys. The window's form stays open until both are stored, so nothing typed is lost before that. The key
+//! of a built-in provider takes the second way alone.
+//!
+//! Which providers have a key is the account domain's to say. The catalog facts of the host name them for
+//! the pages, so no frame asks the account while it seals one.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_contracts::models::{PreflightBlockReason, ProviderId, SendBlockReason};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
-use codepuppy_models::{PlatformCatalogV4, decode_model_catalog_v4};
+use codepuppy_models::{PlatformCatalogV4, decode_model_catalog_v4, keyed_byok_providers};
 use codepuppy_ui::Message;
 use feature_models::{CustomProviderField, CustomProviderForm, FormProblem};
 
@@ -29,6 +34,15 @@ struct FormSave {
     window: WindowId,
     seq: u64,
     provider: ProviderId,
+}
+
+/// A change of the key of the built-in provider `provider`, asked for in `window`: the save `save` of its
+/// form, or the removal when there is none.
+#[derive(Clone)]
+struct KeyEdit {
+    window: WindowId,
+    provider: ProviderId,
+    save: Option<u64>,
 }
 
 /// Reads `bytes` as the platform catalog, whether they were just fetched or kept by an earlier run.
@@ -248,6 +262,107 @@ impl HostCore {
         }
     }
 
+    /// Takes over from the account which built-in providers have a key: the pages list them by it, and the
+    /// models domain judges by it. Before the stored keys are read nobody knows. A host without an engine
+    /// of its own has the ones its catalog facts name.
+    pub(super) fn sync_provider_keys(&mut self) {
+        if !self.start.account_known() || self.server.engine.is_none() {
+            return;
+        }
+        let Some(account) = self.account.host.as_ref() else { return };
+        let configured = account.service.byok_status().configured;
+        self.catalog.local_keyed_byok_providers = keyed_byok_providers(&configured, None);
+        // It only replaces what was known.
+        self.models.apply(ModelsCommand::ConfiguredByokChanged(configured)).ok();
+    }
+
+    /// Saves the key `window` typed for a built-in provider.
+    fn save_provider_key(&mut self, window: WindowId) -> Result<(), HostError> {
+        let Some(form) = self.custom_form(window).cloned().filter(|form| form.saving.is_none()) else {
+            return Ok(());
+        };
+        let Some(provider) = form.built_in.clone() else { return Ok(()) };
+        let Some(api_key) = models_binding::typed_key(&form) else {
+            return Err(self.refuse_custom_form(window, CustomProviderField::ApiKey));
+        };
+        // Every job counts, so no other save has this number.
+        let seq = self.submitted;
+        let edit = KeyEdit { window, provider: provider.clone(), save: Some(seq) };
+        self.edit_provider_key(edit, codepuppy_account::Command::SetByokKey { provider, api_key })?;
+        if let Some(form) = self.custom_form(window) {
+            form.saving = Some(seq);
+            form.problem = None;
+        }
+        Ok(())
+    }
+
+    fn remove_provider_key(&mut self, window: WindowId, provider: ProviderId) -> Result<(), HostError> {
+        let edit = KeyEdit { window, provider: provider.clone(), save: None };
+        self.edit_provider_key(edit, codepuppy_account::Command::RemoveByokKey { provider })
+    }
+
+    /// Hands `command`, the change `edit` makes to the key table, to the account lane.
+    fn edit_provider_key(&mut self, edit: KeyEdit, command: codepuppy_account::Command) -> Result<(), HostError> {
+        let account = self.account.host.as_ref().ok_or(HostError::AccountUnavailable)?;
+        let (service, aborted) = (Arc::clone(&account.service), edit.clone());
+        self.submit_lane_work_or(
+            Some(edit.window),
+            LaneName::Account,
+            move |core, _| {
+                core.provider_key_edited(&aborted, Err(HostError::Interrupted));
+            },
+            move || {
+                let stored = service.apply(command);
+                Box::new(move |core, _, _| {
+                    // Why a key store failed is not something the window can say in more detail.
+                    let refused = |_| HostError::OperationRefused(Message::SettingsErrorWriteFailed);
+                    core.provider_key_edited(&edit, stored.map(|_| ()).map_err(refused))
+                })
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The key table was changed, or not. From here on the pages, the checks before a send and the engine
+    /// go by what it holds. A form that still has what was saved closes; a failure keeps it open.
+    fn provider_key_edited(&mut self, edit: &KeyEdit, ended: Result<(), HostError>) -> Option<HostError> {
+        if ended.is_ok() {
+            self.outdate_engine();
+        }
+        self.publish_account();
+        self.hand_over_keys();
+        if let Some(state) = self.windows.get_mut(&edit.window) {
+            let saved =
+                |form: &CustomProviderForm| edit.save.is_some_and(|seq| form.is_saving(Some(&edit.provider), seq));
+            state.custom_provider_form = match state.custom_provider_form.take() {
+                Some(form) if saved(&form) => ended.is_err().then_some(CustomProviderForm {
+                    saving: None,
+                    problem: Some(FormProblem::NotSaved),
+                    ..form
+                }),
+                open => open,
+            };
+        }
+        if ended.is_ok() && edit.save.is_some() {
+            self.register_own_models(edit.window);
+        }
+        ended.err()
+    }
+
+    /// Hands an engine that runs the credentials as they are now. Nobody waits for its word: whatever it
+    /// says, the first request that finds it without work gets an engine that was started with them.
+    fn hand_over_keys(&mut self) {
+        if self.interactive_engine().is_none() {
+            return;
+        }
+        let Some(engine) = self.server.engine.clone() else { return };
+        let handed = self.submit_lane_work(None, LaneName::Engine, move || {
+            engine.push_credentials(EnginePurpose::Interactive, Duration::ZERO);
+            Box::new(|_, _, _| None)
+        });
+        handed.ok();
+    }
+
     /// Keeps each custom endpoint's key flag in step with the BYOK key table.
     pub(super) fn sync_custom_credentials(&mut self) {
         let keyed = self.keyed_providers();
@@ -418,9 +533,9 @@ impl HostCore {
         let exists = self.latest_custom_list().is_ok_and(|list| list.contains(&save.provider));
         if let Some(state) = self.windows.get_mut(&save.window) {
             let form = state.custom_provider_form.take();
-            state.custom_provider_form = form.filter(|form| ended.is_err() || form.saving != Some(save.seq));
+            state.custom_provider_form = form.filter(|form| ended.is_err() || !form.is_saving(None, save.seq));
             if let (Err(_), Some(form)) = (&ended, state.custom_provider_form.as_mut()) {
-                if form.saving == Some(save.seq) {
+                if form.is_saving(None, save.seq) {
                     form.saving = None;
                     form.problem = Some(FormProblem::NotSaved);
                 }
@@ -588,11 +703,34 @@ impl HostCore {
         self.models.models_saved_after(engine);
     }
 
-    /// Reads what is stored about models here: the custom endpoint document and the platform catalog.
+    /// Reads what is stored about models here: the custom endpoint document, the platform catalog and
+    /// what else an earlier run left, with the keys there are.
     pub(super) fn load_custom_providers(&mut self) {
         self.read_custom_providers();
         let stored = codepuppy_storage::read_raw(&self.platform_catalog_path());
         self.take_stored_catalog(stored);
+        self.sync_provider_keys();
+        if let Some(engine) = self.server.engine.clone() {
+            self.models.apply(ModelsCommand::StoredModelsArrived(engine.stored_models())).ok();
+        }
+    }
+
+    /// Reads on the host lane what an earlier run left of the models, now that it is known which providers
+    /// have a key. The pages show them from then on and say what each lacks; no engine is started for it.
+    pub(super) fn restore_stored_models(&mut self) {
+        let Some(engine) = self.server.engine.clone() else { return };
+        let job = HostJob::Work { lane: LaneName::Host, on_abort: None };
+        let queued = self.queue_job(None, job, move || {
+            let stored = engine.stored_models();
+            HostOutcome::Apply(Box::new(move |core, _, _| {
+                // It fills in only what this run does not know yet.
+                core.models.apply(ModelsCommand::StoredModelsArrived(stored)).ok();
+                core.generation += 1;
+                None
+            }))
+        });
+        // An engine tells what a full lane does not read.
+        queued.ok();
     }
 
     /// Reads the custom endpoint document into the models domain. A missing document leaves the
@@ -651,12 +789,12 @@ impl HostCore {
 
     /// Reads the kept platform catalog back on the host lane. One that is fetched meanwhile is newer.
     fn restore_platform_catalog(&mut self) {
-        let (path, before) = (self.platform_catalog_path(), self.catalog.clone());
+        let (path, before) = (self.platform_catalog_path(), self.catalog.catalog.clone());
         let job = HostJob::Work { lane: LaneName::Host, on_abort: None };
         let queued = self.queue_job(None, job, move || {
             let stored = codepuppy_storage::read_raw(&path);
             HostOutcome::Apply(Box::new(move |core, _, _| {
-                if core.catalog == before {
+                if core.catalog.catalog == before {
                     core.take_stored_catalog(stored);
                 }
                 None
@@ -734,7 +872,9 @@ impl HostCore {
             stopped_send(state, models),
         );
         // The picker searches with the window's query.
+        let keyed = self.start.account_known().then_some(&self.catalog.local_keyed_byok_providers);
         props.picker = state.summary.picker_open.then(|| feature_models::PickerProps {
+            byok_providers: keyed.map(|keyed| models_binding::byok_rows(keyed)).unwrap_or_default(),
             form: state.custom_provider_form.clone(),
             ..models_binding::picker_props(models, &state.picker_query)
         });
@@ -818,8 +958,9 @@ impl DesktopHost {
                 core.submit_custom_edit(Some(window), CustomProviderEdit::Remove(provider_id))?;
             }
             PickerAction::AddCustomProvider => {
-                // A form that is open already keeps what was typed.
-                state.custom_provider_form.get_or_insert_default();
+                // A form that is open for an endpoint already keeps what was typed.
+                let open = state.custom_provider_form.take().filter(|form| form.built_in.is_none());
+                state.custom_provider_form = Some(open.unwrap_or_default());
                 state.summary.picker_open = true;
                 core.switch_surface(window, Surface::Models);
             }
@@ -831,6 +972,13 @@ impl DesktopHost {
             }
             PickerAction::SaveCustomProvider => core.save_custom_form(window)?,
             PickerAction::CancelCustomProvider => state.custom_provider_form = None,
+            PickerAction::EditByokKey(provider) => {
+                let open = state.custom_provider_form.take();
+                let open = open.filter(|form| form.built_in.as_ref() == Some(&provider));
+                state.custom_provider_form = Some(open.unwrap_or_else(|| CustomProviderForm::for_key_of(provider)));
+            }
+            PickerAction::SaveByokKey => core.save_provider_key(window)?,
+            PickerAction::RemoveByokKey(provider) => core.remove_provider_key(window, provider)?,
         }
         Ok(())
     }
@@ -936,16 +1084,20 @@ mod tests {
     use codepuppy_contracts::session::PromptAdmission;
     use codepuppy_models::EngineModelsSnapshot;
     use codepuppy_models::resolve::ModelCatalog;
+    use codepuppy_platform::{InMemoryMasterKeyStore, SystemBrowserOpener, SystemHttpClient};
     use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
     use codepuppy_workspace::{ClearLevel, ClearSubsystem};
     use serde_json::Value;
 
     use super::*;
+    use crate::composition::account_link::AccountLink;
     use crate::composition::engine::{
         EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
         LazyRegistration,
     };
+    use crate::composition::production::HostSeams;
+    use crate::composition::profiles::{CompositionProfile, compose_for_profile};
     use crate::composition::{HostConfig, HostEnvironment, StartOrder, compose, compose_with_sealer};
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
@@ -1039,9 +1191,13 @@ mod tests {
     struct Engine {
         document: PathBuf,
         platform: Vec<EngineModelRef>,
+        /// The account of the host that runs now: a start registers a model of each provider with a key.
+        account: Mutex<Arc<AccountLink>>,
         starts: AtomicUsize,
         stops: AtomicUsize,
         sent: Mutex<Vec<String>>,
+        /// Which providers had a key each time a running engine was handed the credentials.
+        handed: Mutex<Vec<Vec<String>>>,
     }
 
     impl Engine {
@@ -1049,10 +1205,18 @@ mod tests {
             Arc::new(Engine {
                 document: root.document_path(),
                 platform: platform.iter().map(|model| reference(PLATFORM, model)).collect(),
+                account: Mutex::default(),
                 starts: AtomicUsize::new(0),
                 stops: AtomicUsize::new(0),
                 sent: Mutex::default(),
+                handed: Mutex::default(),
             })
+        }
+
+        /// The providers the account of the host that runs now has a key of.
+        fn keyed(&self) -> Vec<String> {
+            let configured = self.account.lock().unwrap().byok_status().configured;
+            configured.iter().map(|provider| provider.as_str().to_owned()).collect()
         }
 
         fn starts(&self) -> usize {
@@ -1073,6 +1237,8 @@ mod tests {
                 let ids = entry["models"].as_array().unwrap().iter().map(|model| model.as_str().unwrap());
                 models.extend(ids.map(|model| reference(provider, model)));
             }
+            let direct = self.0.keyed().into_iter().filter(|id| codepuppy_models::byok_adapter(id).is_some());
+            models.extend(direct.map(|id| reference(&format!("{id}-byok"), &format!("{id}-chat"))));
             let facts = EngineModelFacts::Ready(models);
             let ports = Arc::new(Handle(Arc::clone(&self.0)));
             Ok(EngineRuntimePorts {
@@ -1183,6 +1349,11 @@ mod tests {
         ) -> Result<Vec<codepuppy_engine::EngineApproval>, codepuppy_engine::EngineReadError> {
             Ok(Vec::new())
         }
+
+        fn push_credentials(&self, _: std::time::Duration) -> codepuppy_engine::managed::RevisionDelivery {
+            self.0.handed.lock().unwrap().push(self.0.keyed());
+            codepuppy_engine::managed::RevisionDelivery::Applied
+        }
     }
 
     // ── the host and its window ──────────────────────────────────────────────────────────────
@@ -1223,12 +1394,17 @@ mod tests {
         };
         let (clock, ids) = (Arc::clone(&environment.clock), Arc::clone(&environment.ids));
         let activator = Arc::new(Handle(Arc::clone(engine)));
-        let engine = Arc::new(LazyEngine::new(activator, site, clock, ids, Arc::clone(&environment.diagnostics)));
+        let link = Arc::new(AccountLink::default());
+        *engine.account.lock().unwrap() = Arc::clone(&link);
+        let layout = codepuppy_storage::resolve_data_layout(&root.layout()).unwrap();
+        let engine = LazyEngine::new(activator, site, clock, ids, Arc::clone(&environment.diagnostics));
+        let engine = Arc::new(engine.with_models_at_rest(Arc::clone(&link), layout));
         let unread = EngineModelsSnapshot { generation: GENERATION, facts: EngineModelFacts::NotReady };
         HostEnvironment {
             registration: Some(Box::new(LazyRegistration::new(Arc::clone(&engine), Box::new(Registered(unread))))),
             prompts: Some(engine.clone()),
             engine: Some(engine),
+            account_link: Some(link),
             start,
             ..environment
         }
@@ -1323,6 +1499,13 @@ mod tests {
 
         fn form(&self) -> Option<CustomProviderForm> {
             self.host.core.borrow().windows.get(&self.window).unwrap().custom_provider_form.clone()
+        }
+
+        /// Opens the form of the built-in provider listed at `row`, types `key` and saves it.
+        fn save_key(&mut self, row: &str, key: &str) {
+            self.press(&format!("{row}:edit"));
+            self.type_into("models/custom-key", key);
+            self.press("models/byok-save");
         }
 
         fn surface(&self) -> Surface {
@@ -1580,6 +1763,309 @@ mod tests {
         page.settle();
         assert_eq!((engine.starts(), engine.stops.load(Ordering::SeqCst)), (2, 1));
         assert_eq!(page.check(), SendCheck::Ready { model: reference("my-lab", "lab-large"), variant: None });
+    }
+
+    // ── the keys of the built-in providers (EP-06) ───────────────────────────────────────────
+
+    /// The providers the open picker lists as `list`.
+    fn listed(page: &Page, list: &str) -> Vec<String> {
+        match page.host.page(page.window).unwrap().find(list) {
+            Some(Node::ActionList { entries, .. }) => entries.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn running_engine(host: &DesktopHost) -> Arc<LazyEngine> {
+        host.core.borrow().server.engine.clone().unwrap()
+    }
+
+    #[test]
+    fn ep06_a_built_in_key_is_typed_on_the_page_kept_off_the_frame_and_its_models_run_at_once() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let nobody = account(false, false, true);
+        let host = start(&root, &engine, nobody.clone(), StartOrder::AfterFirstFrame);
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        assert_eq!(listed(&page, "models/byok-configured"), [""; 0]);
+        assert_eq!(listed(&page, "models/byok-missing"), ["deepseek", "zhipuai", "minimax", "alibaba", "moonshot"]);
+        assert!(!page.shows("models/picker-option-byok"));
+
+        page.press("models/byok-missing#0:edit");
+        page.press("models/byok-save");
+        let refused = Some(FormProblem::Refused(CustomProviderField::ApiKey));
+        assert_eq!(page.form().unwrap().problem, refused, "there is no key to save");
+        page.type_into("models/custom-key", API_KEY);
+        // While the lane that seals it is held up, the click is taken and the window goes on drawing.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let hold = move || -> HostApply {
+            held.recv().ok();
+            Box::new(|_, _, _| None)
+        };
+        host.core.borrow_mut().submit_lane_work(Some(page.window), LaneName::Account, hold).unwrap();
+        page.click("models/byok-save");
+        assert!(page.form().unwrap().saving.is_some() && keyed(&host).is_empty());
+        release.send(()).unwrap();
+        page.settle();
+
+        assert_eq!((page.form(), keyed(&host)), (None, vec![String::from("deepseek")]));
+        assert_eq!(listed(&page, "models/byok-configured"), ["deepseek"]);
+        assert_eq!(listed(&page, "models/byok-missing"), ["zhipuai", "minimax", "alibaba", "moonshot"]);
+        page.press("models/picker-option-byok");
+        page.type_into(feature_models::DRAFT_KEY, "你好");
+        let own = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+        assert_eq!(page.check(), SendCheck::Ready { model: own.engine_ref(), variant: None });
+        let mut said = std::mem::take(&mut page.said);
+        host.shutdown(std::time::Duration::from_secs(5));
+        drop((page, host));
+
+        // A new process: the key is there, and only that it is there is shown.
+        let host = start(&root, &engine, nobody, StartOrder::AfterFirstFrame);
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        assert_eq!(listed(&page, "models/byok-configured"), ["deepseek"]);
+        page.press("models/byok-configured#0:edit");
+        assert_eq!(page.form().unwrap().api_key.expose_secret(), "", "a stored key is never read back into the form");
+        page.press("models/byok-cancel");
+        page.press("models/byok-configured#0:remove");
+        assert_eq!((keyed(&host), listed(&page, "models/byok-configured")), (Vec::new(), Vec::new()));
+        said.push_str(&page.said);
+        assert!(said.contains('•') && !said.contains(API_KEY) && !said.contains("very-secret"));
+    }
+
+    #[test]
+    fn ep06_a_running_engine_is_handed_every_change_of_a_key_and_replaced_after_its_work() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, account(false, false, true), StartOrder::BeforeFirstFrame);
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        page.save_key("models/byok-missing#0", API_KEY);
+        page.press("models/picker-option-byok");
+        page.type_into(feature_models::DRAFT_KEY, "你好");
+        host.models_action(page.window, ModelsAction::Send).unwrap();
+        page.settle();
+        assert_eq!(*engine.sent.lock().unwrap(), [BYOK]);
+        let (starts, turns) = (engine.starts(), running_engine(&host).running_turns());
+        assert_eq!(turns.len(), 1);
+        engine.handed.lock().unwrap().clear();
+
+        // Replaced, another one added and the first removed, each while the turn runs.
+        page.press("models/picker");
+        page.save_key("models/byok-configured#0", "sk-second-4712");
+        page.save_key("models/byok-missing#0", "sk-other-4713");
+        page.press("models/byok-configured#0:remove");
+        let handed = engine.handed.lock().unwrap().clone();
+        assert_eq!(handed, [vec!["deepseek"], vec!["deepseek", "zhipuai"], vec!["zhipuai"]]);
+        assert_eq!((engine.starts(), engine.stops.load(Ordering::SeqCst)), (starts, starts - 1), "the turn goes on");
+
+        // The engine still has the provider registered. Nothing is sent with a key that is gone.
+        page.type_into(feature_models::DRAFT_KEY, "再来");
+        let gone = SendBlockReason::Selected(SelectedInvalidReason::ProviderGone);
+        assert_eq!(page.check(), SendCheck::Blocked(gone));
+        let models = page.models();
+        assert_eq!(models.missing_key, Some(ProviderId::new("deepseek").unwrap()));
+        assert_eq!(models.selected, Some(model_key(ModelSource::Byok, BYOK, "deepseek-chat")), "the pick stays");
+
+        // Its work is over: the next request gets an engine that was started with the keys there are.
+        for session in turns {
+            let running = running_engine(&host).running_generation().unwrap();
+            running_engine(&host).turn_ended_in(&session, running);
+        }
+        page.save_key("models/byok-missing#0", API_KEY);
+        assert_eq!(engine.starts(), starts + 1);
+        assert_eq!(page.check(), SendCheck::Ready { model: reference(BYOK, "deepseek-chat"), variant: None });
+    }
+
+    #[test]
+    fn ep06_a_key_that_could_not_be_sealed_stays_in_the_form_and_blocks_as_before() {
+        // This build has no key store.
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let config = config(&root, account(false, false, true), CatalogFacts::default());
+        let host = composition.desktop_host(config, environment(&root, &engine, StartOrder::BeforeFirstFrame));
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        page.save_key("models/byok-missing#0", API_KEY);
+        let form = page.form().unwrap();
+        assert_eq!((form.problem, form.saving), (Some(FormProblem::NotSaved), None));
+        assert_eq!(form.api_key.expose_secret(), API_KEY, "it can be saved again");
+        assert!(host.job_error(page.window).is_some() && page.shows("models/custom-problem"));
+        assert!(keyed(&host).is_empty() && listed(&page, "models/byok-configured").is_empty());
+        assert!(!page.said.contains(API_KEY));
+        assert_eq!(engine.stops.load(Ordering::SeqCst), 0, "nothing changed for the engine that runs");
+    }
+
+    #[test]
+    fn the_open_form_gives_way_to_the_other_kind_and_a_late_save_closes_only_its_own() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, account(false, false, true), StartOrder::BeforeFirstFrame);
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        page.press("models/byok-missing#1:edit");
+        page.type_into("models/custom-key", API_KEY);
+        page.press("models/custom-add");
+        assert_eq!(page.form(), Some(CustomProviderForm::default()), "a key is not carried over to an endpoint");
+
+        // The key is on its way while the user opens the form of an endpoint and starts to type.
+        page.press("models/byok-missing#1:edit");
+        page.type_into("models/custom-key", API_KEY);
+        page.click("models/byok-save");
+        host.picker_action(page.window, PickerAction::AddCustomProvider).unwrap();
+        page.draw();
+        page.type_into("models/custom-id", "my-lab");
+        page.settle();
+        assert_eq!(keyed(&host), ["zhipuai"]);
+        assert_eq!(page.form().map(|form| form.id), Some(String::from("my-lab")));
+    }
+
+    // ── a start without an engine (RT-01, AC-07) ─────────────────────────────────────────────
+
+    /// What alpha-platform's own serializer writes for the direct providers.
+    fn direct_catalog() -> Vec<u8> {
+        const PRODUCER: &str = include_str!(
+            "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json"
+        );
+        serde_json::from_str::<Value>(PRODUCER).unwrap()["value"].take().to_string().into_bytes()
+    }
+
+    #[test]
+    fn rt01_a_cold_start_shows_the_stored_models_and_what_each_lacks_and_starts_no_engine() {
+        let root = Root::new();
+        let known = account(true, true, true);
+        // The run before had the catalogs and saved a key.
+        let earlier = Engine::over(&root, &[]);
+        let host = start(&root, &earlier, known.clone(), StartOrder::BeforeFirstFrame);
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        page.save_key("models/byok-missing#0", API_KEY);
+        host.shutdown(std::time::Duration::from_secs(5));
+        drop((page, host));
+        write(&root.catalog_path(), &catalog_bytes(&["glm-5.3"]));
+        write(&root.0.join(codepuppy_storage::relative_path(LayoutKey::ByokCatalog)), &direct_catalog());
+
+        for order in [StartOrder::BeforeFirstFrame, StartOrder::AfterFirstFrame] {
+            let engine = Engine::over(&root, &[]);
+            let host = start(&root, &engine, known.clone(), order);
+            let mut page = Page::open(&host);
+            host.account_facts_arrived(known.clone()).unwrap();
+            // Drawn without the press that asks an engine which models it has.
+            host.core.borrow_mut().windows.get_mut(&page.window).unwrap().summary.picker_open = true;
+            page.settle();
+            assert!(page.shows("models/picker-option-platform") && !page.shows("models/picker-loading"), "{order:?}");
+            let own = model_key(ModelSource::Byok, BYOK, "deepseek-v4-pro");
+            assert_eq!(row(&page, &own), Some(None), "{order:?}");
+            assert_eq!(listed(&page, "models/byok-configured"), ["deepseek"], "{order:?}");
+
+            page.type_into(feature_models::DRAFT_KEY, "你好");
+            let (keyless, waits) = (
+                model_key(ModelSource::Byok, "zhipuai-byok", "glm-5.3"),
+                SendBlockReason::Preflight(PreflightBlockReason::NotReady),
+            );
+            host.models_action(page.window, ModelsAction::Select(own.clone())).unwrap();
+            assert_eq!((page.check(), page.models().selected), (SendCheck::Blocked(waits), Some(own)), "{order:?}");
+            host.models_action(page.window, ModelsAction::Select(keyless.clone())).unwrap();
+            page.settle();
+            let models = page.models();
+            assert_eq!(models.missing_key, Some(ProviderId::new("zhipuai").unwrap()), "{order:?}");
+            let gone = SendBlockReason::Selected(SelectedInvalidReason::ProviderGone);
+            assert_eq!((page.check(), models.selected), (SendCheck::Blocked(gone), Some(keyless)), "{order:?}");
+            assert!(page.shows("models/selected-invalid"), "{order:?}");
+            assert_eq!(engine.starts(), 0, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn rt01_the_composed_application_shows_the_stored_models_of_a_saved_key_and_starts_no_engine() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let keys: Arc<InMemoryMasterKeyStore> = Arc::default();
+        // Wired as the binary is, but for the operating system's key store and the network.
+        let run = || {
+            let system = HostEnvironment::system(|_| None);
+            let seams = HostSeams {
+                clock: system.clock,
+                ids: system.ids,
+                secrets: system.secrets,
+                key_store: keys.clone(),
+                http: Arc::new(SystemHttpClient::default()),
+                browser: Arc::new(SystemBrowserOpener::default()),
+                engine: Some(Arc::new(Handle(Arc::clone(&engine)))),
+                egress_listener: None,
+                process_endpoints: system.process_endpoints,
+            };
+            let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+            let mut composed =
+                compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+            composed.environment.catalog_feed = None;
+            composed.environment.cloud_transport = None;
+            composed.desktop_host(config(&root, account(false, false, true), CatalogFacts::default()))
+        };
+        let host = run();
+        let mut page = Page::open(&host);
+        host.core.borrow_mut().windows.get_mut(&page.window).unwrap().summary.picker_open = true;
+        page.settle();
+        page.save_key("models/byok-missing#0", API_KEY);
+        assert_eq!(listed(&page, "models/byok-configured"), ["deepseek"]);
+        host.shutdown(std::time::Duration::from_secs(5));
+        drop((page, host));
+        write(&root.0.join(codepuppy_storage::relative_path(LayoutKey::ByokCatalog)), &direct_catalog());
+
+        let earlier = engine.starts();
+        let host = run();
+        let mut page = Page::open(&host);
+        host.core.borrow_mut().windows.get_mut(&page.window).unwrap().summary.picker_open = true;
+        page.settle();
+        assert_eq!(listed(&page, "models/byok-configured"), ["deepseek"]);
+        assert_eq!(row(&page, &model_key(ModelSource::Byok, BYOK, "deepseek-v4-pro")), Some(None));
+        assert_eq!(engine.starts(), earlier, "nobody asked an engine for it");
+    }
+
+    #[test]
+    fn rt01_a_disk_that_does_not_answer_holds_up_the_stored_models_and_not_the_window() {
+        let root = Root::new();
+        write(&root.0.join(codepuppy_storage::relative_path(LayoutKey::ByokCatalog)), &direct_catalog());
+        let engine = Engine::over(&root, &[]);
+        let nobody = account(false, false, true);
+        let earlier = start(&root, &engine, nobody.clone(), StartOrder::BeforeFirstFrame);
+        let deepseek = ProviderId::new("deepseek").unwrap();
+        let command = codepuppy_account::Command::SetByokKey {
+            provider: deepseek,
+            api_key: Redacted::new(String::from(API_KEY)),
+        };
+        earlier.account_service().unwrap().apply(command).unwrap();
+        drop(earlier);
+
+        let host = start(&root, &engine, nobody, StartOrder::AfterFirstFrame);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let job = HostJob::Work { lane: LaneName::Host, on_abort: None };
+        let hold = move || {
+            held.recv().ok();
+            HostOutcome::Apply(Box::new(|_, _, _| None))
+        };
+        host.core.borrow_mut().queue_job(None, job, hold).unwrap();
+        let shell = host.open_window(Surface::Models);
+        let window = shell.window();
+        let mut rt = shell.headless((960.0, 4000.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        host.schedule_l2_restore();
+        let direct = |host: &DesktopHost| {
+            let choices = host.core.borrow().window_models(window).choices;
+            choices.iter().filter(|choice| choice.key.source == ModelSource::Byok).count()
+        };
+        let patience = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while keyed(&host).is_empty() && std::time::Instant::now() < patience {
+            host.poll_background();
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!((keyed(&host), direct(&host)), (vec![String::from("deepseek")], 0));
+        release.send(()).unwrap();
+        host.flush_background();
+        assert!(direct(&host) > 0, "what is stored of its models is there now");
+        assert_eq!(engine.starts(), 0);
     }
 
     // ── one verdict everywhere ───────────────────────────────────────────────────────────────

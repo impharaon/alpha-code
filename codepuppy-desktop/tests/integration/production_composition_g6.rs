@@ -188,11 +188,23 @@ impl Run {
     }
 
     fn send(&self, text: &str) {
+        save_own_key(&self.host, "sk-own");
         let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
         self.host.models_action(self.window, ModelsAction::Select(model)).unwrap();
         press_send(&self.host, self.window, text);
         self.host.flush_background();
     }
+}
+
+/// Saves the user's own key of the provider whose models the engine of these tests registers: without one
+/// nothing is sent to it.
+fn save_own_key(host: &DesktopHost, key: &str) {
+    let (provider, api_key) = (ProviderId::new("deepseek").unwrap(), Redacted::new(key.to_owned()));
+    let account = host.account_service().unwrap();
+    // Off the thread that draws, as the page saves it.
+    let save = move || account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
+    std::thread::spawn(save).join().unwrap();
+    host.account_changed();
 }
 
 fn settings_save(run: &Run) -> Acquired {
@@ -962,6 +974,7 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
         dormant(StartupPhase::L2);
 
         // The installation is not there yet: nothing is sent, nothing runs and nothing is final.
+        save_own_key(&host, "sk-own");
         let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
         host.models_action(window, ModelsAction::Select(model)).unwrap();
         press_send(&host, window, "hello engine");
@@ -1134,6 +1147,7 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     sign_in(&host, &outside, window, SUBJECT);
     outside.http.answer(200, &json!({ "results": [{ "title": "found" }] }));
 
+    save_own_key(&host, "sk-own");
     host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
     press_send(&host, window, "hello engine");
     // Nothing is polled: the thread of the host only waits for the engine it started.
@@ -1263,11 +1277,6 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
     let host = composed.desktop_host(outside.config());
     let ((first, _rt), (second, _other)) = (open_drawn(&host, Surface::Models), open_drawn(&host, Surface::Models));
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-    let store = |key: &str| {
-        let (provider, api_key) = (ProviderId::new(BYOK).unwrap(), Redacted::new(key.to_owned()));
-        host.account_service().unwrap().apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
-        host.account_changed();
-    };
     let process = || activator.process(EnginePurpose::Interactive).unwrap();
     let keys = || -> Vec<String> {
         process()
@@ -1284,7 +1293,7 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
         Some((timeline.generation()?, timeline.status().clone()))
     };
 
-    store("sk-one-first");
+    save_own_key(&host, "sk-one-first");
     for window in [first, second] {
         let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
         host.models_action(window, ModelsAction::Select(model)).unwrap();
@@ -1295,7 +1304,7 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
     let (earlier, pid) = (running(&host).unwrap().0, process().pid());
     assert_eq!(keys(), ["first"]);
 
-    store("sk-two-later");
+    save_own_key(&host, "sk-two-later");
     press_send(&host, second, "hello engine");
     poll_until(&host, "the key in the running engine", |_| keys() == ["first", "later"]);
     for _ in 0..50 {

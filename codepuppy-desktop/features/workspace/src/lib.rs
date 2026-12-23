@@ -10,6 +10,8 @@
 //! [`Message`].
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::{LeaseId, ResourceLease};
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, CodeFace, Command, Message, Node, Tone, UiIntent};
@@ -38,9 +40,11 @@ pub const TERMINAL_OUTPUT_KEY: &str = "workspace/terminal-output";
 pub const DRAFT_KEY: &str = "workspace/draft";
 /// Shared key of the rows of [`DRAFT_KEY`].
 pub const DRAFT_OPTION_KEY: &str = "workspace/draft-line";
-/// Key of the empty region the host draws images, Office pages or the native web view into.
+/// Key of the region with the image or the pages of a document, or that the native web view is placed over.
 pub const PREVIEW_SURFACE_KEY: &str = "workspace/preview-surface";
 
+/// Key of the picture of an image, in [`PREVIEW_SURFACE_KEY`].
+pub const PICTURE_KEY: &str = "workspace/preview-picture";
 pub const PREVIEW_BACK_COMMAND: &str = "workspace.preview.back";
 pub const PREVIEW_FORWARD_COMMAND: &str = "workspace.preview.forward";
 pub const OPEN_FOLDER_COMMAND: &str = "workspace.folder.open";
@@ -258,13 +262,13 @@ pub enum PreviewBodyView {
         /// The document says more than `pages` do.
         more: bool,
     },
-    /// What is known of an image, in [`PREVIEW_SURFACE_KEY`].
+    /// An image and what is known of it, in [`PREVIEW_SURFACE_KEY`].
     Image(ImageView),
     /// The native web view the preview domain places over [`PREVIEW_SURFACE_KEY`].
     NativeSurface,
 }
 
-/// The text of one page, sheet or slide.
+/// What one page, sheet or slide says, laid out for a font of fixed width.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DocumentPageView {
     /// The name of a sheet or the title of a slide.
@@ -282,6 +286,35 @@ pub struct ImageView {
     /// The words of a drawing, and whether it has more.
     pub words: String,
     pub more: bool,
+    pub picture: PictureView,
+}
+
+/// What is there of the pixels of an image.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum PictureView {
+    /// An image that has none to show, such as a drawing.
+    #[default]
+    None,
+    Decoding,
+    /// Four bytes a pixel: red, green, blue and straight alpha, rows from the top.
+    Drawn {
+        width: u32,
+        height: u32,
+        rgba: Arc<[u8]>,
+    },
+    /// The image is cut or altered, or could not be decoded now.
+    Unreadable,
+}
+
+impl std::fmt::Debug for PictureView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Decoding => f.write_str("Decoding"),
+            Self::Drawn { width, height, .. } => write!(f, "Drawn({width} x {height})"),
+            Self::Unreadable => f.write_str("Unreadable"),
+        }
+    }
 }
 
 /// The preview state as the preview domain reports it. Only `Ready` carries a body.
@@ -920,8 +953,8 @@ const fn read_only(key: &'static str, value: String) -> Node {
     }
 }
 
-/// The pages one after another, each under its number. The badge says that this is their text, not
-/// how they look.
+/// The pages one after another, each under a line with its number and title. The badge says that this is
+/// their text, not how they look.
 fn document(pages: &[DocumentPageView], more: bool) -> Vec<Node> {
     let mut shown: Vec<String> = pages
         .iter()
@@ -929,7 +962,7 @@ fn document(pages: &[DocumentPageView], more: bool) -> Vec<Node> {
         .map(|(page, number): (_, u32)| {
             let title = page.title.as_ref().map(|title| format!(" · {title}")).unwrap_or_default();
             let text = if page.text.is_empty() { "—" } else { &page.text };
-            format!("{number}{title}\n{text}")
+            format!("━━ {number}{title} ━━\n\n{text}")
         })
         .collect();
     if more {
@@ -940,7 +973,9 @@ fn document(pages: &[DocumentPageView], more: bool) -> Vec<Node> {
         tone: Tone::Neutral,
         label: ChoiceLabel::Text(String::from("TXT")),
     };
-    vec![text_only, read_only("workspace/preview-pages", shown.join("\n\n"))]
+    // The cells of a table stand under each other only in a font of fixed width.
+    let pages = Node::Code { key: "workspace/preview-pages", face: CodeFace::Code, text: shown.join("\n\n") };
+    vec![text_only, pages]
 }
 
 fn byte_size(bytes: u64) -> String {
@@ -958,8 +993,26 @@ fn byte_size(bytes: u64) -> String {
 fn image(image: &ImageView) -> Vec<Node> {
     let size = image.size.map(|(width, height)| format!("{width} × {height}"));
     let facts = [image.media_type.map(str::to_owned), size, Some(byte_size(image.bytes))];
-    let facts: Vec<String> = facts.into_iter().flatten().collect();
-    let mut children = vec![Node::Text { key: "workspace/preview-image", text: facts.join(" · ") }];
+    let facts = facts.into_iter().flatten().collect::<Vec<String>>().join(" · ");
+    let mut children = vec![Node::Text { key: "workspace/preview-image", text: facts.clone() }];
+    match &image.picture {
+        PictureView::None => {}
+        PictureView::Decoding => {
+            children
+                .push(Node::Notice { key: "workspace/preview-picture-loading", message: Message::CommonLoading.key() });
+        }
+        PictureView::Drawn { width, height, rgba } => children.push(Node::RasterImage {
+            key: PICTURE_KEY,
+            alt: facts,
+            width: *width,
+            height: *height,
+            rgba: Arc::clone(rgba),
+        }),
+        PictureView::Unreadable => {
+            let message = Message::WorkspacePreviewFailed.key();
+            children.push(Node::Alert { key: "workspace/preview-picture-failed", message });
+        }
+    }
     if !image.words.is_empty() || image.more {
         let words = [image.words.as_str(), if image.more { "…" } else { "" }];
         let words: Vec<&str> = words.into_iter().filter(|part| !part.is_empty()).collect();

@@ -7,16 +7,17 @@
 //! command, before any later answer could be shown.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PreviewResourceRef, WindowId, WorkspaceId};
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 
 use crate::content::{Carrier, ContentKind, classify};
-use crate::image::ImageSummary;
+use crate::image::{ImageSummary, PictureJob, PictureState};
 use crate::integrity::{IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent};
 use crate::office::{
-    OfficeAdvisory, OfficeConversionJob, OfficeLimits, OfficeRendition, OfficeRenditionCache, RenderedPage,
+    CancellationToken, OfficeAdvisory, OfficeConversionJob, OfficeLimits, OfficeRendition, OfficeRenditionCache,
+    RenderedPage,
 };
 use crate::path::{WorkspaceRelativePath, lies_within};
 use crate::placement::{ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView};
@@ -59,9 +60,8 @@ struct Pane {
     cursor: Option<usize>,
     status: PreviewStatus,
     load: Option<Load>,
-    /// The verified bytes behind a ready document or image, or a document being converted. They go
-    /// in the command that takes the entry off the pane.
-    document: Option<(Sha256Digest, Arc<[u8]>)>,
+    /// The pixels being decoded of the image that is shown.
+    decoding: Option<PictureJob>,
 }
 
 impl Pane {
@@ -72,6 +72,15 @@ impl Pane {
             (_, Some(Load { stage: Stage::Converting { content, .. }, .. })) => Some(content.digest),
             _ => None,
         }
+    }
+
+    /// Whether the pixels `request` was made for are still waited for.
+    fn waits_for_picture(&self, request: PreviewRequestId) -> bool {
+        matches!(
+            &self.status,
+            PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Image { picture: PictureState::Decoding(waiting), .. }, .. })
+                if *waiting == request
+        )
     }
 
     fn current(&self) -> Option<&PreviewResourceRef> {
@@ -88,12 +97,46 @@ impl Pane {
     }
 }
 
+/// The verified bytes behind what the panes show now: a ready document or image, or a document that is
+/// being converted. Clones share them, so whoever draws or converts them asks from any thread. They
+/// passed every recorded check, and they go in the command that takes their entry off its pane.
+#[derive(Clone, Default)]
+pub struct PreviewDocuments(Arc<Mutex<Shelf>>);
+
+type Shelf = BTreeMap<WindowId, (Sha256Digest, Arc<[u8]>)>;
+
+impl std::fmt::Debug for PreviewDocuments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PreviewDocuments").field(&self.held().len()).finish()
+    }
+}
+
+impl PreviewDocuments {
+    fn held(&self) -> MutexGuard<'_, Shelf> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The bytes with `digest`, while some pane shows them.
+    pub fn document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
+        self.held().values().find(|(known, _)| known == digest).map(|(_, bytes)| Arc::clone(bytes))
+    }
+
+    /// Drops what `window` holds unless it is the document with `digest`.
+    fn keep(&self, window: WindowId, digest: Option<Sha256Digest>) {
+        let mut held = self.held();
+        if held.get(&window).is_some_and(|(known, _)| Some(*known) != digest) {
+            held.remove(&window);
+        }
+    }
+}
+
 /// Owner of every window's preview pane.
 #[derive(Debug)]
 pub struct PreviewService {
     account_epoch: AccountEpoch,
     engine_generation: EngineGeneration,
     panes: BTreeMap<WindowId, Pane>,
+    documents: PreviewDocuments,
     placement: NativePlacementCoordinator,
     office_cache: OfficeRenditionCache,
     office_limits: OfficeLimits,
@@ -114,6 +157,7 @@ impl PreviewService {
             account_epoch,
             engine_generation,
             panes: BTreeMap::new(),
+            documents: PreviewDocuments::default(),
             placement: NativePlacementCoordinator::default(),
             office_cache: OfficeRenditionCache::default(),
             office_limits,
@@ -140,8 +184,18 @@ impl PreviewService {
     /// The bytes with `digest` that some pane shows now, for the adapter that draws or converts them.
     /// They passed every recorded check; an entry that was refused, replaced or closed has none.
     pub fn document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
-        let kept = self.panes.values().filter_map(|pane| pane.document.as_ref());
-        kept.into_iter().find(|(known, _)| known == digest).map(|(_, bytes)| Arc::clone(bytes))
+        self.documents.document(digest)
+    }
+
+    /// The same documents for an adapter that asks for them on its own, such as the web view that loads
+    /// a page.
+    pub fn documents(&self) -> PreviewDocuments {
+        self.documents.clone()
+    }
+
+    /// Whether `window` last said that it draws the region of its native view.
+    pub fn shows_region(&self, window: WindowId) -> bool {
+        self.placement.is_drawn(window)
     }
 
     /// Number of finished Office renditions kept for reuse.
@@ -173,10 +227,13 @@ impl PreviewService {
         let result = self.dispatch(command, ports, &mut out);
         for (window, before) in before {
             self.reconcile_native(window, &before, &mut out);
+            let shown = self.panes.get(&window).and_then(Pane::document_digest);
+            self.documents.keep(window, shown);
             if let Some(pane) = self.panes.get_mut(&window)
-                && pane.document.as_ref().map(|(digest, _)| *digest) != pane.document_digest()
+                && pane.decoding.as_ref().is_some_and(|job| !pane.waits_for_picture(job.request))
+                && let Some(job) = pane.decoding.take()
             {
-                pane.document = None;
+                job.cancel.cancel();
             }
         }
         result.map(|()| out)
@@ -217,6 +274,18 @@ impl PreviewService {
                     self.set_status(window, PreviewStatus::Failed(PreviewFailure::ConversionFailed));
                 }
             }
+            Command::PictureDecoded { window, request, source_digest, picture } => {
+                if let Some(pane) = self.panes.get_mut(&window)
+                    && pane.waits_for_picture(request)
+                    && pane.decoding.take().is_some()
+                    && let PreviewStatus::Ready(ready) = &mut pane.status
+                    && let PreviewBody::Image { picture: shown, .. } = &mut ready.body
+                {
+                    let of_these = ready.content.is_some_and(|content| content.digest == source_digest);
+                    let decoded = picture.filter(|_| of_these);
+                    *shown = decoded.map_or(PictureState::Unreadable, PictureState::Drawn);
+                }
+            }
             Command::FenceChanged { account_epoch, engine_generation } => {
                 self.account_epoch = account_epoch;
                 self.engine_generation = engine_generation;
@@ -245,12 +314,17 @@ impl PreviewService {
             Command::SetMode { window, mode, focus } => {
                 out.restore_focus = self.placement.set_mode(window, mode, focus).restore_focus;
             }
+            Command::ShowRegion { window, shown } => {
+                out.restore_focus = self.placement.set_drawn(window, shown).restore_focus;
+            }
             Command::SetMinimized { window, minimized } => {
                 self.placement.set_minimized(window, minimized);
             }
             Command::CloseWindow { window } => {
                 self.abort_load(window, out);
-                self.panes.remove(&window);
+                if let Some(job) = self.panes.remove(&window).and_then(|pane| pane.decoding) {
+                    job.cancel.cancel();
+                }
                 self.placement.close_window(window);
             }
         }
@@ -431,9 +505,7 @@ impl PreviewService {
             if kind == ContentKind::ImageMedia {
                 image = ImageSummary::of(&kept);
             }
-            if let Some(pane) = self.panes.get_mut(&window) {
-                pane.document = Some((content.digest, Arc::from(kept)));
-            }
+            self.documents.held().insert(window, (content.digest, Arc::from(kept)));
         }
         let ready = |body| PreviewStatus::Ready(ReadyPreview { kind, content: Some(content), body });
         let status = match kind.carrier() {
@@ -441,7 +513,14 @@ impl PreviewService {
                 Some(text) => ready(PreviewBody::Text { text, truncated }),
                 None => PreviewStatus::Unsupported,
             },
-            Carrier::Native => ready(PreviewBody::Image(image)),
+            Carrier::Native => {
+                let picture = if image.is_decoded() {
+                    self.decode(window, content.digest, out)
+                } else {
+                    PictureState::NotDecoded
+                };
+                ready(PreviewBody::Image { summary: image, picture })
+            }
             Carrier::Web(profile) => {
                 ready(PreviewBody::Web { profile, target: NativeTarget::Document { resource, digest: content.digest } })
             }
@@ -461,7 +540,7 @@ impl PreviewService {
                         source_digest: content.digest,
                         source_bytes: content.byte_len,
                         limits: self.office_limits,
-                        cancel: crate::office::CancellationToken::new(),
+                        cancel: CancellationToken::new(),
                     };
                     out.effects.push(Effect::ConvertOffice(job.clone()));
                     if let Some(pane) = self.panes.get_mut(&window) {
@@ -473,6 +552,17 @@ impl PreviewService {
             }
         };
         self.set_status(window, status);
+    }
+
+    /// Has the pixels of the image with `source_digest` decoded; its facts are shown meanwhile.
+    fn decode(&mut self, window: WindowId, source_digest: Sha256Digest, out: &mut Outcome) -> PictureState {
+        let request = self.mint_request();
+        let job = PictureJob { window, request, source_digest, cancel: CancellationToken::new() };
+        out.effects.push(Effect::DecodePicture(job.clone()));
+        if let Some(pane) = self.panes.get_mut(&window) {
+            pane.decoding = Some(job);
+        }
+        PictureState::Decoding(request)
     }
 
     #[allow(clippy::too_many_arguments, reason = "one delivery of pages is these facts together")]

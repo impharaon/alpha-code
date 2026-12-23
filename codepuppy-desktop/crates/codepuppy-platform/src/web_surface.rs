@@ -2,8 +2,8 @@
 //! web view library directly; they open one of four closed profiles here.
 //!
 //! [`ManagedWebSurfaceCarrier`] turns each profile into a fixed [`SurfacePolicy`] (partition,
-//! network reach, CSP, navigation scope), enforces it on every open and navigation, ends wallet
-//! sessions when the account epoch changes, and is the single coordinator of native
+//! network reach, CSP, navigation scope), enforces it on every open and navigation, closes every
+//! surface when the account epoch changes, and is the single coordinator of native
 //! placement: occluded surfaces are detached at once and restored with their focus when the
 //! region is visible again. The operating system web view sits behind
 //! [`NativeWebViewBackend`], which performs mechanics and decides nothing.
@@ -20,7 +20,7 @@ use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, McpAppViewId, OcclusionState, WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted, Sha256Digest};
-use codepuppy_preview::{NativeTarget, NativeView};
+use codepuppy_preview::{NativeTarget, NativeView, Snapshot};
 
 use crate::crypto::{OsSecretSource, constant_time_eq, decode_hex, encode_hex, mint_token, sha256};
 use crate::proxy::{EgressHost, parse_authority, parse_host};
@@ -547,8 +547,8 @@ pub trait NativeWebViewBackend: Send + Sync {
     }
 }
 
-/// Outcome of an account epoch change: every wallet surface of an earlier epoch is closed and
-/// its partition wiped, whichever run left it. A wiped partition is named by its epoch. Failed wipes
+/// Outcome of an account epoch change: every surface of an earlier epoch is closed and every wallet
+/// partition of one wiped, whichever run left it. A wiped partition is named by its epoch. Failed wipes
 /// stay pending and are retried on the next change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EpochWipeReport {
@@ -744,9 +744,10 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         Ok(PartitionSpec { name: format!("{}{session}", state.owner.partition_prefix(state.epoch)), persistent: true })
     }
 
-    /// Begins `epoch`, which belongs to `owner`: ends the wallet session of the epoch before it. Its
-    /// views are closed and nothing opens its partition again. Uses no disk, so the thread that draws
-    /// may call it; [`Self::wipe_ended_wallets`] removes what is there.
+    /// Begins `epoch`, which belongs to `owner`: closes every surface of the epoch before it, so that no
+    /// page, application or capture of the earlier account stays, and ends its wallet session, whose
+    /// partition nothing opens again. Uses no disk, so the thread that draws may call it;
+    /// [`Self::wipe_ended_wallets`] removes what is there.
     pub fn begin_account_epoch(&self, epoch: AccountEpoch, owner: WalletOwner) -> EpochWipeReport {
         let mut state = self.lock();
         let mut report = EpochWipeReport::default();
@@ -757,17 +758,8 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         state.owner = owner;
         let ended = state.wallet.take();
         state.ended.extend(ended);
-        let wallets: Vec<WebSurfaceHandle> = state
-            .surfaces
-            .iter()
-            .filter(|(_, entry)| entry.policy.profile == WebSurfaceProfile::WalletSession)
-            .map(|(handle, _)| *handle)
-            .collect();
-        for handle in wallets {
-            state.surfaces.remove(&handle);
-            if state.focused == Some(handle) {
-                state.focused = None;
-            }
+        state.focused = None;
+        for (handle, _) in std::mem::take(&mut state.surfaces) {
             if self.backend.destroy(handle).is_err() {
                 report.failures.push(BackendOperation::Destroy);
             }
@@ -936,7 +928,7 @@ struct ShownPreview {
 /// Holds each window's native preview view to what the preview domain says about it: at most one view
 /// per window, showing the placed target under the identity it was authorised for. A view that is only
 /// covered stays loaded, detached from its window, and comes back with its focus; one whose entry was
-/// refused, replaced or closed is destroyed.
+/// refused, replaced or closed is destroyed, and so is that of a closed window.
 #[derive(Debug)]
 pub struct PreviewSurfaces<B> {
     carrier: Arc<ManagedWebSurfaceCarrier<B>>,
@@ -959,12 +951,18 @@ impl<B: NativeWebViewBackend> PreviewSurfaces<B> {
     ) -> Result<Option<WebSurfaceHandle>, WebSurfaceError> {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         let wanted = view.placement.as_ref();
-        let stays =
-            |old: &ShownPreview| wanted.is_some_and(|wanted| wanted.target == old.target && wanted.fence == old.fence);
+        // The carrier closes every surface of an account that is left on its own.
+        let stays = |old: &ShownPreview| {
+            wanted.is_some_and(|wanted| wanted.target == old.target && wanted.fence == old.fence)
+                && self.carrier.policy(old.handle).is_some()
+        };
         if shown.get(&window).is_some_and(|old| !stays(old))
             && let Some(old) = shown.remove(&window)
         {
-            self.carrier.close(old.handle)?;
+            self.carrier.close(old.handle).or_else(|error| match error {
+                WebSurfaceError::AlreadyClosed => Ok(()),
+                error => Err(error),
+            })?;
         }
         let Some(wanted) = wanted else { return Ok(None) };
         let handle = match shown.get(&window) {
@@ -985,6 +983,34 @@ impl<B: NativeWebViewBackend> PreviewSurfaces<B> {
         });
         self.carrier.set_bounds(handle, bounds)?;
         Ok(Some(handle))
+    }
+
+    /// Brings the view of every window to what its pane in `panes` says, as [`Self::follow`] does. The
+    /// views nobody wants any more go first, those of closed windows among them, so an application that
+    /// moved to another window is free there. A view that cannot be shown is named with its window; the
+    /// others are not held up by it.
+    pub fn follow_panes(
+        &self,
+        panes: &Snapshot,
+        binding: impl Fn(&McpAppViewId) -> Option<McpAppBinding>,
+    ) -> Vec<(WindowId, WebSurfaceError)> {
+        let nothing = NativeView { placement: None, occlusion: OcclusionState::Visible };
+        let of = |window: WindowId| panes.panes.iter().find(|pane| pane.window == window).map(|pane| &pane.native);
+        let mut failed = Vec::new();
+        let mut follow = |window, view: &NativeView| {
+            failed.extend(self.follow(window, view, &binding).err().map(|error| (window, error)));
+        };
+        let left: Vec<WindowId> = {
+            let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_left = |old: &ShownPreview, view: Option<&NativeView>| {
+                let wanted = view.and_then(|view| view.placement.as_ref());
+                wanted.is_none_or(|wanted| wanted.target != old.target || wanted.fence != old.fence)
+            };
+            shown.iter().filter(|(window, old)| is_left(old, of(**window))).map(|(window, _)| *window).collect()
+        };
+        left.into_iter().for_each(|window| follow(window, &nothing));
+        panes.panes.iter().for_each(|pane| follow(pane.window, &pane.native));
+        failed
     }
 
     fn open(
@@ -1150,21 +1176,31 @@ mod tests {
     }
 
     #[test]
-    fn an_account_epoch_switch_closes_every_earlier_wallet_at_once_and_wipes_it_afterwards() {
+    fn an_account_epoch_switch_closes_every_earlier_surface_at_once_and_wipes_the_wallet_afterwards() {
         let carrier = carrier();
         let wallet = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
         let storage = carrier.policy(wallet).unwrap().partition;
         let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(1)).unwrap();
+        let app = SurfaceSpec::McpAppSandbox(binding("view-1", "a1", TOKEN));
+        let app = carrier.open_surface(&app, AccountEpoch::new(1)).unwrap();
+        let capture = OffscreenCaptureSpec {
+            css_width: 800,
+            css_height: 600,
+            device_scale_factor_percent: 100,
+            timeout_ms: 1_000,
+        };
+        let capture = carrier.open_surface(&SurfaceSpec::OffscreenHtmlCapture(capture), AccountEpoch::new(1)).unwrap();
         let closed_earlier = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
         assert_eq!(carrier.policy(closed_earlier).unwrap().partition, storage, "one session of one account");
         carrier.close(closed_earlier).unwrap();
         carrier.backend().take();
 
         let report = carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
-        assert_eq!(report, EpochWipeReport { closed: vec![wallet], ..EpochWipeReport::default() });
-        assert_eq!(carrier.backend().take(), [Call::Destroy(wallet)], "the storage is not touched here");
+        let of_the_account = [wallet, preview, app, capture];
+        assert_eq!(report, EpochWipeReport { closed: of_the_account.to_vec(), ..EpochWipeReport::default() });
+        assert_eq!(carrier.backend().take(), of_the_account.map(Call::Destroy), "the storage is not touched here");
         assert_eq!(carrier.navigate(wallet, "https://wallet.example.com/"), Err(WebSurfaceError::AlreadyClosed));
-        assert!(carrier.policy(preview).is_some(), "other profiles are not account-bound");
+        assert!(of_the_account.iter().all(|handle| carrier.policy(*handle).is_none()), "nothing of it stays");
         assert_eq!(
             carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)),
             Err(WebSurfaceError::StaleAccountEpoch)
@@ -1503,11 +1539,13 @@ mod tests {
         assert!(carrier.backend().take().is_empty());
 
         let old = follow(&placed(document(b"a"), 1, OcclusionState::Visible)).unwrap().unwrap();
-        carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
         carrier.backend().take();
+        carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
+        assert_eq!(carrier.backend().take(), [Call::Destroy(old)], "before anybody asks for the next one");
+        let stale = follow(&placed(document(b"a"), 1, OcclusionState::Visible));
+        assert_eq!(stale, Err(WebSurfaceError::StaleAccountEpoch), "it does not come back for who left");
         let new = follow(&placed(document(b"a"), 2, OcclusionState::Visible)).unwrap().unwrap();
         assert_ne!(new, old, "the same document under another account is another view");
-        assert_eq!(carrier.backend().take()[0], Call::Destroy(old));
         let stale = follow(&placed(document(b"b"), 1, OcclusionState::Visible));
         assert_eq!(stale, Err(WebSurfaceError::StaleAccountEpoch));
         assert!(follow(&placed(document(b"a"), 2, OcclusionState::Visible)).unwrap().is_some());

@@ -142,6 +142,14 @@ fn preview_states() -> Vec<PreviewPaneState> {
             body: PreviewBodyView::Image(ImageView::default()),
         },
         PreviewPaneState::Ready {
+            format: PreviewFormat::Image,
+            integrity: Some(IntegrityBadge::Verified),
+            body: PreviewBodyView::Image(ImageView {
+                picture: PictureView::Drawn { width: 1, height: 1, rgba: [1, 2, 3, 255].into() },
+                ..ImageView::default()
+            }),
+        },
+        PreviewPaneState::Ready {
             format: PreviewFormat::HtmlSandbox,
             integrity: Some(IntegrityBadge::Verified),
             body: PreviewBodyView::NativeSurface,
@@ -441,20 +449,44 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
     };
     let sheet =
         |title: Option<&str>, text: &str| DocumentPageView { title: title.map(str::to_owned), text: text.into() };
-    let pages = vec![sheet(Some("预算"), "Item\tCost"), sheet(None, "")];
+    let pages = vec![sheet(Some("预算"), "Item │ Cost"), sheet(None, "")];
     let office = PreviewFormat::Office(OfficeKindView::Xlsx);
     let rt = runtime(view(&ready(office, PreviewBodyView::Document { pages, more: true })), Locale::EnUs);
     in_surface(&rt, "workspace/preview-pages");
-    assert_eq!(a11y(&rt, "workspace/preview-pages").value(), Some("1 · 预算\nItem\tCost\n\n2\n—\n\n…"));
+    assert_eq!(
+        a11y(&rt, "workspace/preview-pages").value(),
+        Some("━━ 1 · 预算 ━━\n\nItem │ Cost\n\n━━ 2 ━━\n\n—\n\n…")
+    );
     assert_eq!(a11y(&rt, "workspace/preview-text-only").label(), Some("TXT"));
 
     let png = ImageView { media_type: Some("image/png"), size: Some((48, 32)), bytes: 1_587, ..ImageView::default() };
+    let facts = "image/png · 48 × 32 · 1.5 KB";
+    let pictured = |picture| ImageView { picture, ..png.clone() };
     let drawing = ImageView { bytes: 80, words: String::from("title"), more: true, ..ImageView::default() };
     let shown = |image| runtime(view(&ready(PreviewFormat::Image, PreviewBodyView::Image(image))), Locale::EnUs);
-    let rt = shown(png);
-    in_surface(&rt, "workspace/preview-image");
-    assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some("image/png · 48 × 32 · 1.5 KB"));
-    assert!(!has(&rt, "workspace/preview-image-words"));
+    let parts = [PICTURE_KEY, "workspace/preview-picture-loading", "workspace/preview-picture-failed"];
+    let rgba: std::sync::Arc<[u8]> = (0..48 * 32 * 4).map(|at| at as u8).collect();
+    let drawn = PictureView::Drawn { width: 48, height: 32, rgba: std::sync::Arc::clone(&rgba) };
+    assert!(!format!("{drawn:?}").contains("[0"), "pixels stay out of what is written of a page");
+    let states = [
+        (PictureView::None, None),
+        (drawn, Some(PICTURE_KEY)),
+        (PictureView::Decoding, Some("workspace/preview-picture-loading")),
+        (PictureView::Unreadable, Some("workspace/preview-picture-failed")),
+    ];
+    for (picture, part) in states {
+        let page = view(&ready(PreviewFormat::Image, PreviewBodyView::Image(pictured(picture))));
+        if let Some(Node::RasterImage { alt, width, height, rgba: mounted, .. }) = page.find(PICTURE_KEY) {
+            assert_eq!((alt.as_str(), *width, *height), (facts, 48, 32));
+            assert!(std::sync::Arc::ptr_eq(mounted, &rgba), "the pixels are handed on, not copied");
+        }
+        let rt = runtime(page, Locale::EnUs);
+        in_surface(&rt, "workspace/preview-image");
+        assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some(facts));
+        assert_eq!(parts.into_iter().filter(|key| has(&rt, key)).collect::<Vec<_>>(), Vec::from_iter(part));
+        part.into_iter().for_each(|key| in_surface(&rt, key));
+        assert!(!has(&rt, "workspace/preview-image-words"));
+    }
     let rt = shown(drawing);
     assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some("80 B"));
     assert_eq!(a11y(&rt, "workspace/preview-image-words").value(), Some("title\n…"));

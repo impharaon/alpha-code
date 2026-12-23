@@ -46,6 +46,19 @@ fn document_body(rendition: &codepuppy_preview::OfficeRendition) -> feature_work
     }
 }
 
+fn picture_view(picture: &codepuppy_preview::PictureState) -> feature_workspace::PictureView {
+    use codepuppy_preview::PictureState;
+    use feature_workspace::PictureView;
+    match picture {
+        PictureState::NotDecoded => PictureView::None,
+        PictureState::Decoding(_) => PictureView::Decoding,
+        PictureState::Drawn(picture) => {
+            PictureView::Drawn { width: picture.width, height: picture.height, rgba: picture.rgba.clone() }
+        }
+        PictureState::Unreadable => PictureView::Unreadable,
+    }
+}
+
 /// The preview pane of one window, from the preview domain's pane.
 pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_workspace::PreviewPaneView {
     use codepuppy_preview::{IntegrityStatus, PreviewBody, PreviewStatus};
@@ -69,12 +82,13 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
             body: match &ready.body {
                 PreviewBody::Text { text, .. } => PreviewBodyView::Text { text: text.clone() },
                 PreviewBody::Office(rendition) => document_body(rendition),
-                PreviewBody::Image(image) => PreviewBodyView::Image(feature_workspace::ImageView {
-                    media_type: image.media_type,
-                    size: image.size,
+                PreviewBody::Image { summary, picture } => PreviewBodyView::Image(feature_workspace::ImageView {
+                    media_type: summary.media_type,
+                    size: summary.size,
                     bytes: ready.content.map(|content| content.byte_len).unwrap_or_default(),
-                    words: image.words.clone(),
-                    more: image.truncated,
+                    words: summary.words.clone(),
+                    more: summary.truncated,
+                    picture: picture_view(picture),
                 }),
                 PreviewBody::Web { .. } => PreviewBodyView::NativeSurface,
             },
@@ -208,7 +222,7 @@ pub fn shows_text(pane: &codepuppy_preview::PaneSnapshot) -> bool {
         ContentKind::PlainCodeOrDiff | ContentKind::MarkdownDoc | ContentKind::SandboxedHtml => true,
         // A drawing is a text too.
         ContentKind::ImageMedia => {
-            matches!(&ready.body, PreviewBody::Image(image) if image.media_type == Some("image/svg+xml"))
+            matches!(&ready.body, PreviewBody::Image { summary, .. } if summary.media_type == Some("image/svg+xml"))
         }
         _ => false,
     }

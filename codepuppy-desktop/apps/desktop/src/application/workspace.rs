@@ -9,14 +9,17 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+use codepuppy_contracts::entities::McpAppViewId;
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_platform::filesystem::{
     FOLDER_ENTRIES, GitChange, GitError, GitHunk, TREE_ROWS, TreeRow, WorkspaceGit, list_tree_with_limits,
     read_pinned_file,
 };
 use codepuppy_platform::pty::{interactive_shell, keep_permissions};
+use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces};
 use codepuppy_platform::{
-    ContainmentError, PtyError, PtySessionHandle, PtySize, resolve_contained_file, sync_directory,
+    ContainmentError, NativeWebViewBackend, PreviewDocumentSource, PtyError, PtySessionHandle, PtySize,
+    WebSurfaceError, resolve_contained_file, sync_directory,
 };
 use codepuppy_storage::{WriteHardening, write_durable};
 use codepuppy_ui::Message;
@@ -387,6 +390,11 @@ impl HostCore {
                         failed.push(codepuppy_preview::Command::OfficeFailed { window, request });
                     }
                 }
+                (codepuppy_preview::Effect::DecodePicture(job), Some(_)) => {
+                    if self.decode_picture(job.clone()).is_err() {
+                        failed.push(picture_of(job, None));
+                    }
+                }
                 (other, _) => self.previews.effects.push(other.clone()),
             }
         }
@@ -429,6 +437,21 @@ impl HostCore {
             Box::new(move |core, _, _| core.preview(answer).err())
         };
         self.submit_lane_work_or(Some(window), LaneName::Folder, put_back, convert)
+    }
+
+    /// Decodes the pixels of a verified image on the folder lane, as [`Self::convert_document`] does a
+    /// document.
+    fn decode_picture(&mut self, job: codepuppy_preview::PictureJob) -> Result<(), TaskSubmitError> {
+        let window = job.window;
+        let source = self.previews.service.document(&job.source_digest);
+        let ended = picture_of(&job, None);
+        let put_back = move |core: &mut HostCore, _: &ReceiptTag| drop(core.preview(ended));
+        let decode = move || -> HostApply {
+            let picture = source.and_then(|source| codepuppy_preview::decode_picture(&job, &source));
+            let answer = picture_of(&job, picture);
+            Box::new(move |core, _, _| core.preview(answer).err())
+        };
+        self.submit_lane_work_or(Some(window), LaneName::Folder, put_back, decode)
     }
 
     fn apply_preview(
@@ -520,6 +543,20 @@ impl HostCore {
         let line = self.workspace.service.with_work(window, |work| work.line.clone());
         if matches!(&line, TypedLine::File(key) if self.shown_file(window).as_ref() != Some(key)) {
             self.type_for_page(window);
+        }
+    }
+
+    /// Tells the preview pane of `window` whether the window draws the region of its native view now: not
+    /// on another page, nor while the file is edited in its place.
+    fn follow_region(&mut self, window: WindowId) {
+        let is_on_page = self.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Workspace);
+        let file = self.shown_file(window).filter(|_| is_on_page);
+        let is_edited =
+            file.is_some_and(|key| self.workspace.service.with_work(window, |work| work.drafts.contains_key(&key)));
+        let shown = is_on_page && !is_edited;
+        let previews = &self.previews.service;
+        if previews.shows_region(window) != shown && previews.pane(window).is_some() {
+            self.preview(codepuppy_preview::Command::ShowRegion { window, shown }).ok();
         }
     }
 
@@ -1107,6 +1144,7 @@ impl HostCore {
         self.store_last_folder();
         for window in self.windows.ids() {
             self.follow_preview(window);
+            self.follow_region(window);
             let shown = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Workspace);
             let Some(ChatSlot { workspace, directory, .. }) = shown.and_then(|state| state.chat.clone()) else {
                 continue;
@@ -1144,6 +1182,15 @@ impl HostCore {
         }
         changed
     }
+}
+
+/// What becomes of `job`: its pixels, or that there are none.
+fn picture_of(
+    job: &codepuppy_preview::PictureJob,
+    picture: Option<codepuppy_preview::Picture>,
+) -> codepuppy_preview::Command {
+    let (window, request, source_digest) = (job.window, job.request, job.source_digest);
+    codepuppy_preview::Command::PictureDecoded { window, request, source_digest, picture }
 }
 
 /// The text part of a message `resource` names, as the timeline of a session has it or as it was
@@ -1285,6 +1332,24 @@ impl DesktopHost {
     /// that draws them; `None` as soon as no pane does.
     pub fn preview_document(&self, digest: &codepuppy_contracts::primitives::Sha256Digest) -> Option<Arc<[u8]>> {
         self.core.borrow().previews.service.document(digest)
+    }
+
+    /// The same documents for the backend that serves them to web views from a thread of its own. What a
+    /// pane does not show any more, such as after its access was withdrawn, is not served either.
+    pub fn preview_documents(&self) -> Arc<dyn PreviewDocumentSource> {
+        Arc::new(self.core.borrow().previews.service.documents())
+    }
+
+    /// Brings the native view of every window to what its preview pane says now: placed, hidden, shown
+    /// again or gone. Called after every poll by who holds `surfaces`; `binding` names the proxy of an
+    /// MCP application. Returns the views that could not be shown.
+    pub fn follow_previews<B: NativeWebViewBackend>(
+        &self,
+        surfaces: &PreviewSurfaces<B>,
+        binding: impl Fn(&McpAppViewId) -> Option<McpAppBinding>,
+    ) -> Vec<(WindowId, WebSurfaceError)> {
+        let panes = self.core.borrow().previews.service.snapshot();
+        surfaces.follow_panes(&panes, binding)
     }
 
     /// Preview effects (reads to start or cancel, native views to show or hide) since the last take.
@@ -2541,7 +2606,16 @@ mod tests {
         // Real files of real producers; the README next to them tells which.
         let samples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/codepuppy-preview/samples/");
         let sample = |name: &str| format!("{samples}{name}");
-        let real = ["python-docx.docx", "openpyxl.xlsx", "python-pptx.pptx", "quartz.pdf", "pillow.png"];
+        let real = [
+            "python-docx.docx",
+            "textutil.docx",
+            "openpyxl.xlsx",
+            "xlsxwriter.xlsx",
+            "python-pptx.pptx",
+            "quartz.pdf",
+            "reportlab.pdf",
+            "pillow.png",
+        ];
         for name in real {
             run_tool("/bin/cp", &[&sample(name), "."], &folder.0);
         }
@@ -2551,10 +2625,28 @@ mod tests {
         let mut rt = shell.headless((1280.0, 2400.0), Env::new(false, 2.0));
         draw(&mut rt);
         let expected = [
-            ("python-docx.docx", "workspace/preview-pages", "First bold & plain text\twith a tab"),
-            ("openpyxl.xlsx", "workspace/preview-pages", "1 · 预算\nItem\tCost\n电脑 <1>\t1299.5\t\tTRUE"),
-            ("python-pptx.pptx", "workspace/preview-pages", "2 · Agenda\nFirst point"),
+            (
+                "python-docx.docx",
+                "workspace/preview-pages",
+                "━━ 1 ━━\n\n季度计划\n────────\n\nFirst bold & plain text\twith a tab",
+            ),
+            ("python-docx.docx", "workspace/preview-pages", "Name │ Amount\n甲   │ 12\n"),
+            ("python-docx.docx", "workspace/preview-pages", "━━ 2 ━━\n\nOn the second page"),
+            ("textutil.docx", "workspace/preview-pages", "会议纪要\nAgreed & signed.\n第二段"),
+            (
+                "openpyxl.xlsx",
+                "workspace/preview-pages",
+                "━━ 1 · 预算 ━━\n\nItem     │ Cost\n电脑 <1> │ 1299.5 │  │ TRUE\n",
+            ),
+            (
+                "python-pptx.pptx",
+                "workspace/preview-pages",
+                "━━ 2 · Agenda ━━\n\nFirst point\nSecond point\n\nleft │ right",
+            ),
+            ("openpyxl.xlsx", "workspace/preview-pages", "━━ 2 · Second ━━\n\n │ alone"),
+            ("xlsxwriter.xlsx", "workspace/preview-pages", "Region     │ Total\n华东       │ 42\n"),
             ("quartz.pdf", "workspace/preview-pages", "第二行 with 中文"),
+            ("reportlab.pdf", "workspace/preview-pages", "━━ 2 ━━\n\nPage two – café"),
             ("pillow.png", "workspace/preview-image", "image/png · 48 × 32 · "),
             ("drawing.svg", "workspace/preview-image", "image/svg+xml · 30 × 20 · "),
             ("drawing.svg", "workspace/preview-image-words", "架构图"),
@@ -2577,6 +2669,335 @@ mod tests {
             assert_eq!((codepuppy_platform::crypto::sha256(&bytes), bytes.len() as u64), (digest, length), "{name}");
         }
         assert_eq!(host.job_error(window), None);
+    }
+
+    /// A picture Pillow 12.2.0 wrote as lossless WebP, 20 by 14 pixels of 280 colours; see `image.rs` of the
+    /// preview crate.
+    const WEBP: &str = "52494646c6000000574542505650384cb90000002f13400310896588e87fe48b100ba63884ce45ff6394c1712349\
+        8a940b2f663061fdb7ea98f9fab7ad250b5a6c22c996d2d14afcd105445f12da10702382556cdb4ace79f2f570774f4306a8f13ad185\
+        261e414890629a7b9d807e0910d2098c0e0483e98455650b483d1c47849905022035ab3ba09197f38c88b4685b5daed1187bfc7f9ab8\
+        00467dfe38c59f8bcf351a678ab80156347e004d2466808182b84d830f2dd00c189855bbb599d6b8ee6f0402a0a1b88cf3cd0000";
+
+    /// The size, the colours and the digest of the picture the page of `window` mounts now.
+    fn picture(host: &DesktopHost, window: WindowId) -> Option<((u32, u32), usize, String)> {
+        let page = feature_workspace::view(&props(host, window));
+        assert_eq!(page.validate(), Ok(()));
+        let codepuppy_ui::Node::RasterImage { width, height, rgba, .. } = page.find(feature_workspace::PICTURE_KEY)?
+        else {
+            panic!("the picture is no picture")
+        };
+        let colours: BTreeSet<&[u8]> = rgba.chunks(4).collect();
+        Some(((*width, *height), colours.len(), codepuppy_platform::crypto::sha256(rgba).to_hex()))
+    }
+
+    #[test]
+    fn an_image_is_drawn_with_its_own_pixels_and_a_cut_one_with_none() {
+        let folder = Folder::new("pictures", &[("notes.md", "# notes")]);
+        let samples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/codepuppy-preview/samples/");
+        for name in ["pillow.png", "pillow.jpg", "pillow-rgb.png", "pillow-baseline.jpg", "pillow-progressive.jpg"] {
+            run_tool("/bin/cp", &[&format!("{samples}{name}"), "."], &folder.0);
+        }
+        let write = "printf %s \"$1\" | xxd -r -p >lossless.webp && head -c 300 pillow-rgb.png >cut.png";
+        run_tool("/bin/sh", &["-c", write, "sh", WEBP], &folder.0);
+        let host = real_host(Some(&folder), |_| {});
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 2400.0), Env::new(false, 2.0));
+        draw(&mut rt);
+        // The digests are those of the pixels Pillow reads of the same files.
+        let expected = [
+            ("pillow.png", (48, 32), 1, "2f0041abc3dd987bf896e66b61838d4826cb1920f7b20d77e376f323131a0cda"),
+            ("pillow.jpg", (48, 32), 1, "8d73960a06a44eb2cd17c86ef2f15467c93ba46061646972ab5a83c94342a664"),
+            ("pillow-rgb.png", (40, 24), 642, "42d01f2c9086081207f92f432ae26506b1204f700b10a55625bea7e788dc1508"),
+            ("pillow-baseline.jpg", (40, 24), 949, "efd4e0039b2c30bb44450b8bf6eb6661e3fd7361e37ac74a666c87e4ef0f4ca4"),
+            (
+                "pillow-progressive.jpg",
+                (40, 24),
+                889,
+                "ef31c91887c06921b3d550becad879c8a88853919f7fa4cbe75f4925419b88be",
+            ),
+            ("lossless.webp", (20, 14), 280, "abc8e6735bf7811eaa8b8605ba56c304f726da6014739c44dcd00ea8d13b1327"),
+        ];
+        let open = |rt: &mut Runtime<WindowShell>, name: &str| {
+            let index = files(&host, window).iter().position(|path| path == name).unwrap();
+            choose(rt, window, feature_workspace::FILES_KEY, index);
+        };
+        let role = |rt: &Runtime<WindowShell>, key: &str| {
+            let nodes = rt.accessibility_tree().nodes;
+            nodes.into_iter().find(|(_, node)| node.author_id() == Some(key)).map(|(_, node)| node.role())
+        };
+        for (name, size, colours, digest) in expected {
+            open(&mut rt, name);
+            assert_eq!(picture(&host, window), Some((size, colours, digest.to_owned())), "{name}");
+            // It is in the drawn page, in its own size.
+            assert_eq!(role(&rt, feature_workspace::PICTURE_KEY), Some(codepuppy_ui::host::A11yRole::Image), "{name}");
+            let drawn =
+                rt.elements().into_iter().find(|info| info.key.as_deref() == Some(feature_workspace::PICTURE_KEY));
+            let [_, _, width, height] = drawn.unwrap().rect;
+            assert_eq!((width as u32, height as u32), size, "{name}");
+        }
+
+        // A cut one says what it is and shows neither its own pixels nor those of the one before.
+        open(&mut rt, "cut.png");
+        assert_eq!(picture(&host, window), None);
+        assert!(rt.find("workspace/preview-image").is_some() && rt.find("workspace/preview-picture-failed").is_some());
+        assert_eq!(role(&rt, feature_workspace::PICTURE_KEY), None);
+
+        // Pixels that arrive after the window went on are dropped.
+        host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("pillow-rgb.png") }).unwrap();
+        while !matches!(page_state(&host, window), PreviewPaneState::Ready { .. }) {
+            std::thread::sleep(Duration::from_millis(1));
+            host.poll_background();
+        }
+        open(&mut rt, "notes.md");
+        assert_eq!(shown_text(&host, window).as_deref(), Some("# notes"));
+        assert_eq!((picture(&host, window), role(&rt, feature_workspace::PICTURE_KEY)), (None, None));
+        assert_eq!(host.job_error(window), None);
+    }
+
+    /// Grants the files of a folder and one MCP application to the first account until it is told not to.
+    struct Granting {
+        root: CanonicalDirectory,
+        is_revoked: AtomicBool,
+    }
+
+    const APP: &str = "view_calendar";
+
+    impl codepuppy_preview::Ports for Granting {
+        fn authorise(
+            &self,
+            resource: &PreviewResourceRef,
+            fence: &EpochFence,
+        ) -> Result<codepuppy_preview::AuthorisedResource, codepuppy_preview::DomainError> {
+            use codepuppy_preview::{AuthorisedResource, ContentFacts, ReadPlan, ResolvedLocation};
+            if self.is_revoked.load(Ordering::SeqCst) || fence.account_epoch != AccountEpoch::new(1) {
+                return Err(codepuppy_preview::DomainError::NotAuthorised);
+            }
+            let (location, plan) = match resource {
+                PreviewResourceRef::WorkspaceFile { relative_path: path, .. } => {
+                    let real_path = format!("{}/{path}", self.root.as_str());
+                    let facts = ContentFacts { name: path.clone(), ..ContentFacts::default() };
+                    let plan = ReadPlan::Bytes { facts, integrity: Default::default() };
+                    (Some(ResolvedLocation { root: self.root.clone(), real_path }), plan)
+                }
+                PreviewResourceRef::McpAppView { view_id } => (None, ReadPlan::McpApp { view_id: view_id.clone() }),
+                _ => return Err(codepuppy_preview::DomainError::NotAuthorised),
+            };
+            Ok(AuthorisedResource { fence: fence.clone(), location, plan })
+        }
+    }
+
+    /// A page of the folder and an MCP application, in the views the production backend holds for them.
+    #[test]
+    fn a_native_view_is_there_only_while_its_page_is_drawn_and_may_be_shown() {
+        use codepuppy_contracts::primitives::Redacted;
+        use codepuppy_platform::web_surface::{
+            BackendOperation, OffscreenCaptureSpec, SurfaceBounds, SurfacePlacement, preview_document_url,
+        };
+        use codepuppy_platform::{
+            ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, SurfaceSpec, WalletOwner, WebSurfaceCarrier,
+            WebSurfaceHandle,
+        };
+        use codepuppy_preview::{Command, NativeBounds, OverlayKind};
+        const PAGE: &str = "<!doctype html><h1>报告</h1>";
+        let folder = Folder::new("native", &[("report.html", PAGE), ("other.html", "<p>other</p>")]);
+        let grants = Arc::new(Granting { root: folder.directory(), is_revoked: AtomicBool::new(false) });
+        let granted = Arc::clone(&grants);
+        let host = real_host(Some(&folder), |environment| {
+            environment.preview_authority = Some(granted);
+            environment.preview_reader = Some(Arc::new(codepuppy_platform::PlatformPreviewReader::default()));
+        });
+        let epoch = AccountEpoch::new(1);
+        let backend = PlatformWebSurfaceBackend::new(folder.0.join("Partitions"));
+        backend.serve_documents(host.preview_documents());
+        let carrier = Arc::new(ManagedWebSurfaceCarrier::new(backend, None, epoch));
+        let surfaces = PreviewSurfaces::new(Arc::clone(&carrier));
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 1800.0), Env::new(false, 2.0));
+        draw(&mut rt);
+
+        let binding = |view: &McpAppViewId| {
+            Some(McpAppBinding {
+                view: view.clone(),
+                origin_id: String::from("a1"),
+                proxy_port: 47011,
+                proxy_token: Redacted::new("0123456789abcdef".repeat(4)),
+                connect_origins: Vec::new(),
+                resource_origins: Vec::new(),
+            })
+        };
+        // What the application does on every frame: poll, draw, and bring the native views along.
+        let step = |rt: &mut Runtime<WindowShell>| {
+            draw(rt);
+            assert_eq!(host.follow_previews(&surfaces, binding), []);
+        };
+        let place = || {
+            let bounds = NativeBounds { x: 640, y: 48, width: 480, height: 600 };
+            let mode = Surface::Workspace.mode();
+            host.preview_command(Command::PlaceNative { window, mode, bounds }).unwrap();
+        };
+        let full = SurfaceBounds { x: 640, y: 48, width: 480, height: 600 };
+        let on_screen = Some(SurfacePlacement::Attached { bounds: full, focused: true });
+        let body = |handle| {
+            let state = carrier.backend().surface(handle)?;
+            Some(String::from_utf8(state.document?.body?.to_vec()).unwrap())
+        };
+        let open = |rt: &mut Runtime<WindowShell>, path: &str| {
+            host.workspace_action(window, WorkspaceAction::OpenFile { path: path.to_owned() }).unwrap();
+            step(rt);
+            place();
+            step(rt);
+        };
+
+        open(&mut rt, "report.html");
+        let page = WebSurfaceHandle(1);
+        carrier.focus(page).unwrap();
+        assert_eq!((body(page).as_deref(), carrier.placement(page)), (Some(PAGE), on_screen));
+
+        // On another page of the same window nothing of it covers what is drawn there; it comes back as it was.
+        for elsewhere in [Surface::Conversation, Surface::Models, Surface::Settings] {
+            host.set_surface(window, elsewhere);
+            step(&mut rt);
+            assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached), "{elsewhere:?}");
+            host.set_surface(window, Surface::Workspace);
+            step(&mut rt);
+            assert_eq!(carrier.placement(page), on_screen, "back from {elsewhere:?}");
+        }
+        let overlay = OverlayKind::Modal;
+        host.preview_command(Command::OpenOverlay { window, overlay, focus: None }).unwrap();
+        step(&mut rt);
+        assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached));
+        host.preview_command(Command::CloseOverlay { window, overlay }).unwrap();
+        step(&mut rt);
+        assert_eq!(carrier.placement(page), on_screen);
+        // The editor of the same file takes its place.
+        press(&mut rt, "workspace/file-edit");
+        step(&mut rt);
+        assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached));
+        // Given up, the file is read again, and its view comes back once the layout has a place for it.
+        press(&mut rt, "workspace/file-discard");
+        place();
+        step(&mut rt);
+        assert_eq!((carrier.placement(page), body(page).as_deref()), (on_screen, Some(PAGE)));
+
+        // A capture of the same document off the screen.
+        let digest = codepuppy_platform::crypto::sha256(PAGE.as_bytes());
+        let spec = OffscreenCaptureSpec {
+            css_width: 800,
+            css_height: 600,
+            device_scale_factor_percent: 200,
+            timeout_ms: 1_000,
+        };
+        let capture = carrier.open_surface(&SurfaceSpec::OffscreenHtmlCapture(spec), epoch).unwrap();
+        carrier.navigate(capture, &preview_document_url(&digest)).unwrap();
+        let frame = carrier.backend().surface(capture).unwrap().capture.unwrap();
+        assert_eq!((frame.document, frame.pixel_width, frame.pixel_height), (digest, 1600, 1200));
+
+        // Access is withdrawn: what is shown of it is gone in that very command, before any view follows.
+        let is_gone = |why: &str| {
+            assert_eq!((body(page), body(capture)), (None, None), "{why}");
+            assert!(carrier.backend().surface(capture).is_none_or(|state| state.capture.is_none()), "{why}");
+            let refused = Err(WebSurfaceError::Backend(BackendOperation::Load));
+            assert_eq!(carrier.navigate(capture, &preview_document_url(&digest)), refused, "{why}");
+        };
+        grants.is_revoked.store(true, Ordering::SeqCst);
+        host.preview_command(Command::Reauthorise).unwrap();
+        is_gone("withdrawn");
+        step(&mut rt);
+        assert!(carrier.backend().surface(page).is_none(), "and its view is destroyed");
+        assert_eq!(page_state(&host, window), PreviewPaneState::NotAuthorised);
+
+        // An MCP application takes the place, in its own shell.
+        grants.is_revoked.store(false, Ordering::SeqCst);
+        let view_id = McpAppViewId::new(APP).unwrap();
+        host.open_preview(window, PreviewResourceRef::McpAppView { view_id }).unwrap();
+        place();
+        step(&mut rt);
+        let app = WebSurfaceHandle(3);
+        assert!(body(app).unwrap().contains(r#"<iframe src="codepuppy-mcp-app://app-a1/""#));
+        assert!(matches!(carrier.placement(app), Some(SurfacePlacement::Attached { .. })));
+        host.set_surface(window, Surface::Conversation);
+        step(&mut rt);
+        assert_eq!(carrier.placement(app), Some(SurfacePlacement::Detached));
+        host.set_surface(window, Surface::Workspace);
+
+        // The folder is closed with a page of it open.
+        open(&mut rt, "other.html");
+        let other = WebSurfaceHandle(4);
+        assert!(carrier.backend().surface(app).is_none(), "one view per window");
+        assert_eq!(body(other).as_deref(), Some("<p>other</p>"));
+        host.workspace_action(window, WorkspaceAction::CloseWorkspace).unwrap();
+        assert_eq!(body(other), None, "in the same moment");
+        step(&mut rt);
+        assert!(carrier.backend().surface(other).is_none());
+
+        // The account changes with a page open: the carrier hears of it first and nothing waits for the pane.
+        host.workspace_action(window, WorkspaceAction::OpenDirectory { path: folder.directory().as_str().into() })
+            .unwrap();
+        step(&mut rt);
+        open(&mut rt, "report.html");
+        let last = WebSurfaceHandle(5);
+        assert_eq!(body(last).as_deref(), Some(PAGE));
+        let report = carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
+        assert_eq!((report.closed, report.failures), (vec![capture, last], Vec::new()));
+        assert!(carrier.backend().surface(last).is_none());
+        let engine_generation = host.preview_pane(window).unwrap().fence.engine_generation;
+        host.preview_command(Command::FenceChanged { account_epoch: AccountEpoch::new(2), engine_generation }).unwrap();
+        step(&mut rt);
+        assert_eq!(page_state(&host, window), PreviewPaneState::NotAuthorised);
+        assert_eq!(host.preview_document(&digest), None);
+
+        // A closed window leaves no view either.
+        host.close_window(window);
+        assert_eq!(host.follow_previews(&surfaces, binding), []);
+        assert_eq!(carrier.close(last), Err(WebSurfaceError::AlreadyClosed));
+    }
+
+    #[test]
+    fn nothing_of_a_document_or_picture_is_left_once_its_access_is_withdrawn() {
+        let folder = Folder::new("withdrawn", &[]);
+        let samples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/codepuppy-preview/samples/");
+        let shown = [
+            ("python-docx.docx", "workspace/preview-pages"),
+            ("openpyxl.xlsx", "workspace/preview-pages"),
+            ("python-pptx.pptx", "workspace/preview-pages"),
+            ("reportlab.pdf", "workspace/preview-pages"),
+            ("pillow-rgb.png", feature_workspace::PICTURE_KEY),
+        ];
+        for (name, _) in shown {
+            run_tool("/bin/cp", &[&format!("{samples}{name}"), "."], &folder.0);
+        }
+        let grants = Arc::new(Granting { root: folder.directory(), is_revoked: AtomicBool::new(false) });
+        let granted = Arc::clone(&grants);
+        let host = real_host(Some(&folder), |environment| {
+            environment.preview_authority = Some(granted);
+            environment.preview_reader = Some(Arc::new(codepuppy_platform::PlatformPreviewReader::default()));
+        });
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 2400.0), Env::new(false, 2.0));
+        draw(&mut rt);
+        for (name, key) in shown {
+            let index = files(&host, window).iter().position(|path| path == name).unwrap();
+            choose(&mut rt, window, feature_workspace::FILES_KEY, index);
+            assert!(rt.find(key).is_some(), "{name}");
+            let ready = host.preview_pane(window).unwrap().status;
+            let codepuppy_preview::PreviewStatus::Ready(ready) = ready else { panic!("{name}: {ready:?}") };
+            let digest = ready.content.unwrap().digest;
+            assert!(host.preview_documents().document(&digest).is_some(), "{name}");
+
+            grants.is_revoked.store(true, Ordering::SeqCst);
+            host.preview_command(codepuppy_preview::Command::Reauthorise).unwrap();
+            assert!(host.preview_documents().document(&digest).is_none(), "{name}");
+            assert_eq!(page_state(&host, window), PreviewPaneState::NotAuthorised, "{name}");
+            draw(&mut rt);
+            assert!(rt.find(key).is_none() && rt.find(feature_workspace::PREVIEW_SURFACE_KEY).is_none(), "{name}");
+            // Opened again, it is refused, though its pages were converted before.
+            choose(&mut rt, window, feature_workspace::FILES_KEY, index);
+            assert_eq!(page_state(&host, window), PreviewPaneState::NotAuthorised, "{name}");
+            grants.is_revoked.store(false, Ordering::SeqCst);
+        }
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! Word, Excel and PowerPoint documents: XML parts in a ZIP archive that name each other through
 //! relationships (ECMA-376).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::Output;
 use super::xml::{Event, Xml};
 use super::zip::Archive;
+use super::{Output, layout};
 use crate::office::OfficeAdvisory;
 
 /// The end of the relationship type that leads to a document's main part.
@@ -74,18 +74,38 @@ fn resolved(folder: &str, target: &str) -> String {
     path.join("/")
 }
 
-/// Running text: paragraphs on lines of their own, the cells of a table row on one line.
+/// Running text: paragraphs on lines of their own, each table laid out as one.
 #[derive(Default)]
 struct Flow {
     text: String,
     /// The table cells that are open, one inside the other.
     cells: usize,
+    /// Where the rows of the open table start in `text`, a line each with tabs between the cells.
+    table: Option<usize>,
+    /// The open paragraph is a heading.
+    is_heading: bool,
 }
 
 impl Flow {
-    /// Takes the end of an element that lays text out.
-    fn close(&mut self, name: &str) {
+    /// Takes the start of an element that lays text out.
+    fn open(&mut self, name: &str) {
         match name {
+            "tbl" if self.cells == 0 => {
+                self.text.push('\n');
+                self.table = Some(self.text.len());
+            }
+            "tc" => self.cells += 1,
+            _ => {}
+        }
+    }
+
+    /// Takes the end of one. A table is laid out within `room` bytes.
+    fn close(&mut self, name: &str, room: usize) {
+        match name {
+            "p" if std::mem::take(&mut self.is_heading) && self.cells == 0 => {
+                let rule = layout::rule(self.text.rsplit('\n').next().unwrap_or_default());
+                self.text.extend(["\n", &rule, "\n\n"]);
+            }
             "p" => self.text.push(if self.cells > 0 { ' ' } else { '\n' }),
             "tc" => {
                 self.cells = self.cells.saturating_sub(1);
@@ -93,45 +113,123 @@ impl Flow {
                 self.text.push(if self.cells > 0 { ' ' } else { '\t' });
             }
             "tr" if self.cells == 0 => self.text.push('\n'),
+            "tbl" if self.cells == 0 => {
+                self.lay_out(room);
+                self.table = None;
+                self.text.push('\n');
+            }
             _ => {}
         }
     }
+
+    /// The paragraph that is open is a heading, set apart from what is before it.
+    fn head(&mut self) {
+        self.is_heading = true;
+        if self.cells == 0 {
+            self.text.push('\n');
+        }
+    }
+
+    /// A tab or the end of a line. A cell keeps to its line and its column.
+    fn mark(&mut self, mark: char) {
+        self.text.push(if self.cells > 0 { ' ' } else { mark });
+    }
+
+    fn lay_out(&mut self, room: usize) {
+        if let Some(start) = self.table {
+            let rows = self.text.split_off(start.min(self.text.len()));
+            self.text.push_str(&layout::table(&rows, room));
+        }
+    }
+
+    /// The text so far. A table that is still open goes on after it.
+    fn take(&mut self, room: usize) -> String {
+        self.lay_out(room);
+        self.table = self.table.map(|_| 0);
+        std::mem::take(&mut self.text)
+    }
+}
+
+/// The ids of the paragraph styles of `xml` that are headings, by the names they have in every language
+/// of Word or by the level they take in the outline.
+fn heading_styles(xml: &str) -> BTreeSet<String> {
+    let (mut styles, mut style) = (BTreeSet::new(), None);
+    for event in Xml::new(xml) {
+        let Event::Open(tag) = event else { continue };
+        let value = || tag.prefixed("val").unwrap_or_default();
+        let is_heading = match tag.name {
+            "style" => {
+                style = tag.prefixed("styleId").filter(|_| tag.prefixed("type").as_deref() == Some("paragraph"));
+                false
+            }
+            "name" => {
+                let name = value().to_lowercase();
+                name.starts_with("heading ") || matches!(name.as_str(), "title" | "subtitle")
+            }
+            "outlineLvl" => is_outlined(&value()),
+            _ => false,
+        };
+        if is_heading {
+            styles.extend(style.take());
+        }
+    }
+    styles
+}
+
+/// Whether `level` is one of the nine of an outline; the tenth is that of plain text.
+fn is_outlined(level: &str) -> bool {
+    level.parse().is_ok_and(|level: u8| level < 9)
 }
 
 pub(super) fn docx(source: &[u8], output: &mut Output<'_>) -> Option<()> {
     let parts = Parts::open(source, output)?;
     let main = parts.main("word/document.xml", output);
     let xml = parts.text(&main, output)?;
+    let related = parts.related(&main, output);
+    let styles = related.values().find(|(_, kind)| kind.ends_with("/styles"));
+    let styles = styles.and_then(|(path, _)| parts.text(path, output));
+    let headings = styles.map(|xml| heading_styles(&xml)).unwrap_or_default();
     let (mut flow, mut is_document, mut is_text) = (Flow::default(), false, false);
+    // How the open paragraph looks is read for whether it is a heading; it defines tabs of its own.
+    let mut is_look = false;
     let mut events = Xml::new(&xml);
     while let Some(event) = events.next() {
         match event {
             Event::Open(tag) => match tag.name {
                 "document" => is_document = true,
-                // The same content for readers that do not know the first choice, and how a
-                // paragraph looks, which defines tabs of its own.
-                "Fallback" | "pPr" => events.pass(tag.name),
+                // The same content for readers that do not know the first choice, and how a paragraph
+                // looked before a change.
+                "Fallback" | "pPrChange" => events.pass(tag.name),
+                "pPr" => is_look = true,
+                "pStyle" | "outlineLvl" if is_look && !flow.is_heading => {
+                    let value = tag.prefixed("val").unwrap_or_default();
+                    if headings.contains(&value) || tag.name == "outlineLvl" && is_outlined(&value) {
+                        flow.head();
+                    }
+                }
+                _ if is_look => {}
                 "t" => is_text = true,
-                "tab" => flow.text.push('\t'),
+                "tab" => flow.mark('\t'),
                 "noBreakHyphen" => flow.text.push('-'),
-                "cr" => flow.text.push('\n'),
-                "tc" => flow.cells += 1,
+                "cr" => flow.mark('\n'),
                 // Where Word broke the page when it saved; right after a break of the author's own
                 // it is the same one.
-                "lastRenderedPageBreak" if flow.text.trim().is_empty() => flow.text.clear(),
+                "lastRenderedPageBreak" if flow.text.trim().is_empty() => drop(flow.take(0)),
                 "br" if tag.plain("type").or_else(|| tag.prefixed("type")).as_deref() != Some("page") => {
-                    flow.text.push('\n');
+                    flow.mark('\n');
                 }
                 "br" | "lastRenderedPageBreak" => {
                     if !output.has_room_for_page() {
                         return Some(());
                     }
-                    output.push(None, &std::mem::take(&mut flow.text));
+                    let text = flow.take(output.text_room);
+                    output.push(None, &text);
                 }
-                _ => {}
+                name => flow.open(name),
             },
             Event::Close("t") => is_text = false,
-            Event::Close(name) => flow.close(name),
+            Event::Close("pPr") => is_look = false,
+            Event::Close(name) => flow.close(name, output.text_room),
             Event::Text(text) if is_text => flow.text.push_str(&text),
             Event::Text(_) => {}
         }
@@ -139,9 +237,10 @@ pub(super) fn docx(source: &[u8], output: &mut Output<'_>) -> Option<()> {
             break;
         }
     }
-    let is_rest = !flow.text.trim().is_empty() || output.pages.is_empty();
+    let rest = flow.take(output.text_room);
+    let is_rest = !rest.trim().is_empty() || output.pages.is_empty();
     if is_document && is_rest && output.has_room_for_page() {
-        output.push(None, &flow.text);
+        output.push(None, &rest);
     }
     is_document.then_some(())
 }
@@ -216,8 +315,7 @@ fn column(reference: &str) -> Option<usize> {
     number.take(3).fold(0, |column, letter| column * 26 + letter).checked_sub(1)
 }
 
-/// The cells of a worksheet: a row on a line, a tab from one column to the next, and an empty line
-/// for rows that are left out.
+/// The cells of a worksheet as a table: a row on a line, and an empty line for rows that are left out.
 fn sheet(xml: &str, strings: &SharedStrings, output: &Output<'_>) -> String {
     let mut text = String::new();
     let (mut kind, mut value, mut is_value) = (String::new(), String::new(), false);
@@ -269,7 +367,7 @@ fn sheet(xml: &str, strings: &SharedStrings, output: &Output<'_>) -> String {
             break;
         }
     }
-    text
+    layout::table(&text, output.text_room)
 }
 
 pub(super) fn pptx(source: &[u8], output: &mut Output<'_>) -> Option<()> {
@@ -311,15 +409,14 @@ fn slide(xml: &str, output: &Output<'_>) -> (Option<String>, String) {
                 "sp" => (shape, is_title) = (flow.text.len(), false),
                 "ph" => is_title = tag.plain("type").is_some_and(|kind| matches!(kind.as_str(), "title" | "ctrTitle")),
                 "t" => is_text = true,
-                "br" => flow.text.push('\n'),
-                "tc" => flow.cells += 1,
-                _ => {}
+                "br" => flow.mark('\n'),
+                name => flow.open(name),
             },
             Event::Close("t") => is_text = false,
             Event::Close("sp") if std::mem::take(&mut is_title) && title.is_none() => {
                 title = Some(flow.text.split_off(shape.min(flow.text.len())));
             }
-            Event::Close(name) => flow.close(name),
+            Event::Close(name) => flow.close(name, output.text_room),
             Event::Text(text) if is_text => flow.text.push_str(&text),
             Event::Text(_) => {}
         }
@@ -327,5 +424,5 @@ fn slide(xml: &str, output: &Output<'_>) -> (Option<String>, String) {
             break;
         }
     }
-    (title, flow.text)
+    (title, flow.take(output.text_room))
 }

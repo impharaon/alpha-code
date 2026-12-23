@@ -572,8 +572,16 @@ fn covering_window_ui_hides_the_native_view_and_restores_focus() {
     assert_eq!(service.pane(WINDOW).unwrap().native.occlusion, OcclusionState::Hidden);
     let chat =
         service.apply(Command::SetMode { window: WINDOW, mode: SurfaceMode::Chat, focus: None }, &adapter).unwrap();
-    assert_eq!(shown_native(&chat), Some(placement));
+    assert_eq!(shown_native(&chat), Some(placement.clone()));
     assert_eq!(chat.restore_focus, Some(focus));
+
+    // Another page of the same mode, or a picker over the page.
+    let region = |shown| Command::ShowRegion { window: WINDOW, shown };
+    assert!(service.shows_region(WINDOW), "a window that never said otherwise draws it");
+    assert_eq!(service.apply(region(false), &adapter).unwrap().effects, [Effect::HideNative { window: WINDOW }]);
+    assert_eq!(service.pane(WINDOW).unwrap().native.occlusion, OcclusionState::Hidden);
+    assert!(!service.shows_region(WINDOW) && service.apply(region(false), &adapter).unwrap().effects.is_empty());
+    assert_eq!(shown_native(&service.apply(region(true), &adapter).unwrap()), Some(placement));
 
     let minimized = service.apply(Command::SetMinimized { window: WINDOW, minimized: true }, &adapter).unwrap();
     assert_eq!(minimized.effects, [Effect::HideNative { window: WINDOW }]);
@@ -622,6 +630,115 @@ fn a_document_being_converted_keeps_its_bytes_until_its_pages_are_there_or_it_is
     assert_eq!(service.document(&job.source_digest).as_deref(), Some(b"deck-bytes".as_slice()));
     service.apply(Command::OfficeFailed { window: WINDOW, request: job.request }, &adapter).unwrap();
     assert_eq!(service.document(&job.source_digest), None);
+}
+
+/// A real PNG of more than one colour.
+const PICTURE: &[u8] = include_bytes!("../samples/pillow-rgb.png");
+
+fn decode_of(outcome: &Outcome) -> PictureJob {
+    let job = outcome.effects.iter().find_map(|effect| match effect {
+        Effect::DecodePicture(job) => Some(job.clone()),
+        _ => None,
+    });
+    job.unwrap_or_else(|| panic!("no picture to decode in {outcome:?}"))
+}
+
+fn picture(service: &PreviewService) -> PictureState {
+    match status(service) {
+        PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Image { picture, .. }, .. }) => picture,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What an adapter answers to `job`.
+fn answer(job: &PictureJob, picture: Option<Picture>) -> Command {
+    let (window, request, source_digest) = (job.window, job.request, job.source_digest);
+    Command::PictureDecoded { window, request, source_digest, picture }
+}
+
+#[test]
+fn an_image_shows_its_facts_at_once_and_its_pixels_once_they_are_decoded() {
+    let adapter = Adapter::default();
+    let mut service = service_in_workspace(&adapter);
+    let chunks = serve_file(&adapter, "chart.png", PICTURE);
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("chart.png")));
+    let job = decode_of(&deliver(&mut service, &adapter, request, &chunks));
+    assert_eq!((job.window, job.source_digest), (WINDOW, Sha256Digest::hash_bytes(PICTURE)));
+    assert_eq!(picture(&service), PictureState::Decoding(job.request));
+
+    let source = service.documents().document(&job.source_digest).unwrap();
+    let decoded = decode_picture(&job, &source).unwrap();
+    service.apply(answer(&job, Some(decoded.clone())), &adapter).unwrap();
+    assert_eq!(picture(&service), PictureState::Drawn(decoded.clone()));
+    let colours: std::collections::BTreeSet<&[u8]> = decoded.rgba.chunks(4).collect();
+    assert_eq!(((decoded.width, decoded.height), colours.len()), ((40, 24), 642));
+    // An answer that comes twice changes nothing.
+    service.apply(answer(&job, None), &adapter).unwrap();
+    assert_eq!(picture(&service), PictureState::Drawn(decoded));
+    assert!(!job.cancel.is_cancelled());
+}
+
+#[test]
+fn pixels_of_an_entry_that_was_left_are_neither_waited_for_nor_shown() {
+    let adapter = Adapter::default();
+    let mut service = service_in_workspace(&adapter);
+    let chunks = serve_file(&adapter, "chart.png", PICTURE);
+    let broken = serve_file(&adapter, "cut.png", &PICTURE[..200]);
+    serve_file(&adapter, "notes.txt", b"notes");
+    let drawing = serve_file(&adapter, "drawing.svg", b"<svg viewBox='0 0 3 2'/>");
+    let ready = |service: &mut PreviewService, path: &str, chunks: &[Vec<u8>]| {
+        let (request, _) = fetch_of(&open(service, &adapter, file(path)));
+        deliver(service, &adapter, request, chunks)
+    };
+    let decoded = |job: &PictureJob| decode_picture(job, PICTURE);
+    let whole = |job: &PictureJob| {
+        let job = PictureJob { cancel: CancellationToken::new(), ..job.clone() };
+        decoded(&job).unwrap()
+    };
+
+    // Each of these takes the image off the pane while its pixels are on their way.
+    let left: [(&str, Command); 5] = [
+        ("another file", Command::Open { window: WINDOW, resource: file("notes.txt") }),
+        ("a closed pane", Command::Close { window: WINDOW }),
+        (
+            "another account",
+            Command::FenceChanged { account_epoch: AccountEpoch::new(2), engine_generation: EngineGeneration::new(1) },
+        ),
+        ("a closed folder", Command::WorkspaceChanged { window: WINDOW, workspace: None }),
+        ("a closed window", Command::CloseWindow { window: WINDOW }),
+    ];
+    for (why, command) in left {
+        let workspace = Command::WorkspaceChanged { window: WINDOW, workspace: Some(workspace()) };
+        service.apply(workspace, &adapter).unwrap();
+        let job = decode_of(&ready(&mut service, "chart.png", &chunks));
+        service.apply(command, &adapter).unwrap();
+        assert!(job.cancel.is_cancelled(), "{why}");
+        assert_eq!(decoded(&job), None, "{why}: the decoder stops");
+        assert_eq!(service.documents().document(&job.source_digest), None, "{why}");
+        service.apply(answer(&job, Some(whole(&job))), &adapter).unwrap();
+        let shown = service.pane(WINDOW).map(|pane| format!("{:?}", pane.status)).unwrap_or_default();
+        assert!(!shown.contains("Picture {"), "{why}: {shown}");
+    }
+
+    // The bytes of a file that is cut have facts and no pixels, and nothing of the image before.
+    let workspace = Command::WorkspaceChanged { window: WINDOW, workspace: Some(workspace()) };
+    service.apply(workspace, &adapter).unwrap();
+    let job = decode_of(&ready(&mut service, "chart.png", &chunks));
+    service.apply(answer(&job, Some(whole(&job))), &adapter).unwrap();
+    let job = decode_of(&ready(&mut service, "cut.png", &broken));
+    assert_eq!(picture(&service), PictureState::Decoding(job.request));
+    service.apply(answer(&job, decode_picture(&job, &PICTURE[..200])), &adapter).unwrap();
+    assert_eq!(picture(&service), PictureState::Unreadable);
+
+    // Pixels decoded from other bytes are not those of this image.
+    let job = decode_of(&ready(&mut service, "chart.png", &chunks));
+    let other = PictureJob { source_digest: Sha256Digest::hash_bytes(b"other"), ..job.clone() };
+    service.apply(answer(&other, Some(whole(&job))), &adapter).unwrap();
+    assert_eq!(picture(&service), PictureState::Unreadable);
+
+    // A drawing has words and no pixels to decode.
+    let outcome = ready(&mut service, "drawing.svg", &drawing);
+    assert_eq!((picture(&service), outcome.effects), (PictureState::NotDecoded, Vec::new()));
 }
 
 #[test]

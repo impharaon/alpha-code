@@ -446,6 +446,7 @@ mod tests {
     use codepuppy_contracts::models::EngineModelFacts;
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+    use codepuppy_contracts::storage::RawReadOutcome;
     use codepuppy_engine::{ApprovalSource, EngineReadError, ExchangeFailure};
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
@@ -886,5 +887,64 @@ mod tests {
         host.run_command(window, Command::ApprovalAllowOnce).unwrap();
         settle(&host);
         assert_eq!((may_act(), may_act()), (Ok(()), Err(ComputerUseError::NoGrant)));
+    }
+
+    // ── permissions approved automatically ──────────────────────────────────────────────────
+
+    /// Sets the switch of the settings page and waits until it is saved.
+    fn approve_automatically(host: &DesktopHost, window: WindowId, on: bool) {
+        host.settings_action(window, SettingsAction::SetAutoApprove(on)).unwrap();
+        settle(host);
+        assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.permissions.auto_approve), Some(on));
+    }
+
+    /// The requests the engine got an answer to, and those that wait for the user.
+    fn answered_and_waiting(host: &DesktopHost, engine: &Engine) -> (Vec<(String, bool)>, Vec<String>) {
+        let waiting = host.pending_approvals().iter().map(|card| card.request.to_string()).collect();
+        (engine.answers.lock().unwrap().clone(), waiting)
+    }
+
+    fn allowed(requests: &[&str]) -> Vec<(String, bool)> {
+        requests.iter().map(|request| ((*request).to_owned(), true)).collect()
+    }
+
+    #[test]
+    fn permissions_approved_automatically_answer_once_for_as_long_as_the_switch_is_on() {
+        let (host, engine, window) = chat("auto-approve");
+        ask_for(&host, &engine, "per_waits", ("shell", &["cargo build"]), None);
+        assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![String::from("per_waits")]), "it is off");
+
+        // What waits already is answered as well: the user no longer wants to be asked about it.
+        approve_automatically(&host, window, true);
+        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&["per_waits"]), Vec::new()));
+        ask_for(&host, &engine, "per_shell", ("shell", &["cargo test"]), None);
+        ask_for(&host, &engine, "per_edit", ("edit", &["src/main.rs"]), None);
+        ask_for(&host, &engine, "per_fetch", ("webfetch", &["https://example.com/"]), None);
+        ask(&host, &engine, "per_tool", "some_plugin_tool", None);
+        let all = ["per_waits", "per_shell", "per_edit", "per_fetch", "per_tool"];
+        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&all), Vec::new()));
+
+        // Nothing was remembered: the very same calls wait for the user once it is off again.
+        let policy = host.core.borrow().approvals.policy.clone();
+        let rules = policy.read(codepuppy_storage::PolicyDocument::CapabilityRules);
+        assert_eq!(rules, Ok(RawReadOutcome::Missing));
+        approve_automatically(&host, window, false);
+        ask_for(&host, &engine, "per_again", ("shell", &["cargo test"]), None);
+        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&all), vec![String::from("per_again")]));
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_leaves_every_call_to_the_user() {
+        use codepuppy_storage::PolicyDocument::{CapabilityRules, GovernanceMaterialized};
+        for (name, document) in [("auto-rules", CapabilityRules), ("auto-governance", GovernanceMaterialized)] {
+            let (host, engine, window) = chat(name);
+            approve_automatically(&host, window, true);
+            let policy = host.core.borrow().approvals.policy.clone();
+            ask_for(&host, &engine, "per_before", ("shell", &["cargo test"]), None);
+            policy.commit(document, b"{ broken").unwrap();
+            ask_for(&host, &engine, "per_after", ("shell", &["cargo test"]), None);
+            let expected = (allowed(&["per_before"]), vec![String::from("per_after")]);
+            assert_eq!(answered_and_waiting(&host, &engine), expected, "{document:?}");
+        }
     }
 }

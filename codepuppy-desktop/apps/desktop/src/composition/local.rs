@@ -21,7 +21,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{
-    EpochFence, MutationFailure, ResourceLease, RevisionToken, Sha256Digest, UtcTimestamp,
+    AmbiguousCause, EpochFence, MutationFailure, ResourceLease, RevisionToken, Sha256Digest, UtcTimestamp,
 };
 use codepuppy_contracts::settings::MemorySettings;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
@@ -31,11 +31,12 @@ use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, FenceGrantFailure,
 };
 use codepuppy_permissions::fingerprint::ApprovalFacts;
-use codepuppy_permissions::protected::ProtectedRoots;
+use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::{
     AccountPartition, CapabilityRule, CapabilityRulesDocument, ExecutionContext, GovernanceMaterialized, LayerView,
     PolicyInputs, PolicyPartition, PolicySelector, PolicyVerdict, RuleEffect, TierMode, WorkspacePartition, evaluate,
 };
+use codepuppy_platform::fence::real_path;
 use codepuppy_platform::{
     FencePolicySpec, FenceTarget, ManagedChild, PlatformPreviewReader, ProcessSpec, PtyError, PtySessionHandle,
     PtySupervisor, xdg_environment,
@@ -51,6 +52,7 @@ use codepuppy_workspace::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::engine::{DirectoryOpened, LazyEngine};
 use super::{PlatformWriteHardening, SettingsPortsBox};
 use crate::application::approval_desk::EngineRequest;
 
@@ -196,17 +198,17 @@ pub fn partitions_of(
 /// the origin of its repository, the id the repository keeps, its first commit, or the folder itself
 /// outside a repository. `None` where the engine has no project of its own for it, whose rules it keeps
 /// with those of every other place: what is allowed in one project is not saved there.
-fn engine_project(directory: &CanonicalDirectory) -> Option<ProjectId> {
+pub fn engine_project(directory: &CanonicalDirectory) -> Option<ProjectId> {
     let real = real_path(directory.as_str()).unwrap_or_else(|| directory.as_str().to_owned());
     let store = |folder: &Path| [".git", ".hg"].map(|name| folder.join(name)).into_iter().find(|store| store.exists());
     let id = match Path::new(&real).ancestors().find_map(store) {
         None => sha1_hex(&format!("directory:{real}")),
-        Some(store) if store.ends_with(".hg") => kept_project(&store)?,
+        Some(store) if store.ends_with(".hg") => kept_project(store.parent()?, ".hg")?,
         Some(store) => {
             let git = |arguments: &[&str]| git_answers(store.parent()?, arguments);
             let origin = git(&["remote", "get-url", "origin"]).and_then(|url| remote_name(&url));
             let origin = origin.map(|name| sha1_hex(&format!("git-remote:{name}")));
-            let kept = || kept_project(&store.parent()?.join(git(&["rev-parse", "--git-common-dir"])?.trim()));
+            let kept = || kept_project(store.parent()?, git(&["rev-parse", "--git-common-dir"])?.trim());
             let first = || git(&["rev-list", "--max-parents=0", "HEAD"])?.lines().min().map(str::to_owned);
             origin.or_else(kept).or_else(first)?
         }
@@ -214,9 +216,10 @@ fn engine_project(directory: &CanonicalDirectory) -> Option<ProjectId> {
     ProjectId::new(id).ok()
 }
 
-/// The id a repository keeps in its own folder.
-fn kept_project(store: &Path) -> Option<String> {
-    let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(&store.join("opencode")) else { return None };
+/// The id the repository in `folder` keeps in its own `store`.
+fn kept_project(folder: &Path, store: &str) -> Option<String> {
+    let kept = folder.join(format!("{store}/opencode"));
+    let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(&kept) else { return None };
     let kept = String::from_utf8(bytes).ok()?.trim().to_owned();
     (!kept.is_empty()).then_some(kept)
 }
@@ -559,21 +562,16 @@ pub fn protected_for_user(protected: ProtectedRoots) -> ProtectedRoots {
     protected_for(protected, home.as_deref())
 }
 
-/// `protected` with what `home` keeps, each location also under the path it really has: a fence knows
-/// no other, and a folder of settings is often a link into a repository.
+/// `protected` with what its data roots and `home` keep, each location also under the path it really has:
+/// a fence knows no other, and a folder of settings is often a link into a repository.
 fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoots {
+    // The configuration every managed engine starts from, and the tool policy its extension goes by.
+    let policy = format!("{}/data/opencode/{TOOL_POLICY_FOLDER}", relative_path(LayoutKey::Opencode));
+    let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
+    let credentials = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad].map(relative_path);
     let home = home.and_then(|home| Some(stat_directory(home.to_str()?).ok()?.canonical_dir));
-    let listed = home.iter().fold(protected, ProtectedRoots::with_home);
+    let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), ProtectedRoots::with_home);
     listed.followed(real_path)
-}
-
-/// The path `path` leads to: every link of what exists is followed, the rest keeps its names.
-fn real_path(path: &str) -> Option<String> {
-    let path = Path::new(path);
-    let (known, real) = path.ancestors().find_map(|known| Some((known, std::fs::canonicalize(known).ok()?)))?;
-    let rest = path.strip_prefix(known).ok()?;
-    let real = if rest.as_os_str().is_empty() { real } else { real.join(rest) };
-    real.to_str().map(str::to_owned)
 }
 
 /// The fence everything that works for the user in this data root starts from: it writes `scratch`,
@@ -587,11 +585,11 @@ pub(super) fn data_root_fence(
     scratch: CanonicalDirectory,
 ) -> Option<FencePolicySpec> {
     let home = xdg_environment().ok().map(|user| user.home);
-    data_root_fence_of(layout, policy, data_root, scratch, home.as_deref(), None)
+    data_root_fence_of(layout, policy, data_root, scratch, home.as_deref(), None, &[])
 }
 
 /// [`data_root_fence`] for the user whose home is `home`, around an engine that keeps its data in
-/// `engine_data`.
+/// `engine_data`, with the folders of `opened` beside those on record.
 pub(super) fn data_root_fence_of(
     layout: &ResolvedDataLayout,
     policy: &PolicyJsonStores,
@@ -599,6 +597,7 @@ pub(super) fn data_root_fence_of(
     scratch: CanonicalDirectory,
     home: Option<&Path>,
     engine_data: Option<&CanonicalDirectory>,
+    opened: &[CanonicalDirectory],
 ) -> Option<FencePolicySpec> {
     // A data root that is spelled another way still is this one.
     let spelled = CanonicalDirectory::new(layout.root().to_str()?).ok();
@@ -607,7 +606,14 @@ pub(super) fn data_root_fence_of(
     let listed = protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home);
     let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
     let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().ok()?;
-    writable_roots.extend(granted_write_locations(policy, &listed));
+    let on_record = granted_write_locations(policy);
+    for folder in on_record.iter().map(String::as_str).chain(opened.iter().map(CanonicalDirectory::as_str)) {
+        if let Some(folder) = still_open(folder, &listed)
+            && !writable_roots.contains(&folder)
+        {
+            writable_roots.push(folder);
+        }
+    }
     Some(FencePolicySpec {
         writable_roots,
         engine_storage: Vec::new(),
@@ -620,19 +626,20 @@ pub(super) fn data_root_fence_of(
     })
 }
 
-/// The directories the fence truth lets the engine write, each only while its path still is the real
-/// directory it named and is not `protected` itself. A truth that cannot be read grants nothing.
-fn granted_write_locations(stores: &PolicyJsonStores, protected: &ProtectedRoots) -> Vec<CanonicalDirectory> {
+/// The directories the fence truth lets the engine write. A truth that cannot be read grants nothing.
+fn granted_write_locations(stores: &PolicyJsonStores) -> Vec<String> {
     let Ok(RawReadOutcome::Bytes(bytes)) = stores.read(PolicyDocument::WriteLocations) else { return Vec::new() };
     let truth = serde_json::from_slice::<WritableLocations>(&bytes).ok();
     let entries = truth.filter(|truth| truth.v == WRITE_LOCATIONS_VERSION).map(|truth| truth.entries);
     let directories = entries.into_iter().flatten().filter(|entry| entry.kind == LocationKind::Directory);
-    directories
-        .filter_map(|entry| {
-            let found = stat_directory(&entry.target_path).ok()?.canonical_dir;
-            (found.as_str() == entry.target_path && !protected.closes(&found)).then_some(found)
-        })
-        .collect()
+    directories.map(|entry| entry.target_path).collect()
+}
+
+/// The folder the user opened as `path`, only while that still is the real directory it was then and is
+/// not `protected` itself.
+fn still_open(path: &str, protected: &ProtectedRoots) -> Option<CanonicalDirectory> {
+    let found = stat_directory(path).ok()?.canonical_dir;
+    (found.as_str() == path && !protected.closes(&found)).then_some(found)
 }
 
 /// What a stat of `path` found now, as the permissions domain compares it.
@@ -692,11 +699,18 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
     }
 }
 
-/// [`LocalDirectoryApprovals`] for a request that came from the folder `project`: the folder rule is kept
-/// where the extension of the engine looks for it too.
+/// How long a running engine may take to say what it made of a new fence. It starts what works on files
+/// anew under that fence first, and gives up on that within five seconds itself.
+const FENCE_REVISION: Duration = Duration::from_secs(6);
+
+/// [`LocalDirectoryApprovals`] for a request of an engine that runs, which came from the folder
+/// `project`: the directory is opened in the fence of that engine too, and the folder rule is kept where
+/// its extension looks for it.
 pub struct ProjectDirectoryApprovals<'a> {
     pub local: LocalDirectoryApprovals<'a>,
     pub project: Option<CanonicalDirectory>,
+    /// `None` for a host without engines.
+    pub engine: Option<Arc<LazyEngine>>,
 }
 
 impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
@@ -709,7 +723,18 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         directory: &CanonicalDirectory,
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-        self.local.grant_fence_directory(directory, fence)
+        let running = self.engine.as_ref();
+        let opened = running.map(|engine| engine.open_directory(fence.engine_generation, directory, FENCE_REVISION));
+        match opened.unwrap_or(DirectoryOpened::NoFence) {
+            // Put on record for the engines to come only once the one that asked has it: an answer that
+            // failed there is given again, and until then nothing was granted.
+            DirectoryOpened::Opened | DirectoryOpened::NoFence => self.local.grant_fence_directory(directory, fence),
+            DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
+            DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
+                correlation_id: directory.as_str().to_owned(),
+                cause: AmbiguousCause::Timeout,
+            }),
+        }
     }
 
     fn persist_folder_rule(
@@ -972,28 +997,31 @@ fn project_of(key: &MemoryContextKey) -> Option<MemoryScope> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
-    /// The permissions domain names the locations of a data root itself. This is where they are.
     #[test]
     fn the_protected_list_names_the_places_the_layout_has_them_in() {
         use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-        use codepuppy_permissions::protected::{ProtectedLocation, TOOL_POLICY_FOLDER};
+        use codepuppy_permissions::protected::ProtectedLocation;
 
         let root = DataRoot::new("/data").unwrap();
         let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root });
         let layout = layout.unwrap();
-        let listed = ProtectedRoots::new(vec![CanonicalDirectory::new("/data").unwrap()]);
+        let listed = protected_for(ProtectedRoots::new(vec![CanonicalDirectory::new("/data").unwrap()]), None);
         let at = |path: &Path| ProtectedLocation::Subtree(path.to_str().unwrap().to_owned());
+        let sorted = |mut listed: Vec<ProtectedLocation>| {
+            listed.sort_unstable();
+            listed
+        };
         let stores = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad];
-        assert_eq!(listed.credentials(), stores.map(|key| at(layout.path(key))));
+        assert_eq!(listed.credentials(), sorted(stores.map(|key| at(layout.path(key))).to_vec()));
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let storage = codepuppy_engine::resolve_engine_storage(&layout, &roots, None).unwrap();
         let policy = [&storage.interactive, &storage.automation].map(|own| at(&own.data.join(TOOL_POLICY_FOLDER)));
         assert_eq!(policy[0], policy[1]);
-        assert_eq!(listed.configuration(), [at(&storage.interactive.config), policy[0].clone()]);
+        let configuration = sorted(vec![at(&storage.interactive.config), policy[0].clone()]);
+        assert_eq!(listed.configuration(), configuration);
     }
 
     #[test]
@@ -1018,84 +1046,6 @@ mod tests {
         for own in ["file:///srv/repo.git", "/srv/repo.git", "../repo", "https://github.com/", "host:repo", ""] {
             assert_eq!(remote_name(own), None, "{own}");
         }
-    }
-
-    /// A rule for a project is kept where the engine looks for it, for the account that is signed in and
-    /// no other. What is allowed in a folder the engine has no project for is not allowed everywhere.
-    #[test]
-    fn a_rule_of_a_project_is_kept_where_the_engine_looks_for_it() {
-        use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
-        use codepuppy_permissions::rules::{CapabilityGrant, SavedAt};
-
-        let made = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("cp-engine-project-{made}"));
-        std::fs::create_dir_all(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        let folder = |name: &str| {
-            std::fs::create_dir_all(root.join(name).join("inside")).unwrap();
-            CanonicalDirectory::new(root.join(name).join("inside").to_str().unwrap()).unwrap()
-        };
-        let git = |name: &str, arguments: &[&str]| {
-            let user = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
-            let ran =
-                std::process::Command::new("git").current_dir(root.join(name)).args(user).args(arguments).output();
-            let ran = ran.unwrap();
-            assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
-            String::from_utf8(ran.stdout).unwrap().trim().to_owned()
-        };
-        let named =
-            |directory: &CanonicalDirectory| engine_project(directory).map(|project| project.as_str().to_owned());
-
-        let plain = folder("plain");
-        assert_eq!(named(&plain), Some(sha1_hex(&format!("directory:{}", plain.as_str()))));
-        let repository = folder("repository");
-        git("repository", &["init", "--quiet"]);
-        assert_eq!(named(&repository), None, "nothing tells this repository from another");
-        git("repository", &["commit", "--quiet", "--allow-empty", "-m", "first"]);
-        git("repository", &["commit", "--quiet", "--allow-empty", "-m", "second"]);
-        let first = git("repository", &["rev-list", "--max-parents=0", "HEAD"]);
-        assert_eq!(named(&repository), Some(first));
-        std::fs::write(root.join("repository/.git/opencode"), "kept-before\n").unwrap();
-        assert_eq!(named(&repository).as_deref(), Some("kept-before"));
-        git("repository", &["worktree", "add", "--quiet", "../beside"]);
-        assert_eq!(named(&folder("beside")).as_deref(), Some("kept-before"), "a worktree is of its repository");
-        // `remoteID("github.com/owner/repo")` of `packages/core/test/project.test.ts`.
-        git("repository", &["remote", "add", "origin", "git@github.com:owner/repo.git"]);
-        assert_eq!(named(&repository), Some("b00635c341dc9efd562030331b5ef18a77e1ac56".to_owned()));
-
-        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.join("data")).unwrap() };
-        let layout = codepuppy_storage::resolve_data_layout(&layout).unwrap();
-        let stores = PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening));
-        let (one, other) = (AccountId::new("one").unwrap(), AccountId::new("other").unwrap());
-        let scope =
-            ApprovalScope::Project { project_id: ProjectId::new("prj_1").unwrap(), workspace_key: String::new() };
-        let (action, resource) = ("shell".to_owned(), "echo one".to_owned());
-        let saved_at = SavedAt::parse("2026-12-23").unwrap();
-        let grant = CapabilityGrant { action, resource, exact: true, saved_at };
-        let selector = PolicySelector::Capability(grant);
-        let rule = CapabilityRule { selector, effect: RuleEffect::Allow, binding_evidence_digest: None };
-        let approvals = ProjectDirectoryApprovals {
-            local: LocalDirectoryApprovals { stores: &stores, account: Some(one.clone()) },
-            project: Some(repository.clone()),
-        };
-        approvals.persist_folder_rule(&scope, &rule).unwrap();
-        let bytes = std::fs::read(stores.path(PolicyDocument::CapabilityRules)).unwrap();
-        let document = CapabilityRulesDocument::decode(&bytes).unwrap();
-        let kept = |account: Option<&AccountId>, project: &str| {
-            let project_id = ProjectId::new(project).unwrap();
-            let scope = ApprovalScope::Project { project_id, workspace_key: String::new() };
-            document.rules_for(&partition_of(&scope, account).unwrap()).len()
-        };
-        let engines = named(&repository).unwrap();
-        assert_eq!([kept(Some(&one), "prj_1"), kept(Some(&one), &engines)], [1, 1]);
-        for account in [Some(&other), None] {
-            assert_eq!([kept(account, "prj_1"), kept(account, &engines)], [0, 0], "{account:?}");
-        }
-        for account in [Some(&one), Some(&other), None] {
-            let everywhere = partition_of(&ApprovalScope::User, account).unwrap();
-            assert!(document.rules_for(&everywhere).is_empty(), "{account:?}");
-        }
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

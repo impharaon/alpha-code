@@ -193,6 +193,7 @@ impl HostCore {
         let agrees = !matches!(choice, ApprovalChoice::Deny | ApprovalChoice::UnderAutoApproval);
         let agreed = self.dispatched_project(&target).filter(|_| agrees);
         let settings = Arc::clone(&self.settings);
+        let engine = self.server.engine.clone();
         self.submit_job(window, HostJob::Approval, move || {
             let protected = protected_for_user(protected());
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
@@ -203,6 +204,7 @@ impl HostCore {
             let directory = ProjectDirectoryApprovals {
                 local: LocalDirectoryApprovals { stores: &policy, account: account.clone() },
                 project: target.origin.as_ref().map(|origin| origin.directory.clone()),
+                engine,
             };
             let context = DecisionContext { account };
             let stores = DecisionStores {

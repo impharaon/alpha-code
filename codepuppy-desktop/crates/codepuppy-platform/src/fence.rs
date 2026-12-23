@@ -48,6 +48,16 @@ impl From<&ProtectedLocation> for FenceTarget {
     }
 }
 
+/// Where `path` really is, the only name under which a fence knows it: every link of what exists is
+/// followed, the rest keeps its names. `None` for a path that is not absolute or not Unicode.
+pub fn real_path(path: &str) -> Option<String> {
+    let path = Path::new(path);
+    let (known, real) = path.ancestors().find_map(|known| Some((known, std::fs::canonicalize(known).ok()?)))?;
+    let rest = path.strip_prefix(known).ok()?;
+    let real = if rest.as_os_str().is_empty() { real } else { real.join(rest) };
+    real.to_str().map(str::to_owned)
+}
+
 /// Write carve-outs inside a writable workspace. Every flag is the policy owner's choice;
 /// the default protects nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -844,15 +854,28 @@ mod seatbelt_integration {
         let data_root = home.join("Library/U");
         let storage = data_root.join("opencode/data");
         let policy = storage.join("opencode/codepuppy-tool-policy");
-        let folders = [".config/opencode", ".opencode", ".zsh_sessions", "Library/U/credentials"];
-        let runtimes = ["Library/U/runtimes/connector-runtime", "Library/U/Crashpad", "Library/U/state/engine"];
-        for folder in folders.iter().chain(&runtimes) {
-            std::fs::create_dir_all(home.join(folder)).unwrap();
-        }
         for folder in [&policy, &base.0.join("tmp")] {
             std::fs::create_dir_all(folder).unwrap();
         }
-        let list = ProtectedRoots::new(vec![canonical(&data_root)]).with_home(&canonical(&home));
+        let configuration = ["state/global", "opencode/data/opencode/codepuppy-tool-policy"];
+        let list = ProtectedRoots::new(vec![canonical(&data_root)])
+            .with_stores(&configuration, &["keys", "runtimes/tokens"])
+            .with_home(&canonical(&home));
+        let listed = || list.configuration().iter().chain(list.credentials());
+        for location in listed() {
+            let folder = match location {
+                ProtectedLocation::Subtree(path) => Path::new(path),
+                ProtectedLocation::Entry(path) | ProtectedLocation::NamePrefix(path) => {
+                    Path::new(path).parent().unwrap()
+                }
+            };
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let inside = |location: &ProtectedLocation| match location {
+            ProtectedLocation::Subtree(path) => Path::new(path).join("x"),
+            ProtectedLocation::Entry(path) => PathBuf::from(path),
+            ProtectedLocation::NamePrefix(path) => PathBuf::from(format!("{path}-x")),
+        };
         let spec = |protected: Vec<FenceTarget>, credential_stores: Vec<FenceTarget>, data_root| FencePolicySpec {
             writable_roots: vec![canonical(&home)],
             engine_storage: vec![canonical(&storage)],
@@ -872,7 +895,7 @@ mod seatbelt_integration {
         for open in ["notes.md", ".config/other", ".zsh_history", ".zshrc", ".zcompdum", "opencode.json5"] {
             assert!(run(&profile, &touch(&home.join(open))), "{open}");
         }
-        assert!(run(&profile, &touch(&storage.join("opencode/opencode.db"))), "the engine's own storage");
+        assert!(run(&profile, &touch(&storage.join("opencode/own.db"))), "the engine's own storage");
         let closed = [
             ".config/opencode/opencode.json",
             ".opencode/x",
@@ -881,16 +904,12 @@ mod seatbelt_integration {
             ".zsh_sessions/x",
             ".zcompdump",
             ".zcompdump-mac-5.9.zwc",
-            "Library/U/settings.json",
-            "Library/U/state/engine/engine-global",
+            "Library/U/anything.json",
             "Library/U/opencode/data/opencode/codepuppy-tool-policy/x.json",
-            "Library/U/credentials/token",
-            "Library/U/runtimes/connector-runtime/token",
-            "Library/U/Crashpad/dump",
         ];
-        for path in closed {
-            assert!(!run(&profile, &touch(&home.join(path))), "{path}");
-            assert!(!home.join(path).exists(), "{path}");
+        for path in closed.map(|path| home.join(path)).into_iter().chain(listed().map(inside)) {
+            assert!(!run(&profile, &touch(&path)), "{path:?}");
+            assert!(!path.exists(), "{path:?}");
         }
         for moved in [".config", ".opencode", "Library/U", "Library/U/opencode/data/opencode"] {
             let (from, to) = (home.join(moved), home.join("moved"));
@@ -903,11 +922,7 @@ mod seatbelt_integration {
             rest.retain(|target| *target != FenceTarget::from(location));
             assert_eq!(rest.len(), configuration.len() - 1);
             let profile = compile_seatbelt_profile(&spec(rest, stores.clone(), None)).unwrap();
-            let inside = match location {
-                ProtectedLocation::Subtree(path) => Path::new(path).join("x"),
-                ProtectedLocation::Entry(path) => PathBuf::from(path),
-                ProtectedLocation::NamePrefix(path) => PathBuf::from(format!("{path}-x")),
-            };
+            let inside = inside(location);
             assert!(run(&profile, &format!("mkdir -p \"$(dirname '{0}')\"; {1}", inside.display(), touch(&inside))));
             std::fs::remove_file(&inside).unwrap();
         }

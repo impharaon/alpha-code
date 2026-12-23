@@ -2,8 +2,8 @@
 //! holds may read either (configuration protection, credential protection).
 //!
 //! The fence profile, the refusal of a directory approval and the answer to a write probe all read
-//! [`ProtectedRoots`], so a location is protected by adding it here and nowhere else. A folder that
-//! only *holds* a protected location, as the user's home does, is an ordinary folder: it may be
+//! [`ProtectedRoots`], so a location is protected by adding it to that list and nowhere else. The names
+//! of what lies in a data root come from its layout. A folder that only *holds* a protected location, as the user's home does, is an ordinary folder: it may be
 //! approved, and what is protected in it stays closed.
 
 use codepuppy_contracts::entities::CanonicalDirectory;
@@ -48,14 +48,6 @@ impl ProtectedLocation {
 
 type Kind = fn(String) -> ProtectedLocation;
 
-/// What a data root keeps that its engine must not write even where the engine's own storage is open
-/// to it: the global configuration of the managed engine, and the tool policy its extension reads.
-const CONFIGURATION_IN_DATA_ROOT: [&str; 2] =
-    ["state/engine/engine-global", "opencode/data/opencode/codepuppy-tool-policy"];
-
-/// Where a data root keeps credentials, or will: each is closed before anything is written there.
-const CREDENTIALS_IN_DATA_ROOT: [&str; 3] = ["credentials", "runtimes/connector-runtime", "Crashpad"];
-
 /// What a home keeps that runs, or is read as configuration, outside the fence: an OpenCode the user
 /// installed themselves (CF-8 to CF-10 of `process-fence-profile.ts`), and what zsh runs as it starts
 /// (W10 and W19). The history file of zsh is not among them: a terminal writes it.
@@ -87,14 +79,21 @@ pub struct ProtectedRoots {
 }
 
 impl ProtectedRoots {
-    /// What is protected in `data_roots`.
+    /// `data_roots` themselves.
     pub fn new(data_roots: Vec<CanonicalDirectory>) -> Self {
-        let each = |names: &[&str]| -> Vec<_> {
-            let of = |root| names.iter().map(move |name| ProtectedLocation::Subtree(below(root, name)));
-            data_roots.iter().flat_map(of).collect()
-        };
-        let (configuration, credentials) = (each(&CONFIGURATION_IN_DATA_ROOT), each(&CREDENTIALS_IN_DATA_ROOT));
-        Self { data_roots, configuration, credentials }
+        Self { data_roots, ..Self::default() }
+    }
+
+    /// The same with the folders of every data root that stay closed even where the storage of its engine is
+    /// open, by their paths below it: its `configuration`, and where it keeps `credentials`.
+    #[must_use]
+    pub fn with_stores(mut self, configuration: &[&str], credentials: &[&str]) -> Self {
+        for root in &self.data_roots {
+            let of = |name: &&str| ProtectedLocation::Subtree(below(root, name));
+            self.configuration.extend(configuration.iter().map(of));
+            self.credentials.extend(credentials.iter().map(of));
+        }
+        self
     }
 
     /// The same with what is protected in the user's `home`.

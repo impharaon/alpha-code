@@ -8,8 +8,9 @@
 //! Modules: [`fingerprint`] (canonical fingerprint and risk), [`rules`] (capability rules and the
 //! policy evaluator), [`protected`] (the one list of protected locations), [`directory_fence`]
 //! (directory-write approval), [`egress_cua`] (egress passes and computer-use grants),
-//! [`egress_documents`] (the remembered sites and the pass log) and [`approval_reply`] (the engine
-//! reply port and which answers a card may offer).
+//! [`egress_documents`] (the remembered sites and the pass log), [`tool_policy`] (the document of
+//! the user's tool settings), [`unfence`] (when one tool call may leave the fence) and
+//! [`approval_reply`] (the engine reply port and which answers a card may offer).
 #![forbid(unsafe_code)]
 
 pub mod approval_reply;
@@ -19,6 +20,8 @@ pub mod egress_documents;
 pub mod fingerprint;
 pub mod protected;
 pub mod rules;
+pub mod tool_policy;
+pub mod unfence;
 
 pub use approval_reply::{ApprovalReplyPort, can_remember};
 

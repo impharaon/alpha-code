@@ -2,9 +2,12 @@ use super::*;
 use crate::tests::support::{dir, target};
 
 const DATA: &str = "/Users/a/Library/Application Support/U";
+const CREDENTIALS: [&str; 3] = ["credentials", "runtimes/connector-runtime", "Crashpad"];
 
 fn listed() -> ProtectedRoots {
-    ProtectedRoots::new(vec![dir(DATA)]).with_home(&dir("/Users/a"))
+    let configuration = ["state/engine/engine-global", "opencode/data/opencode/codepuppy-tool-policy"];
+    let stores = ProtectedRoots::new(vec![dir(DATA)]).with_stores(&configuration, &CREDENTIALS);
+    stores.with_home(&dir("/Users/a"))
 }
 
 #[test]
@@ -82,7 +85,7 @@ fn the_storage_of_the_engine_is_open_but_not_what_it_is_governed_by() {
     assert_eq!(standing("opencode/data/opencode/opencode.db"), WriteStanding::Writable);
     assert_eq!(standing("opencode/data/opencode/codepuppy-tool-policy/x.json"), WriteStanding::Protected);
     assert_eq!(standing("state/engine/engine-global/config.json"), WriteStanding::Protected);
-    for store in ["credentials", "runtimes/connector-runtime", "Crashpad"] {
+    for store in CREDENTIALS {
         assert!(protected.credentials().contains(&ProtectedLocation::Subtree(below(store))), "{store}");
     }
     let elsewhere = ProtectedRoots::default().with_engine_data(&dir("/xdg/opencode"));

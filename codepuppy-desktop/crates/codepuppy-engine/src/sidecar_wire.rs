@@ -16,11 +16,14 @@
 //!   and, where the TypeScript message has one, its `type`. Decoding checks that `id` equals the
 //!   envelope `requestId` and `type` equals the envelope kind. The native-source sync reply has
 //!   no `type` member (DESIGN-local-plugin-install §4.6); only its envelope kind names it.
-//! - Host code (`host-code.*`, `packages/schema/src/codepuppy-runtime-plugins.ts`). Its
-//!   TypeScript messages correlate by a string `requestId`, a member name the envelope already
-//!   uses for its integer id, so the whole TypeScript message travels verbatim as the single
-//!   body member `message`. The sidecar hands `message` to `createHostCodeRequester().receive()`
-//!   (`packages/ui-mac/src/main/host-code-requester.ts`); a reply echoes the string id exactly.
+//! - A few TypeScript messages have members of their own named like the envelope's: host code
+//!   (`host-code.*`, `packages/schema/src/codepuppy-runtime-plugins.ts`) correlates by a string
+//!   `requestId`, an installation and a video name theirs so, and the network messages say the
+//!   `generation` they are about. Each of these travels whole, as the single body member
+//!   `message`, and the sidecar is handed exactly that. An integer `id` in it still is the
+//!   envelope's.
+//! - `codepuppy.execution.unfence` correlates by a string `id`. The envelope has an integer id of
+//!   its own beside it, and the reply repeats the string exactly.
 //! - Family 3 (connector launch and pinned files) carries native bodies.
 //!
 //! Requests the sidecar sends are admitted into an [`InboundRequestLedger`] and answered at most
@@ -33,19 +36,41 @@ use codepuppy_contracts::entities::{
     CanonicalDirectory, EngineGeneration, HostCodeAttemptId, IdError, PackageId, ServerEndpoint,
 };
 use codepuppy_contracts::pipe_frame::{ControlEnvelopeHeader, PipeFrame, PipeFrameError};
-use codepuppy_contracts::primitives::{Redacted, Sha256Digest, sha256_prefixed};
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, sha256_prefixed};
 use codepuppy_platform::HostTarget;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::multiplexer::{InboundControl, MuxError, PipeMultiplexer, scrub_diagnostic_line};
 
+mod execution;
 mod launch;
+mod packages;
 
+pub use execution::{
+    CredentialReload, CredentialsPublished, CredentialsReply, EngineSessionRef, FenceRevision, FenceRevisionAnswer,
+    NetworkActivityReply, NetworkActivityReport, ToolPolicyWriteReply, ToolPolicyWriteRequest, UnfenceReply,
+    UnfenceRequest,
+};
 pub use launch::{
     BOOTSTRAP_VERSION, BootstrapInput, BootstrapPaths, BootstrapSwitches, CodePuppyBootstrap, EngineLaunch,
     ExtPluginPaths, FenceRuntime, ModelTimeouts, PackageManagerEnvironment, PlatformBootstrap,
 };
+pub use packages::{
+    ConnectorDeclaration, DynamicResources, HubInstallRef, HubInstallRefusal, HubInstallReply, HubInstallRequest,
+    PackageLanguageOpen, PackageManagerAuthorization, PackageManagerCancelReason, PackageManagerControl,
+    PackageManagerLease, PackageManagerNode, PackageManagerReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope,
+    ShellPrivateInput, SkillConsentAction, SkillConsentCommand, SkillConsentFailure, SkillConsentReply,
+    SkillConsentRequest, SkillConsentResult, SkillFile, SkillFrontmatter, SkillMismatch, SkillObservation,
+    SkillResources, VideoAction, VideoClip, VideoCloudRequest, VideoSensitivity, VideoUnderstandReply,
+    VideoUnderstandRequest, WireBytes,
+};
+
+use execution::{
+    FenceRevisionAckBody, FenceRevisionFailedBody, NetworkActivityBody, NetworkAttachedMessage, NetworkSnapshotBody,
+    ToolPolicyWriteBody,
+};
+use packages::{PackageManagerBody, SkillConsentBody};
 
 /// Envelope kinds of every message of the three families.
 pub mod kind {
@@ -57,7 +82,13 @@ pub mod kind {
     pub const PROJECT_CONFIG_VIEW_REPLY: &str = "project-config-view-reply";
     pub const WRITE_PROBE_RESULT: &str = "write-probe-result";
     pub const STOP: &str = "stop";
+    pub const CREDENTIALS_REPLY: &str = "credentials.reply";
     // Family 1, sidecar → host.
+    pub const FENCE_REVISION_ACK: &str = "fence-revision-ack";
+    pub const FENCE_REVISION_FAILED: &str = "fence-revision-failed";
+    pub const CREDENTIALS_REQUEST: &str = "credentials.request";
+    pub const CREDENTIALS_UNAVAILABLE: &str = "credentials.unavailable";
+    pub const CREDENTIALS_PUBLISHED: &str = "credentials.published";
     pub const READY: &str = "ready";
     pub const HEARTBEAT: &str = "engine.heartbeat";
     pub const WRITE_PROBE: &str = "write-probe";
@@ -87,6 +118,23 @@ pub mod kind {
     pub const PACKAGE_SOURCE_REPLY: &str = "codepuppy.package.source.reply";
     pub const UNATTENDED_LIVE: &str = "codepuppy.unattended.live";
     pub const UNATTENDED_ACK: &str = "codepuppy.unattended.ack";
+    pub const UNFENCE: &str = "codepuppy.execution.unfence";
+    pub const UNFENCE_REPLY: &str = "codepuppy.execution.unfence.reply";
+    pub const NETWORK_ATTACHED: &str = "codepuppy.network.attached";
+    pub const NETWORK_ACTIVITY: &str = "codepuppy.network.activity";
+    pub const NETWORK_SNAPSHOT: &str = "codepuppy.network.snapshot";
+    /// Answers a [`NETWORK_ACTIVITY`] and a [`NETWORK_SNAPSHOT`].
+    pub const NETWORK_ACTIVITY_REPLY: &str = "codepuppy.network.activity.reply";
+    pub const TOOL_POLICY_WRITE: &str = "codepuppy.tool-policy.write.request";
+    pub const TOOL_POLICY_WRITE_REPLY: &str = "codepuppy.tool-policy.write.reply";
+    pub const RELOAD_REQUEST: &str = "codepuppy.reload.request";
+    pub const HUB_INSTALL_REQUEST: &str = "codepuppy.hub.install.request";
+    pub const HUB_INSTALL_REPLY: &str = "codepuppy.hub.install.reply";
+    pub const SKILL_CONSENT_REQUEST: &str = "codepuppy.skill-consent.request";
+    pub const SKILL_CONSENT_REPLY: &str = "codepuppy.skill-consent.reply";
+    pub const PACKAGE_LSP_OPEN: &str = "codepuppy.package.lsp.open";
+    pub const VIDEO_UNDERSTAND: &str = "codepuppy.video.understand";
+    pub const VIDEO_UNDERSTAND_REPLY: &str = "codepuppy.video.understand.reply";
     // Family 3.
     pub const CONNECTOR_LAUNCH_CONTEXT: &str = "codepuppy.connector.launch-context";
     pub const PINNED_FILE_ENSURE: &str = "codepuppy.pinned-file.ensure";
@@ -402,6 +450,19 @@ impl CredentialsTable {
         self.entries.is_empty()
     }
 
+    /// Tells this table from every other one without telling a value.
+    pub fn digest(&self) -> Sha256Digest {
+        let mut digest = Sha256Hasher::new();
+        for CredentialRefEntry { key, value, usage } in &self.entries {
+            let usage = format!("{usage:?}");
+            // Of equal length each, so that no two tables read the same.
+            for part in [key.as_str(), value.expose_secret(), usage.as_str()] {
+                digest.update(Sha256Digest::hash_bytes(part.as_bytes()).as_bytes());
+            }
+        }
+        digest.finalize()
+    }
+
     /// The secret values, for keeping them out of what is retained or shown.
     pub(crate) fn secrets(&self) -> impl Iterator<Item = &Redacted<String>> {
         self.entries.iter().map(|entry| &entry.value)
@@ -434,15 +495,10 @@ pub struct CredentialsSnapshot {
     pub credentials: CredentialsTable,
 }
 
-/// The directories the fenced engine may write after this revision.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FenceRevision {
-    pub revision: u64,
-    pub writable_roots: Vec<CanonicalDirectory>,
-}
-
-/// The loopback egress proxy the engine's outbound requests go through.
+/// The loopback port of the desktop's own policy proxy, which decides where a fenced engine may connect
+/// to. Its Seatbelt profile lets the engine reach that port and nothing else, so it stands in the place of
+/// whatever proxy the user has set up and must never carry theirs. Only macOS has such a fence: anywhere
+/// else no engine is given one, and the user's own proxy settings stay in force.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EgressProxyEnv {
@@ -599,13 +655,19 @@ pub struct WorkspaceWriteProbeReply {
     pub detail: Option<String>,
 }
 
-/// Family-1 notifications from the host.
+/// What the host tells an engine without waiting for an answer to that very message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostNotice {
+    /// Answered by a [`FenceRevisionAnswer`] that names the revision.
     FenceRevision(FenceRevision),
     /// A credential table pushed after a renewal; the revision must be positive.
     Credentials(CredentialsSnapshot),
     EgressProxy(EgressProxyEnv),
+    /// The host knows this engine from here on, under the generation of the pipe.
+    NetworkAttached,
+    /// See [`CredentialReload`].
+    Reload(CredentialReload),
+    PackageLanguageOpen(PackageLanguageOpen),
     /// Close the engine and exit.
     Stop,
 }
@@ -613,9 +675,9 @@ pub enum HostNotice {
 impl HostNotice {
     pub fn encode(&self, mux: &mut PipeMultiplexer) -> Result<PipeFrame, WireError> {
         Ok(match self {
-            Self::FenceRevision(body) => mux.notify(kind::FENCE_REVISION, body)?,
+            Self::FenceRevision(revision) => mux.notify(kind::FENCE_REVISION, &revision.body()?)?,
             Self::Credentials(snapshot) => {
-                if snapshot.revision == 0 || snapshot.revision > (1 << 53) - 1 {
+                if !execution::is_revision(snapshot.revision) {
                     return Err(WireError::InvalidField("credentials revision"));
                 }
                 let body = CredentialsPushBody {
@@ -626,6 +688,13 @@ impl HostNotice {
                 mux.notify(kind::CREDENTIALS_SNAPSHOT, &body)?
             }
             Self::EgressProxy(body) => mux.notify(kind::EGRESS_PROXY, body)?,
+            Self::NetworkAttached => {
+                let generation = mux.generation().ok_or(LedgerError::NoGeneration)?.get();
+                let message = NetworkAttachedMessage { message_type: kind::NETWORK_ATTACHED, generation };
+                mux.notify(kind::NETWORK_ATTACHED, &Whole { message })?
+            }
+            Self::Reload(reload) => mux.notify(kind::RELOAD_REQUEST, &Whole { message: reload.message() })?,
+            Self::PackageLanguageOpen(open) => mux.notify(kind::PACKAGE_LSP_OPEN, &open.body())?,
             Self::Stop => mux.notify(kind::STOP, &StopBody { message_type: ControlType::Stop })?,
         })
     }
@@ -689,8 +758,8 @@ pub enum HostCodeDigest {
     },
 }
 
-/// The string correlation id of one host-code request (`requestId`, a UUID in practice). A
-/// reply echoes it exactly.
+/// The string correlation id of one host-code request (`requestId`) or of one
+/// [`UnfenceRequest`] (`id`), a UUID in practice. A reply echoes it exactly.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct HostCodeRequestId(String);
@@ -1068,31 +1137,6 @@ impl HubInstallSubjectReply {
     }
 }
 
-/// What the engine asks before every shell command in its fence: whether the host runs the package
-/// managers of that command outside of it. What it asks for is not modelled here yet.
-#[derive(Deserialize)]
-struct PackageManagerBody {
-    #[serde(rename = "request")]
-    _request: IgnoredMember,
-}
-
-/// Reply to a package-manager request. The engine then runs the command as it is, in its fence; it waits
-/// twenty seconds for a host that says nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct PackageManagerReply {
-    result: PackageManagerRefusal,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-struct PackageManagerRefusal {
-    ok: bool,
-    error: &'static str,
-}
-
-impl PackageManagerReply {
-    pub const UNAVAILABLE: Self = Self { result: PackageManagerRefusal { ok: false, error: "unavailable" } };
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DirectoryAccess {
@@ -1426,14 +1470,6 @@ struct UnattendedLiveBody<'a> {
 pub struct UnattendedAck {
     pub seq: u64,
     pub nonce: String,
-}
-
-#[derive(Deserialize)]
-struct UnattendedAckBody {
-    #[serde(rename = "type", default)]
-    message_type: Option<String>,
-    seq: u64,
-    nonce: String,
 }
 
 /// Why an unattended ack was not taken.
@@ -1791,6 +1827,13 @@ pub enum RequestMethod {
     CloudCall,
     PackageSource,
     PinnedFile,
+    Credentials,
+    Unfence,
+    NetworkActivity,
+    ToolPolicyWrite,
+    HubInstall,
+    SkillConsent,
+    VideoUnderstand,
 }
 
 /// A message from the sidecar, typed.
@@ -1807,12 +1850,24 @@ pub enum SidecarInbound {
     HubStatus(HubStatusRequest),
     HubInstallSubject(HubInstallSubjectRequest),
     WriteScope(WriteScopeRequest),
-    PackageManager,
+    PackageManager(PackageManagerControl),
     CloudAccess,
     CloudCall(CloudCallRequest),
     PackageSource(NativeFileSync),
     UnattendedAck(UnattendedAck),
     PinnedFile(PinnedFileRequest),
+    /// The engine loads its configuration and wants the credentials that count now.
+    Credentials,
+    /// It got none in time and loaded without.
+    CredentialsUnavailable,
+    CredentialsPublished(CredentialsPublished),
+    FenceRevised(FenceRevisionAnswer),
+    Unfence(UnfenceRequest),
+    NetworkActivity(NetworkActivityReport),
+    ToolPolicyWrite(ToolPolicyWriteRequest),
+    HubInstall(Box<HubInstallRequest>),
+    SkillConsent(Box<SkillConsentRequest>),
+    VideoUnderstand(Box<VideoUnderstandRequest>),
 }
 
 impl SidecarInbound {
@@ -1827,12 +1882,25 @@ impl SidecarInbound {
             Self::HubStatus(_) => RequestMethod::HubStatus,
             Self::HubInstallSubject(_) => RequestMethod::HubInstallSubject,
             Self::WriteScope(_) => RequestMethod::WriteScope,
-            Self::PackageManager => RequestMethod::PackageManager,
+            Self::PackageManager(_) => RequestMethod::PackageManager,
             Self::CloudAccess => RequestMethod::CloudAccess,
             Self::CloudCall(_) => RequestMethod::CloudCall,
             Self::PackageSource(_) => RequestMethod::PackageSource,
             Self::PinnedFile(_) => RequestMethod::PinnedFile,
-            Self::Ready(_) | Self::Heartbeat(_) | Self::FatalStartup(_) | Self::UnattendedAck(_) => return None,
+            Self::Credentials => RequestMethod::Credentials,
+            Self::Unfence(_) => RequestMethod::Unfence,
+            Self::NetworkActivity(_) => RequestMethod::NetworkActivity,
+            Self::ToolPolicyWrite(_) => RequestMethod::ToolPolicyWrite,
+            Self::HubInstall(_) => RequestMethod::HubInstall,
+            Self::SkillConsent(_) => RequestMethod::SkillConsent,
+            Self::VideoUnderstand(_) => RequestMethod::VideoUnderstand,
+            Self::Ready(_)
+            | Self::Heartbeat(_)
+            | Self::FatalStartup(_)
+            | Self::UnattendedAck(_)
+            | Self::CredentialsUnavailable
+            | Self::CredentialsPublished(_)
+            | Self::FenceRevised(_) => return None,
         })
     }
 }
@@ -1852,39 +1920,57 @@ struct Family2Header {
     id: u64,
 }
 
-/// The body of a host-code message: the TypeScript message under `message`.
-#[derive(Deserialize)]
-struct HostCodeIn<M> {
+/// The body of a message that travels whole: the TypeScript message under `message`.
+#[derive(Serialize, Deserialize)]
+struct Whole<M> {
     message: M,
 }
 
+/// A message without an integer id.
 #[derive(Deserialize)]
-struct HostCodeType {
-    #[serde(rename = "type")]
-    message_type: String,
+struct TypeHeader {
+    #[serde(rename = "type", default)]
+    message_type: Option<String>,
+}
+
+fn check_type(control: &InboundControl, body_type: Option<String>) -> Result<(), WireError> {
+    match body_type {
+        Some(body) if body != control.kind => Err(WireError::TypeMismatch { envelope: control.kind.clone(), body }),
+        _ => Ok(()),
+    }
 }
 
 /// Checks the TypeScript message's `type` against the envelope kind and decodes it.
 fn host_code<M: DeserializeOwned>(control: &InboundControl) -> Result<M, WireError> {
-    let header: HostCodeIn<HostCodeType> = decode_body(&control.kind, &control.payload)?;
-    if header.message.message_type != control.kind {
-        return Err(WireError::TypeMismatch { envelope: control.kind.clone(), body: header.message.message_type });
+    let Whole { message } = decode_body::<Whole<TypeHeader>>(&control.kind, &control.payload)?;
+    let body_type = message.message_type.ok_or_else(|| malformed(&control.kind))?;
+    check_type(control, Some(body_type))?;
+    Ok(decode_body::<Whole<M>>(&control.kind, &control.payload)?.message)
+}
+
+fn check_header(control: &InboundControl, header: Family2Header) -> Result<(), WireError> {
+    if header.id != control.request_id {
+        return Err(WireError::IdMismatch { envelope: control.request_id, body: header.id });
     }
-    let body: HostCodeIn<M> = decode_body(&control.kind, &control.payload)?;
-    Ok(body.message)
+    check_type(control, header.message_type)
 }
 
 /// Checks the TypeScript `id`/`type` members against the envelope and decodes the body.
 fn family2<B: DeserializeOwned>(control: &InboundControl) -> Result<B, WireError> {
-    let header: Family2Header = decode_body(&control.kind, &control.payload)?;
-    if header.id != control.request_id {
-        return Err(WireError::IdMismatch { envelope: control.request_id, body: header.id });
-    }
-    if let Some(body_type) = header.message_type
-        && body_type != control.kind
-    {
-        return Err(WireError::TypeMismatch { envelope: control.kind.clone(), body: body_type });
-    }
+    check_header(control, decode_body(&control.kind, &control.payload)?)?;
+    decode_body(&control.kind, &control.payload)
+}
+
+/// [`family2`] for a message that travels whole.
+fn whole<B: DeserializeOwned>(control: &InboundControl) -> Result<B, WireError> {
+    check_header(control, decode_body::<Whole<Family2Header>>(&control.kind, &control.payload)?.message)?;
+    Ok(decode_body::<Whole<B>>(&control.kind, &control.payload)?.message)
+}
+
+/// Checks the `type` of a message that has no integer id, and decodes the body.
+fn uncorrelated<B: DeserializeOwned>(control: &InboundControl) -> Result<B, WireError> {
+    let header: TypeHeader = decode_body(&control.kind, &control.payload)?;
+    check_type(control, header.message_type)?;
     decode_body(&control.kind, &control.payload)
 }
 
@@ -1933,8 +2019,7 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
         }
         kind::WRITE_SCOPE_REQUEST => SidecarInbound::WriteScope(family2(control)?),
         kind::PACKAGE_MANAGER_REQUEST => {
-            let _: PackageManagerBody = family2(control)?;
-            SidecarInbound::PackageManager
+            SidecarInbound::PackageManager(family2::<PackageManagerBody>(control)?.check()?)
         }
         kind::CLOUD_ACCESS_GET => {
             let _: NoBodyIn = family2(control)?;
@@ -1946,14 +2031,42 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
             let SyncOperation::Sync = body.operation;
             SidecarInbound::PackageSource(NativeFileSync { directory: body.directory, sources: body.sources })
         }
-        kind::UNATTENDED_ACK => {
-            let body: UnattendedAckBody = decode_body(kind, payload)?;
-            if let Some(body_type) = body.message_type
-                && body_type != kind
-            {
-                return Err(WireError::TypeMismatch { envelope: kind.to_owned(), body: body_type });
-            }
-            SidecarInbound::UnattendedAck(UnattendedAck { seq: body.seq, nonce: body.nonce })
+        kind::UNATTENDED_ACK => SidecarInbound::UnattendedAck(uncorrelated(control)?),
+        kind::CREDENTIALS_REQUEST => {
+            let _: NoBodyIn = family2(control)?;
+            SidecarInbound::Credentials
+        }
+        kind::CREDENTIALS_UNAVAILABLE => {
+            let _: NoBodyIn = family2(control)?;
+            SidecarInbound::CredentialsUnavailable
+        }
+        kind::CREDENTIALS_PUBLISHED => SidecarInbound::CredentialsPublished(uncorrelated(control)?),
+        kind::FENCE_REVISION_ACK => {
+            let FenceRevisionAckBody { revision } = uncorrelated(control)?;
+            SidecarInbound::FenceRevised(FenceRevisionAnswer { revision, failure: None })
+        }
+        kind::FENCE_REVISION_FAILED => {
+            let FenceRevisionFailedBody { revision, detail } = uncorrelated(control)?;
+            let failure = Some(scrub_diagnostic_line(&detail));
+            SidecarInbound::FenceRevised(FenceRevisionAnswer { revision, failure })
+        }
+        kind::UNFENCE => SidecarInbound::Unfence(uncorrelated(control)?),
+        kind::NETWORK_ACTIVITY => SidecarInbound::NetworkActivity(family2::<NetworkActivityBody>(control)?.into()),
+        kind::NETWORK_SNAPSHOT => SidecarInbound::NetworkActivity(whole::<NetworkSnapshotBody>(control)?.into()),
+        kind::TOOL_POLICY_WRITE => {
+            // Refused in words: the extension waits for whoever holds the settings page open.
+            let body: JsonDocument = family2(control)?;
+            let asked = serde_json::from_value::<ToolPolicyWriteBody>(body.0);
+            SidecarInbound::ToolPolicyWrite(asked.map_or(ToolPolicyWriteRequest::Malformed, Into::into))
+        }
+        kind::HUB_INSTALL_REQUEST => {
+            SidecarInbound::HubInstall(Box::new(whole::<HubInstallRequest>(control)?.check()?))
+        }
+        kind::SKILL_CONSENT_REQUEST => {
+            SidecarInbound::SkillConsent(Box::new(family2::<SkillConsentBody>(control)?.into()))
+        }
+        kind::VIDEO_UNDERSTAND => {
+            SidecarInbound::VideoUnderstand(Box::new(whole::<VideoUnderstandRequest>(control)?.check()?))
         }
         kind::PINNED_FILE_ENSURE => {
             let body: PinnedFileRequestBody = family2(control)?;
@@ -1997,7 +2110,7 @@ pub struct ReplyTicket {
     generation: EngineGeneration,
     request_id: u64,
     method: RequestMethod,
-    /// The host-code string correlation id the reply must echo.
+    /// The string correlation id the reply must echo.
     correlation: Option<HostCodeRequestId>,
 }
 
@@ -2026,7 +2139,7 @@ struct OpenRequest {
 }
 
 /// Sidecar requests awaiting the host's reply, by request id, for the current generation.
-/// Host-code requests also keep their string correlation id, which no two open requests share.
+/// Requests that have a string correlation id keep it too, and no two open requests share one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InboundRequestLedger {
     generation: Option<EngineGeneration>,
@@ -2068,6 +2181,7 @@ impl InboundRequestLedger {
         let correlation = match &inbound.message {
             SidecarInbound::HostCodeBegin(request) => Some(request.request_id.clone()),
             SidecarInbound::HostCodeSettle(request) => Some(request.request_id.clone()),
+            SidecarInbound::Unfence(request) => Some(request.id.clone()),
             _ => None,
         };
         if correlation.is_some() && self.open.values().any(|open| open.correlation == correlation) {
@@ -2115,6 +2229,13 @@ pub enum HostReply {
     CloudCall(CloudCallReply),
     PackageSource(NativeFileSyncReply),
     PinnedFile(PinnedFileResult),
+    Credentials(CredentialsReply),
+    Unfence(UnfenceReply),
+    NetworkActivity(NetworkActivityReply),
+    ToolPolicyWrite(ToolPolicyWriteReply),
+    HubInstall(HubInstallReply),
+    SkillConsent(SkillConsentReply),
+    VideoUnderstand(VideoUnderstandReply),
 }
 
 impl HostReply {
@@ -2133,6 +2254,13 @@ impl HostReply {
             Self::CloudCall(_) => RequestMethod::CloudCall,
             Self::PackageSource(_) => RequestMethod::PackageSource,
             Self::PinnedFile(_) => RequestMethod::PinnedFile,
+            Self::Credentials(_) => RequestMethod::Credentials,
+            Self::Unfence(_) => RequestMethod::Unfence,
+            Self::NetworkActivity(_) => RequestMethod::NetworkActivity,
+            Self::ToolPolicyWrite(_) => RequestMethod::ToolPolicyWrite,
+            Self::HubInstall(_) => RequestMethod::HubInstall,
+            Self::SkillConsent(_) => RequestMethod::SkillConsent,
+            Self::VideoUnderstand(_) => RequestMethod::VideoUnderstand,
         }
     }
 
@@ -2176,11 +2304,6 @@ struct HostCodeSettleReplyMessage<'a> {
     ok: bool,
 }
 
-#[derive(Serialize)]
-struct HostCodeOut<M: Serialize> {
-    message: M,
-}
-
 fn family2_reply<B: Serialize>(
     mux: &mut PipeMultiplexer,
     ticket: &ReplyTicket,
@@ -2210,25 +2333,25 @@ pub fn send_reply(
     }
     let correlation = ledger.settle(&ticket, reply.method())?;
     let (generation, id) = (ticket.generation, ticket.request_id);
-    let host_code_id = || correlation.as_ref().ok_or(WireError::InvalidField("host-code correlation id"));
+    let correlation_id = || correlation.as_ref().ok_or(WireError::InvalidField("string correlation id"));
     match reply {
         HostReply::WriteProbe(body) => Ok(mux.reply(generation, id, kind::WRITE_PROBE_RESULT, body)?),
         HostReply::ProjectConfigView(body) => Ok(mux.reply(generation, id, kind::PROJECT_CONFIG_VIEW_REPLY, body)?),
         HostReply::HostCodeBegin(body) => {
             let message = HostCodeBeginReplyMessage {
                 message_type: kind::HOST_CODE_BEGIN_REPLY,
-                request_id: host_code_id()?,
+                request_id: correlation_id()?,
                 result: body.result(),
             };
-            Ok(mux.reply(generation, id, kind::HOST_CODE_BEGIN_REPLY, &HostCodeOut { message })?)
+            Ok(mux.reply(generation, id, kind::HOST_CODE_BEGIN_REPLY, &Whole { message })?)
         }
         HostReply::HostCodeSettle(body) => {
             let message = HostCodeSettleReplyMessage {
                 message_type: kind::HOST_CODE_SETTLE_REPLY,
-                request_id: host_code_id()?,
+                request_id: correlation_id()?,
                 ok: body.ok,
             };
-            Ok(mux.reply(generation, id, kind::HOST_CODE_SETTLE_REPLY, &HostCodeOut { message })?)
+            Ok(mux.reply(generation, id, kind::HOST_CODE_SETTLE_REPLY, &Whole { message })?)
         }
         HostReply::HubView(body) => family2_reply(mux, &ticket, kind::HUB_VIEW_REPLY, body),
         HostReply::HubStatus(body) => family2_reply(mux, &ticket, kind::HUB_STATUS_REPLY, body),
@@ -2241,6 +2364,21 @@ pub fn send_reply(
             Ok(mux.reply(generation, id, kind::PACKAGE_SOURCE_REPLY, &body.to_wire(id))?)
         }
         HostReply::PinnedFile(body) => family2_reply(mux, &ticket, kind::PINNED_FILE_RESULT, body),
+        HostReply::Credentials(reply) => {
+            let message = reply.message(ticket.request_id);
+            Ok(mux.reply(ticket.generation, ticket.request_id, kind::CREDENTIALS_REPLY, &message)?)
+        }
+        HostReply::Unfence(reply) => {
+            Ok(mux.reply(generation, id, kind::UNFENCE_REPLY, &reply.message(correlation_id()?))?)
+        }
+        HostReply::NetworkActivity(body) => family2_reply(mux, &ticket, kind::NETWORK_ACTIVITY_REPLY, body),
+        HostReply::ToolPolicyWrite(body) => family2_reply(mux, &ticket, kind::TOOL_POLICY_WRITE_REPLY, body),
+        HostReply::HubInstall(body) => family2_reply(mux, &ticket, kind::HUB_INSTALL_REPLY, body),
+        HostReply::SkillConsent(body) => family2_reply(mux, &ticket, kind::SKILL_CONSENT_REPLY, body),
+        HostReply::VideoUnderstand(body) => {
+            let message = Family2Out { message_type: kind::VIDEO_UNDERSTAND_REPLY, id, body };
+            Ok(mux.reply(generation, id, kind::VIDEO_UNDERSTAND_REPLY, &Whole { message })?)
+        }
     }
 }
 

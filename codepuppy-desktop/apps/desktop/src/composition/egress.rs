@@ -7,6 +7,9 @@
 //! The user is asked about a destination nobody set up. Where the application itself sends its
 //! engines is known: [`EngineDestinations`] names it, as `network-egress-registry.ts` and
 //! `network-egress-derived.ts` do.
+//!
+//! Only on macOS does a fence keep a process from every other way out, so only there is anything sent
+//! through these proxies. Elsewhere it goes the way the user set up, their own proxy included (BR-06).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -16,8 +19,8 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_extensions::definition::{ConnectorEndpoint, connector_definitions};
 use codepuppy_models::classify_base_url;
 use codepuppy_permissions::egress_cua::EgressDestination;
-use codepuppy_platform::OsSecretSource;
 use codepuppy_platform::proxy::{EgressProxyHost, ProxyBindError, ProxyFence};
+use codepuppy_platform::{HostTarget, OsSecretSource, host_target};
 use codepuppy_storage::{CustomProvidersFileStore, ExtensionRuntimeSnapshotStore};
 use serde_json::Value;
 
@@ -64,6 +67,8 @@ pub struct EngineEgress {
     /// Opened with the first terminal, for all of this run or until a data clear.
     terminals_out: Mutex<Option<WayOut>>,
     listener: Option<Arc<dyn EgressListener>>,
+    /// What the engines run on.
+    target: HostTarget,
     /// Held while a fence moves: the UI thread moves them with the account, a start with its engine.
     moving: Mutex<()>,
 }
@@ -75,7 +80,26 @@ impl EngineEgress {
         listener: Option<Arc<dyn EgressListener>>,
     ) -> Self {
         let terminals = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), interactive.current_fence()));
-        Self { interactive, automation, terminals, terminals_out: Mutex::default(), listener, moving: Mutex::new(()) }
+        Self {
+            interactive,
+            automation,
+            terminals,
+            terminals_out: Mutex::default(),
+            listener,
+            target: host_target(),
+            moving: Mutex::new(()),
+        }
+    }
+
+    /// The same for engines that run on `target`.
+    #[must_use]
+    pub fn on(self, target: HostTarget) -> Self {
+        Self { target, ..self }
+    }
+
+    /// What serves the proxies, where processes are sent through them.
+    fn listener(&self) -> Option<&Arc<dyn EgressListener>> {
+        self.listener.as_ref().filter(|_| self.target == HostTarget::MacOs)
     }
 
     pub const fn proxy(&self, purpose: EnginePurpose) -> &Arc<EgressProxyHost> {
@@ -109,12 +133,12 @@ impl EngineEgress {
 
     /// How the engine of `start` leaves: its proxy accepts connections, under the identity of that
     /// engine and with a credential of its own, before the engine is started. `None` without a
-    /// listener.
+    /// listener, and wherever the engine leaves as the user set up.
     pub fn way_out(&self, start: &EngineStart) -> Result<Option<WayOut>, StartFailure> {
         let superseded = || StartFailure::clean("engine-start-superseded");
         let fence = ProxyFence { account_epoch: start.account_epoch, engine_generation: start.generation };
         self.advance(start.purpose, fence).ok_or_else(superseded)?;
-        let Some(listener) = &self.listener else { return Ok(None) };
+        let Some(listener) = self.listener() else { return Ok(None) };
         let proxy = self.proxy(start.purpose);
         let unavailable = || StartFailure::clean("engine-egress-unavailable");
         let port = listener.listen(proxy, fence).map_err(|NotListening| unavailable())?;
@@ -143,9 +167,9 @@ impl EngineEgress {
         *opened = None;
     }
 
-    /// How the terminals leave. `None` without a listener.
+    /// How the terminals leave. `None` as for [`Self::way_out`].
     pub fn terminals_way_out(&self) -> Result<Option<WayOut>, NotListening> {
-        let Some(listener) = &self.listener else { return Ok(None) };
+        let Some(listener) = self.listener() else { return Ok(None) };
         let mut opened = self.terminals_out.lock().unwrap_or_else(PoisonError::into_inner);
         if opened.is_none() {
             let fence = self.terminals.current_fence();
@@ -237,7 +261,10 @@ impl KnownDestinations for EngineDestinations {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::entities::EngineGeneration;
+
     use super::*;
+    use crate::runtime::resource_registry::CancelFlag;
 
     #[test]
     fn the_static_hosts_are_the_published_ones() {
@@ -257,6 +284,44 @@ mod tests {
         for refused in ["http://models.example/v1", "https://localhost:8443", "https://[::1]/v1", "models.example", ""]
         {
             assert_eq!(destination(refused), None, "{refused}");
+        }
+    }
+
+    /// Serves every proxy, on a port of its own.
+    struct Listening;
+
+    impl EgressListener for Listening {
+        fn listen(&self, _: &Arc<EgressProxyHost>, _: ProxyFence) -> Result<u16, NotListening> {
+            Ok(47011)
+        }
+    }
+
+    #[test]
+    fn only_where_a_fence_closes_every_other_way_are_processes_sent_through_the_policy_proxy() {
+        let first = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
+        let proxy = || Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), first));
+        for (target, sent) in [
+            (HostTarget::MacOs, true),
+            (HostTarget::Windows, false),
+            (HostTarget::Linux, false),
+            (HostTarget::Other, false),
+        ] {
+            let egress = EngineEgress::new(proxy(), proxy(), Some(Arc::new(Listening))).on(target);
+            for (generation, purpose) in [(2, EnginePurpose::Interactive), (3, EnginePurpose::Automation)] {
+                let generation = EngineGeneration::new(generation);
+                let start = EngineStart {
+                    purpose,
+                    account_epoch: first.account_epoch,
+                    generation,
+                    cancel: CancelFlag::default(),
+                };
+                let port = egress.way_out(&start).unwrap().map(|out| out.port);
+                assert_eq!(port, sent.then_some(47011), "{target:?} {purpose:?}");
+                // Whoever starts late is refused everywhere alike.
+                assert_eq!(egress.proxy(purpose).current_fence().engine_generation, generation, "{target:?}");
+            }
+            let terminals = egress.terminals_way_out().unwrap().map(|out| out.port);
+            assert_eq!(terminals, sent.then_some(47011), "{target:?}");
         }
     }
 }

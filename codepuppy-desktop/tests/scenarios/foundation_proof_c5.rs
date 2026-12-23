@@ -1,12 +1,13 @@
 //! Scenario (C5, ADR-036#generation, ADR-059#runtime, ADR-060#boundaries, AC-01, AC-04..AC-09,
-//! AC-12, AC-18, RT-01, RT-07..RT-15): the foundation carries a whole journey in Production, on
-//! parts nothing stands in for.
+//! AC-12, AC-15, AC-18, RT-01, RT-07..RT-15): the foundation carries a whole journey in Production,
+//! on parts nothing stands in for.
 //!
 //! Path A: two real windows, a preference pressed in one, the document on the disk, the other window
 //! and the next start. Path B: a conversation with the engine of this repository, started by the
 //! activator the application uses, over its own bootstrap, credentials, event stream and controls,
 //! down to the model request that leaves it. Everything between a press in a window and that
-//! request is the build's own.
+//! request is the build's own. Path C: what is pressed on the settings page while that engine runs is
+//! what its next request, the page of the conversation and the approvals go by.
 //!
 //! What lies outside this computer is on it: the model is a server on a loopback port that costs
 //! nothing and records each request, and the sign-in is answered by the test's HTTP seam. The
@@ -41,11 +42,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{Command as AccountCommand, ProcessEndpointOverrides, RenewalAction, RenewalOutcome};
-use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, MessageId, ServerOwner, SessionId, WindowId};
+use codepuppy_contracts::entities::{
+    ApprovalRequestId, CanonicalDirectory, EnginePurpose, MessageId, ServerOwner, SessionId, WindowId,
+};
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::TimestampedIdMint;
-use codepuppy_contracts::primitives::{AmbiguousCause, Redacted, RevisionToken};
+use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Redacted, RevisionToken};
 use codepuppy_contracts::runtime::{RuntimeState, StartupPhase};
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
 use codepuppy_contracts::settings::CodePuppySettings;
@@ -63,12 +66,14 @@ use codepuppy_engine::{
     ClientTimeouts, ConnectionPhase, EngineApproval, EngineEndpoint, EngineHttpClient, EngineLiveNotification,
     EngineReadError, HandshakeError, ManagedLimits, ManagedNodeRuntime,
 };
+use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionsError};
 use codepuppy_session::timeline::{ExecutionStatus, HistorySnapshot, MessageRole};
 use codepuppy_session::{
     ControlFailure, EngineControl, EngineControlPort, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
 };
-use codepuppy_ui::ThemeChoice;
 use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
+use codepuppy_ui::{ThemeChoice, approval_part_key};
+use codepuppy_workspace::{MemoryPorts, MemoryScope};
 use feature_conversation::COMPOSER;
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
 use production::*;
@@ -114,6 +119,17 @@ impl ModelRequest {
 /// How the model answers one turn.
 enum Answer {
     Whole(&'static str),
+    /// What it thought first, then the text.
+    Thought {
+        reasoning: &'static str,
+        text: &'static str,
+    },
+    /// It asks for this tool of the engine under the call id.
+    Calls {
+        id: &'static str,
+        tool: &'static str,
+        input: Value,
+    },
     /// The first part at once, the rest when the test says so.
     Held {
         first: &'static str,
@@ -242,9 +258,20 @@ fn serve(
     };
     let says = |text: &str| chunk(json!({ "role": "assistant", "content": text }), Value::Null);
     let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
-    let end = chunk(json!({}), json!("stop")) + "data: [DONE]\n\n";
+    let ends = |reason: &str| chunk(json!({}), json!(reason)) + "data: [DONE]\n\n";
+    let end = ends("stop");
     match answer {
         Answer::Whole(text) => connection.write_all((head.to_owned() + &says(text) + &end).as_bytes()),
+        Answer::Thought { reasoning, text } => {
+            let thinks = chunk(json!({ "role": "assistant", "reasoning_content": reasoning }), Value::Null);
+            connection.write_all((head.to_owned() + &thinks + &says(text) + &end).as_bytes())
+        }
+        Answer::Calls { id, tool, input } => {
+            let function = json!({ "name": tool, "arguments": input.to_string() });
+            let call = json!({ "index": 0, "id": id, "type": "function", "function": function });
+            let calls = chunk(json!({ "role": "assistant", "tool_calls": [call] }), Value::Null);
+            connection.write_all((head.to_owned() + &calls + &ends("tool_calls")).as_bytes())
+        }
         Answer::Held { first, rest, turn } => {
             connection.write_all((head.to_owned() + &says(first)).as_bytes())?;
             connection.set_read_timeout(Some(Duration::from_millis(5)))?;
@@ -275,6 +302,8 @@ struct Traffic {
     /// Every read-only look for a prompt by its id.
     probes: Mutex<Vec<(SessionId, MessageId)>>,
     controls: Mutex<Vec<EngineControl>>,
+    /// Every answer to an approval the engine was given, and whether it allowed the call.
+    approvals: Mutex<Vec<(ApprovalRequestId, bool)>>,
     histories: AtomicUsize,
     /// What the event stream said about itself.
     stream: Mutex<Vec<&'static str>>,
@@ -324,7 +353,13 @@ impl EngineActivatorPort for Observed {
             self.traffic.failed_starts.lock().unwrap().push(failure.clone());
         })?;
         let observed = Arc::new(ObservedPorts { ports: ports.clone(), traffic: Arc::clone(&self.traffic) });
-        Ok(EngineRuntimePorts { prompts: observed.clone(), control: observed.clone(), live: observed, ..ports })
+        Ok(EngineRuntimePorts {
+            prompts: observed.clone(),
+            control: observed.clone(),
+            approvals: observed.clone(),
+            live: observed,
+            ..ports
+        })
     }
 
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
@@ -381,6 +416,26 @@ impl EngineControlPort for ObservedPorts {
         let answer = self.ports.control.control(control);
         self.traffic.happened("the control is answered");
         answer
+    }
+}
+
+impl ApprovalReplyPort for ObservedPorts {
+    fn reply_once(
+        &self,
+        request: &ApprovalRequestId,
+        fence: &EpochFence,
+    ) -> Result<(), MutationFailure<PermissionsError>> {
+        self.traffic.approvals.lock().unwrap().push((request.clone(), true));
+        self.ports.approvals.reply_once(request, fence)
+    }
+
+    fn reply_reject(
+        &self,
+        request: &ApprovalRequestId,
+        fence: &EpochFence,
+    ) -> Result<(), MutationFailure<PermissionsError>> {
+        self.traffic.approvals.lock().unwrap().push((request.clone(), false));
+        self.ports.approvals.reply_reject(request, fence)
     }
 }
 
@@ -592,6 +647,40 @@ impl Desk {
         rt.ime(Ime::Commit(committed.to_owned()));
         rt.key(KeyEvent { key: Key::Text(typed.to_owned()), mods: Mods::NONE });
         rt.frame(1.0 / 60.0);
+    }
+
+    /// Types `text` into the chat of `window` and sends it.
+    fn send(&mut self, window: usize, text: &str) {
+        self.compose(window, "", text);
+        self.press(window, "conversation/send");
+    }
+
+    /// Sends `text` in the chat of `window`, which the model answers with `reply`.
+    fn say(&mut self, machine: &Machine, window: usize, text: &str, reply: &'static str) {
+        machine.model.answers_next(Answer::Whole(reply));
+        self.send(window, text);
+        self.replied(window, reply);
+    }
+
+    /// `reply` is shown in `window` and its turn is over.
+    fn replied(&mut self, window: usize, reply: &str) {
+        self.until(reply, |desk| desk.rows(window).iter().any(|row| row == reply) && desk.idle(window));
+    }
+
+    /// Presses `key` on the page `tab` of the settings and waits until that is saved.
+    fn set(&mut self, window: usize, tab: &str, key: &str) {
+        self.press(window, tab);
+        self.press(window, key);
+        self.until("the commit", |desk| desk.host.pending_settings_writes() == 0);
+        self.turn();
+    }
+
+    /// The key of the option of the list `key` that `window` shows as `text`.
+    fn option(&self, window: usize, key: &str, text: &str) -> String {
+        let options = self.windows[window].1.elements().into_iter();
+        let options = options.filter(|info| info.key.as_deref().is_some_and(|own| own.split('#').next() == Some(key)));
+        let mut said = options.filter(|info| [&info.text, &info.label].into_iter().flatten().any(|said| said == text));
+        said.next().and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}"))
     }
 
     /// Signs in, waits for the folder, picks the platform's model in `window` and turns it to its
@@ -1078,4 +1167,167 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
     assert_eq!(account.snapshot().epoch, epoch, "it is the same account all along");
     let (report, _) = desk.end(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work, machine.engine_processes()), (0, 0, 0));
+}
+
+// ── path C: the settings of a running conversation ──────────────────────────────────────────
+
+/// What the engine told the model of the user's memory: everything below the words it introduces it with.
+fn memory_in(turn: &ModelRequest) -> Option<String> {
+    const INTRODUCTION: &str = "Long-term memory the user saved in Code Puppy for ";
+    let system = turn.texts("system").join("\n");
+    let (_, told) = system.split_once(INTRODUCTION)?;
+    assert!(!told.contains(INTRODUCTION), "it is told once");
+    told.split_once("take precedence.\n").map(|(_, items)| items.trim_end().to_owned())
+}
+
+#[test]
+fn the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_settings_allow() {
+    const PROJECT: &str = "This project is built with Bazel";
+    const EVERYWHERE: &str = "The user reads Welsh";
+    let machine = Machine::new("c5-memory");
+    machine.ran_before();
+    let (host, activator) = machine.start();
+    let mut desk = Desk::new(host, &machine);
+    let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
+    desk.settle();
+    desk.begin_chat(&machine, chat);
+    let told = |desk: &mut Desk, text: &str, reply: &'static str| {
+        desk.say(&machine, chat, text, reply);
+        memory_in(machine.model.turns().last().unwrap())
+    };
+
+    // The project's memory is a file the user keeps, with an entry nobody confirmed. What goes along
+    // everywhere is typed on the settings page. The engine runs before either is there.
+    assert_eq!(told(&mut desk, "one", "reply-one"), None);
+    let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
+    let project = MemoryScope::Project(desk.host.workspaces_snapshot().open[0].project.clone());
+    let kept = format!("- [x] {PROJECT}\n- [ ] only proposed\n");
+    machine.root.compose().memory.commit_memory(&project, None, kept.as_bytes()).unwrap();
+    desk.press(settings, "settings/tab-memory");
+    desk.until("the memory", |desk| {
+        desk.drawn(settings, "settings/memory-save") && desk.host.pending_memory_jobs() == 0
+    });
+    desk.turn();
+    desk.press(settings, "settings/memory-text");
+    desk.rt(settings).ime(Ime::Commit(format!("- {EVERYWHERE}")));
+    desk.turn();
+    desk.press(settings, "settings/memory-save");
+    desk.until("the memory file", |desk| desk.host.pending_memory_jobs() == 0);
+    desk.turn();
+    assert_eq!(told(&mut desk, "two", "reply-two"), Some(format!("{PROJECT}\n\n{EVERYWHERE}")));
+
+    // One item at most: the project's own comes first.
+    let one = desk.option(settings, "settings/memory-max-items-option", "1");
+    desk.set(settings, "settings/tab-memory", &one);
+    assert_eq!(desk.host.settings_snapshot().ui.unwrap().value.memory.max_items, 1);
+    assert_eq!(told(&mut desk, "three", "reply-three"), Some(PROJECT.to_owned()));
+
+    // Off, and on again. The memory itself is kept.
+    desk.set(settings, "settings/tab-memory", "settings/memory-inject");
+    assert_eq!(told(&mut desk, "four", "reply-four"), None);
+    desk.set(settings, "settings/tab-memory", "settings/memory-inject");
+    assert_eq!(told(&mut desk, "five", "reply-five"), Some(PROJECT.to_owned()));
+
+    let turns = machine.model.turns();
+    assert_eq!(turns[4].texts("user"), ["one", "two", "three", "four", "five"], "it is one conversation");
+    assert!(machine.model.requests().iter().all(|request| !request.body.to_string().contains("only proposed")));
+    assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process, "on one engine");
+    assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
+    println!("path C: memory in turns {:?}", turns.iter().map(memory_in).collect::<Vec<_>>());
+    let (report, _) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+}
+
+#[test]
+fn reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_settings_page() {
+    const REASONING: (&str, &str) = ("settings/tab-general", "settings/show-reasoning-summaries");
+    const APPROVE: (&str, &str) = ("settings/tab-permissions", "settings/auto-approve");
+    let machine = Machine::new("c5-switches");
+    machine.ran_before();
+    let layout = machine.root.compose().layout;
+    // The rule of the user's own that makes the engine ask before a command runs.
+    let ask = json!({ "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] });
+    write(layout.path(LayoutKey::Config), ask.to_string().as_bytes());
+    let (host, activator) = machine.start();
+    let mut desk = Desk::new(host, &machine);
+    let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
+    desk.settle();
+    desk.begin_chat(&machine, chat);
+    let shown = |desk: &Desk, text: &str| desk.rows(chat).iter().any(|row| row == text);
+
+    // Reasoning: the engine reports it either way, the page shows it while the switch is on.
+    machine.model.answers_next(Answer::Thought { reasoning: "weighing it up", text: "reply-thought" });
+    desk.send(chat, "think");
+    desk.replied(chat, "reply-thought");
+    let reasoning = |desk: &Desk| (shown(desk, "weighing it up"), shown(desk, "reply-thought"));
+    assert_eq!(reasoning(&desk), (false, true));
+    for on in [true, false] {
+        desk.set(settings, REASONING.0, REASONING.1);
+        assert_eq!(reasoning(&desk), (on, true));
+    }
+    let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
+
+    let card = |part: &str| approval_part_key("conversation/approval", part);
+    let answers = |machine: &Machine| -> Vec<bool> {
+        machine.traffic.approvals.lock().unwrap().iter().map(|(_, allowed)| *allowed).collect()
+    };
+    let calls = |desk: &mut Desk, id: &'static str, tool: &'static str, input: Value| {
+        machine.model.answers_next(Answer::Calls { id, tool, input });
+        desk.send(chat, id);
+    };
+    let runs = |command: &str| json!({ "command": format!("echo {command}"), "description": "say it" });
+    // The card stands for as long as nobody presses it.
+    let waits = |desk: &mut Desk, answered: usize| {
+        desk.until("the card", |desk| desk.drawn(chat, &card("allow-once")));
+        let watched = Instant::now() + Duration::from_millis(500);
+        desk.until("a while", |_| Instant::now() > watched);
+        assert_eq!((desk.host.pending_approvals().len(), answers(&machine).len()), (1, answered));
+    };
+
+    // Approvals: asked while the switch is off, answered once for each call while it is on.
+    calls(&mut desk, "asked", "shell", runs("c5-asked"));
+    waits(&mut desk, 0);
+    machine.model.answers_next(Answer::Whole("reply-asked"));
+    desk.press(chat, &card("allow-once"));
+    desk.replied(chat, "reply-asked");
+    desk.set(settings, APPROVE.0, APPROVE.1);
+    machine.model.answers_next(Answer::Calls { id: "unasked", tool: "shell", input: runs("c5-unasked") });
+    machine.model.answers_next(Answer::Whole("reply-unasked"));
+    desk.send(chat, "unasked");
+    desk.replied(chat, "reply-unasked");
+    assert_eq!(answers(&machine), [true, true]);
+    assert_eq!(machine.model.turns().last().unwrap().texts("tool"), ["c5-asked\n", "c5-unasked\n"], "both ran");
+
+    // A folder outside the workspace is the user's to open, with the switch on as well.
+    let outside = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("c5-outside-{}", std::process::id()));
+    calls(&mut desk, "outside", "write", json!({ "path": outside.join("notes.md"), "content": "not allowed" }));
+    waits(&mut desk, 2);
+    desk.press(chat, &card("deny"));
+    desk.until("the refusal", |desk| desk.host.pending_approvals().is_empty() && desk.idle(chat));
+    assert_eq!((answers(&machine), outside.exists()), (vec![true, true, false], false));
+
+    // So is every call under a managed policy that sets more than this build understands.
+    let managed = layout.path(LayoutKey::GovernanceMaterialized);
+    write(managed, br#"{"keys":[],"document":{},"killSwitch":true}"#);
+    calls(&mut desk, "managed", "shell", runs("c5-managed"));
+    waits(&mut desk, 3);
+    desk.press(chat, &card("deny"));
+    desk.until("the refusal", |desk| desk.host.pending_approvals().is_empty() && desk.idle(chat));
+    std::fs::remove_file(managed).unwrap();
+
+    // Off again: the very command that ran unasked waits for the user, as nothing was remembered.
+    desk.set(settings, APPROVE.0, APPROVE.1);
+    calls(&mut desk, "again", "shell", runs("c5-unasked"));
+    waits(&mut desk, 4);
+    machine.model.answers_next(Answer::Whole("reply-again"));
+    desk.press(chat, &card("allow-once"));
+    desk.replied(chat, "reply-again");
+    assert_eq!(answers(&machine), [true, true, false, false, true]);
+    assert!(!layout.path(LayoutKey::PolicyCapabilityRules).exists(), "no rule was written");
+
+    assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process, "on one engine");
+    assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
+    println!("path C: approvals {:?}", machine.traffic.approvals.lock().unwrap());
+    let (report, _) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
 }

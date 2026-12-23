@@ -6,7 +6,7 @@ kind: tech-design
 status: frozen
 design_version: "3.6"
 spec: SPEC-secrets-usable-not-visible
-spec_version: 7
+spec_version: 8
 review:
   rounds: 4
   reviewed_sha: "929ede45f7"
@@ -16,6 +16,10 @@ last_reviewed: 2026-11-30
 ---
 
 # DESIGN-secrets-usable-not-visible｜密钥文件程序可用、助手不可见 技术设计
+
+> **规格 v7 → v8 差量（2026-12-23 登记）**　差量：四档命名与执行单元边界，遮盖四档都保留。承接：[四档设计](../../design/safety-4tier-scheme-b.md) §4.12、§10。实现：`4ea3f8e21b`（#1872）。旧端场景：规格所列遮盖用例。遮盖机制不变。本次只登记对应关系，没有重跑场景。
+>
+> **原生端**　共用边界、哪些条款仍有约束、还缺什么，见[原生执行与权限](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md)。下文 Electron 路径和行号是旧端实现证据。
 
 本设计对应 #1758；**v3.6 为 frozen，消费规格 v7**（R2 FREEZE + 1 Minor 已修正，编排器 2026-11-30 冻结）；v3.5 及更早内容不重开。v3.6 只增加规格 v7 BR-03 的 v7 句：应用登记过的平台凭据值取自引擎进程内凭据表、并入同一遮盖集合（§2「v3.6」、§4.3.2、§4.5 的 v3.6 段，§4.3/§4.7/§5/§6/§8 各补一处）；公开形状只新增 `codepuppyCredentialValues()`、fence §4.2 的一种有回执推送、main 侧 `credentialStoreWritten`/`credentialsPublished` 与 `ManagedMcpConvergenceDeps.credentialsPublished`，并要求两处匹配循环复用下一命中位置（R1 修订）；不新增遮盖路径、引擎挂点或配置，SC-01/SC-02 与授权不变，裁决见 §10「v3.6」。v3.5 只把 §4.1/§4.3/§4.5 与规格 v6 BR-05 的 v6 句对齐：命令里字面写出的项目外名单文件在 Shell create.before 登记、capture start 读出，第一段输出起遮盖；公开签名只新增 `ProtectedFiles.named` 与 `SecretMask.command`，SC-01/SC-02 与授权不变，裁决见 §10「v3.5」。v3.4 只把 §4.1/§4.3/§4.3.1/§4.4 与规格 v5 的 BR-05、BR-06 对齐（项目外按项目规则命中的名单文件、env 只取凭据字段、值里内嵌的连接地址密码），公开签名、SC-01/SC-02 与授权不变，裁决见 §10「v3.4」。以下为 v3.3 增量说明：v3.3 只修订 SC-01 的单槽发布形状：同一 capture 回调可逐段 await Core 的 publish，不聚合全部安全字节。原顺序、背压、故障锁存与终态仅说明保证不变，沿用 U-38 的同一引擎接管，不新增 hook 或 owner 项。v3.2 的原 read 分页/after 安全视图及 U-42 不新增 SC-03 的说明文件边界继承；SC-02 及其余已定契约不变。review 轮数/版本保留真实 R2 收据，不冒报本轮独立审查。
 

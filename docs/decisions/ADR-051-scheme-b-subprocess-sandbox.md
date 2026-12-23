@@ -62,3 +62,7 @@ retired_clauses: {}
 - **单一启动方。** 托管包 MCP 在显式热层只以中和形态出现，连接只由托管收敛经引擎运行时覆盖层控制；配置层不得独立启动它。
 - **凭据恢复同一方向。** 拉取超时与读表失败不再重启引擎，改为推当前整表并请求一次非强制 `credential-recovery` 重载（DESIGN-v033-core-reliability §4.6；DESIGN-stored-credentials-fence §4.2 的同步记录）。
 - **不变项。** 上文接管清单、派生地板、文件工作进程与四档会话权限的判据不变；本修订不新增接管、不新增用户确认或等待。
+
+## 适用说明（2026-12-23）：原生桌面沿用同一条款
+
+`#sandbox` 不变。原生候选包随带同一个引擎宿主，派生地板、文件工作进程与调用级来源照常生效。围栏内容、修订推送和解除授权的桌面一侧改由 Rust 承接，职责与缺口见[原生执行与权限](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md)。上文「规格与 UX 仍待 owner 审批」是 2026-11-30 当日状态，[四档规格](../specs/safety-4tier-scheme-b/spec.md)已于当日及 2026-12-09 获批。

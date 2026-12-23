@@ -5,7 +5,7 @@ summary: 引擎进程不再给自己套 Seatbelt；改为在引擎进程里装�
 kind: tech-design
 status: approved
 spec: SPEC-safety-4tier-scheme-b
-spec_version: 1
+spec_version: 2
 review:
   rounds: 2
   reviewed_sha: "d8423525ec"   # R2 审的是 d8423525ec 上的 R1 修订稿（只审改动段落）
@@ -15,6 +15,10 @@ last_reviewed: 2026-11-30
 ---
 
 # DESIGN-safety-4tier-scheme-b｜四档权限与方案 B 技术设计
+
+> **规格 v1 → v2 差量（2026-12-23 登记）**　差量：只改 BR-04 括注，存着只读档的自动化任务也按自动档执行。承接：[无人值守规格](../specs/unattended-run-permissions/spec.md)及其设计。实现：随 #2000。旧端场景：`unattended-run.engine.cases.ts`。其余条款不变。§1、§2、§10 的「草稿」「待批准」「不提前冻结」是 2026-11-30 当日状态，规格 v1、v2 已先后获批。本次只登记对应关系，没有重跑场景。
+>
+> **原生端**　共用边界、哪些条款仍有约束、还缺什么，见[原生执行与权限](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md)。下文 Electron 路径和行号是旧端实现证据。
 
 只放决定：契约、落点、失败处理、裁决。文件清单、提交顺序与测试归实施方的 `plan.md`。§3、§7 已退役，编号不复用。
 

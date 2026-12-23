@@ -26,7 +26,7 @@ last_reviewed: 2026-12-09
 - 核心路径：打开对话 → 查看或选择权限 → 发送任务 → 查看执行结果；需要时在同一对话改档后继续。
 - 包括：四档说明、会话级切换、平台披露、终端与连接器边界、自动化边界、凭据保护。
 - 不包括：新建 Windows/Linux 系统沙盒；进程内第三方插件的隔离改造；联网归因改造。进程内插件的风险提示与加载护栏归 impharaon/alpha-work:INT-mcp-and-plugin-platform I-06。
-- 依赖：技术实现按上述设计落地；本草稿与配套界面稿一起交 owner 审批，不代表已实现或已验收。
+- 依赖：技术实现按上述设计落地。规格与界面稿已获批（见「批准记录」），批准不代表已验收。原生桌面的承接与缺口见[原生执行与权限](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md#5-原生缺口与验收)。
 
 ## 体验约定
 
@@ -36,7 +36,7 @@ last_reviewed: 2026-12-09
 - 用户运行中改档并提交后，之后开始的助手步骤使用新档；已开始的步骤及其驱动的子代理保持原档，不重启、不取消正在执行的任务。不同对话各用所选档。
 - 选择器附近的说明让用户知道：无沙盒只作用于助手的交互式命令与文件操作；应用终端、连接器、扩展运行的程序和命令子任务仍受沙盒约束；联网工具保持原有规则。打开新项目后，新开终端或重连连接器即可使用新范围，已有进程不会被自动关闭。
 - 非 macOS 显示当前系统未启用文件与网络沙盒保护；保留权限审批区别，不能让「项目内沙盒」标签单独造成已有保护的印象。
-- 配套界面稿：[四档权限选择器组件稿（2026-11-30，草稿）](../../design/2026-11-30-safety-4tier-selector/frame.html)（含锚点 `#tier-popover`、`#unsandboxed-confirm`、`#active-pill-states`、`#non-mac-honest-state`，已完成 Chromium 1280×900 / 900×800 渲染自查，与本规格一并待 owner 批准）。以上为语义约定，不承诺逐字文案。
+- 配套界面稿：[四档权限选择器组件稿（2026-11-30）](../../design/2026-11-30-safety-4tier-selector/frame.html)（含锚点 `#tier-popover`、`#unsandboxed-confirm`、`#active-pill-states`、`#non-mac-honest-state`，已完成 Chromium 1280×900 / 900×800 渲染自查，与本规格 v1 一并获批）。以上为语义约定，不承诺逐字文案。
 
 ## 业务规则
 
@@ -72,7 +72,7 @@ last_reviewed: 2026-12-09
 
 ## 待决
 
-owner 审阅本草稿与配套 UX 界面稿（[frame.html](../../design/2026-11-30-safety-4tier-selector/frame.html)）。技术实测剩余问题见设计 §2，未经验证的应用链路不在本次记为通过。
+无。技术实测剩余问题见设计 §2，未经验证的应用链路不记为通过。
 
 ## 批准记录
 

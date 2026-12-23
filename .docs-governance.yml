@@ -32,3 +32,9 @@ retained_paths:
     class: historical
     authority: docs/architecture/modules.md
     reason: Retained historical contract index for fixed revision 44009144d9; V1 code and publication artifacts are retired.
+
+governance:
+  version: 1
+  objects:
+    "design:DESIGN-safety-4tier-scheme-b":
+      source: docs/design/safety-4tier-scheme-b.md

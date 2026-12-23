@@ -5,7 +5,7 @@
 
 use codepuppy_contracts::entities::IdError;
 use codepuppy_contracts::models::{
-    EngineModelFacts, EngineModelRef, ModelId, PreflightBlockReason, ProviderId, ReasoningVariantId, SendBlockReason,
+    EngineModelFacts, EngineModelRef, ModelId, ProviderId, ReasoningVariantId, SendBlockReason,
 };
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::session::PromptDelivery;
@@ -14,7 +14,7 @@ use codepuppy_models::catalog_wire::ProviderProtocol;
 use codepuppy_models::custom_providers::{
     CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError, CustomProvidersV1,
 };
-use codepuppy_models::recovery::{ModelRecoveryAction, preflight_recovery, selected_recovery};
+use codepuppy_models::recovery::RecoveryPage;
 use codepuppy_session::{
     Command as SessionCommand, DomainError, DraftKey, SessionService, Snapshot as SessionSnapshot, SubmissionState,
 };
@@ -100,12 +100,10 @@ pub fn check_send(models: &ModelsSnapshot, draft: &str) -> SendCheck {
     if draft.trim().is_empty() {
         return SendCheck::Nothing;
     }
-    let Some(model) = models.executable_target.as_ref() else {
-        // The domain publishes a block with every missing target; a missing one is "not known yet".
-        let reason = models.send_block.unwrap_or(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
-        return SendCheck::Blocked(reason);
-    };
-    SendCheck::Ready { model: model.engine_ref(), variant: models.variant.clone() }
+    match models.send_target() {
+        Ok(model) => SendCheck::Ready { model: model.engine_ref(), variant: models.variant.clone() },
+        Err(reason) => SendCheck::Blocked(reason),
+    }
 }
 
 /// Appends typed text to the draft of `key`.
@@ -123,25 +121,12 @@ pub fn delete_backward(session: &mut SessionService, key: &DraftKey) -> Result<(
     session.apply(SessionCommand::EditDraft { key: key.clone(), text }).map(|_| ())
 }
 
-/// What gets a blocked send going again, whichever predicate blocks it. A reason nothing on another
-/// page can change (an engine that is starting, a model that is gone) offers no way there.
+/// The way to the page the models domain names for a blocked send.
 fn recovery(models: &ModelsSnapshot) -> Option<RecoveryLink> {
-    let action = match models.send_block? {
-        SendBlockReason::Selected(reason) => selected_recovery(reason),
-        SendBlockReason::Preflight(reason) => preflight_recovery(reason),
-        SendBlockReason::NoModel => return None,
-    };
-    match action {
-        ModelRecoveryAction::ShowAccountState | ModelRecoveryAction::ShowExistingBillingEntry => {
-            Some(RecoveryLink::OpenAccount)
-        }
-        ModelRecoveryAction::PromptLoginKeepInput | ModelRecoveryAction::GuideLoginOrByokSetup => {
-            Some(RecoveryLink::SignIn)
-        }
-        ModelRecoveryAction::KeepSelectionShowUnavailable
-        | ModelRecoveryAction::WaitForEngineFacts
-        | ModelRecoveryAction::KeepSelectionExplainUnregistered => None,
-    }
+    models.send_recovery_page().map(|page| match page {
+        RecoveryPage::Account => RecoveryLink::OpenAccount,
+        RecoveryPage::SignIn => RecoveryLink::SignIn,
+    })
 }
 
 /// The model picker of the models domain's snapshot, filtered by the window's search text.
@@ -422,8 +407,10 @@ mod tests {
 
     #[test]
     fn only_a_block_the_account_page_can_lift_offers_the_way_there() {
-        use PreflightBlockReason::{ByokNotRegistered, NotReady, NothingUsable, PlatformNeedsLogin};
         use SendBlockReason::{NoModel, Preflight, Selected};
+        use codepuppy_contracts::models::PreflightBlockReason::{
+            ByokNotRegistered, NotReady, NothingUsable, PlatformNeedsLogin,
+        };
         use codepuppy_contracts::models::SelectedInvalidReason::{NeedsCredit, NeedsLogin, ProviderGone};
         let mut models = ModelsSnapshot::initial(codepuppy_contracts::entities::AccountEpoch::new(1));
         for (block, offered) in [

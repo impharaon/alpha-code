@@ -102,6 +102,16 @@ pub enum DomainError {
     DocumentCorrupt,
 }
 
+impl DomainError {
+    /// The closed code a page explains the refusal with: a document that is corrupt cannot be read.
+    pub const fn code(&self) -> SettingsWriteError {
+        match self {
+            Self::Write(code) => *code,
+            Self::DocumentCorrupt => SettingsWriteError::ReadFailed,
+        }
+    }
+}
+
 /// Storage the queue needs: a side-effect-free read, an atomic durable commit and, for an
 /// explicit repair, a place to keep the unusable bytes it replaces.
 pub trait Ports: Send + Sync {
@@ -131,5 +141,7 @@ mod tests {
     fn errors_carry_the_closed_write_code() {
         let error = DomainError::Write(SettingsWriteError::RevisionConflict);
         assert_eq!(error.to_string(), "settings submission refused: the expected revision is stale");
+        assert_eq!(error.code(), SettingsWriteError::RevisionConflict);
+        assert_eq!(DomainError::DocumentCorrupt.code(), SettingsWriteError::ReadFailed);
     }
 }

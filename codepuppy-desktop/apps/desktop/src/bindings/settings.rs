@@ -7,9 +7,7 @@ use std::collections::BTreeMap;
 
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError};
 use codepuppy_models::{ModelRecoveryAction, Snapshot as ModelsSnapshot, preferred_model_ref};
-use codepuppy_settings::{
-    CapabilityDocument, DocumentState, DomainError, SettingsService, Snapshot as SettingsSnapshot,
-};
+use codepuppy_settings::{CapabilityDocument, DocumentState, SettingsService, Snapshot as SettingsSnapshot};
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{ShortcutReport, ThemeChoice};
 use feature_settings::{
@@ -206,29 +204,25 @@ pub fn apply(
     match action {
         SettingsAction::SetTheme(choice) => return (SettingsEffect::Theme(*choice), None),
         SettingsAction::Repair => return committed(service.repair(None)),
-        // The persisted new-chat model is read back with the models domain's parser; a value it
-        // cannot parse is refused before the queue.
-        SettingsAction::SetNewChatModel(reference)
-            if !reference.is_empty() && preferred_model_ref(reference).is_none() =>
-        {
-            return (SettingsEffect::Refused(SettingsWriteError::InvalidInput), None);
-        }
         _ => {}
     }
     let published = service.shared_snapshot();
     if let Some(patch) = endpoint_patch(&published.endpoints.clone().unwrap_or_default(), action) {
         return match service.patch_endpoints(&patch) {
             Ok(snapshot) => (SettingsEffect::Committed { changed: true }, snapshot.ui),
-            Err(DomainError::Write(code)) => (SettingsEffect::Refused(code), None),
-            Err(DomainError::DocumentCorrupt) => (SettingsEffect::Refused(SettingsWriteError::ReadFailed), None),
+            Err(error) => (SettingsEffect::Refused(error.code()), None),
         };
     }
-    let Some(base) = base else { return (SettingsEffect::Refused(SettingsWriteError::ReadFailed), None) };
-    let mut candidate = base.value.clone();
-    if !action.edit_ui(&mut candidate) {
-        return (SettingsEffect::Refused(SettingsWriteError::InvalidInput), None);
+    committed(service.edit_ui(base, |ui| reads_back(action) && action.edit_ui(ui)))
+}
+
+/// Whether what `action` stores can be read back. The new-chat model is, with the models domain's
+/// parser: a reference it cannot read is no edit.
+fn reads_back(action: &SettingsAction) -> bool {
+    match action {
+        SettingsAction::SetNewChatModel(reference) => reference.is_empty() || preferred_model_ref(reference).is_some(),
+        _ => true,
     }
-    committed(service.submit_ui(Some(&base.value), &base.revision, candidate))
 }
 
 fn committed(

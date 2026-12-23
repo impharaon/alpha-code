@@ -898,9 +898,7 @@ mod tests {
         assert_eq!(listed.credentials(), sorted(stores.map(|key| at(layout.path(key))).to_vec()));
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let storage = codepuppy_engine::resolve_engine_storage(&layout, &roots, None).unwrap();
-        let policy = [&storage.interactive, &storage.automation].map(|own| at(&own.data.join(TOOL_POLICY_FOLDER)));
-        assert_eq!(policy[0], policy[1]);
-        let configuration = sorted(vec![at(&storage.interactive.config), policy[0].clone()]);
+        let configuration = sorted(vec![at(&storage.config), at(&storage.data.join(TOOL_POLICY_FOLDER))]);
         assert_eq!(listed.configuration(), configuration);
     }
 

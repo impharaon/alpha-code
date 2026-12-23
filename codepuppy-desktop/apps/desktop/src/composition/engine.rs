@@ -436,12 +436,9 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
                 return Err(StartFailure::with_leftovers("engine-superseded"));
             }
         };
-        let interactive = *purpose == EnginePurpose::Interactive;
-        self.generations.started(&ports, interactive.then(|| Arc::clone(&ports.live)));
-        if interactive {
-            // Read here, off the UI thread; the models domain takes the copy.
-            self.generations.registered(ports.generation, ports.registration.snapshot());
-        }
+        self.generations.started(&ports);
+        // Read here, off the UI thread; the models domain takes the copy.
+        self.generations.registered(ports.generation, ports.registration.snapshot());
         Ok(ports)
     }
 
@@ -456,11 +453,11 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
     }
 }
 
-/// The engine generations handed out and what the interactive engine of the latest registered.
+/// The engine generations handed out and what the engine of the latest registered.
 struct Generations {
     /// The generation of the next start.
     next: AtomicU64,
-    interactive: Mutex<Option<(EngineGeneration, Result<EngineModelsSnapshot, CatalogError>)>>,
+    registered: Mutex<Option<(EngineGeneration, Result<EngineModelsSnapshot, CatalogError>)>>,
     /// The registry's instance each engine that was started and not stopped is.
     instances: Mutex<BTreeMap<EngineGeneration, Instance>>,
 }
@@ -472,7 +469,7 @@ struct Instance {
     engine: Option<EngineInstanceId>,
     /// It ended without being asked to.
     lost: bool,
-    /// What the primary engine reports, kept until it is stopped, so what it said last can still be
+    /// What the engine reports, kept until it is stopped, so what it said last can still be
     /// read once it is lost.
     live: Option<Arc<dyn EngineLivePort>>,
 }
@@ -482,8 +479,8 @@ impl Generations {
         EngineGeneration::new(self.next.fetch_add(1, Ordering::SeqCst))
     }
 
-    fn interactive(&self) -> MutexGuard<'_, Option<(EngineGeneration, Result<EngineModelsSnapshot, CatalogError>)>> {
-        self.interactive.lock().unwrap_or_else(PoisonError::into_inner)
+    fn latest(&self) -> MutexGuard<'_, Option<(EngineGeneration, Result<EngineModelsSnapshot, CatalogError>)>> {
+        self.registered.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn instances(&self) -> MutexGuard<'_, BTreeMap<EngineGeneration, Instance>> {
@@ -496,10 +493,10 @@ impl Generations {
         self.instances().insert(generation, instance);
     }
 
-    fn started(&self, ports: &EngineRuntimePorts, live: Option<Arc<dyn EngineLivePort>>) {
+    fn started(&self, ports: &EngineRuntimePorts) {
         if let Some(instance) = self.instances().get_mut(&ports.generation) {
             instance.engine = Some(ports.instance);
-            instance.live = live;
+            instance.live = Some(Arc::clone(&ports.live));
         }
     }
 
@@ -513,17 +510,17 @@ impl Generations {
     fn registered(&self, generation: EngineGeneration, facts: Result<EngineModelsSnapshot, CatalogError>) {
         // Held while writing, so an engine that is lost right now is not kept as the running one.
         let instances = self.instances();
-        let mut interactive = self.interactive();
+        let mut latest = self.latest();
         // A start that was given up may still come up after the one that took its place.
-        let superseded = interactive.as_ref().is_some_and(|(held, _)| *held > generation);
+        let superseded = latest.as_ref().is_some_and(|(held, _)| *held > generation);
         if !superseded && instances.get(&generation).is_some_and(|instance| !instance.lost) {
-            *interactive = Some((generation, facts));
+            *latest = Some((generation, facts));
         }
     }
 
     fn gone(&self, generation: EngineGeneration) {
         self.instances().remove(&generation);
-        self.interactive().take_if(|(held, _)| *held == generation);
+        self.latest().take_if(|(held, _)| *held == generation);
     }
 }
 
@@ -532,7 +529,7 @@ impl EngineLossWatcher for Generations {
         let mut instances = self.instances();
         if let Some(instance) = instances.get_mut(&generation) {
             instance.lost = true;
-            self.interactive().take_if(|(held, _)| *held == generation);
+            self.latest().take_if(|(held, _)| *held == generation);
         }
     }
 }
@@ -652,8 +649,6 @@ pub struct LazyEngine {
     unattended: Mutex<BTreeMap<SessionId, Option<CanonicalDirectory>>>,
     /// The questions of those runs that were taken back, or are being.
     taken_back: Mutex<BTreeSet<UnattendedQuestion>>,
-    /// Conversations and automation runs share one engine: a request for another is refused.
-    single: bool,
     /// Whose keys, and which data root, tell the models without an engine.
     at_rest: Option<(Arc<AccountLink>, ResolvedDataLayout)>,
 }
@@ -736,7 +731,7 @@ impl LazyEngine {
         let registry = ResourceRegistry::new(clock, Arc::clone(&ids), Arc::new(ThreadExecutor), diagnostics);
         let generations = Arc::new(Generations {
             next: AtomicU64::new(site.generation.get()),
-            interactive: Mutex::new(None),
+            registered: Mutex::new(None),
             instances: Mutex::new(BTreeMap::new()),
         });
         let owner = activator.engine_owner();
@@ -760,16 +755,8 @@ impl LazyEngine {
             turns: Mutex::new(BTreeMap::new()),
             unattended: Mutex::new(BTreeMap::new()),
             taken_back: Mutex::new(BTreeSet::new()),
-            single: false,
             at_rest: None,
         }
-    }
-
-    /// The same with the primary engine alone (U-28): whoever asks for another one is refused by name,
-    /// so no second engine process ever starts.
-    #[must_use]
-    pub fn primary_only(self) -> Self {
-        Self { single: true, ..self }
     }
 
     /// The same that can tell the models without starting an engine: those an earlier run left in
@@ -830,20 +817,13 @@ impl LazyEngine {
             manager: self.owner.clone(),
             ..KeyBase::local(self.channel, self.data_root)
         };
-        let projection = match purpose {
-            EnginePurpose::Interactive => "interactive",
-            EnginePurpose::Automation => "automation",
-        };
-        let scope = [(ScopeField::ServerId, "local"), (ScopeField::Projection, projection)];
+        let scope = [(ScopeField::ServerId, "local"), (ScopeField::Projection, "interactive")];
         ResourceKey::new(ResourceKind::Engine, base, &scope)
             .map_err(|_| AcquireError::StartFailed(StartFailure::clean("engine-key-refused")))
     }
 
     fn activation(&self, demand: EngineDemand, scope: LifecycleScope) -> Result<ActivationRecord, AcquireError> {
         let refused = |code: &str| AcquireError::StartFailed(StartFailure::clean(code));
-        if self.single && demand.purpose != EnginePurpose::Interactive {
-            return Err(refused("engine-not-primary"));
-        }
         let trigger = self.ids.mint_request_id().map_err(|_| refused("request-id-unavailable"))?;
         ActivationRecord::new(demand.policy, demand.reason, scope, trigger, demand.subject)
             .map_err(|_| refused("activation-not-admitted"))
@@ -1521,12 +1501,12 @@ impl LazyEngine {
 
     /// The models and tools the running interactive engine registered.
     pub fn registration(&self) -> Option<Result<EngineModelsSnapshot, CatalogError>> {
-        self.generations.interactive().as_ref().map(|(_, facts)| facts.clone())
+        self.generations.latest().as_ref().map(|(_, facts)| facts.clone())
     }
 
     /// The generation of the interactive engine that runs now.
     pub fn running_generation(&self) -> Option<EngineGeneration> {
-        self.generations.interactive().as_ref().map(|(generation, _)| *generation)
+        self.generations.latest().as_ref().map(|(generation, _)| *generation)
     }
 
     /// The engine port of automation runs that start for `reason`.

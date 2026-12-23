@@ -12,14 +12,16 @@ use std::path::Path;
 use std::sync::Arc;
 
 use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
-use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose};
-use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration};
+use codepuppy_contracts::layout::{
+    DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout,
+};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::{
-    EngineConfigFiles, EngineConfigPathError, EngineStorageSet, FileRegistrationSource, PerceptionFiles,
-    ProjectionReport, project_user_engine_config, resolve_engine_storage,
+    EngineConfigFiles, EngineConfigPathError, FileRegistrationSource, PerceptionFiles, ProjectionReport,
+    project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
 use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend, WalletOwner};
@@ -100,7 +102,7 @@ pub enum CompositionError {
 pub struct Composition {
     pub layout: ResolvedDataLayout,
     pub settings: SettingsFileStore,
-    pub engine_storage: EngineStorageSet,
+    pub engine_storage: EngineStoragePaths,
     /// The user capability config and the last-good input of each engine purpose.
     pub engine_config: EngineConfigFiles,
     /// The account's credential files; login credentials are sealed by the key store.
@@ -197,10 +199,10 @@ pub fn compose_with_sealer(
 }
 
 impl Composition {
-    /// Projects the user capability config into `purpose`'s last-good engine input. Each
-    /// purpose keeps its own last-good document; a broken config never borrows the other's.
-    pub fn project_engine_config(&self, purpose: EnginePurpose) -> ProjectionReport {
-        project_user_engine_config(&self.engine_config, purpose, None)
+    /// Projects the user capability config into the last-good input of the engine, which a broken
+    /// config leaves as it was.
+    pub fn project_engine_config(&self) -> ProjectionReport {
+        project_user_engine_config(&self.engine_config, None)
     }
 
     /// The capability editor over this data root's config file.

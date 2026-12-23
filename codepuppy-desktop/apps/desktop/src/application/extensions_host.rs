@@ -34,8 +34,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, ContentDigest, EngineGeneration, EnginePurpose, HostCodeAttemptId, InstallScope, PackageId,
-    ProjectId, ReleaseChannel, WindowId, WorkspaceId,
+    CanonicalDirectory, ContentDigest, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId, ProjectId,
+    ReleaseChannel, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::{DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
@@ -1209,7 +1209,6 @@ fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PackageRoot
     let layout = resolve_data_layout(&layout).ok()?;
     let input = EngineStorageInput {
         layout: &layout,
-        purpose: EnginePurpose::Interactive,
         roots: &EngineStorageRoots::IsolatedUnderDataRoot,
         database_override: None,
     };

@@ -3,8 +3,8 @@
 //! sections; every edit survives in one settings document, both windows and the send binding
 //! see the result, and a cold restart reads it back. An invalid `ui` survives background
 //! patches until an explicit repair keeps its bytes in the backups. Channels never share a
-//! document or engine storage, and the two engine purposes never borrow each other's
-//! last-good configuration.
+//! document or engine storage, and the one engine keeps its last-good configuration while the
+//! user's own is broken.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/desktop.rs"]
@@ -14,7 +14,7 @@ use std::fs;
 use std::sync::Arc;
 use std::thread;
 
-use codepuppy_contracts::entities::{EnginePurpose, MessageId, PartId, SessionId};
+use codepuppy_contracts::entities::{MessageId, PartId, SessionId};
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
@@ -157,12 +157,9 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     let beta_ui = beta_snapshot.ui.unwrap().value;
     assert_eq!((beta_ui.general.followup, beta_ui.appearance.font_size), (PromptDelivery::Queue, 14));
     assert!(!beta_composition.layout.path(LayoutKey::Settings).exists());
-    for purpose in EnginePurpose::ALL {
-        let (a, b) =
-            (restarted.engine_storage.for_purpose(purpose), beta_composition.engine_storage.for_purpose(purpose));
-        assert_ne!(a.database, b.database);
-        assert!(a.database.starts_with(&prod.path) && b.database.starts_with(&beta.path));
-    }
+    let (a, b) = (&restarted.engine_storage.database, &beta_composition.engine_storage.database);
+    assert_ne!(a, b);
+    assert!(a.starts_with(&prod.path) && b.starts_with(&beta.path));
     let xdg = EngineStorageRoots::Xdg {
         data_home_base: prod.path.join("xdg/data"),
         cache_home_base: prod.path.join("xdg/cache"),
@@ -170,13 +167,7 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     };
     let prod_xdg = codepuppy_desktop::compose(&prod.layout(), &xdg).unwrap();
     let beta_xdg = codepuppy_desktop::compose(&beta.layout(), &xdg).unwrap();
-    for purpose in EnginePurpose::ALL {
-        assert_ne!(
-            prod_xdg.engine_storage.for_purpose(purpose).database,
-            beta_xdg.engine_storage.for_purpose(purpose).database
-        );
-    }
-    assert_ne!(prod_xdg.engine_storage.interactive.database, prod_xdg.engine_storage.automation.database);
+    assert_ne!(prod_xdg.engine_storage.database, beta_xdg.engine_storage.database);
 }
 
 #[test]
@@ -228,52 +219,40 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
 }
 
 #[test]
-fn each_engine_purpose_keeps_its_own_last_good_config_and_never_rewrites_the_user_config() {
-    let root = TempRoot::new("purposes", BuildChannel::Prod);
+fn the_engine_keeps_its_last_good_config_and_a_projection_never_rewrites_the_user_config() {
+    let root = TempRoot::new("last-good", BuildChannel::Prod);
     let composition = root.compose();
     let config_path = composition.layout.path(LayoutKey::Config).to_path_buf();
-    let last_good = |purpose| composition.engine_config.last_good_path(purpose).to_path_buf();
-    let kept = |outcome: &ProjectionOutcome, state| matches!(outcome, ProjectionOutcome::KeptLastGood { cause: KeepCause::UserError(_), last_good } if *last_good == state);
+    let last_good = composition.engine_config.last_good_path().to_path_buf();
+    let kept = |state| {
+        let outcome = composition.project_engine_config().outcome;
+        assert!(
+            matches!(&outcome, ProjectionOutcome::KeptLastGood { cause: KeepCause::UserError(_), last_good } if *last_good == state),
+            "{outcome:?}"
+        );
+    };
 
-    // Initially invalid: neither purpose gets a projection.
+    // Invalid from the start: there is no projection.
     write(&config_path, b"{ \"model\": ");
-    for purpose in EnginePurpose::ALL {
-        let report = composition.project_engine_config(purpose);
-        assert!(kept(&report.outcome, LastGoodState::Absent), "{purpose:?}: {:?}", report.outcome);
-        assert!(!last_good(purpose).exists());
+    kept(LastGoodState::Absent);
+    assert!(!last_good.exists());
+
+    // Every valid document replaces the one before, and an invalid one leaves it as it was.
+    for model in ["a/first", "b/second"] {
+        write(&config_path, format!("{{ \"model\": \"{model}\" }}").as_bytes());
+        assert_eq!(composition.project_engine_config().outcome, ProjectionOutcome::Written);
+        let projected = fs::read(&last_good).unwrap();
+        assert!(String::from_utf8_lossy(&projected).contains(model));
+        for broken in [&b"["[..], b"{ broken"] {
+            write(&config_path, broken);
+            kept(LastGoodState::Present);
+            assert_eq!(fs::read(&last_good).unwrap(), projected);
+            assert_eq!(fs::read(&config_path).unwrap(), broken, "a projection never rewrites the user's file");
+        }
     }
-
-    // Valid A: only the interactive purpose projects it.
-    write(&config_path, br#"{ "model": "a/interactive" }"#);
-    assert_eq!(composition.project_engine_config(EnginePurpose::Interactive).outcome, ProjectionOutcome::Written);
-    let interactive = fs::read(last_good(EnginePurpose::Interactive)).unwrap();
-    assert!(String::from_utf8_lossy(&interactive).contains("a/interactive"));
-
-    // Invalid again: automation does not borrow interactive's document; interactive keeps its own.
-    write(&config_path, b"[");
-    let automation = composition.project_engine_config(EnginePurpose::Automation);
-    assert!(kept(&automation.outcome, LastGoodState::Absent), "{:?}", automation.outcome);
-    assert!(!last_good(EnginePurpose::Automation).exists());
-    let interactive_kept = composition.project_engine_config(EnginePurpose::Interactive);
-    assert!(kept(&interactive_kept.outcome, LastGoodState::Present));
-    assert_eq!(fs::read(last_good(EnginePurpose::Interactive)).unwrap(), interactive);
-
-    // Valid B: automation projects it; interactive is not touched.
-    write(&config_path, br#"{ "model": "b/automation" }"#);
-    assert_eq!(composition.project_engine_config(EnginePurpose::Automation).outcome, ProjectionOutcome::Written);
-    let automation_doc = fs::read(last_good(EnginePurpose::Automation)).unwrap();
-    assert!(String::from_utf8_lossy(&automation_doc).contains("b/automation"));
-    assert_eq!(fs::read(last_good(EnginePurpose::Interactive)).unwrap(), interactive);
-
-    // Invalid: both keep their own; the user's file is never rewritten by a projection.
-    write(&config_path, b"{ broken");
-    for purpose in EnginePurpose::ALL {
-        assert!(kept(&composition.project_engine_config(purpose).outcome, LastGoodState::Present));
-    }
-    assert_eq!(fs::read(last_good(EnginePurpose::Interactive)).unwrap(), interactive);
-    assert_eq!(fs::read(last_good(EnginePurpose::Automation)).unwrap(), automation_doc);
-    assert_eq!(fs::read(&config_path).unwrap(), b"{ broken");
-    assert_ne!(last_good(EnginePurpose::Interactive), last_good(EnginePurpose::Automation));
+    // Conversations and automation runs share the engine and its document (U-28).
+    let documents = fs::read_dir(last_good.parent().unwrap()).unwrap().map(|entry| entry.unwrap().file_name());
+    assert_eq!(documents.collect::<Vec<_>>(), [last_good.file_name().unwrap()]);
 }
 
 /// The reasoning preference decides what every conversation shows. It is read from the committed

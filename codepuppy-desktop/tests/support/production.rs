@@ -5,13 +5,14 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{PlatformPurposeScope, ProcessEndpointOverrides, base64url};
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, SessionId, WindowId,
+    ApprovalRequestId, CanonicalDirectory, EngineGeneration, ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
@@ -31,7 +32,7 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionsError};
 use codepuppy_platform::{
     BrowserError, BrowserOpener, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, InMemoryMasterKeyStore,
-    KeyStoreLabel, MasterKey, MasterKeyStore, SecretSource, TransportFailure,
+    KeyStoreLabel, MASTER_KEY_BYTES, MasterKey, MasterKeyStore, OsSecretSource, SecretSource, TransportFailure,
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::SealError;
@@ -212,10 +213,6 @@ impl CountingEngine {
         self.starts.lock().unwrap().len()
     }
 
-    pub fn starts_for(&self, purpose: EnginePurpose) -> usize {
-        self.starts.lock().unwrap().iter().filter(|start| start.purpose == purpose).count()
-    }
-
     pub fn stop_count(&self) -> usize {
         self.stops.load(Ordering::SeqCst)
     }
@@ -357,11 +354,35 @@ pub struct CountingKeys {
     pub asked: AtomicUsize,
     /// It holds the same key in every process, as the key store of one computer does.
     lasting: bool,
+    /// Where its one key is kept, so that the next process finds the key this one made.
+    file: Option<PathBuf>,
+}
+
+/// Hands out the bytes it was given.
+struct Given([u8; MASTER_KEY_BYTES]);
+
+impl SecretSource for Given {
+    fn fill(&self, out: &mut [u8]) -> std::io::Result<()> {
+        out.copy_from_slice(&self.0);
+        Ok(())
+    }
 }
 
 impl CountingKeys {
     pub fn lasting() -> Self {
         Self { lasting: true, ..Self::default() }
+    }
+
+    /// One whose key lies in `file` from the moment it is made. Without the file no process opens what
+    /// another one sealed.
+    pub fn kept_in(file: PathBuf) -> Self {
+        Self { file: Some(file), ..Self::default() }
+    }
+
+    /// Takes over the key an earlier process left.
+    fn recall(&self, label: &KeyStoreLabel) -> Result<(), SealError> {
+        let Some(bytes) = self.file.as_ref().and_then(|file| std::fs::read(file).ok()) else { return Ok(()) };
+        self.keys.load_or_create_key(label, &Given(bytes.try_into().unwrap())).map(drop)
     }
 
     pub fn asked(&self) -> usize {
@@ -375,6 +396,7 @@ impl MasterKeyStore for CountingKeys {
         if self.lasting {
             return self.keys.load_or_create_key(label, &CountingSecrets::default()).map(Some);
         }
+        self.recall(label)?;
         self.keys.load_key(label)
     }
 
@@ -383,7 +405,14 @@ impl MasterKeyStore for CountingKeys {
         if self.lasting {
             return self.keys.load_or_create_key(label, &CountingSecrets::default());
         }
-        self.keys.load_or_create_key(label, source)
+        self.recall(label)?;
+        let Some(file) = self.file.as_ref().filter(|file| !file.exists()) else {
+            return self.keys.load_or_create_key(label, source);
+        };
+        let mut made = [0; MASTER_KEY_BYTES];
+        OsSecretSource.fill(&mut made).map_err(|_| SealError::Unavailable)?;
+        std::fs::write(file, made).map_err(|_| SealError::Unavailable)?;
+        self.keys.load_or_create_key(label, &Given(made))
     }
 }
 

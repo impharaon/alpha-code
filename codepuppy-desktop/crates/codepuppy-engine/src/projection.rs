@@ -1,21 +1,19 @@
-//! Derived engine config per purpose (writer `engine-config-projection`, design §4.7 G1).
+//! Derived config of the one engine (writer `engine-config-projection`, design §4.7 G1, U-28).
 //!
-//! The user capability config is read only. Each purpose keeps its own last-good engine
-//! input: it advances only to a document that parsed, and a failed read or an invalid edit
-//! leaves it exactly as it was (absent if it never existed). One purpose never reads,
-//! borrows or writes the other purpose's file. Mirrors `writeUserEngineConfig` in
-//! `packages/ui-mac/src/main/engine-explicit-config.ts` for the user layer.
+//! The user capability config is read only. The engine, for conversations and automation runs alike,
+//! takes the last-good input: it advances only to a document that parsed, and a failed read or an
+//! invalid edit leaves it exactly as it was (absent if it never existed). Mirrors
+//! `writeUserEngineConfig` in `packages/ui-mac/src/main/engine-explicit-config.ts` for the user layer.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_contracts::layout::{LayoutError, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
-use codepuppy_storage::{WriteHardening, engine_config_path, read_raw, writable_path, write_durable};
+use codepuppy_storage::{WriteHardening, read_raw, writable_path, write_durable};
 use serde_json::{Map, Value};
 
 use crate::jsonc::{JsoncError, KeyPath, key_lines, parse_jsonc, strip_jsonc};
@@ -33,36 +31,12 @@ pub trait EngineConfigStore {
     fn read_user_config(&self) -> Result<RawReadOutcome, StorageFailure>;
     /// Directory against which relative `{file:…}` references of the user config resolve.
     fn user_config_dir(&self) -> Option<&Path>;
-    fn read_last_good(&self, purpose: EnginePurpose) -> Result<RawReadOutcome, StorageFailure>;
-    fn write_last_good(&self, purpose: EnginePurpose, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;
+    fn read_last_good(&self) -> Result<RawReadOutcome, StorageFailure>;
+    fn write_last_good(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;
     /// Runs `critical` (read the user config, read the last-good document, write it) while no
-    /// other projection of `purpose` through this store runs, so a stale read can never
-    /// overwrite a newer projection of the same purpose.
-    fn with_purpose_lock(
-        &self,
-        purpose: EnginePurpose,
-        critical: &mut dyn FnMut() -> ProjectionReport,
-    ) -> ProjectionReport;
-}
-
-/// One projection lock per purpose, shared by every clone of a store.
-#[derive(Debug, Default)]
-pub struct PurposeLocks {
-    interactive: Mutex<()>,
-    automation: Mutex<()>,
-}
-
-impl PurposeLocks {
-    /// Runs `critical` holding `purpose`'s lock. The lock guards no data, so a poisoned lock is
-    /// taken over rather than refused.
-    pub fn run(&self, purpose: EnginePurpose, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
-        let lock = match purpose {
-            EnginePurpose::Interactive => &self.interactive,
-            EnginePurpose::Automation => &self.automation,
-        };
-        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        critical()
-    }
+    /// other projection through this store runs, so a stale read can never overwrite a newer
+    /// projection.
+    fn with_projection_lock(&self, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport;
 }
 
 /// A retired spelling found in the user config.
@@ -98,7 +72,7 @@ pub enum KeepCause {
     UserError(UserConfigError),
 }
 
-/// Whether the purpose had a last-good document when it was kept.
+/// Whether there was a last-good document when it was kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastGoodState {
     Present,
@@ -106,7 +80,7 @@ pub enum LastGoodState {
     Unknown,
 }
 
-/// Result of one projection for one purpose.
+/// Result of one projection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectionOutcome {
     /// The last-good document was replaced by the new projection.
@@ -121,13 +95,12 @@ pub enum ProjectionOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectionReport {
-    pub purpose: EnginePurpose,
     pub outcome: ProjectionOutcome,
     pub diagnostics: Vec<ConfigDiagnostic>,
 }
 
-fn last_good_state(store: &dyn EngineConfigStore, purpose: EnginePurpose) -> LastGoodState {
-    match store.read_last_good(purpose) {
+fn last_good_state(store: &dyn EngineConfigStore) -> LastGoodState {
+    match store.read_last_good() {
         Ok(RawReadOutcome::Missing) => LastGoodState::Absent,
         Ok(RawReadOutcome::Bytes(_)) => LastGoodState::Present,
         Err(_) => LastGoodState::Unknown,
@@ -232,7 +205,7 @@ fn record(value: Option<&Value>) -> Option<&Map<String, Value>> {
     value.and_then(Value::as_object)
 }
 
-/// Merges the purpose's runtime overlay under the user document (`mergePackageEngineDocument`):
+/// Merges the runtime overlay under the user document (`mergePackageEngineDocument`):
 /// user members win, skills are unioned, `agents`/`commands`/`providers` merge per entry and
 /// `mcp.servers` merge per server.
 pub fn merge_runtime_overlay(user: &Map<String, Value>, overlay: &Map<String, Value>) -> Map<String, Value> {
@@ -297,24 +270,19 @@ fn encode(document: &Map<String, Value>) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Projects the user capability config into `purpose`'s last-good engine input, merged
-/// with that purpose's runtime `overlay`.
+/// Projects the user capability config into the last-good input of the engine, merged with the
+/// runtime `overlay`.
 pub fn project_user_engine_config(
     store: &dyn EngineConfigStore,
-    purpose: EnginePurpose,
     overlay: Option<&Map<String, Value>>,
 ) -> ProjectionReport {
-    store.with_purpose_lock(purpose, &mut || project_locked(store, purpose, overlay))
+    store.with_projection_lock(&mut || project_locked(store, overlay))
 }
 
-/// The read-to-commit section of one projection; runs under `purpose`'s lock.
-fn project_locked(
-    store: &dyn EngineConfigStore,
-    purpose: EnginePurpose,
-    overlay: Option<&Map<String, Value>>,
-) -> ProjectionReport {
-    let report = |outcome, diagnostics| ProjectionReport { purpose, outcome, diagnostics };
-    let keep = |cause| ProjectionOutcome::KeptLastGood { cause, last_good: last_good_state(store, purpose) };
+/// The read-to-commit section of one projection; runs under the projection lock.
+fn project_locked(store: &dyn EngineConfigStore, overlay: Option<&Map<String, Value>>) -> ProjectionReport {
+    let report = |outcome, diagnostics| ProjectionReport { outcome, diagnostics };
+    let keep = |cause| ProjectionOutcome::KeptLastGood { cause, last_good: last_good_state(store) };
     let source = match store.read_user_config() {
         Ok(RawReadOutcome::Missing) => b"{}".to_vec(),
         Ok(RawReadOutcome::Bytes(bytes)) => bytes,
@@ -338,25 +306,24 @@ fn project_locked(
     let Some(bytes) = encode(&projected) else {
         return report(ProjectionOutcome::WriteFailed(MutationFailure::definite(StorageFailure::Other)), diagnostics);
     };
-    if matches!(store.read_last_good(purpose), Ok(RawReadOutcome::Bytes(current)) if current == bytes) {
+    if matches!(store.read_last_good(), Ok(RawReadOutcome::Bytes(current)) if current == bytes) {
         return report(ProjectionOutcome::Unchanged, diagnostics);
     }
-    let outcome = match store.write_last_good(purpose, &bytes) {
+    let outcome = match store.write_last_good(&bytes) {
         Ok(()) => ProjectionOutcome::Written,
         Err(failure) => ProjectionOutcome::WriteFailed(failure),
     };
     report(outcome, diagnostics)
 }
 
-/// The engine config files of one data root. The desktop runs the primary engine alone (U-28), so its
-/// starts read and write the interactive last-good document only, for automation runs too.
+/// The engine config files of one data root.
 #[derive(Clone)]
 pub struct EngineConfigFiles {
     user_config: PathBuf,
-    interactive: PathBuf,
-    automation: PathBuf,
+    last_good: PathBuf,
     hardening: Arc<dyn WriteHardening>,
-    locks: Arc<PurposeLocks>,
+    /// Shared by every clone.
+    projecting: Arc<Mutex<()>>,
 }
 
 /// Why the engine config files could not be located.
@@ -367,25 +334,21 @@ pub enum EngineConfigPathError {
 }
 
 impl EngineConfigFiles {
-    /// Locates the files through the storage layout, whose [`engine_config_path`] is the single
-    /// path authority of both purposes. Nothing is read or created.
+    /// Locates the files through the storage layout, the single authority on their paths. Nothing is
+    /// read or created.
     pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Result<Self, EngineConfigPathError> {
         let user_config = writable_path(layout, LayoutKey::Config)?.to_path_buf();
         Ok(Self {
             user_config,
-            interactive: engine_config_path(layout, EnginePurpose::Interactive),
-            automation: engine_config_path(layout, EnginePurpose::Automation),
+            last_good: layout.path(LayoutKey::EngineConfig).to_path_buf(),
             hardening,
-            locks: Arc::default(),
+            projecting: Arc::default(),
         })
     }
 
-    /// The last-good file of `purpose`; the two purposes never share one.
-    pub fn last_good_path(&self, purpose: EnginePurpose) -> &Path {
-        match purpose {
-            EnginePurpose::Interactive => &self.interactive,
-            EnginePurpose::Automation => &self.automation,
-        }
+    /// The last-good input of the engine.
+    pub fn last_good_path(&self) -> &Path {
+        &self.last_good
     }
 }
 
@@ -393,8 +356,7 @@ impl fmt::Debug for EngineConfigFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EngineConfigFiles")
             .field("user_config", &self.user_config)
-            .field("interactive", &self.interactive)
-            .field("automation", &self.automation)
+            .field("last_good", &self.last_good)
             .finish_non_exhaustive()
     }
 }
@@ -408,21 +370,19 @@ impl EngineConfigStore for EngineConfigFiles {
         self.user_config.parent()
     }
 
-    fn read_last_good(&self, purpose: EnginePurpose) -> Result<RawReadOutcome, StorageFailure> {
-        read_raw(self.last_good_path(purpose))
+    fn read_last_good(&self) -> Result<RawReadOutcome, StorageFailure> {
+        read_raw(&self.last_good)
     }
 
-    fn write_last_good(&self, purpose: EnginePurpose, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+    fn write_last_good(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         // The user config may inline credentials, so the derived copy is owner-only.
-        write_durable(self.last_good_path(purpose), bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
+        write_durable(&self.last_good, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
     }
 
-    fn with_purpose_lock(
-        &self,
-        purpose: EnginePurpose,
-        critical: &mut dyn FnMut() -> ProjectionReport,
-    ) -> ProjectionReport {
-        self.locks.run(purpose, critical)
+    fn with_projection_lock(&self, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
+        // The lock guards no data, so a poisoned one is taken over rather than refused.
+        let _held = self.projecting.lock().unwrap_or_else(PoisonError::into_inner);
+        critical()
     }
 }
 

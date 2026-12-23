@@ -42,8 +42,13 @@ pub struct TempRoot {
 impl TempRoot {
     /// A fresh one under the system temporary directory.
     pub fn new(name: &str, channel: BuildChannel) -> TempRoot {
+        Self::under(&std::env::temp_dir(), name, channel)
+    }
+
+    /// A fresh one under `parent`.
+    pub fn under(parent: &Path, name: &str, channel: BuildChannel) -> TempRoot {
         let unique = NEXT_ROOT.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("cp-t05-{}-{unique}-{name}", std::process::id()));
+        let path = parent.join(format!("cp-t05-{}-{unique}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         TempRoot { path, channel, owned: true }
     }

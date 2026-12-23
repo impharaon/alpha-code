@@ -16,7 +16,6 @@
 use std::time::Instant;
 
 use codepuppy_account::AuthState;
-use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_platform::WalletOwner;
 use codepuppy_platform::web_surface::WebsiteSession;
 use codepuppy_ui::Message;
@@ -410,7 +409,7 @@ impl HostCore {
         let proxy = ProxyFence { account_epoch, engine_generation: generation };
         if let Some(egress) = self.account.egress.as_ref() {
             // A start that is further on already moved it.
-            egress.advance(EnginePurpose::Interactive, proxy);
+            egress.advance(proxy);
         }
         let fence = self.fence();
         self.advance_approval_fence(fence);

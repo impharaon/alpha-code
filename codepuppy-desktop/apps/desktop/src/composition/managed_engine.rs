@@ -21,7 +21,9 @@ use codepuppy_account::{EndpointUrl, ModelAccess};
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId, ServerOwner, SessionId,
 };
-use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::layout::{
+    DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout,
+};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
@@ -42,11 +44,11 @@ use codepuppy_engine::sidecar_wire::{
 };
 use codepuppy_engine::{
     ClientTimeouts, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections, EngineEventStream,
-    EngineLiveNotification, EngineLost, EngineReadError, EngineStorageSet, HostReply, LiveEngineRegistrationSource,
-    ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime,
-    PerceptionFiles, ProjectionOutcome, SessionCapabilities, SidecarCall, SidecarHost, SidecarInbound, SidecarReply,
-    StartError, StartedEngine, UnattendedDelivery, plan_instructions, prepare_engine_directory,
-    project_user_engine_config, resolve_engine_storage,
+    EngineLiveNotification, EngineLost, EngineReadError, HostReply, LiveEngineRegistrationSource, ManagedEngineProcess,
+    ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime, PerceptionFiles, ProjectionOutcome,
+    SessionCapabilities, SidecarCall, SidecarHost, SidecarInbound, SidecarReply, StartError, StartedEngine,
+    UnattendedDelivery, plan_instructions, prepare_engine_directory, project_user_engine_config,
+    resolve_engine_storage,
 };
 use codepuppy_extensions::decoder::{KernelError, KernelErrorCode, decode_package};
 use codepuppy_extensions::encoding::format_iso_utc;
@@ -718,7 +720,7 @@ pub struct ManagedEngineActivator {
     supervisor: ManagedEngineSupervisor,
     desk: Arc<EngineDesk>,
     layout: ResolvedDataLayout,
-    storage: EngineStorageSet,
+    storage: EngineStoragePaths,
     policy: PolicyJsonStores,
     user_config: EngineConfigFiles,
     /// What the engines read first of all.
@@ -1111,7 +1113,7 @@ impl ManagedEngineActivator {
             .find(|install| install.is_materialized())
     }
 
-    fn prepare(&self, purpose: EnginePurpose) -> Result<Prepared, StartFailure> {
+    fn prepare(&self) -> Result<Prepared, StartFailure> {
         let home = match &self.config.home {
             Some(home) => home.clone(),
             None => xdg_environment().map_err(|_| StartFailure::clean("engine-home-unknown"))?.home,
@@ -1120,7 +1122,7 @@ impl ManagedEngineActivator {
         let directory = |path: &Path| {
             prepare_engine_directory(path).map_err(|_| StartFailure::clean("engine-directory-unavailable"))
         };
-        let storage = self.storage.for_purpose(purpose);
+        let storage = &self.storage;
         for own in [&storage.data, &storage.cache, &storage.state, &storage.config] {
             directory(own)?;
         }
@@ -1154,12 +1156,12 @@ impl ManagedEngineActivator {
         self.instructions.materialize(&plan, None).map(drop).map_err(|_| unwritten())
     }
 
-    /// Hands the user's own configuration to the engine of `purpose`, which reads a copy of it that names
-    /// `skills` too. Without one the copy names nothing else; one that is broken leaves the copy of the
+    /// Hands the user's own configuration to the engine, which reads a copy of it that names `skills`
+    /// too. Without one the copy names nothing else; one that is broken leaves the copy of the
     /// last one that was not.
-    fn hand_over_user_config(&self, purpose: EnginePurpose, skills: Vec<String>) -> Result<(), StartFailure> {
+    fn hand_over_user_config(&self, skills: Vec<String>) -> Result<(), StartFailure> {
         let overlay = Map::from_iter([(String::from("skills"), Value::from(skills))]);
-        match project_user_engine_config(&self.user_config, purpose, Some(&overlay)).outcome {
+        match project_user_engine_config(&self.user_config, Some(&overlay)).outcome {
             ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
             ProjectionOutcome::Written | ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => {
                 Ok(())
@@ -1199,13 +1201,12 @@ impl ManagedEngineActivator {
         proxy_port: Option<u16>,
         models: &ModelAccess,
     ) -> Result<BootstrapInput, StartFailure> {
-        let purpose = start.purpose;
         let at = |key| text(self.layout.path(key));
         let ext = install.ext_plugin.as_ref().map(|ext| -> Result<ExtPluginPaths, StartFailure> {
             Ok(ExtPluginPaths { plugin: text(ext)?, bundled_manifest: text(&ext.join("bundled-tools.json"))? })
         });
         Ok(BootstrapInput {
-            purpose,
+            purpose: start.purpose,
             paths: BootstrapPaths {
                 user_data: text(self.layout.root())?,
                 // The extension takes a data root only under the name it really has.
@@ -1213,7 +1214,7 @@ impl ManagedEngineActivator {
                 runtime_snapshot: Some(at(LayoutKey::RuntimeSnapshot)?),
                 user_config: Some(at(LayoutKey::Config)?),
                 initial_directory: prepared.workspace.as_str().to_owned(),
-                engine_storage: self.storage.for_purpose(purpose).clone(),
+                engine_storage: self.storage.clone(),
                 standalone_config_directory: text(&prepared.home.join(STANDALONE_CONFIG))?,
                 ext: ext.transpose()?,
                 office_mcp_manifest: text(&install.office_manifest)?,
@@ -1258,7 +1259,7 @@ impl ManagedEngineActivator {
 
     fn plan(&self, start: &EngineStart) -> Result<Plan, StartFailure> {
         let install = self.installed().ok_or_else(|| StartFailure::clean("engine-not-installed"))?;
-        let prepared = self.prepare(start.purpose)?;
+        let prepared = self.prepare()?;
         let way_out = match self.egress.get() {
             Some(egress) => egress.way_out(start)?,
             None => None,
@@ -1288,10 +1289,6 @@ impl ManagedEngineActivator {
         let table = sources.table(models, connectors.unwrap_or_default());
         let (credentials, mut given) = table.ok_or_else(|| StartFailure::clean("engine-credentials-refused"))?;
         given.table.take_if(|_| !whole);
-        let sessions = match start.purpose {
-            EnginePurpose::Interactive => EngineSessions::default(),
-            EnginePurpose::Automation => EngineSessions::of_automation(),
-        };
         let known = KnownEngine {
             generation: start.generation,
             account_epoch: start.account_epoch,
@@ -1299,7 +1296,7 @@ impl ManagedEngineActivator {
             pinned: install.pinned_files(&self.layout),
             tool_policy: Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
             fence: Mutex::new(writes),
-            sessions: Mutex::new(sessions),
+            sessions: Mutex::default(),
             opened: Mutex::default(),
             endpoint: given.platform.clone(),
             provider_keys,
@@ -1369,7 +1366,7 @@ struct LiveConnection {
     known: Arc<KnownEngine>,
     credentials: Arc<CredentialSources>,
     fence: Option<LiveFence>,
-    events: Option<EngineEventStream>,
+    events: EngineEventStream,
     /// On `clock`, the supervisor's own.
     http_ready_at: MonotonicInstant,
     /// `None` when it was not given the extension, without which its sidecar does not report ready.
@@ -1385,7 +1382,7 @@ impl EngineLivePort for LiveConnection {
                 return Some(EngineLiveNotification::FolderReady { directory });
             }
         }
-        self.events.as_ref()?.recv_timeout(Duration::ZERO)
+        self.events.recv_timeout(Duration::ZERO)
     }
 
     fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
@@ -1471,7 +1468,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let LivePackages { skills, computer_use } = self.live_packages();
         let factory = spec.bootstrap.factory_skill_dirs.iter().cloned();
         let skills = factory.chain(skills).chain([PROJECT_SKILLS.to_owned()]).collect();
-        self.hand_over_user_config(start.purpose, skills)?;
+        self.hand_over_user_config(skills)?;
         self.write_instructions(SessionCapabilities {
             web_search_killed: spec.bootstrap.web_search_kill_switch,
             cloud_ready: self.desk.cloud_ready(&known.asking()),
@@ -1492,8 +1489,6 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if lock(&known.handed).last.table.is_none() {
             known.recover(&self.desk.credentials);
         }
-        // Automation runs are looked up, never followed: a queue nobody reads would only fill up.
-        let events = (start.purpose == EnginePurpose::Interactive).then_some(events);
         let clock = Arc::clone(&self.clock);
         let live = LiveConnection {
             process,

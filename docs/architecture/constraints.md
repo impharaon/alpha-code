@@ -6,8 +6,8 @@ kind: architecture
 status: active
 owners:
   - alpha-code maintainers
-last_reviewed: 2026-10-30
-review_after: 2027-04-30
+last_reviewed: 2026-12-22
+review_after: 2027-06-22
 ---
 
 # 架构约束与已知偏离
@@ -21,9 +21,10 @@ review_after: 2027-04-30
 | 设置与状态 | 渠道隔离、读取无副作用、写入和决定权唯一。新原生数据根不回读旧用户数据 | G1、G2 与设置保存重开场景。已持有的旧端恢复义务限原范围 |
 | 契约和依赖 | 共享类型无 I/O，端口由消费领域定义。生产者维护版本与样本 | G3、G4 和受影响的契约两端验证 |
 | 宿主收敛 | ADR-060 的装配、协调、裁决和适配职责分离。绑定只翻译，功能模块保持公开接口 | G5 对应用协调层补充按引用检查。基线已有适配器记录和端口转发，不能按导入名称一刀切。重复业务判断需在成功和恢复路径核对 |
-| 生命周期 | ADR-059 对应需求激活、复用、取消和回收 | [受控输入](../../scripts/native-architecture/baseline)与正式运行证据分开，不能只凭静态检查宣布资源可用 |
-| 上游和运行环境 | 沿官方接缝复用 Agent，新增 HTTP 入口按 ADR-002，接管按 ADR-048#sovereignty。实验钩子记录风险及退出方案。保留独立渠道数据，不由工具约定新增发布环境 | [上游守卫](../../scripts/north-star-guard.sh)、[上游集成](upstream-integration.md)与 ADR-037 的换代行为检查 |
-| 决定有效性 | ADR-062、ADR-063 对应唯一来源、部分条款按键和范围适用 | G11 校验决定、派生物和入口。历史资料与工具私有配置无独立授权 |
+| 生命周期 | ADR-059 对应需求激活、复用、取消和回收 | G6 验证唯一 `Production` 装配根与 10 项能力真实适配器接线，G7 验证 24 条状态转换、15 类资源租约、10 条失效轴与 13 项每轮硬零值；[受控输入](../../scripts/native-architecture/baseline)与正式运行证据分开 |
+| 产品入口与可访问性 | ADR-057、ADR-060、ADR-063 对应七大功能面真实动作派发、中文输入法与读屏语义角色 | G8 逐段核对 `view` → `intent_action` → `application` 执行分支、文本框 `TextInput` 无障碍角色、IME 组合/上屏及 7 个独立入口与 `hc05_full_journey` 非提前返回证明 |
+| 上游、SDK 与候选包 | 沿官方接缝复用 Agent，新增 HTTP 入口按 ADR-002，接管按 ADR-048#sovereignty，Rust 清单归属按 ADR-061，模型协议换代按 ADR-037 | [上游守卫](../../scripts/north-star-guard.sh)、[上游集成](upstream-integration.md)；G9 校验固定上游清单、桌面 23 包零 `opencode-ai` 传递闭包、零桌面模型直发与 [T12 隔离回执](../verification/2026-12-22-t12-rust-ai-sdk-g9/README.md)；G10 校验候选包零 Electron/开发路径泄漏、签名发布清单与 SBOM 及按平台诚实举证（见 [T26 评估](../verification/2026-12-22-c6-t24-t25-t26-readiness/README.md)） |
+| 决定有效性 | ADR-062、ADR-063 对应唯一来源、部分条款按键和范围适用 | G11 校验原生代码、门禁及 `docs/verification/2026-12-22-*/` 验证记录中的有效条款引用。历史资料与工具私有配置无独立授权 |
 
 入口与命令查[原生检查](../../scripts/native-architecture/README.md)。文件数量、目录模板和单个行数变化不能决定是否新增模块或架构决定。
 

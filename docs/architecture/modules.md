@@ -5,8 +5,8 @@ kind: architecture
 status: active
 summary: 标明桌面宿主、引擎、共享契约和上游工作区包的边界。
 owners: [owner]
-last_reviewed: 2026-12-01
-review_after: 2027-05-09
+last_reviewed: 2026-12-22
+review_after: 2027-06-22
 ---
 
 # Code Puppy 模块地图
@@ -23,7 +23,7 @@ review_after: 2027-05-09
 | [会话](../../codepuppy-desktop/crates/codepuppy-session) 与 [引擎](../../codepuppy-desktop/crates/codepuppy-engine) | 前者处理草稿、准入及消息投影，后者适配 OpenCode。验证发送、取消与对账 |
 | [其他领域和平台](../../codepuppy-desktop/crates) | account、models、cloud 管身份、目录和云操作。permissions、extensions、automation 管审批、扩展和调度。workspace、preview 管工作区与预览。platform 对接系统与外部网络。contracts 管共享无 I/O 类型。验证各自端口的输入、失败和回收 |
 
-按需执行 `bun scripts/native-architecture/impact.ts --module codepuppy-session --compact`。改变端口时检查调用与实现，跟踪未解析项。跨域判断回到[权威登记](codepuppy-authority-registry.json)和[工程约束](constraints.md)。
+按需执行 `bun scripts/native-architecture/impact.ts --module codepuppy-session --compact`。改变端口时检查调用与实现，跟踪未解析项。跨域判断回到[权威登记](codepuppy-authority-registry.json)、[工程约束](constraints.md)与[原生门禁总表](../../scripts/native-architecture/README.md)；双端替换就绪度与能力对照见 [T22/T24/T25/T26 评估](../verification/2026-12-22-c6-t24-t25-t26-readiness/README.md)。
 
 ## 同仓包与旧端实现参考
 
@@ -35,6 +35,7 @@ review_after: 2027-05-09
 
 | 模块 | 职责 | 当前同仓依赖 | 不许依赖 | 共享概念的权威文件 |
 | --- | --- | --- | --- | --- |
+| `codepuppy-desktop/` | Rust + Rune 原生桌面候选工作区（1 个宿主入口 `apps/desktop`、7 个 `features/*` 功能包、15 个 `crates/codepuppy-*` 核心领域/UI/适配/契约包；生产尚未替换 Electron 客户端） | 内部严格按六层单向 DAG（`ADR-060`、`ADR-061`），通过独立进程连接受管 OpenCode 引擎 | `opencode-ai`（引擎专用）、`opencode-kit`（UI/Feature 禁用）、Electron/WebView 直连、跨领域互引 | [工作区](../../codepuppy-desktop/Cargo.toml)、[门禁](../../scripts/native-architecture/check.ts) |
 | `packages/app/` | 上游应用界面和上下文 | `client`, `core`, `schema`, `session-ui`, `ui` | 见架构约束 | [入口](../../packages/app/package.json) |
 | `packages/cli/` | 新引擎命令行入口 | `core`, `server`, `tui` | 见架构约束 | [入口](../../packages/cli/package.json) |
 | `packages/client/` | 新引擎客户端和生成的协议接线 | `protocol`, `schema` | Core、Server 的运行时代码 | [入口](../../packages/client/package.json) |
@@ -78,7 +79,7 @@ review_after: 2027-05-09
 | `nix` | Nix 构建定义 | 见入口 | 见架构约束 | [入口](../../nix/) |
 | `perf` | 性能测量 | 见入口 | 见架构约束 | `git show 77264eb66ea85bc34cd0dae1f916b59cd0a5bb44:perf` |
 | `script` | 上游工作区脚本 | 见入口 | 见架构约束 | [入口](../../script/) |
-| `scripts` | Code Puppy 检查、构建和发布辅助 | 见入口 | 见架构约束 | [入口](../../scripts/) |
+| `scripts` | Code Puppy 检查、构建和发布辅助（含 `native-architecture/` `G1–G11` 门禁与影响查询、`native-sdk-probe/` `T12` 隔离三路线探针、`native-package/` 原生候选包构建、脱离源码树校验与 `T25` 基准运行器） | 见入口 | 见架构约束 | [入口](../../scripts/)、[原生架构检查](../../scripts/native-architecture/README.md) |
 | `sdks` | SDK 源与分发辅助 | 见入口 | 见架构约束 | [入口](../../sdks/) |
 
 ## 依赖方向

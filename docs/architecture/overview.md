@@ -6,8 +6,8 @@ kind: architecture
 status: active
 owners:
   - alpha-code maintainers
-last_reviewed: 2026-12-05
-review_after: 2027-01-13
+last_reviewed: 2026-12-22
+review_after: 2027-06-22
 ---
 
 # Architecture overview
@@ -20,7 +20,8 @@ Claude Code distribution.
 
 | Surface | Owner |
 |---|---|
-| Electron main process, preload, and the whole desktop renderer (`design-system` → `services` + `stores` → `features` → `shell`, ADR-056) | `packages/ui-mac` |
+| Electron main process, preload, and the whole desktop renderer (`design-system` → `services` + `stores` → `features` → `shell`, ADR-056; stable production maintenance host during native convergence) | `packages/ui-mac` |
+| Rust + Rune native desktop candidate workspace (`1` desktop host + `7` features + `15` core crates, ADR-059..ADR-063; verified through `C1–C6` & `G1–G11`, awaiting `T26` replacement prerequisites before cutover) | `codepuppy-desktop` |
 | Code Puppy extension seams | `packages/ext` |
 | Plugin package grammar and shared validator | `packages/codepuppy-kernel` (`@codepuppy/kernel`) |
 | Pinned cross-repository contract consumer | `packages/codepuppy-contracts-consumer` (`@codepuppy/contracts-consumer`) |
@@ -44,7 +45,7 @@ placed in tracked documentation.
 
 ## Sources of truth
 
-- Actual package/runtime behavior: current code, tests, schemas, and workflows.
+- Actual package/runtime behavior: current code, tests, schemas, and workflows (native candidate readiness & platform gaps: [`docs/verification/2026-12-22-c6-t24-t25-t26-readiness/README.md`](../verification/2026-12-22-c6-t24-t25-t26-readiness/README.md)).
 - Frontend route and non-route composition:
   [`frontend-surfaces.md`](frontend-surfaces.md).
 - Upstream ownership and synchronization: [`upstream-integration.md`](upstream-integration.md).

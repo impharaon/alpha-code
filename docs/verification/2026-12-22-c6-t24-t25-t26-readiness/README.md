@@ -1,3 +1,13 @@
+---
+id: VERIFY-2026-12-22-c6-t24-t25-t26-readiness
+title: "T22 / T24 / T25 / T26：候选包旅程、能力对照、性能实测与替换条件"
+kind: verification
+status: active
+summary: "汇总随包引擎核心旅程（T22）、30 轮运行时性能矩阵与 13 项硬零值实测（T25）、22 项 AC 与 88 项决定对照（T24）及 macOS/Windows 独立替换条件（T26）。"
+owners: [owner]
+last_reviewed: 2026-12-22
+---
+
 # T22 / T24 / T25 / T26：候选包旅程、能力对照、性能实测与替换条件
 
 日期 2026-12-22。候选包由 `alpha-code@6692a3b5fa` 构建，规格 `alpha-work@624bdac`，基线 `alpha-code@8c02e4feea`。依据 ADR-037#switch、ADR-048#sovereignty、ADR-059#runtime、ADR-060#boundaries、ADR-061#rust、ADR-062#governance、ADR-063#entry。

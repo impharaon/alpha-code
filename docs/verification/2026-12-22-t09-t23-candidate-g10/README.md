@@ -1,3 +1,13 @@
+---
+id: VERIFY-2026-12-22-t09-t23-candidate-g10
+title: "T09 / T23 原生候选包与 G10"
+kind: verification
+status: active
+summary: "构建并脱离源码树运行自包含 macOS arm64 原生候选包，验证纯净渠道数据根、在线账本备份、新旧并跑隔离、签名发布清单与 SBOM 及 G10 双平台诚实校验。"
+owners: [owner]
+last_reviewed: 2026-12-22
+---
+
 # T09 / T23 原生候选包与 G10
 
 日期 2026-12-22。候选包由已提交的干净工作树构建，提交号见记录里的 `candidate.sourceCommit`。规格 `alpha-work@624bdac`，基线 `alpha-code@8c02e4feea`。依据 ADR-059#runtime、ADR-060#boundaries、ADR-061#rust、ADR-062#governance、ADR-063#entry。机器可读记录见 [g10-evidence.json](g10-evidence.json)，发布文件样本见 [release/](release/)。

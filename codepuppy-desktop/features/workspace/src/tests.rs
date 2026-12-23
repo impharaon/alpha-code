@@ -142,6 +142,14 @@ fn preview_states() -> Vec<PreviewPaneState> {
             body: PreviewBodyView::Image(ImageView::default()),
         },
         PreviewPaneState::Ready {
+            format: PreviewFormat::Image,
+            integrity: Some(IntegrityBadge::Verified),
+            body: PreviewBodyView::Image(ImageView {
+                picture: PictureView::Drawn { width: 1, height: 1, rgba: [1, 2, 3, 255].into() },
+                ..ImageView::default()
+            }),
+        },
+        PreviewPaneState::Ready {
             format: PreviewFormat::HtmlSandbox,
             integrity: Some(IntegrityBadge::Verified),
             body: PreviewBodyView::NativeSurface,
@@ -441,20 +449,44 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
     };
     let sheet =
         |title: Option<&str>, text: &str| DocumentPageView { title: title.map(str::to_owned), text: text.into() };
-    let pages = vec![sheet(Some("预算"), "Item\tCost"), sheet(None, "")];
+    let pages = vec![sheet(Some("预算"), "Item │ Cost"), sheet(None, "")];
     let office = PreviewFormat::Office(OfficeKindView::Xlsx);
     let rt = runtime(view(&ready(office, PreviewBodyView::Document { pages, more: true })), Locale::EnUs);
     in_surface(&rt, "workspace/preview-pages");
-    assert_eq!(a11y(&rt, "workspace/preview-pages").value(), Some("1 · 预算\nItem\tCost\n\n2\n—\n\n…"));
+    assert_eq!(
+        a11y(&rt, "workspace/preview-pages").value(),
+        Some("━━ 1 · 预算 ━━\n\nItem │ Cost\n\n━━ 2 ━━\n\n—\n\n…")
+    );
     assert_eq!(a11y(&rt, "workspace/preview-text-only").label(), Some("TXT"));
 
     let png = ImageView { media_type: Some("image/png"), size: Some((48, 32)), bytes: 1_587, ..ImageView::default() };
+    let facts = "image/png · 48 × 32 · 1.5 KB";
+    let pictured = |picture| ImageView { picture, ..png.clone() };
     let drawing = ImageView { bytes: 80, words: String::from("title"), more: true, ..ImageView::default() };
     let shown = |image| runtime(view(&ready(PreviewFormat::Image, PreviewBodyView::Image(image))), Locale::EnUs);
-    let rt = shown(png);
-    in_surface(&rt, "workspace/preview-image");
-    assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some("image/png · 48 × 32 · 1.5 KB"));
-    assert!(!has(&rt, "workspace/preview-image-words"));
+    let parts = [PICTURE_KEY, "workspace/preview-picture-loading", "workspace/preview-picture-failed"];
+    let rgba: std::sync::Arc<[u8]> = (0..48 * 32 * 4).map(|at| at as u8).collect();
+    let drawn = PictureView::Drawn { width: 48, height: 32, rgba: std::sync::Arc::clone(&rgba) };
+    assert!(!format!("{drawn:?}").contains("[0"), "pixels stay out of what is written of a page");
+    let states = [
+        (PictureView::None, None),
+        (drawn, Some(PICTURE_KEY)),
+        (PictureView::Decoding, Some("workspace/preview-picture-loading")),
+        (PictureView::Unreadable, Some("workspace/preview-picture-failed")),
+    ];
+    for (picture, part) in states {
+        let page = view(&ready(PreviewFormat::Image, PreviewBodyView::Image(pictured(picture))));
+        if let Some(Node::RasterImage { alt, width, height, rgba: mounted, .. }) = page.find(PICTURE_KEY) {
+            assert_eq!((alt.as_str(), *width, *height), (facts, 48, 32));
+            assert!(std::sync::Arc::ptr_eq(mounted, &rgba), "the pixels are handed on, not copied");
+        }
+        let rt = runtime(page, Locale::EnUs);
+        in_surface(&rt, "workspace/preview-image");
+        assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some(facts));
+        assert_eq!(parts.into_iter().filter(|key| has(&rt, key)).collect::<Vec<_>>(), Vec::from_iter(part));
+        part.into_iter().for_each(|key| in_surface(&rt, key));
+        assert!(!has(&rt, "workspace/preview-image-words"));
+    }
     let rt = shown(drawing);
     assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some("80 B"));
     assert_eq!(a11y(&rt, "workspace/preview-image-words").value(), Some("title\n…"));
@@ -471,7 +503,13 @@ fn intents_only_apply_to_the_state_shown() {
     let props = page();
     let closed = ViewProps::for_directory(None);
     assert_eq!(intent_action(&closed, UiIntent::Command("workspace.choose")), Some(FeatureAction::ChooseDirectory));
-    assert_eq!(intent_action(&props, UiIntent::Command("workspace.choose")), None);
+    // With a folder open the same command goes on to another one.
+    assert_eq!(intent_action(&props, UiIntent::Command("workspace.choose")), Some(FeatureAction::ChooseDirectory));
+    assert_eq!(intent_action(&props, UiIntent::Command(KEEP_FOLDER_COMMAND)), None, "nothing else is chosen");
+    for command in [EDIT_FILE_COMMAND, SAVE_FILE_COMMAND, DISCARD_FILE_COMMAND] {
+        assert_eq!(intent_action(&props, UiIntent::Command(command)), None, "{command}: no file is edited");
+    }
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: DRAFT_KEY, index: 0 }), None);
     assert_eq!(intent_action(&closed, UiIntent::Command(NEW_TERMINAL_COMMAND)), None);
     assert_eq!(intent_action(&closed, UiIntent::Choose { listbox: TABS_KEY, index: 1 }), None);
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: TABS_KEY, index: 2 }), None);
@@ -518,6 +556,91 @@ fn a_typed_path_opens_a_folder_and_an_open_one_can_be_closed() {
     assert_eq!(intent_action(&open, UiIntent::Command(OPEN_FOLDER_COMMAND)), None);
     let intent = press(&mut rt, "workspace/close").unwrap();
     assert_eq!(intent_action(&open, intent), Some(FeatureAction::CloseWorkspace));
+}
+
+#[test]
+fn an_open_folder_can_be_left_for_another_one_that_is_typed() {
+    let open = ViewProps { typed: String::from("ls"), ..page() };
+    let mut rt = runtime(view(&open), Locale::ZhCn);
+    assert_eq!(a11y(&rt, "workspace/switch").label(), Some("切换文件夹"));
+    let intent = press(&mut rt, "workspace/switch").unwrap();
+    assert_eq!(intent_action(&open, intent), Some(FeatureAction::ChooseDirectory));
+
+    let choosing = ViewProps { switching: true, typed: String::from(" /Users/a/other "), ..page() };
+    let mut rt = runtime(view(&choosing), Locale::ZhCn);
+    assert!(a11y(&rt, "workspace/switch").is_disabled());
+    assert!(has(&rt, "workspace/directory") && has(&rt, FILES_KEY), "the open folder stays until the other is found");
+    assert_eq!(a11y(&rt, FOLDER_INPUT_KEY).label(), Some("工作目录路径"));
+    let intent = press(&mut rt, "workspace/open-folder").unwrap();
+    let other = FeatureAction::OpenDirectory { path: String::from("/Users/a/other") };
+    assert_eq!(intent_action(&choosing, intent), Some(other));
+    let intent = press(&mut rt, "workspace/keep-folder").unwrap();
+    assert_eq!(intent_action(&choosing, intent), Some(FeatureAction::KeepDirectory));
+    // The path is no input of the terminal, which can still be interrupted.
+    assert!(a11y(&rt, "workspace/terminal-send").is_disabled());
+    assert_eq!(intent_action(&choosing, UiIntent::Command(SEND_TERMINAL_COMMAND)), None);
+    assert!(intent_action(&choosing, UiIntent::Command(INTERRUPT_TERMINAL_COMMAND)).is_some());
+}
+
+#[test]
+fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
+    let shown = ViewProps { editable: true, ..page() };
+    let mut rt = runtime(view(&shown), Locale::ZhCn);
+    assert!(has(&rt, "workspace/preview-text") && !has(&rt, DRAFT_KEY));
+    let intent = press(&mut rt, "workspace/file-edit").unwrap();
+    assert_eq!(intent_action(&shown, intent), Some(FeatureAction::EditFile));
+
+    let line = |index: usize, text: &str| (index, text.to_owned());
+    let draft = DraftView {
+        path: String::from("src/main.rs"),
+        lines: vec![line(2, "two"), line(3, "3")],
+        line_count: 9,
+        selected: Some(3),
+        changed: true,
+        saving: false,
+        diff: vec![
+            DiffLineView { kind: DiffLineKind::Removed, text: String::from("three") },
+            DiffLineView { kind: DiffLineKind::Added, text: String::from("3") },
+        ],
+    };
+    let edited = ViewProps { typed: String::from("3"), draft: Some(draft.clone()), ..shown };
+    let mut rt = runtime(view(&edited), Locale::ZhCn);
+    assert!(!has(&rt, "workspace/preview-text") && !has(&rt, "workspace/file-edit"));
+    assert_eq!(a11y(&rt, FOLDER_INPUT_KEY).label(), Some("编辑文件"));
+    assert!(a11y(&rt, "workspace/terminal-send").is_disabled(), "the line is the file's");
+    let code = rt.elements().into_iter().find(|info| info.key.as_deref() == Some("workspace/draft-diff"));
+    assert_eq!(code.unwrap().text.as_deref(), Some("-three\n+3"));
+
+    let expected = [
+        ("… −2", FeatureAction::ListLines { from: 0 }),
+        ("3  two", FeatureAction::EditLine { index: 2 }),
+        ("4  3", FeatureAction::EditLine { index: 3 }),
+        ("    ＋ ↵", FeatureAction::InsertLine),
+        ("    － ↵", FeatureAction::RemoveLine),
+        ("… +5", FeatureAction::ListLines { from: 4 }),
+    ];
+    let choices = expected.clone().map(|(label, _)| Choice::text(DRAFT_OPTION_KEY, label.to_owned(), false, true));
+    for (index, (label, action)) in expected.into_iter().enumerate() {
+        assert_eq!(a11y(&rt, &option_key(&choices, index)).label(), Some(label));
+        let intent = press(&mut rt, &option_key(&choices, index)).unwrap();
+        assert_eq!(intent_action(&edited, intent), Some(action));
+    }
+    let intent = press(&mut rt, "workspace/file-save").unwrap();
+    assert_eq!(intent_action(&edited, intent), Some(FeatureAction::SaveFile));
+    let intent = press(&mut rt, "workspace/file-discard").unwrap();
+    assert_eq!(intent_action(&edited, intent), Some(FeatureAction::DiscardFile));
+
+    // Nothing to save, or a save on its way: neither starts another one.
+    for draft in [DraftView { changed: false, ..draft.clone() }, DraftView { saving: true, ..draft.clone() }] {
+        let props = ViewProps { draft: Some(draft), ..edited.clone() };
+        assert!(a11y(&runtime(view(&props), Locale::ZhCn), "workspace/file-save").is_disabled());
+        assert_eq!(intent_action(&props, UiIntent::Command(SAVE_FILE_COMMAND)), None);
+    }
+    // With its terminal chosen the line is the terminal's again, and the file can be gone back to.
+    let away = ViewProps { draft: Some(DraftView { selected: None, ..draft }), ..edited };
+    let rt = runtime(view(&away), Locale::ZhCn);
+    assert_eq!(a11y(&rt, FOLDER_INPUT_KEY).label(), Some("终端"));
+    assert_eq!(intent_action(&away, UiIntent::Command(EDIT_FILE_COMMAND)), Some(FeatureAction::EditFile));
 }
 
 #[test]

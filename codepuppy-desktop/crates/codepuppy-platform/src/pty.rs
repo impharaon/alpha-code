@@ -157,15 +157,30 @@ pub type SessionFence = dyn Fn(&Path) -> Result<SessionTerms, PtyError> + Send +
 /// The user's interactive shell in `working_dir`. The desktop's environment may hold credentials of
 /// its own, so only what a shell needs passes; the user's profile sets the rest.
 pub fn interactive_shell(working_dir: &Path, size: PtySize) -> PtySessionSpec {
-    let (program, args, names) = if host_target() == HostTarget::Windows {
+    shell_of(host_target(), working_dir, size, |name| std::env::var_os(name))
+}
+
+/// [`interactive_shell`] of `target`, where `variable` reads the desktop's own environment.
+fn shell_of(
+    target: HostTarget,
+    working_dir: &Path,
+    size: PtySize,
+    variable: impl Fn(&str) -> Option<OsString>,
+) -> PtySessionSpec {
+    let (program, args, names) = if target == HostTarget::Windows {
+        // The user's own proxy is among them: nothing fences this shell, so it leaves the way they set up.
         const NAMES: &[&str] = &[
             "ALLUSERSPROFILE",
+            "ALL_PROXY",
             "APPDATA",
             "COMPUTERNAME",
             "COMSPEC",
             "HOMEDRIVE",
             "HOMEPATH",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
             "LOCALAPPDATA",
+            "NO_PROXY",
             "NUMBER_OF_PROCESSORS",
             "OS",
             "PATH",
@@ -199,21 +214,31 @@ pub fn interactive_shell(working_dir: &Path, size: PtySize) -> PtySessionSpec {
             "USER",
             "ZDOTDIR",
         ];
-        let chosen = std::env::var_os("SHELL").map(PathBuf::from).filter(|shell| shell.is_absolute());
+        let chosen = variable("SHELL").map(PathBuf::from).filter(|shell| shell.is_absolute());
         let shell = chosen.filter(|shell| shell.is_file()).unwrap_or_else(|| PathBuf::from("/bin/zsh"));
         (shell, vec![OsString::from("-l")], NAMES)
     };
     let mut env: Vec<(OsString, OsString)> =
-        names.iter().filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(name), value))).collect();
+        names.iter().filter_map(|name| variable(name).map(|value| (OsString::from(name), value))).collect();
     // The page shows text: programs that draw a screen are told that this terminal has none.
     env.push((OsString::from("TERM"), OsString::from("dumb")));
     // An application started from the Finder has no locale; a shell without one garbles other scripts.
     let localized = ["LANG", "LC_ALL", "LC_CTYPE"];
-    if host_target() != HostTarget::Windows && !env.iter().any(|(name, _)| localized.iter().any(|known| name == known))
-    {
+    if target != HostTarget::Windows && !env.iter().any(|(name, _)| localized.iter().any(|known| name == known)) {
         env.push((OsString::from("LC_CTYPE"), OsString::from("UTF-8")));
     }
     PtySessionSpec { program, args, working_dir: working_dir.to_path_buf(), env, size }
+}
+
+/// Gives `copy`, which is about to take the place of `original`, the permissions of that file: a script
+/// a terminal can run stays one after its text is saved. A file nobody may write is refused, as opening
+/// it to write would be.
+pub fn keep_permissions(original: &Path, copy: &Path) -> io::Result<()> {
+    let permissions = std::fs::metadata(original)?.permissions();
+    if permissions.readonly() {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    std::fs::set_permissions(copy, permissions)
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -814,6 +839,42 @@ mod tests {
         assert_eq!(value("TERM"), Some(OsString::from("dumb")));
         // Cargo sets this one for every test: a variable of the desktop itself does not pass.
         assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && value("CARGO_MANIFEST_DIR").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_takes_the_place_of_a_script_can_still_be_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("cp-permissions-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let (script, copy) = (base.join("run.sh"), base.join("copy"));
+        for file in [&script, &copy] {
+            std::fs::write(file, "echo").unwrap();
+        }
+        let mode = |file: &Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o750)).unwrap();
+        keep_permissions(&script, &copy).unwrap();
+        assert_eq!(mode(&copy), 0o750);
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(keep_permissions(&script, &copy).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(mode(&copy), 0o750);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// EP-13: nothing fences a terminal of Windows, so it leaves the way its user set up. On macOS the
+    /// caller names the way out, and the user's own variables would lead around it.
+    #[test]
+    fn a_windows_shell_keeps_the_proxy_its_user_set_up_and_a_fenced_one_is_told_its_own() {
+        let proxy = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+        let theirs = |name: &str| Some(OsString::from(format!("their {name}")));
+        let given = |target| {
+            let spec = shell_of(target, Path::new("/project"), PtySize { columns: 100, rows: 30 }, theirs);
+            let value = |name: &str| spec.env.iter().find(|(known, _)| known == name).map(|(_, value)| value.clone());
+            proxy.map(value)
+        };
+        assert_eq!(given(HostTarget::Windows), proxy.map(theirs));
+        assert_eq!(given(HostTarget::MacOs), [None, None, None, None]);
     }
 
     /// Real terminals. Every process id asked about below was printed by the session that started it.

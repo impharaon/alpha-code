@@ -28,7 +28,7 @@ pub use content::{
     Carrier, ContentFacts, ContentKind, OfficeFormat, RichBlockKind, classify, kind_of_extension, kind_of_media_type,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
-pub use image::ImageSummary;
+pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_picture};
 pub use integrity::{
     ChunkProgress, ExpectedIntegrity, IntegrityStatus, IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent,
 };
@@ -41,7 +41,7 @@ pub use placement::{
     ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, OcclusionChange,
     OverlayKind,
 };
-pub use service::{MAX_TEXT_PREVIEW_BYTES, PreviewService};
+pub use service::{MAX_TEXT_PREVIEW_BYTES, PreviewDocuments, PreviewService};
 
 use codepuppy_contracts::entities::{
     A11yNodeKey, AccountEpoch, CanonicalDirectory, EngineGeneration, McpAppViewId, PreviewResourceRef, SurfaceMode,
@@ -87,8 +87,8 @@ pub enum PreviewFailure {
 pub enum PreviewBody {
     /// Verified text; `truncated` when only its first [`MAX_TEXT_PREVIEW_BYTES`] are shown.
     Text { text: String, truncated: bool },
-    /// A verified image, drawn natively from the bytes of `content`, and what they say of it.
-    Image(ImageSummary),
+    /// A verified image: what its bytes say of it, and its pixels once they are decoded.
+    Image { summary: ImageSummary, picture: PictureState },
     /// Pages converted by the bundled Office port.
     Office(OfficeRendition),
     /// Content hosted in an isolated web surface placed through the native coordinator.
@@ -209,6 +209,14 @@ pub enum Command {
         window: WindowId,
         request: PreviewRequestId,
     },
+    /// The pixels of the image `request` was made for, decoded from `source_digest`; `None` when its
+    /// bytes are no whole image.
+    PictureDecoded {
+        window: WindowId,
+        request: PreviewRequestId,
+        source_digest: Sha256Digest,
+        picture: Option<Picture>,
+    },
     /// The account or engine identity changed; every pane re-authorises and reloads.
     FenceChanged {
         account_epoch: AccountEpoch,
@@ -242,6 +250,12 @@ pub enum Command {
         mode: SurfaceMode,
         focus: Option<A11yNodeKey>,
     },
+    /// Whether `window` draws the region of its native view now: not while it is on another page, nor
+    /// while its own UI covers the page.
+    ShowRegion {
+        window: WindowId,
+        shown: bool,
+    },
     SetMinimized {
         window: WindowId,
         minimized: bool,
@@ -266,11 +280,13 @@ impl Command {
             | Self::FetchFailed { window, .. }
             | Self::OfficePagesArrived { window, .. }
             | Self::OfficeFailed { window, .. }
+            | Self::PictureDecoded { window, .. }
             | Self::WorkspaceChanged { window, .. }
             | Self::PlaceNative { window, .. }
             | Self::OpenOverlay { window, .. }
             | Self::CloseOverlay { window, .. }
             | Self::SetMode { window, .. }
+            | Self::ShowRegion { window, .. }
             | Self::SetMinimized { window, .. }
             | Self::CloseWindow { window } => Some(*window),
         }
@@ -304,6 +320,9 @@ pub enum Effect {
         window: WindowId,
         request: PreviewRequestId,
     },
+    /// Decode the pixels of an image that is already shown with its facts. Its token is cancelled as
+    /// soon as the entry leaves the pane.
+    DecodePicture(PictureJob),
     ShowNative {
         window: WindowId,
         placement: ActiveNativePlacement,

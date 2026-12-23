@@ -89,7 +89,8 @@ pub struct RenderedPage {
     pub index: u32,
     /// The name of the sheet or the title of the slide.
     pub title: Option<String>,
-    /// What the page says, in reading order; tabs separate the cells of a row.
+    /// What the page says, in reading order, laid out for a font of fixed width: a rule is under each
+    /// heading, and the cells of a table stand under each other with `│` between them.
     pub text: String,
 }
 
@@ -104,7 +105,7 @@ pub enum OfficeAdvisory {
     MacrosIgnored,
     /// Pictures, charts or embedded files.
     EmbeddedContentOmitted,
-    /// The pages carry the text and not how it is laid out.
+    /// The pages carry the text with its headings and tables, and not how it looks.
     TextOnly,
     /// Some of the text is missing: it is beyond the bounds, or the document does not say what it is.
     TextOmitted,

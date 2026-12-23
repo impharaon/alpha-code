@@ -21,7 +21,7 @@ const SAMPLES: [Expected; 7] = [
         OfficeFormat::Docx,
         PYTHON_DOCX,
         &[
-            (None, "季度计划\nFirst bold & plain text\twith a tab\nName\tAmount\n甲\t12\nbefore"),
+            (None, "季度计划\n────────\n\nFirst bold & plain text\twith a tab\n\nName │ Amount\n甲   │ 12\n\nbefore"),
             (None, "On the second page"),
         ],
     ),
@@ -29,13 +29,17 @@ const SAMPLES: [Expected; 7] = [
     (
         OfficeFormat::Xlsx,
         OPENPYXL,
-        &[(Some("预算"), "Item\tCost\n电脑 <1>\t1299.5\t\tTRUE\n\nItem"), (Some("Second"), "\talone")],
+        &[(Some("预算"), "Item     │ Cost\n电脑 <1> │ 1299.5 │  │ TRUE\n\nItem"), (Some("Second"), " │ alone")],
     ),
-    (OfficeFormat::Xlsx, XLSXWRITER, &[(Some("Shared"), "Region\tTotal\n华东\t42\nRegion\t0\nsum of all\t42")]),
+    (
+        OfficeFormat::Xlsx,
+        XLSXWRITER,
+        &[(Some("Shared"), "Region     │ Total\n华东       │ 42\nRegion     │ 0\nsum of all │ 42")],
+    ),
     (
         OfficeFormat::Pptx,
         PYTHON_PPTX,
-        &[(Some("产品发布"), "Launch plan"), (Some("Agenda"), "First point\nSecond point\nleft\tright")],
+        &[(Some("产品发布"), "Launch plan"), (Some("Agenda"), "First point\nSecond point\n\nleft │ right")],
     ),
     (OfficeFormat::Pdf, REPORTLAB, &[(None, "Hello (first) page\nSecond line"), (None, "Page two – café")]),
     (OfficeFormat::Pdf, QUARTZ, &[(None, "Quartz text page\n第二行 with 中文")]),
@@ -264,8 +268,51 @@ fn a_word_document_reads_once_and_in_order() {
         <w:p><w:r><w:lastRenderedPageBreak/><w:t>next &#x4e00;&#1;</w:t></w:r></w:p></w:body></w:document>";
     let parts = [("_rels/.rels", relationships), ("doc/main.xml", main), ("word/vbaProject.bin", "")];
     let converted = convert(OfficeFormat::Docx, &stored(&parts)).unwrap();
-    assert_eq!(text_of(&converted), ["one\ntwo\nbox\na in\tb", "next 一"]);
+    assert_eq!(text_of(&converted), ["one\ntwo\nbox\n\na in │ b", "next 一"]);
     assert_eq!(converted.advisories, [OfficeAdvisory::TextOnly, OfficeAdvisory::MacrosIgnored]);
+}
+
+/// Headings are known by the name of their style, whose id is a number in a Chinese Word, or by their level.
+#[test]
+fn a_word_document_sets_its_headings_and_tables_apart() {
+    let relationships = r#"<Relationships><Relationship Id="r1" Target="styles.xml"
+        Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"/></Relationships>"#;
+    let styles = "<w:styles>
+        <w:style w:type='paragraph' w:styleId='1'><w:name w:val='heading 1'/></w:style>
+        <w:style w:type='paragraph' w:styleId='a3'><w:name w:val='Title'/></w:style>
+        <w:style w:type='paragraph' w:styleId='own'><w:name w:val='章'/><w:pPr><w:outlineLvl w:val='1'/></w:pPr></w:style>
+        <w:style w:type='paragraph' w:styleId='a'><w:name w:val='Normal'/><w:pPr><w:outlineLvl w:val='9'/></w:pPr></w:style>
+        <w:style w:type='character' w:styleId='10'><w:name w:val='heading 1 char'/></w:style></w:styles>";
+    let paragraph = |look: &str, text: &str| format!("<w:p><w:pPr>{look}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let style = |id: &str| format!("<w:pStyle w:val='{id}'/>");
+    let was = "<w:pPrChange><w:pPr><w:pStyle w:val='1'/></w:pPr></w:pPrChange>";
+    let row = |cells: [&str; 2]| {
+        let cell = |text: &str| format!("<w:tc>{}</w:tc>", paragraph(&style("1"), text));
+        format!("<w:tr>{}</w:tr>", cells.map(cell).concat())
+    };
+    let tabbed = "<w:p><w:r><w:t>a</w:t><w:tab/><w:t>tab</w:t><w:br/><w:t>line</w:t></w:r></w:p>";
+    let main = [
+        "<w:document><w:body>".to_owned(),
+        paragraph(&style("a3"), "报告"),
+        paragraph(&style("a"), "plain"),
+        paragraph(was, "changed"),
+        paragraph(&style("1"), "One"),
+        format!("<w:tbl>{}<w:tr><w:tc>{tabbed}</w:tc></w:tr></w:tbl>", row(["名", "Sum"])),
+        paragraph(&style("own"), "Two"),
+        paragraph("<w:outlineLvl w:val='0'/>", "Three"),
+        paragraph("", "the end"),
+        "</w:body></w:document>".to_owned(),
+    ];
+    let parts = [
+        ("word/document.xml", main.concat()),
+        ("word/styles.xml", styles.into()),
+        ("word/_rels/document.xml.rels", relationships.into()),
+    ];
+    let parts = parts.each_ref().map(|(name, content): &(&str, String)| (*name, content.as_str()));
+    let converted = convert(OfficeFormat::Docx, &stored(&parts)).unwrap();
+    let expected = "报告\n────\n\nplain\nchanged\n\nOne\n───\n\n名         │ Sum\na tab line\n\n\
+                    Two\n───\n\nThree\n─────\n\nthe end";
+    assert_eq!(text_of(&converted), [expected]);
 }
 
 /// A file as ISO 32000-1 describes it: objects in an object stream, a font whose codes are its own,

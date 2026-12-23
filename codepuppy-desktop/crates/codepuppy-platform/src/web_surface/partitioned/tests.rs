@@ -258,11 +258,11 @@ fn a_wipe_that_waits_for_the_disk_holds_up_no_surface() {
     let root = DataRoot::new();
     let carrier = Arc::new(root.run(1));
     open_wallet(&carrier, 1);
-    let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(1)).unwrap();
     let (reached, at_the_disk) = mpsc::channel();
     let (answer, answered) = mpsc::channel::<()>();
     let answered = Mutex::new(answered);
     carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
+    let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(2)).unwrap();
     carrier.backend().watch_disk(move || {
         reached.send(()).ok();
         answered.lock().unwrap().recv_timeout(Duration::from_secs(5)).ok();

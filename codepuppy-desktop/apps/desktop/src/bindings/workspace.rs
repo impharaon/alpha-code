@@ -6,8 +6,10 @@ use std::collections::BTreeSet;
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_platform::filesystem::{GitChange, GitChangeKind, GitHunk, GitLineKind, TreeRow, TreeRowKind};
+use codepuppy_workspace::{DraftKey, SaveState, TypedLine, WindowWork};
 use feature_workspace::{
-    ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, FileNodeKind, FileTreeItemView, UnifiedDiffHunkView,
+    AutoSaveStatus, ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, DraftView, FileNodeKind, FileTreeItemView,
+    UnifiedDiffHunkView,
 };
 
 use crate::application::WorkspaceFacts;
@@ -44,6 +46,19 @@ fn document_body(rendition: &codepuppy_preview::OfficeRendition) -> feature_work
     }
 }
 
+fn picture_view(picture: &codepuppy_preview::PictureState) -> feature_workspace::PictureView {
+    use codepuppy_preview::PictureState;
+    use feature_workspace::PictureView;
+    match picture {
+        PictureState::NotDecoded => PictureView::None,
+        PictureState::Decoding(_) => PictureView::Decoding,
+        PictureState::Drawn(picture) => {
+            PictureView::Drawn { width: picture.width, height: picture.height, rgba: picture.rgba.clone() }
+        }
+        PictureState::Unreadable => PictureView::Unreadable,
+    }
+}
+
 /// The preview pane of one window, from the preview domain's pane.
 pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_workspace::PreviewPaneView {
     use codepuppy_preview::{IntegrityStatus, PreviewBody, PreviewStatus};
@@ -67,12 +82,13 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
             body: match &ready.body {
                 PreviewBody::Text { text, .. } => PreviewBodyView::Text { text: text.clone() },
                 PreviewBody::Office(rendition) => document_body(rendition),
-                PreviewBody::Image(image) => PreviewBodyView::Image(feature_workspace::ImageView {
-                    media_type: image.media_type,
-                    size: image.size,
+                PreviewBody::Image { summary, picture } => PreviewBodyView::Image(feature_workspace::ImageView {
+                    media_type: summary.media_type,
+                    size: summary.size,
                     bytes: ready.content.map(|content| content.byte_len).unwrap_or_default(),
-                    words: image.words.clone(),
-                    more: image.truncated,
+                    words: summary.words.clone(),
+                    more: summary.truncated,
+                    picture: picture_view(picture),
                 }),
                 PreviewBody::Web { .. } => PreviewBodyView::NativeSurface,
             },
@@ -85,16 +101,17 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
     PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), state }
 }
 
-/// The rows a listing found, as the page holds them. Which folders are open is each window's own
-/// choice, made by [`visible_files`].
-pub fn tree_items(rows: Vec<TreeRow>) -> Vec<FileTreeItemView> {
+/// The rows a listing found, as the page holds them, with the paths of those that are `protected`.
+/// Which folders are open is each window's own choice, made by [`visible_files`].
+pub fn tree_items(rows: Vec<TreeRow>, protected: &BTreeSet<String>) -> Vec<FileTreeItemView> {
     let item = |row: TreeRow| {
         let (name, kind) = match row.kind {
             TreeRowKind::Folder => (row.name, FileNodeKind::Folder { expanded: false }),
             TreeRowKind::File => (row.name, FileNodeKind::File),
             TreeRowKind::Omitted { count, more } => (format!("… +{count}"), FileNodeKind::Omitted { more }),
         };
-        FileTreeItemView { path: row.path, name, depth: row.depth, kind, dirty: false, protected: false }
+        let protected = protected.contains(&row.path);
+        FileTreeItemView { path: row.path, name, depth: row.depth, kind, dirty: false, protected }
     };
     rows.into_iter().map(item).collect()
 }
@@ -194,6 +211,62 @@ pub fn page_props(
     props
 }
 
+/// Lines of what a save changes that a page shows, of each kind.
+const DRAFT_DIFF_LINES: usize = 200;
+
+/// Whether what `pane` shows is the text of a file, which can be edited.
+pub fn shows_text(pane: &codepuppy_preview::PaneSnapshot) -> bool {
+    use codepuppy_preview::{ContentKind, PreviewBody, PreviewStatus};
+    let PreviewStatus::Ready(ready) = &pane.status else { return false };
+    match &ready.kind {
+        ContentKind::PlainCodeOrDiff | ContentKind::MarkdownDoc | ContentKind::SandboxedHtml => true,
+        // A drawing is a text too.
+        ContentKind::ImageMedia => {
+            matches!(&ready.body, PreviewBody::Image { summary, .. } if summary.media_type == Some("image/svg+xml"))
+        }
+        _ => false,
+    }
+}
+
+/// Adds to `props` what the window is in the middle of: the folder it chooses, the files it changed and
+/// has not saved, and the edit of `shown`, the file its preview is on.
+pub fn show_work(
+    props: &mut feature_workspace::ViewProps,
+    directory: &CanonicalDirectory,
+    work: &WindowWork,
+    shown: Option<&DraftKey>,
+) {
+    props.switching = work.line == TypedLine::Folder;
+    props.auto_save = match work.save {
+        SaveState::None => AutoSaveStatus::Off,
+        SaveState::Saving => AutoSaveStatus::Saving,
+        SaveState::Saved => AutoSaveStatus::Saved,
+        SaveState::Failed => AutoSaveStatus::Failed,
+    };
+    let of_folder = work.drafts.iter().filter(|(key, draft)| key.directory == *directory && draft.is_changed());
+    let changed: BTreeSet<&str> = of_folder.map(|(key, _)| key.path.as_str()).collect();
+    for file in &mut props.files {
+        file.dirty = changed.contains(file.path.as_str());
+    }
+    props.draft = shown.and_then(|key| Some((key, work.drafts.get(key)?))).map(|(key, draft)| {
+        let (gone, new) = draft.changed_lines(DRAFT_DIFF_LINES);
+        let line = |kind| move |text| DiffLineView { kind, text };
+        DraftView {
+            path: key.path.clone(),
+            lines: draft.listed().map(|(index, text)| (index, text.to_owned())).collect(),
+            line_count: draft.line_count(),
+            selected: (work.line == TypedLine::File(key.clone())).then(|| draft.selected()),
+            changed: draft.is_changed(),
+            saving: work.save == SaveState::Saving,
+            diff: gone
+                .into_iter()
+                .map(line(DiffLineKind::Removed))
+                .chain(new.into_iter().map(line(DiffLineKind::Added)))
+                .collect(),
+        }
+    });
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -225,7 +298,7 @@ mod tests {
             depth,
             kind,
         };
-        let files = tree_items(vec![
+        let rows = vec![
             row("docs", 0, TreeRowKind::Folder),
             row("docs/a.md", 1, TreeRowKind::File),
             row("src", 0, TreeRowKind::Folder),
@@ -233,7 +306,10 @@ mod tests {
             row("src/src/main.rs", 2, TreeRowKind::File),
             row("src/", 1, TreeRowKind::Omitted { count: 3, more: true }),
             row("README.md", 0, TreeRowKind::File),
-        ]);
+        ];
+        let files = tree_items(rows, &BTreeSet::from([String::from("src/src/main.rs")]));
+        let closed: Vec<&str> = files.iter().filter(|file| file.protected).map(|file| file.path.as_str()).collect();
+        assert_eq!(closed, ["src/src/main.rs"]);
         let seen = |expanded: &[&str]| -> Vec<String> {
             let expanded = expanded.iter().map(|path| (*path).to_owned()).collect();
             visible_files(&files, &expanded).into_iter().map(|item| item.path).collect()

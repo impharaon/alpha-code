@@ -40,6 +40,13 @@ pub trait PreviewDocumentSource: Send + Sync {
     fn document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>>;
 }
 
+/// What the preview panes show now: a document that was refused, replaced or closed is not served.
+impl PreviewDocumentSource for codepuppy_preview::PreviewDocuments {
+    fn document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
+        Self::document(self, digest)
+    }
+}
+
 /// The native container of one on-screen surface. The shell reserves the container and the operating
 /// system's web view goes into it; a token is never given out twice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -149,9 +156,24 @@ impl PlatformWebSurfaceBackend {
         *self.documents.lock().unwrap_or_else(PoisonError::into_inner) = Some(source);
     }
 
-    /// An open surface as it is now.
+    /// An open surface as it is now. A preview or a capture has its document only while the source still
+    /// holds it: one that was withdrawn is gone from here at once, before its surface is closed.
     pub fn surface(&self, handle: WebSurfaceHandle) -> Option<WebSurfaceState> {
-        self.open().surfaces.get(&handle).cloned()
+        let mut state = self.open().surfaces.get(&handle).cloned()?;
+        let shown = state.document.as_ref().and_then(|document| preview_document_digest(&document.url));
+        if let Some(digest) = shown
+            && self.held_document(&digest).is_none()
+        {
+            let withdrawn = state.document.take();
+            state.capture = None;
+            // Only that document goes: the surface may have been placed or loaded anew meanwhile.
+            if let Some(open) = self.open().surfaces.get_mut(&handle)
+                && open.document == withdrawn
+            {
+                (open.document, open.capture) = (None, None);
+            }
+        }
+        Some(state)
     }
 
     fn open(&self) -> MutexGuard<'_, Open> {
@@ -160,8 +182,12 @@ impl PlatformWebSurfaceBackend {
 
     /// The bytes with `digest`, compared with it once more: a source cannot serve anything else.
     fn verified_document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
+        self.held_document(digest).filter(|bytes| sha256(bytes) == *digest)
+    }
+
+    fn held_document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
         let source = self.documents.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
-        source.document(digest).filter(|bytes| sha256(bytes) == *digest)
+        source.document(digest)
     }
 
     /// The directory of the partition `name`. A name is one plain path segment, so no name leaves

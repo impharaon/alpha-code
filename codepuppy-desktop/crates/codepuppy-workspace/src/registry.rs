@@ -6,7 +6,9 @@
 //! when the last window detaches or the workspace is explicitly released. The registry is pure
 //! state; it returns the leases to release and never performs the release itself.
 
-use codepuppy_contracts::entities::{WindowId, WorkspaceId};
+use std::collections::{BTreeSet, VecDeque};
+
+use codepuppy_contracts::entities::{CanonicalDirectory, WindowId, WorkspaceId};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
 
 use crate::identity::{DirectoryKey, ServerTarget, WorkspaceLocation};
@@ -34,9 +36,71 @@ impl Released {
     }
 }
 
+/// How often the engine of a folder a window has open is told that it is looked at: `LOCATION_VIEW_RENEW_MS`
+/// of `packages/util/src/codepuppy-location-view.ts`, where one report holds for 12 minutes.
+pub const VIEW_RENEW_MS: u64 = 5 * 60 * 1_000;
+/// Reports of one folder whose identity is kept to tell a repeated one.
+const KNOWN_EVENTS: usize = 512;
+/// Changed files that are told apart; past them everything counts as changed.
+const NAMED_FILES: usize = 512;
+
+/// Something else than this desktop made, changed or removed a file of a folder: `filesystem.changed`
+/// of the engine that watches it (`packages/schema/src/filesystem.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderChange {
+    /// The identity of the report.
+    pub event: String,
+    /// The folder it was reported for.
+    pub directory: CanonicalDirectory,
+    /// The absolute path of the file, spelled as its system does.
+    pub file: String,
+}
+
+impl FolderChange {
+    /// The file below the folder. `None` for version control's own files and those elsewhere: they
+    /// change what counts as a change and no file a page shows.
+    fn relative(&self) -> Option<String> {
+        let slashed = |path: &str, windows: bool| if windows { path.replace('\\', "/") } else { path.to_owned() };
+        let folder = self.directory.as_str();
+        let windows = folder.contains('\\') || folder.as_bytes().get(1) == Some(&b':');
+        let (folder, file) = (slashed(folder, windows), slashed(&self.file, windows));
+        let below = file.strip_prefix(folder.trim_end_matches('/'))?.strip_prefix('/')?;
+        let internal = below == ".git" || below.starts_with(".git/");
+        (!internal && !below.is_empty()).then(|| below.to_owned())
+    }
+}
+
+/// What changed in a folder since its page last looked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderNews {
+    files: BTreeSet<String>,
+    /// More than can be named.
+    all: bool,
+}
+
+impl FolderNews {
+    /// Whether the file at `path`, relative to the folder, may be another one now.
+    pub fn names(&self, path: &str) -> bool {
+        self.all || self.files.contains(path)
+    }
+}
+
+/// What the registry follows of an open folder. It goes with the folder's last window.
+#[derive(Clone, Debug, Default)]
+struct Watch {
+    known: VecDeque<String>,
+    /// `None` while nothing is new.
+    news: Option<FolderNews>,
+    /// Somebody looks at the folder and has not ended yet.
+    looking: bool,
+    /// When its engine was last told that a window has it open.
+    viewed_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 struct Entry {
     open: OpenWorkspace,
+    watch: Watch,
     /// The normalized server and directory: `Ubuntu` and `ubuntu` are one workspace, two
     /// external servers serving the same path are two.
     key: (ServerTarget, DirectoryKey),
@@ -89,9 +153,66 @@ impl WorkspaceRegistry {
                 windows: vec![window],
                 terminals: Vec::new(),
             },
+            watch: Watch::default(),
             key,
         });
         Ok(Attached { workspace: id, reused: false })
+    }
+
+    /// Notes `change` in the folder it is of; `false` when it is no news.
+    pub fn changed(&mut self, change: &FolderChange) -> bool {
+        let watched = self.entries.iter_mut().find(|entry| entry.open.directory == change.directory);
+        let Some(Entry { watch, .. }) = watched else { return false };
+        if watch.known.contains(&change.event) {
+            return false;
+        }
+        if watch.known.len() >= KNOWN_EVENTS {
+            watch.known.pop_front();
+        }
+        watch.known.push_back(change.event.clone());
+        let news = watch.news.get_or_insert_default();
+        news.files.extend(change.relative());
+        if news.files.len() > NAMED_FILES {
+            *news = FolderNews { files: BTreeSet::new(), all: true };
+        }
+        true
+    }
+
+    /// Hands what changed in `workspace` to somebody who looks at it now; `None` while there is nothing
+    /// new or an earlier look goes on.
+    pub fn take_news(&mut self, workspace: &WorkspaceId) -> Option<FolderNews> {
+        let watch = &mut self.entry_mut(workspace).ok()?.watch;
+        let news = if watch.looking { None } else { watch.news.take() };
+        watch.looking |= news.is_some();
+        news
+    }
+
+    /// The look [`Self::take_news`] was asked for never started: `earlier` is news again.
+    pub fn keep_news(&mut self, workspace: &WorkspaceId, earlier: FolderNews) {
+        let Ok(Entry { watch, .. }) = self.entry_mut(workspace) else { return };
+        watch.looking = false;
+        let news = watch.news.get_or_insert_default();
+        news.all |= earlier.all;
+        news.files.extend(earlier.files);
+    }
+
+    /// The look [`Self::take_news`] started ended.
+    pub fn looked_at(&mut self, workspace: &WorkspaceId) {
+        if let Ok(entry) = self.entry_mut(workspace) {
+            entry.watch.looking = false;
+        }
+    }
+
+    /// The open folders whose engine was last told [`VIEW_RENEW_MS`] or longer before `now_ms`, or never.
+    pub fn views_due(&mut self, now_ms: u64) -> Vec<CanonicalDirectory> {
+        let mut due = Vec::new();
+        for Entry { open, watch, .. } in &mut self.entries {
+            if watch.viewed_ms.is_none_or(|told| now_ms.saturating_sub(told) >= VIEW_RENEW_MS) {
+                watch.viewed_ms = Some(now_ms);
+                due.push(open.directory.clone());
+            }
+        }
+        due
     }
 
     /// Registers a lease owned by an attached window or by the workspace itself.
@@ -213,6 +334,35 @@ mod tests {
 
     const W1: WindowId = WindowId::new(1);
     const W2: WindowId = WindowId::new(2);
+
+    #[test]
+    fn a_report_names_the_file_below_its_folder_and_too_many_name_them_all() {
+        let changed = |directory: &str, file: &str| {
+            let directory = CanonicalDirectory::new(directory).unwrap();
+            FolderChange { event: String::from("evt"), directory, file: file.to_owned() }.relative()
+        };
+        assert_eq!(changed("/repo", "/repo/src/a.rs").as_deref(), Some("src/a.rs"));
+        assert_eq!(changed("C:\\repo", "C:\\repo\\src\\a.rs").as_deref(), Some("src/a.rs"));
+        assert_eq!(changed("/repo", "/repo/a\\b").as_deref(), Some("a\\b"), "an ordinary character there");
+        for elsewhere in ["/repo/.git/HEAD", "/repo/.git", "/repository/a.rs", "/repo", "/other/HEAD"] {
+            assert_eq!(changed("/repo", elsewhere), None, "{elsewhere}");
+        }
+
+        let mut registry = WorkspaceRegistry::default();
+        let id = registry.attach(location(ServerOwner::Managed, "/repo"), W1).unwrap().workspace;
+        let change = |event: usize, file: String| {
+            let directory = CanonicalDirectory::new("/repo").unwrap();
+            FolderChange { event: event.to_string(), directory, file }
+        };
+        for file in 0..=NAMED_FILES {
+            assert!(registry.changed(&change(file, format!("/repo/{file}"))));
+        }
+        assert!(registry.take_news(&id).unwrap().names("never/reported"));
+        // Another branch is news too, though it names no file.
+        registry.looked_at(&id);
+        assert!(registry.changed(&change(usize::MAX, String::from("/repo/.git/HEAD"))));
+        assert!(!registry.take_news(&id).unwrap().names("README.md"));
+    }
 
     #[test]
     fn opening_the_same_directory_on_the_same_server_reuses_the_workspace() {

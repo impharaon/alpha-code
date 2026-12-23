@@ -1,4 +1,5 @@
-//! The searchable model picker and the custom endpoint list (T14). Like the composer page, it
+//! The searchable model picker, the keys of the built-in providers and the custom endpoint list (T14).
+//! Like the composer page, it
 //! shows what the models domain decided (which models exist, which can be chosen and why not,
 //! which reasoning variants the target model has, how a blocked send recovers) and turns presses
 //! into [`PickerAction`]s. Filtering by the search text is the only thing it computes.
@@ -33,6 +34,9 @@ const CUSTOM_SECTION_KEY: &str = "models/custom";
 const CUSTOM_ENABLED_KEY: &str = "models/custom-enabled";
 const CUSTOM_DISABLED_KEY: &str = "models/custom-disabled";
 const CUSTOM_ADD_KEY: &str = "models/custom-add";
+const BYOK_SECTION_KEY: &str = "models/byok";
+const BYOK_CONFIGURED_KEY: &str = "models/byok-configured";
+const BYOK_MISSING_KEY: &str = "models/byok-missing";
 
 /// One source group: its section, listbox and option keys.
 struct Group {
@@ -93,6 +97,13 @@ impl RowButton {
     }
 }
 
+/// The buttons of a built-in provider that has a key, in the order they are drawn. One without a key has
+/// the first alone.
+const BYOK_BUTTONS: [ActionListButton; 2] = [
+    ActionListButton { part: "edit", message: Message::ModelsByokKeyPlaceholder.key() },
+    ActionListButton { part: "remove", message: Message::ModelsByokRemove.key() },
+];
+
 /// One model as the models domain decided it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickerRow {
@@ -118,6 +129,14 @@ pub struct CustomProviderRow {
     pub enabled: bool,
 }
 
+/// One built-in provider the user can bring a key of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ByokProviderRow {
+    pub provider_id: ProviderId,
+    /// A key of it is stored.
+    pub configured: bool,
+}
+
 /// The recovery the models domain offers for a blocked send, as a control this page can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoveryLink {
@@ -141,7 +160,9 @@ pub struct PickerProps {
     pub send_block: Option<SendBlockReason>,
     pub recovery: Option<RecoveryLink>,
     pub custom_providers: Vec<CustomProviderRow>,
-    /// The custom endpoint the window is adding or editing.
+    /// Every built-in provider; empty until it is known which of them have a key.
+    pub byok_providers: Vec<ByokProviderRow>,
+    /// The custom endpoint the window is adding or editing, or the built-in provider it types a key of.
     pub form: Option<CustomProviderForm>,
 }
 
@@ -164,6 +185,10 @@ pub enum PickerAction {
         enabled: bool,
     },
     RemoveCustomProvider(ProviderId),
+    /// Opens the form that takes the key of this built-in provider, whether or not it has one.
+    EditByokKey(ProviderId),
+    SaveByokKey,
+    RemoveByokKey(ProviderId),
 }
 
 /// An edit typed into the focused search field.
@@ -275,7 +300,7 @@ fn custom_list(props: &PickerProps, enabled: bool) -> Option<Node> {
 fn custom_section(props: &PickerProps) -> Node {
     let mut children: Vec<Node> = [true, false].into_iter().filter_map(|enabled| custom_list(props, enabled)).collect();
     // The open form takes the place of the button that opens one.
-    children.push(props.form.as_ref().map_or(
+    children.push(props.form.as_ref().filter(|form| form.built_in.is_none()).map_or(
         Node::Button {
             key: CUSTOM_ADD_KEY,
             message: Message::ModelsCustomAdd.key(),
@@ -285,6 +310,32 @@ fn custom_section(props: &PickerProps) -> Node {
         view_form,
     ));
     Node::Section { key: CUSTOM_SECTION_KEY, title_message: Message::ModelsSourceCustom.key(), children }
+}
+
+fn byok_rows(props: &PickerProps, configured: bool) -> impl Iterator<Item = &ByokProviderRow> {
+    props.byok_providers.iter().filter(move |row| row.configured == configured)
+}
+
+/// The built-in providers by whether they have a key, and the form that takes one while it is open.
+fn byok_section(props: &PickerProps) -> Option<Node> {
+    let list = |configured: bool| {
+        let entries: Vec<String> =
+            byok_rows(props, configured).map(|row| row.provider_id.as_str().to_owned()).collect();
+        let (key, label, buttons) = if configured {
+            (BYOK_CONFIGURED_KEY, Message::ModelsByokConfigured, BYOK_BUTTONS.to_vec())
+        } else {
+            (BYOK_MISSING_KEY, Message::ModelsByokNotConfigured, BYOK_BUTTONS.iter().take(1).copied().collect())
+        };
+        let label_message = label.key();
+        (!entries.is_empty()).then_some(Node::ActionList { key, label_message, buttons, entries, enabled: true })
+    };
+    let mut children: Vec<Node> = [true, false].into_iter().filter_map(list).collect();
+    children.extend(props.form.as_ref().filter(|form| form.built_in.is_some()).map(view_form));
+    (!children.is_empty()).then(|| Node::Section {
+        key: BYOK_SECTION_KEY,
+        title_message: Message::ModelsByokLabel.key(),
+        children,
+    })
 }
 
 /// The picker tree.
@@ -331,6 +382,7 @@ pub(crate) fn view_picker(props: &PickerProps) -> Node {
             children.push(recovery_node(RECOVERY_KEY, link));
         }
     }
+    children.extend(byok_section(props));
     children.push(custom_section(props));
     Node::Column { key: ROOT_KEY, children }
 }
@@ -360,6 +412,15 @@ pub(crate) fn picker_intent_action(props: &PickerProps, intent: UiIntent) -> Opt
                 RowButton::Toggle => PickerAction::ToggleCustomProvider { provider_id, enabled: !enabled },
                 RowButton::Remove => PickerAction::RemoveCustomProvider(provider_id),
             })
+        }
+        UiIntent::Choose { listbox: BYOK_CONFIGURED_KEY, index } => {
+            let row = byok_rows(props, true).nth(index / BYOK_BUTTONS.len())?;
+            let edits = index.is_multiple_of(BYOK_BUTTONS.len());
+            let action = if edits { PickerAction::EditByokKey } else { PickerAction::RemoveByokKey };
+            Some(action(row.provider_id.clone()))
+        }
+        UiIntent::Choose { listbox: BYOK_MISSING_KEY, index } => {
+            byok_rows(props, false).nth(index).map(|row| PickerAction::EditByokKey(row.provider_id.clone()))
         }
         UiIntent::Choose { listbox, index } => {
             let group = GROUPS.iter().find(|group| group.list == listbox)?;

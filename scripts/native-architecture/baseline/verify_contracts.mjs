@@ -209,11 +209,10 @@ assert.equal(paths.engineConfig, "state/engine/user-last-good.jsonc", "unexpecte
 const projection = configuration.resources.engineConfig
 const purpose = declarations(projection.purposeType).get("EnginePurpose").type
 assert(ts.isUnionTypeNode(purpose))
-assert.deepEqual(
-  [...projection.purposes].sort(),
-  purpose.types.map(t => t.literal.text).sort(),
-  "engine purpose coverage",
-)
+// U-28: native runs one primary engine; the pinned legacy union may name purposes native never starts.
+assert.deepEqual(projection.purposes, ["interactive"], "native engine purpose must be the single primary engine")
+const legacyPurposes = new Set(purpose.types.map(t => t.literal.text))
+assert(projection.purposes.every(p => legacyPurposes.has(p)), "engine purpose missing from EnginePurpose")
 assert(declarations(projection.resolver).has("explicitConfigPath"), "missing projection resolver")
 
 const schema = declarations(contracts[configuration.document].source).get(configuration.document)

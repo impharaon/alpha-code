@@ -1,8 +1,8 @@
 //! Automation use cases: page presses and the schedule go to the background lanes; programmatic runs
 //! off the frame.
 //!
-//! What needs an engine takes two steps. The engine of automation runs is waited for on the engine
-//! lane, in short turns between the reads of that lane, so a slow start holds up no window, no
+//! What needs an engine takes two steps. The engine, which the conversations share, is waited for on the
+//! engine lane, in short turns between the reads of that lane, so a slow start holds up no window, no
 //! approval and no conversation. The run is recorded, staged and steered on the host lane, in order
 //! with every other ledger change. The application holds the engine, never a window: closing the
 //! window a run was started from changes nothing.
@@ -29,7 +29,7 @@ const NAME_CHARS: usize = 40;
 /// How long one turn waits for an engine that starts, before the engine lane goes on.
 const ENGINE_TURN: Duration = Duration::from_millis(100);
 
-/// What the engine of automation runs is asked for.
+/// What a run asks the engine for.
 #[derive(Clone, Copy)]
 enum EngineAsk {
     /// A run starts: the engine has to call models the way the account does now.
@@ -42,9 +42,10 @@ impl EngineAsk {
     /// What to ask `engine` for; `None` when it can be used as it is.
     fn demand(self, engine: &LazyEngine) -> Option<EngineDemand> {
         match self {
-            Self::Start(policy, reason) => Some(EngineDemand::automation(policy, reason)),
-            Self::AtWork(..) if engine.is_running(EnginePurpose::Automation) => None,
-            Self::AtWork(policy, reason) => Some(EngineDemand::automation(policy, reason)),
+            Self::AtWork(..) if engine.is_running(EnginePurpose::Interactive) => None,
+            Self::Start(policy, reason) | Self::AtWork(policy, reason) => {
+                Some(EngineDemand::automation(policy, reason))
+            }
         }
     }
 }
@@ -226,8 +227,8 @@ impl HostCore {
         Ok(())
     }
 
-    /// Opens the report of `run` in `window`. It is a message of the run's session, which only the
-    /// engine of automation runs has: the first time it is read from there, and that changes nothing.
+    /// Opens the report of `run` in `window`. It is a message of the run's session, which this host does
+    /// not follow: the first time it is read from the engine, and that changes nothing.
     fn open_run_report(&mut self, window: WindowId, run: &AutomationRunId) -> Result<(), HostError> {
         let report = self.automation.view.open_report(run)?;
         let record = self.automation.view.service().and_then(|service| service.run(run));
@@ -712,6 +713,7 @@ impl DesktopHost {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
+    use std::path::Path;
     use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::Instant;
@@ -730,6 +732,7 @@ mod tests {
         WorkspaceId,
     };
     use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::models::EngineModelFacts;
     use codepuppy_contracts::ports::{ManualClock, MonotonicInstant, SequentialIdMint};
     use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
     use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
@@ -737,6 +740,7 @@ mod tests {
     use codepuppy_engine::sidecar_wire::UnattendedSession;
     use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError, UnattendedDelivery};
     use codepuppy_models::{CatalogError, EngineModelsSnapshot};
+    use codepuppy_session::timeline::{EventSeq, TimelineEvent};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
 
@@ -778,7 +782,7 @@ mod tests {
         EngineAtSteer,
     }
 
-    /// What the desktop's extension in the automation engine was told of the runs nobody attends.
+    /// What the desktop's extension in the engine was told of the runs nobody attends.
     #[derive(Default)]
     struct Extension {
         /// What the engine that runs goes by; one that starts knows of nobody.
@@ -817,7 +821,7 @@ mod tests {
         }
     }
 
-    /// The inbox of the automation engine. It outlives the desktop, as the engine's own store does.
+    /// The inbox of the engine. It outlives the desktop, as the engine's own store does.
     #[derive(Default)]
     struct Inbox {
         extension: Extension,
@@ -839,9 +843,43 @@ mod tests {
         probes: AtomicUsize,
         /// Turns that started.
         executions: AtomicUsize,
+        /// What the engine says by itself, and the requests it waits for an answer to.
+        says: Mutex<VecDeque<EngineLiveNotification>>,
+        asks: Mutex<Vec<EngineApproval>>,
+        /// The subagents, each with the session it works for.
+        works_for: Mutex<BTreeMap<SessionId, SessionId>>,
     }
 
     impl Inbox {
+        /// The tool call of `session` asks for `request`.
+        fn ask(&self, host: &DesktopHost, session: &SessionId, request: &str) {
+            let core = host.core.borrow();
+            let asked = EngineApproval {
+                request: ApprovalRequestId::new(request).unwrap(),
+                session: session.clone(),
+                fence: core.fence(),
+                directory: Ok(core.workspace.service.snapshot().open[0].directory.clone()),
+                action: String::from("bash"),
+                resources: vec![String::from("git push")],
+                source: None,
+                metadata: serde_json::Value::Null,
+                message: None,
+            };
+            self.asks.lock().unwrap().push(asked.clone());
+            self.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(asked));
+        }
+
+        /// The turn of `session` starts, as the event stream says it.
+        fn starts_turn(&self, session: &SessionId) {
+            let generation = EngineGeneration::new(self.running.load(Ordering::SeqCst));
+            let event = TimelineEvent::ExecutionStarted { turn_id: None };
+            self.says.lock().unwrap().push_back(EngineLiveNotification::SessionEvent {
+                session: session.clone(),
+                directory: Ok(CanonicalDirectory::new("/work/reports").unwrap()),
+                event: LiveEvent { generation, seq: EventSeq::new(1), event },
+            });
+        }
+
         /// Loses what `loss` says, and with it the lookups that follow until the desktop is gone.
         fn lose(&self, loss: Loss) {
             *self.loss.lock().unwrap() = Some(loss);
@@ -974,7 +1012,7 @@ mod tests {
         }
     }
 
-    /// The ports of an engine that no automation may touch, but for its extension.
+    /// What the engine is to the conversations. A run touches none of it but the extension.
     struct Chat(Running);
 
     impl PromptTransportPort for Chat {
@@ -1015,21 +1053,27 @@ mod tests {
 
     impl RegistrationSource for Chat {
         fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
-            panic!("the registrations are the interactive engine's")
+            Ok(EngineModelsSnapshot { generation: self.0.generation, facts: EngineModelFacts::Ready(Vec::new()) })
         }
     }
 
     impl EngineLivePort for Chat {
         fn next_notification(&self) -> Option<EngineLiveNotification> {
-            None
+            self.0.inbox.says.lock().unwrap().pop_front()
         }
 
         fn history(&self, _: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
             Err(EngineReadError::SessionNotFound)
         }
 
-        fn pending_approvals(&self, _: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
-            Err(EngineReadError::SessionNotFound)
+        fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+            let asks = self.0.inbox.asks.lock().unwrap();
+            Ok(asks.iter().filter(|asked| &asked.session == session).cloned().collect())
+        }
+
+        fn lineage(&self, session: &SessionId, _: &CanonicalDirectory) -> Option<Vec<SessionId>> {
+            let works_for = self.0.inbox.works_for.lock().unwrap();
+            Some(std::iter::successors(Some(session.clone()), |session| works_for.get(session).cloned()).collect())
         }
 
         fn extension_active(&self) -> bool {
@@ -1255,6 +1299,8 @@ mod tests {
     /// What outlives the desktop.
     struct World {
         name: String,
+        /// The folder it opens with.
+        workspace: Option<&'static Path>,
         disk: Disk,
         clock: Arc<Clock>,
         ids: Arc<SequentialIdMint>,
@@ -1267,6 +1313,7 @@ mod tests {
             let awake = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
             Self {
                 name: format!("cp-automation-{name}"),
+                workspace: None,
                 disk: Disk::default(),
                 clock: Arc::new(Clock { awake, slept_millis: AtomicI64::new(0) }),
                 ids: Arc::default(),
@@ -1298,7 +1345,8 @@ mod tests {
             let diagnostics = environment.diagnostics.clone();
             let engine = Arc::new(LazyEngine::new(self.engines.clone(), site, clock, ids, diagnostics));
             environment.engine = Some(engine.clone());
-            let host = composition.desktop_host(crate::bootstrap::launch_config(None).unwrap(), environment);
+            let config = crate::bootstrap::launch_config(self.workspace).unwrap();
+            let host = composition.desktop_host(config, environment);
 
             let scheduled = engine.automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
             let automations =
@@ -1456,7 +1504,7 @@ mod tests {
     // ── the schedule ────────────────────────────────────────────────────────────────────────
 
     #[test]
-    fn a_due_slot_runs_to_its_end_with_no_window_open_and_only_on_the_engine_of_automations() {
+    fn a_due_slot_runs_to_its_end_with_no_window_open_on_the_engine_of_the_conversations() {
         let world = World::new("windowless").with_hourly();
         let host = world.start_for_schedule();
         rest(&host);
@@ -1486,7 +1534,7 @@ mod tests {
             RunRecord { phase: RunPhase::Succeeded { report: report() }, updated_at: world.clock.now_utc(), ..run }
         );
         assert_eq!(world.inbox().counts(), (1, 1, 1));
-        assert_eq!(world.engines.starts(), [EnginePurpose::Automation]);
+        assert_eq!(world.engines.starts(), [EnginePurpose::Interactive]);
         assert!(host.core.borrow().windows.ids().is_empty());
 
         // Nothing holds the engine any more, and the next slot is a run of its own.
@@ -1513,7 +1561,7 @@ mod tests {
         };
         assert_eq!(host.run_background_schedule(&plan, ended), BackgroundResume::Resumed);
         assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
-        assert_eq!((world.inbox().counts(), world.engines.starts()), ((1, 1, 1), vec![EnginePurpose::Automation]));
+        assert_eq!((world.inbox().counts(), world.engines.starts()), ((1, 1, 1), vec![EnginePurpose::Interactive]));
         assert!(host.core.borrow().windows.ids().is_empty());
 
         let idle = World::new("nothing-scheduled").start();
@@ -1622,6 +1670,100 @@ mod tests {
         world.pass(RETRY_AFTER);
         drive(&host, "the run", runs_now);
         assert_eq!((world.inbox().counts(), world.engines.starts().len()), ((1, 1, 1), 2));
+    }
+
+    // ── one engine for the runs and the conversations ───────────────────────────────────────
+
+    fn session(id: &str) -> SessionId {
+        SessionId::new(id).unwrap()
+    }
+
+    /// A chat of the user whose turn runs, on the engine that runs or on one that starts for it.
+    fn chat_turn(host: &DesktopHost, id: &str) -> (Arc<LazyEngine>, EngineGeneration) {
+        let engine = host.core.borrow().server.engine.clone().unwrap();
+        let owner = LeaseOwner::Session { id: session(id) };
+        let held = engine.request_blocking(owner, EngineDemand::user("conversation.send")).unwrap();
+        let generation = held.ports().generation;
+        engine.turn_started_in(&session(id), generation);
+        engine.give_back(held);
+        (engine, generation)
+    }
+
+    #[test]
+    fn a_run_and_a_chat_share_one_engine_that_stops_once_neither_needs_it() {
+        for chat_first in [true, false] {
+            let world = World::new(if chat_first { "shared-chat-first" } else { "shared-run-first" }).with_hourly();
+            let host = world.start_for_schedule();
+            let turn = chat_first.then(|| chat_turn(&host, "ses_chat"));
+            world.clock.advance_millis(HOUR);
+            drive(&host, "the run", runs_now);
+            let (engine, generation) = turn.unwrap_or_else(|| chat_turn(&host, "ses_chat"));
+            assert_eq!(world.engines.starts(), [EnginePurpose::Interactive], "chat first: {chat_first}");
+            assert_eq!(engine.running_generation(), Some(generation));
+
+            // Each keeps the engine for as long as it works, whichever ends first.
+            let end_run = || {
+                world.inbox().finish(&only_run(&host), completed());
+                world.pass(FOLLOW_EVERY);
+                drive(&host, "the end", has_ended);
+            };
+            let end_chat = || engine.turn_ended_in(&session("ses_chat"), generation);
+            let ends: [&dyn Fn(); 2] = if chat_first { [&end_run, &end_chat] } else { [&end_chat, &end_run] };
+            for (index, end) in ends.into_iter().enumerate() {
+                assert_eq!(world.engines.stops(), 0, "one of them still works: {index}");
+                end();
+                rest(&host);
+                world.clock.advance_millis(HOUR / 4);
+                rest(&host);
+            }
+            assert_eq!((world.engines.stops(), world.engines.starts().len()), (1, 1), "nothing needs it any more");
+            assert_eq!(world.inbox().counts(), (1, 1, 1));
+        }
+    }
+
+    #[test]
+    fn what_a_run_does_and_asks_for_reaches_no_window_while_a_chat_beside_it_is_asked_as_ever() {
+        let workspace = Some(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let world = World { workspace, ..World::new("shared-approvals") }.with_hourly();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        rest(&host);
+        let run = only_run(&host).staged.session_id;
+        chat_turn(&host, "ses_chat");
+        // Each of them has a subagent, and one of the run has another.
+        world.inbox().works_for.lock().unwrap().extend([
+            (session("ses_run_child"), run.clone()),
+            (session("ses_run_grandchild"), session("ses_run_child")),
+            (session("ses_chat_child"), session("ses_chat")),
+        ]);
+        world.inbox().starts_turn(&run);
+        for (index, asks) in
+            [run.as_str(), "ses_run_child", "ses_chat", "ses_run_grandchild", "ses_chat_child"].iter().enumerate()
+        {
+            world.inbox().ask(&host, &session(asks), &format!("per_{index}"));
+        }
+        rest(&host);
+        let asked = || -> Vec<String> {
+            let core = host.core.borrow();
+            let pending = core.approvals.view.pending.iter();
+            let mut asked: Vec<String> = pending.map(|pending| pending.session.as_str().to_owned()).collect();
+            asked.sort();
+            asked
+        };
+        assert_eq!(asked(), ["ses_chat", "ses_chat_child"], "nobody attends the run, nor what works for it");
+        assert!(host.core.borrow().session.snapshot().timeline(&run).is_none(), "a run is looked up, never followed");
+        assert_eq!(host.job_error(window), None);
+
+        // Once the run has ended, whoever goes on in its session is asked like in any other.
+        world.inbox().finish(&only_run(&host), completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        rest(&host);
+        world.inbox().ask(&host, &run, "per_later");
+        rest(&host);
+        assert_eq!(asked().len(), 3);
     }
 
     // ── nobody attends a run ────────────────────────────────────────────────────────────────
@@ -1826,7 +1968,7 @@ mod tests {
             drive(&host, "the end", has_ended);
             assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
             assert_eq!(world.inbox().counts(), (1, 1, 1));
-            assert_eq!(world.engines.starts(), [EnginePurpose::Automation]);
+            assert_eq!(world.engines.starts(), [EnginePurpose::Interactive]);
         }
     }
 
@@ -1872,7 +2014,7 @@ mod tests {
             let before = (runs(&host), world.inbox().counts());
             world.engines.hold(!ready);
             run_now();
-            let key = engine.key(EnginePurpose::Automation).unwrap();
+            let key = engine.key(EnginePurpose::Interactive).unwrap();
             let deadline = Instant::now() + PATIENCE;
             while world.engines.starts().is_empty()
                 || ready && engine.registry().view(&key).unwrap().occupancy.leases == 0

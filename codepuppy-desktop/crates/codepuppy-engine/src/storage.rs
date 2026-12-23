@@ -1,4 +1,7 @@
-//! Engine storage for both purposes, derived once per data root (D3).
+//! Engine storage per purpose, derived once per data root (D3).
+//!
+//! The desktop runs the primary engine alone (U-28): conversations and automation runs keep their
+//! sessions in the interactive database, and nothing opens the one of the automation purpose.
 
 use std::io;
 use std::path::Path;
@@ -7,7 +10,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose};
 use codepuppy_contracts::layout::{EngineStoragePaths, EngineStorageRoots, ResolvedDataLayout};
 use codepuppy_storage::{EngineStorageError, EngineStorageInput, resolve_engine_storage_paths};
 
-/// Engine storage of the interactive and automation purposes; they never share a database.
+/// Engine storage of each purpose; no two share a database.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineStorageSet {
     pub interactive: EngineStoragePaths,

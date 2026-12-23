@@ -15,18 +15,21 @@ use codepuppy_models::custom_providers::{
     CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError, CustomProvidersV1,
 };
 use codepuppy_models::recovery::RecoveryPage;
+use codepuppy_models::{BYOK_ADAPTERS, keyed_byok_providers};
 use codepuppy_session::{
     Command as SessionCommand, DomainError, DraftKey, SessionService, Snapshot as SessionSnapshot, SubmissionState,
 };
 use codepuppy_storage::{CustomProviderCompat, CustomProviderRecordV1, CustomProvidersDocumentV1};
 use feature_models::{
-    CustomProviderField, CustomProviderForm, EndpointProtocol, ModelRow, Readiness, RecoveryLink, SendNotice, ViewProps,
+    ByokProviderRow, CustomProviderField, CustomProviderForm, EndpointProtocol, ModelRow, Readiness, RecoveryLink,
+    SendNotice, ViewProps,
 };
 
+/// Whether there are models to show: those of an earlier run are, before any engine said what it has.
 pub fn readiness(models: &ModelsSnapshot) -> Readiness {
     match models.engine.facts {
-        EngineModelFacts::NotReady => Readiness::Loading,
-        EngineModelFacts::Ready(_) => Readiness::Ready,
+        EngineModelFacts::NotReady if models.choices.is_empty() => Readiness::Loading,
+        EngineModelFacts::NotReady | EngineModelFacts::Ready(_) => Readiness::Ready,
     }
 }
 
@@ -165,9 +168,21 @@ pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::Pic
                     .collect()
             })
             .unwrap_or_default(),
-        // What the window typed; the shell adds it.
+        // Which of them have a key, and what the window typed; the shell adds both.
+        byok_providers: Vec::new(),
         form: None,
     }
+}
+
+/// Every built-in provider, by whether `keyed` (the engine's ids of the direct providers with a key) has
+/// it.
+pub fn byok_rows(keyed: &[ProviderId]) -> Vec<ByokProviderRow> {
+    let providers = BYOK_ADAPTERS.iter().filter_map(|adapter| ProviderId::new(adapter.id).ok());
+    let row = |provider_id: ProviderId| {
+        let engine_ids = keyed_byok_providers(&[provider_id.clone()].into(), None);
+        ByokProviderRow { configured: engine_ids.iter().any(|id| keyed.contains(id)), provider_id }
+    };
+    providers.map(row).collect()
 }
 
 /// The form that edits `entry`. Its stored key is not part of it: a blank key keeps that one.

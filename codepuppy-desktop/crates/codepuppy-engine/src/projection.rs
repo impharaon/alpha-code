@@ -348,7 +348,8 @@ fn project_locked(
     report(outcome, diagnostics)
 }
 
-/// The engine config files of one data root.
+/// The engine config files of one data root. The desktop runs the primary engine alone (U-28), so its
+/// starts read and write the interactive last-good document only, for automation runs too.
 #[derive(Clone)]
 pub struct EngineConfigFiles {
     user_config: PathBuf,

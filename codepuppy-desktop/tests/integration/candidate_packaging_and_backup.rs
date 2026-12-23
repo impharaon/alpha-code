@@ -326,6 +326,32 @@ fn hourly(world: &World, id: &str, prompt: &str) -> AutomationTask {
     }
 }
 
+/// Installs `name` into `ledger`, with all its parts.
+fn install_into(ledger: &PackagesDb, name: &str) {
+    let at = UtcTimestamp::from_epoch_millis(NOW);
+    let prepared = ledger.begin(TxOp::Install, at).unwrap();
+    let package = install(&definition(name), false, true);
+    ledger.finish(ledger.install_package_tx(&prepared, &package, at).unwrap(), at).unwrap();
+}
+
+/// The clocks reach the hour, and the operating system wakes the desktop of `world` more than once.
+/// Returns the desktop once a run of its task has ended.
+fn at_the_hour(world: &World) -> DesktopHost {
+    world.clock.advance_millis(3_600_000);
+    let host = world.start();
+    let plan = BackgroundPlan { id: String::from("automations"), revision: 1 };
+    let begun = || world.engine.prompts_of("写一份晨报") > 0;
+    assert_eq!(host.run_background_schedule(&plan, begun), BackgroundResume::Resumed);
+    let session = world.engine.session_of("写一份晨报");
+    for _ in 0..3 {
+        host.on_system_wake();
+        host.flush_background();
+    }
+    world.engine.end_turn(&session);
+    keep_going(world, &host, "the end of the run", |host| has_ended(host, 0));
+    host
+}
+
 /// AC-16: an older client runs on the same computer, with its own sign-in, its ledger open and a task
 /// that is due at the same minute. The native desktop signs in, saves, installs and runs its own task
 /// once; it never runs the other's, writes none of its files and takes none of its secrets, and the
@@ -340,11 +366,6 @@ fn an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once(
     let older_layout = resolve_data_layout(&layout_at(BuildChannel::Dev, &older)).unwrap();
     let theirs = ledger_at(&older_layout);
     theirs.recover_incomplete_transactions(at).unwrap();
-    let install_into = |ledger: &PackagesDb, name: &str| {
-        let prepared = ledger.begin(TxOp::Install, at).unwrap();
-        let package = install(&definition(name), false, true);
-        ledger.finish(ledger.install_package_tx(&prepared, &package, at).unwrap(), at).unwrap();
-    };
     install_into(&theirs, "older");
 
     let world = world_beside("g10-native", BuildChannel::Dev, &computer.path);
@@ -380,20 +401,9 @@ fn an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once(
         host.shutdown(PATIENCE);
         drop((rt, host));
 
-        // Both clocks reach the hour. The operating system wakes the native one, more than once.
-        world.clock.advance_millis(3_600_000);
-        let host = world.start();
-        let plan = BackgroundPlan { id: String::from("automations"), revision: 1 };
-        let sent = || world.engine.prompts_of("写一份晨报");
-        assert_eq!(host.run_background_schedule(&plan, || sent() > 0), BackgroundResume::Resumed);
-        let session = world.engine.session_of("写一份晨报");
-        for _ in 0..3 {
-            host.on_system_wake();
-            host.flush_background();
-        }
-        world.engine.end_turn(&session);
-        keep_going(&world, &host, "the end of the run", |host| has_ended(host, 0));
-        assert_eq!((sent(), runs_of(&host).len()), (1, 1), "its own task ran once");
+        let host = at_the_hour(&world);
+        let ran = (world.engine.prompts_of("写一份晨报"), runs_of(&host).len());
+        assert_eq!(ran, (1, 1), "its own task ran once");
         assert_eq!(world.engine.prompts_of("旧端的晨报"), 0, "the other's task is the other's");
         assert_eq!(host.account_snapshot().unwrap().account.unwrap().as_str(), "acct_native");
         host.shutdown(PATIENCE);
@@ -409,6 +419,53 @@ fn an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once(
     install_into(&theirs, "after");
     theirs.integrity_check().unwrap();
     assert_eq!(theirs.installed_packages().unwrap().len(), written.load(SeqCst) + 2);
+    world.nothing_left_this_computer();
+}
+
+/// Names the home that `scripts/native-package/verify-coexistence.ts` shares with a running older client.
+const SHARED_HOME: &str = "CODEPUPPY_COEXISTENCE_HOME";
+/// Begins each line that says what the desktop has done so far.
+const TRACE: &str = "T09-TRACE ";
+
+/// AC-16: in the home of `SHARED_HOME` the desktop starts as on a new computer, runs its due task once and
+/// goes on saving settings and installing packages, until the script ends it in the middle of that. The
+/// script looks at both clients; without one this is a home of its own and a few changes.
+#[test]
+fn a_native_desktop_goes_on_working_in_a_home_it_shares() {
+    let shared = std::env::var_os(SHARED_HOME).map(|home| PathBuf::from(home).join("Library/Application Support"));
+    let alone = TempRoot::new("g10-alone", BuildChannel::Dev);
+    let world = world_beside("g10-shared", BuildChannel::Dev, shared.as_deref().unwrap_or(&alone.path));
+    let host = world.start();
+    let mut rt = window(&host, Surface::Settings);
+    assert_eq!(host.presented(id_of(&rt)).unwrap().font_size, 14, "a first run");
+    assert_eq!(host.account_snapshot().unwrap().account, None, "nobody is signed in");
+    go(&mut rt, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_native");
+    host.upsert_automation(hourly(&world, "brief", "写一份晨报")).unwrap();
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    let host = at_the_hour(&world);
+    let ledger = ledger_at(&resolve_data_layout(&world.root.layout()).unwrap());
+    ledger.recover_incomplete_transactions(UtcTimestamp::from_epoch_millis(NOW)).unwrap();
+    let mut rt = window(&host, Surface::Settings);
+    press(&mut rt, "settings/tab-appearance");
+    // Bounded, so nothing goes on without the script.
+    for change in 1..=if shared.is_some() { 2_000 } else { 3 } {
+        let (button, size) =
+            if change % 2 == 1 { ("settings/font-size-increase", 15) } else { ("settings/font-size-decrease", 14) };
+        press(&mut rt, button);
+        assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, size);
+        install_into(&ledger, &format!("native-{change}"));
+        assert_eq!(ledger.installed_packages().unwrap().len(), change);
+        let runs = (world.engine.prompts_of("写一份晨报"), runs_of(&host).len());
+        assert_eq!(runs, (1, 1), "its own task ran once");
+        println!("{TRACE}{}", json!({ "pid": std::process::id(), "change": change, "fontSize": size, "runs": runs.1 }));
+        if shared.is_some() {
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    host.shutdown(PATIENCE);
     world.nothing_left_this_computer();
 }
 

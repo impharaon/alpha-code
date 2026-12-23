@@ -450,10 +450,12 @@ fn a_native_desktop_goes_on_working_in_a_home_it_shares() {
     ledger.recover_incomplete_transactions(UtcTimestamp::from_epoch_millis(NOW)).unwrap();
     let mut rt = window(&host, Surface::Settings);
     press(&mut rt, "settings/tab-appearance");
+    // To a size that neither client begins with.
+    (14..20).for_each(|_| press(&mut rt, "settings/font-size-increase"));
     // Bounded, so nothing goes on without the script.
     for change in 1..=if shared.is_some() { 2_000 } else { 3 } {
         let (button, size) =
-            if change % 2 == 1 { ("settings/font-size-increase", 15) } else { ("settings/font-size-decrease", 14) };
+            if change % 2 == 1 { ("settings/font-size-increase", 21) } else { ("settings/font-size-decrease", 20) };
         press(&mut rt, button);
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, size);
         install_into(&ledger, &format!("native-{change}"));

@@ -1,0 +1,225 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "checkedAt": "2026-12-23T05:52:55Z",
+  "sourceCommit": "6599a343a2350a2945d9be77afa1346d16e7a777",
+  "baseCommit": "5ecc903e408ba7a0edc600ac09477f6e543f7471",
+  "command": "cargo test --manifest-path codepuppy-desktop/Cargo.toml --locked --offline -p codepuppy-desktop --test foundation_proof_c5 -- --nocapture",
+  "environment": {
+    "platform": "macOS-arm64",
+    "macOS": "26.3.1",
+    "bun": "1.4.4",
+    "engine": "repository sources on Bun (tree-engine.ts), handshake version local",
+    "model": "loopback OpenAI-compatible stream",
+    "profile": "CompositionProfile::Production",
+    "window": "headless Rune"
+  },
+  "result": {
+    "passed": 6,
+    "failed": 0,
+    "seconds": 11.56
+  },
+  "scenarios": {
+    "a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next_start": {
+      "result": "passed",
+      "engineProcesses": 0,
+      "frameWaits": 0
+    },
+    "a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back": {
+      "result": "passed",
+      "engineStarts": 1,
+      "promptsSent": 3,
+      "modelTurns": 3,
+      "titleRequests": 1,
+      "interrupts": 1,
+      "readOnlyProbes": 2,
+      "eventStreams": 2,
+      "historyReads": 2,
+      "frameWaits": 0,
+      "childrenLeft": 0,
+      "pressMs": 4.5,
+      "firstReplyMs": 1860,
+      "endMs": 173
+    },
+    "a_turn_holds_the_engine_of_this_repository_and_its_end_lets_it_go": {
+      "result": "passed"
+    },
+    "a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_account": {
+      "result": "passed"
+    },
+    "the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_settings_allow": {
+      "result": "passed",
+      "engineStarts": 1,
+      "frameWaits": 0,
+      "memoryInRequests": [
+        {
+          "turn": 1,
+          "saved": false,
+          "memory": null
+        },
+        {
+          "turn": 2,
+          "inject": true,
+          "maxItems": 5,
+          "memory": [
+            "This project is built with Bazel",
+            "The user reads Welsh"
+          ]
+        },
+        {
+          "turn": 3,
+          "inject": true,
+          "maxItems": 1,
+          "memory": [
+            "This project is built with Bazel"
+          ]
+        },
+        {
+          "turn": 4,
+          "inject": false,
+          "maxItems": 1,
+          "memory": null
+        },
+        {
+          "turn": 5,
+          "inject": true,
+          "maxItems": 1,
+          "memory": [
+            "This project is built with Bazel"
+          ]
+        }
+      ],
+      "unconfirmedEntryInAnyRequest": false
+    },
+    "reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_settings_page": {
+      "result": "passed",
+      "engineStarts": 1,
+      "frameWaits": 0,
+      "reasoningRowShown": {
+        "off": false,
+        "on": true,
+        "offAgain": false
+      },
+      "approvals": [
+        {
+          "call": "shell",
+          "autoApprove": false,
+          "heldForTheUser": true,
+          "reply": "once"
+        },
+        {
+          "call": "shell",
+          "autoApprove": true,
+          "heldForTheUser": false,
+          "reply": "once"
+        },
+        {
+          "call": "write outside the workspace",
+          "autoApprove": true,
+          "heldForTheUser": true,
+          "reply": "reject"
+        },
+        {
+          "call": "shell under a managed policy this build does not understand",
+          "autoApprove": true,
+          "heldForTheUser": true,
+          "reply": "reject"
+        },
+        {
+          "call": "shell",
+          "autoApprove": false,
+          "heldForTheUser": true,
+          "reply": "once"
+        }
+      ],
+      "capabilityRulesFileWritten": false
+    }
+  },
+  "failsWithoutTheFix": [
+    {
+      "change": "the memory context is not connected",
+      "scenario": "the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_settings_allow",
+      "observed": "turn 2 carries no memory"
+    },
+    {
+      "change": "the auto-approve switch always reads off",
+      "scenario": "reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_settings_page",
+      "observed": "the second command waits on its card"
+    }
+  ],
+  "redThenGreen": [
+    {
+      "red": "2320a6f179",
+      "green": "afde8da813",
+      "subject": "domain verdicts in the bindings"
+    },
+    {
+      "red": "7d884534fb",
+      "green": "509a3dccd9",
+      "subject": "memory and its settings reach running engines"
+    },
+    {
+      "red": "29d7974cbe",
+      "green": "2086a4a9fa",
+      "subject": "automatic approval"
+    }
+  ],
+  "settingsConsumption": {
+    "consumed": [
+      "ui.general.followup",
+      "ui.general.showReasoningSummaries",
+      "ui.appearance.fontSize",
+      "ui.keybinds",
+      "ui.permissions.autoApprove",
+      "ui.memory.inject",
+      "ui.memory.maxItems",
+      "ui.models.newChat",
+      "endpoints.web",
+      "endpoints.platform",
+      "endpoints.cloud"
+    ],
+    "partlyConsumed": [
+      "endpoints.account"
+    ],
+    "storedOnly": [
+      "ui.general.autoSave",
+      "ui.general.releaseNotes",
+      "ui.general.showFileTree",
+      "ui.general.showNavigation",
+      "ui.general.showSearch",
+      "ui.general.showStatus",
+      "ui.general.showTerminal",
+      "ui.general.shellToolPartsExpanded",
+      "ui.general.editToolPartsExpanded",
+      "ui.general.showSessionProgressBar",
+      "ui.general.showCustomAgents",
+      "ui.general.openFilesWith",
+      "ui.general.mobileTitlebarPosition",
+      "ui.general.shouldDisplayTabsToast",
+      "ui.appearance.sans",
+      "ui.appearance.mono",
+      "ui.appearance.terminal",
+      "ui.notifications.agent",
+      "ui.notifications.permissions",
+      "ui.notifications.errors",
+      "ui.sounds.agentEnabled",
+      "ui.sounds.agent",
+      "ui.sounds.permissionsEnabled",
+      "ui.sounds.permissions",
+      "ui.sounds.errorsEnabled",
+      "ui.sounds.errors",
+      "desktop.defaultServerUrl",
+      "desktop.wslServers",
+      "desktop.pinchZoomEnabled",
+      "updater.ready",
+      "endpoints.mcp"
+    ]
+  },
+  "notProven": [
+    "the packaged sidecar.js on Node and the engine fence",
+    "OpenCode 2.6.7",
+    "Windows",
+    "computer use, egress, install, cloud dispatch and folder grants on the real engine",
+    "a managed approval ceiling: no source or format of one exists in the native desktop"
+  ]
+}

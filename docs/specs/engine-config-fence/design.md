@@ -5,7 +5,7 @@ summary: 围栏 profile 最末加一块只拒写的 CF(一张封闭清单:Code P
 kind: tech-design
 status: approved
 spec: SPEC-engine-config-fence
-spec_version: 3
+spec_version: 4
 review:
   rounds: 4           # R1 审 4875af11e2 全文;R2 审 4875af11e2..6e372bc83f 修订范围(同一 Claude Opus 审查员,只读,非作者);R3 审代码 1dd5094c58 + 设计 af6b438b0c 的 D18 范围(Codex gpt-6.3-astra xhigh 与 agy gemini-4-carbon high 并行,只读,非作者);R4 审设计 3e15e2208d 的 D21–D24 范围(同两家并行,只读,非作者)
   reviewed_sha: "3e15e2208d"
@@ -15,6 +15,10 @@ last_reviewed: 2026-12-15
 ---
 
 # DESIGN-engine-config-fence｜对话改不了决定程序、放行与凭据去向的引擎配置 技术设计
+
+> **规格 v3 → v4 差量（2026-12-23 登记）**　差量：「全部批准」改称「自动」，内核边界从引擎进程树改为受围栏执行单元。承接：[四档设计](../../design/safety-4tier-scheme-b.md) §4.6、§4.7、§4.9。实现：`4ea3f8e21b`（#1872）。旧端场景：`engine-config-fence.engine.cases.ts`。§4.1 清单、§4.6 读取规则不变。下文「被围栏的进程树」读作受围栏执行单元。本次只登记对应关系，没有重跑场景。
+>
+> **原生端**　共用边界、哪些条款仍有约束、还缺什么，见[原生执行与权限](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md)。下文 Electron 路径和行号是旧端实现证据。
 
 只写决定。文件清单、提交顺序与测试由实现方的 plan.md 写。§3、§7 已退役,编号不复用。标注:**测** = 实测(假数据、临时目录,原始输出在 `~/.cache/alpha-orch/2026-11-19/config-fence-design/`,下称 `CFD/`;实现期修订 4 的探针在 `~/.cache/alpha-orch/2026-12-15/fence-i87-i90/`,下称 `FI/`,每个目录的 `probe.sh` 与 `probe.out` 成对、sha256 见 §10 D21–D23 行);**读** = 读代码(版本见 §1);**推** = 推断,未测。
 

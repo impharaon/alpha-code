@@ -11,6 +11,7 @@ pub mod managed;
 pub mod model_stream;
 pub mod multiplexer;
 pub mod perception;
+pub mod permission_rules;
 pub mod ports;
 pub mod projection;
 pub mod registration;
@@ -49,6 +50,7 @@ pub use perception::{
     PerceptionBudgets, PerceptionError, PerceptionFiles, PerceptionInputs, PerceptionPlan, ReloadDecision,
     plan_perception,
 };
+pub use permission_rules::{PermissionRule, PermissionRules, PermissionRulesError};
 pub use ports::LiveEngineRegistrationSource;
 pub use projection::{
     ConfigDiagnostic, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause, LastGoodState,
@@ -61,7 +63,7 @@ pub use sidecar_wire::{
     send_reply,
 };
 pub use sse::{
-    ApprovalSource, EngineApproval, EngineEventStream, EngineLiveNotification, EngineSubscription, OversizedEvent,
-    SseFrame, SseParser, SubscriptionEnd,
+    ApprovalSource, AskedBy, EngineApproval, EngineEventStream, EngineLiveNotification, EngineSubscription,
+    OversizedEvent, SseFrame, SseParser, SubscriptionEnd,
 };
 pub use storage::{EngineStorageSet, prepare_engine_directory, resolve_engine_storage};

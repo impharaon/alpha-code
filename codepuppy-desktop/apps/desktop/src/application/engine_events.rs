@@ -6,13 +6,14 @@
 //! An approval goes to the desk on the host lane, after the decisions queued before it.
 
 use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
-use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
+use codepuppy_engine::{AskedBy, EngineApproval, EngineLiveNotification, EngineReadError};
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_session::ToolDisplaySnapshotV1;
 use codepuppy_session::timeline::PartContent;
 
+use super::approval_desk::EngineRequest;
 use super::*;
 
 /// Reports applied by one poll. The rest waits for the next one, so a burst never holds up a frame.
@@ -293,10 +294,12 @@ impl HostCore {
         let account = self.account.host.as_ref().and_then(|account| account.service.snapshot().account.clone());
         let policy = self.approvals.policy.clone();
         let users_own = is_the_users_to_answer(asked);
+        let said = said_by_the_engine(asked);
         let protected = Arc::clone(&self.approvals.protected);
         Some(Box::new(move |desk| {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
+            desk.bind_engine_request(&request, said);
             desk.look_up_rule(&request, account.as_ref(), &policy);
             if !users_own {
                 desk.look_up_policy(&request, account.as_ref(), &policy, &protected());
@@ -320,10 +323,11 @@ impl HostCore {
     }
 }
 
-/// The facts of an approval card and its title: the tool as its own card in the timeline names it,
-/// and everything it asks to use. A tool nothing vouches for is taken for a plugin's.
+/// The facts of an approval card and its title: the tool as the request itself names it or else as its
+/// own card in the timeline does, and everything it asks to use. A request may come before its call was
+/// reported. A tool nothing vouches for is taken for a plugin's.
 fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<(ApprovalFacts, String)> {
-    let tool = asked.source.as_ref().and_then(|source| {
+    let card = asked.source.as_ref().and_then(|source| {
         let message = session.timeline(&asked.session)?.message(&source.message)?;
         let part = format!("tool:{}", source.call);
         message.parts.iter().find(|known| known.id.as_str() == part).and_then(|part| match &part.content {
@@ -331,19 +335,24 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
             _ => None,
         })
     });
-    let canonical_tool_id = tool.map_or_else(|| unknown_tool(&asked.action), |tool| Some(tool.canonical_id.clone()))?;
-    let origin = tool.map_or(ToolOrigin::Plugin, |tool| tool.origin);
-    let title = tool.map_or(asked.action.as_str(), |tool: &ToolDisplaySnapshotV1| tool.title.as_str());
+    let named = asked.tool().or_else(|| card.map(|tool| (tool.origin, tool.canonical_id.clone())));
+    let action = match computer_use(&asked.action, named.as_ref()) {
+        Some(class) => ApprovalAction::ComputerUse { class },
+        None if installs(asked) => ApprovalAction::PackageInstall,
+        None => requested_action(asked),
+    };
+    let (origin, canonical_tool_id) = match named {
+        Some(tool) => tool,
+        None => (ToolOrigin::Plugin, unknown_tool(&asked.action)?),
+    };
+    let title = card.map_or(asked.action.as_str(), |tool: &ToolDisplaySnapshotV1| tool.title.as_str());
     let facts = ApprovalFacts {
         namespace: (origin == ToolOrigin::Mcp)
             .then(|| canonical_tool_id.as_str().split(':').nth(1).map(str::to_owned))
             .flatten(),
         canonical_tool_id,
         origin,
-        action: match computer_use(&asked.action, tool) {
-            Some(class) => ApprovalAction::ComputerUse { class },
-            None => requested_action(asked),
-        },
+        action,
         normalized_resources: asked.resources.clone(),
         binding_evidence_digest: None,
         workspace_directory: asked.directory.clone().ok(),
@@ -352,15 +361,38 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
     Some((facts, format!("{title}: {}", asked.resources.join("\n"))))
 }
 
+/// What the rules of the user are looked up for. Those for a tool by its identity are written for the
+/// resource `*` (`rulesetIdentityEffect` of `packages/ext/src/policy/gate.ts`).
+fn said_by_the_engine(asked: &EngineApproval) -> EngineRequest {
+    let whole_tool = asked.tool().map(|_| String::from("*"));
+    EngineRequest {
+        action: asked.action.clone(),
+        resources: asked.resources.iter().cloned().chain(whole_tool).collect(),
+        by_rule: asked.asked_by() == Some(AskedBy::Rule),
+    }
+}
+
+/// Whether `asked` puts software on this computer, whether or not the engine could name it.
+fn installs(asked: &EngineApproval) -> bool {
+    asked.asked_by() == Some(AskedBy::Install)
+        || asked.metadata.get("policy").is_some_and(|policy| policy.get("install").is_some())
+}
+
 /// Whether `asked` opens a folder outside the workspace or installs code that runs on this computer.
 /// No setting answers that for the user (`autoApprovable` in
-/// `packages/ui-mac/src/renderer/codepuppy-ui/permission-auto-approve.ts`).
+/// `packages/ui-mac/src/renderer/codepuppy-ui/permission-auto-approve.ts`), nor what is asked for a
+/// reason this build does not know.
 fn is_the_users_to_answer(asked: &EngineApproval) -> bool {
-    let installs = asked.metadata.get("policy").is_some_and(|policy| policy.get("install").is_some());
+    const HUB: &str = "codepuppy_hub_";
+    let of_the_hub = asked
+        .tool()
+        .is_some_and(|(_, tool)| tool.as_str().rsplit(':').next().is_some_and(|name| name.starts_with(HUB)));
     asked.action == EXTERNAL_DIRECTORY_ACTION
-        || asked.action.starts_with("codepuppy_hub_")
+        || asked.action.starts_with(HUB)
+        || of_the_hub
         || asked.metadata.get("directoryAccess").is_some()
-        || installs
+        || installs(asked)
+        || asked.asked_by() == Some(AskedBy::Unknown)
 }
 
 /// The id of a tool only its permission action is known of.
@@ -373,23 +405,25 @@ fn unknown_tool(action: &str) -> Option<CanonicalToolId> {
 const COMPUTER_USE: &str = "codepuppy-computer-use";
 
 /// What a request does with the computer; `None` when it is no request of the computer-use driver.
-/// The engine names the driver's tools `codepuppy-computer-use_<tool>`; `cua_<tool>` is the same tool
-/// under the driver's own name, and `computer` and `computer_use` do whatever they are told. A call
-/// that is known to be another server's stays that server's, whatever its tool is called: what the
-/// user allows the driver is not for it.
-fn computer_use(action: &str, tool: Option<&ToolDisplaySnapshotV1>) -> Option<ComputerUseClass> {
-    let named = tool.filter(|tool| tool.origin == ToolOrigin::Mcp).map(|tool| {
-        let id = tool.canonical_id.as_str().strip_prefix("mcp:")?;
-        id.strip_prefix(COMPUTER_USE)?.strip_prefix(':')
-    });
-    let name = match named {
-        Some(own) => own?,
-        None if matches!(action, "computer" | "computer_use") => return Some(ComputerUseClass::Act),
-        None => action
-            .strip_prefix("cua_")
-            .or_else(|| action.strip_prefix(COMPUTER_USE).and_then(|rest| rest.strip_prefix('_')))?,
+/// The gate asks for the driver's tools by their identity, the engine names them
+/// `codepuppy-computer-use_<tool>`; `cua_<tool>` is the same tool under the driver's own name, and
+/// `computer` and `computer_use` do whatever they are told. A call that is known to be another server's
+/// stays that server's, whatever its tool is called: what the user allows the driver is not for it.
+fn computer_use(action: &str, tool: Option<&(ToolOrigin, CanonicalToolId)>) -> Option<ComputerUseClass> {
+    let of_the_driver = |id: &str| -> Option<ComputerUseClass> {
+        id.strip_prefix("mcp:")?.strip_prefix(COMPUTER_USE)?.strip_prefix(':').map(computer_use_class)
     };
-    Some(computer_use_class(name))
+    if let Some(class) = of_the_driver(action) {
+        return Some(class);
+    }
+    if let Some((ToolOrigin::Mcp, id)) = tool {
+        return of_the_driver(id.as_str());
+    }
+    if matches!(action, "computer" | "computer_use") {
+        return Some(ComputerUseClass::Act);
+    }
+    let own = action.strip_prefix(COMPUTER_USE).and_then(|rest| rest.strip_prefix('_'));
+    action.strip_prefix("cua_").or(own).map(computer_use_class)
 }
 
 /// The class of a tool of the driver (`COMPUTER_USE_TOOLS` of `computer-use-service.ts`). One this

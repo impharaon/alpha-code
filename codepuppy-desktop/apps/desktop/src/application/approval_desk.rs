@@ -86,6 +86,15 @@ pub struct ApprovalOrigin {
     pub directory: CanonicalDirectory,
 }
 
+/// What the engine said it asks for, in the terms the permission rules of the user are written in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineRequest {
+    pub action: String,
+    pub resources: Vec<String>,
+    /// It asks because a rule says so.
+    pub by_rule: bool,
+}
+
 /// One approval request the engine asked for, with the facts the card shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingApproval {
@@ -99,6 +108,8 @@ pub struct PendingApproval {
     /// The workspace the request came from; `None` when nothing names a single one.
     pub origin: Option<ApprovalOrigin>,
     pub asker: ApprovalAsker,
+    /// `None` when the engine did not ask, or not in these terms.
+    pub engine: Option<EngineRequest>,
     /// The user allowed this very call for good, in the project it came from.
     pub remembered: bool,
     /// The call runs without a card while the user has permissions approved automatically.
@@ -373,6 +384,7 @@ impl ApprovalDesk {
             fence,
             origin: None,
             asker: ApprovalAsker::Engine,
+            engine: None,
             remembered: false,
             passes_unasked: false,
         });
@@ -424,6 +436,7 @@ impl ApprovalDesk {
                     fence: fence.clone(),
                     origin: None,
                     asker: ApprovalAsker::Egress,
+                    engine: None,
                     remembered: false,
                     passes_unasked: false,
                 });
@@ -462,6 +475,13 @@ impl ApprovalDesk {
     pub fn bind_origin(&mut self, request: &ApprovalRequestId, origin: Option<ApprovalOrigin>) {
         if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
             pending.origin = origin;
+        }
+    }
+
+    /// Records what the engine said of the pending `request`.
+    pub fn bind_engine_request(&mut self, request: &ApprovalRequestId, said: EngineRequest) {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
+            pending.engine = Some(said);
         }
     }
 
@@ -660,7 +680,8 @@ impl ApprovalDesk {
 pub(super) const CLOUD_DISPATCH: &str = "plugin:codepuppy-cloud:cloud_dispatch";
 
 /// Whether the call of `pending` needs no card once permissions are approved automatically: it asks
-/// for nothing that is the user's own to give, and the permissions domain lets it through.
+/// for nothing that is the user's own to give, and the permissions domain lets it through. A request
+/// the engine said nothing about is the user's.
 fn passes_without_card(
     pending: &PendingApproval,
     account: Option<&AccountId>,
@@ -682,14 +703,13 @@ fn passes_without_card(
     let own = pending.asker == ApprovalAsker::Engine
         && facts.target_identity.is_none()
         && facts.canonical_tool_id.as_str() != CLOUD_DISPATCH;
-    if !(ordinary && own) {
-        return false;
-    }
+    let Some(asked) = pending.engine.as_ref().filter(|_| ordinary && own) else { return false };
     let project = pending.origin.as_ref().and_then(|origin| {
         let workspace_key = origin.workspace.as_str().to_owned();
         partition_of(&ApprovalScope::Project { project_id: origin.project.clone(), workspace_key }, account)
     });
-    passes_unasked(policy, project.as_ref(), partition_of(&ApprovalScope::User, account).as_ref(), facts)
+    let user = partition_of(&ApprovalScope::User, account);
+    passes_unasked(policy, project.as_ref(), user.as_ref(), facts, asked)
 }
 
 /// Whether everything the call writes lies in the workspace it runs in. A path that leads out of it, or

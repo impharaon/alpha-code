@@ -4,7 +4,7 @@
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_ui::{ApprovalEscapeOutcome, handle_approval_escape};
 
-use super::approval_desk::{ApprovalAsker, ComputerUse, EgressDesk};
+use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse, EgressDesk};
 use super::*;
 
 impl HostCore {
@@ -66,8 +66,9 @@ impl HostCore {
     }
 
     /// Shows the connections the egress proxy holds now in every chat on screen, takes back the cards
-    /// of those that no longer wait, and answers what the user allowed for longer already. While
-    /// a decision is on its way the desk is its own: the next poll looks again.
+    /// of those that no longer wait, and answers what the user allowed for longer already or has
+    /// approved automatically. While a decision is on its way the desk is its own: the next poll looks
+    /// again.
     fn follow_desk(&mut self) {
         if self.tasks.pending() > 0 {
             return;
@@ -75,9 +76,10 @@ impl HostCore {
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref());
         let shown: BTreeSet<SessionId> = chats.filter_map(|chat| chat.session.clone()).collect();
         let (fence, clock) = (self.fence(), Arc::clone(&self.clock));
+        let auto_approve = auto_approves(&self.settings);
         let (changed, answered) = {
             let mut desk = self.desk();
-            (desk.follow_held(&shown, &fence, clock.as_ref()), desk.answered_before(clock.as_ref()))
+            (desk.follow_held(&shown, &fence, clock.as_ref()), desk.answered_before(auto_approve, clock.as_ref()))
         };
         if changed {
             self.publish_approvals();
@@ -168,12 +170,12 @@ impl HostCore {
     /// consent for the project (ADR-021#data).
     fn dispatched_project(&self, target: &PresentedApproval) -> Option<ProjectId> {
         let asked = self.approvals.view.pending.iter().find(|pending| pending.request == target.request)?;
-        let dispatches = asked.facts.canonical_tool_id.as_str() == "plugin:codepuppy-cloud:cloud_dispatch";
+        let dispatches = asked.facts.canonical_tool_id.as_str() == CLOUD_DISPATCH;
         target.origin.as_ref().filter(|_| dispatches).map(|origin| origin.project.clone())
     }
 
     /// Queues the decision `choice` about `target` on the background lane.
-    fn submit_decision(
+    pub(super) fn submit_decision(
         &mut self,
         window: Option<WindowId>,
         target: PresentedApproval,
@@ -187,10 +189,16 @@ impl HostCore {
         let (clock, ids) = (Arc::clone(&self.clock), Arc::clone(&self.ids));
         let request = target.request.clone();
         let (cloud, epoch) = (Arc::clone(&self.cloud), target.fence.account_epoch);
-        let agreed = self.dispatched_project(&target).filter(|_| choice != ApprovalChoice::Deny);
+        let agrees = !matches!(choice, ApprovalChoice::Deny | ApprovalChoice::UnderAutoApproval);
+        let agreed = self.dispatched_project(&target).filter(|_| agrees);
+        let settings = Arc::clone(&self.settings);
         self.submit_job(window, HostJob::Approval, move || {
             let protected = protected();
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
+            if choice == ApprovalChoice::UnderAutoApproval && !auto_approves(&settings) {
+                // Turned off on the way here: the card is back, as if nothing had been about to answer it.
+                return HostOutcome::Approval { result: Ok(None), view: Box::new(ApprovalsView::of(&desk)) };
+            }
             let directory = LocalDirectoryApprovals { stores: &policy, account: account.clone() };
             let context = DecisionContext { account };
             let stores = DecisionStores {
@@ -276,6 +284,12 @@ impl HostCore {
         }
         Ok((origin.project.clone(), origin.workspace.clone()))
     }
+}
+
+/// Whether the user has permissions approved automatically, as saved. Settings that cannot be read
+/// approve nothing.
+fn auto_approves(settings: &DesktopSettings) -> bool {
+    settings.shared_snapshot().ui.as_ref().is_some_and(|ui| ui.value.permissions.auto_approve)
 }
 
 impl DesktopHost {

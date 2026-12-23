@@ -28,7 +28,8 @@ use codepuppy_permissions::directory_fence::{
 };
 use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_permissions::rules::{
-    AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, WorkspacePartition,
+    AccountPartition, CapabilityRule, CapabilityRulesDocument, ExecutionContext, GovernanceMaterialized, LayerView,
+    PolicyInputs, PolicyPartition, PolicyVerdict, TierMode, WorkspacePartition, evaluate,
 };
 use codepuppy_platform::{
     FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
@@ -162,6 +163,59 @@ pub fn partition_of(scope: &ApprovalScope, account: Option<&AccountId>) -> Optio
 pub fn is_remembered(stores: &PolicyJsonStores, partition: &PolicyPartition, facts: &ApprovalFacts) -> bool {
     let Ok(RawReadOutcome::Bytes(bytes)) = stores.read(PolicyDocument::CapabilityRules) else { return false };
     CapabilityRulesDocument::decode(&bytes).is_ok_and(|document| document.remembers(partition, facts))
+}
+
+/// Whether the permissions domain lets the call `facts` state run without a card once the user has
+/// permissions approved automatically, under what is saved now for its `project` and for the `user`.
+/// A refusal, an ask rule and a document this build cannot read leave the call to the user.
+pub fn passes_unasked(
+    stores: &PolicyJsonStores,
+    project: Option<&PolicyPartition>,
+    user: Option<&PolicyPartition>,
+    facts: &ApprovalFacts,
+) -> bool {
+    let document = match stores.read(PolicyDocument::CapabilityRules) {
+        Ok(RawReadOutcome::Missing) => Some(CapabilityRulesDocument::default()),
+        Ok(RawReadOutcome::Bytes(bytes)) => CapabilityRulesDocument::decode(&bytes).ok(),
+        Err(_) => None,
+    };
+    let rules_of = |partition: Option<&PolicyPartition>| {
+        partition.zip(document.as_ref()).map(|(partition, document)| document.rules_for(partition))
+    };
+    let (project, user) = (rules_of(project).unwrap_or_default(), rules_of(user).unwrap_or_default());
+    let layer = |rules| if document.is_some() { LayerView::Rules(rules) } else { LayerView::Quarantined };
+    let inputs = PolicyInputs {
+        governance: &governance(stores),
+        session: &[],
+        project: layer(&project),
+        user: layer(&user),
+        tier: TierMode::AutoApprove,
+        context: ExecutionContext::Interactive,
+    };
+    matches!(evaluate(facts, &inputs).verdict, PolicyVerdict::Allow(_))
+}
+
+/// The managed layer of this data root. The document that exists today only hides, disables and
+/// rewrites built-in agents, skills and commands, which the engine itself carries out
+/// (`projectBuiltinPolicy` in `packages/ui-mac/src/main/codepuppy-builtin-policy.ts`): it sets no
+/// ceiling for approvals. One that says anything else is not understood, so it refuses.
+fn governance(stores: &PolicyJsonStores) -> GovernanceMaterialized {
+    let bytes = match stores.read(PolicyDocument::GovernanceMaterialized) {
+        Ok(RawReadOutcome::Missing) => return GovernanceMaterialized::Unmanaged,
+        Ok(RawReadOutcome::Bytes(bytes)) => bytes,
+        Err(_) => return GovernanceMaterialized::Unreadable,
+    };
+    let only = |value: &serde_json::Value, known: &[&str]| {
+        value.as_object().is_some_and(|record| record.keys().all(|key| known.contains(&key.as_str())))
+    };
+    let understood = serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
+        only(&value, &["keys", "document"])
+            && value.get("document").is_some_and(|document| {
+                only(document, &["agent", "command", "permission"])
+                    && document.get("permission").is_none_or(|permission| only(permission, &["skill"]))
+            })
+    });
+    if understood { GovernanceMaterialized::Unmanaged } else { GovernanceMaterialized::Unreadable }
 }
 
 /// Saves `rules` in `partition` of the V1 capability rules document, in the bytes V1 writes. A

@@ -10,8 +10,8 @@
 //! - [`envelope`]: the last check of a dispatched task before it leaves the machine (ADR-021#data).
 //! - [`native_call`]: a model's tool call as the request document the cloud takes.
 //! - [`activity`]: what the cloud reports about a job, and how a run is shown.
-//! - [`video_archive`]: video job recovery, the chat archive cursor, moderation keywords and
-//!   the wallet session ticket.
+//! - [`video_archive`]: video job recovery and the video questions of engines, the chat archive
+//!   cursor, moderation keywords and the wallet session ticket.
 //!
 //! The domain performs no I/O: the transport, the cloud state files, the clock, identifiers
 //! and the current account epoch are ports the composition root supplies. URLs and file paths
@@ -42,9 +42,10 @@ pub use tools::{
 };
 pub use video_archive::{
     ArchiveResponseClass, ArchiveTurnOutcome, ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn,
-    ContentBlockSource, KeywordHit, LedgerAmount, LedgerCursor, LedgerPage, LedgerTransaction, ModerationKeyword,
-    ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh, ModerationVerdict, SourceRange, VideoAnswer,
-    VideoCloudRecovery, VideoPlan, VideoSource, VideoTranscript, WalletSessionGrant, WalletTicketExchange,
+    ContentBlockSource, CutClip, EndedVideo, KeywordHit, LedgerAmount, LedgerCursor, LedgerPage, LedgerTransaction,
+    ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh, ModerationVerdict,
+    SourceRange, VideoAction, VideoAnswer, VideoAsk, VideoCloudRecovery, VideoFailure, VideoPlan, VideoSource,
+    VideoStanding, VideoState, VideoTranscript, WalletSessionGrant, WalletTicketExchange,
 };
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, RequestId};

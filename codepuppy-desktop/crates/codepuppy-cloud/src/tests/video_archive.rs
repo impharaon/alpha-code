@@ -198,6 +198,7 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
             body_digest: Sha256Digest::hash_bytes(br#"{"question":"q"}"#),
             state: PendingState::PreCommitted,
             video: Some(clip()),
+            asked_by: Vec::new(),
         }],
         ..PendingRunsDocument::default()
     };
@@ -634,4 +635,57 @@ fn a_turn_is_archived_once_and_a_late_or_lost_answer_does_not_move_the_cursor() 
     assert_eq!(archive(later), Ok(ArchiveTurnOutcome::NotDue));
     assert_eq!(h.transport.send_count(), 3);
     assert_eq!(h.transport.sent(2).auth(), CloudAuthMode::ArchiveAccess);
+}
+
+/// A question about the clip, whose bytes are `clip.mp4`, that the user agreed to.
+fn agreed() -> (CloudToolCall, UploadConsentLedger) {
+    let mut call = video_call(clip());
+    call.uploads[0].byte_size = 8;
+    let mut consents = UploadConsentLedger::new();
+    consents.grant(epoch(1), clip().digest);
+    (call, consents)
+}
+
+#[test]
+fn a_finished_answer_is_read_again_after_a_restart_and_not_paid_for_again() {
+    use crate::jobs::CloudFailure;
+    use crate::video_archive::VideoAnswer;
+    let h = Harness::new(1);
+    let (limits, (call, consents)) = (CheckedLimits::locked().unwrap(), agreed());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let paid = || h.transport.sent_on(CloudRoute::VideoUnderstand);
+    let started = || CloudJobService::load(h.storage.as_ref()).unwrap();
+    let ask = |jobs: &CloudJobService| jobs.ask_video(&call, b"clip.mp4", &planner, &h.ctx());
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
+    ask(&started()).unwrap();
+    let jobs = started();
+    jobs.record_status(&video_status("completed", VIDEO_JOB_RESULT), &h.ctx()).unwrap();
+    assert!(jobs.runs().is_empty());
+
+    // Nothing is sent anew while it is not known whether the cloud still has the answer.
+    h.transport.answer(ambiguous_timeout());
+    assert_eq!(ask(&started()), Err(DomainError::Unreachable));
+    h.transport.answer(Ok(CloudAnswer::Body(video_status("completed", VIDEO_JOB_RESULT))));
+    let answered = ask(&started()).unwrap();
+    assert!(matches!(&answered, VideoAnswer::Transcript(said) if said.text == "仅用于平台 wire 序列化校验"));
+    assert_eq!(paid(), 1);
+
+    // An answer the cloud has not kept is asked for anew.
+    h.transport.answer(Err(codepuppy_contracts::primitives::MutationFailure::definite(CloudFailure::NotFound)));
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_again") }));
+    assert_eq!(ask(&started()), Ok(VideoAnswer::Running { job: job("job_again") }));
+    assert_eq!(paid(), 2);
+}
+
+#[test]
+fn one_question_is_sent_once_however_many_callers_ask_it() {
+    let h = Harness::new(1);
+    let (limits, (call, consents)) = (CheckedLimits::locked().unwrap(), agreed());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
+    jobs.dispatch(&call, &planner, &h.ctx()).unwrap();
+    // As a second caller would that looked before the first one was on record.
+    assert_eq!(jobs.dispatch(&call, &planner, &h.ctx()), Err(DomainError::InvalidState));
+    assert_eq!((h.transport.send_count(), jobs.runs().len()), (1, 1));
 }

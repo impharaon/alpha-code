@@ -8,6 +8,7 @@ mod jobs;
 mod limits;
 mod tools;
 mod video_archive;
+mod video_request;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -134,6 +135,11 @@ impl ScriptedTransport {
 
     pub fn send_count(&self) -> usize {
         self.sends.lock().unwrap().len()
+    }
+
+    /// How many requests went out on `route`.
+    pub fn sent_on(&self, route: crate::CloudRoute) -> usize {
+        self.sends.lock().unwrap().iter().filter(|sent| sent.route() == route).count()
     }
 
     pub fn sent(&self, index: usize) -> DirectCloudHttpRequest {

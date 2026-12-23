@@ -19,7 +19,9 @@ use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
 use feature_customization::{ItemRef, OptionKind, OptionRow, OptionValue, SkillRef, option_field};
 
-use super::extensions_host::{AskedSkill, ConnectorRuntime, CustomizationServices, InstallStep, ShownFile, Verdict};
+use super::extensions_host::{
+    AskedSkill, ConnectorRuntime, ConnectorTurn, CustomizationServices, InstallStep, ShownFile, Verdict,
+};
 use super::local_import::read_import;
 use super::*;
 use crate::windows::PageTextField;
@@ -119,6 +121,7 @@ impl HostCore {
             return settled;
         }
         self.extensions.swept = Some(now);
+        self.tell_left_connectors();
         self.tell_opened_files();
         self.reclaim_idle_connectors() | settled
     }
@@ -181,6 +184,17 @@ impl HostCore {
         }
     }
 
+    /// Has the engine told with the next turn of the connectors it did not follow everywhere the last time: one
+    /// that could not be ended still has its tools.
+    fn tell_left_connectors(&mut self) {
+        let host = Arc::clone(&self.extensions.host);
+        if let Ok(mut held) = host.try_lock()
+            && held.turned_again()
+        {
+            self.extensions.view.turned = held.view().turned;
+        }
+    }
+
     /// Settles what is under way in the connectors whose package the user switched off or removed, or
     /// whose code broke: a request of theirs that waits for the user is denied, and the engine ends the
     /// rest. It can grant nothing (`package-disable-pending-mcp-requests`).
@@ -189,30 +203,37 @@ impl HostCore {
         if self.extensions.view.turned.is_empty() || self.tasks.pending() > 0 {
             return false;
         }
+        let host = Arc::clone(&self.extensions.host);
+        let Ok(held) = host.try_lock() else { return true };
         let off: Vec<_> = self.extensions.view.turned.iter().filter(|turn| !turn.is_on).collect();
         let of_one = |asked: &&PendingApproval| {
-            asked.facts.origin == ToolOrigin::Mcp
-                && off.iter().any(|turn| asked.facts.namespace.as_ref() == Some(&turn.name))
+            let folder = asked.facts.workspace_directory.as_ref();
+            let folder = folder.or(asked.origin.as_ref().map(|origin| &origin.directory));
+            let is_named = |turn: &&&ConnectorTurn| asked.facts.namespace.as_ref() == Some(&turn.name);
+            asked.facts.origin == ToolOrigin::Mcp && off.iter().filter(is_named).any(|turn| held.waits_in(turn, folder))
         };
         // A denial releases its whole chat in the engine, so a chat gets one.
         let mut chats = BTreeSet::new();
         let asked = self.approvals.view.pending.iter().filter(of_one);
         let denied: Vec<_> =
             asked.filter(|asked| chats.insert(asked.session.clone())).map(PendingApproval::presented).collect();
+        drop(held);
         for request in denied {
             if self.submit_decision(None, request, ApprovalChoice::Deny).is_err() {
                 // The lane takes the rest later.
                 return true;
             }
         }
-        let host = Arc::clone(&self.extensions.host);
         let Ok(mut held) = host.try_lock() else { return true };
-        let told = held.turned().is_none_or(|tell| {
+        let told = held.turned().is_none_or(|(turned, tell)| {
+            let host = Arc::clone(&self.extensions.host);
             let work = move || -> HostApply {
-                tell();
+                let left = tell();
+                host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
                 Box::new(|_, _, _| None)
             };
-            self.submit_lane_work(None, LaneName::Engine, work).is_ok()
+            let abort = move |core: &mut HostCore, _: &ReceiptTag| core.extensions_host().tell_again(turned);
+            self.submit_lane_work_or(None, LaneName::Engine, abort, work).is_ok()
         });
         if told {
             held.told_turned();
@@ -840,7 +861,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use codepuppy_contracts::entities::{CanonicalToolId, HostCodeAttemptId};
+    use codepuppy_contracts::entities::{CanonicalToolId, HostCodeAttemptId, ProjectId};
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
     use codepuppy_contracts::ports::ManualClock;
     use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
@@ -856,6 +877,7 @@ mod tests {
     use codepuppy_extensions::connection::{
         AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
     };
+    use codepuppy_extensions::conversion::local::{LocalFile, convert};
     use codepuppy_extensions::conversion::verify_files;
     use codepuppy_extensions::definition::PackageDefinition;
     use codepuppy_extensions::encoding::{decode_base64, format_iso_utc};
@@ -875,7 +897,7 @@ mod tests {
 
     use super::*;
     use crate::application::extensions_host::{
-        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, ConnectorTurn,
+        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, applies,
     };
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
@@ -1162,6 +1184,10 @@ mod tests {
         turned: Mutex<Vec<(String, bool)>>,
         /// The connectors that were on when it was told last, each with the credentials it is given.
         on: Mutex<Vec<(String, Vec<String>)>>,
+        /// Those it is told to end go on running.
+        keeps: std::sync::atomic::AtomicBool,
+        /// The folders where the user has a connector of their own under every name.
+        own: Mutex<Vec<CanonicalDirectory>>,
     }
 
     struct Instance(Arc<AtomicUsize>);
@@ -1177,6 +1203,16 @@ mod tests {
         }
     }
 
+    impl Launcher {
+        fn told(&self, on: &[ConnectorLaunch]) {
+            let name = |launch: &ConnectorLaunch| launch.entry().unwrap().host_name.clone().unwrap();
+            let given = |launch: &ConnectorLaunch| {
+                launch.credentials.values().map(|value| value.expose_secret().clone()).collect()
+            };
+            *self.on.lock().unwrap() = on.iter().map(|launch| (name(launch), given(launch))).collect();
+        }
+    }
+
     impl ConnectorLauncher for Launcher {
         fn launch(&self, _: &ConnectorLaunch, _: &StartContext) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
             self.started.fetch_add(1, Ordering::SeqCst);
@@ -1185,13 +1221,19 @@ mod tests {
             Ok(Arc::new(Instance(Arc::clone(&self.stopped))))
         }
 
-        fn follow(&self, turned: &[ConnectorTurn], on: &[ConnectorLaunch]) {
-            let name = |launch: &ConnectorLaunch| launch.entry().unwrap().host_name.clone().unwrap();
-            let given = |launch: &ConnectorLaunch| {
-                launch.credentials.values().map(|value| value.expose_secret().clone()).collect()
-            };
-            *self.on.lock().unwrap() = on.iter().map(|launch| (name(launch), given(launch))).collect();
+        fn follow(&self, turned: &[ConnectorTurn], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
+            self.told(on);
             self.turned.lock().unwrap().extend(turned.iter().map(|turn| (turn.name.clone(), turn.is_on)));
+            let left = turned.iter().filter(|turn| !turn.is_on && self.keeps.load(Ordering::SeqCst));
+            left.cloned().collect()
+        }
+
+        fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
+            applies(turn.project.as_ref(), folder) && !self.own.lock().unwrap().contains(folder)
+        }
+
+        fn opened(&self, _: &[CanonicalDirectory], on: &[ConnectorLaunch]) {
+            self.told(on);
         }
     }
 
@@ -1544,6 +1586,11 @@ mod tests {
 
     /// A call of `tool`, a connector's, that waits for the user in `session`.
     fn waits(host: &DesktopHost, request: &str, session: &str, tool: &str) {
+        waits_in(host, request, session, tool, None);
+    }
+
+    /// [`waits`] in a chat of `folder`.
+    fn waits_in(host: &DesktopHost, request: &str, session: &str, tool: &str, folder: Option<&CanonicalDirectory>) {
         let facts = ApprovalFacts {
             canonical_tool_id: CanonicalToolId::new(format!("mcp:{tool}")).unwrap(),
             origin: ToolOrigin::Mcp,
@@ -1551,7 +1598,7 @@ mod tests {
             action: ApprovalAction::Tool,
             normalized_resources: Vec::new(),
             binding_evidence_digest: None,
-            workspace_directory: None,
+            workspace_directory: folder.cloned(),
             target_identity: None,
         };
         let request = ApprovalRequestId::new(request).unwrap();
@@ -1617,10 +1664,12 @@ mod tests {
         press(&mut rt, "customization/consent-allow");
         assert_eq!(error(&rt), None);
         let turn = || {
-            host.poll_background();
-            host.flush_background();
+            look(&host);
             std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
         };
+        assert_eq!(turn(), [], "it waits for a sign-in");
+        press(&mut rt, "customization/installed-item");
+        press(&mut rt, "customization/detail-authorize");
         assert_eq!(turn(), [(String::from("supabase"), true)]);
 
         waits(&host, "apr_1", "ses_1", "supabase:list_tables");
@@ -1639,6 +1688,198 @@ mod tests {
         assert_eq!(turn(), [(String::from("supabase"), false)]);
         assert_eq!((host.pending_approvals().len(), turn()), (0, Vec::new()));
         assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_1"]);
+    }
+
+    /// The connector `notes` of a file of another tool: a process that is given a key.
+    fn notes_plugin() -> ConvertedPlugin {
+        let servers =
+            json!({ "mcpServers": { "notes": { "command": "notes", "env": { "NOTES_TOKEN": "FAKE-old" } } } });
+        convert("/home/me/notes.json", LocalFile::Servers(servers)).unwrap()
+    }
+
+    /// Imports [`notes_plugin`] into the project at `path`, enters its key and, when `trusted`, trusts the project.
+    fn notes_in(rt: &Runtime<WindowShell>, name: &str, path: &CanonicalDirectory, trusted: bool) -> PackageKey {
+        let window = rt.state.window();
+        let project = ProjectId::new(name).unwrap();
+        let scope = LedgerScope::Project { project: project.clone(), path: path.clone() };
+        host(rt).core.borrow_mut().extensions_inline(|host, clock| {
+            let (now, plugin) = (clock.now_utc(), notes_plugin());
+            let key = PackageKey {
+                id: PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap(),
+                scope: scope.install_scope(),
+            };
+            let need = format!("secret:{}", plugin.definition["secrets"][0]["id"].as_str().unwrap());
+            host.request_import(window, &BTreeSet::from([window]), plugin, scope).unwrap();
+            let digest = host.view().consents[&window].definition.digest;
+            let InstallStep::Ready(files) = host.allow_consent(window, &digest).unwrap() else { panic!("it is here") };
+            host.install_files(*files, now).unwrap();
+            let typed = BTreeMap::from([(need, Redacted::new(format!("FAKE-{name}")))]);
+            host.save_options(&key, &typed, now).unwrap();
+            if trusted {
+                host.grant_project_trust(project, path.clone(), now).unwrap();
+            }
+            key
+        })
+    }
+
+    /// Lets the host look at its connectors and tell whoever runs them.
+    fn look(host: &DesktopHost) {
+        host.poll_background();
+        host.flush_background();
+    }
+
+    /// ADR-049#project-trust: a process of a package of a project is started for nobody before the user trusts
+    /// that project, however it was installed and whoever asks for it.
+    #[test]
+    fn a_connector_of_a_project_is_started_only_once_the_user_trusts_the_project() {
+        let desk = Desk::new("untrusted");
+        let mut offer = Offer::connector(true);
+        // Its process alone, which waits for no sign-in.
+        offer.definition["entries"].as_array_mut().unwrap().remove(0);
+        let id = offer.definition["id"].as_str().unwrap().to_owned();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "customization/refresh");
+        let asking = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-project"));
+        press(&mut rt, "customization/request-confirm");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+        let host = host(&rt);
+        let (project_id, _, directory) = host.core.borrow().chat_project(rt.state.window()).unwrap();
+        let key = PackageKey { scope: InstallScope::Project { project_id }, ..offer.key() };
+        assert_eq!(state(&rt, &key), Some(PackageRuntimeState::NeedsConsent));
+
+        // The engine opens the folder of the project.
+        let opens = || {
+            host.core.borrow_mut().server.news.folders_opened.insert(directory.clone());
+            look(&host);
+            let turned = std::mem::take(&mut *desk.launcher.turned.lock().unwrap());
+            (turned, std::mem::take(&mut *desk.launcher.on.lock().unwrap()))
+        };
+        assert_eq!(opens(), (Vec::new(), Vec::new()));
+        press(&mut rt, "customization/installed-item");
+        press(&mut rt, "customization/detail-test");
+        assert_eq!(desk.launcher.started.load(Ordering::SeqCst), 0, "nor to see whether it answers");
+
+        press(&mut rt, "customization/project-trust-allow");
+        let name = || String::from("codepuppy-video");
+        assert_eq!(opens(), (vec![(name(), true)], vec![(name(), Vec::new())]));
+        press(&mut rt, "customization/detail-test");
+        assert_eq!(desk.launcher.started.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_credentials_of_a_package_are_handed_out_only_once_it_may_run() {
+        let desk = Desk::new("untrusted-key");
+        let rt = desk.start();
+        let host = host(&rt);
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
+        let key = notes_in(&rt, "a", &folder, false);
+        let held = || {
+            let held = host.core.borrow().extensions_host().package_credentials().held();
+            held.into_iter().map(|held| held.value.expose_secret().clone()).collect::<Vec<_>>()
+        };
+        assert_eq!((state(&rt, &key), held()), (Some(PackageRuntimeState::NeedsConsent), Vec::new()));
+        let InstallScope::Project { project_id } = key.scope.clone() else { panic!("a project's") };
+        host.core.borrow_mut().extensions_inline(|host, clock| {
+            host.grant_project_trust(project_id, folder, clock.now_utc()).unwrap();
+        });
+        assert_eq!((state(&rt, &key), held()), (Some(PackageRuntimeState::PendingReload), vec!["FAKE-a".to_owned()]));
+    }
+
+    /// Two projects each have the connector `notes`: what one of them does with it is not the other's.
+    #[test]
+    fn a_connector_that_goes_off_in_one_project_goes_on_in_another() {
+        let desk = Desk::new("two-projects");
+        let rt = desk.start();
+        let host = host(&rt);
+        let [a, b] = ["a", "b"].map(|name| CanonicalDirectory::new(format!("/tmp/cp-hub-{name}")).unwrap());
+        let of_a = notes_in(&rt, "a", &a, true);
+        notes_in(&rt, "b", &b, true);
+        let turn = || {
+            look(&host);
+            std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
+        };
+        let notes = |is_on| (String::from("notes"), is_on);
+        assert_eq!(turn(), [notes(true), notes(true)]);
+        for folder in [&a, &b] {
+            drop(host.open_window_in(folder.clone()));
+        }
+
+        waits_in(&host, "apr_a", "ses_a", "notes:find", Some(&a));
+        waits_in(&host, "apr_b", "ses_b", "notes:find", Some(&b));
+        let item = ItemRef { id: of_a.id, scope: of_a.scope };
+        let off = CustomizationAction::ToggleEnabled { item, enabled: false };
+        host.customization_action(rt.state.window(), off).unwrap();
+        host.flush_background();
+        assert_eq!(turn(), [notes(false)]);
+        assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_a"]);
+        let left: Vec<_> = host.pending_approvals().into_iter().map(|asked| asked.request).collect();
+        assert_eq!(left, [ApprovalRequestId::new("apr_b").unwrap()]);
+        assert_eq!(*desk.launcher.on.lock().unwrap(), [(String::from("notes"), vec![String::from("FAKE-b")])]);
+    }
+
+    /// Whoever runs a connector is asked to end it until it is ended, and its tools do nothing meanwhile.
+    #[test]
+    fn a_connector_that_could_not_be_ended_is_asked_to_again_unless_it_is_on_again() {
+        let desk = Desk::new("kept");
+        let rt = desk.start();
+        let host = host(&rt);
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
+        let of_a = notes_in(&rt, "a", &folder, true);
+        drop(host.open_window_in(folder.clone()));
+        let turn = || {
+            look(&host);
+            std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
+        };
+        let later = || {
+            desk.clock.advance_millis(1_000);
+            look(&host);
+            turn()
+        };
+        let switch = |enabled| {
+            let item = ItemRef { id: of_a.id.clone(), scope: of_a.scope.clone() };
+            host.customization_action(rt.state.window(), CustomizationAction::ToggleEnabled { item, enabled }).unwrap();
+            host.flush_background();
+        };
+        let notes = |is_on| (String::from("notes"), is_on);
+        assert_eq!(turn(), [notes(true)]);
+
+        desk.launcher.keeps.store(true, Ordering::SeqCst);
+        switch(false);
+        assert_eq!((turn(), turn()), (vec![notes(false)], Vec::new()));
+        waits_in(&host, "apr_1", "ses_1", "notes:find", Some(&folder));
+        assert_eq!(later(), [notes(false)]);
+        assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_1"]);
+        switch(true);
+        assert_eq!((turn(), later()), (vec![notes(true)], Vec::new()), "it is on, and nobody ends it after all");
+
+        switch(false);
+        assert_eq!(turn(), [notes(false)]);
+        desk.launcher.keeps.store(false, Ordering::SeqCst);
+        assert_eq!((later(), later()), (vec![notes(false)], Vec::new()), "it is ended now");
+    }
+
+    #[test]
+    fn what_waits_in_a_connector_of_the_users_own_outlasts_a_package_with_one_of_its_name() {
+        let desk = Desk::new("own-waits");
+        let rt = desk.start();
+        let host = host(&rt);
+        let [work, sub] = ["/tmp/cp-hub-a", "/tmp/cp-hub-a/sub"].map(|path| CanonicalDirectory::new(path).unwrap());
+        let of_a = notes_in(&rt, "a", &work, true);
+        for folder in [&work, &sub] {
+            drop(host.open_window_in(folder.clone()));
+        }
+        look(&host);
+        desk.launcher.own.lock().unwrap().push(sub.clone());
+        waits_in(&host, "apr_own", "ses_1", "notes:find", Some(&sub));
+        waits_in(&host, "apr_package", "ses_2", "notes:find", Some(&work));
+        let item = ItemRef { id: of_a.id, scope: of_a.scope };
+        let off = CustomizationAction::ToggleEnabled { item, enabled: false };
+        host.customization_action(rt.state.window(), off).unwrap();
+        host.flush_background();
+        look(&host);
+        assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_package"]);
     }
 
     /// The sign-in a package waits for ends with it, instead of holding the page up for a quarter of an hour.

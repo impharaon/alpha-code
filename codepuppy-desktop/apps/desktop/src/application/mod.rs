@@ -92,7 +92,7 @@ use self::approval_desk::{
     DecisionStores, EngineControl, EngineControlPort, PendingApproval, PresentedApproval,
 };
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
-use self::background::{HostAbort, HostApply};
+use self::background::{HostAbort, HostApply, ScheduleTicker};
 use self::cloud::CloudHost;
 use self::engine_events::EngineNews;
 use self::engine_use::StartingSend;
@@ -108,7 +108,7 @@ pub mod approval_desk;
 mod approvals;
 mod automation;
 pub mod automation_host;
-mod background;
+pub(crate) mod background;
 mod capabilities;
 mod cloud;
 mod conversation;
@@ -655,6 +655,8 @@ struct HostCore {
     /// How much work the lanes were ever given; a data clear tells by it whether anything ran beside
     /// its last wipe.
     submitted: u64,
+    /// What keeps a live application going while no window draws.
+    ticker: Option<ScheduleTicker>,
     /// What the start still has to restore.
     start: StagedStart,
     diagnostics: Arc<RuntimeDiagnostics>,
@@ -902,6 +904,7 @@ impl DesktopHost {
             engine_reads: SerialLane::start("codepuppy-engine-reader", crate::runtime::DEFAULT_CAPACITY),
             connector_sign_ins: SerialLane::start("codepuppy-connector-sign-in", crate::runtime::DEFAULT_CAPACITY),
             submitted: 0,
+            ticker: None,
             start: StagedStart::new(order, credential_files),
             diagnostics,
             clock,

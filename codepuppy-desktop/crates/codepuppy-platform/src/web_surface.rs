@@ -18,6 +18,12 @@ use codepuppy_preview::{NativeTarget, NativeView};
 use crate::crypto::{constant_time_eq, decode_hex, encode_hex};
 use crate::proxy::{EgressHost, parse_authority, parse_host};
 
+mod partitioned;
+
+pub use partitioned::{
+    CaptureFrame, LoadedDocument, NativeSlotToken, PlatformWebSurfaceBackend, PreviewDocumentSource, WebSurfaceState,
+};
+
 /// Request to open an isolated web surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebSurfaceRequest {
@@ -107,6 +113,9 @@ pub const MAX_CAPTURE_EDGE: u32 = 4096;
 pub const CAPTURE_SCALE_PERCENT: std::ops::RangeInclusive<u16> = 50..=400;
 /// Longest offscreen capture timeout.
 pub const MAX_CAPTURE_TIMEOUT_MS: u32 = 60_000;
+
+/// Name of a wallet partition before its account epoch.
+const WALLET_PARTITION: &str = "wallet-epoch-";
 
 /// Scheme, host and port of a URL, when it has an authority.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,6 +264,8 @@ pub struct SurfacePolicy {
     pub rejected_origins: usize,
     /// Whether the surface ever appears on screen.
     pub on_screen: bool,
+    /// The bounds of an offscreen capture; `None` for every other profile.
+    pub capture: Option<OffscreenCaptureSpec>,
 }
 
 impl SurfacePolicy {
@@ -409,6 +420,7 @@ pub fn policy_for(
                 file_urls: false,
                 rejected_origins: 0,
                 on_screen: true,
+                capture: None,
             })
         }
         SurfaceSpec::McpAppSandbox(binding) => {
@@ -435,6 +447,7 @@ pub fn policy_for(
                 file_urls: false,
                 rejected_origins: connect_rejected + resource_rejected,
                 on_screen: true,
+                capture: None,
             })
         }
         SurfaceSpec::HtmlPreviewSandbox => Ok(SurfacePolicy {
@@ -448,6 +461,7 @@ pub fn policy_for(
             file_urls: false,
             rejected_origins: 0,
             on_screen: true,
+            capture: None,
         }),
         SurfaceSpec::OffscreenHtmlCapture(capture) => {
             capture.validate()?;
@@ -462,13 +476,20 @@ pub fn policy_for(
                 file_urls: false,
                 rejected_origins: 0,
                 on_screen: false,
+                capture: Some(*capture),
             })
         }
     }
 }
 
 fn wallet_partition(epoch: AccountEpoch) -> PartitionSpec {
-    PartitionSpec { name: format!("wallet-epoch-{}", epoch.get()), persistent: true }
+    PartitionSpec { name: format!("{WALLET_PARTITION}{}", epoch.get()), persistent: true }
+}
+
+/// Whether `partition` is the wallet storage of some account epoch.
+fn is_wallet_partition(partition: &PartitionSpec) -> bool {
+    let epoch = partition.name.strip_prefix(WALLET_PARTITION).and_then(|epoch| epoch.parse().ok());
+    epoch.is_some_and(|epoch| wallet_partition(AccountEpoch::new(epoch)) == *partition)
 }
 
 /// A rectangle in device-independent window coordinates.
@@ -499,10 +520,16 @@ pub trait NativeWebViewBackend: Send + Sync {
     fn place(&self, handle: WebSurfaceHandle, placement: SurfacePlacement) -> Result<(), BackendFailure>;
     fn destroy(&self, handle: WebSurfaceHandle) -> Result<(), BackendFailure>;
     fn wipe_partition(&self, partition: &PartitionSpec) -> Result<(), BackendFailure>;
+    /// The persistent partitions that exist now, those of earlier runs included. A backend that keeps
+    /// none has none.
+    fn stored_partitions(&self) -> Result<Vec<PartitionSpec>, BackendFailure> {
+        Ok(Vec::new())
+    }
 }
 
 /// Outcome of an account epoch change: every wallet surface of an earlier epoch is closed and
-/// its partition wiped. Failed wipes stay pending and are retried on the next change.
+/// its partition wiped, whichever run left it. Failed wipes stay pending and are retried on the next
+/// change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EpochWipeReport {
     pub closed: Vec<WebSurfaceHandle>,
@@ -652,15 +679,17 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
             }
             report.closed.push(handle);
         }
-        let partitions: Vec<(AccountEpoch, PartitionSpec)> = state
-            .wallet_partitions
-            .iter()
-            .filter(|(owner, _)| **owner != epoch)
-            .map(|(owner, partition)| (*owner, partition.clone()))
-            .collect();
-        for (owner, partition) in partitions {
+        // Epochs start over once nobody is signed in, so a session an earlier run left behind would be
+        // the next account's: what the disk holds counts, not only what this run opened.
+        let mut earlier: BTreeSet<PartitionSpec> = state.wallet_partitions.values().cloned().collect();
+        match self.backend.stored_partitions() {
+            Ok(stored) => earlier.extend(stored.into_iter().filter(is_wallet_partition)),
+            Err(BackendFailure) => report.failures.push(BackendOperation::WipePartition),
+        }
+        earlier.remove(&wallet_partition(epoch));
+        for partition in earlier {
             if self.backend.wipe_partition(&partition).is_ok() {
-                state.wallet_partitions.remove(&owner);
+                state.wallet_partitions.retain(|_, held| *held != partition);
                 report.wiped.push(partition);
             } else {
                 report.failures.push(BackendOperation::WipePartition);

@@ -20,16 +20,13 @@ use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::proxy::DirectDialer;
-use codepuppy_platform::web_surface::{
-    BackendFailure, ManagedWebSurfaceCarrier, NativeWebViewBackend, PartitionSpec, SurfacePlacement, SurfacePolicy,
-    WebOrigin, WebSurfaceHandle,
-};
 use codepuppy_platform::{
     BrowserError, BrowserOpener, CatalogSignatureVerifier, CloudRouteTable, Ed25519Verifier, EgressProxyHost,
-    HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, MasterKey, MasterKeyStore, OsMasterKeyStore,
-    OsSecretSource, PlatformAccountGateway, PlatformCloudTransport, PlatformCredentialSealer, PlatformModelCatalog,
-    PlatformWorkspaceFs, ProxyFence, PtySupervisor, SecretSource, SignInClient, SystemBrowserOpener, SystemClock,
-    SystemHttpClient, TransportFailure,
+    HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, ManagedWebSurfaceCarrier, MasterKey,
+    MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway, PlatformCloudTransport,
+    PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs, ProxyFence,
+    PtySupervisor, SecretSource, SignInClient, SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure,
+    WebOrigin,
 };
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_session::EngineControlPort;
@@ -45,8 +42,8 @@ use super::profiles::{ComposedHost, CompositionProfile};
 use super::terminals::terminals;
 use super::uploads::UploadShelf;
 use super::{
-    AccountEpochSink, Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder,
-    WalletPagePort, boot_id_mint, compose_with_sealer,
+    Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder, WalletPagePort, boot_id_mint,
+    compose_with_sealer,
 };
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
@@ -177,32 +174,6 @@ impl RegistrationSource for Watched<dyn RegistrationSource> {
     }
 }
 
-/// This build has no native web view: the carrier around it keeps the wallet policy and the account
-/// fence, and opening a surface is refused by the backend.
-struct NoNativeWebViews;
-
-impl NativeWebViewBackend for NoNativeWebViews {
-    fn create(&self, _: WebSurfaceHandle, _: &SurfacePolicy) -> Result<(), BackendFailure> {
-        Err(BackendFailure)
-    }
-
-    fn load(&self, _: WebSurfaceHandle, _: &str) -> Result<(), BackendFailure> {
-        Err(BackendFailure)
-    }
-
-    fn place(&self, _: WebSurfaceHandle, _: SurfacePlacement) -> Result<(), BackendFailure> {
-        Err(BackendFailure)
-    }
-
-    fn destroy(&self, _: WebSurfaceHandle) -> Result<(), BackendFailure> {
-        Err(BackendFailure)
-    }
-
-    fn wipe_partition(&self, _: &PartitionSpec) -> Result<(), BackendFailure> {
-        Err(BackendFailure)
-    }
-}
-
 // ── the ports and what provides them ─────────────────────────────────────────────────────────
 
 /// A port together with the name of the adapter behind it.
@@ -243,8 +214,8 @@ wired!(
 );
 
 /// The ports of one host. `None` is a capability without a provider, which Production refuses. The
-/// stores of the data root (settings, policy, approval journal, extensions ledger) are the
-/// composition's own types and cannot be replaced here.
+/// stores of the data root (settings, policy, approval journal, extensions ledger) and its web
+/// surfaces are the composition's own types and cannot be replaced here.
 pub struct ProductionPorts {
     pub clock: Arc<dyn ClockPort>,
     pub ids: Arc<dyn IdMintPort>,
@@ -252,7 +223,8 @@ pub struct ProductionPorts {
     pub process_endpoints: ProcessEndpointOverrides,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub account_link: Arc<AccountLink>,
-    pub web_surfaces: Arc<dyn AccountEpochSink>,
+    /// The isolated web surfaces, on the storage partitions of this data root.
+    pub web_surfaces: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
     pub wallet_page: Arc<dyn WalletPagePort>,
     pub catalog_feed: Arc<dyn CatalogFeedPort>,
     pub uploads: Arc<UploadShelf>,
@@ -495,7 +467,8 @@ pub fn production_ports(
         launcher: connectors
             .map(|connectors| Arc::new(EngineConnectorLauncher(connectors)) as Arc<dyn ConnectorLauncher>),
     };
-    let web_surfaces = ManagedWebSurfaceCarrier::new(NoNativeWebViews, wallet, FIRST_EPOCH);
+    let partitions = composition.layout.path(LayoutKey::Partitions).to_path_buf();
+    let web_surfaces = ManagedWebSurfaceCarrier::new(PlatformWebSurfaceBackend::new(partitions), wallet, FIRST_EPOCH);
     ProductionPorts {
         clock,
         ids,

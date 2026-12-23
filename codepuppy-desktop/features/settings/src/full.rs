@@ -1095,6 +1095,7 @@ const fn shortcut_row_key(command: Command) -> &'static str {
         Command::CustomizationRefresh => "settings/keybind-customization-refresh",
         Command::AccountSignOut => "settings/keybind-sign-out",
         Command::ModelsCustomAdd => "settings/keybind-models-custom-add",
+        Command::WindowNew => "settings/keybind-window-new",
     }
 }
 

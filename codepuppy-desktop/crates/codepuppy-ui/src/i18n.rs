@@ -566,6 +566,21 @@ messages! {
 
     // ── commands ────────────────────────────────────────────────────────────────────────
     CommandThemeToggle = "command.theme.toggle" { zh: "切换浅色与深色", en: "Toggle light and dark" }
+    CommandWindowNew = "command.window.new" { zh: "新建窗口", en: "New Window" }
+
+    // ── native menus ────────────────────────────────────────────────────────────────────
+    MenuFile = "menu.file" { zh: "文件", en: "File" }
+    MenuEdit = "menu.edit" { zh: "编辑", en: "Edit" }
+    MenuView = "menu.view" { zh: "视图", en: "View" }
+    MenuWindow = "menu.window" { zh: "窗口", en: "Window" }
+    EditUndo = "menu.edit.undo" { zh: "撤销", en: "Undo" }
+    EditRedo = "menu.edit.redo" { zh: "重做", en: "Redo" }
+    EditCut = "menu.edit.cut" { zh: "剪切", en: "Cut" }
+    EditCopy = "menu.edit.copy" { zh: "复制", en: "Copy" }
+    EditPaste = "menu.edit.paste" { zh: "粘贴", en: "Paste" }
+    EditSelectAll = "menu.edit.select-all" { zh: "全选", en: "Select All" }
+    WindowMinimize = "menu.window.minimize" { zh: "最小化", en: "Minimize" }
+    WindowClose = "menu.window.close" { zh: "关闭窗口", en: "Close Window" }
 }
 
 impl Message {

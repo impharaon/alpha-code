@@ -28,14 +28,31 @@ impl DesktopHost {
     }
 
     pub fn open_window_with(&self, surface: Surface, locale: Locale, theme: ThemeChoice) -> WindowShell {
+        // A new window composes in the workspace named on the command line or chosen last; without one
+        // it starts with no chat (a chat link can still open one in it) and a chat action says that no
+        // workspace is open. The data root is never a workspace.
+        let folder = self.core.borrow().workspace.default_directory.clone();
+        self.add_window(surface, locale, theme, folder)
+    }
+
+    /// Opens a window that composes in `folder`, whatever the others are in.
+    pub fn open_window_in(&self, folder: CanonicalDirectory) -> WindowShell {
+        let locale = self.core.borrow().locale;
+        self.add_window(Surface::Models, locale, ThemeChoice::System, Some(folder))
+    }
+
+    fn add_window(
+        &self,
+        surface: Surface,
+        locale: Locale,
+        theme: ThemeChoice,
+        folder: Option<CanonicalDirectory>,
+    ) -> WindowShell {
         let mut core = self.core.borrow_mut();
         let window = core.ids.mint_window_id();
         let summary = WindowSummary { surface, theme, locale, picker_open: false };
-        // A new window composes in the workspace named on the command line; without one it starts
-        // with no chat (a chat link can still open one in it) and a chat action says that no
-        // workspace is open. The data root is never a workspace.
         // A staged start looks the folder up once the window drew its first frame.
-        let (now, later) = match core.workspace.default_directory.clone() {
+        let (now, later) = match folder {
             Some(chosen) if core.start.is_staged() => (None, Some(chosen)),
             chosen => (chosen, None),
         };
@@ -83,6 +100,17 @@ impl DesktopHost {
     /// The leases `window` holds now (its terminals); they go back when it closes.
     pub fn window_leases(&self, window: WindowId) -> Vec<ResourceLease> {
         self.core.borrow().windows.leases_of(window).into_iter().map(|held| held.lease).collect()
+    }
+
+    /// Every open window, the oldest first.
+    pub fn open_windows(&self) -> Vec<WindowShell> {
+        self.core.borrow().windows.ids().into_iter().map(|window| WindowShell::new(self.clone(), window)).collect()
+    }
+
+    /// The user's own shortcuts, by command id.
+    pub(crate) fn keybinds(&self) -> BTreeMap<String, String> {
+        let settings = self.core.borrow().settings.shared_snapshot();
+        settings.ui.as_ref().map(|ui| ui.value.keybinds.clone()).unwrap_or_default()
     }
 
     pub fn window(&self, window: WindowId) -> Option<WindowSummary> {
@@ -159,6 +187,10 @@ impl DesktopHost {
                 return self.account_action(window, AccountAction::SignOut { epoch });
             }
             CommandRoute::CollapseApproval => return self.core.borrow_mut().collapse_approval(window),
+            CommandRoute::NewWindow => {
+                let WindowSummary { locale, theme, .. } = self.window(window).ok_or(HostError::UnknownWindow)?;
+                self.open_window_with(Surface::Models, locale, theme);
+            }
         }
         Ok(())
     }

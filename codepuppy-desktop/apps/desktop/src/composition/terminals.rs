@@ -2,6 +2,9 @@
 //! leaves this computer through a policy proxy, as it does in the published desktop. It writes the
 //! folder it was opened in, what the user granted and its history, and asks about a destination
 //! nobody set up.
+//!
+//! Only macOS has such a fence (EP-13). Everywhere else a terminal goes the way its user set up, their
+//! own proxy included: a policy proxy that nothing keeps a program to would only take that way away.
 
 use std::ffi::OsString;
 use std::io;
@@ -13,7 +16,7 @@ use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_platform::proxy::proxy_variables;
 use codepuppy_platform::pty::{SessionTerms, SystemPtySupervisor};
 use codepuppy_platform::{
-    HostTarget, PtyError, compile_seatbelt_profile, directory_identity, host_target, xdg_environment,
+    FencePolicySpec, HostTarget, PtyError, compile_seatbelt_profile, directory_identity, host_target, xdg_environment,
 };
 use codepuppy_storage::PolicyJsonStores;
 
@@ -34,28 +37,27 @@ const fn refused() -> PtyError {
     PtyError::Spawn(io::ErrorKind::InvalidInput)
 }
 
-/// The terms of a shell in `folder`, whose way out is `way_out`.
+/// The terms of a shell of `target` in `folder`, whose way out is `way_out` and whose history lies in
+/// `home`. `start` makes the fence everything of this data root starts from, around a scratch folder.
 fn terms(
-    layout: &ResolvedDataLayout,
-    policy: &PolicyJsonStores,
+    target: HostTarget,
+    home: Option<&Path>,
     folder: &Path,
     way_out: Option<&WayOut>,
+    start: impl FnOnce(CanonicalDirectory) -> Option<FencePolicySpec>,
 ) -> Result<SessionTerms, PtyError> {
+    if target != HostTarget::MacOs {
+        return Ok(SessionTerms::default());
+    }
     let variables = way_out.map(|out| proxy_variables(out.port, Some(&out.credential))).unwrap_or_default();
     let env = variables.into_iter().map(|(name, value)| (OsString::from(name), OsString::from(value))).collect();
-    if host_target() != HostTarget::MacOs {
-        return Ok(SessionTerms { fence: None, env });
-    }
     let folder = real(folder)?;
-    let mut spec = data_root_fence(layout, policy, real(layout.root())?, folder.clone()).ok_or_else(refused)?;
+    let mut spec = start(folder.clone()).ok_or_else(refused)?;
     spec.writable_roots.push(folder);
-    if let Ok(user) = xdg_environment() {
-        spec.writable_roots.extend(
-            SHELL_HISTORY
-                .iter()
-                .filter_map(|file| CanonicalDirectory::new(user.home.join(file).to_string_lossy().into_owned()).ok()),
-        );
-    }
+    spec.writable_roots.extend(home.into_iter().flat_map(|home| {
+        let of_shell = |file| CanonicalDirectory::new(home.join(file).to_string_lossy().into_owned()).ok();
+        SHELL_HISTORY.into_iter().filter_map(of_shell)
+    }));
     spec.loopback_egress_proxy_port = way_out.map(|out| out.port);
     let fence = compile_seatbelt_profile(&spec).map_err(|_| refused())?;
     Ok(SessionTerms { fence: Some(fence), env })
@@ -69,6 +71,178 @@ pub(super) fn terminals(
 ) -> SystemPtySupervisor {
     SystemPtySupervisor::new(move |folder| {
         let way_out = egress.terminals_way_out().map_err(|_| PtyError::Spawn(io::ErrorKind::NetworkUnreachable))?;
-        terms(&layout, &policy, folder, way_out.as_ref())
+        let home = xdg_environment().ok().map(|user| user.home);
+        terms(host_target(), home.as_deref(), folder, way_out.as_ref(), |scratch| {
+            data_root_fence(&layout, &policy, real(layout.root()).ok()?, scratch)
+        })
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::io::Read;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, EpochFence};
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
+    use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Redacted, ResourceLease};
+    use codepuppy_permissions::directory_fence::DirectoryApprovalPorts;
+    use codepuppy_platform::{ManagedChild, ProcessSpec, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
+
+    use super::super::PlatformWriteHardening;
+    use super::super::local::{LocalDirectoryApprovals, data_root_fence_of};
+    use super::*;
+
+    /// EP-13: only macOS has a fence that leaves no other way out, so only there is a terminal sent
+    /// through the policy proxy.
+    #[test]
+    fn a_terminal_outside_macos_is_given_no_proxy_and_no_fence() {
+        let way_out = WayOut { port: 47011, credential: Redacted::new(String::from("lease")) };
+        for target in [HostTarget::Windows, HostTarget::Linux, HostTarget::Other] {
+            let given = terms(target, None, Path::new("/project"), Some(&way_out), |_| panic!("no fence")).unwrap();
+            assert!(given.fence.is_none(), "{target:?}");
+            assert_eq!(given.env, Vec::new(), "{target:?} keeps the proxy its user set up");
+        }
+    }
+
+    #[test]
+    fn a_terminal_of_macos_leaves_only_through_the_policy_proxy() {
+        let way_out = WayOut { port: 47011, credential: Redacted::new(String::from("lease")) };
+        let folder = CanonicalDirectory::new("/project").unwrap();
+        let spec = FencePolicySpec {
+            writable_roots: Vec::new(),
+            engine_storage: Vec::new(),
+            scratch: folder,
+            protected: Vec::new(),
+            desktop_data_root: None,
+            credential_stores: Vec::new(),
+            loopback_egress_proxy_port: None,
+            unix_sockets: Vec::new(),
+        };
+        let given = terms(HostTarget::MacOs, None, Path::new("/project"), Some(&way_out), |_| Some(spec)).unwrap();
+        assert!(given.fence.is_some());
+        let sent = |name: &str| given.env.iter().find(|(known, _)| known == name).map(|(_, value)| value.clone());
+        assert_eq!(sent("HTTPS_PROXY"), Some(OsString::from("http://cp:lease@127.0.0.1:47011")));
+    }
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// Runs one line of `sh` and returns what it printed. Only adapters touch files, so the system's
+    /// own tools do it here.
+    fn sh(line: &str, at: &Path) -> String {
+        let spec = ProcessSpec::new("/bin/sh", "/").arg("-c").arg(line).arg("sh").arg(at);
+        let mut child = ManagedChild::spawn(&spec.inherit_env(&["PATH"])).unwrap();
+        let mut printed = String::new();
+        child.take_stdout().unwrap().read_to_string(&mut printed).unwrap();
+        printed
+    }
+
+    /// Types `line` in a terminal and returns the text up to `end`, which the line itself does not say.
+    fn ask(terminals: &SystemPtySupervisor, session: PtySessionHandle, line: &str, end: &str) -> String {
+        assert!(!line.contains(end));
+        terminals.write(session, format!("{line}\r").as_bytes()).unwrap();
+        let deadline = Instant::now() + LONG;
+        let mut read = Vec::new();
+        loop {
+            let chunks = terminals.take_output(session).unwrap();
+            read.extend(chunks.into_iter().flat_map(|chunk| chunk.bytes));
+            let text = String::from_utf8_lossy(&read).into_owned();
+            if text.contains(end) {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "no {end:?} after {line:?} in {text:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// EP-12: the terminals and the engine are fenced from one protected list and one record of what was
+    /// granted. The record is read anew for each terminal and never changes one that runs.
+    #[test]
+    fn a_terminal_opened_after_a_grant_writes_there_and_a_running_one_keeps_its_scope_and_process() {
+        if host_target() != HostTarget::MacOs {
+            return;
+        }
+        // Beside the test itself: every fence leaves the system's temporary folders open.
+        let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let make =
+            "cd \"$1\" && cd \"$(mktemp -d ./cp-terminals.XXXXXX)\" && mkdir home data project granted && pwd -P";
+        let base = PathBuf::from(sh(make, &beside).trim_end());
+        assert!(base.is_absolute() && base != beside);
+        let [home, data, project, granted] = ["home", "data", "project", "granted"].map(|name| base.join(name));
+
+        let root = DataRoot::new(data).unwrap();
+        let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root });
+        let layout = layout.unwrap();
+        let credentials = layout.path(LayoutKey::Credentials).to_path_buf();
+        sh("mkdir -p \"$1\" && printf cp-secret-7f3a >\"$1/token\"", &credentials);
+        let policy = PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening));
+
+        let (own, stores) = (home.clone(), policy.clone());
+        let terminals = SystemPtySupervisor::new(move |folder| {
+            terms(HostTarget::MacOs, Some(&own), folder, None, |scratch| {
+                let root = real(layout.root()).ok()?;
+                data_root_fence_of(&layout, &stores, root, scratch, Some(&own), None, &[])
+            })
+        });
+        let open = |id: u64| {
+            let lease = ResourceLease {
+                lease_id: LeaseId::new(id),
+                owner: LeaseOwner::Application,
+                generation: LeaseGeneration::new(1),
+            };
+            let env = [("PATH", OsString::from("/usr/bin:/bin")), ("HOME", home.clone().into_os_string())];
+            let spec = PtySessionSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: Vec::new(),
+                working_dir: project.clone(),
+                env: env.map(|(name, value)| (OsString::from(name), value)).to_vec(),
+                size: PtySize { columns: 240, rows: 30 },
+            };
+            terminals.open(&lease, &spec).unwrap()
+        };
+        let writes = |session, file: &Path| {
+            let line =
+                format!("(echo x >>'{}') 2>/dev/null && echo wrote=$((0+1)). || echo kept=$((0+1)).", file.display());
+            let text = ask(&terminals, session, &line, "=1.");
+            text.contains("wrote=1.")
+        };
+        let process = |session| {
+            let text = ask(&terminals, session, "echo \"pid=$$.\"; echo said=$((0+1)).", "said=1.");
+            let pid = text.lines().find_map(|line| line.strip_prefix("pid=")?.strip_suffix('.')?.parse::<u32>().ok());
+            pid.unwrap_or_else(|| panic!("no process id in {text:?}"))
+        };
+
+        let first = open(1);
+        let runs_as = process(first);
+        assert!(writes(first, &project.join("note")));
+        assert!(!writes(first, &granted.join("early")), "nobody granted that folder yet");
+
+        let grant = LocalDirectoryApprovals { stores: &policy, account: None };
+        let fence = EpochFence {
+            account_epoch: AccountEpoch::new(1),
+            engine_generation: EngineGeneration::new(1),
+            workspace_id: None,
+        };
+        grant.grant_fence_directory(&real(&granted).unwrap(), &fence).unwrap();
+        let second = open(2);
+        assert!(writes(second, &granted.join("late")), "a terminal opened after the grant writes there");
+        assert!(!writes(first, &granted.join("late")), "a running one keeps the scope it started with");
+        assert_eq!(process(first), runs_as, "and its process");
+
+        for session in [first, second] {
+            for file in [".zsh_sessions/one", ".zcompdump", ".zcompdump-host-5.9.zwc"] {
+                sh("mkdir -p \"$1/.zsh_sessions\"", &home);
+                assert!(!writes(session, &home.join(file)), "{file} runs outside of the fence");
+            }
+            assert!(writes(session, &home.join(".zsh_history")));
+            assert!(!writes(session, &credentials.join("token")));
+            let read = format!("cat '{}/token'; echo read=$((0+1)).", credentials.display());
+            let shown = ask(&terminals, session, &read, "read=1.");
+            assert!(!shown.contains("cp-secret-7f3a"), "{shown}");
+        }
+        assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
+        sh("rm -rf \"$1\"", &base);
+    }
 }

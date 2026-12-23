@@ -292,6 +292,43 @@ async function pluginHooks(axes: Axes, bridge: RustBridge) {
     return { rewrite: { configuredAddress: MODELS.custom.baseURL, outboundRequests: 1, headerOfTheHookOnTheWire: true }, response: { observed: responses, timesCalled: 1 } }
   })
 
+  /** What two hooks change of one call: a header before the SDK gets it, and the body before it is sent. */
+  const changedRequest = async () => {
+    const note = "added by the hook"
+    const send = (rustSdk: boolean, name: string, hooked: { header: boolean; body: boolean }) =>
+      serving(ROUTES.custom, text, async endpoint => {
+        const host = await Host.start("changed-" + name, bridge, rustSdk)
+        if (hooked.header) await host.hook("model.request", event => { event.headers["x-from-model-request"] = "yes" })
+        await host.hook("http.request", async event => {
+          const [{ pathname, search }, body] = [new URL(event.request.url), await event.request.clone().json()]
+          if (hooked.body) body.messages.push({ role: "user", content: note })
+          event.request = new Request(endpoint.origin + pathname + search, { method: "POST", headers: event.request.headers, body: JSON.stringify(body) })
+        })
+        assert.equal(textOf(await host.request(call)), "Hello!")
+        assert.equal(endpoint.requests.length, 1)
+        assert.equal(endpoint.requests[0]!.headers["x-t12-rust-call"] !== undefined, rustSdk, "the request takes the path it is meant to")
+        return endpoint.requests[0]!
+      }, !rustSdk) // The TypeScript client keeps its connection.
+    /** The claim about one request on the wire. */
+    const assertChanged = (request: { headers: Record<string, string>; body: string }) => {
+      assert.equal(request.headers["x-from-model-request"], "yes", "the header of model.request is not on the wire")
+      assert.deepEqual(JSON.parse(request.body).messages, [{ role: "user", content: PROMPT }, { role: "user", content: note }], "the body of http.request is not on the wire")
+    }
+    const both = { header: true, body: true }
+    const [rust, typescript] = await Promise.all([send(true, "rust", both), send(false, "typescript", both)])
+    for (const request of [rust, typescript]) assertChanged(request)
+    assert.deepEqual(JSON.parse(rust.body), JSON.parse(typescript.body), "both paths send the same body")
+    // The same claim about a request that lacks one of the changes, on either path.
+    const lost: Record<string, string> = {}
+    for (const rustSdk of [true, false]) for (const what of ["header", "body"] as const) {
+      const name = (rustSdk ? "rust" : "typescript") + "-without-the-" + what
+      const request = await send(rustSdk, name, { ...both, [what]: false })
+      assert.throws(() => assertChanged(request), error => { lost[name] = (error as Error).message.split("\n")[0]!; return true }, name)
+    }
+    return { paths: ["Rust SDK", "TypeScript SDK"], headerOfModelRequestOnTheWire: true, bodyOfHttpRequestOnTheWire: true, sameBodyOnBothPaths: true,
+      control: { shows: "a request that lacks either change fails the same claim", failedWith: lost } }
+  }
+
   const refusedResponse = () => serving(ROUTES.anthropic, axes.refusal("anthropic", 429), async endpoint => {
     const host = await routed("refused-response", bridge, endpoint)
     const responses: unknown[] = []
@@ -364,8 +401,8 @@ async function pluginHooks(axes: Axes, bridge: RustBridge) {
     }
   }
 
-  const [modelRequest, direct, rewritten, refused, thrown, aborted] = await Promise.all([allowList(), shortCircuit(), rewriteAndResponse(), refusedResponse(), throwing(), abort()])
-  return { seam: "a process and JSON lines in place of Node-API", modelRequest, httpRequest: { shortCircuit: direct, rewrite: rewritten.rewrite }, httpResponse: { ok: rewritten.response, refusedByTheProvider: refused, hookThrows: thrown }, abortSignal: aborted }
+  const [modelRequest, direct, rewritten, changed, refused, thrown, aborted] = await Promise.all([allowList(), shortCircuit(), rewriteAndResponse(), changedRequest(), refusedResponse(), throwing(), abort()])
+  return { seam: "a process and JSON lines in place of Node-API", modelRequest, httpRequest: { shortCircuit: direct, rewrite: rewritten.rewrite }, changedByHooks: changed, httpResponse: { ok: rewritten.response, refusedByTheProvider: refused, hookThrows: thrown }, abortSignal: aborted }
 }
 
 // ── 4 events ────────────────────────────────────────────────────────────────────────────────

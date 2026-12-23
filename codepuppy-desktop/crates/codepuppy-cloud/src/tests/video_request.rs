@@ -1,8 +1,10 @@
 //! A video question of an engine's tool call: started, followed and stopped by its request id, shared
 //! by the calls that ask the same, and found again after a restart without paying twice.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};
 use codepuppy_contracts::storage::StorageFailure;
@@ -13,8 +15,8 @@ use crate::activity::JobPhase;
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, ReconcileFinding};
 use crate::limits::CheckedLimits;
 use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, UploadConsentLedger};
-use crate::video_archive::{SourceRange, VideoFailure, VideoState};
-use crate::{CloudContext, CloudTransportPort, DomainError};
+use crate::video_archive::{SourceRange, VideoAnswer, VideoAsk, VideoFailure, VideoState};
+use crate::{AccountEpochPort, CloudContext, CloudTransportPort, Command, DomainError};
 
 const CLIP: &[u8] = b"clip.mp4";
 
@@ -322,4 +324,184 @@ fn a_refused_question_is_not_kept_and_its_code_is_one_an_engine_reads() {
         assert_eq!(VideoFailure::from(asked.start(&jobs, "a").unwrap_err()).code(), code);
         assert!(jobs.runs().is_empty());
     }
+}
+
+/// The account of a call during which something else happens: when it is asked for the `nth` time.
+struct Meanwhile<'a> {
+    account: &'a dyn AccountEpochPort,
+    nth: AtomicUsize,
+    happens: &'a (dyn Fn() + Send + Sync),
+}
+
+impl AccountEpochPort for Meanwhile<'_> {
+    fn current_epoch(&self) -> AccountEpoch {
+        if self.nth.fetch_sub(1, Ordering::SeqCst) == 1 {
+            (self.happens)();
+        }
+        self.account.current_epoch()
+    }
+}
+
+/// Runs `call` with a [`Meanwhile`] in which another call asks [`question`] and gets the answer.
+fn while_another_is_answered<T>(nth: usize, call: impl Fn(&Asked, &CloudJobService, &CloudContext<'_>) -> T) -> T {
+    let asked = Asked::new();
+    let jobs = asked.started();
+    let answered = || {
+        asked.h.transport.answer(accepted("job_1"));
+        let id = asked.start(&jobs, "a").unwrap();
+        asked.h.transport.answer(status("job_1", "completed", &answer()));
+        assert!(matches!(asked.follow(&jobs, "a", &id), Ok(VideoState::Answered { .. })));
+    };
+    let account = Meanwhile { account: asked.h.account.as_ref(), nth: AtomicUsize::new(nth), happens: &answered };
+    let said = call(&asked, &jobs, &CloudContext { account: &account, ..asked.h.ctx() });
+    assert_eq!(asked.sent(), [1, 1, 0], "one question is paid for once, when asked at the read {nth} of the account");
+    assert_eq!(jobs.runs(), []);
+    said
+}
+
+#[test]
+fn a_question_another_call_gets_the_answer_to_meanwhile_is_not_paid_for_twice() {
+    // Wherever the whole question of the other call falls into this one, until it would be sent.
+    for nth in 1..=3 {
+        let b = while_another_is_answered(nth, |asked, jobs, ctx| {
+            jobs.start_video(caller("b"), &question(), CLIP, &asked.planner(), ctx)
+        });
+        let Ok(crate::VideoStanding { state: VideoState::Answered { job: by, cached, .. }, .. }) = &b else {
+            panic!("{nth}: {b:?}")
+        };
+        assert_eq!((by, *cached), (&job("job_1"), true));
+    }
+    // The application itself asks no differently.
+    for nth in 1..=2 {
+        let own =
+            while_another_is_answered(nth, |asked, jobs, ctx| jobs.ask_video(&question(), CLIP, &asked.planner(), ctx));
+        assert!(matches!(&own, Ok(VideoAnswer::Transcript(said)) if said.text == "hello"), "{nth}: {own:?}");
+    }
+}
+
+#[test]
+fn a_question_that_ended_meanwhile_is_followed_even_before_its_answer_is_in_memory() {
+    let asked = Asked::new();
+    let jobs = asked.started();
+    let ended = || {
+        asked.h.transport.answer(accepted("job_1"));
+        asked.start(&jobs, "a").unwrap();
+        jobs.settle_job(&job("job_1"), &asked.h.ctx()).unwrap();
+    };
+    let account = Meanwhile { account: asked.h.account.as_ref(), nth: AtomicUsize::new(2), happens: &ended };
+    let ctx = CloudContext { account: &account, ..asked.h.ctx() };
+    let own = jobs.ask_video(&question(), CLIP, &asked.planner(), &ctx);
+    assert_eq!((own, asked.sent()), (Ok(VideoAnswer::Running { job: job("job_1") }), [1, 0, 0]));
+}
+
+#[test]
+fn what_an_earlier_account_was_answered_leaves_the_disk_with_it() {
+    let asked = Asked::new();
+    asked.h.transport.answer(accepted("job_1"));
+    let jobs = asked.started();
+    let id = asked.start(&jobs, "a").unwrap();
+    asked.h.transport.answer(status("job_1", "completed", &answer()));
+    asked.follow(&jobs, "a", &id).unwrap();
+    assert!(jobs.runs().is_empty() && asked.h.storage.text(CloudStateFile::PendingRuns).contains("job_1"));
+
+    asked.h.account.switch_to(2);
+    jobs.apply(Command::AccountChanged(epoch(2)), &asked.h.ctx()).unwrap();
+    let on_disk = asked.h.storage.text(CloudStateFile::PendingRuns);
+    assert!(!on_disk.contains("job_1"), "{on_disk}");
+
+    // After a restart the account signed in may have the number the earlier one had.
+    asked.h.account.switch_to(1);
+    asked.h.transport.answer(accepted("job_2"));
+    let own = asked.start(&asked.started(), "a").unwrap();
+    assert_eq!((own.state, asked.sent()), (running("job_2", None), [2, 1, 0]));
+}
+
+#[test]
+fn a_question_is_found_by_its_request_id_however_many_were_answered_since() {
+    const QUESTIONS: usize = 65;
+    let asked = Asked::new();
+    let jobs = asked.started();
+    let ids: Vec<_> = (0..QUESTIONS)
+        .map(|n| {
+            let call = CloudToolCall::video_question(&format!("question {n}"), None)
+                .with_cut(CLIP, SourceRange::new(60_000, 120_000).unwrap())
+                .unwrap();
+            let id = format!("job_{n}");
+            asked.h.transport.answer(accepted(&id));
+            let started = jobs.start_video(caller("a"), &call, CLIP, &asked.planner(), &asked.h.ctx()).unwrap();
+            asked.h.transport.answer(status(&id, "completed", &answer()));
+            assert!(matches!(asked.follow(&jobs, "a", &started), Ok(VideoState::Answered { .. })));
+            started
+        })
+        .collect();
+    assert_eq!(asked.sent(), [QUESTIONS, QUESTIONS, 0]);
+
+    // Only so many answers stay in memory. The oldest is read from its job again, which is free.
+    for (jobs, read) in [(jobs, 1), (asked.started(), 2)] {
+        asked.h.transport.answer(status("job_0", "completed", &answer()));
+        let first = asked.follow(&jobs, "a", &ids[0]);
+        assert!(matches!(&first, Ok(VideoState::Answered { job: by, .. }) if *by == job("job_0")), "{first:?}");
+        assert_eq!(asked.follow(&jobs, "b", &ids[0]), Err(DomainError::UnknownRequest), "it is still not another's");
+        assert_eq!(asked.sent(), [QUESTIONS, QUESTIONS + read, 0]);
+    }
+}
+
+#[test]
+fn a_call_that_cannot_be_put_on_record_as_waiting_for_a_question_is_told_so() {
+    let asked = Asked::new();
+    asked.h.transport.answer(accepted("job_1"));
+    let jobs = asked.started();
+    let id = asked.start(&jobs, "a").unwrap();
+    let ambiguous = MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Timeout };
+    let failures = [
+        (MutationFailure::definite(StorageFailure::Interrupted), DomainError::Storage(StorageFailure::Interrupted)),
+        (ambiguous, DomainError::StorageUnconfirmed),
+    ];
+    // While its job runs, and once that has ended.
+    for ended in [false, true] {
+        if ended {
+            asked.h.transport.answer(status("job_1", "completed", &answer()));
+            asked.follow(&jobs, "a", &id).unwrap();
+        }
+        for (failure, told) in &failures {
+            asked.h.storage.fail_next_write(failure.clone());
+            let refused = asked.start(&jobs, "b").unwrap_err();
+            assert_eq!((&refused, VideoFailure::from(refused.clone()).code()), (told, "unavailable"));
+            assert_eq!(asked.follow(&jobs, "b", &id), Err(DomainError::UnknownRequest), "no more than after a restart");
+        }
+    }
+    assert!(matches!(asked.follow(&jobs, "a", &id), Ok(VideoState::Answered { .. })), "the other call has its answer");
+
+    // Once it can be written it is, and it is found again.
+    let b = asked.start(&jobs, "b").unwrap();
+    assert_eq!(b.request_id, id.request_id);
+    let jobs = asked.started();
+    asked.h.transport.answer(status("job_1", "completed", &answer()));
+    assert!(matches!(asked.follow(&jobs, "b", &b), Ok(VideoState::Answered { cached: true, .. })));
+
+    // A call that gave up and asks again stays given up when that cannot be written.
+    assert_eq!(asked.cancel(&jobs, "b", &b), Ok(VideoState::Cancelled));
+    asked.h.storage.fail_next_write(failures[0].0.clone());
+    assert_eq!(asked.start(&jobs, "b"), Err(failures[0].1.clone()));
+    assert_eq!(asked.follow(&jobs, "b", &b), Ok(VideoState::Cancelled));
+    assert_eq!(asked.sent()[0], 1);
+}
+
+#[test]
+fn a_call_that_cannot_join_a_running_question_leaves_it_to_the_one_that_asked() {
+    let asked = Asked::new();
+    asked.h.transport.answer(accepted("job_1"));
+    let jobs = asked.started();
+    let id = asked.start(&jobs, "a").unwrap();
+    let failure = || MutationFailure::definite(StorageFailure::Interrupted);
+    asked.h.storage.fail_next_write(failure());
+    asked.start(&jobs, "b").unwrap_err();
+    assert_eq!(jobs.runs()[0].asked_by, [VideoAsk { caller: Some(caller("a")), gave_up: false }]);
+
+    // The application itself finds a question by what it asks: it needs no request id on record.
+    asked.h.storage.fail_next_write(failure());
+    let own = jobs.ask_video(&question(), CLIP, &asked.planner(), &asked.h.ctx());
+    assert_eq!(own, Ok(VideoAnswer::Running { job: job("job_1") }));
+    assert_eq!(asked.cancel(&jobs, "a", &id), Ok(VideoState::Cancelled));
+    assert_eq!(asked.sent(), [1, 0, 0], "it still waits for the answer");
 }

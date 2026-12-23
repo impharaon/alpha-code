@@ -31,7 +31,7 @@ pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase};
 pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use jobs::{
-    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun, PendingRunsDocument,
+    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DispatchOutcome, Fenced, PendingRun, PendingRunsDocument,
     PendingState, ReconcileFinding, RecoveryReport, SettledRun,
 };
 pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};

@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use super::video::{SourceRange, VideoAnswer, VideoSource, VideoTranscript};
 use crate::DomainError;
 use crate::activity::JobPhase;
-use crate::jobs::{CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun, PendingState};
+use crate::jobs::{
+    CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun, PendingRunsDocument, PendingState,
+};
 use crate::tools::{CloudRequestPlanner, CloudToolCall};
 
 /// How long a job is left alone before a call that waits for it asks the cloud about it again.
@@ -74,6 +76,11 @@ impl Question {
     pub fn is_answered(&self, ended: &EndedVideo) -> bool {
         ended.failure.is_none()
             && (ended.epoch, ended.video, ended.body_digest) == (self.epoch, self.video, self.body_digest)
+    }
+
+    /// Whether asking it again would pay a second time: a run asks it, or it was answered.
+    pub fn is_on_record(&self, document: &PendingRunsDocument) -> bool {
+        document.runs.iter().any(|run| self.is_run(run)) || document.ended.iter().any(|ended| self.is_answered(ended))
     }
 }
 
@@ -240,7 +247,8 @@ pub(crate) fn failure_code(phase: JobPhase, result: Option<&[u8]>) -> String {
 
 impl CloudJobService {
     /// Asks the question `call` about `clip` for `caller`, the way [`Self::ask_video`] does. A question
-    /// that was asked before is joined, wherever it is by now.
+    /// that was asked before is joined, wherever it is by now. `caller` gets a request id only once it
+    /// is on record as one that waits for it: after a restart the id finds nothing otherwise.
     pub fn start_video(
         &self,
         caller: Sha256Digest,
@@ -262,7 +270,7 @@ impl CloudJobService {
             Ok(_) | Err(DomainError::InvalidState) => {}
             Err(error) => return Err(error),
         }
-        let request_id = self.join(&question, Some(caller), ctx).ok_or(DomainError::UnknownRequest)?;
+        let request_id = self.join(&question, Some(caller), ctx)?.ok_or(DomainError::UnknownRequest)?;
         self.video_standing(caller, &request_id, ctx)
     }
 
@@ -328,36 +336,56 @@ impl CloudJobService {
     }
 
     /// Adds `caller` to those who wait for the answer to `question`, if it was asked before. Returns
-    /// the request that asks it.
+    /// the request that asks it. A call that cannot be put on record does not wait for it, and the
+    /// others go on as before. The application itself needs no id to find a question again, so it
+    /// waits either way.
     pub(crate) fn join(
         &self,
         question: &Question,
         caller: Option<Sha256Digest>,
         ctx: &CloudContext<'_>,
-    ) -> Option<RequestId> {
-        let (request_id, changed) = {
+    ) -> Result<Option<RequestId>, DomainError> {
+        let (request_id, before) = {
             let document = &mut self.ledger().document;
-            let run = document.runs.iter_mut().find(|run| question.is_run(run));
-            let (request_id, asked_by) = match run {
-                Some(run) => (&run.request_id, &mut run.asked_by),
+            let found = match document.runs.iter_mut().find(|run| question.is_run(run)) {
+                Some(run) => Some((&run.request_id, &mut run.asked_by)),
                 None => {
-                    let ended = document.ended.iter_mut().rev().find(|ended| question.is_answered(ended))?;
-                    (&ended.request_id, &mut ended.asked_by)
+                    let ended = document.ended.iter_mut().rev().find(|ended| question.is_answered(ended));
+                    ended.map(|ended| (&ended.request_id, &mut ended.asked_by))
                 }
             };
-            let changed = match asked_by.iter_mut().find(|ask| ask.caller == caller) {
-                Some(ask) => std::mem::take(&mut ask.gave_up),
+            let Some((request_id, asked_by)) = found else { return Ok(None) };
+            let before = match asked_by.iter_mut().find(|ask| ask.caller == caller) {
+                Some(ask) if !ask.gave_up => return Ok(Some(request_id.clone())),
+                Some(ask) => Some(std::mem::replace(ask, VideoAsk::of(caller))),
                 None => {
                     asked_by.push(VideoAsk::of(caller));
-                    true
+                    None
                 }
             };
-            (request_id.clone(), changed)
+            (request_id.clone(), before)
         };
-        if changed {
-            self.persist_best_effort(ctx.storage);
+        match self.persist(ctx.storage) {
+            Err(error) if caller.is_some() => {
+                self.leave_as(&request_id, caller, before);
+                Err(error)
+            }
+            _ => Ok(Some(request_id)),
         }
-        Some(request_id)
+    }
+
+    /// Puts back what was known of `caller` as one that waits for `request_id`, whose job may have ended
+    /// meanwhile: `None` when it did not.
+    fn leave_as(&self, request_id: &RequestId, caller: Option<Sha256Digest>, before: Option<VideoAsk>) {
+        let document = &mut self.ledger().document;
+        let runs = document.runs.iter_mut().map(|run| (&run.request_id, &mut run.asked_by));
+        let ended = document.ended.iter_mut().map(|ended| (&ended.request_id, &mut ended.asked_by));
+        for (_, asked_by) in runs.chain(ended).filter(|(id, _)| *id == request_id) {
+            match before {
+                Some(before) => asked_by.iter_mut().filter(|ask| ask.caller == caller).for_each(|ask| *ask = before),
+                None => asked_by.retain(|ask| ask.caller != caller),
+            }
+        }
     }
 
     /// Records that `caller` gave up `request_id`. Returns its job when nobody waits for that any more.

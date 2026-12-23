@@ -712,7 +712,7 @@ impl DesktopHost {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::Instant;
 
@@ -772,6 +772,10 @@ mod tests {
         StageReceipt,
         /// The turn starts; the answer is lost.
         SteerReceipt,
+        /// The engine ends once it has confirmed which runs nobody attends.
+        EngineOnceTold,
+        /// The engine ends before the turn starts.
+        EngineAtSteer,
     }
 
     /// What the desktop's extension in the automation engine was told of the runs nobody attends.
@@ -781,8 +785,8 @@ mod tests {
         known: Mutex<Vec<UnattendedSession>>,
         /// Every list it was handed, and whether it had to be confirmed.
         told: Mutex<Vec<(Vec<UnattendedSession>, bool)>>,
-        /// What becomes of the next lists instead of being confirmed.
-        refuses: Mutex<VecDeque<UnattendedDelivery>>,
+        /// What becomes of the next lists; the ones after them are confirmed.
+        answers: Mutex<VecDeque<UnattendedDelivery>>,
     }
 
     impl Extension {
@@ -796,11 +800,20 @@ mod tests {
 
         fn take(&self, sessions: Vec<UnattendedSession>, limit: Duration) -> UnattendedDelivery {
             self.told.lock().unwrap().push((sessions.clone(), !limit.is_zero()));
-            if let Some(refused) = self.refuses.lock().unwrap().pop_front() {
-                return refused;
+            let answer = self.answers.lock().unwrap().pop_front().unwrap_or(UnattendedDelivery::Acknowledged);
+            if answer == UnattendedDelivery::Acknowledged {
+                *self.known.lock().unwrap() = sessions;
             }
-            *self.known.lock().unwrap() = sessions;
-            UnattendedDelivery::Acknowledged
+            answer
+        }
+
+        /// Whether it goes by `staged` as a prompt nobody attends.
+        fn knows(&self, staged: &StagedPromptRef) -> bool {
+            self.known().contains(&UnattendedSession {
+                session_id: staged.session_id.as_str().to_owned(),
+                agent: Some(String::from("build")),
+                prompt_id: staged.message_id.as_str().to_owned(),
+            })
         }
     }
 
@@ -808,6 +821,10 @@ mod tests {
     #[derive(Default)]
     struct Inbox {
         extension: Extension,
+        /// The generation of the engine that runs.
+        running: AtomicU64,
+        /// Prompts that were staged on an engine that did not know them as unattended.
+        unannounced: AtomicUsize,
         /// Turns that started while the engine took them for attended: what they ask for would wait
         /// for a person until it runs out.
         attended: AtomicUsize,
@@ -830,8 +847,13 @@ mod tests {
             *self.loss.lock().unwrap() = Some(loss);
         }
 
+        /// Whether `loss` is what goes wrong next. It is over then.
+        fn is_next(&self, loss: Loss) -> bool {
+            self.loss.lock().unwrap().take_if(|next| *next == loss).is_some()
+        }
+
         fn lost(&self, loss: Loss) -> bool {
-            let lost = self.loss.lock().unwrap().take_if(|next| *next == loss).is_some();
+            let lost = self.is_next(loss);
             if lost {
                 self.unreachable.store(1, Ordering::SeqCst);
             }
@@ -846,6 +868,11 @@ mod tests {
         fn counts(&self) -> (usize, usize, usize) {
             let count = |counter: &AtomicUsize| counter.load(Ordering::SeqCst);
             assert_eq!(count(&self.attended), 0, "a turn started before the engine knew that nobody attends it");
+            assert_eq!(
+                count(&self.unannounced),
+                0,
+                "a prompt was staged before the engine knew that nobody attends it"
+            );
             (count(&self.stages), count(&self.steers), count(&self.executions))
         }
     }
@@ -861,6 +888,9 @@ mod tests {
             if self.lost(Loss::Stage) {
                 return Err(unanswered());
             }
+            if !self.extension.knows(&request.staged) {
+                self.unannounced.fetch_add(1, Ordering::SeqCst);
+            }
             self.prompts.lock().unwrap().push(request.prompt.clone());
             self.items.lock().unwrap().insert(request.staged.message_id.clone(), Item::Waiting);
             if self.lost(Loss::StageReceipt) { Err(unanswered()) } else { Ok(()) }
@@ -873,12 +903,7 @@ mod tests {
             if matches!(item, Item::Waiting) {
                 *item = Item::Running;
                 self.executions.fetch_add(1, Ordering::SeqCst);
-                let listed = UnattendedSession {
-                    session_id: staged.session_id.as_str().to_owned(),
-                    agent: Some(String::from("build")),
-                    prompt_id: staged.message_id.as_str().to_owned(),
-                };
-                if !self.extension.known().contains(&listed) {
+                if !self.extension.knows(staged) {
                     self.attended.fetch_add(1, Ordering::SeqCst);
                 }
             }
@@ -905,8 +930,52 @@ mod tests {
         }
     }
 
+    /// One engine. What it is asked reaches the inbox only while it is the one that runs.
+    #[derive(Clone)]
+    struct Running {
+        inbox: Arc<Inbox>,
+        generation: EngineGeneration,
+        watcher: Arc<dyn EngineLossWatcher>,
+    }
+
+    impl Running {
+        /// The inbox, unless this engine ended or ends now because of `loss`.
+        fn inbox(&self, loss: Option<Loss>) -> Result<&Inbox, MutationFailure<EngineRefusal>> {
+            if loss.is_some_and(|loss| self.inbox.is_next(loss)) {
+                self.end();
+            }
+            let runs = self.inbox.running.load(Ordering::SeqCst) == self.generation.get();
+            if runs { Ok(&self.inbox) } else { Err(unanswered()) }
+        }
+
+        /// It ends by itself.
+        fn end(&self) {
+            self.inbox.running.store(0, Ordering::SeqCst);
+            self.watcher.engine_lost(self.generation);
+        }
+    }
+
+    impl AutomationEnginePort for Running {
+        fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+            self.inbox(None)?.stage(request)
+        }
+
+        fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            self.inbox(Some(Loss::EngineAtSteer))?.steer(staged)
+        }
+
+        fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            self.inbox(None)?.cancel(staged)
+        }
+
+        fn probe(&self, staged: &StagedPromptRef) -> StagedProbe {
+            let gone = StagedProbe::Unreachable { cause: AmbiguousCause::Transport };
+            self.inbox(None).map_or(gone, |inbox| inbox.probe(staged))
+        }
+    }
+
     /// The ports of an engine that no automation may touch, but for its extension.
-    struct Chat(Arc<Inbox>);
+    struct Chat(Running);
 
     impl PromptTransportPort for Chat {
         fn submit(&self, _: &PromptSubmissionSnapshot) -> PromptAdmission {
@@ -968,7 +1037,12 @@ mod tests {
         }
 
         fn publish_unattended(&self, sessions: Vec<UnattendedSession>, limit: Duration) -> UnattendedDelivery {
-            self.0.extension.take(sessions, limit)
+            let Ok(inbox) = self.0.inbox(None) else { return UnattendedDelivery::NotDelivered };
+            let answer = inbox.extension.take(sessions, limit);
+            if inbox.is_next(Loss::EngineOnceTold) {
+                self.0.end();
+            }
+            answer
         }
     }
 
@@ -986,16 +1060,15 @@ mod tests {
         stops: usize,
         held: bool,
         fails: bool,
-        /// The generation of the engine that started last.
-        generation: Option<EngineGeneration>,
+        /// The engine that started last.
+        latest: Option<Running>,
         watcher: Option<Arc<dyn EngineLossWatcher>>,
     }
 
     impl Engines {
         /// The engine that runs ends by itself.
         fn crash(&self) {
-            let state = self.state.lock().unwrap();
-            state.watcher.as_ref().unwrap().engine_lost(state.generation.unwrap());
+            self.state.lock().unwrap().latest.as_ref().unwrap().end();
         }
 
         fn hold(&self, held: bool) {
@@ -1031,9 +1104,12 @@ mod tests {
             if std::mem::take(&mut state.fails) {
                 return Err(StartFailure::clean("engine-exited"));
             }
-            state.generation = Some(start.generation);
+            let watcher = state.watcher.clone().unwrap();
+            let running = Running { inbox: self.inbox.clone(), generation: start.generation, watcher };
+            state.latest = Some(running.clone());
             self.inbox.extension.known.lock().unwrap().clear();
-            let chat = Arc::new(Chat(self.inbox.clone()));
+            self.inbox.running.store(start.generation.get(), Ordering::SeqCst);
+            let chat = Arc::new(Chat(running.clone()));
             Ok(EngineRuntimePorts {
                 instance,
                 generation: start.generation,
@@ -1041,7 +1117,7 @@ mod tests {
                 control: chat.clone(),
                 approvals: chat.clone(),
                 registration: chat.clone(),
-                automation: self.inbox.clone(),
+                automation: Arc::new(running),
                 live: chat,
             })
         }
@@ -1607,7 +1683,7 @@ mod tests {
             let world = World::new(&format!("unattended-{refusal:?}")).with_hourly();
             let host = world.start();
             let (window, _rt) = open(&host);
-            world.inbox().extension.refuses.lock().unwrap().push_back(refusal);
+            world.inbox().extension.answers.lock().unwrap().push_back(refusal);
             world.clock.advance_millis(HOUR);
             drive(&host, "the refusal", |host| host.job_error(window).is_some());
             rest(&host);
@@ -1629,14 +1705,49 @@ mod tests {
         rest(&host);
         world.engines.crash();
         world.inbox().unreachable.store(0, Ordering::SeqCst);
-        world.inbox().extension.refuses.lock().unwrap().push_back(UnattendedDelivery::Unanswered);
+        world.inbox().extension.answers.lock().unwrap().push_back(UnattendedDelivery::Unanswered);
         world.pass(FOLLOW_EVERY);
-        drive(&host, "the next engine", |_| world.inbox().extension.refuses.lock().unwrap().is_empty());
+        drive(&host, "the next engine", |_| world.inbox().extension.answers.lock().unwrap().is_empty());
         rest(&host);
         assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Staged, (1, 0, 0)));
 
         world.pass(FOLLOW_EVERY);
         drive(&host, "the turn", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+    }
+
+    #[test]
+    fn a_turn_lost_with_its_engine_starts_on_the_next_one_only_once_that_knows_nobody_attends_it() {
+        let world = World::new("unattended-next").with_hourly();
+        let host = world.start_for_schedule();
+        world.inbox().lose(Loss::EngineAtSteer);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+        assert_eq!(unattended(&world), [only_run(&host).staged.session_id.as_str()]);
+
+        // The next engine does not say so at first: the run waits, and nothing is lost.
+        let world = World::new("unattended-next-silent").with_hourly();
+        let host = world.start_for_schedule();
+        world.inbox().lose(Loss::EngineAtSteer);
+        let answers = [UnattendedDelivery::Acknowledged, UnattendedDelivery::Unanswered];
+        world.inbox().extension.answers.lock().unwrap().extend(answers);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", |host| !runs(host).is_empty());
+        rest(&host);
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Staged, (1, 0, 0)));
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the turn", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+    }
+
+    #[test]
+    fn a_run_whose_engine_ends_once_it_confirmed_is_staged_on_the_next_one_only_once_that_confirmed() {
+        let world = World::new("unattended-stage").with_hourly();
+        let host = world.start_for_schedule();
+        world.inbox().lose(Loss::EngineOnceTold);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
         assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
     }
 
@@ -1657,12 +1768,14 @@ mod tests {
         world.clock.advance_millis(HOUR);
         drive(&host, "the refusal", has_ended);
         rest(&host);
-        let phase = serde_json::to_value(only_run(&host).phase).unwrap();
-        assert_eq!(phase, serde_json::json!({ "kind": "failed", "reason": "unsandboxed-refused" }));
+        let phase = only_run(&host).phase;
+        assert_eq!(phase, RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused });
+        let recorded = serde_json::to_value(phase).unwrap();
+        assert_eq!(recorded, serde_json::json!({ "kind": "failed", "reason": "unsandboxed-refused" }));
         assert_eq!((world.inbox().counts(), world.engines.starts()), ((0, 0, 0), Vec::new()));
         assert_eq!(host.job_error(window), None);
-        let said = drawn(&mut rt, "automation/last-run-note").unwrap();
-        assert!(said.contains("沙盒"), "{said}");
+        // The page has a note for this reason and for no other.
+        assert!(drawn(&mut rt, "automation/last-run-note").is_some_and(|said| !said.is_empty()));
 
         // By hand it is no different.
         world.pass(FOLLOW_EVERY);

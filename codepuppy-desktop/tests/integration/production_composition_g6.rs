@@ -27,6 +27,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{
@@ -56,9 +57,9 @@ use codepuppy_desktop::composition::{CompositionError, DenyPreviews};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics};
 use codepuppy_desktop::{
-    AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError, HostSeams, LinkOutcome,
-    ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile, compose_with_sealer,
-    production_host,
+    AccountEpochSink, AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError,
+    HostSeams, LinkOutcome, ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile,
+    compose_with_sealer, production_host,
 };
 use codepuppy_engine::sidecar_wire::{CloudCallContext, CloudCallRequest, CloudCallTool, JsonDocument};
 use codepuppy_engine::{
@@ -69,7 +70,10 @@ use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
-use codepuppy_platform::web_surface::{McpAppBinding, OffscreenCaptureSpec, SurfaceSpec, preview_document_url};
+use codepuppy_platform::web_surface::{
+    BackendOperation, EpochWipeReport, McpAppBinding, OffscreenCaptureSpec, SurfaceSpec, WalletOwner,
+    preview_document_url,
+};
 use codepuppy_platform::{
     EgressProxyHost, EgressTarget, HostTarget, ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend,
     PreviewDocumentSource, ProxyFence, PtySessionSpec, PtySize, WebSurfaceError, directory_identity, host_target,
@@ -722,6 +726,54 @@ fn quitting_right_after_the_sign_out_leaves_no_wallet_session_on_the_disk() {
     assert!(!session.exists());
     assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
     assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "the wipe is not the UI thread's");
+}
+
+/// A wipe the disk refuses is tried again at the next account change and at the end of the host, and
+/// one that never succeeds is reported as unfinished. The thread that draws hears of a change; another
+/// one wipes.
+#[test]
+fn a_wipe_the_disk_refuses_is_tried_again_and_never_on_the_ui_thread() {
+    struct StubbornDisk {
+        refusals: Mutex<u32>,
+        ended_on: Mutex<Vec<ThreadId>>,
+        wiped_on: Mutex<Vec<ThreadId>>,
+    }
+    impl AccountEpochSink for StubbornDisk {
+        fn account_epoch_changed(&self, _: AccountEpoch, _: WalletOwner) -> EpochWipeReport {
+            self.ended_on.lock().unwrap().push(std::thread::current().id());
+            EpochWipeReport::default()
+        }
+        fn wipe_ended_epochs(&self) -> EpochWipeReport {
+            self.wiped_on.lock().unwrap().push(std::thread::current().id());
+            let mut refusals = self.refusals.lock().unwrap();
+            let failures = if *refusals > 0 { vec![BackendOperation::WipePartition] } else { Vec::new() };
+            *refusals = refusals.saturating_sub(1);
+            EpochWipeReport { failures, ..EpochWipeReport::default() }
+        }
+    }
+
+    // The start wipes once, the sign-in and the sign-out once each, and the end only what is left.
+    for (refusals, wipes, unfinished) in [(0, 3, 0), (2, 3, 0), (3, 4, 0), (u32::MAX, 4, 1)] {
+        let root = TempRoot::new("g6-stubborn", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let mut environment = HostEnvironment::production(production_ports_of(&root, &outside)).unwrap();
+        let disk =
+            StubbornDisk { refusals: Mutex::new(refusals), ended_on: Mutex::default(), wiped_on: Mutex::default() };
+        let disk = Arc::new(disk);
+        environment.web_surfaces = Some(disk.clone());
+        let host = fixtures::sealed_composition(&root).desktop_host(outside.config(), environment);
+        let (window, _rt) = open_drawn(&host, Surface::Account);
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        sign_in(&host, &outside, window, SUBJECT);
+        sign_out(&host, window);
+        poll_until(&host, "the wipes", |host| host.pending_background_jobs() == 0);
+        let report = host.shutdown(Duration::from_secs(10));
+        assert_eq!(report.unconfirmed_work, unfinished, "{refusals} refusals");
+        let (ui, wiped_on) = (std::thread::current().id(), disk.wiped_on.lock().unwrap());
+        assert_eq!(wiped_on.len(), wipes, "{refusals} refusals");
+        assert!(wiped_on.iter().all(|thread| *thread != ui), "a wipe on the UI thread");
+        assert_eq!(*disk.ended_on.lock().unwrap(), [ui, ui], "a sign-in and a sign-out");
+    }
 }
 
 /// AC-13: the epoch starts over with every run. Account A leaves a wallet session and is not restored;

@@ -159,7 +159,7 @@ app.whenReady().then(async () => {
  * For the development channel, whose name and data the native one of that channel lies beside. `prod` is the only environment the
  * client knows; the addresses that come with it are taken away again when it runs.
  */
-const OLDER_BUILD = { ALPHA_ENV: "prod", OPENCODE_CHANNEL: "dev" }
+const OLDER_BUILD = { channel: "dev", environment: "prod" }
 
 /** The Electron client as its own package builds it. It is built again when `packages` changed since. */
 async function olderClientBuild() {
@@ -169,20 +169,20 @@ async function olderClientBuild() {
     const context = join(dirname(entry), "build-context.json")
     if (!existsSync(entry) || !existsSync(context)) return
     const { channel, environment, identity } = JSON.parse(readFileSync(context, "utf8"))
-    if (channel !== OLDER_BUILD.OPENCODE_CHANNEL || environment !== OLDER_BUILD.ALPHA_ENV) return
+    if (channel !== OLDER_BUILD.channel || environment !== OLDER_BUILD.environment) return
     const commit = JSON.parse(identity["import.meta.env.CODEPUPPY_BUILD_COMMIT"]) as string
     return Bun.spawnSync(["git", "diff", "--quiet", commit, "--", "packages"], { cwd: repository }).exitCode === 0 ? commit : undefined
   }
   if (!builtFrom()) {
     const gate = Bun.which("gate") ? ["gate", "slot", "--"] : []
     for (const step of [["scripts/predev.ts"], ["scripts/launch.ts", "build"]]) {
-      const build = Bun.spawn([...gate, process.execPath, ...step], { cwd: uiMac, env: { ...process.env, ...OLDER_BUILD }, stdout: "ignore", stderr: "inherit" })
+      const build = Bun.spawn([...gate, process.execPath, ...step], { cwd: uiMac, env: { ...process.env, ALPHA_ENV: OLDER_BUILD.environment, OPENCODE_CHANNEL: OLDER_BUILD.channel }, stdout: "ignore", stderr: "inherit" })
       if ((await build.exited) !== 0) throw new Error(`${step.join(" ")} did not build the older client`)
     }
   }
   const sourceCommit = builtFrom()
   if (!sourceCommit) throw new Error("the build of the older client is not of these sources")
-  return { version: declared.version, channel: OLDER_BUILD.OPENCODE_CHANNEL, environment: OLDER_BUILD.ALPHA_ENV, sourceCommit, entrySha256: sha256(readFileSync(entry)) }
+  return { version: declared.version, ...OLDER_BUILD, sourceCommit, entrySha256: sha256(readFileSync(entry)) }
 }
 
 /**
@@ -224,12 +224,12 @@ function ownersSide() {
   const configs = existsSync(state) ? readdirSync(state).map((name) => join(state, name, "alpha.jsonc")).filter((file) => existsSync(file)) : []
   const names = ["", "Application Support", "Caches", "HTTPStorages", "Logs", "Preferences", "Saved Application State"].flatMap((folder) => {
     const at = join(library, folder)
-    return existsSync(at) ? readdirSync(at).filter((name) => /codepuppy|code puppy|alpha-code|opencode|electron/i.test(name)).map((name) => join(folder, name)) : []
+    return existsSync(at) ? readdirSync(at).filter((name) => /codepuppy|code puppy|opencode|electron/i.test(name)).map((name) => join(folder, name)) : []
   })
   const text = configs.map((file) => readFileSync(file, "utf8"))
   return {
     names: names.sort(),
-    alphaCodeState: { present: existsSync(dirname(state)), configs: configs.length, sha256: text.map(sha256), linesOnWorktrees: text.join("\n").split("\n").filter((line) => /worktrees|\/wt\//.test(line)).length },
+    installedState: { present: existsSync(dirname(state)), configs: configs.length, sha256: text.map(sha256), linesOnWorktrees: text.join("\n").split("\n").filter((line) => /worktrees|\/wt\//.test(line)).length },
   }
 }
 
@@ -455,7 +455,7 @@ async function main() {
     const now = ownersSide()
     const strays = now.names.filter((name) => !owners.names.includes(name))
     expect(strays.length === 0, `new in the owner's library: ${strays.join(", ")}`)
-    expect(Bun.deepEquals(now.alphaCodeState, owners.alphaCodeState), "the owner's alpha-code-state changed")
+    expect(Bun.deepEquals(now.installedState, owners.installedState), "the state of the owner's installed client changed")
 
     const programsOf = (seen: { seen: { program: string }[] }) => [...new Set(seen.seen.map((one) => one.program.replace(/^.*\/native-coexistence-[^/]+/, "")))].sort()
     const facts = {
@@ -507,7 +507,7 @@ async function main() {
         broughtToFront: fronts.filter((pid) => ours.has(pid)).length,
         connections: { samples, remote: remotes.length, refused: [...new Set(lines<{ refused?: string }>().flatMap((line) => line.refused?.replace(homedir(), "~") ?? []))].sort() },
         keptBack: [...new Set(lines<{ keptBack?: string }>().flatMap((line) => line.keptBack ?? []))].sort(),
-        ownersLibrary: { newNames: strays.length, alphaCodeState: now.alphaCodeState },
+        ownersLibrary: { newNames: strays.length, installedState: now.installedState },
       },
       ownedChildrenAfterExit: orphans.length,
     }

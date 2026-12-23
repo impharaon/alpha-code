@@ -1461,6 +1461,57 @@ mod tests {
         }
     }
 
+    /// The user edits these files in other programs too. Nobody tells the application: it finds out by
+    /// itself, as long as it is polled.
+    #[test]
+    fn a_memory_file_that_is_changed_or_removed_outside_is_followed_without_being_told() {
+        const OWN: &str = "fbe36458120d71342f60b678619dd8fc.md";
+        let root = Root::new("carried-outside");
+        let host = crate::desktop_host(&root.0, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        root.0.memory.commit_memory(&MemoryScope::UserPrivate, None, b"- [x] of the user\n").unwrap();
+        open_with_memory(&host, &root, window, "/work/open", "- [x] of the project\n");
+        host.flush_background();
+        let project = MemoryScope::Project(host.workspaces_snapshot().open[0].project.clone());
+        let own = || carried(&root).get(OWN).map(|text| text.split_once('\n').unwrap().1.to_owned());
+        let both = || (own(), carried_in(&root, "/work/open"));
+        let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));
+        let nothing = || Some(String::new());
+        let follows = |expected: (Option<String>, Option<String>)| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while both() != expected {
+                assert!(Instant::now() < deadline, "{:?} did not become {expected:?}", both());
+                std::thread::sleep(Duration::from_millis(5));
+                host.poll_background();
+            }
+        };
+        assert_eq!(both(), (item("of the user"), item("of the project")));
+
+        let edit = |scope: &MemoryScope, text: &str| std::fs::write(root.0.memory.path(scope), text).unwrap();
+        // As long as before, so only what it says is different.
+        edit(&project, "- [x] of the PROJECT\n");
+        follows((item("of the user"), item("of the PROJECT")));
+        // The last entry goes, by an edit in one file and with the file in the other.
+        edit(&project, "");
+        follows((item("of the user"), nothing()));
+        std::fs::remove_file(root.0.memory.path(&MemoryScope::UserPrivate)).unwrap();
+        follows((nothing(), nothing()));
+        // A file that is written anew is carried again.
+        edit(&MemoryScope::UserPrivate, "- [x] once more\n");
+        follows((item("once more"), nothing()));
+
+        // At rest nothing is left to do, and a memory that is switched off is not even followed.
+        host.settings_action(window, SettingsAction::SetMemoryInject(false)).unwrap();
+        host.flush_settings();
+        edit(&MemoryScope::UserPrivate, "- [x] while it is off\n");
+        let watched = Instant::now() + 3 * crate::application::background::TICK_EVERY;
+        while Instant::now() < watched {
+            host.poll_background();
+            assert_eq!(both(), (nothing(), nothing()));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn memory_that_was_turned_off_stays_off_while_the_settings_cannot_be_read() {
         let root = Root::new("carried-unread");

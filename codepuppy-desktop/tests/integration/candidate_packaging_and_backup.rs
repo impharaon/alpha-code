@@ -402,8 +402,8 @@ fn an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once(
         drop((rt, host));
 
         let host = at_the_hour(&world);
-        let ran = (world.engine.prompts_of("写一份晨报"), runs_of(&host).len());
-        assert_eq!(ran, (1, 1), "its own task ran once");
+        assert_eq!(world.engine.prompts_of("写一份晨报"), 1, "its own task is sent once");
+        assert_eq!(runs_of(&host).len(), 1, "its own task ran once");
         assert_eq!(world.engine.prompts_of("旧端的晨报"), 0, "the other's task is the other's");
         assert_eq!(host.account_snapshot().unwrap().account.unwrap().as_str(), "acct_native");
         host.shutdown(PATIENCE);

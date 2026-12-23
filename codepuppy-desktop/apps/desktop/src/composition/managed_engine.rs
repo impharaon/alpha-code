@@ -62,7 +62,7 @@ use super::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts,
     EngineStart,
 };
-use super::local::{data_root_fence, policy_account};
+use super::local::{data_root_fence_of, policy_account};
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening};
 use crate::application::approval_desk::WriteFence;
@@ -599,6 +599,8 @@ struct Prepared {
     data_root: CanonicalDirectory,
     /// Where the engine keeps its data, cache and state.
     storage: Vec<CanonicalDirectory>,
+    /// The folder of its database, and of the tool policy it goes by.
+    data: CanonicalDirectory,
     scratch: CanonicalDirectory,
     workspace: CanonicalDirectory,
 }
@@ -708,6 +710,7 @@ impl ManagedEngineActivator {
         }
         Ok(Prepared {
             data_root: directory(self.layout.root())?,
+            data: directory(&storage.data)?,
             storage: [&storage.data_home, &storage.cache_home, &storage.state_home]
                 .into_iter()
                 .map(|home| directory(home))
@@ -783,7 +786,9 @@ impl ManagedEngineActivator {
     ) -> Result<(String, WriteFence), StartFailure> {
         let refused = || StartFailure::clean("engine-fence-refused");
         let (data_root, scratch) = (prepared.data_root.clone(), prepared.scratch.clone());
-        let mut spec = data_root_fence(&self.layout, &self.policy, data_root, scratch).ok_or_else(refused)?;
+        let (home, data) = (Some(prepared.home.as_path()), Some(&prepared.data));
+        let mut spec =
+            data_root_fence_of(&self.layout, &self.policy, data_root, scratch, home, data).ok_or_else(refused)?;
         spec.writable_roots.push(prepared.workspace.clone());
         spec.engine_storage.clone_from(&prepared.storage);
         spec.loopback_egress_proxy_port = proxy_port;

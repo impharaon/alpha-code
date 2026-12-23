@@ -30,6 +30,7 @@ use super::background::HostApply;
 use super::cloud::{EngineCloudCall, JobNews};
 use super::startup::ExtensionsRestore;
 use super::*;
+use crate::composition::local::protected_for_user;
 
 /// What the engine that asks was started with.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,12 +331,13 @@ pub(super) fn linked(status: &codepuppy_cloud::JobStatus) -> LinkedCloudJob {
 
 impl HostCore {
     fn sidecar_answers(&self) -> SidecarAnswers {
+        let protected = Arc::clone(&self.approvals.protected);
         SidecarAnswers {
             extensions: Arc::downgrade(&self.extensions.host),
             restore: Arc::clone(&self.extensions.restore),
             automations: Arc::downgrade(&self.automation.host),
             cloud: Arc::clone(&self.cloud),
-            writes: SidecarWrites::new(Arc::clone(&self.approvals.protected)),
+            writes: SidecarWrites::new(Arc::new(move || protected_for_user(protected()))),
             language: customization::language(self.locale),
             ids: Arc::clone(&self.ids),
             clock: Arc::clone(&self.clock),

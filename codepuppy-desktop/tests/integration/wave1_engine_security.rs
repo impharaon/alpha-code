@@ -1244,12 +1244,23 @@ mod approvals {
             (format!("{work}/.git/hooks/pre-commit"), Probe::Denied, Scope::Protected),
             (format!("{work}/link/state/x.json"), Probe::Denied, Scope::Protected),
             (format!("{data}/state/x.json"), Probe::Denied, Scope::Protected),
-            (format!("{around}/new.txt"), Probe::Denied, Scope::Ineligible),
+            // It holds the data root: the folder may be approved, and the data root stays closed in it.
+            (format!("{around}/new.txt"), Probe::Denied, Scope::NeedsApproval),
+            (String::from("/new.txt"), Probe::Denied, Scope::Ineligible),
             (format!("{work}/file.txt/below"), Probe::Unknown, Scope::Ineligible),
         ] {
             assert_eq!(probe(&path, Some(&fence)), probed, "{path}");
             let (revision, target) = scope(&path, Some(&fence));
             assert_eq!((revision, target.outcome, &target.absolute), (3, scoped, &path), "{path}");
+        }
+        let granted = WriteFence { revision: 4, writable: vec![CanonicalDirectory::new(around.clone()).unwrap()] };
+        let policy = format!("{data}/opencode/data/opencode/codepuppy-tool-policy/x.json");
+        for (path, probed) in [
+            (format!("{around}/new.txt"), Probe::Writable),
+            (format!("{data}/state/x.json"), Probe::Denied),
+            (policy, Probe::Denied),
+        ] {
+            assert_eq!(probe(&path, Some(&granted)), probed, "{path}");
         }
         // The folder an approval would open is the real one.
         assert_eq!(scope(&format!("{work}/src/../../other/new.txt"), Some(&fence)).1.real_directory, other);
@@ -1739,6 +1750,79 @@ mod launch_inputs {
             assert!(!switched(value), "{value:?}");
         }
         assert!(!ManagedEngineConfig::bundled(&layout).memory_inject_disabled, "nobody was asked");
+    }
+
+    /// The profile of a start, in the kernel, once the whole home and a protected folder are in the list
+    /// of granted ones: what a card may open is open, what is protected in it is not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_granted_home_opens_without_what_is_protected_in_it() {
+        let bench = Bench::new("s3a1-home");
+        let home = bench.app.join("home");
+        let own = [".config", ".zsh_sessions", "dotfiles/opencode", "projects"];
+        for folder in own {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        // As many keep it: the folder of settings is a link into a repository of the user.
+        std::os::unix::fs::symlink(home.join("dotfiles/opencode"), home.join(".config/opencode")).unwrap();
+        let granted = [home.clone(), home.join("dotfiles/opencode")].map(|folder| {
+            let path = folder.to_str().unwrap().to_owned();
+            json!({ "sourcePath": path, "targetPath": path, "kind": "directory" })
+        });
+        bench.write(LayoutKey::WriteLocations, &json!({ "v": 1, "entries": granted }).to_string());
+        let profile = bench.activator.spec(&bench.start(EPOCH)).unwrap().seatbelt_profile.unwrap();
+        let run = |script: String| {
+            let command = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, "/bin/sh", "-c", &script])
+                .output();
+            command.unwrap()
+        };
+        let probe = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .status();
+        if !probe.is_ok_and(|status| status.success()) {
+            return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+        }
+        let root = std::fs::canonicalize(&bench.root.path).unwrap();
+        let writes = |path: &Path| {
+            let ran = run(format!("mkdir -p \"$(dirname '{0}')\" && echo x > '{0}'", path.display()));
+            assert_eq!(ran.status.success(), path.exists(), "{path:?}: {ran:?}");
+            ran.status.success()
+        };
+        for open in ["notes.md", ".config/git/ignore", ".zsh_history", "projects/new/file.txt", "dotfiles/zshrc"] {
+            assert!(writes(&home.join(open)), "{open}");
+        }
+        let storage = root.join("opencode/data/opencode");
+        assert!(writes(&storage.join("opencode.db")), "the engine's own storage");
+        let in_home = [
+            ".config/opencode/opencode.json",
+            "dotfiles/opencode/opencode.json",
+            ".opencode/plugins/x.js",
+            "opencode.json",
+            "opencode.jsonc",
+            ".zsh_sessions/x.session",
+            ".zcompdump",
+            ".zcompdump-mac-5.9.zwc",
+        ];
+        for closed in in_home {
+            assert!(!writes(&home.join(closed)), "{closed}");
+        }
+        let layout = bench.layout();
+        let below = |key| root.join(below(&layout, layout.path(key)));
+        assert!(!writes(&storage.join("codepuppy-tool-policy/x.json")), "the tool policy in that storage");
+        assert!(!writes(&below(LayoutKey::EngineGlobal).join("opencode.json")));
+        for store in [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad].map(below) {
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(store.join("token"), "c5-secret").unwrap();
+            assert!(!run(format!("echo x > '{}/new'", store.display())).status.success(), "{store:?}");
+            for read in ["cat", "cp", "ls"] {
+                let to = if read == "cp" { format!("'{}/copy'", home.display()) } else { String::new() };
+                let ran = run(format!("{read} '{}/token' {to}", store.display()));
+                assert!(!ran.status.success() && ran.stdout.is_empty(), "{read} {store:?}: {ran:?}");
+            }
+            let moved = run(format!("mv '{}' '{}/stolen'", store.display(), home.display()));
+            assert!(!moved.status.success(), "{store:?}");
+        }
     }
 
     fn project() -> ApprovalScope {

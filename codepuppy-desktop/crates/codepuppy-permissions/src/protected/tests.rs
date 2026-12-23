@@ -1,0 +1,111 @@
+use super::*;
+use crate::tests::support::{dir, target};
+
+const DATA: &str = "/Users/a/Library/Application Support/U";
+
+fn listed() -> ProtectedRoots {
+    ProtectedRoots::new(vec![dir(DATA)]).with_home(&dir("/Users/a"))
+}
+
+#[test]
+fn a_path_stands_where_the_nearest_root_around_it_puts_it() {
+    let protected = ProtectedRoots::new(vec![dir("/Users/a/data")]);
+    let writable = [dir("/Users/a/work"), dir("/Users/a/data/scratch")];
+    for (path, standing) in [
+        ("/Users/a/work", WriteStanding::Writable),
+        ("/Users/a/work/src/new.rs", WriteStanding::Writable),
+        ("/Users/a/data/scratch/x", WriteStanding::Writable),
+        ("/Users/a/data", WriteStanding::Protected),
+        ("/Users/a/data/state/x", WriteStanding::Protected),
+        ("/Users/a/work/.git/hooks", WriteStanding::Protected),
+        ("/Users/a", WriteStanding::AroundProtected),
+        ("/", WriteStanding::AroundProtected),
+        ("/Users/a/workshop", WriteStanding::Outside),
+        ("/Users/ab", WriteStanding::Outside),
+    ] {
+        assert_eq!(protected.standing(path, &writable), standing, "{path}");
+    }
+}
+
+/// The three cases: a protected location is refused, a folder that holds one may be approved, and once
+/// it is, everything in it opens but the protected location.
+#[test]
+fn a_folder_around_a_protected_location_opens_without_it() {
+    let protected = listed();
+    let refused = |path: &str| protected.protects(&target(path, path, 1, 1));
+    for own in [
+        "/Users/a/.config/opencode",
+        "/Users/a/.config/opencode/plugins",
+        "/Users/a/.opencode",
+        "/Users/a/.zsh_sessions",
+        "/Users/a/.zcompdump-mac-5.9",
+        DATA,
+        "/Users/a/Library/Application Support/U/credentials",
+    ] {
+        assert!(refused(own), "{own}");
+    }
+    for around in ["/Users/a", "/Users/a/.config", "/Users/a/Library/Application Support", "/Users"] {
+        assert!(!refused(around), "{around}");
+        assert_eq!(protected.standing(around, &[]), WriteStanding::AroundProtected, "{around}");
+        assert_eq!(protected.standing(around, &[dir(around)]), WriteStanding::Writable, "{around}");
+    }
+
+    let home = [dir("/Users/a")];
+    for open in ["/Users/a/notes.md", "/Users/a/.config/git/ignore", "/Users/a/.zsh_history", "/Users/a/.zshrc"] {
+        assert_eq!(protected.standing(open, &home), WriteStanding::Writable, "{open}");
+    }
+    for closed in [
+        "/Users/a/.config/opencode/opencode.json",
+        "/Users/a/.opencode/agent/x.md",
+        "/Users/a/opencode.json",
+        "/Users/a/opencode.jsonc",
+        "/Users/a/.zsh_sessions/1.session",
+        "/Users/a/.zcompdump",
+        "/Users/a/.zcompdump-mac-5.9.zwc",
+        "/Users/a/Library/Application Support/U/settings.json",
+    ] {
+        assert_eq!(protected.standing(closed, &home), WriteStanding::Protected, "{closed}");
+        // Not even a folder opened in the protected location itself lifts it.
+        let inside = [dir(closed)];
+        let lifted = protected.standing(closed, &inside) == WriteStanding::Writable;
+        assert_eq!(lifted, closed.starts_with(DATA), "{closed}: only the data root has storage of its own");
+    }
+}
+
+/// The engine's storage lies in the data root and is open; the tool policy lies in that storage.
+#[test]
+fn the_storage_of_the_engine_is_open_but_not_what_it_is_governed_by() {
+    let protected = listed();
+    let storage = [dir("/Users/a/Library/Application Support/U/opencode/data")];
+    let below = |name: &str| format!("{DATA}/{name}");
+    let standing = |name: &str| protected.standing(&below(name), &storage);
+    assert_eq!(standing("opencode/data/opencode/opencode.db"), WriteStanding::Writable);
+    assert_eq!(standing("opencode/data/opencode/codepuppy-tool-policy/x.json"), WriteStanding::Protected);
+    assert_eq!(standing("state/engine/engine-global/config.json"), WriteStanding::Protected);
+    for store in ["credentials", "runtimes/connector-runtime", "Crashpad"] {
+        assert!(protected.credentials().contains(&ProtectedLocation::Subtree(below(store))), "{store}");
+    }
+    let elsewhere = ProtectedRoots::default().with_engine_data(&dir("/xdg/opencode"));
+    let policy = "/xdg/opencode/codepuppy-tool-policy/x.json";
+    assert_eq!(elsewhere.standing(policy, &[dir("/xdg")]), WriteStanding::Protected);
+}
+
+#[test]
+fn a_location_behind_a_link_is_protected_where_it_really_is_too() {
+    let protected = listed()
+        .followed(|path| path.strip_prefix("/Users/a/.config/").map(|name| format!("/Users/a/dotfiles/{name}")));
+    let home = [dir("/Users/a")];
+    for closed in ["/Users/a/.config/opencode/x", "/Users/a/dotfiles/opencode/x"] {
+        assert_eq!(protected.standing(closed, &home), WriteStanding::Protected, "{closed}");
+    }
+    assert_eq!(protected.standing("/Users/a/dotfiles/zshrc", &home), WriteStanding::Writable);
+}
+
+#[test]
+fn the_file_system_itself_is_no_folder_to_grant() {
+    for root in ["/", "C:\\", "C:/", "C:"] {
+        assert!(is_file_system(root), "{root}");
+    }
+    assert!(!is_file_system("/Users") && !is_file_system("C:/work"));
+    assert!(ProtectedRoots::default().protects(&target("/", "/", 1, 1)));
+}

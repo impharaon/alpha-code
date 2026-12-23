@@ -93,6 +93,8 @@ pub fn sample(fixture: &str) -> Value {
 pub struct Asked {
     /// `POST /v1/cloud/jobs`, without the query.
     pub line: String,
+    /// By their names in lower case.
+    pub headers: BTreeMap<String, String>,
     pub bearer: Option<String>,
     /// `Null` when it is no JSON.
     pub body: Value,
@@ -131,25 +133,22 @@ pub fn exchange(stream: &TcpStream, answer: &dyn Fn(&Asked) -> Reply) -> std::io
     if line.trim().is_empty() {
         return Ok(());
     }
-    let (mut length, mut bearer) = (0, None);
+    let mut headers = BTreeMap::new();
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
             return Ok(());
         }
         let Some((name, value)) = header.trim_end().split_once(':') else { break };
-        match name.to_ascii_lowercase().as_str() {
-            "content-length" => length = value.trim().parse().unwrap_or(0),
-            "authorization" => bearer = value.trim().strip_prefix("Bearer ").map(str::to_owned),
-            _ => {}
-        }
+        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
     }
-    let mut bytes = vec![0; length];
+    let bearer = headers.get("authorization").and_then(|value| value.strip_prefix("Bearer ")).map(str::to_owned);
+    let mut bytes = vec![0; headers.get("content-length").and_then(|length| length.parse().ok()).unwrap_or(0)];
     reader.read_exact(&mut bytes)?;
     let line = line.trim_end().trim_end_matches(" HTTP/1.1");
     let line = line.split('?').next().unwrap();
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let asked = Asked { line: line.to_owned(), bearer, body, bytes };
+    let asked = Asked { line: line.to_owned(), headers, bearer, body, bytes };
     let mut stream = stream;
     let (status, headers, body) = match answer(&asked) {
         Reply::Json(status, Value::Null) => (status, Vec::new(), Vec::new()),
@@ -943,6 +942,11 @@ pub struct World {
 impl World {
     pub fn new(name: &str) -> World {
         let folder = TempRoot::new(&format!("{name}-folder"), BuildChannel::Dev);
+        Self::over(TempRoot::new(name, BuildChannel::Dev), folder, CountingKeys::default())
+    }
+
+    /// The same on a data root and a folder of the caller's choice.
+    pub fn over(root: TempRoot, folder: TempRoot, keys: CountingKeys) -> World {
         std::fs::create_dir_all(&folder.path).unwrap();
         let platform = Platform::start();
         let network = ThisComputer {
@@ -950,7 +954,6 @@ impl World {
             platform: platform.url.clone(),
             refused: Mutex::default(),
         };
-        let root = TempRoot::new(name, BuildChannel::Dev);
         World {
             engine: Engine::start(&root.path),
             root,
@@ -959,7 +962,7 @@ impl World {
             network: Arc::new(network),
             upstream: ToUpstream::start(),
             browser: Arc::default(),
-            keys: Arc::default(),
+            keys: Arc::new(keys),
             clock: Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW))),
             ids: Arc::default(),
         }
@@ -1048,7 +1051,18 @@ pub fn id_of(rt: &Runtime<WindowShell>) -> WindowId {
 /// Draws `rt` as its own polls do until `done`.
 #[track_caller]
 pub fn until(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
-    let deadline = Instant::now() + PATIENCE;
+    until_within(rt, PATIENCE, what, done);
+}
+
+/// [`until`] for what may take longer, like the start of a real engine.
+#[track_caller]
+pub fn until_within(
+    rt: &mut Runtime<WindowShell>,
+    patience: Duration,
+    what: &str,
+    done: impl Fn(&Runtime<WindowShell>) -> bool,
+) {
+    let deadline = Instant::now() + patience;
     while !done(rt) {
         let said = host_of(rt).job_error(id_of(rt));
         assert!(Instant::now() < deadline, "{what} did not happen; the window says {said:?}");

@@ -1,0 +1,62 @@
+{
+  "schema": "codepuppy.release.manifest.v1",
+  "channel": "dev",
+  "version": "0.1.0",
+  "releaseTag": "v0.1.0",
+  "repo": "impharaon/alpha-code",
+  "publishedAt": "2026-12-23T00:04:32.000Z",
+  "keyId": "cd887b3452a4dfdf3799487116b38e364df186c5506ae97fb72d3f85c42cef83",
+  "artifacts": [
+    {
+      "filename": "CodePuppyNative-0.1.0-mac-arm64.dmg",
+      "platform": "darwin",
+      "arch": "arm64",
+      "kind": "installer",
+      "size": 72506265,
+      "sha512": "SnVi+QMhYszQp6SdEw2t/td4EEiAI4HpNNVg6IJWZEKd+UJVL9ljeAsEwehWl4jRuJxzzVtFFRVbvF6BotEKXg==",
+      "sha256": "2a3cda16c5de9ec46bc9d76e0accd960375a9a842c02b6ddb01cd57a8824c8c9",
+      "signing": {
+        "type": "apple",
+        "signed": false,
+        "identity": null,
+        "teamId": null,
+        "notarized": false,
+        "stapled": false
+      }
+    },
+    {
+      "filename": "CodePuppyNative-0.1.0-mac-arm64.zip",
+      "platform": "darwin",
+      "arch": "arm64",
+      "kind": "updater-archive",
+      "size": 72942405,
+      "sha512": "dY8HwscYtUdnyNMi+aKItIdElGzUMjnNOOKjFrSnN9z6FDmCYgd2rhiVcFF91u563LzDKotyKs/UIGC4x4Zypg==",
+      "sha256": "19b09bb4db1f58d69752db5a444532567a8dca0cb92159e7a783318520875ec7",
+      "signing": {
+        "type": "apple",
+        "signed": false,
+        "identity": null,
+        "teamId": null,
+        "notarized": false,
+        "stapled": false
+      }
+    }
+  ],
+  "updater": {
+    "feeds": [
+      {
+        "filename": "latest-mac.yml",
+        "size": 392,
+        "sha256": "d9a4b5c36e13771e7b8b2b3125a453b53d1d8128a37627ddefd9e1268acb4929",
+        "version": "0.1.0"
+      }
+    ]
+  },
+  "sbom": {
+    "filename": "sbom.cdx.json",
+    "size": 60887,
+    "sha256": "eeaecaad41a64650ca2d6952784e60610569887d20b2ee42272f9cfee44c9ef5",
+    "format": "CycloneDX-1.6",
+    "componentCount": 175
+  }
+}

@@ -28,7 +28,7 @@ pub use client::{
 pub use connection::{
     ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorSignIn, ConnectorState, DirectoryRefusal,
     DirectoryTranslator, DisconnectReport, EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError,
-    OpenError, SignInState, StopAuthority,
+    EngineTraffic, OpenError, SignInState, StopAuthority,
 };
 pub use managed::{
     EngineLost, EngineStreamChannel, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,

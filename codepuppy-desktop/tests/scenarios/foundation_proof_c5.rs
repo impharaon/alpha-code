@@ -22,6 +22,8 @@
 mod fixtures;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/sockets.rs"]
+mod sockets;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -29,7 +31,7 @@ mod wave2;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -59,7 +61,7 @@ use codepuppy_desktop::{
 };
 use codepuppy_engine::{
     ClientTimeouts, ConnectionPhase, EngineApproval, EngineEndpoint, EngineHttpClient, EngineLiveNotification,
-    EngineReadError, HandshakeError, ManagedEngineProcess, ManagedLimits, ManagedNodeRuntime,
+    EngineReadError, HandshakeError, ManagedLimits, ManagedNodeRuntime,
 };
 use codepuppy_session::timeline::{ExecutionStatus, HistorySnapshot, MessageRole};
 use codepuppy_session::{
@@ -71,9 +73,14 @@ use feature_conversation::COMPOSER;
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
 use production::*;
 use serde_json::{Value, json};
+use sockets::*;
 use support::*;
 
 const SUBJECT: &str = "acct_user_1";
+/// A catalog as the platform sends it.
+const MODEL_CATALOG: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+);
 /// Longer than the engine of this repository needs to start from its sources on a busy computer.
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -481,19 +488,18 @@ impl Machine {
         (composed.desktop_host(config), activator)
     }
 
-    /// What earlier runs left in the data root: the models the engine registered and the platform
-    /// catalog that was applied.
+    /// What earlier runs left in the data root: the models the engine registered and the catalog the
+    /// platform sent.
     fn ran_before(&self) {
         let composition = self.root.compose();
         write_engine_models(&composition, &[(PLATFORM, "fable")]);
-        let model = json!({
-            "id": "fable", "pricing": { "input": 1, "output": 1 }, "display": { "name": "Fable", "brand": "test" },
-            "limits": { "context": 128_000, "output": 8_000 }, "imageInput": false,
-        });
-        let platform =
-            json!({ "fetchedAt": "2026-12-22T00:00:00Z", "pricingBasisModelId": "fable", "models": [model] });
-        let catalog = json!({ "generation": 1, "platform": platform });
-        write(composition.layout.path(LayoutKey::AppliedCatalog), catalog.to_string().as_bytes());
+        let mut catalog = serde_json::from_str::<Value>(MODEL_CATALOG).unwrap()["value"].take();
+        let mut model = catalog["data"][0].take();
+        model["id"] = json!("fable");
+        model["display"] = json!({ "name": "Fable", "brand": "test" });
+        catalog["pricing_basis_model_id"] = json!("fable");
+        catalog["data"] = json!([model]);
+        write(composition.layout.path(LayoutKey::LiveModels), catalog.to_string().as_bytes());
     }
 
     /// How many processes of this machine run this engine.
@@ -628,51 +634,6 @@ impl Desk {
     fn settle(&mut self) {
         self.until("the restore", |desk| desk.host.schedule_l2_restore() && desk.host.pending_background_jobs() == 0);
     }
-}
-
-/// The connections between this process and the server on `port`: a descriptor of each socket. The
-/// client holds a socket by more than one, so they are told apart by their two addresses.
-fn connections_to(port: u16) -> BTreeMap<String, String> {
-    let own = std::process::id().to_string();
-    let listed = Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-a", "-p", &own, &format!("-iTCP@127.0.0.1:{port}"), "-sTCP:ESTABLISHED", "-Ffn"])
-        .output()
-        .unwrap();
-    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-    let mut lines = listed.lines();
-    let mut found = BTreeMap::new();
-    while let Some(line) = lines.next() {
-        if let Some(descriptor) = line.strip_prefix('f') {
-            found.insert(lines.next().unwrap().to_owned(), descriptor.to_owned());
-        }
-    }
-    found
-}
-
-/// Breaks every connection between this process and the server on `port`, as a network that fails
-/// does. Opening a descriptor by its path gives a second one of the same socket.
-fn break_connections_to(port: u16) -> usize {
-    let connections = connections_to(port);
-    for descriptor in connections.values() {
-        let same = std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/fd/{descriptor}")).unwrap();
-        let socket = TcpStream::from(std::os::fd::OwnedFd::from(same));
-        assert_eq!(socket.peer_addr().unwrap().port(), port);
-        socket.shutdown(Shutdown::Both).unwrap();
-    }
-    connections.len()
-}
-
-/// Where the processes of the group `leader` leads are connected to now.
-fn peers_of(leader: u32) -> Vec<String> {
-    let listed =
-        Command::new("/usr/sbin/lsof").args(["-nP", "-a", "-g", &leader.to_string(), "-i", "-Fn"]).output().unwrap();
-    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-    listed.lines().filter_map(|line| line.split_once("->")).map(|(_, peer)| peer.to_owned()).collect()
-}
-
-fn port_of(process: &ManagedEngineProcess) -> u16 {
-    let connection = process.connection().unwrap();
-    connection.identity().key.endpoint.as_str().rsplit(':').next().unwrap().parse().unwrap()
 }
 
 /// Every file and folder below `root`, relative to it.

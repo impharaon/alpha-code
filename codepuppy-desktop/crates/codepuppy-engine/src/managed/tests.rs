@@ -259,6 +259,7 @@ fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
         assert!(inherited("PATH") && !inherited("ELECTRON_RUN_AS_NODE"), "{log}");
 
         eventually("a heartbeat", || started.process.heartbeat().is_some());
+        assert_eq!(started.process.bridge_checks(), 2, "one before it was ready, one for the heartbeat");
         // All were printed to stdout, which is the pipe.
         let output = started.process.output();
         for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {

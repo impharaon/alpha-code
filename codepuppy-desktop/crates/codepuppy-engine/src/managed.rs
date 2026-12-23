@@ -408,6 +408,12 @@ impl ManagedEngineProcess {
         self.running.link.heartbeat()
     }
 
+    /// How often the bridge in front of the engine asked it something over a socket of its own so far
+    /// (`assets/pipe-parent-port.mjs`): once before it called the engine ready, and once for each heartbeat.
+    pub fn bridge_checks(&self) -> u64 {
+        u64::from(self.connection().is_some()) + self.running.link.heartbeats()
+    }
+
     /// The engine's last output lines, without credentials.
     pub fn output(&self) -> Vec<String> {
         self.running.link.output()

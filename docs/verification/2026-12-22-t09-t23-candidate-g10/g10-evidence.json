@@ -1,0 +1,225 @@
+{
+  "schemaVersion": 1,
+  "platforms": {
+    "Windows-x64": {
+      "status": "contracts-verified",
+      "host": {
+        "platform": "darwin",
+        "arch": "arm64"
+      },
+      "boundary": "G4/E5: scripts/native-architecture/check.ts keeps every condition on the operating system in codepuppy-platform. Code behind cfg(windows) was read by that check and compiled by nobody: only the target aarch64-apple-darwin is installed on this host.",
+      "contracts": [
+        {
+          "claim": "Owner-only access list",
+          "file": "crates/codepuppy-platform/src/hardening.rs",
+          "test": "windows_acl_command_removes_inheritance_and_grants_owner_only"
+        },
+        {
+          "claim": "Owner-only access list for every named path",
+          "file": "crates/codepuppy-platform/src/fence.rs",
+          "test": "owner_only_acl_commands_cover_every_path_and_refuse_relative_ones"
+        },
+        {
+          "claim": "Job Object ends the engine with its host",
+          "file": "crates/codepuppy-platform/src/fence.rs",
+          "test": "the_windows_job_kills_on_close_never_breaks_away_and_limits_processes_on_request"
+        },
+        {
+          "claim": "Thin launcher names one library of its own folder",
+          "file": "crates/codepuppy-platform/src/packaging.rs",
+          "test": "a_launcher_loads_one_named_library_of_its_own_folder"
+        },
+        {
+          "claim": "Embedded SQLite backup without a sqlite3 program",
+          "file": "crates/codepuppy-storage/src/packages_db/tests.rs",
+          "test": "an_online_backup_restores_the_ledger_it_copied"
+        },
+        {
+          "claim": "The same contracts together",
+          "file": "tests/integration/candidate_packaging_and_backup.rs",
+          "test": "the_windows_side_of_a_root_an_engine_and_a_launcher_is_the_owners_alone"
+        }
+      ],
+      "unverified": [
+        "native Windows x64 build: no binary, no launcher, no installer exists",
+        "Authenticode signature: no certificate is registered",
+        "execution on a Windows device: data root, access list, job, engine and backup ran on no Windows host"
+      ]
+    },
+    "macOS-arm64": {
+      "status": "verified-detached-candidate",
+      "checkedAt": "2026-12-23T00:04:55.554Z",
+      "host": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "25.3.0"
+      },
+      "candidate": {
+        "schemaVersion": 1,
+        "platform": "macOS-arm64",
+        "channel": "dev",
+        "version": "0.1.0",
+        "bundleId": "com.tide.codepuppy.native.dev",
+        "sourceCommit": "6692a3b5fa46f50ec840ac2c1349b91af36cb98b",
+        "modified": [],
+        "node": "22.22.3",
+        "engine": "2.2.5",
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "bun": "1.4.4",
+        "desktopBytes": 45014832,
+        "bundleBytes": 211461198,
+        "files": 55,
+        "bundleSha256": "18ea7b0df16e6ae56afa3fb96055a32ac35c77282d7b812f6a4e4d2e7d97b4c4",
+        "sbom": {
+          "components": 175,
+          "sha256": "eeaecaad41a64650ca2d6952784e60610569887d20b2ee42272f9cfee44c9ef5"
+        },
+        "manifest": {
+          "keyId": "cd887b3452a4dfdf3799487116b38e364df186c5506ae97fb72d3f85c42cef83",
+          "testKey": true
+        },
+        "macSigning": {
+          "signed": false,
+          "identity": null,
+          "teamId": null,
+          "notarized": false,
+          "stapled": false
+        }
+      },
+      "bundle": {
+        "files": 55,
+        "machO": 9,
+        "libraries": 27,
+        "librariesOutsideMacOS": 0,
+        "node": "Contents/Resources/runtimes/engine/node/bin/node"
+      },
+      "release": {
+        "manifestSha256": "33baf05e27cda7c5fb5d685fa3c5fff5c363beb9a914170e736987801b23e965",
+        "sbomSha256": "eeaecaad41a64650ca2d6952784e60610569887d20b2ee42272f9cfee44c9ef5",
+        "candidateBuildCommit": "6692a3b5fa46f50ec840ac2c1349b91af36cb98b",
+        "cargoLockSha256": "024fa0461508f647fea7fb9c35ee932b510c9c1139daad5b9a24e4566c9dce6e",
+        "artifacts": [
+          {
+            "filename": "CodePuppyNative-0.1.0-mac-arm64.dmg",
+            "size": 72506265,
+            "sha256": "2a3cda16c5de9ec46bc9d76e0accd960375a9a842c02b6ddb01cd57a8824c8c9"
+          },
+          {
+            "filename": "CodePuppyNative-0.1.0-mac-arm64.zip",
+            "size": 72942405,
+            "sha256": "19b09bb4db1f58d69752db5a444532567a8dca0cb92159e7a783318520875ec7"
+          }
+        ],
+        "acceptedByTestTrust": true,
+        "acceptedByPublishedTrust": false
+      },
+      "signing": {
+        "manifestKey": "test",
+        "developerId": false,
+        "notarized": false
+      },
+      "execution": {
+        "installedFrom": "CodePuppyNative-0.1.0-mac-arm64.zip",
+        "headless": {
+          "starts": 3,
+          "exit": 0,
+          "said": "headless-smoke surface=Models section=General refused-links=0 elements=45",
+          "developerFolders": "refused by the kernel",
+          "programs": [
+            "/Applications/CodePuppyNative.app/Contents/MacOS/codepuppy-desktop"
+          ],
+          "samples": 9,
+          "openedFiles": 4,
+          "openedOutsideItsOwnFolder": [
+            "/dev/null",
+            "/usr/lib/dyld"
+          ],
+          "developerFiles": 0,
+          "electronFiles": 0,
+          "ownedChildrenAfterExit": 0
+        },
+        "engine": {
+          "exit": 0,
+          "version": "2.2.5",
+          "entry": "CodePuppyNative.app/Contents/Resources/runtimes/engine/sidecar.js",
+          "programs": [
+            "/Applications/CodePuppyNative.app/Contents/MacOS/codepuppy-desktop",
+            "/Applications/CodePuppyNative.app/Contents/Resources/runtimes/engine/node/bin/node"
+          ],
+          "samples": 10,
+          "openedFiles": 18,
+          "openedOutsideItsOwnFolder": [
+            "/",
+            "/Library/Preferences/Logging",
+            "/dev/null",
+            "/private/var/db",
+            "/usr/lib/dyld",
+            "/usr/share/icu"
+          ],
+          "developerFiles": 0,
+          "electronFiles": 0,
+          "ownedChildrenAfterExit": 0
+        },
+        "session": {
+          "engineVersion": "2.2.5",
+          "handshake": {
+            "withoutPassword": 401,
+            "withPassword": 200
+          },
+          "extension": "active",
+          "turn": {
+            "reply": "the packaged engine answered",
+            "modelRequests": [
+              "POST /v1/chat/completions"
+            ],
+            "proxied": [
+              "model.candidate.invalid"
+            ]
+          },
+          "exit": 0,
+          "programs": [
+            "/Applications/CodePuppyNative.app/Contents/Resources/runtimes/engine/node/bin/node"
+          ],
+          "samples": 8,
+          "openedFiles": 16,
+          "openedOutsideItsOwnFolder": [
+            "/",
+            "/Library/Preferences/Logging",
+            "/dev/null",
+            "/private/var/db",
+            "/usr/lib/dyld",
+            "/usr/share/icu"
+          ],
+          "developerFiles": 0,
+          "electronFiles": 0,
+          "ownedChildrenAfterExit": 0
+        },
+        "dataRoot": {
+          "name": "com.tide.codepuppy.native.dev",
+          "layers": [
+            "cache",
+            "opencode",
+            "state"
+          ],
+          "homeEntries": [
+            "Library",
+            "code-puppy"
+          ],
+          "filesOutside": 0
+        },
+        "olderClient": {
+          "dataRoot": "Library/Application Support/com.tide.codepuppy.dev",
+          "filesChanged": 0,
+          "ledgerWritesMeanwhile": 109,
+          "ledgerIntegrity": "ok"
+        },
+        "ownedChildrenAfterExit": 0
+      },
+      "unverified": [
+        "Apple Developer ID signature and notarization (pending release authorization)",
+        "a window on a screen: the desktop ran headless",
+        "an update of an installed client through its own updater"
+      ]
+    }
+  }
+}

@@ -2,7 +2,6 @@
 //! preinstall seed. Each test binary uses part of it.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::{ContentDigest, PackageId};
@@ -35,10 +34,9 @@ pub fn unprefixed(text: &Value) -> Sha256Digest {
 /// The published preinstall seed's `package:dev-kit` definition (two skills and an agent), with
 /// the tree and digest the kernel captured (`packages/ui-mac/resources/catalog-v2/preinstall-seed.json`).
 pub fn dev_kit() -> Value {
-    let seed: Value = serde_json::from_slice(
-        &fs::read(repo().join("packages/ui-mac/resources/catalog-v2/preinstall-seed.json")).unwrap(),
-    )
-    .unwrap();
+    let seed: Value =
+        serde_json::from_str(include_str!("../../../packages/ui-mac/resources/catalog-v2/preinstall-seed.json"))
+            .unwrap();
     seed["packages"].as_array().unwrap().iter().find(|package| package["id"] == "package:dev-kit").unwrap()["manifest"]
         .clone()
 }
@@ -128,6 +126,7 @@ pub fn kind_of(entry: &Value) -> LedgerComponentKind {
         "skill" => LedgerComponentKind::Skill,
         "agent" => LedgerComponentKind::Agent,
         "opencode-plugin" => LedgerComponentKind::HostPlugin,
+        "mcp" => LedgerComponentKind::Mcp,
         other => panic!("{other}"),
     }
 }

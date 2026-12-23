@@ -2,7 +2,8 @@
 //! own supervisor (ADR-059#runtime, ADR-061#rust, design §4.9 RT-04, RT-07..RT-11).
 //!
 //! Building the activator looks at nothing and writes nothing. A start looks for the installed
-//! files each time, so an installation that arrives later is found by the next request; it then
+//! files each time, so an installation that arrives later is found by the next request: first in the
+//! data root, then in the resources the application was packaged with. It then
 //! prepares the engine's own directories, compiles the fence of this data root and hands both to
 //! [`ManagedEngineSupervisor`], with the model route and the credentials of the account the engine is
 //! started for. The connection that comes back is every engine port at once.
@@ -12,38 +13,42 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use codepuppy_account::{EndpointUrl, ModelAccess};
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, SessionId,
 };
 use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher};
+use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
     CloudFailureNext, CloudToolFailure, CredentialRefEntry, CredentialUse, CredentialsSnapshot, CredentialsTable,
     ExtPluginPaths, FenceRuntime, HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice,
     HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure,
-    NativeFileSyncReply, PackageManagerEnvironment, PinnedFileFailure, PinnedFileResult, PlatformBootstrap,
-    ProjectConfigSections, ProjectConfigViewReply, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
-    WriteScopeResult, WriteScopeUnavailable,
+    NativeFileSyncReply, PackageManagerEnvironment, PackageManagerReply, PinnedFileFailure, PinnedFileResult,
+    PlatformBootstrap, ProjectConfigSections, ProjectConfigViewReply, WorkspaceWriteProbeReply, WriteProbeOutcome,
+    WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
-    ClientTimeouts, EngineApproval, EngineConnectionHandle, EngineConnections, EngineEventStream,
+    ClientTimeouts, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections, EngineEventStream,
     EngineLiveNotification, EngineLost, EngineReadError, EngineStorageSet, HostReply, LiveEngineRegistrationSource,
-    ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime, SidecarCall,
-    SidecarHost, SidecarInbound, SidecarReply, StartError, StartedEngine, prepare_engine_directory,
-    resolve_engine_storage,
+    ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime,
+    ProjectionOutcome, SidecarCall, SidecarHost, SidecarInbound, SidecarReply, StartError, StartedEngine,
+    prepare_engine_directory, project_user_engine_config, resolve_engine_storage,
 };
+use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::supervisor::TripReason;
-use codepuppy_models::byok_adapter;
+use codepuppy_models::{applied_platform_catalog, byok_adapter, decode_model_catalog_v4};
 use codepuppy_platform::{
-    HostTarget, SystemClock, compile_seatbelt_profile, host_target, prepare_channel_root, xdg_environment,
+    HostTarget, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
+    prepare_channel_root, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
-use codepuppy_storage::{PolicyJsonStores, resolve_data_layout};
+use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable};
+use serde::Serialize;
 
 use super::account_link::AccountLink;
 use super::egress::EngineEgress;
@@ -93,7 +98,17 @@ impl EngineInstall {
     /// The installation in the data root's `runtimes/`, under the names the packaged desktop gives
     /// its resources.
     pub fn bundled(layout: &ResolvedDataLayout) -> Self {
-        let engine = layout.path(LayoutKey::Runtimes).join("engine");
+        Self::in_runtimes(layout.path(LayoutKey::Runtimes))
+    }
+
+    /// The installation packaged with the application around `executable`, under the same names.
+    /// `None` when there is no such program.
+    pub fn packaged(executable: &Path) -> Option<Self> {
+        packaged_resources(executable).map(|own| Self::in_runtimes(&own.join(relative_path(LayoutKey::Runtimes))))
+    }
+
+    fn in_runtimes(runtimes: &Path) -> Self {
+        let engine = runtimes.join("engine");
         let node = match host_target() {
             HostTarget::Windows => engine.join("node").join("node.exe"),
             HostTarget::MacOs | HostTarget::Linux | HostTarget::Other => engine.join("node").join("bin").join("node"),
@@ -108,12 +123,18 @@ impl EngineInstall {
     }
 
     /// Whether everything a start needs is there now.
-    fn is_materialized(&self) -> bool {
+    pub fn is_materialized(&self) -> bool {
         let (ManagedNodeRuntime::Node(program) | ManagedNodeRuntime::ElectronAsNode(program)) = &self.runtime;
         program.is_file()
             && self.entry.is_file()
             && (host_target() != HostTarget::MacOs || self.fence_addon.is_file())
             && self.ext_plugin.as_ref().is_none_or(|ext| ext.join("server.js").is_file())
+    }
+
+    /// The pinned files this installation names, as the data root has them.
+    fn pinned_files(&self, layout: &ResolvedDataLayout) -> PinnedFiles {
+        let manifest = self.entry.with_file_name(PINNED_FILES_MANIFEST);
+        PinnedFiles::new(manifest, layout.path(LayoutKey::PinnedFiles).to_path_buf())
     }
 }
 
@@ -143,9 +164,8 @@ struct EngineDesk {
     watcher: Mutex<Option<Arc<dyn EngineLossWatcher>>>,
     /// The host's answers, once the composition handed them over.
     answers: OnceLock<SidecarAnswers>,
-    /// What each engine that may ask was started with.
-    engines: Mutex<HashMap<EngineGeneration, AskingEngine>>,
-    pinned: PinnedFiles,
+    /// What each engine that may ask was started with, and the files its installation pins.
+    engines: Mutex<HashMap<EngineGeneration, (AskingEngine, PinnedFiles)>>,
 }
 
 /// One question on its way, with everything its answer needs.
@@ -153,8 +173,7 @@ struct Question {
     /// The host's answers and their leave to answer this question; `None` before the host took over
     /// and while its data root is cleared.
     answers: Option<(SidecarAnswers, AdmittedAnswer)>,
-    engine: Option<AskingEngine>,
-    pinned: PinnedFiles,
+    engine: Option<(AskingEngine, PinnedFiles)>,
     message: SidecarInbound,
     reply: SidecarReply,
 }
@@ -162,8 +181,10 @@ struct Question {
 impl Question {
     fn answer(self) {
         let known = match (&self.message, &self.answers, &self.engine) {
-            (SidecarInbound::PinnedFile(asked), ..) => Some(HostReply::PinnedFile(self.pinned.deliver(&asked.file_id))),
-            (asked, Some((answers, admitted)), Some(engine)) => answers.answer_admitted(admitted, engine, asked),
+            (SidecarInbound::PinnedFile(asked), _, Some((_, pinned))) => {
+                Some(HostReply::PinnedFile(pinned.deliver(&asked.file_id)))
+            }
+            (asked, Some((answers, admitted)), Some((engine, _))) => answers.answer_admitted(admitted, engine, asked),
             _ => None,
         };
         self.send(known);
@@ -221,6 +242,7 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         SidecarInbound::WriteScope(_) => HostReply::WriteScope(WriteScopeReply {
             result: WriteScopeResult::Failed { error: WriteScopeUnavailable::Unavailable },
         }),
+        SidecarInbound::PackageManager => HostReply::PackageManager(PackageManagerReply::UNAVAILABLE),
         SidecarInbound::CloudAccess => {
             HostReply::CloudAccess(CloudAccessReply { state: CloudAccessState::LoggedOut, host: None })
         }
@@ -267,8 +289,8 @@ impl SidecarHost for EngineDesk {
     fn receive(&self, call: SidecarCall) {
         let SidecarCall { generation, message, reply: Some(reply) } = call else { return };
         let engine = lock(&self.engines).get(&generation).cloned();
-        let (answers, pinned) = (self.admitted(), self.pinned.clone());
-        if let Err(question) = aside(Question { answers, engine, pinned, message, reply }, Question::answer) {
+        let answers = self.admitted();
+        if let Err(question) = aside(Question { answers, engine, message, reply }, Question::answer) {
             question.send(None);
         }
     }
@@ -295,7 +317,10 @@ pub struct ManagedEngineActivator {
     layout: ResolvedDataLayout,
     storage: EngineStorageSet,
     policy: PolicyJsonStores,
+    user_config: EngineConfigFiles,
     config: ManagedEngineConfig,
+    /// The installation the application was packaged with, for a data root that carries none.
+    packaged: Option<EngineInstall>,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
     /// The account its engines call models as, once the composition handed it over.
@@ -347,6 +372,15 @@ struct Plan {
     given: ModelsGiven,
     /// `None` where this system has no fence.
     fence: Option<WriteFence>,
+    pinned: PinnedFiles,
+}
+
+/// The models an engine is started with (`codepuppy-applied-catalog.json`). Of the direct providers it
+/// takes those it was built with, as this document names none.
+#[derive(Serialize)]
+struct AppliedCatalog<P> {
+    generation: u64,
+    platform: Option<P>,
 }
 
 /// The directories one engine works in, as they really are.
@@ -391,28 +425,23 @@ const fn broken_by(cause: &StartError) -> Option<TripReason> {
 }
 
 impl ManagedEngineActivator {
-    /// The activator of the installation the data root carries.
+    /// The activator of the installation the data root carries, or else of the one this application was
+    /// packaged with.
     pub fn bundled(layout: &DataRootLayout, roots: &EngineStorageRoots) -> Result<Self, CompositionError> {
         let config = ManagedEngineConfig::bundled(&resolve_data_layout(layout)?);
-        Self::new(layout, roots, config)
+        let packaged = own_executable().and_then(|program| EngineInstall::packaged(&program));
+        Ok(Self { packaged, ..Self::new(layout, roots, config)? })
     }
 
-    /// The activator of an explicitly configured installation.
+    /// The activator of an explicitly configured installation, and of no other.
     pub fn new(
         layout: &DataRootLayout,
         roots: &EngineStorageRoots,
         config: ManagedEngineConfig,
     ) -> Result<Self, CompositionError> {
         let layout = resolve_data_layout(layout)?;
-        let desk = Arc::new(EngineDesk {
-            watcher: Mutex::default(),
-            answers: OnceLock::new(),
-            engines: Mutex::default(),
-            pinned: PinnedFiles::new(
-                config.install.entry.with_file_name(PINNED_FILES_MANIFEST),
-                layout.path(LayoutKey::PinnedFiles).to_path_buf(),
-            ),
-        });
+        let desk =
+            Arc::new(EngineDesk { watcher: Mutex::default(), answers: OnceLock::new(), engines: Mutex::default() });
         let supervisor = ManagedEngineSupervisor::new(
             Arc::new(EngineConnections::new()),
             Arc::clone(&desk) as Arc<dyn SidecarHost>,
@@ -423,8 +452,10 @@ impl ManagedEngineActivator {
             desk,
             storage: resolve_engine_storage(&layout, roots, None)?,
             policy: PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening)),
+            user_config: EngineConfigFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             layout,
             config,
+            packaged: None,
             egress: OnceLock::new(),
             account: OnceLock::new(),
             next: AtomicU64::new(0),
@@ -435,6 +466,14 @@ impl ManagedEngineActivator {
     /// The process of the engine that serves `purpose`, while it is not confirmed gone.
     pub fn process(&self, purpose: EnginePurpose) -> Option<ManagedEngineProcess> {
         self.supervisor.process(purpose).filter(|process| process.state() != RuntimeState::Dormant)
+    }
+
+    /// The installation a start of now uses, or `None` when no engine is installed.
+    pub fn installed(&self) -> Option<&EngineInstall> {
+        [Some(&self.config.install), self.packaged.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|install| install.is_materialized())
     }
 
     fn prepare(&self, purpose: EnginePurpose) -> Result<Prepared, StartFailure> {
@@ -460,6 +499,41 @@ impl ManagedEngineActivator {
             workspace: directory(&home.join(USER_WORKSPACE))?,
             home,
         })
+    }
+
+    /// Hands the user's own configuration to the engine of `purpose`, which reads a copy of it. One that
+    /// is broken leaves the copy of the last one that was not.
+    fn hand_over_user_config(&self, purpose: EnginePurpose) -> Result<(), StartFailure> {
+        match project_user_engine_config(&self.user_config, purpose, None).outcome {
+            ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
+            ProjectionOutcome::Written | ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => {
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes the platform's models as the engine of `generation` gets to know them. An engine reads them
+    /// as it starts, from a copy of its own: the kept catalog may be replaced by a fetch meanwhile
+    /// (`pinAppliedCatalog` of `codepuppy-live-allowlist.ts`). Without a catalog it knows none of them; the
+    /// providers it comes with are its own.
+    fn pin_catalog(&self, generation: EngineGeneration) -> Result<(), StartFailure> {
+        let kept = self.layout.path(LayoutKey::LiveModels);
+        let catalog = match read_raw(kept) {
+            Ok(RawReadOutcome::Bytes(bytes)) => {
+                std::str::from_utf8(&bytes).ok().and_then(|text| decode_model_catalog_v4(text).ok())
+            }
+            Ok(RawReadOutcome::Missing) | Err(_) => None,
+        };
+        // It is written once, when it was fetched.
+        let written = kept.metadata().and_then(|file| file.modified()).ok();
+        let fetched = written.and_then(|at| i64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok());
+        let fetched = format_iso_utc(UtcTimestamp::from_epoch_millis(fetched.unwrap_or_default()));
+        let platform = catalog.as_ref().map(|catalog| applied_platform_catalog(catalog, &fetched));
+        let unwritten = || StartFailure::clean("engine-catalog-unwritable");
+        let applied = serde_json::to_vec(&AppliedCatalog { generation: generation.get(), platform });
+        let (path, hardening) = (self.layout.path(LayoutKey::AppliedCatalog), &PlatformWriteHardening);
+        write_durable(path, &applied.map_err(|_| unwritten())?, Confidentiality::Ordinary, hardening)
+            .map_err(|_| unwritten())
     }
 
     /// The Seatbelt profile of an engine: it writes its own storage, its scratch folder, the user's
@@ -508,12 +582,12 @@ impl ManagedEngineActivator {
     fn bootstrap(
         &self,
         purpose: EnginePurpose,
+        install: &EngineInstall,
         prepared: &Prepared,
         proxy_port: Option<u16>,
         models: &ModelAccess,
     ) -> Result<BootstrapInput, StartFailure> {
         let at = |key| text(self.layout.path(key));
-        let install = &self.config.install;
         let ext = install.ext_plugin.as_ref().map(|ext| -> Result<ExtPluginPaths, StartFailure> {
             Ok(ExtPluginPaths { plugin: text(ext)?, bundled_manifest: text(&ext.join("bundled-tools.json"))? })
         });
@@ -567,10 +641,7 @@ impl ManagedEngineActivator {
     }
 
     fn plan(&self, start: &EngineStart) -> Result<Plan, StartFailure> {
-        let install = &self.config.install;
-        if !install.is_materialized() {
-            return Err(StartFailure::clean("engine-not-installed"));
-        }
+        let install = self.installed().ok_or_else(|| StartFailure::clean("engine-not-installed"))?;
         let prepared = self.prepare(start.purpose)?;
         let way_out = match self.egress.get() {
             Some(egress) => egress.way_out(start)?,
@@ -593,7 +664,7 @@ impl ManagedEngineActivator {
             working_directory: prepared.scratch.as_str().into(),
             generation: start.generation,
             account_epoch: start.account_epoch,
-            bootstrap: self.bootstrap(start.purpose, &prepared, proxy_port, &models)?,
+            bootstrap: self.bootstrap(start.purpose, install, &prepared, proxy_port, &models)?,
             egress_credential: way_out.map(|way_out| way_out.credential),
             package_manager_environment: PackageManagerEnvironment::default(),
             credentials: self.credentials(models)?,
@@ -605,7 +676,7 @@ impl ManagedEngineActivator {
             limits: self.config.limits,
             home: prepared.home,
         };
-        Ok(Plan { spec, given, fence })
+        Ok(Plan { spec, given, fence, pinned: install.pinned_files(&self.layout) })
     }
 
     /// Hands `models` to the running `engine`, which takes them for its next call.
@@ -686,12 +757,14 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
-        let Plan { spec, given, fence } = self.plan(start)?;
+        let Plan { spec, given, fence, pinned } = self.plan(start)?;
+        self.hand_over_user_config(start.purpose)?;
+        self.pin_catalog(start.generation)?;
         // Preparing it took a while.
         self.models_of(start.account_epoch)?;
         // It asks its host while it starts already.
         let engine = AskingEngine { generation: start.generation, account_epoch: start.account_epoch, fence };
-        lock(&self.desk.engines).insert(start.generation, engine);
+        lock(&self.desk.engines).insert(start.generation, (engine, pinned));
         let started = self.start_unless_cancelled(&spec, start);
         let StartedEngine { connection, events, .. } = started.inspect_err(|_| {
             lock(&self.desk.engines).remove(&start.generation);

@@ -303,6 +303,11 @@ impl Exchanges {
         Some(ExchangeTicket { owner: Arc::clone(self), id })
     }
 
+    /// How many exchanges were registered so far, the ended ones included.
+    pub(crate) fn begun(&self) -> u64 {
+        lock(&self.table).next
+    }
+
     /// Refuses new exchanges from now on.
     pub(crate) fn close(&self) {
         lock(&self.table).closed = true;

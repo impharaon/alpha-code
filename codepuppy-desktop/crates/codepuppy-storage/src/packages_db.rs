@@ -44,8 +44,9 @@ use records::scope_columns;
 use schema::{PACKAGES_DB_VERSION, PACKAGES_SCHEMA};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
-/// Pages copied per backup step; the copy runs to completion while holding the ledger connection.
-const BACKUP_PAGES_PER_STEP: i32 = 256;
+/// A backup copies every page in one step, under one read transaction: a writer on another connection
+/// neither waits for it nor makes it start over.
+const BACKUP_PAGES_PER_STEP: i32 = i32::MAX;
 const BACKUP_PREFIX: &str = "packages-";
 const BACKUP_SUFFIX: &str = ".sqlite";
 /// Longest transaction id accepted back from the ledger.
@@ -354,8 +355,13 @@ fn require_supported(version: i64) -> Result<(), PackagesDbError> {
     if (0..=PACKAGES_DB_VERSION).contains(&version) { Ok(()) } else { Err(PackagesDbError::UnsupportedVersion) }
 }
 
-fn quick_check_on(connection: &Connection) -> Result<(), PackagesDbError> {
-    let mut statement = connection.prepare("PRAGMA quick_check")?;
+/// The structure of every table, without the work of comparing them with their indexes.
+const QUICK_CHECK: &str = "PRAGMA quick_check";
+/// Everything `quick_check` looks at, and that every index says what its table says.
+const INTEGRITY_CHECK: &str = "PRAGMA integrity_check";
+
+fn check_on(connection: &Connection, check: &'static str) -> Result<(), PackagesDbError> {
+    let mut statement = connection.prepare(check)?;
     let rows: Vec<String> = statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
     if rows.len() == 1 && rows.first().is_some_and(|row| row == "ok") {
         Ok(())
@@ -501,7 +507,7 @@ impl PackagesDb {
         let version = user_version(&connection)?;
         require_supported(version)?;
         if version > 0 {
-            quick_check_on(&connection)?;
+            check_on(&connection, QUICK_CHECK)?;
         }
         let mode: String = connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
@@ -1200,14 +1206,28 @@ impl PackagesDb {
         .transpose()
     }
 
-    /// Online integrity preflight of the live ledger.
+    /// The check every open makes: the structure of the live ledger, without its indexes.
     pub fn quick_check(&self) -> Result<(), PackagesDbError> {
-        quick_check_on(&self.lock())
+        check_on(&self.lock(), QUICK_CHECK)
+    }
+
+    /// The full integrity preflight of the live ledger, its indexes included.
+    pub fn integrity_check(&self) -> Result<(), PackagesDbError> {
+        check_on(&self.lock(), INTEGRITY_CHECK)
+    }
+
+    /// Moves the write-ahead log into the database file and empties it. `false` says that a reader or
+    /// writer on another connection kept part of it back, which loses nothing.
+    pub fn checkpoint(&self) -> Result<bool, PackagesDbError> {
+        let blocked: bool = self.lock().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        Ok(!blocked)
     }
 
     /// Writes a consistent online copy of the ledger, owner-only, under the backups directory and
-    /// returns its path. The copy is integrity-checked before it is reported.
+    /// returns its path. A ledger that fails its integrity check is not copied, and the copy passes the
+    /// same check before it is reported. SQLite itself does all of it, on every system alike (E2).
     pub fn backup(&self, at: UtcTimestamp) -> Result<PathBuf, PackagesDbError> {
+        self.integrity_check()?;
         fs::create_dir_all(&self.backups).map_err(|error| io_error(&error))?;
         let target = self.exclusive_backup_path(at)?;
         let copied = self.copy_into(&target);
@@ -1241,13 +1261,15 @@ impl PackagesDb {
 
     fn copy_into(&self, target: &Path) -> Result<(), PackagesDbError> {
         let source = self.lock();
+        // Moves what no other connection reads; the copy reads the rest from the log.
+        source.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
         let mut destination =
             Connection::open_with_flags(target, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         {
             let backup = Backup::new(&source, &mut destination)?;
             backup.run_to_completion(BACKUP_PAGES_PER_STEP, Duration::ZERO, None::<fn(Progress)>)?;
         }
-        quick_check_on(&destination)
+        check_on(&destination, INTEGRITY_CHECK)
     }
 
     /// Replaces the live ledger with a backup taken by [`backup`](Self::backup). The backup must lie in
@@ -1267,7 +1289,7 @@ impl PackagesDb {
             )?;
             let version = user_version(&probe)?;
             require_supported(version)?;
-            quick_check_on(&probe)?;
+            check_on(&probe, INTEGRITY_CHECK)?;
             version
         };
         let mut connection = self.lock();

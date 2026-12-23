@@ -107,7 +107,7 @@ fn shell_facts(directory: codepuppy_contracts::entities::CanonicalDirectory) -> 
         origin: ToolOrigin::Builtin,
         namespace: None,
         action: ApprovalAction::Shell { program: String::from("cargo") },
-        normalized_resources: vec![String::from("cargo"), String::from("test")],
+        normalized_resources: vec![String::from("cargo test")],
         binding_evidence_digest: None,
         workspace_directory: Some(directory),
         target_identity: None,

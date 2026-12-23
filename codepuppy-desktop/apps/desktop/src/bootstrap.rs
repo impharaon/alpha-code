@@ -6,7 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, IdError, WindowId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, IdError, WindowId,
+};
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_ui::Locale;
@@ -14,19 +16,44 @@ use codepuppy_ui::host::Env;
 use feature_settings::SettingsSectionTab;
 
 use crate::application::DesktopHost;
-use crate::composition::engine::EngineActivatorPort;
+use crate::composition::engine::{EngineActivatorPort, EngineStart};
 use crate::composition::managed_engine::ManagedEngineActivator;
 use crate::composition::production::HostSeams;
 use crate::composition::profiles::{CompositionProfile, compose_for_profile};
 use crate::composition::{Composition, CompositionError, HostConfig, HostEnvironment, compose};
 use crate::navigation::Surface;
+use crate::runtime::resource_registry::CancelFlag;
+use crate::runtime::{StartFailure, StopReport};
 use crate::windows::WINDOW_SIZE;
 
+/// The channel the build was told to be, `dev` unless `CODEPUPPY_NATIVE_CHANNEL` named another. A
+/// package carries the identifier of the same channel (`scripts/native-package`).
+const NAMED_CHANNEL: Option<BuildChannel> = match option_env!("CODEPUPPY_NATIVE_CHANNEL") {
+    Some(name) => channel_named(name.as_bytes()),
+    None => Some(BuildChannel::Dev),
+};
+const _: () = assert!(NAMED_CHANNEL.is_some(), "CODEPUPPY_NATIVE_CHANNEL is dev, beta or prod");
+
 /// Channel of this build.
-pub const BUILD_CHANNEL: BuildChannel = BuildChannel::Dev;
+pub const BUILD_CHANNEL: BuildChannel = match NAMED_CHANNEL {
+    Some(channel) => channel,
+    None => BuildChannel::Dev,
+};
+
+const fn channel_named(name: &[u8]) -> Option<BuildChannel> {
+    match name {
+        b"dev" => Some(BuildChannel::Dev),
+        b"beta" => Some(BuildChannel::Beta),
+        b"prod" => Some(BuildChannel::Prod),
+        _ => None,
+    }
+}
 
 /// Window title of this build.
 pub const WINDOW_TITLE: &str = "Code Puppy";
+
+/// How long the engine of a smoke run has to end by itself.
+const ENGINE_SMOKE_DRAIN_MS: u32 = 10_000;
 
 /// The scheme of the links the operating system hands the desktop.
 const DEEP_LINK_SCHEME: &str = "codepuppy:";
@@ -38,6 +65,9 @@ pub enum LaunchMode {
     Window,
     /// One headless frame, then exit; no operating-system window is created.
     HeadlessSmoke,
+    /// The engine of this installation is started, asked for its version and ended, then exit; no
+    /// window, account or model is involved.
+    EngineSmoke,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +78,12 @@ pub enum LaunchError {
     Workspace(#[from] IdError),
     #[error("the headless frame drew no element")]
     EmptyFrame,
+    #[error("the engine of this installation did not start: {}", .0.code.as_str())]
+    Engine(StartFailure),
+    #[error("the engine of this installation started and did not answer")]
+    EngineSilent,
+    #[error("the engine of this installation was not confirmed gone")]
+    EngineLeft,
     #[error("{0}")]
     Arguments(#[from] ArgumentError),
 }
@@ -108,8 +144,9 @@ impl PathFlag {
     }
 }
 
-/// Parses the arguments after the program name: `--headless-smoke`, `--data-root <path>` (or
-/// `--data-root=<path>`), `--workspace <path>` (or `--workspace=<path>`) and `codepuppy://` links.
+/// Parses the arguments after the program name: `--headless-smoke`, `--engine-smoke`,
+/// `--data-root <path>` (or `--data-root=<path>`), `--workspace <path>` (or `--workspace=<path>`) and
+/// `codepuppy://` links.
 /// Anything else is refused rather than guessed. A link is collected as given; the host's link
 /// parser decides whether it is valid.
 pub fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<LaunchOptions, ArgumentError> {
@@ -120,6 +157,10 @@ pub fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<La
         let (flag, value) = match argument.as_str() {
             "--headless-smoke" => {
                 options.mode = LaunchMode::HeadlessSmoke;
+                continue;
+            }
+            "--engine-smoke" => {
+                options.mode = LaunchMode::EngineSmoke;
                 continue;
             }
             "--data-root" => (PathFlag::DataRoot, arguments.next().ok_or(ArgumentError::DataRootMissing)?),
@@ -168,7 +209,8 @@ fn channel_layout(data_root: Option<&Path>) -> Result<DataRootLayout, Compositio
 }
 
 /// What starts the engine of this build when something first needs it: the engine adapter's own
-/// supervisor, on the installation this channel's data root carries.
+/// supervisor, on the installation this channel's data root carries or this application was packaged
+/// with.
 fn engine_activator(
     layout: &DataRootLayout,
     roots: &EngineStorageRoots,
@@ -263,7 +305,52 @@ pub fn headless_smoke(options: &LaunchOptions) -> Result<HeadlessSummary, Launch
     })
 }
 
-/// Runs the desktop: a real window, or one headless frame for `--headless-smoke`.
+/// What one engine run found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineSummary {
+    /// The script that hosts the engine: which installation was used.
+    pub entry: PathBuf,
+    /// The version the engine gave of itself.
+    pub version: String,
+    /// The engine's process, which is gone by now.
+    pub pid: u32,
+}
+
+impl std::fmt::Display for EngineSummary {
+    /// One line for the smoke run's stdout, e.g. `engine-smoke version=2.2.5 pid=4711 stopped=true
+    /// entry=/Applications/…/sidecar.js`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { entry, version, pid } = self;
+        write!(f, "engine-smoke version={version} pid={pid} stopped=true entry={}", entry.display())
+    }
+}
+
+/// Starts the engine a window of this build would start, at the options' data root, and ends it. It is
+/// the same activator, installation, bootstrap and fence, for an account that is signed out.
+pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchError> {
+    let layout = channel_layout(options.data_root.as_deref())?;
+    let activator = ManagedEngineActivator::bundled(&layout, &EngineStorageRoots::IsolatedUnderDataRoot)?;
+    let start = EngineStart {
+        purpose: EnginePurpose::Interactive,
+        account_epoch: AccountEpoch::new(1),
+        generation: EngineGeneration::new(1),
+        cancel: CancelFlag::default(),
+    };
+    let entry = activator.spec(&start).map_err(LaunchError::Engine)?.entry;
+    let ports = activator.activate_engine(&start).map_err(LaunchError::Engine)?;
+    let answered = activator.process(EnginePurpose::Interactive).and_then(|process| {
+        let info = process.connection()?.handshake().ok()?;
+        Some((info.version, process.pid()))
+    });
+    if activator.deactivate_engine(ports.instance, ENGINE_SMOKE_DRAIN_MS) != StopReport::Released {
+        return Err(LaunchError::EngineLeft);
+    }
+    let (version, pid) = answered.ok_or(LaunchError::EngineSilent)?;
+    Ok(EngineSummary { entry, version, pid })
+}
+
+/// Runs the desktop: a real window, one headless frame for `--headless-smoke`, or one start of the
+/// engine for `--engine-smoke`.
 pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
     match options.mode {
         LaunchMode::Window => {
@@ -274,6 +361,7 @@ pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
             Ok(())
         }
         LaunchMode::HeadlessSmoke => headless_smoke(options).map(|summary| println!("{summary}")),
+        LaunchMode::EngineSmoke => engine_smoke(options).map(|summary| println!("{summary}")),
     }
 }
 
@@ -305,7 +393,17 @@ mod tests {
         assert_eq!(parse(&["--data-root", "relative/dir"]), Err(ArgumentError::DataRootNotAbsolute));
         assert_eq!(parse(&["--data-root"]), Err(ArgumentError::DataRootMissing));
         assert_eq!(parse(&["--data-root="]), Err(ArgumentError::DataRootMissing));
+        assert_eq!(parse(&["--engine-smoke"]).unwrap().mode, LaunchMode::EngineSmoke);
         assert_eq!(parse(&["--surprise"]), Err(ArgumentError::Unknown));
+    }
+
+    #[test]
+    fn a_build_is_of_the_channel_it_was_told_and_no_other_name_is_one() {
+        let named = |name: &str| channel_named(name.as_bytes());
+        for channel in BuildChannel::ALL {
+            assert_eq!(named(serde_json::to_value(channel).unwrap().as_str().unwrap()), Some(channel));
+        }
+        assert_eq!((named("canary"), named("stable"), named("")), (None, None, None));
     }
 
     #[test]

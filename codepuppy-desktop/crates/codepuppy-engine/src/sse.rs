@@ -342,6 +342,11 @@ impl EngineSubscription {
         lock(&self.shared.state).connected
     }
 
+    /// How often the stream was opened so far, the attempts that failed included.
+    pub(crate) fn streams_begun(&self) -> u64 {
+        self.shared.streams.begun()
+    }
+
     /// The last event seen.
     pub fn cursor(&self) -> Option<EventCursor> {
         lock(&self.shared.state).cursor.clone()

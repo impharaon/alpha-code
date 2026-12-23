@@ -116,6 +116,10 @@ impl PolicySelector {
                 let Some(resources) = requested_resources(facts, &grant.action) else {
                     return false;
                 };
+                // What "always" saves for a command line names all of it, not each of its commands.
+                if grant.action == SHELL_ACTION && grant.exact && purpose == MatchPurpose::Grant {
+                    return exact_command(facts).is_some_and(|line| line == grant.resource);
+                }
                 let covered = |resource: &Option<String>| resource.as_deref().is_some_and(|text| grant.covers(text));
                 match purpose {
                     MatchPurpose::Grant => resources.iter().all(covered),
@@ -392,17 +396,30 @@ fn glob(input: &[char], pattern: &[char]) -> bool {
     pattern.get(next..).is_some_and(|rest| rest.iter().all(|wanted| *wanted == '*'))
 }
 
-/// The command line of a shell call: its pieces in order, or the command head without them.
-fn shell_command(facts: &ApprovalFacts) -> Option<String> {
+/// The commands of a shell call in order, one element each as the engine parsed the line, or the
+/// command head without them. Where one ends counts: `echo hello && pwd` is two commands and
+/// `echo hello pwd` is one, and a space between them would make both the same.
+fn shell_commands(facts: &ApprovalFacts) -> Option<Vec<String>> {
     let ApprovalAction::Shell { program } = &facts.action else {
         return None;
     };
-    let command = if facts.normalized_resources.is_empty() {
-        program.trim().to_owned()
+    let commands = if facts.normalized_resources.is_empty() {
+        vec![program.trim().to_owned()]
     } else {
-        facts.normalized_resources.join(" ")
+        facts.normalized_resources.clone()
     };
-    (!command.trim().is_empty()).then_some(command)
+    commands.iter().any(|command| !command.trim().is_empty()).then_some(commands)
+}
+
+/// The one resource an exact grant names a shell call by. No two different calls have the same one:
+/// a single command is its own text, as V1 saves it, and several are their JSON array. A single
+/// command whose text reads as such an array is written as an array of one.
+fn exact_command(facts: &ApprovalFacts) -> Option<String> {
+    let commands = shell_commands(facts)?;
+    Some(match commands.as_slice() {
+        [command] if serde_json::from_str::<Vec<String>>(command).is_err() => command.clone(),
+        commands => serde_json::Value::from(commands).to_string(),
+    })
 }
 
 /// The resources a call asks an engine permission action for; `None` when its facts do not
@@ -410,7 +427,7 @@ fn shell_command(facts: &ApprovalFacts) -> Option<String> {
 /// `None`.
 fn requested_resources(facts: &ApprovalFacts, action: &str) -> Option<Vec<Option<String>>> {
     match action {
-        SHELL_ACTION => shell_command(facts).map(|command| vec![Some(command)]),
+        SHELL_ACTION => shell_commands(facts).map(|commands| commands.into_iter().map(Some).collect()),
         EXTERNAL_DIRECTORY_ACTION => {
             let mut resources: Vec<Option<String>> = facts
                 .target_identity
@@ -428,14 +445,15 @@ fn requested_resources(facts: &ApprovalFacts, action: &str) -> Option<Vec<Option
 
 /// The rules that remember "always allow" for this call in the capability rules document.
 ///
-/// A shell call is saved as its exact command line (`match: "exact"`): allowing `cargo test`
-/// allows `cargo test` again and nothing else. No other call states an engine permission action
-/// and resource in its facts, so it is refused rather than widened to the whole tool.
+/// A shell call is saved as exactly its commands (`match: "exact"`): allowing `cargo test` allows
+/// `cargo test` again and nothing else, and allowing several commands allows none of them alone. No
+/// other call states an engine permission action and resource in its facts, so it is refused rather
+/// than widened to the whole tool.
 pub fn persistable_rules_for_call(
     facts: &ApprovalFacts,
     saved_at: SavedAt,
 ) -> Result<Vec<CapabilityRule>, RulesDocumentError> {
-    let command = shell_command(facts).ok_or(RulesDocumentError::NotPersistable)?;
+    let command = exact_command(facts).ok_or(RulesDocumentError::NotPersistable)?;
     let grant = CapabilityGrant { action: SHELL_ACTION.to_owned(), resource: command, exact: true, saved_at };
     Ok(vec![CapabilityRule::from(grant)])
 }
@@ -820,6 +838,14 @@ impl CapabilityRulesDocument {
     /// The rules of one partition, as the evaluator reads them.
     pub fn rules_for(&self, partition: &PolicyPartition) -> Vec<CapabilityRule> {
         self.grants_for(partition).iter().cloned().map(CapabilityRule::from).collect()
+    }
+
+    /// Whether the user allowed this very call for good in `partition`: what "always" saves for it is
+    /// saved there. A wider grant somebody wrote by hand answers nothing here.
+    pub fn remembers(&self, partition: &PolicyPartition, facts: &ApprovalFacts) -> bool {
+        let Some(command) = exact_command(facts) else { return false };
+        let same = |grant: &CapabilityGrant| grant.exact && grant.key() == (SHELL_ACTION, command.as_str());
+        self.grants_for(partition).iter().any(same)
     }
 
     /// Saves a rule the document can state — an `allow` of one [`PolicySelector::Capability`]

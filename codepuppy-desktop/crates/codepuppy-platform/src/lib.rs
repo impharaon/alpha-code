@@ -12,6 +12,7 @@ pub mod filesystem;
 pub mod fs_identity;
 pub mod hardening;
 pub mod network;
+pub mod packaging;
 pub mod process;
 pub mod proxy;
 pub mod pty;
@@ -50,6 +51,9 @@ pub use network::{
     CurlHttpsClient, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
     LoopbackHttpClient, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ReconcileEndpoint,
     SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort,
+};
+pub use packaging::{
+    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, own_executable, packaged_resources,
 };
 pub use process::{
     ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,

@@ -779,7 +779,8 @@ mod approvals {
             origin: ToolOrigin::Builtin,
             namespace: None,
             action,
-            normalized_resources: line.split(' ').map(str::to_owned).collect(),
+            // One command is one resource, as the engine asks for it (`shell.ts`, `parsed.commands`).
+            normalized_resources: vec![line.to_owned()],
             binding_evidence_digest: None,
             workspace_directory: directory,
             target_identity: None,

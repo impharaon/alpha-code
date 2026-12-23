@@ -762,7 +762,7 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
         origin: codepuppy_contracts::entities::ToolOrigin::Builtin,
         namespace: None,
         action: ApprovalAction::Shell { program: program.to_owned() },
-        normalized_resources: vec![program.to_owned(), String::from("test")],
+        normalized_resources: vec![format!("{program} test")],
         binding_evidence_digest: None,
         workspace_directory: Some(CanonicalDirectory::new("/work/repo").unwrap()),
         target_identity: None,

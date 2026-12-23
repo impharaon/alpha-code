@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import architecture from "../../../../scripts/native-architecture/baseline/architecture.json"
@@ -17,6 +17,12 @@ import { checkFoundation, type FoundationInputs } from "../../../../scripts/nati
 import { checkG6, collectG6Violations } from "../../../../scripts/native-architecture/g6"
 import { checkG7, collectG7Violations, type RuntimeInputs } from "../../../../scripts/native-architecture/g7"
 import { checkG8, collectG8Violations, G8_GATE } from "../../../../scripts/native-architecture/g8"
+// The suites of G8, G9, G10 and what they stand on live beside their gates and run here, which is where the test gate looks.
+import "../../../../scripts/native-architecture/g8.test"
+import "../../../../scripts/native-architecture/g9.cases"
+import "../../../../scripts/native-architecture/g10.cases"
+import "../../../../scripts/native-package/benchmarks.cases"
+import "../../../../scripts/native-package/detached.cases"
 import {
   checkG11Native,
   collectG11Violations,
@@ -1280,11 +1286,17 @@ const CITING_FILES = [
   "scripts/native-architecture/README.md",
   "docs/verification/2026-12-22-t06-t07-opencode-267-probe/README.md",
   "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
+  "docs/verification/2026-12-22-t09-t23-candidate-g10/README.md",
+  "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/README.md",
 ]
 
 test.if(hasRealWorkspace)("G11: native sources, gate scripts and probe evidence cite only decisions in force", () => {
   const files = readG11Files(repoRoot)
   for (const file of CITING_FILES) expect(files.has(file), file).toBe(true)
+  // No record of the native upgrade is left out, whichever task wrote it.
+  const records = readdirSync(join(repoRoot, "docs/verification")).filter(name => name.startsWith("2026-12-22-"))
+  expect(records.length).toBeGreaterThanOrEqual(5)
+  for (const record of records) expect(files.has("docs/verification/" + record + "/README.md"), record).toBe(true)
   expect(checkG11Native(files, decisionRegistry).cited).toBeGreaterThan(0)
 
   for (const [citation, problem] of [
@@ -1371,7 +1383,7 @@ print(json.dumps([accepts(line) for line in json.load(sys.stdin)]))`],
 })
 
 // ---------------------------------------------------------------------------------------------------------------
-// G6, G7 and G8 judge the real composition, runtime and page sources: every case below mutates a copy of the real tree.
+// G6 to G8 judge the real composition, runtime and page sources: every case below mutates a copy of the real tree.
 
 const PRODUCTION = "apps/desktop/src/composition/production.rs"
 const PROFILES = "apps/desktop/src/composition/profiles.rs"

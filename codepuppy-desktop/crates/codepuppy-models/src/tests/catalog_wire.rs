@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use super::{PLATFORM, mid, mref, pid, var};
 use crate::catalog_wire::{
-    BYOK_ADAPTERS, CatalogWireError, MinPlan, Modality, ModelLimits, assemble_model_catalog, byok_adapter,
-    decode_byok_catalog_v2, decode_model_catalog_v4, model_traits_index, project_byok_providers,
+    BYOK_ADAPTERS, CatalogWireError, MinPlan, Modality, ModelLimits, applied_platform_catalog, assemble_model_catalog,
+    byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, model_traits_index, project_byok_providers,
 };
 use crate::service::{AccountFacts, CatalogFacts, ModelsService};
 use crate::variants::{ReasoningScalar, VariantError};
@@ -77,6 +77,28 @@ fn v4_producer_fixture_decodes_into_models_without_prices() {
     assert_eq!(pro.variants[3].options.reasoning_effort.as_deref(), Some("max"));
     let multiplier = catalog.pricing.multipliers[&mid("deepseek-v4-pro")];
     assert_eq!((multiplier.input_tenths, multiplier.output_tenths), (44, 33));
+}
+
+#[test]
+fn an_engine_gets_every_platform_model_with_its_variants_in_their_order() {
+    let catalog = decode_model_catalog_v4(fixture_text(V4_PRODUCER)).unwrap();
+    let written = serde_json::to_string(&applied_platform_catalog(&catalog, "2026-12-22T00:00:00.000Z")).unwrap();
+    let applied: Value = serde_json::from_str(&written).unwrap();
+
+    assert_eq!(applied["fetchedAt"], "2026-12-22T00:00:00.000Z");
+    assert_eq!((&applied["edition"], &applied["pricingBasisModelId"]), (&json!("intl"), &json!("deepseek-v4-flash")));
+    assert_eq!(applied["models"].as_array().unwrap().len(), catalog.models.len());
+    let flash = json!({
+        "id": "deepseek-v4-flash", "provider": "deepseek", "minPlan": "free", "pricing": { "input": 1.0, "output": 1.0 },
+        "display": { "name": "DeepSeek V4 Flash", "brand": "deepseek", "reasoning": false, "web": false },
+        "limits": { "context": 1_048_576, "output": 384_000 }, "imageInput": false,
+    });
+    assert_eq!(applied["models"][0], flash);
+    let pro = &applied["models"][1];
+    assert_eq!(pro["pricing"], json!({ "input": 4.4, "output": 3.3 }));
+    // `Value` sorts the names; the text has them as the picker shows them.
+    let variants = r#""variants":{"低":{"reasoningEffort":"low"},"中":{"reasoningEffort":"medium"},"高":{"reasoningEffort":"high"},"最高":{"reasoningEffort":"max"}}"#;
+    assert!(written.contains(variants), "{written}");
 }
 
 #[test]

@@ -6,6 +6,8 @@
 //! without holding the extensions host, and the host lane checks and commits what came back. The
 //! window says it is loading until the last step, and every step's failure is named there.
 
+use std::path::PathBuf;
+
 use codepuppy_contracts::entities::InstallScope;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_extensions::conversion::ConvertedPlugin;
@@ -531,6 +533,14 @@ impl DesktopHost {
     /// from a frame or a press handler.
     pub fn package_tombstoned(&self, id: &PackageId) -> Result<bool, HostError> {
         Ok(self.core.borrow_mut().extensions_inline(|host, _| host.is_tombstoned(id))?)
+    }
+
+    /// Backs the extensions ledger up while it stays open, after every change queued before it, and
+    /// returns the copy; `None` says this data root has no ledger yet. A ledger that fails its
+    /// integrity check is not copied. Reads and writes the disk, so never from a frame or a press
+    /// handler.
+    pub fn back_up_ledger(&self) -> Result<Option<PathBuf>, HostError> {
+        Ok(self.core.borrow_mut().extensions_inline(|host, clock| host.back_up(clock.now_utc()))?)
     }
 
     /// What startup recovery of the extensions ledger found.

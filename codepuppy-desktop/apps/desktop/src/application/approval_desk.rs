@@ -57,7 +57,7 @@ pub use codepuppy_permissions::{ApprovalReplyPort, can_remember};
 pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 
 use crate::composition::egress::{EgressListener, KnownDestinations, NotListening};
-use crate::composition::local::{partition_of, persist_rules};
+use crate::composition::local::{is_remembered, partition_of, persist_rules};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -95,6 +95,8 @@ pub struct PendingApproval {
     /// The workspace the request came from; `None` when nothing names a single one.
     pub origin: Option<ApprovalOrigin>,
     pub asker: ApprovalAsker,
+    /// The user allowed this very call for good, in the project it came from.
+    pub remembered: bool,
 }
 
 impl PendingApproval {
@@ -140,6 +142,8 @@ pub enum ApprovalChoice {
     /// Not an answer of its own: the user allowed computer use for the session before. It holds only
     /// while that does.
     UnderSession,
+    /// Not an answer of its own either: the user allowed this very call for good before.
+    UnderRule,
     Deny,
 }
 
@@ -358,6 +362,7 @@ impl ApprovalDesk {
             fence,
             origin: None,
             asker: ApprovalAsker::Engine,
+            remembered: false,
         });
         Ok(())
     }
@@ -407,20 +412,26 @@ impl ApprovalDesk {
                     fence: fence.clone(),
                     origin: None,
                     asker: ApprovalAsker::Egress,
+                    remembered: false,
                 });
             }
         }
         cards(&self.pending) != before
     }
 
-    /// A computer-use request of a chat whose user allowed computer use for the session already: it is
-    /// answered without asking again.
-    pub fn covered_by_session(&self, clock: &dyn ClockPort) -> Option<PresentedApproval> {
-        let covered = |pending: &&PendingApproval| {
-            matches!(pending.facts.action, ApprovalAction::ComputerUse { .. })
-                && self.computer_use.session_allowed(&pending.session, clock)
-        };
-        self.pending.iter().find(covered).map(PendingApproval::presented)
+    /// A request the user answered before, and how: computer use in a chat it was allowed for the
+    /// session in, or a call that was allowed for good. It is answered without asking again.
+    pub fn answered_before(&self, clock: &dyn ClockPort) -> Option<(PresentedApproval, ApprovalChoice)> {
+        self.pending.iter().find_map(|pending| {
+            let choice = match pending.facts.action {
+                _ if pending.remembered => ApprovalChoice::UnderRule,
+                ApprovalAction::ComputerUse { .. } if self.computer_use.session_allowed(&pending.session, clock) => {
+                    ApprovalChoice::UnderSession
+                }
+                _ => return None,
+            };
+            Some((pending.presented(), choice))
+        })
     }
 
     /// The engine no longer waits for `request`: it was answered, here or by another client.
@@ -433,6 +444,22 @@ impl ApprovalDesk {
         if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
             pending.origin = origin;
         }
+    }
+
+    /// Looks up whether `account` allowed the pending `request` for good in the project it came from.
+    /// Reads the disk.
+    pub fn look_up_rule(
+        &mut self,
+        request: &ApprovalRequestId,
+        account: Option<&AccountId>,
+        policy: &PolicyJsonStores,
+    ) {
+        let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) else { return };
+        let Some(origin) = &pending.origin else { return };
+        let workspace_key = origin.workspace.as_str().to_owned();
+        let scope = ApprovalScope::Project { project_id: origin.project.clone(), workspace_key };
+        pending.remembered =
+            partition_of(&scope, account).is_some_and(|partition| is_remembered(policy, &partition, &pending.facts));
     }
 
     fn mint_decision(ids: &dyn IdMintPort) -> Result<DecisionId, ApprovalError> {
@@ -503,7 +530,8 @@ impl ApprovalDesk {
             | ApprovalChoice::Always { .. }
             | ApprovalChoice::AlwaysEverywhere
             | ApprovalChoice::Session
-            | ApprovalChoice::UnderSession => {
+            | ApprovalChoice::UnderSession
+            | ApprovalChoice::UnderRule => {
                 if choice == ApprovalChoice::UnderSession && !self.computer_use.session_allowed(&pending.session, clock)
                 {
                     return Err(ComputerUseError::NoGrant.into());
@@ -1647,13 +1675,13 @@ mod tests {
         assert_eq!(answer(&mut desk, &card, ApprovalChoice::Session).unwrap().unwrap().scope, ApprovalScope::Session);
         assert_eq!((driver.authorize(&own, &clock), driver.authorize(&own, &clock)), (Ok(()), Ok(())));
         let next = ask(&mut desk, "per_next");
-        assert_eq!(desk.covered_by_session(&clock), Some(next.clone()));
+        assert_eq!(desk.answered_before(&clock), Some((next.clone(), ApprovalChoice::UnderSession)));
         answer(&mut desk, &next, ApprovalChoice::UnderSession).unwrap();
 
         // Stopped: the next call is refused, and so is an answer on its way in the user's name.
         let next = ask(&mut desk, "per_after");
         assert_eq!(driver.stop(), 1, "answering under the session gave nothing of its own");
-        assert_eq!((driver.authorize(&own, &clock), desk.covered_by_session(&clock)), (NO_GRANT, None));
+        assert_eq!((driver.authorize(&own, &clock), desk.answered_before(&clock)), (NO_GRANT, None));
         let sent = lock(&replies.sent).len();
         assert_eq!(answer(&mut desk, &next, ApprovalChoice::UnderSession), Err(ComputerUseError::NoGrant.into()));
         assert_eq!((lock(&replies.sent).len(), desk.pending().len()), (sent, 1), "the user is asked");

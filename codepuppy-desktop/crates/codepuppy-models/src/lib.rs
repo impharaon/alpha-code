@@ -27,8 +27,8 @@ use codepuppy_contracts::models::{
 pub use catalog_wire::{
     BYOK_ADAPTERS, ByokAdapter, ByokCatalogEntryV2, ByokCatalogV2, ByokModelV2, CatalogWireError, MinPlan, Modality,
     ModelCapabilities, ModelLimits, ModelTraits, ModelTraitsIndex, PlatformCatalogV4, PlatformModelV4, PricingDisplay,
-    PricingMultiplier, ProviderProtocol, assemble_model_catalog, byok_adapter, decode_byok_catalog_v2,
-    decode_model_catalog_v4, model_traits_index, project_byok_providers,
+    PricingMultiplier, ProviderProtocol, applied_platform_catalog, assemble_model_catalog, byok_adapter,
+    decode_byok_catalog_v2, decode_model_catalog_v4, model_traits_index, project_byok_providers,
 };
 pub use custom_providers::{
     BaseUrlRejection, CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError,

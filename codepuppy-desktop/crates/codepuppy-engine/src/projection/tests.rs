@@ -234,6 +234,37 @@ fn the_overlay_merges_like_the_package_projection() {
     );
 }
 
+/// For the engine the last rule that matches counts (`evaluate`, `packages/core/src/permission.ts`), so
+/// the order they are written in is part of what they say. A list keeps it; an object may not.
+#[test]
+fn the_permission_rules_of_the_user_reach_the_engine_in_the_order_they_were_written() {
+    let written = r#"{
+        "tools": { "webfetch": true, "bash": false },
+        "permission": { "write": "ask", "shell": { "cargo *": "allow", "*": "ask", "cargo *": "deny" }, "edit": "allow" },
+        "permissions": [{ "action": "mcp:*", "resource": "*", "effect": "ask" }],
+    }"#;
+    let store = Memory::user(written);
+    project_user_engine_config(&store, EnginePurpose::Interactive, None);
+    let rule = |action: &str, resource: &str, effect: &str| json!({ "action": action, "resource": resource, "effect": effect });
+    let expected = [
+        rule("webfetch", "*", "allow"),
+        rule("shell", "*", "deny"),
+        rule("edit", "*", "ask"),
+        // Written twice, the second value counts at the first place, as in every JavaScript object.
+        rule("shell", "cargo *", "deny"),
+        rule("shell", "*", "ask"),
+        rule("edit", "*", "allow"),
+        rule("mcp:*", "*", "ask"),
+    ];
+    assert_eq!(store.stored(EnginePurpose::Interactive), Some(json!({ "permissions": expected })));
+
+    // Rules this build cannot read are for the engine to judge, as they are.
+    let store = Memory::user(r#"{ "permission": { "shell": "sometimes" } }"#);
+    project_user_engine_config(&store, EnginePurpose::Interactive, None);
+    let unread = json!({ "permission": { "shell": "sometimes" } });
+    assert_eq!(store.stored(EnginePurpose::Interactive), Some(unread));
+}
+
 #[test]
 fn an_identical_projection_is_not_rewritten() {
     let store = Memory::user(r#"{ "share": "on" }"#);

@@ -5,6 +5,8 @@
 // talks to the host like `packages/ui-mac/src/main/sidecar.ts`. Without a parent port it is somebody
 // else's server: `node protocol-engine.mjs <port> <password>`.
 //
+// Started in a folder called `slow-events` it opens an event stream only after a while.
+//
 // What a prompt's text asks for: "drop the answer" is admitted but never answered. `/test/*` routes
 // are the test's own.
 import { spawn } from "node:child_process"
@@ -19,6 +21,8 @@ let events = 0
 let password
 
 const data = (value) => [200, { data: value }]
+/** How long an engine in `slow-events` keeps whoever wants its events waiting. */
+const SLOW_EVENTS_MS = 400
 const refused = (status, tag) => [status, { _tag: tag, message: "said by the engine" }]
 
 function publish(type, body, session) {
@@ -133,6 +137,7 @@ const server = http.createServer(async (request, response) => {
   requests.push(`${request.method} ${url.pathname}`)
   console.log("served", requests.at(-1))
   if (path[1] === "event") {
+    if (started?.bootstrap.paths.initialDirectory.endsWith("/slow-events")) await new Promise((done) => setTimeout(done, SLOW_EVENTS_MS))
     opened += 1
     streams.add(response)
     response.on("close", () => streams.delete(response))

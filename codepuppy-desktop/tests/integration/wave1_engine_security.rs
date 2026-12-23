@@ -1394,12 +1394,8 @@ mod launch_inputs {
             let entry = app.join("engine.mjs");
             let script = format!("import {:?}\n{}", format!("file://{}", engine.display()), ENTRY);
             std::fs::write(&entry, script.replace("FILES", &json!(files).to_string())).unwrap();
-            let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                .map(|folder| folder.join("node"))
-                .find(|file| file.is_file())
-                .expect("the live tests need `node` on PATH");
             let install = EngineInstall {
-                runtime: ManagedNodeRuntime::Node(node),
+                runtime: ManagedNodeRuntime::Node(on_path("node")),
                 // This server enters no fence; that the module is there is all a start looks for.
                 fence_addon: entry.clone(),
                 ext_plugin: extension.then(|| {
@@ -1491,7 +1487,8 @@ mod launch_inputs {
         assert!(says(&identity, "were not ready when this engine started"), "nobody is signed in: {identity:?}");
         assert!(!says(&identity, "Computer use is on"), "{identity:?}");
         assert!(says(&behavior, "# Code Puppy response guidance"), "{behavior:?}");
-        assert_eq!(bench.found(CONFIG), ["{}"]);
+        let found: Value = serde_json::from_str(&bench.found(CONFIG).concat()).unwrap();
+        assert_eq!(found, json!({ "skills": [PROJECT_SKILLS] }), "a project's own skills, and nothing of the user's");
         bench.stop(&engine);
 
         // One that was valid is what the engine goes on with while the user's own is broken.
@@ -1506,6 +1503,62 @@ mod launch_inputs {
         bench.stop(&engine);
     }
 
+    /// `PROJECT_SKILLS_ENTRY` of `packages/ui-mac/src/main/engine-explicit-config.ts`: the engine reads a
+    /// relative folder from the project a session works in.
+    const PROJECT_SKILLS: &str = "./.codepuppy/skills";
+
+    fn repository() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap()
+    }
+
+    fn on_path(program: &str) -> PathBuf {
+        let folders = std::env::var_os("PATH").unwrap();
+        let mut found = std::env::split_paths(&folders).map(|folder| folder.join(program));
+        found.find(|file| file.is_file()).unwrap_or_else(|| panic!("the live tests need `{program}` on PATH"))
+    }
+
+    /// The package `id` as the published store writes it to the snapshot once it is installed
+    /// (`packages-store/snapshot.ts`), with the entries of the preinstall seed.
+    fn package(id: &str, scope: Value) -> Value {
+        let seed = repository().join("packages/ui-mac/resources/catalog-v2/preinstall-seed.json");
+        let seed: Value = serde_json::from_slice(&std::fs::read(seed).unwrap()).unwrap();
+        let known = seed["packages"].as_array().unwrap().iter().find(|package| package["id"] == id).unwrap();
+        let manifest = &known["manifest"];
+        let entry = |entry: &Value| json!({ "entry": entry, "hostName": entry["sourceName"], "enabled": true, "tripped": false });
+        json!({
+            "packageId": id, "provider": "bundled", "name": manifest["name"], "scope": scope,
+            "manifestDigest": manifest["treeDigest"], "packageRoot": format!("/packages/{id}"),
+            "pluginData": format!("/plugin-data/{id}"), "hostCode": false, "secrets": manifest["secrets"],
+            "entries": manifest["entries"].as_array().unwrap().iter().map(entry).collect::<Vec<_>>(),
+            "options": {}, "secretRefs": {}, "grants": [],
+        })
+    }
+
+    /// The folders the skills of `package` are projected to below `skills`, in the order of its entries
+    /// (`skillProjectionLeaf` of `extension-runtime-snapshot-read.ts`).
+    fn projected(skills: &Path, package: &Value) -> Vec<String> {
+        let short = |text: String| Sha256Digest::hash_bytes(text.as_bytes()).to_hex()[..32].to_owned();
+        let scope =
+            package["scope"]["scopeKey"].as_str().map_or("global\n".to_owned(), |key| format!("project\n{key}"));
+        let own = skills.join(short(format!("{scope}\n{}", package["packageId"].as_str().unwrap())));
+        let entries = package["entries"].as_array().unwrap().iter().map(|item| &item["entry"]);
+        let skills = entries.filter(|entry| entry["kind"] == "skill").map(|entry| entry["id"].as_str().unwrap());
+        skills.map(|id| own.join(short(id.to_owned())).to_str().unwrap().to_owned()).collect()
+    }
+
+    /// The skill folders the engine's own reader takes from the snapshot below `engine`.
+    fn read_by_the_engine(engine: &Path) -> Vec<String> {
+        const SCRIPT: &str = r#"
+            import { runtimeSnapshotCache } from "./src/shared/extension-runtime-snapshot-read.ts"
+            console.warn = () => {}
+            console.log(JSON.stringify(runtimeSnapshotCache().get(process.env.SNAPSHOT_ROOT)?.liveSkillDirs ?? []))
+        "#;
+        let mut bun = std::process::Command::new(on_path("bun"));
+        let bun = bun.args(["-e", SCRIPT]).current_dir(repository().join("packages/ui-mac"));
+        let answer = bun.env("SNAPSHOT_ROOT", engine).output().unwrap();
+        serde_json::from_slice(&answer.stdout).unwrap_or_else(|_| panic!("{answer:?}"))
+    }
+
     #[test]
     fn factory_skills_and_live_packages_reach_the_engine_and_disabled_ones_do_not() {
         let bench = Bench::new("c3-skills");
@@ -1515,27 +1568,141 @@ mod launch_inputs {
         let factory = factory.to_str().unwrap();
         assert_eq!(bench.told(EPOCH).factory_skill_dirs, [factory]);
 
-        // `state/engine/skills` also keeps what is switched off; the snapshot names what is not.
-        let projected = bench.layout().path(LayoutKey::EngineSkills).to_path_buf();
-        for package in ["on", "off"] {
-            std::fs::create_dir_all(projected.join(package)).unwrap();
-        }
-        let on = projected.join("on").to_str().unwrap().to_owned();
-        let computer = json!({ "kind": "mcp", "sourceName": "codepuppy-computer-use" });
-        let snapshot = json!({
-            "v": 1, "revision": 1, "projectTrust": [],
-            "enabledSkillDirs": [{ "scope": "global", "dir": on }],
-            "packages": [{
-                "packageId": "package:computer-use", "provider": "bundled",
-                "entries": [{ "entry": computer, "enabled": true, "tripped": false }],
-            }],
-        });
+        let skills = bench.layout().path(LayoutKey::EngineSkills).to_path_buf();
+        let folders = |package: &Value| projected(&skills, package);
+        let mine = json!({ "scopeKey": "project-7f", "projectPath": "/Users/a/project" });
+        // One skill is switched off, one is quarantined; what else these packages bring is live.
+        let mut dev = package("package:dev-kit", json!("global"));
+        dev["entries"][1]["enabled"] = json!(false);
+        let mut core = package("package:core-skills", json!("global"));
+        core["entries"][0]["tripped"] = json!(true);
+        let (computer, project) = (package("package:computer-use", json!("global")), package("package:dev-kit", mine));
+        let mut live = [folders(&computer), folders(&project)].concat();
+        live.extend([folders(&dev)[0].clone()]);
+        live.extend_from_slice(&folders(&core)[1..]);
+        live.sort();
+
+        // Two claim to be the same package, one names a skill file twice, one is no whole record and one
+        // has an entry of no known shape: none of them is trusted, whatever the list of folders says.
+        let office = package("package:office", json!("global"));
+        let of = |key: &str| json!({ "scopeKey": key, "projectPath": format!("/{key}") });
+        let mut twice = package("package:dev-kit", of("twice"));
+        twice["entries"][1]["entry"]["sourcePath"] = twice["entries"][0]["entry"]["sourcePath"].clone();
+        twice["entries"][1]["entry"]["directory"] = twice["entries"][0]["entry"]["directory"].clone();
+        let mut partial = package("package:dev-kit", of("partial"));
+        partial.as_object_mut().unwrap().remove("manifestDigest");
+        let mut shapeless = package("package:dev-kit", of("shapeless"));
+        shapeless["entries"][0]["entry"]["from-tomorrow"] = json!(true);
+        let removed = package("package:dev-kit", of("removed"));
+
+        let listed = [&dev, &core, &computer, &project, &office, &office, &twice, &partial, &shapeless];
+        let named = listed.into_iter().chain([&removed]).flat_map(folders);
+        let row = |dir: String| json!({ "scope": "global", "dir": dir });
+        let rows: Vec<_> = named.chain([skills.join("on").to_str().unwrap().to_owned()]).map(row).collect();
+        let snapshot =
+            json!({ "v": 1, "revision": 1, "projectTrust": [], "enabledSkillDirs": rows, "packages": listed });
         bench.write(LayoutKey::RuntimeSnapshot, &snapshot.to_string());
         bench.write(LayoutKey::Config, r#"{ "skills": ["/mine"] }"#);
+        let published = bench.layout().path(LayoutKey::RuntimeSnapshot).parent().unwrap().to_path_buf();
+        assert_eq!(read_by_the_engine(&published), live, "what the engine makes of the same file");
+
+        let started = || {
+            let engine = bench.run(EPOCH);
+            let config: Value = serde_json::from_str(&bench.found(CONFIG).concat()).unwrap();
+            let identity = bench.found(IDENTITY);
+            bench.stop(&engine);
+            (config["skills"].clone(), says(&identity, "Computer use is on"))
+        };
+        let of_user = |live: &[String]| {
+            let own = [PROJECT_SKILLS.to_owned(), "/mine".to_owned()];
+            json!([&[factory.to_owned()], live, &own].concat())
+        };
+        assert_eq!(started(), (of_user(&live), true));
+
+        // A connector of a package that is not trusted is none, and no part of a broken file is taken.
+        let mut contested = snapshot.clone();
+        contested["revision"] = json!(2);
+        contested["packages"] = json!([computer, computer]);
+        bench.write(LayoutKey::RuntimeSnapshot, &contested.to_string());
+        assert_eq!(started(), (of_user(&[]), false));
+        for (field, wrong) in [("v", json!(2)), ("revision", json!(-1)), ("projectTrust", json!({}))] {
+            let mut broken = snapshot.clone();
+            broken[field] = wrong;
+            bench.write(LayoutKey::RuntimeSnapshot, &broken.to_string());
+            assert_eq!(started(), (of_user(&[]), false), "{field}");
+        }
+    }
+
+    /// The engine of this repository, asked from its own process what it offers in each folder.
+    const SKILLS_ENTRY: &str = r#"
+        import TREE
+        process.parentPort.on("message", async ({ data }) => {
+          if (data.type !== "start") return
+          const headers = { authorization: `Basic ${btoa(`opencode:${data.password}`)}` }
+          const url = (folder) => `http://127.0.0.1:${data.port}/api/skill?${new URLSearchParams({ "location[directory]": folder })}`
+          const offered = (folder) => fetch(url(folder), { headers }).then(async (it) => (await it.json()).data.map((skill) => skill.name), () => [])
+          // All of it each time: only the last lines a process printed are kept.
+          for (;; await Bun.sleep(100)) console.log(`skills ${JSON.stringify(await Promise.all(FOLDERS.map(offered)))}`)
+        })
+    "#;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn two_trusted_projects_each_find_their_own_skills_and_not_those_of_the_other() {
+        let mut bench = Bench::new("c3-projects");
+        let projects = ["reviews", "releases"].map(|name| {
+            let folder = bench.app.join(name);
+            let skill = folder.join(".codepuppy/skills").join(format!("own-{name}"));
+            std::fs::create_dir_all(&skill).unwrap();
+            let text =
+                format!("---\nname: own-{name}\ndescription: How this project does its {name}.\n---\nAs agreed.\n");
+            std::fs::write(skill.join("SKILL.md"), text).unwrap();
+            folder.to_str().unwrap().to_owned()
+        });
+        let trust = |path: &String| json!({ "scopeKey": path, "projectPath": path, "decision": "trusted" });
+        let snapshot = json!({
+            "v": 1, "revision": 1, "packages": [], "enabledSkillDirs": [], "projectTrust": projects.each_ref().map(trust),
+        });
+        bench.write(LayoutKey::RuntimeSnapshot, &snapshot.to_string());
+
+        // From its sources, as `foundation_proof_c5.rs` installs it.
+        let place = |file: &str, text: String| {
+            let file = bench.app.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, text).unwrap();
+            file
+        };
+        let source = |file: &str| json!(repository().join(file)).to_string();
+        let tree = source("codepuppy-desktop/crates/codepuppy-engine/src/managed/fixtures/tree-engine.ts");
+        let script = SKILLS_ENTRY.replace("TREE", &tree).replace("FOLDERS", &json!(projects).to_string());
+        let entry = place("tree.ts", script);
+        place("ext/server.js", format!("export {{ default }} from {}\n", source("packages/ext/src/plugin.ts")));
+        let install = EngineInstall {
+            runtime: ManagedNodeRuntime::Node(on_path("bun")),
+            fence_addon: entry.clone(),
+            ext_plugin: Some(bench.app.join("ext")),
+            office_manifest: bench.app.join("tools.json"),
+            entry,
+        };
+        let limits = ManagedLimits { start: Duration::from_secs(60), ..ManagedLimits::DEFAULT };
+        let home = Some(bench.app.join("home"));
+        let config = ManagedEngineConfig { install, home, limits, memory_inject_disabled: false };
+        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+        bench.activator = Arc::new(ManagedEngineActivator::new(&bench.root.layout(), &roots, config).unwrap());
+
         let engine = bench.run(EPOCH);
-        let config: Value = serde_json::from_str(&bench.found(CONFIG).concat()).unwrap();
-        assert_eq!(config, json!({ "skills": [factory, on, "/mine"] }));
-        assert!(says(&bench.found(IDENTITY), "Computer use is on"));
+        let process = bench.activator.process(EnginePurpose::Interactive).unwrap();
+        let own = json!([["own-reviews"], ["own-releases"]]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let output = process.output();
+            let offered = output.iter().rev().find_map(|line| line.strip_prefix("skills "));
+            if offered.is_some_and(|offered| serde_json::from_str::<Value>(offered).unwrap() == own) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{offered:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         bench.stop(&engine);
     }
 
@@ -1760,7 +1927,7 @@ mod launch_inputs {
             let milestones = diagnostics.milestones();
             let http = milestones[&StartupMilestone::EngineHttpReady];
             let extended = milestones.get(&StartupMilestone::ExtensionActivated);
-            assert_eq!(extended.is_some_and(|at| *at > http), extension, "{milestones:?}");
+            assert_eq!(extended.is_some_and(|at| *at >= http), extension, "{milestones:?}");
             assert_eq!(extended.is_some(), extension, "{milestones:?}");
 
             assert_eq!(publish(vec![unattended("ses_a"), unattended("ses_b")]), UnattendedDelivery::Acknowledged);

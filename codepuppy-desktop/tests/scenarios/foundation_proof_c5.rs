@@ -321,6 +321,9 @@ struct Traffic {
     lost_answers: AtomicUsize,
     /// While set, nothing of the event stream is delivered yet.
     late_events: AtomicBool,
+    /// The permission tier every prompt is sent under, as the agent the engine has for it. The desktop
+    /// has no page to choose one on yet and names none.
+    tier: Mutex<Option<&'static str>>,
 }
 
 impl Traffic {
@@ -396,7 +399,9 @@ impl EngineActivatorPort for Observed {
 impl PromptTransportPort for ObservedPorts {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
         self.traffic.prompts.lock().unwrap().push(submission.message_id.clone());
-        let answer = self.ports.prompts.submit(submission);
+        let mut submission = submission.clone();
+        submission.agent = self.traffic.tier.lock().unwrap().map(str::to_owned).or(submission.agent);
+        let answer = self.ports.prompts.submit(&submission);
         let gate = self.traffic.slow_answer.lock().unwrap().clone();
         if let Some(gate) = gate {
             self.traffic.happened("the answer to the prompt waits");
@@ -1178,19 +1183,28 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
 
 // ── path C: the settings of a running conversation ──────────────────────────────────────────
 
-/// What the engine told the model of the user's memory: everything below the words it introduces it with.
-fn memory_in(turn: &ModelRequest) -> Option<String> {
-    const INTRODUCTION: &str = "Long-term memory the user saved in Code Puppy for ";
-    let system = turn.texts("system").join("\n");
-    let (_, told) = system.split_once(INTRODUCTION)?;
-    assert!(!told.contains(INTRODUCTION), "it is told once");
-    told.split_once("take precedence.\n").map(|(_, items)| items.trim_end().to_owned())
+/// The switch that approves by itself, and the page it is on.
+const APPROVE: (&str, &str) = ("settings/tab-permissions", "settings/auto-approve");
+/// The agent of the engine that asks before it changes a file or runs a command
+/// (`packages/ui-mac/src/main/codepuppy-agents.ts`).
+const ASKING_TIER: &str = "codepuppy-ask";
+
+const PROJECT_MEMORY: &str = "This project is built with Bazel";
+const USER_MEMORY: &str = "The user reads Welsh";
+/// An entry of the project nobody confirmed.
+const PROPOSED_MEMORY: &str = "Only proposed so far";
+
+/// The memories of these tests in the messages of `turn`: every place one of them is at, in the order
+/// the model reads them.
+fn memories_in(turn: &ModelRequest) -> Vec<&'static str> {
+    let messages = turn.body["messages"].to_string();
+    let all = [PROJECT_MEMORY, USER_MEMORY, PROPOSED_MEMORY];
+    let found = all.iter().flat_map(|memory| messages.match_indices(memory).map(|(at, _)| (at, *memory)));
+    found.collect::<BTreeMap<_, _>>().into_values().collect()
 }
 
 #[test]
 fn the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_settings_allow() {
-    const PROJECT: &str = "This project is built with Bazel";
-    const EVERYWHERE: &str = "The user reads Welsh";
     let machine = Machine::new("c5-memory");
     machine.ran_before();
     let (host, activator) = machine.start();
@@ -1200,15 +1214,15 @@ fn the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_set
     desk.begin_chat(&machine, chat);
     let told = |desk: &mut Desk, text: &str, reply: &'static str| {
         desk.say(&machine, chat, text, reply);
-        memory_in(machine.model.turns().last().unwrap())
+        memories_in(machine.model.turns().last().unwrap())
     };
 
     // The project's memory is a file the user keeps, with an entry nobody confirmed. What goes along
     // everywhere is typed on the settings page. The engine runs before either is there.
-    assert_eq!(told(&mut desk, "one", "reply-one"), None);
+    assert_eq!(told(&mut desk, "one", "reply-one"), Vec::<&str>::new());
     let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
     let project = MemoryScope::Project(desk.host.workspaces_snapshot().open[0].project.clone());
-    let kept = format!("- [x] {PROJECT}\n- [ ] only proposed\n");
+    let kept = format!("- [x] {PROJECT_MEMORY}\n- [ ] {PROPOSED_MEMORY}\n");
     machine.root.compose().memory.commit_memory(&project, None, kept.as_bytes()).unwrap();
     desk.press(settings, "settings/tab-memory");
     desk.until("the memory", |desk| {
@@ -1216,31 +1230,31 @@ fn the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_set
     });
     desk.turn();
     desk.press(settings, "settings/memory-text");
-    desk.rt(settings).ime(Ime::Commit(format!("- {EVERYWHERE}")));
+    desk.rt(settings).ime(Ime::Commit(format!("- {USER_MEMORY}")));
     desk.turn();
     desk.press(settings, "settings/memory-save");
     desk.until("the memory file", |desk| desk.host.pending_memory_jobs() == 0);
     desk.turn();
-    assert_eq!(told(&mut desk, "two", "reply-two"), Some(format!("{PROJECT}\n\n{EVERYWHERE}")));
+    assert_eq!(told(&mut desk, "two", "reply-two"), [PROJECT_MEMORY, USER_MEMORY]);
 
     // One item at most: the project's own comes first.
     let one = desk.option(settings, "settings/memory-max-items-option", "1");
     desk.set(settings, "settings/tab-memory", &one);
     assert_eq!(desk.host.settings_snapshot().ui.unwrap().value.memory.max_items, 1);
-    assert_eq!(told(&mut desk, "three", "reply-three"), Some(PROJECT.to_owned()));
+    assert_eq!(told(&mut desk, "three", "reply-three"), [PROJECT_MEMORY]);
 
     // Off, and on again. The memory itself is kept.
     desk.set(settings, "settings/tab-memory", "settings/memory-inject");
-    assert_eq!(told(&mut desk, "four", "reply-four"), None);
+    assert_eq!(told(&mut desk, "four", "reply-four"), Vec::<&str>::new());
     desk.set(settings, "settings/tab-memory", "settings/memory-inject");
-    assert_eq!(told(&mut desk, "five", "reply-five"), Some(PROJECT.to_owned()));
+    assert_eq!(told(&mut desk, "five", "reply-five"), [PROJECT_MEMORY]);
 
     let turns = machine.model.turns();
     assert_eq!(turns[4].texts("user"), ["one", "two", "three", "four", "five"], "it is one conversation");
-    assert!(machine.model.requests().iter().all(|request| !request.body.to_string().contains("only proposed")));
+    assert!(machine.model.requests().iter().all(|request| !request.body.to_string().contains(PROPOSED_MEMORY)));
     assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process, "on one engine");
     assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
-    println!("path C: memory in turns {:?}", turns.iter().map(memory_in).collect::<Vec<_>>());
+    println!("path C: memory in turns {:?}", turns.iter().map(memories_in).collect::<Vec<_>>());
     let (report, _) = desk.end(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
 }
@@ -1248,13 +1262,12 @@ fn the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_set
 /// The switch decides what the engine is told with each request, never what the engine is started with.
 #[test]
 fn memories_that_were_switched_off_when_the_engine_started_reach_it_once_they_are_switched_on() {
-    const EVERYWHERE: &str = "The user reads Welsh";
     let machine = Machine::new("c5-memory-off");
     machine.ran_before();
     let composition = machine.root.compose();
     let off = json!({ "v": 1, "ui": { "memory": { "inject": false } } });
     write(composition.layout.path(LayoutKey::Settings), off.to_string().as_bytes());
-    let kept = format!("- [x] {EVERYWHERE}\n");
+    let kept = format!("- [x] {USER_MEMORY}\n");
     composition.memory.commit_memory(&MemoryScope::UserPrivate, None, kept.as_bytes()).unwrap();
     let (host, activator) = machine.start();
     let mut desk = Desk::new(host, &machine);
@@ -1264,21 +1277,72 @@ fn memories_that_were_switched_off_when_the_engine_started_reach_it_once_they_ar
     desk.begin_chat(&machine, chat);
     let told = |desk: &mut Desk, text: &str, reply: &'static str| {
         desk.say(&machine, chat, text, reply);
-        memory_in(machine.model.turns().last().unwrap())
+        memories_in(machine.model.turns().last().unwrap())
     };
 
-    assert_eq!(told(&mut desk, "one", "reply-one"), None);
+    assert_eq!(told(&mut desk, "one", "reply-one"), Vec::<&str>::new());
     let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
-    for (text, reply, memory) in [("two", "reply-two", Some(EVERYWHERE)), ("three", "reply-three", None)] {
+    for (text, reply, memory) in [("two", "reply-two", vec![USER_MEMORY]), ("three", "reply-three", vec![])] {
         desk.set(settings, "settings/tab-memory", "settings/memory-inject");
-        assert_eq!(told(&mut desk, text, reply).as_deref(), memory, "{text}");
+        assert_eq!(told(&mut desk, text, reply), memory, "{text}");
     }
 
     let turns = machine.model.turns();
     assert_eq!(turns[2].texts("user"), ["one", "two", "three"], "it is one conversation");
     assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process, "on one engine");
     assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
-    println!("path C: memory switched on after the start {:?}", turns.iter().map(memory_in).collect::<Vec<_>>());
+    println!("path C: memory switched on after the start {:?}", turns.iter().map(memories_in).collect::<Vec<_>>());
+    let (report, _) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+}
+
+/// The files are the user's, who edits them in other programs too. Nothing tells the application, and the
+/// engine that runs goes on.
+#[test]
+fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
+    let machine = Machine::new("c5-memory-outside");
+    machine.ran_before();
+    let memory = machine.root.compose().memory;
+    memory.commit_memory(&MemoryScope::UserPrivate, None, format!("- [x] {USER_MEMORY}\n").as_bytes()).unwrap();
+    let (host, activator) = machine.start();
+    let mut desk = Desk::new(host, &machine);
+    let chat = desk.open(Surface::Models);
+    desk.settle();
+    desk.begin_chat(&machine, chat);
+    let told = |desk: &mut Desk, text: &str, reply: &'static str| {
+        desk.say(&machine, chat, text, reply);
+        memories_in(machine.model.turns().last().unwrap())
+    };
+    // What the application does by itself while the user is in the other program: its loop turns.
+    let given = machine.root.path.join("memory-context");
+    let holds = |text: &str| {
+        let files = std::fs::read_dir(&given).unwrap().map(|file| std::fs::read_to_string(file.unwrap().path()));
+        files.map(Result::unwrap).any(|file| file.contains(text))
+    };
+    let changed = |desk: &mut Desk, what: &str, done: &dyn Fn() -> bool| {
+        let begun = Instant::now();
+        desk.until(what, |_| done());
+        begun.elapsed()
+    };
+
+    assert_eq!(told(&mut desk, "one", "reply-one"), [USER_MEMORY]);
+    let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
+    // The last entry of the user's own file is deleted, and the project gets a file it never had.
+    let project = MemoryScope::Project(desk.host.workspaces_snapshot().open[0].project.clone());
+    std::fs::write(memory.path(&MemoryScope::UserPrivate), "").unwrap();
+    std::fs::write(memory.path(&project), format!("- [x] {PROJECT_MEMORY}\n")).unwrap();
+    let edited = changed(&mut desk, "the edit", &|| !holds(USER_MEMORY) && holds(PROJECT_MEMORY));
+    assert_eq!(told(&mut desk, "two", "reply-two"), [PROJECT_MEMORY]);
+    // That file goes as a whole.
+    std::fs::remove_file(memory.path(&project)).unwrap();
+    let removed = changed(&mut desk, "the removal", &|| !holds(PROJECT_MEMORY));
+    assert_eq!(told(&mut desk, "three", "reply-three"), Vec::<&str>::new());
+
+    let turns = machine.model.turns();
+    assert_eq!(turns[2].texts("user"), ["one", "two", "three"], "it is one conversation");
+    assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process, "on one engine");
+    assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
+    println!("path C: files edited outside were followed after {edited:?} and {removed:?}");
     let (report, _) = desk.end(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
 }
@@ -1286,13 +1350,12 @@ fn memories_that_were_switched_off_when_the_engine_started_reach_it_once_they_ar
 #[test]
 fn reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_settings_page() {
     const REASONING: (&str, &str) = ("settings/tab-general", "settings/show-reasoning-summaries");
-    const APPROVE: (&str, &str) = ("settings/tab-permissions", "settings/auto-approve");
     let machine = Machine::new("c5-switches");
     machine.ran_before();
     let layout = machine.root.compose().layout;
-    // The rule of the user's own that makes the engine ask before a command runs.
-    let ask = json!({ "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] });
-    write(layout.path(LayoutKey::Config), ask.to_string().as_bytes());
+    // The tier asks before a command runs. The user has no rule of their own.
+    *machine.traffic.tier.lock().unwrap() = Some(ASKING_TIER);
+    assert!(!layout.path(LayoutKey::Config).exists());
     let (host, activator) = machine.start();
     let mut desk = Desk::new(host, &machine);
     let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
@@ -1373,6 +1436,68 @@ fn reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_
     assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process, "on one engine");
     assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
     println!("path C: approvals {:?}", machine.traffic.approvals.lock().unwrap());
+    let (report, _) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+}
+
+/// The switch stands in for a tier that asks about everything. What the user wrote down to be asked about is
+/// asked nevertheless, however they wrote it, and so is everything while nobody can read what they wrote.
+#[test]
+fn a_rule_of_the_user_to_be_asked_is_kept_with_automatic_approval_on() {
+    let machine = Machine::new("c5-own-rule");
+    machine.ran_before();
+    let layout = machine.root.compose().layout;
+    let config = layout.path(LayoutKey::Config);
+    write(config, br#"{ "permission": { "shell": { "*": "ask" } } }"#);
+    *machine.traffic.tier.lock().unwrap() = Some(ASKING_TIER);
+    let (host, activator) = machine.start();
+    let mut desk = Desk::new(host, &machine);
+    let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
+    desk.settle();
+    desk.begin_chat(&machine, chat);
+    desk.set(settings, APPROVE.0, APPROVE.1);
+    assert!(desk.host.settings_snapshot().ui.unwrap().value.permissions.auto_approve);
+    let card = |part: &str| approval_part_key("conversation/approval", part);
+    let answers =
+        || -> Vec<bool> { machine.traffic.approvals.lock().unwrap().iter().map(|(_, allowed)| *allowed).collect() };
+    let runs = |desk: &mut Desk, command: &'static str, reply: &'static str| {
+        let input = json!({ "command": format!("echo {command}"), "description": "say it" });
+        machine.model.answers_next(Answer::Calls { id: reply, tool: "shell", input });
+        machine.model.answers_next(Answer::Whole(reply));
+        desk.send(chat, command);
+    };
+    // The card stands for as long as nobody presses it.
+    let allowed = |desk: &mut Desk, reply: &'static str| {
+        let before = answers();
+        desk.until("the card", |desk| desk.drawn(chat, &card("allow-once")));
+        let watched = Instant::now() + Duration::from_millis(500);
+        desk.until("a while", |_| Instant::now() > watched);
+        assert_eq!((desk.host.pending_approvals().len(), answers()), (1, before), "{reply}");
+        desk.press(chat, &card("allow-once"));
+        desk.replied(chat, reply);
+    };
+
+    // The rule the engine was started with, for every command.
+    runs(&mut desk, "c5-every", "reply-every");
+    allowed(&mut desk, "reply-every");
+    // The other spelling, for one command. The next one only the tier asks about: the switch answers.
+    write(config, br#"{ "permissions": [{ "action": "shell", "resource": "echo c5-one", "effect": "ask" }] }"#);
+    runs(&mut desk, "c5-one", "reply-one");
+    allowed(&mut desk, "reply-one");
+    runs(&mut desk, "c5-other", "reply-other");
+    desk.replied(chat, "reply-other");
+    // It is asked about too once the document cannot be read: a rule for it may stand there.
+    write(config, br#"{ "permission": "#);
+    runs(&mut desk, "c5-other", "reply-unread");
+    allowed(&mut desk, "reply-unread");
+
+    let ran = machine.model.turns().last().unwrap().texts("tool");
+    assert_eq!(ran, ["c5-every\n", "c5-one\n", "c5-other\n", "c5-other\n"], "each of them ran");
+    assert_eq!(answers(), [true; 4], "each was answered once");
+    assert!(!layout.path(LayoutKey::PolicyCapabilityRules).exists(), "no rule was written");
+    assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
+    assert!(activator.process(EnginePurpose::Interactive).is_some());
+    println!("path C: the user's own rule, approvals {:?}", machine.traffic.approvals.lock().unwrap());
     let (report, _) = desk.end(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
 }

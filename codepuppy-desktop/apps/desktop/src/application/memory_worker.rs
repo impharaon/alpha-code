@@ -5,7 +5,9 @@
 //! window that asked, the scope and the revision the result is at.
 //!
 //! The worker also keeps the files a running engine reads its memories from up to date
-//! ([`MemoryContext`]): after every job, and when the settings or the open projects changed.
+//! ([`MemoryContext`]): after every job, when the settings or the open projects changed, and when a
+//! memory file was edited or removed by another program, which it looks for as often as the application
+//! looks at its background work.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,6 +16,7 @@ use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_workspace::{MemoryEntryId, MemoryError, MemoryProjection, MemoryScope};
 
+use super::background::TICK_EVERY;
 use crate::composition::local::{DesktopMemory, MemoryContext};
 use crate::runtime::{DrainOutcome, LaneOutcome, SerialLane};
 
@@ -120,6 +123,8 @@ pub struct MemoryWorker {
     memory: Arc<DesktopMemory>,
     /// What engines read; `None` until the composition connects the data root's.
     context: Option<Arc<MemoryContext>>,
+    /// When the worker was last asked to look for memory files other programs changed.
+    looked: Option<Instant>,
     /// Refusals of jobs the lane did not accept.
     local: Vec<MemoryDone>,
     /// The number of the last job handed over.
@@ -129,7 +134,7 @@ pub struct MemoryWorker {
 impl MemoryWorker {
     pub fn start(memory: Arc<DesktopMemory>) -> MemoryWorker {
         let lane = SerialLane::start("codepuppy-memory-worker", QUEUE_CAPACITY);
-        MemoryWorker { lane, memory, context: None, local: Vec::new(), seq: 0 }
+        MemoryWorker { lane, memory, context: None, looked: None, local: Vec::new(), seq: 0 }
     }
 
     pub fn service(&self) -> Arc<DesktopMemory> {
@@ -141,13 +146,20 @@ impl MemoryWorker {
         self.context = Some(context);
     }
 
-    /// Queues a refresh of what engines read when the settings or the open projects changed. A lane
-    /// that is full has jobs before it that refresh as well.
+    /// Queues a refresh of what engines read when the settings or the open projects changed, and a look
+    /// at the memory files themselves every [`TICK_EVERY`]. A lane that is full or busy has jobs before
+    /// it that refresh as well. Nothing is read or written here.
     fn follow(&mut self) {
-        let Some(context) = self.context.clone().filter(|context| context.take_due()) else { return };
+        let Some(context) = self.context.clone() else { return };
+        let due = context.take_due();
+        let rested = self.lane.pending() == 0 && self.looked.is_none_or(|looked| looked.elapsed() >= TICK_EVERY);
+        if !due && !rested {
+            return;
+        }
+        self.looked = Some(Instant::now());
         let refresh = move || {
             // Every later job tries again; the window that changed a setting was told by the writer.
-            context.refresh().ok();
+            if due { context.refresh() } else { context.refresh_if_edited() }.ok();
             None
         };
         self.lane.submit(None, refresh).ok();

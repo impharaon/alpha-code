@@ -11,7 +11,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalDirectory, MessageId, SessionId};
+use codepuppy_contracts::entities::{
+    ApprovalRequestId, CanonicalDirectory, CanonicalToolId, MessageId, SessionId, ToolOrigin,
+};
 use codepuppy_contracts::primitives::EpochFence;
 use codepuppy_session::timeline::LiveEvent;
 
@@ -133,6 +135,71 @@ pub struct EngineApproval {
     /// What the tool added, as the engine sent it.
     pub metadata: serde_json::Value,
     pub message: Option<String>,
+}
+
+impl EngineApproval {
+    /// The tool the request is about, by its canonical identity (`canonicalToolIdentity`,
+    /// `packages/schema/src/tool-identity.ts`). The gate of the extension asks for a tool under this name,
+    /// so it is known before the call was reported. `None` when the engine asks for one of its own actions.
+    pub fn tool(&self) -> Option<(ToolOrigin, CanonicalToolId)> {
+        let named = [Some(self.action.as_str()), self.gate("canonical")].into_iter().flatten();
+        named.filter_map(canonical_identity).next()
+    }
+
+    /// Why the gate of the extension asks (`askedBy`, `packages/ext/src/policy/gate.ts`). `None` when it is
+    /// not the gate that asks; what it says that this build does not know is [`AskedBy::Unknown`].
+    pub fn asked_by(&self) -> Option<AskedBy> {
+        self.metadata.get("policy")?;
+        Some(match self.gate("askedBy") {
+            Some("policy") => AskedBy::Policy,
+            Some("ruleset") => AskedBy::Rule,
+            Some("install") => AskedBy::Install,
+            _ => AskedBy::Unknown,
+        })
+    }
+
+    fn gate(&self, field: &str) -> Option<&str> {
+        self.metadata.get("policy")?.get(field)?.as_str()
+    }
+}
+
+/// Why the gate of the extension asks for a tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskedBy {
+    /// Nothing is set for the tool, or it is set to be asked about.
+    Policy,
+    /// A permission rule asks each time.
+    Rule,
+    /// The call installs software on this computer.
+    Install,
+    Unknown,
+}
+
+/// The tool `text` names as `<source>:<origin>:<name>`, if it is such a name in its one spelling
+/// (`parseToolIdentity`, `packages/schema/src/tool-identity.ts`).
+fn canonical_identity(text: &str) -> Option<(ToolOrigin, CanonicalToolId)> {
+    const ESCAPED: [&str; 6] = ["%25", "%3A", "%2A", "%3F", "%5C", "%2F"];
+    let segments: Vec<_> = text.split(':').collect();
+    let [source, origin, name] = segments.as_slice() else { return None };
+    let origin_of_tool = match *source {
+        "builtin" => ToolOrigin::Builtin,
+        "builtin-v2" => ToolOrigin::BuiltinV2,
+        "plugin" => ToolOrigin::Plugin,
+        "mcp" => ToolOrigin::Mcp,
+        "host" => ToolOrigin::Host,
+        _ => return None,
+    };
+    let spelled = |segment: &str| {
+        let escapes = segment.match_indices('%');
+        !segment.contains(['*', '?', '\\', '/'])
+            && escapes
+                .into_iter()
+                .all(|(at, _)| segment.get(at..at + 3).is_some_and(|escape| ESCAPED.contains(&escape)))
+    };
+    (!name.is_empty() && spelled(origin) && spelled(name))
+        .then(|| CanonicalToolId::new(text).ok())
+        .flatten()
+        .map(|id| (origin_of_tool, id))
 }
 
 /// The tool call behind an approval.

@@ -631,6 +631,9 @@ impl HostCore {
             state.chat = Some(ChatSlot { workspace: workspace.clone(), directory, session });
         }
         if moved {
+            if self.engine_reachable() {
+                self.look_for_chats(window).ok();
+            }
             // What the pane shows is authorised again in the workspace the window is in now; a file
             // of the one it left is blocked by the preview domain itself.
             let changed = codepuppy_preview::Command::WorkspaceChanged { window, workspace: Some(workspace) };
@@ -2672,6 +2675,7 @@ mod tests {
             messages: vec![message],
             execution: codepuppy_session::timeline::HistoryExecution::Idle,
             inbox: Vec::new(),
+            last_agent: None,
         };
         host.core.borrow_mut().history_arrived(SessionId::new("ses_run").unwrap(), history).unwrap();
         host.open_preview(window, block("msg_report:text:0")).unwrap();

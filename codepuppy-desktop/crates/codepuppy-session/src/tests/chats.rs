@@ -11,10 +11,10 @@ use crate::timeline::{
     AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload,
     TextPart,
 };
-use crate::{Command, DraftKey};
+use crate::{Command, DraftKey, ListedChat};
 
 fn titles(sessions: &SessionService, directory: &CanonicalDirectory, query: &str) -> Vec<String> {
-    sessions.snapshot().chats_in(directory, query).into_iter().map(|chat| chat.title).collect()
+    sessions.snapshot().chats_in(directory, query).into_iter().map(|chat| chat.title.unwrap_or_default()).collect()
 }
 
 fn open(sessions: &mut SessionService, id: &str, directory: CanonicalDirectory, parts: Vec<PartPayload>) {
@@ -35,6 +35,7 @@ fn open(sessions: &mut SessionService, id: &str, directory: CanonicalDirectory, 
         }],
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        last_agent: None,
     };
     sessions.apply(Command::ApplyHistory { session: session(id), snapshot }).unwrap();
 }
@@ -85,8 +86,8 @@ fn a_chat_that_was_just_started_is_listed_and_one_nothing_is_known_of_is_not() {
     sessions.begin_prompt_submission(prepared);
     let listed = sessions.snapshot().chats_in(&dir(), "");
     assert_eq!(
-        listed.iter().map(|chat| (&chat.session, chat.title.as_str())).collect::<Vec<_>>(),
-        [(&started, "你好")]
+        listed.iter().map(|chat| (&chat.session, chat.title.as_deref())).collect::<Vec<_>>(),
+        [(&started, Some("你好"))]
     );
     // It took the prompt and has not reported it yet.
     let sent = sessions.snapshot().latest_submission(&new).unwrap().submission.message_id.clone();
@@ -97,4 +98,38 @@ fn a_chat_that_was_just_started_is_listed_and_one_nothing_is_known_of_is_not() {
     // A chat only the engine knows, until its history is read.
     sessions.apply(Command::ChatOpened { session: session("ses_old"), directory: dir() }).unwrap();
     assert_eq!(titles(&sessions, &dir(), ""), ["你好"]);
+}
+
+/// Those of earlier runs come from the engine, for one folder at a time.
+#[test]
+fn the_chats_the_engine_keeps_are_listed_after_those_used_here() {
+    let mut sessions = SessionService::new();
+    let elsewhere = CanonicalDirectory::new("/Users/a/other").unwrap();
+    let kept = |id: &str, title: Option<&str>, updated_ms: u64| ListedChat {
+        session: session(id),
+        title: title.map(str::to_owned),
+        updated_ms,
+    };
+    let list = |sessions: &mut SessionService, directory: &CanonicalDirectory, chats: Vec<ListedChat>| {
+        sessions.apply(Command::ChatsListed { directory: directory.clone(), chats }).unwrap();
+    };
+    open(&mut sessions, "ses_here", dir(), vec![text("刚才说的")]);
+    let chats = vec![
+        kept("ses_old", Some("去年的预算"), 10),
+        kept("ses_here", Some("引擎起的名字"), 5),
+        kept("ses_none", None, 30),
+        kept("ses_new", Some("昨天的纪要\n第二行"), 20),
+    ];
+    list(&mut sessions, &dir(), chats);
+    list(&mut sessions, &elsewhere, vec![kept("ses_other", Some("别处的"), 40)]);
+    assert_eq!(titles(&sessions, &dir(), ""), ["刚才说的", "", "昨天的纪要", "去年的预算"], "the latest first");
+    assert_eq!(titles(&sessions, &dir(), "预算"), ["去年的预算"]);
+
+    // Opened, one of them is used here; its name stays until its history says what was said.
+    sessions.apply(Command::ChatOpened { session: session("ses_old"), directory: dir() }).unwrap();
+    assert_eq!(titles(&sessions, &dir(), "")[..2], ["去年的预算", "刚才说的"]);
+    // Asked again, the engine no longer has two of them. The one that is used here may be newer than that.
+    list(&mut sessions, &dir(), vec![kept("ses_new", Some("昨天的纪要"), 50)]);
+    assert_eq!(titles(&sessions, &dir(), ""), ["去年的预算", "刚才说的", "昨天的纪要"]);
+    assert_eq!(titles(&sessions, &elsewhere, ""), ["别处的"]);
 }

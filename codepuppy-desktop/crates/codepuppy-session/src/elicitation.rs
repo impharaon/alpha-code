@@ -11,6 +11,7 @@ use codepuppy_contracts::session::{
     ElicitationValue,
 };
 
+use crate::chats::KnownChat;
 use crate::{ControlFailure, Snapshot};
 
 /// Where a question stands.
@@ -277,12 +278,14 @@ fn keeps_rules(kind: &ElicitationFieldKind, value: &ElicitationValue) -> bool {
 
 impl Snapshot {
     /// The question a window shows in the chat `session` (`None` for a new one): the oldest that waits,
-    /// else one that waited too long. One that belongs to no chat this host knows is shown in every chat,
+    /// else one that waited too long. One that belongs to no chat somebody used here is shown in every chat,
     /// or nobody could answer it and its turn would wait for ever.
     pub fn elicitation_in(&self, session: Option<&SessionId>) -> Option<&Elicitation> {
         let here = |asked: &&Elicitation| match &asked.prompt.owner {
             ElicitationOwner::Global => true,
-            ElicitationOwner::Session(owner) => session == Some(owner) || !self.chats.contains_key(owner),
+            ElicitationOwner::Session(owner) => {
+                session == Some(owner) || !self.chats.get(owner).is_some_and(KnownChat::was_used)
+            }
         };
         let mut asked = self.elicitations.values().filter(here);
         let first = asked.clone().find(|asked| asked.state != ElicitationState::TimedOut);

@@ -30,7 +30,7 @@ use codepuppy_contracts::session::{
     PromptPartSnapshotV1, PromptSubmissionSnapshot,
 };
 
-pub use chats::{ChatEntry, KnownChat};
+pub use chats::{ChatEntry, KnownChat, ListedChat};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
@@ -140,8 +140,8 @@ pub struct Snapshot {
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,
     /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
     pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
-    /// The agent each session goes on with, by the last user message this host sent there. A session
-    /// somebody else started, or one from before this host started, is absent: nothing is known of it.
+    /// The agent each session goes on with, by the last user message this host sent there or found in its
+    /// history. A session is absent while nothing is known of it.
     pub last_agents: BTreeMap<SessionId, LastAgent>,
     /// The projected timeline of each session the engine reported.
     pub timelines: BTreeMap<SessionId, SessionTimeline>,
@@ -149,7 +149,7 @@ pub struct Snapshot {
     pub viewports: BTreeMap<ViewportKey, ScrollAnchor>,
     /// Audio and video transcripts, by content address (#233).
     pub media: MediaPrefetchCoordinator,
-    /// The chats this host sent to or opened, whichever window did.
+    /// The chats this host sent to or opened, whichever window did, and those the engine keeps.
     pub chats: BTreeMap<SessionId, KnownChat>,
     /// The questions that wait for the user, oldest first, and those that waited too long.
     pub elicitations: BTreeMap<ElicitationRequestId, Elicitation>,
@@ -293,6 +293,11 @@ pub enum Command {
     /// Stops the running turn; a second request while stopping sends nothing.
     RequestStop {
         session: SessionId,
+    },
+    /// These are all the chats the engine keeps in `directory`.
+    ChatsListed {
+        directory: CanonicalDirectory,
+        chats: Vec<ListedChat>,
     },
     /// A window opened the chat `session` in `directory`.
     ChatOpened {

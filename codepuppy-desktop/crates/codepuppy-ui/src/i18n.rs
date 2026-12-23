@@ -564,6 +564,7 @@ messages! {
     ConversationNew = "conversation.new" { zh: "新建对话", en: "New chat" }
     ConversationSessionsLabel = "conversation.sessions.label" { zh: "历史对话", en: "Past chats" }
     ConversationSessionsSearch = "conversation.sessions.search" { zh: "搜索对话", en: "Search chats" }
+    ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }
     ElicitationSubmit = "conversation.elicitation.submit" { zh: "提交回答", en: "Submit answer" }
     ElicitationCancel = "conversation.elicitation.cancel" { zh: "取消提问", en: "Cancel question" }
     ElicitationTimedOut = "conversation.elicitation.timed-out" { zh: "提问已超时", en: "The question timed out" }
@@ -959,6 +960,7 @@ mod tests {
             (Message::ConversationNew, "新建对话", "New chat"),
             (Message::ConversationSessionsLabel, "历史对话", "Past chats"),
             (Message::ConversationSessionsSearch, "搜索对话", "Search chats"),
+            (Message::ConversationUntitled, "未命名对话", "Untitled chat"),
             (Message::ElicitationSubmit, "提交回答", "Submit answer"),
             (Message::ElicitationCancel, "取消提问", "Cancel question"),
             (Message::ElicitationTimedOut, "提问已超时", "The question timed out"),

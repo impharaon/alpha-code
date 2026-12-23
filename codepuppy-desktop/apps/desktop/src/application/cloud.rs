@@ -3119,6 +3119,7 @@ mod tests {
             messages: vec![message("msg_1", MessageRole::User), message("msg_2", MessageRole::Assistant)],
             execution: HistoryExecution::Idle,
             inbox: Vec::new(),
+            last_agent: None,
         };
         host.session_history(old, history).unwrap();
         host.flush_background();

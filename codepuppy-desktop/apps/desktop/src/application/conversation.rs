@@ -359,27 +359,45 @@ impl HostCore {
         }
         let shown = self.session.snapshot().timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot())
             && !self.server.news.is_awaited(session);
-        let Some(engine) = self.server.engine.clone().filter(|_| !shown) else { return Ok(()) };
+        if shown || self.server.engine.is_none() {
+            return Ok(());
+        }
         if self.engine_reachable() {
             self.read_for(window, session.clone());
             return Ok(());
         }
         let asked = session.clone();
+        let owner = LeaseOwner::Session { id: asked.clone() };
+        self.start_engine_for(window, owner, "conversation.open", move |core, runs| {
+            if runs {
+                core.read_for(window, asked);
+            }
+        })
+    }
+
+    /// Starts the engine for what `window` asked for, off the frame. `then` hears whether it runs, before
+    /// what is due is read from it; the window is told when it does not.
+    pub(super) fn start_engine_for(
+        &mut self,
+        window: WindowId,
+        owner: LeaseOwner,
+        subject: &'static str,
+        then: impl FnOnce(&mut HostCore, bool) + Send + 'static,
+    ) -> Result<(), HostError> {
+        let Some(engine) = self.server.engine.clone() else { return Ok(()) };
         let work = move || -> HostApply {
-            let owner = LeaseOwner::Session { id: asked.clone() };
-            let started = engine.request_blocking(owner, EngineDemand::user("conversation.open"));
+            let started = engine.request_blocking(owner, EngineDemand::user(subject));
             let started = started.map(|held| drop(EngineHold::new(engine, held)));
-            Box::new(move |core, tag, _| match started {
-                Ok(()) => {
-                    core.read_for(window, asked);
+            Box::new(move |core, tag, _| {
+                then(core, started.is_ok());
+                core.generation += 1;
+                if started.is_ok() {
                     // Takes over the engine that started, and reads what is due from it.
                     core.follow_engine();
-                    None
+                    return None;
                 }
-                Err(_) => {
-                    let same_account = tag.fence.account_epoch == core.fence().account_epoch;
-                    same_account.then(|| ControlFailure::EngineOffline.into())
-                }
+                let same_account = tag.fence.account_epoch == core.fence().account_epoch;
+                same_account.then(|| ControlFailure::EngineOffline.into())
             })
         };
         Ok(self.submit_lane_work(Some(window), LaneName::Engine, work)?)
@@ -413,6 +431,7 @@ impl HostCore {
         }
         props.attachment_input.clone_from(&state.attachment_input);
         props.chats = self.past_chats(state);
+        props.chats_loading = state.chat.as_ref().is_some_and(|chat| self.server.news.lists_chats_of(&chat.directory));
         props.chat_query = state.chat_search.clone().unwrap_or_default();
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
@@ -431,8 +450,10 @@ impl HostCore {
     /// The past chats of the folder of a window that match what it searches for; `None` while it lists none.
     pub(super) fn past_chats(&self, state: &WindowState) -> Option<Vec<feature_conversation::ChatView>> {
         let query = state.chat_search.as_ref()?;
-        let listed =
-            |chat: &ChatSlot| conversation_binding::past_chats(self.session.snapshot(), &chat.directory, query);
+        let untitled = codepuppy_ui::I18nCatalog::new(self.locale).text(Message::ConversationUntitled);
+        let listed = |chat: &ChatSlot| {
+            conversation_binding::past_chats(self.session.snapshot(), &chat.directory, query, untitled)
+        };
         Some(state.chat.as_ref().map(listed).unwrap_or_default())
     }
 
@@ -605,9 +626,10 @@ impl DesktopHost {
             ConversationAction::ToggleChats => {
                 let mut core = self.core.borrow_mut();
                 let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-                state.chat_search = if state.chat_search.is_some() { None } else { Some(String::new()) };
+                let opens = state.chat_search.is_none();
+                state.chat_search = opens.then(String::new);
                 core.generation += 1;
-                return Ok(());
+                return if opens { core.look_for_chats(window) } else { Ok(()) };
             }
             ConversationAction::NewChat => return self.go_to_chat(window, None),
             ConversationAction::OpenChat(session) => return self.go_to_chat(window, Some(session)),

@@ -201,6 +201,7 @@ impl SessionService {
                     self.effects.push(SessionEffect::Dock(effect));
                 }
             }
+            Command::ChatsListed { directory, chats } => self.snapshot.chats_listed(&directory, chats),
             Command::ChatOpened { session, directory } => self.snapshot.chat_used(session, directory, None),
             Command::ElicitationAsked { generation, prompt } => self.snapshot.elicitation_asked(generation, prompt),
             Command::ElicitationSettled { id, resolution } => self.snapshot.elicitation_settled(&id, &resolution),
@@ -254,10 +255,20 @@ impl SessionService {
 
     /// Merges a history snapshot (snapshot first, then the buffered live events newer than it).
     /// Every user message it holds settles the kept submission with that id, so an admitted
-    /// prompt is shown once and a draft edited while offline is kept.
-    pub fn apply_history(&mut self, session: SessionId, snapshot: HistorySnapshot) -> Result<MergeReport, DomainError> {
-        let timeline = self.snapshot.timelines.entry(session.clone()).or_insert_with(|| SessionTimeline::new(session));
+    /// prompt is shown once and a draft edited while offline is kept. The chat goes on in the tier of
+    /// the last of them, also when an earlier run of this host sent it.
+    pub fn apply_history(
+        &mut self,
+        session: SessionId,
+        mut snapshot: HistorySnapshot,
+    ) -> Result<MergeReport, DomainError> {
+        let last = snapshot.last_agent.take();
+        let held = || SessionTimeline::new(session.clone());
+        let timeline = self.snapshot.timelines.entry(session.clone()).or_insert_with(held);
         let report = timeline.apply_history(snapshot, &self.trusted).ok_or(DomainError::StaleSnapshot)?;
+        if let Some(last) = last {
+            self.found_agent(&session, last);
+        }
         for message_id in &report.user_messages {
             self.settle_seen(message_id);
         }
@@ -611,6 +622,21 @@ impl SessionService {
             let last = LastAgent { message_id: submission.message_id.clone(), agent: submission.agent.clone() };
             self.snapshot.last_agents.insert(session.clone(), last);
         }
+    }
+
+    /// The history of `session` says what its last prompt went to. What this host sent since counts more,
+    /// and the engine's own agent stays that, by whatever name it answered.
+    fn found_agent(&mut self, session: &SessionId, mut last: LastAgent) {
+        if let Some(known) = self.snapshot.last_agents.get(session) {
+            if known.message_id >= last.message_id {
+                return;
+            }
+            let is_automatic = PermissionTier::from_agent_name(last.agent.as_deref()) == PermissionTier::Auto;
+            if known.agent.is_none() && is_automatic {
+                last.agent = None;
+            }
+        }
+        self.snapshot.last_agents.insert(session.clone(), last);
     }
 
     /// Records the admitted message once in the session projection and clears the draft of

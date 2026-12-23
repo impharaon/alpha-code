@@ -396,6 +396,30 @@ impl TurnTracker {
     }
 }
 
+/// The last prompt of the user in a stored history, oldest message first, with the agent it went to. One
+/// that still waits in `inbox` comes after every stored message. The agent is `None` when neither a switch
+/// nor an answer names one: it is the one the session has.
+pub(crate) fn last_prompt(messages: &[Value], inbox: &[Value]) -> Option<(MessageId, Option<String>)> {
+    let is = |message: &Value, kind: &str| text(message, "type") == Some(kind);
+    let queued = inbox.iter().rfind(|item| is(item, "user"));
+    let at =
+        if queued.is_some() { messages.len() } else { messages.iter().rposition(|message| is(message, "user"))? };
+    let id = MessageId::new(text(queued.or_else(|| messages.get(at))?, "id")?).ok()?;
+    let (before, after) = messages.split_at(at);
+    // A switch names the agent from there on and the one before it, and an answer the one that gave it.
+    let switched_to = || before.iter().rfind(|message| is(message, "agent-switched")).map(|it| text(it, "agent"));
+    let next = || {
+        after.iter().find_map(|message| match text(message, "type")? {
+            "assistant" => Some(text(message, "agent")),
+            "agent-switched" => Some(text(message, "previous")),
+            _ => None,
+        })
+    };
+    let answered = || before.iter().rfind(|message| is(message, "assistant")).map(|it| text(it, "agent"));
+    let agent = switched_to().or_else(next).flatten().or_else(|| answered().flatten());
+    Some((id, agent.map(str::to_owned)))
+}
+
 /// A whole stored history, oldest message first, and the turn it leaves open.
 pub(crate) fn project_history(messages: &[Value], displays: &ToolDisplays) -> (Vec<HistoryMessage>, TurnTracker) {
     let mut turns = TurnTracker::default();

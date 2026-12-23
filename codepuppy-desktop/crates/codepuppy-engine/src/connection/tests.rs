@@ -216,6 +216,112 @@ fn a_history_snapshot_holds_every_message_once_with_what_is_queued_and_running()
     assert_eq!(handle.fetch_history_snapshot(&session("ses_gone")), Err(EngineReadError::SessionNotFound));
 }
 
+/// EP-08: the messages are those the engine writes (`packages/schema/src/session-message.ts`): a user
+/// message names no agent, a switch and an answer do.
+#[test]
+fn a_history_says_which_agent_the_last_prompt_of_the_user_went_to() {
+    let user = |id: &str| json!({ "id": id, "type": "user", "text": "hi" });
+    let answer = |agent: &str| json!({ "id": "msg_a", "type": "assistant", "agent": agent, "content": [] });
+    let switch = |to: &str, from: Option<&str>| {
+        let mut message = json!({ "id": "msg_s", "type": "agent-switched", "agent": to });
+        if let Some(from) = from {
+            message["previous"] = json!(from);
+        }
+        message
+    };
+    let queued = |id: &str| json!({ "id": id, "type": "user", "payload": { "text": "later" }, "delivery": "queue" });
+    let (ask, read, build) = ("codepuppy-ask", "codepuppy-readonly", "build");
+    // The stored messages, what is queued, the agent of the session, and what its last prompt went to.
+    type Case =
+        (&'static str, Vec<Value>, Vec<Value>, Option<&'static str>, Option<(&'static str, Option<&'static str>)>);
+    let cases: Vec<Case> = vec![
+        (
+            "switched before it",
+            vec![switch(ask, None), user("msg_1"), answer(ask)],
+            vec![],
+            Some(ask),
+            Some(("msg_1", Some(ask))),
+        ),
+        (
+            "switched again since, and no prompt followed",
+            vec![switch(ask, None), user("msg_1"), answer(ask), switch(read, Some(ask))],
+            vec![],
+            Some(read),
+            Some(("msg_1", Some(ask))),
+        ),
+        ("never switched", vec![user("msg_1"), answer(build)], vec![], None, Some(("msg_1", Some(build)))),
+        (
+            "nothing before the first switch but what it says",
+            vec![user("msg_1"), switch(ask, Some(read))],
+            vec![],
+            Some(ask),
+            Some(("msg_1", Some(read))),
+        ),
+        ("only the session says", vec![user("msg_1")], vec![], Some(read), Some(("msg_1", Some(read)))),
+        ("the engine's own", vec![user("msg_1")], vec![], None, Some(("msg_1", None))),
+        (
+            "one that still waits",
+            vec![user("msg_1"), answer(build), switch(read, Some(build))],
+            vec![queued("msg_2")],
+            Some(read),
+            Some(("msg_2", Some(read))),
+        ),
+        ("nobody said anything", vec![switch(ask, None)], vec![], Some(ask), None),
+    ];
+    for (name, messages, inbox, of_session, expected) in cases {
+        let server = LoopbackServer::start(move |request| {
+            let path = request.target.split('?').next().unwrap_or_default().to_owned();
+            match path.as_str() {
+                "/api/session/active" => Reply::Json(200, json!({ "data": {} })),
+                "/api/session/ses_1/inbox" => Reply::Json(200, json!({ "data": inbox })),
+                "/api/session/ses_1/message" => {
+                    let newest_first: Vec<_> = messages.iter().rev().collect();
+                    Reply::Json(200, json!({ "data": newest_first, "cursor": {} }))
+                }
+                "/api/session/ses_1" => Reply::Json(200, json!({ "data": { "id": "ses_1", "agent": of_session } })),
+                _ => error(404, "SessionNotFoundError"),
+            }
+        });
+        let connections = EngineConnections::new();
+        let handle = connections.open(external(&server, 1)).unwrap();
+        let snapshot = handle.fetch_history_snapshot(&session("ses_1")).unwrap();
+        let last = snapshot.last_agent.map(|last| (last.message_id.as_str().to_owned(), last.agent));
+        let expected = expected.map(|(id, agent)| (id.to_owned(), agent.map(str::to_owned)));
+        assert_eq!(last, expected, "{name}");
+    }
+}
+
+/// P0-07: the sessions are as the engine lists them (`Session.Info`, `packages/schema/src/session.ts`).
+#[test]
+fn the_conversations_of_a_folder_are_listed_page_by_page_without_what_is_none() {
+    let info = |id: usize, title: Option<&str>| {
+        let time = json!({ "created": 1, "updated": 10_000 - id, "busy": 2 });
+        json!({ "id": format!("ses_{id:03}"), "title": title, "location": { "directory": "/work/a" }, "time": time })
+    };
+    let mut sessions: Vec<Value> = (0..230).map(|id| info(id, Some("chat"))).collect();
+    sessions[1] = info(1, None);
+    sessions[2] = info(2, Some("⏱ 自动化 · brief"));
+    sessions[3]["metadata"] = json!({ "codepuppyAutomationRunId": "run_1" });
+    sessions[4] = json!({ "id": "ses_004", "location": {}, "time": { "created": 1, "updated": 1 } });
+    let server = LoopbackServer::start(move |request| {
+        let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+        assert_eq!(path, "/api/session");
+        for asked in ["directory=%2Fwork%2Fa", "parentID=null", "archived=false", "order=desc", "limit=200"] {
+            assert!(query.split('&').any(|part| part == asked), "{asked} in {query}");
+        }
+        let from = query.split("cursor=").nth(1).map_or(0, |cursor| cursor.parse::<usize>().unwrap());
+        let page: Vec<_> = sessions.iter().skip(from).take(200).collect();
+        let next = (from + 200 < sessions.len()).then(|| (from + 200).to_string());
+        Reply::Json(200, json!({ "data": page, "cursor": { "next": next } }))
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let chats = handle.list_chats(&CanonicalDirectory::new("/work/a").unwrap()).unwrap();
+    let shown: Vec<_> = chats.iter().take(3).map(|chat| (chat.session.as_str(), chat.title.as_deref())).collect();
+    assert_eq!(shown, [("ses_000", Some("chat")), ("ses_001", None), ("ses_005", Some("chat"))]);
+    assert_eq!((chats.len(), chats[0].updated_ms, server.lines().len()), (227, 10_000, 2));
+}
+
 #[test]
 fn a_prompt_delivered_while_disconnected_appears_once_after_reconnecting() {
     let delivered = Arc::new(AtomicUsize::new(0));

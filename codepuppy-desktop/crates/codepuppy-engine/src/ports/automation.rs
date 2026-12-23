@@ -15,9 +15,9 @@ use crate::connection::EngineConnectionHandle;
 use crate::connection::history::{EngineReadError, read_active, read_background, read_messages};
 use crate::session_shapes::{delivery_name, delivery_of, text};
 
-/// Marks a prompt as the start of an automation run; the desktop's session list and the engine's
-/// extension read it (docs/specs/desktop-execution-feedback/design.md).
-const RUN_METADATA_KEY: &str = "codepuppyAutomationRunId";
+/// Marks a prompt as the start of an automation run, and the session it runs in; the desktop's session
+/// list and the engine's extension read it (docs/specs/desktop-execution-feedback/design.md).
+pub(crate) const RUN_METADATA_KEY: &str = "codepuppyAutomationRunId";
 /// Marks a prompt the engine sent itself to go on.
 const CONTINUE_METADATA_KEY: &str = "codepuppyContinue";
 /// Messages read per page when a turn is looked for; an automation's own turn is recent.
@@ -162,7 +162,8 @@ impl AutomationEnginePort for EngineConnectionHandle {
         // The run minted its session's id, and a repeated create returns the same session.
         let directory = self.default_directory().map(|directory| self.directories().to_engine(directory)).transpose();
         let directory = directory.map_err(|_| MutationFailure::definite(EngineRefusal::InvalidRequest))?;
-        self.create_session(&staged.session_id, directory.as_deref()).map_err(|refusal| {
+        let run = Some(staged.run_id.as_str());
+        self.create_session(&staged.session_id, directory.as_deref(), run).map_err(|refusal| {
             MutationFailure::definite(match refusal {
                 SessionRefusal::Invalid => EngineRefusal::InvalidRequest,
                 SessionRefusal::Missing | SessionRefusal::Unavailable | SessionRefusal::Unanswered(_) => {

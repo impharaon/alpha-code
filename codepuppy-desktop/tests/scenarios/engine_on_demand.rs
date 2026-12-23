@@ -648,6 +648,7 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        last_agent: None,
     };
     live.histories.lock().unwrap().insert(session.clone(), history);
     live.report(EngineLiveNotification::GapDetected { cursor: None });
@@ -733,6 +734,7 @@ fn a_stop_does_not_wait_for_a_prompt_on_its_way_and_a_full_lane_says_so_at_once(
         messages: Vec::new(),
         execution: HistoryExecution::Running { turn_id: None },
         inbox: Vec::new(),
+        last_agent: None,
     };
     engine.live.histories.lock().unwrap().insert(session.clone(), history);
     host.conversation_action(window, ConversationAction::Stop).unwrap();

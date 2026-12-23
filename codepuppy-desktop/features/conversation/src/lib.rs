@@ -71,6 +71,8 @@ pub const CHATS_BUTTON: &str = "conversation/sessions-toggle";
 const CHATS_COMMAND: &str = "conversation.sessions.toggle";
 /// The search field of the open list; the shell routes typed text to it while focused.
 pub const CHAT_SEARCH: &str = "conversation/sessions-search";
+/// Says that the past chats of earlier are still on their way.
+pub const CHATS_LOADING: &str = "conversation/chats-loading";
 /// The past chats of the folder, each with a button that goes back to it.
 pub const CHATS: &str = "conversation/sessions";
 
@@ -284,6 +286,8 @@ pub struct ViewProps {
     pub os_sandbox: bool,
     /// The past chats the search left, the one used last first; `None` while their list is closed.
     pub chats: Option<Vec<ChatView>>,
+    /// Whether those of earlier are still on their way.
+    pub chats_loading: bool,
     /// What was typed into the search field of the list.
     pub chat_query: String,
     /// The question that waits for the user, or waited too long.
@@ -310,6 +314,7 @@ impl ViewProps {
             choosing_tier: false,
             os_sandbox: true,
             chats: None,
+            chats_loading: false,
             chat_query: String::new(),
             elicitation: None,
         }
@@ -815,6 +820,9 @@ fn chats_nodes(props: &ViewProps) -> Vec<Node> {
             entries: chats.iter().map(|chat| chat.title.clone()).collect(),
             enabled: true,
         });
+        if props.chats_loading {
+            nodes.push(Node::Notice { key: CHATS_LOADING, message: Message::CommonLoading.key() });
+        }
     }
     nodes
 }

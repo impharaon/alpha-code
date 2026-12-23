@@ -1,6 +1,7 @@
 //! The permission tier of a chat: it travels with each prompt as the agent the prompt names, and a chat
 //! goes on in the tier of its last message (execution-permissions EP-08).
 
+use codepuppy_contracts::entities::{EngineGeneration, MessageId};
 use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT, UNSANDBOXED_AGENT};
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -9,7 +10,8 @@ use codepuppy_contracts::session::PromptAdmission;
 use super::{ScriptedEngine, ambiguous, dir, key, session};
 use crate::prompt::PromptOrigin;
 use crate::service::{SessionService, SubmitOutcome, send_prepared};
-use crate::{Command, DraftKey, ReconcileOutcome};
+use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
+use crate::{Command, DraftKey, LastAgent, ReconcileOutcome};
 
 fn engine() -> ScriptedEngine {
     ScriptedEngine::new([], ReconcileOutcome::Absent)
@@ -89,6 +91,47 @@ fn a_chat_nothing_is_known_of_goes_on_as_the_engine_has_it_until_a_tier_is_chose
     choose(&mut sessions, &chat, PermissionTier::Auto);
     assert_eq!(send(&mut sessions, &chat, "two", &engine, &ids).as_deref(), Some("build"));
     assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Auto));
+}
+
+/// A history read after a restart says what the last prompt of the chat went to.
+#[test]
+fn a_chat_from_before_this_start_goes_on_in_the_tier_its_history_says() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    let history = |id: &str, agent: Option<&str>| HistorySnapshot {
+        generation: EngineGeneration::new(1),
+        seq: EventSeq::new(0),
+        messages: Vec::new(),
+        execution: HistoryExecution::Idle,
+        inbox: Vec::new(),
+        last_agent: Some(LastAgent { message_id: MessageId::new(id).unwrap(), agent: agent.map(str::to_owned) }),
+    };
+    for (id, agent, tier) in [
+        ("ses_ask", Some(ASK_AGENT), PermissionTier::Ask),
+        ("ses_read", Some(READONLY_AGENT), PermissionTier::ReadOnly),
+        ("ses_open", Some(UNSANDBOXED_AGENT), PermissionTier::FullUnsandboxed),
+        ("ses_build", Some("build"), PermissionTier::Auto),
+        ("ses_own", None, PermissionTier::Auto),
+    ] {
+        let chat = key(1, Some(id));
+        assert_eq!(sessions.snapshot().tier(&chat), None, "{id}");
+        sessions.apply_history(session(id), history("msg_0", agent)).unwrap();
+        assert_eq!(sessions.snapshot().tier(&chat), Some(tier), "{id}");
+        assert_eq!(send(&mut sessions, &chat, "one", &engine, &ids).as_deref(), agent, "{id}");
+    }
+
+    // What was sent here since is not replaced by a history that is older than that.
+    let chat = key(1, Some("ses_ask"));
+    choose(&mut sessions, &chat, PermissionTier::ReadOnly);
+    send(&mut sessions, &chat, "two", &engine, &ids);
+    sessions.apply_history(session("ses_ask"), history("msg_0", Some(ASK_AGENT))).unwrap();
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
+    // Another client of the same engine sent there later.
+    sessions.apply_history(session("ses_ask"), history("msg_z", Some(ASK_AGENT))).unwrap();
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
+    // The engine's own agent has a name in the history. No prompt has to name it for that.
+    let own = key(1, Some("ses_own"));
+    sessions.apply_history(session("ses_own"), history("msg_z", Some("build"))).unwrap();
+    assert_eq!(send(&mut sessions, &own, "three", &engine, &ids), None);
 }
 
 /// The first prompt may be learned to be admitted only after the second one was.

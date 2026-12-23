@@ -698,11 +698,14 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
     assert_eq!(connect(spec).stage(&request), Ok(()));
     let requests = server.requests();
     assert_eq!(server.lines(), ["POST /api/session", "POST /api/session/ses_1/prompt"]);
-    assert_eq!(requests[0].json(), json!({ "id": "ses_1", "location": { "directory": "/automations" } }));
+    let run = json!({ "codepuppyAutomationRunId": "run_1" });
+    assert_eq!(
+        requests[0].json(),
+        json!({ "id": "ses_1", "location": { "directory": "/automations" }, "metadata": run })
+    );
     assert_eq!(
         requests[1].json(),
-        json!({ "id": "msg_1", "text": "summarise", "delivery": "queue", "resume": false,
-            "metadata": { "codepuppyAutomationRunId": "run_1" } })
+        json!({ "id": "msg_1", "text": "summarise", "delivery": "queue", "resume": false, "metadata": run })
     );
 
     let dropping = LoopbackServer::start(|request| match request.line().as_str() {

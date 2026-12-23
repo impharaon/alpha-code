@@ -209,10 +209,18 @@ pub fn session_anchor(session: &SessionSnapshot, id: &SessionId, anchor: Timelin
     )
 }
 
-/// The past chats of `directory` that `query` leaves, the one used last first.
-pub fn past_chats(session: &SessionSnapshot, directory: &CanonicalDirectory, query: &str) -> Vec<ChatView> {
+/// The past chats of `directory` that `query` leaves, the one used last first. One without a name is
+/// called `untitled`.
+pub fn past_chats(
+    session: &SessionSnapshot,
+    directory: &CanonicalDirectory,
+    query: &str,
+    untitled: &str,
+) -> Vec<ChatView> {
     let chats = session.chats_in(directory, query).into_iter();
-    chats.map(|chat| ChatView { session: chat.session, title: chat.title }).collect()
+    chats
+        .map(|chat| ChatView { session: chat.session, title: chat.title.unwrap_or_else(|| untitled.to_owned()) })
+        .collect()
 }
 
 /// What `field` of `asked` is filled in with; `None` for a kind this build does not know.

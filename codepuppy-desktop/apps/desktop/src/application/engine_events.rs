@@ -11,8 +11,8 @@ use codepuppy_permissions::directory_fence::DirectoryTargetIdentity;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
-use codepuppy_session::ToolDisplaySnapshotV1;
 use codepuppy_session::timeline::PartContent;
+use codepuppy_session::{ListedChat, ToolDisplaySnapshotV1};
 
 use super::*;
 use crate::composition::local::{identify_directory, protected_for_user};
@@ -30,6 +30,9 @@ pub(super) struct EngineNews {
     /// The windows that opened a session whose history has not arrived yet, with what each was told
     /// about a read that failed.
     opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
+    /// The folders whose past chats are due, and those they are read of now.
+    chats_wanted: BTreeSet<CanonicalDirectory>,
+    chats_reading: BTreeSet<CanonicalDirectory>,
     models_wanted: bool,
     models_reading: bool,
     /// What the desk has not heard yet, in the order the engine said it.
@@ -61,6 +64,11 @@ impl EngineNews {
     /// Whether a window that opened `session` still waits for its history.
     pub(super) fn is_awaited(&self, session: &SessionId) -> bool {
         self.opened.contains_key(session)
+    }
+
+    /// Whether the past chats of `directory` are on their way.
+    pub(super) fn lists_chats_of(&self, directory: &CanonicalDirectory) -> bool {
+        self.chats_wanted.contains(directory) || self.chats_reading.contains(directory)
     }
 
     /// The user stopped computer use while the desk was still busy.
@@ -146,6 +154,9 @@ impl HostCore {
             self.server.news.wanted.remove(&session);
             self.server.news.reading.insert(session);
         }
+        if engine.running_generation() == Some(generation) && !self.submit_chat_lists(engine) {
+            return;
+        }
         if self.server.news.models_wanted && !self.server.news.models_reading {
             let engine = Arc::clone(engine);
             let work = move || -> HostApply {
@@ -161,6 +172,95 @@ impl HostCore {
                 self.server.news.models_reading = true;
             }
         }
+    }
+
+    /// Hands the lists of past chats that are due to the engine lane; `false` once it is full.
+    fn submit_chat_lists(&mut self, engine: &Arc<LazyEngine>) -> bool {
+        let generation = self.server.engine_generation;
+        let news = &self.server.news;
+        let due: Vec<CanonicalDirectory> = news.chats_wanted.difference(&news.chats_reading).cloned().collect();
+        for directory in due {
+            let (engine, asked, unasked) = (Arc::clone(engine), directory.clone(), directory.clone());
+            let work = move || -> HostApply {
+                let listed = engine.chats(&asked, generation);
+                Box::new(move |core, _, current| {
+                    core.chats_listed(asked, listed.filter(|_| current));
+                    None
+                })
+            };
+            let ended = move |core: &mut HostCore, _: &ReceiptTag| core.chats_listed(unasked, None);
+            if self.submit_lane_work_or(None, LaneName::Engine, ended, work).is_err() {
+                return false;
+            }
+            self.server.news.chats_wanted.remove(&directory);
+            self.server.news.chats_reading.insert(directory);
+        }
+        true
+    }
+
+    /// The engine listed the past chats of `directory`; `None` when it is gone. A window whose list is open
+    /// then says why nothing of earlier is in it.
+    fn chats_listed(
+        &mut self,
+        directory: CanonicalDirectory,
+        listed: Option<Result<Vec<ListedChat>, EngineReadError>>,
+    ) {
+        self.server.news.chats_reading.remove(&directory);
+        self.generation += 1;
+        match listed {
+            Some(Ok(chats)) => {
+                // Hearing of them cannot fail.
+                self.session.apply(codepuppy_session::Command::ChatsListed { directory, chats }).ok();
+            }
+            Some(Err(EngineReadError::Refused | EngineReadError::Malformed | EngineReadError::SessionNotFound)) => {
+                self.chats_unlisted(&directory, ControlFailure::Refused);
+            }
+            Some(Err(EngineReadError::Unavailable(_))) | None => {
+                self.chats_unlisted(&directory, ControlFailure::EngineOffline);
+            }
+        }
+    }
+
+    fn chats_unlisted(&mut self, directory: &CanonicalDirectory, failure: ControlFailure) {
+        let looks_there = |state: &&mut WindowState| {
+            state.chat_search.is_some() && state.chat.as_ref().is_some_and(|chat| &chat.directory == directory)
+        };
+        for state in self.windows.values_mut().filter(looks_there) {
+            state.job_error = Some(failure.into());
+        }
+    }
+
+    /// The past chats of the folder of `window` are due. The engine keeps them, so one is started for a
+    /// window that asks to see them, off the frame.
+    pub(super) fn look_for_chats(&mut self, window: WindowId) -> Result<(), HostError> {
+        let Some(directory) = self.windows.get(&window).and_then(|state| Some(state.chat.as_ref()?.directory.clone()))
+        else {
+            return Ok(());
+        };
+        if self.server.engine.is_none() {
+            return Ok(());
+        }
+        self.server.news.chats_wanted.insert(directory.clone());
+        if self.engine_reachable() {
+            return Ok(());
+        }
+        let (owner, asked) = (LeaseOwner::Window { id: window }, directory.clone());
+        let started = self.start_engine_for(window, owner, "conversation.chats", move |core, runs| {
+            if !runs {
+                core.server.news.chats_wanted.remove(&asked);
+            }
+        });
+        if started.is_err() {
+            self.server.news.chats_wanted.remove(&directory);
+        }
+        started
+    }
+
+    /// The engine that runs now keeps the chats of the folder of every window.
+    pub(super) fn list_chats_of_windows(&mut self) {
+        let open = self.windows.values().filter_map(|state| Some(state.chat.as_ref()?.directory.clone()));
+        let open: Vec<_> = open.collect();
+        self.server.news.chats_wanted.extend(open);
     }
 
     /// A read of `session` ended; `None` when its engine is gone or it says nothing any more. A
@@ -531,6 +631,8 @@ mod tests {
         starts: Mutex<usize>,
         /// The folders opened in its fence.
         opened: Mutex<Vec<String>>,
+        /// The chats it keeps, whatever folder it is asked for; `None` while it refuses to say.
+        chats: Mutex<Option<Vec<ListedChat>>>,
     }
 
     /// The engine as each of its ports.
@@ -639,6 +741,10 @@ mod tests {
             Ok(Vec::new())
         }
 
+        fn chats(&self, _: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
+            self.0.chats.lock().unwrap().clone().ok_or(EngineReadError::Refused)
+        }
+
         fn open_directory(&self, directory: &CanonicalDirectory, _: Duration) -> DirectoryOpened {
             self.0.opened.lock().unwrap().push(directory.as_str().to_owned());
             DirectoryOpened::Opened
@@ -738,6 +844,7 @@ mod tests {
             }],
             execution: HistoryExecution::Idle,
             inbox: Vec::new(),
+            last_agent: None,
         }
     }
 
@@ -901,6 +1008,68 @@ mod tests {
         host.conversation_intent(window, intent).unwrap();
         settle(host);
         assert_eq!(listed(host, window), None, "it closes with the choice");
+    }
+
+    /// P0-07, EP-08: the application starts and knows no chat. Its engine keeps those of earlier runs, and
+    /// is started for them only when somebody looks for one.
+    #[test]
+    fn the_chats_of_earlier_runs_are_listed_and_go_on_in_the_tier_they_were_left_in() {
+        let engine = Arc::<Engine>::default();
+        let host = application("kept-chats", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        settle(&host);
+        assert_eq!(*engine.starts.lock().unwrap(), 0, "nobody asked for one yet");
+        let loading = |host: &DesktopHost| {
+            let page = host.page(window).unwrap();
+            page.find(feature_conversation::CHATS_LOADING).is_some()
+        };
+        press(&host, window, feature_conversation::CHATS_BUTTON);
+        assert_eq!((listed(&host, window), loading(&host)), (Some(Vec::new()), true));
+        settle(&host);
+        assert_eq!((listed(&host, window), loading(&host)), (Some(Vec::new()), false));
+        assert_eq!(host.job_error(window), Some(ControlFailure::Refused.into()), "it says why there is none");
+        press(&host, window, feature_conversation::CHATS_BUTTON);
+
+        let kept = |id: &str, title: Option<&str>, updated_ms| ListedChat {
+            session: session(id),
+            title: title.map(str::to_owned),
+            updated_ms,
+        };
+        let chats = vec![
+            kept("ses_new", Some("昨天的纪要"), 20),
+            kept("ses_none", None, 5),
+            kept("ses_old", Some("旧预算"), 10),
+        ];
+        *engine.chats.lock().unwrap() = Some(chats);
+        press(&host, window, feature_conversation::CHATS_BUTTON);
+        settle(&host);
+        assert_eq!(listed(&host, window).unwrap(), ["昨天的纪要", "旧预算", "未命名对话"]);
+        press(&host, window, feature_conversation::CHATS_BUTTON);
+        assert_eq!(*engine.starts.lock().unwrap(), 1);
+
+        let last_agent = Some(codepuppy_session::LastAgent {
+            message_id: MessageId::new("msg_1").unwrap(),
+            agent: Some(READONLY_AGENT.to_owned()),
+        });
+        engine.histories.lock().unwrap().push_back(Ok(HistorySnapshot { last_agent, ..history(1) }));
+        go_back(&host, window, "预算", 0);
+        assert_eq!(host.chat(window).unwrap().session, Some(session("ses_old")));
+        assert_eq!(shown_tier(&host, window), Some(PermissionTier::ReadOnly));
+        assert_eq!(send(&host, &engine, window, "接着说").as_deref(), Some(READONLY_AGENT));
+    }
+
+    /// Whatever started the engine, the chats of the folders that are open are known from then on.
+    #[test]
+    fn an_engine_that_runs_says_which_chats_it_keeps_in_the_open_folders() {
+        let engine = Arc::<Engine>::default();
+        let chat = ListedChat { session: session("ses_old"), title: Some("旧预算".into()), updated_ms: 10 };
+        *engine.chats.lock().unwrap() = Some(vec![chat]);
+        let host = application("chats-at-start", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        send(&host, &engine, window, "你好");
+        settle(&host);
+        let known = host.core.borrow().session.snapshot().chats_in(&host.chat(window).unwrap().directory, "");
+        assert_eq!(known.iter().map(|chat| chat.title.as_deref()).collect::<Vec<_>>(), [Some("你好"), Some("旧预算")]);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use codepuppy_contracts::entities::{
     ServerOwner, SessionId, WslPathMapping,
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
-use codepuppy_session::HistorySnapshot;
+use codepuppy_session::{HistorySnapshot, ListedChat};
 
 use crate::client::wire::lock;
 use crate::client::{
@@ -252,6 +252,11 @@ impl EngineConnectionHandle {
     /// reconcile a timeline after events were missed.
     pub fn fetch_history_snapshot(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
         history::fetch(self, session)
+    }
+
+    /// The conversations the engine keeps in `directory`, the latest first.
+    pub fn list_chats(&self, directory: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
+        history::list(self, directory)
     }
 
     /// The approvals a session waits for, as after events were missed.

@@ -40,8 +40,8 @@ use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    ControlFailure, EngineControl, EngineControlPort, PromptReceipt, PromptReconcilePort, PromptTransportPort,
-    ReconcileOutcome, send_prepared,
+    ControlFailure, EngineControl, EngineControlPort, ListedChat, PromptReceipt, PromptReconcilePort,
+    PromptTransportPort, ReconcileOutcome, send_prepared,
 };
 
 use super::account_link::AccountLink;
@@ -104,6 +104,11 @@ pub trait EngineLivePort: Send + Sync {
     fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError>;
     /// The approvals `session` waits for. Waits for the engine, so never on the UI thread.
     fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError>;
+    /// The conversations the engine keeps in `directory`, the latest first. Waits for the engine, so never
+    /// on the UI thread.
+    fn chats(&self, directory: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.list_chats(directory)
+    }
     /// The connection to the engine itself, for what only its own requests say. An engine that is
     /// reached another way has none.
     fn connection(&self) -> Option<&EngineConnectionHandle> {
@@ -1199,6 +1204,16 @@ impl LazyEngine {
         };
         let held = self.join(generation, LeaseOwner::Application, demand)?;
         self.try_using(held, |engine| call(engine.live.as_ref())).ok()
+    }
+
+    /// The conversations the engine of `generation` keeps in `directory`; `None` once that engine is gone.
+    /// Never on the UI thread.
+    pub fn chats(
+        &self,
+        directory: &CanonicalDirectory,
+        generation: EngineGeneration,
+    ) -> Option<Result<Vec<ListedChat>, EngineReadError>> {
+        self.on_live_of(generation, "conversation.chats", |live| live.chats(directory))
     }
 
     /// Opens `directory` in the fence of the engine of `generation`. See

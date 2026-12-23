@@ -27,6 +27,8 @@ use crate::session_shapes::{delivery_name, text};
 
 mod automation;
 
+pub(crate) use self::automation::RUN_METADATA_KEY;
+
 /// What became of one request with an effect.
 #[derive(Debug)]
 enum Effect {
@@ -148,10 +150,19 @@ impl EngineConnectionHandle {
 
     /// Creates a session under an id minted here, in a directory as the engine names it. The engine
     /// returns the existing one for an id it already has, so this can be repeated.
-    fn create_session(&self, session: &SessionId, directory: Option<&str>) -> Result<Value, SessionRefusal> {
+    /// An automation run says so in `run`, which keeps its session off the lists of conversations.
+    fn create_session(
+        &self,
+        session: &SessionId,
+        directory: Option<&str>,
+        run: Option<&str>,
+    ) -> Result<Value, SessionRefusal> {
         let mut body = json!({ "id": session.as_str() });
         if let Some(directory) = directory {
             body["location"] = json!({ "directory": directory });
+        }
+        if let Some(run) = run {
+            body["metadata"] = json!({ RUN_METADATA_KEY: run });
         }
         match self.effect(&EngineRequest::post(&["api", "session"], &body)) {
             Effect::Done(answer) => {
@@ -178,7 +189,7 @@ impl EngineConnectionHandle {
             Err(EngineReadError::SessionNotFound) if lock(self.projector()).has_seen(session) => {
                 return Err(SessionRefusal::Missing);
             }
-            Err(EngineReadError::SessionNotFound) => self.create_session(session, Some(directory))?,
+            Err(EngineReadError::SessionNotFound) => self.create_session(session, Some(directory), None)?,
             Err(EngineReadError::Refused) => return Err(SessionRefusal::Invalid),
             Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(cause))) => {
                 return Err(SessionRefusal::Unanswered(cause));

@@ -24,7 +24,8 @@ export type Expr = { offset: number } & (
   | { kind: "assign"; target: Expr; value: Expr }
   | { kind: "array"; items: Expr[] }
   | { kind: "text"; value: string }
-  | { kind: "opaque"; parts: Expr[]; text: string }
+  /** `operators` stand between the parts, as written: precedence is not read. */
+  | { kind: "opaque"; parts: Expr[]; text: string; operators?: string[] }
 )
 export type Pattern =
   | { kind: "bind"; name: string; inner?: Pattern }
@@ -297,6 +298,7 @@ export class RustReader {
   }
   private binary(first: Expr, noStruct: boolean): Expr {
     const parts = [first]
+    const operators: string[] = []
     let text = ""
     for (;;) {
       if (this.word("as")) {
@@ -314,10 +316,11 @@ export class RustReader {
         return { kind: "assign", offset: first.offset, target: first, value: written }
       }
       text = operator
+      operators.push(operator)
       if (operator.startsWith("..") && (this.done() || [")", "]", "}", ",", ";"].some(end => this.is(end)) || (noStruct && this.is("{")))) break
       parts.push(this.unary(noStruct))
     }
-    return text ? { kind: "opaque", offset: first.offset, parts, text } : first
+    return text ? { kind: "opaque", offset: first.offset, parts, text, operators } : first
   }
   private unary(noStruct: boolean): Expr {
     const offset = this.offset

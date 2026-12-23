@@ -1,6 +1,7 @@
 //! The golden vectors both languages run (`scripts/native-architecture/wire/golden-vectors.json`), here through the
 //! desktop's own decoders and rules. `scripts/native-architecture/wire.cases.ts` runs the same list through the
-//! TypeScript ones, and G3 checks that the list stays whole.
+//! TypeScript ones, and `packages/ui-mac/src/main/codepuppy-sidecar-messages.test.ts` the frames through the engine's end
+//! of the pipe. G3 checks that the list stays whole and that every section is still compared here.
 
 mod capability_rules;
 

@@ -28,7 +28,7 @@ function isConditional(words: string[]) {
 }
 
 /** Every attribute of the file, on items, statements and the file itself. */
-function attributesOf(tokens: RustToken[]) {
+export function attributesOf(tokens: RustToken[]) {
   const found: Attribute[] = []
   for (let idx = 0; idx < tokens.length; idx += 1) {
     if (tokens[idx]!.kind !== "punct" || tokens[idx]!.value !== "#") continue

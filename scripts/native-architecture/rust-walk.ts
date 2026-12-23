@@ -117,7 +117,7 @@ export function paramsOf(one: Func) {
 
 /** A value given to a name, or to the member `fields` names below it, after it was bound; without a value it was lent out to be changed. */
 type Write = { order: number; loops: Expr[]; fields: string[]; value?: Expr }
-/** What a name stands for: a `let` with its value, the parameter `param`, or a part some other pattern took out. */
+/** What a name stands for: a `let` with its value, the parameter `param`, or a part some other pattern took out of `value`. */
 export type Binding = { kind: "let" | "param" | "part"; value?: Expr; param?: number; loops: Expr[]; writes: Write[] }
 /** A name where it is read, with what it stands for there and what may have been written to it by then. */
 export type Use = { binding: Binding; writes: Write[] }
@@ -161,7 +161,7 @@ export function usesOf(one: Func): Map<Expr, Use> {
         if (step.value) visit(step.value, inner, loops)
         if (step.otherwise) visit(step.otherwise, inner, loops)
         const whole = step.pattern.kind === "bind" && !step.pattern.inner
-        add(inner, step.pattern, whole ? { kind: "let", value: step.value, loops } : { kind: "part", loops })
+        add(inner, step.pattern, { kind: whole ? "let" : "part", value: step.value, loops })
       }
       if (expr.tail) visit(expr.tail, inner, loops)
     } else if (expr.kind === "closure") {

@@ -2,18 +2,22 @@
 //   1. The shape of `CapabilityRulesDocument` is read from its TypeScript declaration and written out as closed Rust
 //      types, which the Rust golden test holds the desktop's own decoder against. G3 derives them again and compares.
 //   2. `wire/golden-vectors.json` is one list of inputs and outcomes that the production code of both languages runs
-//      (`wire.cases.ts` and `codepuppy-desktop/tests/contracts/wire_golden/mod.rs`). G3 checks that the list still holds
-//      every kind of input, that each outcome follows the tier of its contract, and that TypeScript gives that outcome.
+//      (`wire.cases.ts`, the frames in `codepuppy-sidecar-messages.test.ts`, and
+//      `codepuppy-desktop/tests/contracts/wire_golden/mod.rs`). G3 checks that the list still holds every kind of input,
+//      that each outcome follows the tier of its contract, that TypeScript gives that outcome and keeps what it reads,
+//      and that the Rust tests really compare the outcomes (`wire-proof.ts`).
 //
 //   bun scripts/native-architecture/wire.ts --write    writes the Rust types again after the contract changed
 import assert from "node:assert/strict"
 import { readFileSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { join, resolve } from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import { decodeContract, type ContractName } from "../../packages/codepuppy-contracts-consumer/src/decode"
 import { POSTEL_READ_CONTRACTS, STRICT_CLOSED_CONTRACTS } from "../../packages/codepuppy-contracts-consumer/src/contract-tiers"
 import { parseCapabilityRulesDocument } from "../../packages/ui-mac/src/shared/tool-policy-wire"
 import { readGateTests, readModuleTests } from "./gate-tests"
+import { collectProofViolations } from "./wire-proof"
 
 export const WIRE_CONTRACT = "CapabilityRulesDocument"
 export const WIRE_SOURCE = "packages/ui-mac/src/shared/tool-policy-wire.ts"
@@ -303,8 +307,8 @@ export type WireInputs = {
   source: string
   vectors: Vectors
   tiers: Record<Tier, readonly string[]>
-  /** Whether the production TypeScript decoder of a contract takes a value. */
-  accepts: (contract: string, value: unknown) => boolean
+  /** What the production TypeScript decoder of a contract makes of a value, or undefined when it refuses it. */
+  decode: (contract: string, value: unknown) => unknown
 }
 
 export function readWireInputs(repo: string): WireInputs {
@@ -312,19 +316,18 @@ export function readWireInputs(repo: string): WireInputs {
     source: readFileSync(join(repo, WIRE_SOURCE), "utf8"),
     vectors: JSON.parse(readFileSync(join(repo, WIRE_VECTORS), "utf8")),
     tiers: { "strict-closed": [WIRE_CONTRACT, ...STRICT_CLOSED_CONTRACTS], "postel-read": POSTEL_READ_CONTRACTS },
-    accepts(contract, value) {
-      if (contract === WIRE_CONTRACT) return parseCapabilityRulesDocument(value) !== undefined
+    decode(contract, value) {
+      if (contract === WIRE_CONTRACT) return parseCapabilityRulesDocument(value)
       try {
-        decodeContract(contract as ContractName, value, "desktop")
-        return true
+        return decodeContract(contract as ContractName, value, "desktop")
       } catch {
-        return false
+        return undefined
       }
     },
   }
 }
 
-export function collectWireViolations(files: Map<string, string>, { source, vectors, tiers, accepts }: WireInputs): string[] {
+export function collectWireViolations(files: Map<string, string>, { source, vectors, tiers, decode }: WireInputs): string[] {
   const violations: string[] = []
   const report = (at: string, message: string) => void violations.push(`G3 ${at}: ${message}`)
   const shape = deriveShape(source, WIRE_CONTRACT)
@@ -344,7 +347,10 @@ export function collectWireViolations(files: Map<string, string>, { source, vect
       const name = `${contract}, ${one.case}`
       const document = documentOf(of, one)
       if (one.accepted !== OUTCOMES[tier][one.kind]) report(WIRE_VECTORS, `${name}: ${tier} does not ${one.accepted ? "accept" : "refuse"} ${one.kind}`)
-      if (accepts(contract, document) !== one.accepted) report(WIRE_VECTORS, `${name}: the TypeScript decoder ${one.accepted ? "refuses" : "accepts"} it`)
+      // The decoder gets a copy: it may not change what it is compared with.
+      const read = decode(contract, structuredClone(document))
+      if ((read !== undefined) !== one.accepted) report(WIRE_VECTORS, `${name}: the TypeScript decoder ${one.accepted ? "refuses" : "accepts"} it`)
+      else if (one.accepted && !isDeepStrictEqual(read, document)) report(WIRE_VECTORS, `${name}: the TypeScript decoder does not give back what it read`)
       if (contract !== WIRE_CONTRACT) continue
       const fault = shapeFault(shape, document, one.accepted ? covered : undefined)
       // The declaration cannot say that a text is a date or not empty; everything else it does say.
@@ -367,6 +373,7 @@ export function collectWireViolations(files: Map<string, string>, { source, vect
   for (const problem of readGateTests(files, "apps/desktop", WIRE_TARGET.name, WIRE_TARGET.file).problems) report(problem.location, problem.message)
   const tests = readModuleTests(files, WIRE_TARGET.file, WIRE_MODULE.name, WIRE_MODULE.file)
   for (const section of SECTIONS) if (!tests.some(test => test.strings.has(section))) report(WIRE_MODULE.file, `no Rust test of ${WIRE_TARGET.name} runs the ${section} vectors`)
+  for (const problem of collectProofViolations(files, WIRE_TARGET, WIRE_MODULE)) report(problem.location, problem.message)
   return violations
 }
 

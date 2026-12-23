@@ -4,7 +4,7 @@
  "specification": "alpha-work@624bdac",
  "productBaseline": "alpha-code@8c02e4feea",
  "candidate": {
-  "sourceCommit": "8bf262fca14f11d371a4e35b3dac8c75dad683e8",
+  "sourceCommit": "6692a3b5fa46f50ec840ac2c1349b91af36cb98b",
   "version": "0.1.0",
   "channel": "dev",
   "engine": "2.2.5",
@@ -56,7 +56,7 @@
    "level": "⑥",
    "evidence": [
     {
-     "by": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs one_user_works_on_the_candidate_…",
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs one_user_works_on_the_candidate_…",
      "shows": "随包引擎 2.2.5 完成对话、审批、停止和重开续聊"
     },
     {
@@ -81,13 +81,13 @@
      "shows": "候选包自己的程序在干净数据根上启动、找到并停掉随包引擎。只有桌面程序和随包 Node 两种进程，Electron 0 个"
     },
     {
-     "by": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs",
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
      "shows": "账户与对话旅程（⑥）"
     }
    ],
    "gaps": [
     "没有在屏幕上开窗",
-    "账户、扩展安装和对话的旅程没有在包里的可执行文件上走"
+    "账户、扩展安装和对话的旅程没有在包里的可执行文件上走。它只由 `--headless-smoke` 和 `--engine-smoke` 作为新进程重开过"
    ]
   },
   {
@@ -101,7 +101,7 @@
      "shows": "SDK 在隔离环境里三路各发一次，取消即断开"
     },
     {
-     "by": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs",
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
      "shows": "平台一路得到回答，自定义与 BYOK 只证明请求走向正确的服务器（⑥，经 TypeScript SDK）"
     }
    ],
@@ -198,7 +198,7 @@
    "level": "⑥",
    "evidence": [
     {
-     "by": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs",
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
      "shows": "带附件首发、停止、断流补读，5 条提示各发一次，重开后续聊"
     },
     {
@@ -214,13 +214,21 @@
   },
   {
    "id": "AC-09",
-   "macOS-arm64": "met",
+   "macOS-arm64": "partial",
    "windows-x64": "unverified-on-windows-device",
    "level": "⑥",
    "evidence": [
     {
-     "by": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs",
-     "shows": "允许一次、始终允许并在重开后仍有效"
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
+     "shows": "允许一次、始终允许并在再次启动后仍有效"
+    },
+    {
+     "by": "codepuppy-desktop/crates/codepuppy-permissions/src/rules/tests.rs a_call_allowed_for_good_…",
+     "shows": "记住的一条命令不放行拼写相同的两条，换拆分或换次序都要重新询问（②）"
+    },
+    {
+     "by": "codepuppy-desktop/apps/desktop/src/application/engine_events.rs allowing_one_command_for_good_…",
+     "shows": "同一情形从审批台走一遍：`echo hello pwd` 被记住后，`echo hello && pwd` 仍会询问（③）"
     },
     {
      "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_conversation_entry_…",
@@ -233,7 +241,8 @@
    ],
    "gaps": [
     "界面上没有权限档位",
-    "「始终允许」只认完全相同的命令。引擎一侧按账户与项目划分的规则没有收到桌面的账户分区"
+    "桌面没有把账户分区交给引擎，引擎按账户与项目划分的规则因此不起作用",
+    "「始终允许」只认完全相同的命令。引擎只交出一行里的各条命令，不交出它们之间的 `&&`、`|`、`;`，所以记住 `a && b` 之后 `a | b` 也不再询问"
    ]
   },
   {
@@ -327,7 +336,7 @@
      "shows": "闲置断开、再用重连"
     },
     {
-     "by": "codepuppy-desktop/tests/scenarios/t25_runtime_benchmarks.rs",
+     "by": "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs",
      "shows": "100 个插件、30 个连接器启用后引擎认得全部连接器，一个也没有启动（⑥）"
     }
    ],
@@ -360,7 +369,7 @@
      "shows": "候选程序运行时旧端账本一直可写，旧端文件逐字节未变"
     },
     {
-     "by": "codepuppy-desktop/tests/integration/t09_t23_packaging_g10.rs an_older_client_…",
+     "by": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs an_older_client_…",
      "shows": "两端同时到期的任务各归各（③）"
     }
    ],
@@ -433,7 +442,7 @@
      "shows": "七路并行开发的功能合并后由一个用户连续使用（④）"
     },
     {
-     "by": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs",
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
      "shows": "账号、选择、发送、审批与恢复连在一起"
     }
    ],
@@ -450,7 +459,7 @@
      "shows": "干净安装、重启、签名清单与物料清单校验"
     },
     {
-     "by": "codepuppy-desktop/tests/integration/t09_t23_packaging_g10.rs",
+     "by": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs",
      "shows": "在线备份与损坏拒绝（③）"
     },
     {
@@ -491,7 +500,7 @@
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
     "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_account_entry_…（④）",
-    "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs"
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs"
    ],
    "gaps": [
     "登录在 T22 里连到测试的账户服务。钱包、续期与换账号只到④"
@@ -506,7 +515,7 @@
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
     "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_models_entry_…（④）",
-    "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs"
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs"
    ],
    "gaps": [
     "自定义端点在候选包上没有得到过回答",
@@ -525,7 +534,7 @@
    "evidence": [
     "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_conversation_entry_…（④）",
     "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs",
-    "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs"
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs"
    ],
    "gaps": [
     "界面不处理引擎的 `form.*` 事件：模型或连接器向用户提问时窗口没有显示",
@@ -541,7 +550,7 @@
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
     "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_conversation_entry_…（④）",
-    "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs"
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs"
    ],
    "gaps": [
     "没有权限档位",
@@ -590,7 +599,7 @@
    "evidence": [
     "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_customization_entry_…",
     "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs",
-    "codepuppy-desktop/tests/scenarios/t25_runtime_benchmarks.rs（⑥，只到已安装的包被引擎认出）"
+    "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs（⑥，只到已安装的包被引擎认出）"
    ],
    "gaps": [
     "不能在对话里安装",
@@ -640,7 +649,7 @@
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
     "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_settings_entry_…（④）",
-    "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs"
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs"
    ],
    "gaps": [
     "能力配置的改动在下一次启动引擎时才生效"
@@ -666,7 +675,7 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs、scripts/native-package/verify-candidate.ts：引擎只用桌面数据根里的目录",
+   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs、scripts/native-package/verify-candidate.ts：引擎只用桌面数据根里的目录",
    "gaps": [
     "桌面不写身份与行为说明"
    ]
@@ -704,7 +713,7 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs、codepuppy-desktop/tests/scenarios/t25_runtime_benchmarks.rs：退出后子进程 0",
+   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs、codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs：退出后子进程 0",
    "gaps": []
   },
   {
@@ -818,7 +827,7 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs；codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_conversation_entry_…（④）",
+   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs；codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_conversation_entry_…（④）",
    "gaps": []
   },
   {
@@ -843,7 +852,7 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs：始终允许在重开后仍有效",
+   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs：始终允许在重开后仍有效",
    "gaps": [
     "只认完全相同的命令"
    ]
@@ -901,7 +910,7 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs：只出现平台、自定义和有密钥的供应商",
+   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs：只出现平台、自定义和有密钥的供应商",
    "gaps": []
   },
   {
@@ -1070,7 +1079,7 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs：随包引擎在 macOS 围栏里执行命令；codepuppy-desktop/tests/integration/wave1_engine_security.rs（③）",
+   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs：随包引擎在 macOS 围栏里执行命令；codepuppy-desktop/tests/integration/wave1_engine_security.rs（③）",
    "gaps": []
   },
   {
@@ -1530,7 +1539,7 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs",
+   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
    "gaps": []
   },
   {
@@ -1872,7 +1881,7 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/t25_runtime_benchmarks.rs：30 个连接器都被认出，启动 0 个",
+   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs：30 个连接器都被认出，启动 0 个",
    "gaps": []
   },
   {
@@ -2334,8 +2343,14 @@
     "firstCommitAt": "2026-12-22T16:16:13-05:00",
     "status": "没有合入",
     "independentReview": {
-     "rounds": 0,
-     "status": "尚未审查"
+     "rounds": 1,
+     "reviewer": "Codex gpt-6.3-astra / xhigh",
+     "range": "8c02e4feea..496f583ad0",
+     "blocker": 1,
+     "major": 10,
+     "minor": 3,
+     "fixed": 14,
+     "fixesReviewed": false
     },
     "merge": "两路合并均退出 0，没有冲突",
     "defectsFoundByT22AndT25": 6
@@ -2350,6 +2365,65 @@
    "warmFrame": 500,
    "interactive": 1500
   },
+  "spans": {
+   "coldFrame": {
+    "source": "contractMilestones",
+    "includes": "loading the program, the stand-ins of the test, and a frame without a window; ProcessEntry is when the runner started the process"
+   },
+   "warmFrame": {
+    "source": "contractMilestones",
+    "includes": "the same as coldFrame"
+   },
+   "interactive": {
+    "source": "contractMilestones",
+    "includes": "the same as coldFrame, the first press and the frame that answers it"
+   },
+   "admission": {
+    "source": "contractMilestones",
+    "includes": "the desktop's request to its engine and the engine's durable answer, as in the product"
+   },
+   "permissionContext": {
+    "source": "contractMilestones",
+    "includes": "nothing else"
+   },
+   "localBeforeModel": {
+    "source": "loopbackObserved",
+    "as": [
+     "sendToModelServerObservedMs"
+    ],
+    "includes": "BeforeModelDispatch is seen when the model server on this computer has read the request: with the engine's turn and the loopback transport"
+   },
+   "firstToolAcquire": {
+    "source": "loopbackObserved",
+    "as": [
+     "firstModelRequestToToolProcessObservedMs"
+    ],
+    "includes": "ToolRequested is seen when the model server has read the request it answers with the call, LeaseAcquired by the first instruction of the command itself: with the answer's transport, the engine's turn and the start of the process"
+   },
+   "firstTool": {
+    "source": "loopbackObserved",
+    "as": [
+     "firstModelRequestToToolProcessObservedMs",
+     "firstToolProcessToNextModelObservedMs"
+    ],
+    "includes": "ToolCompleted is seen when the model server has read the next request: both spans together, with the engine's turn after the tool"
+   },
+   "repeatToolAcquire": {
+    "source": "loopbackObserved",
+    "as": [
+     "repeatModelRequestToToolProcessObservedMs"
+    ],
+    "includes": "the same as firstToolAcquire, for the second call"
+   },
+   "repeatTool": {
+    "source": "loopbackObserved",
+    "as": [
+     "repeatModelRequestToToolProcessObservedMs",
+     "repeatToolProcessToNextModelObservedMs"
+    ],
+    "includes": "the same as firstTool, for the second call"
+   }
+  },
   "runs": 30,
   "cells": [
    {
@@ -2363,16 +2437,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 908.7,
+     "coldFrame": 924.3,
      "warmFrame": "notApplicable",
-     "interactive": 912.6,
-     "admission": 177.5,
-     "localBeforeModel": 231.9,
-     "permissionContext": 0.0,
-     "firstToolAcquire": 50.3,
-     "firstTool": 73.8,
-     "repeatToolAcquire": 31.2,
-     "repeatTool": 46.7
+     "interactive": 928.5,
+     "admission": 176.1,
+     "permissionContext": 0.0
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 230.3,
+     "firstModelRequestToToolProcessObservedMs": 50.3,
+     "firstToolProcessToNextModelObservedMs": 22.1,
+     "repeatModelRequestToToolProcessObservedMs": 31.0,
+     "repeatToolProcessToNextModelObservedMs": 16.2
     },
     "invariantsAllZero": true
    },
@@ -2388,15 +2464,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 11.0,
-     "interactive": 12.8,
-     "admission": 177.1,
-     "localBeforeModel": 229.1,
-     "permissionContext": 0.0,
-     "firstToolAcquire": 49.3,
-     "firstTool": 70.6,
-     "repeatToolAcquire": 30.9,
-     "repeatTool": 47.7
+     "warmFrame": 10.9,
+     "interactive": 12.7,
+     "admission": 177.4,
+     "permissionContext": 0.0
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 231.8,
+     "firstModelRequestToToolProcessObservedMs": 49.3,
+     "firstToolProcessToNextModelObservedMs": 21.6,
+     "repeatModelRequestToToolProcessObservedMs": 30.5,
+     "repeatToolProcessToNextModelObservedMs": 16.3
     },
     "invariantsAllZero": true
    },
@@ -2411,16 +2489,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 900.5,
+     "coldFrame": 915.8,
      "warmFrame": "notApplicable",
-     "interactive": 903.9,
-     "admission": 189.2,
-     "localBeforeModel": 248.2,
-     "permissionContext": 0.0,
-     "firstToolAcquire": 48.4,
-     "firstTool": 73.0,
-     "repeatToolAcquire": 31.6,
-     "repeatTool": 50.8
+     "interactive": 919.8,
+     "admission": 188.1,
+     "permissionContext": 0.0
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 247.1,
+     "firstModelRequestToToolProcessObservedMs": 48.3,
+     "firstToolProcessToNextModelObservedMs": 24.9,
+     "repeatModelRequestToToolProcessObservedMs": 31.4,
+     "repeatToolProcessToNextModelObservedMs": 19.0
     },
     "invariantsAllZero": true
    },
@@ -2436,15 +2516,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 11.1,
-     "interactive": 12.9,
-     "admission": 187.9,
-     "localBeforeModel": 245.2,
-     "permissionContext": 0.0,
-     "firstToolAcquire": 46.9,
-     "firstTool": 71.6,
-     "repeatToolAcquire": 31.6,
-     "repeatTool": 50.7
+     "warmFrame": 11.0,
+     "interactive": 12.7,
+     "admission": 188.1,
+     "permissionContext": 0.0
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 244.8,
+     "firstModelRequestToToolProcessObservedMs": 46.7,
+     "firstToolProcessToNextModelObservedMs": 24.6,
+     "repeatModelRequestToToolProcessObservedMs": 31.2,
+     "repeatToolProcessToNextModelObservedMs": 19.0
     },
     "invariantsAllZero": true
    },
@@ -2459,16 +2541,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 890.1,
+     "coldFrame": 923.6,
      "warmFrame": "notApplicable",
-     "interactive": 893.8,
-     "admission": 218.8,
-     "localBeforeModel": 291.9,
-     "permissionContext": 0.0,
-     "firstToolAcquire": 50.8,
-     "firstTool": 84.2,
-     "repeatToolAcquire": 34.4,
-     "repeatTool": 61.9
+     "interactive": 927.6,
+     "admission": 217.2,
+     "permissionContext": 0.0
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 289.7,
+     "firstModelRequestToToolProcessObservedMs": 50.7,
+     "firstToolProcessToNextModelObservedMs": 33.8,
+     "repeatModelRequestToToolProcessObservedMs": 34.1,
+     "repeatToolProcessToNextModelObservedMs": 27.6
     },
     "invariantsAllZero": true
    },
@@ -2486,13 +2570,15 @@
      "coldFrame": "notApplicable",
      "warmFrame": 10.8,
      "interactive": 12.6,
-     "admission": 217.9,
-     "localBeforeModel": 289.9,
-     "permissionContext": 0.0,
-     "firstToolAcquire": 50.0,
-     "firstTool": 82.7,
-     "repeatToolAcquire": 33.6,
-     "repeatTool": 61.2
+     "admission": 216.6,
+     "permissionContext": 0.0
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 289.5,
+     "firstModelRequestToToolProcessObservedMs": 49.8,
+     "firstToolProcessToNextModelObservedMs": 32.9,
+     "repeatModelRequestToToolProcessObservedMs": 33.6,
+     "repeatToolProcessToNextModelObservedMs": 27.7
     },
     "invariantsAllZero": true
    },
@@ -2507,16 +2593,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 910.1,
+     "coldFrame": 944.2,
      "warmFrame": "notApplicable",
-     "interactive": 913.9,
-     "admission": 258.5,
-     "localBeforeModel": 352.2,
-     "permissionContext": 0.0,
-     "firstToolAcquire": 53.8,
-     "firstTool": 99.6,
-     "repeatToolAcquire": 36.9,
-     "repeatTool": 77.6
+     "interactive": 947.8,
+     "admission": 256.9,
+     "permissionContext": 0.0
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 350.0,
+     "firstModelRequestToToolProcessObservedMs": 53.6,
+     "firstToolProcessToNextModelObservedMs": 46.0,
+     "repeatModelRequestToToolProcessObservedMs": 36.5,
+     "repeatToolProcessToNextModelObservedMs": 39.8
     },
     "invariantsAllZero": true
    },
@@ -2533,14 +2621,16 @@
     "p50Ms": {
      "coldFrame": "notApplicable",
      "warmFrame": 10.9,
-     "interactive": 12.8,
-     "admission": 254.3,
-     "localBeforeModel": 346.4,
-     "permissionContext": 0.0,
-     "firstToolAcquire": 53.3,
-     "firstTool": 99.3,
-     "repeatToolAcquire": 37.0,
-     "repeatTool": 77.8
+     "interactive": 12.7,
+     "admission": 260.2,
+     "permissionContext": 0.0
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 351.2,
+     "firstModelRequestToToolProcessObservedMs": 53.4,
+     "firstToolProcessToNextModelObservedMs": 45.8,
+     "repeatModelRequestToToolProcessObservedMs": 36.3,
+     "repeatToolProcessToNextModelObservedMs": 40.3
     },
     "invariantsAllZero": true
    },
@@ -2555,16 +2645,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 900.4,
+     "coldFrame": 901.6,
      "warmFrame": "notApplicable",
-     "interactive": 904.0,
-     "admission": 287.8,
-     "localBeforeModel": 387.9,
-     "permissionContext": 0.1,
-     "firstToolAcquire": 55.8,
-     "firstTool": 108.6,
-     "repeatToolAcquire": 39.5,
-     "repeatTool": 86.5
+     "interactive": 905.3,
+     "admission": 286.6,
+     "permissionContext": 0.1
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 387.9,
+     "firstModelRequestToToolProcessObservedMs": 55.9,
+     "firstToolProcessToNextModelObservedMs": 52.1,
+     "repeatModelRequestToToolProcessObservedMs": 39.2,
+     "repeatToolProcessToNextModelObservedMs": 46.3
     },
     "invariantsAllZero": true
    },
@@ -2580,15 +2672,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 11.0,
-     "interactive": 13.0,
-     "admission": 284.2,
-     "localBeforeModel": 382.4,
-     "permissionContext": 0.1,
-     "firstToolAcquire": 55.3,
-     "firstTool": 107.9,
-     "repeatToolAcquire": 39.7,
-     "repeatTool": 86.0
+     "warmFrame": 10.9,
+     "interactive": 12.8,
+     "admission": 282.9,
+     "permissionContext": 0.1
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 379.0,
+     "firstModelRequestToToolProcessObservedMs": 55.6,
+     "firstToolProcessToNextModelObservedMs": 52.4,
+     "repeatModelRequestToToolProcessObservedMs": 39.6,
+     "repeatToolProcessToNextModelObservedMs": 46.5
     },
     "invariantsAllZero": true
    }
@@ -2600,16 +2694,23 @@
    "status": "candidate-verified-not-ready-for-cutover",
    "highestLevel": "⑦",
    "journeyLevel": "⑥",
+   "journeyReopen": {
+    "desktopHosts": 2,
+    "desktopProcesses": 1,
+    "engineProcesses": 2,
+    "how": "the second DesktopHost is assembled in the same test process and the same Machine, over the data root the first one left; the engine of the unpacked candidate is started again as a new process",
+    "acrossDesktopProcesses": "the packaged program is started again on its own data root by --headless-smoke and --engine-smoke only (verify-candidate.ts), which open no window and go through no step of this journey"
+   },
    "invariants": "13 项在 30 次运行里逐次为 0",
    "gates": "G1–G11 全部通过",
    "open": [
     "AC-01：引擎是 2.2.5。2.6.7 的 37 个接管路径还没有移植",
     "AC-03：生产没有切换到 Rust AI SDK，需要 ADR-037#switch 要求的独立决策与门禁",
     "用户会直接遇到的能力缺口，见上文与 `openForUsers`",
-    "候选包没有在真实窗口、真实钥匙串和真实账号上走过旅程",
+    "候选包没有在真实窗口、真实钥匙串和真实账号上走过旅程，也没有关掉应用、作为新进程重开后再走一遍",
     "没有验证从旧版本升级。版本 0.1.0 低于已发布的 0.3.10，应用标识也不同",
     "没有 Apple Developer ID 签名、公证和负责人的发布授权",
-    "本批代码没有经过独立审查"
+    "本批的独立审查做了一轮，14 项意见都已修改。修改本身还没有复审"
    ],
    "openForUsers": [
     "模型或连接器向用户提问时窗口没有显示，这一轮会一直等到用户停止",

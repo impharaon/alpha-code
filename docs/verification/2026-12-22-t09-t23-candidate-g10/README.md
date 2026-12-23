@@ -9,13 +9,13 @@
 | macOS arm64 | `verified-detached-candidate` | 候选包已构建，发布清单用一次性测试密钥签名，从压缩包解出后脱离仓库运行通过。没有 Apple Developer ID 签名和公证，等待发布授权 |
 | Windows x64 | `contracts-verified` | 只核对了跨平台边界（G4/E5）与 DACL、Job Object、薄启动器、内嵌 SQLite 备份的合同。没有构建 Windows 程序，没有 Authenticode 签名，没有在 Windows 设备上运行。本机只装了 `aarch64-apple-darwin` 目标，`cfg(windows)` 的代码也没有编译过 |
 
-macOS 的结果不能代替 Windows。G10 会拒绝没有本平台主机事实的「已验证」。
+macOS 的结果不能代替 Windows。G10 会拒绝没有本平台主机事实的「已验证」，也会拒绝把 macOS 的记录改几个字段后当作 Windows 的：平台、主机、候选包、安装来源、程序路径和扩展名，以及签名清单里的产物平台、大小与摘要必须全部对得上。
 
 | AC | 结论 | 依据 |
 | --- | --- | --- |
 | AC-02 | macOS 部分通过 | 随包引擎由桌面程序自己找到并启动，全程只有桌面程序和随包 Node 两种进程。账户、对话和重开的旅程见 [T22](../2026-12-22-c6-t24-t25-t26-readiness/README.md)，那里的桌面一侧是测试程序里的发布构建，不是包里的程序。没有在屏幕上开窗 |
 | AC-13 | 只覆盖凭据隔离 | 旧端的登录和密钥不进入原生数据根。换号与续期由 [G8 旅程](../2026-12-22-c5-product-entrypoints/README.md)证明 |
-| AC-16 | macOS 通过 | 旧端文件逐字节未变，旧端账本一直可写，两端同时到期的任务各归各，原生任务只运行 1 次。旧端由测试模拟，不是真实的 Electron 进程 |
+| AC-16 | macOS 部分通过 | 已核：渠道数据根相互隔离，模拟的旧端文件逐字节未变，旧端账本一直可写，两端同时到期的任务各归各，原生任务只运行 1 次。未核：没有与真实运行中的 Electron 0.3.x 客户端并行运行 |
 | AC-21 | 部分通过 | 干净安装、重启、在线备份与损坏拒绝、签名校验通过。旧版本升级、正式签名和 Windows 归 T25 |
 
 ## 命令
@@ -25,7 +25,7 @@ export CARGO_TARGET_DIR=<工作树以外的目录>   # node 22.22.3 与 bun 须�
 cargo test --manifest-path codepuppy-desktop/Cargo.toml -p codepuppy-desktop --test candidate_packaging_and_backup
 bun scripts/native-package/build-candidate.ts --out <工作树以外的目录>
 bun scripts/native-package/verify-candidate.ts --bundle <该目录>/CodePuppyNative.app --evidence docs/verification/2026-12-22-t09-t23-candidate-g10
-bun test ./scripts/native-architecture/g10.test.ts
+(cd packages/ui-mac && bun test ./src/main/native-architecture.fast.test.ts)   # G9、G10 与候选包校验的用例都从这里运行
 ```
 
 依赖已编译时，构建约半分钟，校验 5 到 20 秒（系统首次扫描新程序较慢）。
@@ -61,6 +61,8 @@ bun test ./scripts/native-architecture/g10.test.ts
 
 `--engine-smoke` 是本批新增的命令行开关。没有窗口时，只有它能证明桌面程序自己找到并停掉了随包引擎。
 
+**先校验，后解包和运行。** `detached.ts` 的 `openCandidate` 在解包或启动任何东西之前核对清单签名与信任、物料清单、运行时逐文件摘要和整个应用的摘要（`candidate.json` 的 `bundleSha256`），解包前再对压缩包核对一次。任何一项不符就退出，不执行包里的程序。旅程和性能脚本走的是同一道校验。`detached.cases.ts` 用一份会留下痕迹的小候选包逐项改坏来确认：每次都被拒绝，程序没有运行过。
+
 为确认校验能查出问题，改坏三份副本各跑一次，全部失败：放入 `app.asar`、改动更新源里的文件大小、删掉文件执行器。
 
 ## T09 数据根、备份与共存
@@ -83,6 +85,8 @@ bun test ./scripts/native-architecture/g10.test.ts
 - 清单沿用现有 `ReleaseManifestV1` 与 ed25519 精确字节签名。原生校验器接受脚本写出的原文，拒绝多一个换行、改一个版本号、已吊销的密钥和已撤回的清单。
 - 密钥每次构建时生成，私钥不落盘。[正式信任文件](../../contracts/desktop-release-manifest.trust.json)不认这份清单。
 - 同样的输入得到逐字节相同的 SBOM，与顺序和时间无关。
+- G10 每次都用候选包自己的 `Cargo.lock` 重算 SBOM，并与签名清单里的摘要比对，没有跳过的情形。`g10-evidence.json` 记下 `cargoLockSha256` 与 `candidateBuildCommit`。工作树的 `Cargo.lock` 变了之后，G10 从该提交取原文件。
+- **因此构建候选包的提交必须一直能取到。** 如果 PR 以压缩方式合并、分支又被删除，`Cargo.lock` 之后再有改动时 G10 会失败，需要取回该提交，或者重新验证一个候选包。
 - `latest-mac.yml` 由仓库自带的 `electron-updater` 6.8.9 解析，选中 arm64 压缩包。`latest.yml` 用样本文件核对了格式。
 
 ## 没有证明的

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "sourceCommit": "8bf262fca14f11d371a4e35b3dac8c75dad683e8",
+  "sourceCommit": "6692a3b5fa46f50ec840ac2c1349b91af36cb98b",
   "node": "22.22.3",
   "engine": "2.2.5",
   "files": [
@@ -212,7 +212,7 @@
     {
       "path": "codepuppy-fence/codepuppy_fence.node",
       "bytes": 175232,
-      "sha256": "044e2372cb37d25c0ea6747047a90c9f24aee4d2f308b5c9e55728ee866a734d"
+      "sha256": "b4b8efb40750baeba2d824185c8692ed26d7b76e2dd7500dcb0000e777e937f1"
     },
     {
       "path": "engine.mjs",

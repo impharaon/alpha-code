@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "status": "passed",
-  "checkedAt": "2026-12-22T23:11:13.359Z",
+  "checkedAt": "2026-12-23T00:09:48.131Z",
   "machine": {
     "platform": "macOS-arm64",
     "model": "Mac16,11",
@@ -12,9 +12,9 @@
     "kernel": "25.3.0",
     "power": "AC Power",
     "loadAverage": [
-      4.96,
-      3.39,
-      3.38
+      2.86,
+      3.13,
+      3.17
     ]
   },
   "candidate": {
@@ -23,21 +23,22 @@
     "channel": "dev",
     "version": "0.1.0",
     "bundleId": "com.tide.codepuppy.native.dev",
-    "sourceCommit": "8bf262fca14f11d371a4e35b3dac8c75dad683e8",
+    "sourceCommit": "6692a3b5fa46f50ec840ac2c1349b91af36cb98b",
     "modified": [],
     "node": "22.22.3",
     "engine": "2.2.5",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "bun": "1.4.4",
-    "desktopBytes": 45000336,
-    "bundleBytes": 211446702,
+    "desktopBytes": 45014832,
+    "bundleBytes": 211461198,
     "files": 55,
+    "bundleSha256": "18ea7b0df16e6ae56afa3fb96055a32ac35c77282d7b812f6a4e4d2e7d97b4c4",
     "sbom": {
       "components": 175,
-      "sha256": "c7f5654e8d2470fada8cb3de70084e30f3e11ae48900ccbca8116663d128375f"
+      "sha256": "eeaecaad41a64650ca2d6952784e60610569887d20b2ee42272f9cfee44c9ef5"
     },
     "manifest": {
-      "keyId": "7744a9f9a76b11b668686f598d4ac18fe05ad0282d55ff918aa095ffd6aaba6c",
+      "keyId": "cd887b3452a4dfdf3799487116b38e364df186c5506ae97fb72d3f85c42cef83",
       "testKey": true
     },
     "macSigning": {
@@ -49,10 +50,10 @@
     }
   },
   "journey": {
-    "test": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs",
-    "testProgramSha256": "230baee71b101348bdfeb53078453031895c18bff1c37145b396ec322b5e4eff",
+    "test": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
+    "testProgramSha256": "7db1ad8d70be3c2147f8ab5aba683ba8677d00d4ac0e5458095599415cd16fc1",
     "exit": 0,
-    "seconds": 9.4,
+    "seconds": 8.8,
     "environment": [
       "CODEPUPPY_CANDIDATE_APP",
       "HOME",
@@ -61,11 +62,11 @@
     ],
     "programs": [
       "/Applications/CodePuppyNative.app/Contents/Resources/runtimes/engine/node/bin/node",
-      "/runner/t22_candidate_journey",
+      "/runner/candidate_core_journey",
       "/usr/sbin/lsof"
     ],
     "samples": 65,
-    "openedFiles": 35,
+    "openedFiles": 27,
     "openedOutsideItsOwnFolder": [
       "/",
       "/Library/Preferences/Logging",
@@ -78,6 +79,13 @@
     "developerFiles": 0,
     "electronFiles": 0,
     "ownedChildrenAfterExit": 0
+  },
+  "reopen": {
+    "desktopHosts": 2,
+    "desktopProcesses": 1,
+    "engineProcesses": 2,
+    "how": "the second DesktopHost is assembled in the same test process and the same Machine, over the data root the first one left; the engine of the unpacked candidate is started again as a new process",
+    "acrossDesktopProcesses": "the packaged program is started again on its own data root by --headless-smoke and --engine-smoke only (verify-candidate.ts), which open no window and go through no step of this journey"
   },
   "trace": [
     {
@@ -97,12 +105,12 @@
     {
       "ids": {
         "approval": {
-          "messageId": "msg_2a005e403001T91nuXI1yIJvFw",
-          "requestId": "per_2a005e44f0019vJDT92chP2fAz",
+          "messageId": "msg_2a03b85f7001a5fDuHto66veZu",
+          "requestId": "per_2a03b8636001Xl1FkvnpoJf5gb",
           "toolCall": "call_once"
         },
         "engine": {
-          "endpoint": "http://127.0.0.1:54822",
+          "endpoint": "http://127.0.0.1:50407",
           "generation": 3,
           "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000014",
           "prompts": 1
@@ -126,12 +134,12 @@
     {
       "ids": {
         "approval": {
-          "messageId": "msg_2a005e4ac001eNkHaMHO25gw9o",
-          "requestId": "per_2a005e4c6001zH3O39qS12KIRw",
+          "messageId": "msg_2a03b868e001LO5n6jSl5xdJTp",
+          "requestId": "per_2a03b86a50013W8gICD7gCGdt0",
           "toolCall": "call_always"
         },
         "engine": {
-          "endpoint": "http://127.0.0.1:54822",
+          "endpoint": "http://127.0.0.1:50407",
           "generation": 3,
           "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000026",
           "prompts": 2
@@ -156,7 +164,7 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:54822",
+          "endpoint": "http://127.0.0.1:50407",
           "generation": 3,
           "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000034",
           "prompts": 3
@@ -181,7 +189,7 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:54822",
+          "endpoint": "http://127.0.0.1:50407",
           "generation": 3,
           "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000042",
           "prompts": 4
@@ -206,7 +214,7 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:54822",
+          "endpoint": "http://127.0.0.1:50407",
           "generation": 3,
           "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000049",
           "prompts": 5
@@ -245,7 +253,8 @@
     },
     {
       "ids": {
-        "enginePid": 12042,
+        "desktopPid": 49549,
+        "enginePid": 49729,
         "ownedChildrenAfterExit": 0
       },
       "step": "shutdown"
@@ -254,7 +263,7 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:55108",
+          "endpoint": "http://127.0.0.1:50497",
           "generation": 1,
           "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000012",
           "prompts": 8
@@ -277,13 +286,15 @@
     },
     {
       "ids": {
-        "enginePid": 12338,
+        "desktopPid": 49549,
+        "enginePid": 49844,
         "ownedChildrenAfterExit": 0
       },
       "step": "shutdown"
     }
   ],
   "notShown": [
+    "a second process of the desktop in this journey: closing the packaged application and opening it again with a window is open",
     "a window on a screen: every frame was drawn without one",
     "the program of the application as the desktop: its library ran inside the test program, over a key store, a browser and an account service of the test",
     "an answer of a custom or a BYOK model: only that the request leaves for the right server through the application's proxy"

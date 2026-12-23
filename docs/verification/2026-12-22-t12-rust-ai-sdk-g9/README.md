@@ -11,14 +11,14 @@
 | AC-03 | **隔离已验证，待生产切换。** 平台、BYOK、自定义节点各发一次，流、工具调用、用量正确，取消即断开。但没有一条经过受管引擎或用户的“发送”，Windows 也没有跑 | 下文各场景 |
 | AC-12 | **本任务的部分已核。** 429 / 503 分级为可重试，SDK 自己不重发，重试权仍在 `SessionRunnerRetry`。上游版本、来源或回执与登记不一致时 G9 指名失败 | BYOK、G9 |
 | AC-17 | **已核。** 23 个桌面包都不链接 `opencode-ai`，仓库里也没有引擎原生模块或它的加载方 | G9 |
-| G9 | 对本仓通过。[rust-workspaces.json](../../../scripts/native-architecture/baseline/rust-workspaces.json) 的 7 个反例和被改坏的回执都被拒绝 | [g9.test.ts](../../../scripts/native-architecture/g9.test.ts) |
+| G9 | 对本仓通过。[rust-workspaces.json](../../../scripts/native-architecture/baseline/rust-workspaces.json) 的 7 个反例和被改坏的回执都被拒绝 | [g9.cases.ts](../../../scripts/native-architecture/g9.cases.ts) |
 
 ## 复现
 
 ```sh
 export CARGO_TARGET_DIR=<工作树以外的目录>   # bun 与 cargo 须在 PATH
 bun scripts/native-sdk-probe/verify-t12.ts            # 约半分钟，重写回执
-bun test ./scripts/native-architecture/g9.test.ts     # 约 1 秒
+(cd packages/ui-mac && bun test ./src/main/native-architecture.fast.test.ts)   # G9 的用例从这里运行
 bun scripts/native-architecture/g9.ts                 # 只跑门禁
 ```
 
@@ -31,6 +31,7 @@ bun scripts/native-architecture/g9.ts                 # 只跑门禁
 - 上游源码由 `git archive` 取到仓库外，沿用上游 `Cargo.lock`。用到的 73 个包都在上游锁文件里，没有偏离。
 - 客户端 [t12-client.rs](../../../scripts/native-sdk-probe/t12-client.rs) 是独立进程，每个场景一个。它在 SDK 公开的 `Transport` 接缝上用真实 TCP 套接字收发 HTTP/1.1，只连 `127.0.0.1`，去别处的请求会被拒绝并计数，结果为 0。
 - 端点 [loopback-endpoint.ts](../../../scripts/native-sdk-probe/loopback-endpoint.ts) 在另一个进程里，请求次数、请求头和断线都由它判定，不靠 SDK 自报。
+- 端点只应答当前场景应走的那一条路径（含查询串），其余一律回答 404。它记录每个请求的方法、路径和实际应答的状态码，回执里逐场景保留。
 - 端点回放的是上游测试库里真实供应商的录音，每 97 字节切一块，事件、行和 JSON 都会从中间断开。429 / 503 的正文按上游分类测试里的形状编写，不是录音。
 - 没有访问外部模型，没有费用。
 
@@ -38,20 +39,21 @@ bun scripts/native-architecture/g9.ts                 # 只跑门禁
 
 | 场景 | 端点收到的请求 | 观察 |
 | --- | --- | --- |
-| 平台 Gateway | 1 | 供应商地址是不可解析的 `provider.invalid`，中间件改写到端点并加上平台凭据与 `x-correlation-id`，两者原样到达。改写前没有凭据。收到文本、`get_weather {"city":"Paris"}`、用量 566 / 156 / 722 |
+| 平台 Gateway | 1 | `/v1/chat/completions`。供应商地址是不可解析的 `provider.invalid`，中间件改写到端点并加上平台凭据与 `x-correlation-id`，两者原样到达。改写前没有凭据。收到文本、`get_weather {"city":"Paris"}`、用量 566 / 156 / 722 |
 | BYOK Anthropic | 1 | `/v1/messages?beta=true`，`x-api-key` 为显式密钥，用量 15 / 4 / 19 |
 | BYOK Gemini | 1 | `:streamGenerateContent?alt=sse`，`x-goog-api-key` 为显式密钥，用量 9 / 1 / 10 |
 | BYOK，`AuthSource::None` | 各 1 | 环境里放了 5 个供应商密钥变量，请求中没有任何凭据头，也找不到环境里的值 |
-| BYOK，429 与 503 | 各 1 | 错误标为可重试，429 带回 `retry-after` 1 秒。之后再等 1.5 秒，没有第二个请求 |
-| 自定义节点 | 1 | `OpenAiCompatible::with_id("my-lab", …)`，`Authorization` 为该节点的密钥，用量 25 / 3 / 28 |
+| BYOK，429 与 503 | 各 1 | 两个状态码分别记录、分别核对。错误标为可重试，429 带回 `retry-after` 1 秒。之后再等 1.5 秒，没有第二个请求 |
+| 自定义节点 | 1 | `/lab/v1/chat/completions`，`OpenAiCompatible::with_id("my-lab", …)`，`Authorization` 为该节点的密钥，用量 25 / 3 / 28 |
 | 取消：流到一半 | 1 | 第一段文本之后丢弃流，端点在发第二段之前看到断线。客户端此时仍在运行，断线不是进程退出造成的。残留套接字 0，残留任务 0 |
 | 取消：响应头之前 | 1 | 丢弃在途调用，端点还没有应答就看到断线。残留同为 0 |
 
-三个对照说明这些检查会失败：
+四个对照说明这些检查会失败：
 
 - 连续调用两次，端点数到 2。
 - `from_env()` 不带密钥时，环境里的密钥确实会发出去，并被认出来。
 - 不丢弃流时，连接保持，第二段照常读完。
+- 让客户端走错路径（去掉 `/lab`），端点回答 404，场景得不到回答。
 
 另外手工把客户端的“丢弃流”改成“泄漏流”，端点看不到断线，场景随之失败。
 
@@ -91,10 +93,10 @@ bun scripts/native-architecture/g9.ts                 # 只跑门禁
 | `manifest-classification` | 有清单不属于桌面、上游、引擎原生三类，或未登记就出现引擎原生包。登记后包名、路径、加载方、`desktopLink` 必须全部相符 |
 | `resolved-dependency-closure` | 23 个桌面包中任何一个声明或间接链接引擎专用库，报出路径 |
 | `actual-loader` | 桌面源码按名加载动态库，或未登记时有产品代码提到引擎原生模块 |
-| `desktop-model-dispatch` | 桌面的非测试代码出现模型调用路径。`/v1/models`、`/v1/cloud/jobs`、`/v1/tools/*` 不受限 |
-| `t12-evidence` | 回执缺失、过期、含凭据、任一场景不是恰好一次，或在未登记时声称生产已切换 |
+| `desktop-model-dispatch` | 桌面的非测试代码出现模型调用路径。是不是测试只看它在 `codepuppy-desktop/tests/` 里，或只经 `#[cfg(test)]` 引入，不看文件名。`/v1/models`、`/v1/cloud/jobs`、`/v1/tools/*` 不受限 |
+| `t12-evidence` | 回执缺失、过期、含凭据、任一场景不是恰好一次、路径或状态码不符、工具调用增量为 0，或在未登记时声称生产已切换 |
 
-G9 是静态检查，看不出运行时拼出来的路径。它已接入 `check.ts`，随每次原生架构检查运行。`native-architecture.fast.test.ts` 用改坏的真实工作区确认它会拒绝。
+G9 是静态检查，看不出运行时拼出来的路径。它已接入 `check.ts`，随每次原生架构检查运行。`native-architecture.fast.test.ts` 运行它的全部反例。
 
 ## 没有证明的
 

@@ -13,14 +13,14 @@ use crate::package_validator::AdmissionDiagnosticCode;
 
 pub(crate) fn definitions() -> Value {
     serde_json::from_str(include_str!(
-        "../../../../docs/verification/2026-12-23-t08-shared-package-parity/corpus/definitions.json"
+        "../../../../../docs/verification/2026-12-23-t08-shared-package-parity/corpus/definitions.json"
     ))
     .unwrap()
 }
 
 pub(crate) fn conversions() -> Value {
     serde_json::from_str(include_str!(
-        "../../../../docs/verification/2026-12-23-t08-shared-package-parity/corpus/conversions.json"
+        "../../../../../docs/verification/2026-12-23-t08-shared-package-parity/corpus/conversions.json"
     ))
     .unwrap()
 }

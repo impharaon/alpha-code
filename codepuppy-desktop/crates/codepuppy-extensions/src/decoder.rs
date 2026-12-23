@@ -10,13 +10,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::admission::{PACKAGE_SCHEMA, archive_tree};
 use crate::package_validator::{
     KERNEL_REVISION, extension_name, package_content_digest, package_id_form, symlink_fault, unresolved_tree_order,
 };
-use shape::{Object, UnknownField, integer, optional_string, pointer, relative};
+use shape::{Ecosystem, Object, UnknownField, integer, names, optional_string, pointer, relative};
 
 mod shape;
 
@@ -71,6 +72,18 @@ const TARGET_PLATFORMS: [&str; 3] = ["darwin-arm64", "win32-x64", "win32-arm64"]
 const EARLIER_BUNDLED_LOCATORS: [&str; 4] = ["core-skills", "dev-kit", "office-mcp", "video-mcp"];
 /// Places of this app a package text can name; only this app's own packages may.
 const PRIVILEGED_BINDINGS: [&str; 4] = ["bundledNode", "bundledOfficePython", "appResources", "firstPartyCacheRoot"];
+
+/// Who a package comes from, the first half of its id.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Provider {
+    ClaudeCode,
+    Codex,
+    Opencode,
+    McpRegistry,
+    Skill,
+    Bundled,
+}
 
 #[derive(Default)]
 struct Errors(Vec<KernelError>);
@@ -188,8 +201,7 @@ fn check_identity(package: &Object, errors: &mut Errors) {
     errors.keys(package, &fields, "");
     errors.add_if(string(package, "schema") != Some(PACKAGE_SCHEMA), Code::Schema, "/schema");
     errors.add_if(!string(package, "id").is_some_and(package_id_form), Code::BadId, "/id");
-    let providers = ["claude-code", "codex", "opencode", "mcp-registry", "skill", "bundled"];
-    errors.add_if(!one_of(package, "provider", &providers), Code::Schema, "/provider");
+    errors.add_if(!names::<Provider>(package.get("provider")), Code::Schema, "/provider");
     errors.add_if(!string(package, "name").is_some_and(extension_name), Code::BadName, "/name");
     let texts = optional_string(package.get("version")) && optional_string(package.get("description"));
     errors.add_if(!texts, Code::Schema, "");
@@ -271,7 +283,7 @@ fn check_origin(package: &Object, errors: &mut Errors) {
             let valid = one_of(source, "kind", &kinds)
                 && string(source, "locator").is_some()
                 && source.values().all(Value::is_string)
-                && (!source.contains_key("ecosystem") || one_of(source, "ecosystem", &["claude", "codex", "opencode"]));
+                && (!source.contains_key("ecosystem") || names::<Ecosystem>(source.get("ecosystem")));
             errors.add_if(!valid, Code::Schema, "/source");
             errors.add_if(bundled && !relative(source.get("locator")), Code::PathEscape, "/source/locator");
         }

@@ -286,7 +286,7 @@ fn shared_conversion(case: &Value) -> ConvertedPlugin {
 /// converter to. This side reads the same bytes, notices, invocation policy and settings from them.
 #[test]
 fn shared_corpus_conversions_keep_their_bytes_notices_policy_and_secrets() {
-    let corpus = crate::corpus::conversions();
+    let corpus = crate::tests::corpus::conversions();
     for case in corpus["cases"].as_array().unwrap() {
         let (name, recorded, expect) = (case["name"].as_str().unwrap(), &case["recorded"], &case["expect"]);
         let plugin = shared_conversion(case);
@@ -325,7 +325,7 @@ fn shared_corpus_conversions_keep_their_bytes_notices_policy_and_secrets() {
 /// Files that changed between conversion and staging install nothing.
 #[test]
 fn shared_corpus_staging_that_differs_from_the_definition_is_refused() {
-    let corpus = crate::corpus::conversions();
+    let corpus = crate::tests::corpus::conversions();
     for staging in corpus["staging"].as_array().unwrap() {
         let case = corpus["cases"].as_array().unwrap().iter().find(|case| case["name"] == staging["of"]).unwrap();
         let mut plugin = shared_conversion(case);

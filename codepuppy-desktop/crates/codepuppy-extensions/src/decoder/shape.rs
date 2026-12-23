@@ -6,9 +6,12 @@
 //! judged by the RFC 3986 forms; IPv4 addresses written as one number and percent-encoded or
 //! punycode hosts are not resolved the way a browser would.
 
+// Address forms only; `core` has no sockets.
+use core::net::{Ipv4Addr, Ipv6Addr};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, Ipv6Addr};
 
+use serde::Deserialize;
+use serde::de::{DeserializeOwned, IntoDeserializer, value};
 use serde_json::{Map, Value};
 
 use crate::package_validator::check_kernel_path;
@@ -115,6 +118,23 @@ fn positive(value: Option<&Value>) -> bool {
 
 fn one_of(value: Option<&Value>, allowed: &[&str]) -> bool {
     string(value).is_some_and(|value| allowed.contains(&value))
+}
+
+/// A plugin ecosystem whose own syntax a package keeps.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Ecosystem {
+    Claude,
+    Codex,
+    Opencode,
+}
+
+/// Whether `value` is the name of one of the unit variants of `T`.
+pub(super) fn names<T: DeserializeOwned>(value: Option<&Value>) -> bool {
+    string(value).is_some_and(|name| {
+        let name: value::StrDeserializer<'_, value::Error> = name.into_deserializer();
+        T::deserialize(name).is_ok()
+    })
 }
 
 fn strings(value: Option<&Value>) -> bool {
@@ -366,7 +386,7 @@ fn invocation(value: &Value) -> Shape<'_> {
         && required(value.get("allowedTools"), tool_rules)?
         && required(value.get("deniedTools"), tool_rules)?
         && strings(value.get("arguments"))
-        && one_of(value.get("argumentSyntax"), &["claude", "codex", "opencode", "literal"])
+        && (names::<Ecosystem>(value.get("argumentSyntax")) || one_of(value.get("argumentSyntax"), &["literal"]))
         && strings(value.get("paths"))
         && strings(value.get("preloadSkills"))
         && optional_one_of("effort", &["low", "medium", "high", "xhigh", "max"])

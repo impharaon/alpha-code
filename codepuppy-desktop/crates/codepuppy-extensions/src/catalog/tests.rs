@@ -96,7 +96,7 @@ fn a_catalog_with_one_malformed_package_is_refused_whole() {
 /// aside, a malformed one refuses the catalog with the kernel's own findings about it.
 #[test]
 fn shared_corpus_catalogs_keep_or_refuse_the_same_packages() {
-    let corpus = crate::corpus::definitions();
+    let corpus = crate::tests::corpus::definitions();
     let cases = corpus["cases"].as_array().unwrap();
     for item in corpus["catalogs"].as_array().unwrap() {
         let name = item["name"].as_str().unwrap();
@@ -104,7 +104,7 @@ fn shared_corpus_catalogs_keep_or_refuse_the_same_packages() {
             let mut envelope = envelope.clone();
             let case = envelope.as_object_mut().unwrap().remove("case").unwrap();
             let case = cases.iter().find(|item| item["name"] == case).unwrap();
-            let manifest: Value = serde_json::from_str(&crate::corpus::text(&corpus, case)).unwrap();
+            let manifest: Value = serde_json::from_str(&crate::tests::corpus::text(&corpus, case)).unwrap();
             if envelope.get("id").is_none() {
                 envelope["id"] = manifest["id"].clone();
             }

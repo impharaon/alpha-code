@@ -359,14 +359,14 @@ fn kernel_findings(refusal: &InstallRefusal) -> BTreeSet<(&str, &str)> {
 /// the kernel to. Where this host answers otherwise the case says so and why.
 #[test]
 fn shared_corpus_definitions_get_the_kernels_answer_digest_and_findings() {
-    let corpus = crate::corpus::definitions();
+    let corpus = crate::tests::corpus::definitions();
     let mut wrong = Vec::new();
     for case in corpus["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
-        let text = crate::corpus::text(&corpus, case);
+        let text = crate::tests::corpus::text(&corpus, case);
         let value: Value = serde_json::from_str(&text).unwrap();
         let read = crate::definition::PackageDefinition::read(&value);
-        let admitted = crate::corpus::install(&text);
+        let admitted = crate::tests::corpus::install(&text);
         let mut check = |holds: bool, what: &str| {
             if !holds {
                 wrong.push(format!("{name}: {what}: read {:?}, admitted {admitted:?}", read.as_ref().err()));
@@ -381,7 +381,7 @@ fn shared_corpus_definitions_get_the_kernels_answer_digest_and_findings() {
             match native {
                 None => check(admitted.as_ref().is_ok_and(|row| row.manifest_digest.to_hex() == digest), "admission"),
                 Some(own) => check(
-                    admitted.as_ref().is_err_and(|refusal| crate::corpus::own_reasons(refusal) == [own]),
+                    admitted.as_ref().is_err_and(|refusal| crate::tests::corpus::own_reasons(refusal) == [own]),
                     "this host's reason",
                 ),
             }
@@ -404,20 +404,20 @@ fn shared_corpus_definitions_get_the_kernels_answer_digest_and_findings() {
 /// A component is the same component alone or beside others: its entry and its own files.
 #[test]
 fn a_component_keeps_its_digest_whatever_else_the_package_carries() {
-    let corpus = crate::corpus::definitions();
+    let corpus = crate::tests::corpus::definitions();
     let case = |name: &str| {
         let case = corpus["cases"].as_array().unwrap().iter().find(|case| case["name"] == name).unwrap();
-        serde_json::from_str::<Value>(&crate::corpus::text(&corpus, case)).unwrap()
+        serde_json::from_str::<Value>(&crate::tests::corpus::text(&corpus, case)).unwrap()
     };
     let bundle = case("every component kind");
-    let whole = crate::corpus::install(&bundle.to_string()).unwrap();
+    let whole = crate::tests::corpus::install(&bundle.to_string()).unwrap();
     assert_eq!(whole.components.len(), bundle["entries"].as_array().unwrap().len());
     let mut alone = bundle.clone();
     // The default agent and the needs belong to components that are gone.
     alone.as_object_mut().unwrap().remove("defaults");
     alone["secrets"] = json!([]);
     alone["entries"].as_array_mut().unwrap().retain(|entry| entry["kind"] == "skill");
-    let alone = crate::corpus::install(&alone.to_string()).unwrap();
+    let alone = crate::tests::corpus::install(&alone.to_string()).unwrap();
     let [skill] = alone.components.as_slice() else { panic!("{:?}", alone.components) };
     assert_eq!(whole.components.iter().find(|component| component.entry_id == skill.entry_id), Some(skill));
     assert_ne!(alone.manifest_digest, whole.manifest_digest);

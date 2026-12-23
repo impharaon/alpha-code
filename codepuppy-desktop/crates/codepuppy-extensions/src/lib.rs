@@ -25,9 +25,6 @@ pub mod catalog;
 pub mod catalog_trust;
 pub mod connection;
 pub mod conversion;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod corpus;
 pub mod decoder;
 pub mod definition;
 pub mod encoding;
@@ -123,6 +120,8 @@ pub fn apply_command(snapshot: &mut Snapshot, command: Command, ports: &dyn Port
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    pub(crate) mod corpus;
+
     use std::sync::Mutex;
 
     use codepuppy_contracts::entities::ProjectId;

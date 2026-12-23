@@ -1,0 +1,372 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "checkedAt": "2026-12-23T07:17:10Z",
+  "sourceCommit": "86c1c2f9ea10e16918d2fcffaf7e9dc40096dbd9",
+  "baseCommit": "5ecc903e408ba7a0edc600ac09477f6e543f7471",
+  "command": "cargo test --manifest-path codepuppy-desktop/Cargo.toml --locked --offline -p codepuppy-desktop --test foundation_proof_c5 -- --nocapture",
+  "environment": {
+    "platform": "macOS-arm64",
+    "macOS": "26.3.1",
+    "bun": "1.4.4",
+    "engine": "repository sources on Bun (tree-engine.ts), handshake version local",
+    "model": "loopback OpenAI-compatible stream",
+    "profile": "CompositionProfile::Production",
+    "window": "headless Rune"
+  },
+  "result": {
+    "passed": 10,
+    "failed": 0,
+    "seconds": 18.84
+  },
+  "scenarios": {
+    "a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next_start": {
+      "result": "passed",
+      "engineProcesses": 0,
+      "frameWaits": 0
+    },
+    "a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back": {
+      "result": "passed",
+      "engineStarts": 1,
+      "promptsSent": 3,
+      "modelTurns": 3,
+      "titleRequests": 1,
+      "interrupts": 1,
+      "readOnlyProbes": 2,
+      "eventStreams": 2,
+      "historyReads": 2,
+      "frameWaits": 0,
+      "childrenLeft": 0,
+      "pressMs": 4.6,
+      "firstReplyMs": 2003,
+      "endMs": 166
+    },
+    "a_turn_holds_the_engine_of_this_repository_and_its_end_lets_it_go": {
+      "result": "passed"
+    },
+    "a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_account": {
+      "result": "passed"
+    },
+    "the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_settings_allow": {
+      "result": "passed",
+      "engineStarts": 1,
+      "frameWaits": 0,
+      "memoryInRequests": [
+        {
+          "turn": 1,
+          "saved": false,
+          "memory": null
+        },
+        {
+          "turn": 2,
+          "inject": true,
+          "maxItems": 5,
+          "memory": [
+            "This project is built with Bazel",
+            "The user reads Welsh"
+          ]
+        },
+        {
+          "turn": 3,
+          "inject": true,
+          "maxItems": 1,
+          "memory": [
+            "This project is built with Bazel"
+          ]
+        },
+        {
+          "turn": 4,
+          "inject": false,
+          "maxItems": 1,
+          "memory": null
+        },
+        {
+          "turn": 5,
+          "inject": true,
+          "maxItems": 1,
+          "memory": [
+            "This project is built with Bazel"
+          ]
+        }
+      ],
+      "unconfirmedEntryInAnyRequest": false
+    },
+    "memories_that_were_switched_off_when_the_engine_started_reach_it_once_they_are_switched_on": {
+      "result": "passed",
+      "engineStarts": 1,
+      "engineProcessChanged": false,
+      "frameWaits": 0,
+      "injectSavedBeforeTheEngineStarted": false,
+      "memoryInRequests": [
+        {
+          "turn": 1,
+          "inject": false,
+          "memory": null
+        },
+        {
+          "turn": 2,
+          "inject": true,
+          "memory": [
+            "The user reads Welsh"
+          ]
+        },
+        {
+          "turn": 3,
+          "inject": false,
+          "memory": null
+        }
+      ]
+    },
+    "a_memory_removed_in_another_program_is_not_told_to_the_model_again": {
+      "result": "passed",
+      "engineStarts": 1,
+      "engineProcessChanged": false,
+      "frameWaits": 0,
+      "refreshedByHand": false,
+      "followedAfterMs": [
+        437,
+        438
+      ],
+      "memoryInRequests": [
+        {
+          "turn": 1,
+          "memory": [
+            "The user reads Welsh"
+          ]
+        },
+        {
+          "turn": 2,
+          "editedOutside": "the last entry of user-private.md deleted, a file of the project written",
+          "memory": [
+            "This project is built with Bazel"
+          ]
+        },
+        {
+          "turn": 3,
+          "editedOutside": "the file of the project removed",
+          "memory": null
+        }
+      ]
+    },
+    "reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_settings_page": {
+      "result": "passed",
+      "asksBecause": "the tier (agent codepuppy-ask), the user has no config.jsonc",
+      "engineStarts": 1,
+      "frameWaits": 0,
+      "reasoningRowShown": {
+        "off": false,
+        "on": true,
+        "offAgain": false
+      },
+      "approvals": [
+        {
+          "call": "shell",
+          "autoApprove": false,
+          "heldForTheUser": true,
+          "reply": "once"
+        },
+        {
+          "call": "shell",
+          "autoApprove": true,
+          "heldForTheUser": false,
+          "reply": "once"
+        },
+        {
+          "call": "write outside the workspace",
+          "autoApprove": true,
+          "heldForTheUser": true,
+          "reply": "reject"
+        },
+        {
+          "call": "shell under a managed policy this build does not understand",
+          "autoApprove": true,
+          "heldForTheUser": true,
+          "reply": "reject"
+        },
+        {
+          "call": "shell",
+          "autoApprove": false,
+          "heldForTheUser": true,
+          "reply": "once"
+        }
+      ],
+      "capabilityRulesFileWritten": false
+    },
+    "a_rule_of_the_user_to_be_asked_is_kept_with_automatic_approval_on": {
+      "result": "passed",
+      "engineStarts": 1,
+      "frameWaits": 0,
+      "autoApprove": true,
+      "tier": "codepuppy-ask",
+      "approvals": [
+        {
+          "config": "permission.shell.\"*\" = ask",
+          "heldForTheUser": true,
+          "reply": "once"
+        },
+        {
+          "config": "permissions: shell, this command, ask",
+          "heldForTheUser": true,
+          "reply": "once"
+        },
+        {
+          "config": "permissions: shell, another command, ask",
+          "heldForTheUser": false,
+          "reply": "once"
+        },
+        {
+          "config": "not readable",
+          "heldForTheUser": true,
+          "reply": "once"
+        }
+      ],
+      "capabilityRulesFileWritten": false
+    },
+    "what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by": {
+      "result": "passed",
+      "engineStarts": 1,
+      "frameWaits": 0,
+      "accountPartition": "acct:<sha256(account id)>",
+      "equalsBootstrapPolicyAccount": true,
+      "rawAccountIdInFile": false,
+      "calls": [
+        {
+          "call": 1,
+          "rule": null,
+          "engineAsked": true,
+          "answeredBy": "the user, always"
+        },
+        {
+          "call": 2,
+          "rule": "the desktop's project partition",
+          "engineAsked": true,
+          "answeredBy": "the approval desk, without a card"
+        },
+        {
+          "call": 3,
+          "rule": "the user-global partition of the same account",
+          "engineAsked": false,
+          "answeredBy": "the engine's own policy"
+        }
+      ]
+    }
+  },
+  "failsWithoutTheFix": [
+    {
+      "change": "the memory context is not connected",
+      "scenario": "the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_settings_allow",
+      "observed": "turn 2 carries no memory"
+    },
+    {
+      "change": "the auto-approve switch always reads off",
+      "scenario": "reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_settings_page",
+      "observed": "the second command waits on its card"
+    },
+    {
+      "change": "the engine is started with the user's own memory switch, as assembled at a11c894021",
+      "scenario": "memories_that_were_switched_off_when_the_engine_started_reach_it_once_they_are_switched_on",
+      "observed": "turn 2 carries no memory"
+    },
+    {
+      "change": "rules are saved under the raw account id, as assembled at a11c894021",
+      "scenario": "what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
+      "observed": "the partition is acct_user_1, the engine is told acct:<sha256>"
+    },
+    {
+      "change": "the application and its crates as at a7547fcf6d",
+      "scenario": "a_rule_of_the_user_to_be_asked_is_kept_with_automatic_approval_on",
+      "observed": "the first command runs without a card"
+    },
+    {
+      "change": "the application and its crates as at a7547fcf6d",
+      "scenario": "a_memory_removed_in_another_program_is_not_told_to_the_model_again",
+      "observed": "the files the engine reads still hold the deleted memory after 60 s"
+    }
+  ],
+  "redThenGreen": [
+    {
+      "red": "2320a6f179",
+      "green": "afde8da813",
+      "subject": "domain verdicts in the bindings"
+    },
+    {
+      "red": "7d884534fb",
+      "green": "509a3dccd9",
+      "subject": "memory and its settings reach running engines"
+    },
+    {
+      "red": "29d7974cbe",
+      "green": "2086a4a9fa",
+      "subject": "automatic approval"
+    },
+    {
+      "red": "a7547fcf6d",
+      "green": "13ef488fa6",
+      "subject": "rules of the user, tool identity and the managed document in automatic approval"
+    },
+    {
+      "red": "cf96101ecb",
+      "green": "ef3d37e045",
+      "subject": "memory files edited outside the application"
+    }
+  ],
+  "settingsConsumption": {
+    "consumed": [
+      "ui.general.followup",
+      "ui.general.showReasoningSummaries",
+      "ui.appearance.fontSize",
+      "ui.keybinds",
+      "ui.permissions.autoApprove",
+      "ui.memory.inject",
+      "ui.memory.maxItems",
+      "ui.models.newChat",
+      "endpoints.web",
+      "endpoints.platform",
+      "endpoints.cloud"
+    ],
+    "partlyConsumed": [
+      "endpoints.account"
+    ],
+    "storedOnly": [
+      "ui.general.autoSave",
+      "ui.general.releaseNotes",
+      "ui.general.showFileTree",
+      "ui.general.showNavigation",
+      "ui.general.showSearch",
+      "ui.general.showStatus",
+      "ui.general.showTerminal",
+      "ui.general.shellToolPartsExpanded",
+      "ui.general.editToolPartsExpanded",
+      "ui.general.showSessionProgressBar",
+      "ui.general.showCustomAgents",
+      "ui.general.openFilesWith",
+      "ui.general.mobileTitlebarPosition",
+      "ui.general.shouldDisplayTabsToast",
+      "ui.appearance.sans",
+      "ui.appearance.mono",
+      "ui.appearance.terminal",
+      "ui.notifications.agent",
+      "ui.notifications.permissions",
+      "ui.notifications.errors",
+      "ui.sounds.agentEnabled",
+      "ui.sounds.agent",
+      "ui.sounds.permissionsEnabled",
+      "ui.sounds.permissions",
+      "ui.sounds.errorsEnabled",
+      "ui.sounds.errors",
+      "desktop.defaultServerUrl",
+      "desktop.wslServers",
+      "desktop.pinchZoomEnabled",
+      "updater.ready",
+      "endpoints.mcp"
+    ]
+  },
+  "notProven": [
+    "the packaged sidecar.js on Node and the engine fence",
+    "OpenCode 2.6.7",
+    "Windows",
+    "computer use, egress, install, cloud dispatch and folder grants on the real engine",
+    "a managed approval ceiling: no source or format of one exists in the native desktop",
+    "the engine finding a rule in the desktop's own project partition: the two name projects differently"
+  ]
+}

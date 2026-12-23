@@ -2,6 +2,10 @@
 //! It performs operating-system mechanics and never decides product rules or retries.
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
+
+use codepuppy_contracts::entities::AccountEpoch;
+
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
@@ -18,6 +22,7 @@ pub mod proxy;
 pub mod pty;
 pub mod release_manifest;
 pub mod signature;
+pub mod single_instance;
 mod subprocess;
 pub mod wake;
 pub mod web_surface;
@@ -67,10 +72,11 @@ pub use release_manifest::{
     ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError, verify_release_manifest,
 };
 pub use signature::{CatalogSignatureVerifier, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES, ed25519_spki_der};
+pub use single_instance::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
 pub use wake::{DEFAULT_WAKE_THRESHOLD, WakeDetector};
 pub use web_surface::{
-    ManagedWebSurfaceCarrier, NativeWebViewBackend, SurfacePolicy, SurfaceSpec, WebOrigin, WebSurfaceCarrier,
-    WebSurfaceError, WebSurfaceHandle, WebSurfaceRequest,
+    ManagedWebSurfaceCarrier, NativeWebViewBackend, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfacePolicy,
+    SurfaceSpec, WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError, WebSurfaceHandle, WebSurfaceRequest,
 };
 
 /// Operating system the binary was built for.
@@ -101,10 +107,18 @@ pub trait PlatformPorts: Send + Sync {
     fn web_surfaces(&self) -> &dyn WebSurfaceCarrier;
 }
 
-/// Default platform services of this build.
-#[derive(Debug, Default)]
+/// Platform services of this build over one channel data root.
+#[derive(Debug)]
 pub struct SystemPlatform {
-    web: web_surface::UnavailableWebSurfaces,
+    web: ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>,
+}
+
+impl SystemPlatform {
+    /// Web surfaces that keep their storage below `partitions` and serve `wallet` to the account of
+    /// `epoch`. Creates nothing before a surface is opened.
+    pub fn new(partitions: PathBuf, wallet: Option<WebOrigin>, epoch: AccountEpoch) -> Self {
+        Self { web: ManagedWebSurfaceCarrier::new(PlatformWebSurfaceBackend::new(partitions), wallet, epoch) }
+    }
 }
 
 impl PlatformPorts for SystemPlatform {

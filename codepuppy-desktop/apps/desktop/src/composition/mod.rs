@@ -22,7 +22,7 @@ use codepuppy_engine::{
     ProjectionReport, project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
-use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend};
+use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend, WalletOwner};
 use codepuppy_platform::{
     OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, SecretSource, SystemClock,
 };
@@ -337,13 +337,21 @@ impl Composition {
 
 /// Something that must forget the previous account when the account epoch advances.
 pub trait AccountEpochSink: Send + Sync {
-    /// Closes or wipes whatever belongs to an earlier epoch.
-    fn account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport;
+    /// Ends whatever belongs to an earlier epoch than `epoch`, which is `owner`'s. Called on the thread
+    /// that draws: it only changes what is in memory.
+    fn account_epoch_changed(&self, epoch: AccountEpoch, owner: WalletOwner) -> EpochWipeReport;
+    /// Removes what ended epochs left on the disk, those of earlier runs included. Never called from a
+    /// frame.
+    fn wipe_ended_epochs(&self) -> EpochWipeReport;
 }
 
 impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
-    fn account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport {
-        self.on_account_epoch_changed(epoch)
+    fn account_epoch_changed(&self, epoch: AccountEpoch, owner: WalletOwner) -> EpochWipeReport {
+        self.begin_account_epoch(epoch, owner)
+    }
+
+    fn wipe_ended_epochs(&self) -> EpochWipeReport {
+        self.wipe_ended_wallets()
     }
 }
 

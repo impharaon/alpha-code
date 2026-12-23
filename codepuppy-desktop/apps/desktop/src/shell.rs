@@ -3,17 +3,31 @@
 //! background work and its key and input-method hooks hand events to the application's input
 //! routing. Presses on a page go to that page's intent handler and the host keeps how each was
 //! taken; nothing here decides anything.
+//!
+//! What the operating system sends a running application arrives here too: links, later launches,
+//! menu entries and closed windows. The windows of a live application share one [`Screen`], and every
+//! window the host has is put on it, whichever way it was opened.
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::WindowId;
-use codepuppy_ui::host::{App, AppSpec, Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, Tx};
+use codepuppy_platform::{HostTarget, host_target};
+use codepuppy_ui::host::{
+    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Tx,
+    WindowSpec, open_window,
+};
 use codepuppy_ui::{
-    ApprovalEscapeOutcome, Command, I18nCatalog, Message, NavTab, Node, RenderContext, UiIntent, app_frame,
-    press_scope, render_node,
+    ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NavTab, Node, RenderContext,
+    UiIntent, app_frame, name_menus, press_scope, render_node,
 };
 
-use crate::application::{DesktopHost, Frame, OpenFrame};
+use crate::application::background::TICK_EVERY;
+use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
+use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
 use crate::windows::WINDOW_SIZE;
 
@@ -23,16 +37,110 @@ const QUIT_WITHIN: Duration = Duration::from_secs(10);
 /// Title of a headless window; nothing shows it.
 const HEADLESS_TITLE: &str = "Code Puppy (headless)";
 
+/// How long macOS takes to bring a window back from its full-screen space. One that is hidden sooner
+/// leaves that space behind, black and empty.
+const LEAVES_FULL_SCREEN_WITHIN: Duration = Duration::from_secs(1);
+
+/// The windows of a live application as the operating system has them, by the window of the host each
+/// one shows. All of them share it. A headless window has none and reaches no operating system.
+#[derive(Clone)]
+struct Screen {
+    title: &'static str,
+    windows: Arc<Mutex<BTreeMap<WindowId, AppHandle<WindowShell>>>>,
+    /// Closed windows that still leave full screen, and when each is hidden.
+    leaving: Arc<Mutex<BTreeMap<WindowId, Instant>>>,
+    /// A window that quit has shut the host down.
+    ended: Arc<AtomicBool>,
+}
+
+impl Screen {
+    fn new(title: &'static str) -> Self {
+        Self { title, windows: Arc::default(), leaving: Arc::default(), ended: Arc::default() }
+    }
+
+    fn windows(&self) -> MutexGuard<'_, BTreeMap<WindowId, AppHandle<WindowShell>>> {
+        self.windows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs the poll of every window, a hidden one's too. Any thread may call it; it waits for none.
+    fn wake(&self) {
+        self.windows().values().for_each(AppHandle::wake);
+    }
+
+    fn leaving(&self) -> MutexGuard<'_, BTreeMap<WindowId, Instant>> {
+        self.leaving.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shows `window`, whether it was hidden, minimized or behind another application, or was about to
+    /// be hidden.
+    fn bring_forward(&self, window: WindowId) {
+        self.keep(window);
+        if let Some(handle) = self.windows().get(&window) {
+            handle.open();
+        }
+    }
+
+    /// Hides `window` now.
+    fn hide(&self, window: WindowId) {
+        self.keep(window);
+        if let Some(handle) = self.windows().get(&window) {
+            handle.hide();
+        }
+    }
+
+    /// Hides `window` once it left full screen, unless it is brought back sooner.
+    fn hide_after_full_screen(&self, window: WindowId) {
+        self.leaving().insert(window, Instant::now() + LEAVES_FULL_SCREEN_WITHIN);
+    }
+
+    /// Hides `window` if it is due.
+    fn hide_when_due(&self, window: WindowId) {
+        if self.leaving().get(&window).is_some_and(|at| *at <= Instant::now()) {
+            self.hide(window);
+        }
+    }
+
+    /// Takes back that `window` is about to be hidden.
+    fn keep(&self, window: WindowId) {
+        self.leaving().remove(&window);
+    }
+
+    /// The window that speaks for the application: the newest one shown, or the newest.
+    fn front(&self) -> Option<WindowId> {
+        let windows = self.windows();
+        let shown = windows.iter().rev().find(|(_, handle)| handle.is_visible());
+        shown.or_else(|| windows.iter().next_back()).map(|(window, _)| *window)
+    }
+
+    /// Whether another window than `window` is shown.
+    fn shows_another(&self, window: WindowId) -> bool {
+        self.windows().iter().any(|(other, handle)| *other != window && handle.is_visible())
+    }
+}
+
+/// Whether closing a window on `target` only hides it. macOS keeps an application whose last window
+/// closed, and its Dock icon shows that window again with everything on it (#1753); the schedule goes
+/// on meanwhile. Elsewhere nothing would be left to bring it back with, so the application ends.
+fn closes_by_hiding(target: HostTarget, shows_another: bool) -> bool {
+    target == HostTarget::MacOs && !shows_another
+}
+
 /// Rune state of one window: the shared host and this window's id.
 #[derive(Clone)]
 pub struct WindowShell {
     host: DesktopHost,
     window: WindowId,
+    /// Where the window is shown; `None` headless.
+    screen: Option<Screen>,
+    /// The user's own shortcuts the menu shows.
+    menu_keybinds: BTreeMap<String, String>,
+    /// Whether the window filled its display when it was last drawn.
+    full_screen: Cell<bool>,
 }
 
 impl WindowShell {
     pub(crate) const fn new(host: DesktopHost, window: WindowId) -> WindowShell {
-        WindowShell { host, window }
+        WindowShell { host, window, screen: None, menu_keybinds: BTreeMap::new(), full_screen: Cell::new(false) }
     }
 
     /// Waits for this host's queued settings writes; off the frame path only.
@@ -56,23 +164,184 @@ impl WindowShell {
     /// A headless Rune runtime of this window (tests and `--headless-smoke`): the same
     /// application a real window runs, with its poll, key and input method hooks.
     pub fn headless(self, viewport: (f32, f32), env: Env) -> Runtime<WindowShell> {
-        self.app(HEADLESS_TITLE).headless_runtime(viewport, env)
+        self.drawn(HEADLESS_TITLE).headless_runtime(viewport, env)
     }
 
-    /// The real Rune application of this window. Rune's own flags are not read from the
-    /// process arguments; the application owns its command line.
+    /// The real Rune application of the first window. It takes the links, later launches and menu
+    /// entries the operating system sends, puts every other window the host opens on the screen, and
+    /// starts what keeps the host going while no window draws.
     pub fn app(self, title: &'static str) -> App<WindowShell> {
+        let screen = Screen::new(title);
+        if let Some(summary) = self.host.window(self.window) {
+            name_menus(summary.locale);
+        }
+        let reached = screen.clone();
+        self.host.wake_on_launch(move || reached.wake());
+        let ticked = screen.clone();
+        // Without the thread the schedule still runs whenever a window draws.
+        self.host.start_background_schedule_ticker(TICK_EVERY, move || ticked.wake()).ok();
+        self.on_screen(screen)
+    }
+
+    /// This window as one of the windows of `screen`.
+    fn on_screen(mut self, screen: Screen) -> App<WindowShell> {
+        self.menu_keybinds = self.host.keybinds();
+        self.screen = Some(screen.clone());
+        let (window, menu) = (self.window, self.menu());
+        let app = self
+            .drawn(screen.title)
+            .standard_menus()
+            .on_open_url(window_link)
+            .on_reopen(window_reopen)
+            .on_close_request(window_close_request)
+            .on_close(window_closed);
+        let app = menu.into_iter().fold(app, App::menu_item);
+        screen.windows().insert(window, app.handle());
+        app
+    }
+
+    /// What every window runs, real or headless. Rune's own flags are not read from the process
+    /// arguments; the application owns its command line.
+    fn drawn(self, title: &'static str) -> App<WindowShell> {
         let mut spec = AppSpec::without_init(title, WINDOW_SIZE, window_view);
         spec.poll = Some(window_poll);
         spec.on_key = Some(window_key);
         spec.with_state(self)
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
-                shell.host.shutdown(QUIT_WITHIN);
+                // Every window hears that the application quits; the host they share ends once.
+                if shell.screen.as_ref().is_none_or(|screen| !screen.ended.swap(true, Ordering::AcqRel)) {
+                    shell.host.shutdown(QUIT_WITHIN);
+                }
                 finished.finish();
             })
             .args(Vec::new())
     }
+
+    /// The menu entries of this window, in its language and with the user's shortcuts.
+    fn menu(&self) -> Vec<MenuItem<WindowShell>> {
+        let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
+        let registry = CommandRegistry::from_overrides(&self.menu_keybinds);
+        DesktopMenu::items(&registry, KeyPlatform::current(), &I18nCatalog::new(locale), window_menu)
+    }
+
+    /// Shows a shortcut the user changed in the menu.
+    fn refresh_menu(&mut self) {
+        let keybinds = self.host.keybinds();
+        if self.screen.is_none() || keybinds == self.menu_keybinds {
+            return;
+        }
+        self.menu_keybinds = keybinds;
+        let menu = self.menu();
+        if let Some(handle) = self.screen.as_ref().and_then(|screen| screen.windows().get(&self.window).cloned()) {
+            // A platform without menus says so here; the shortcuts work without one.
+            handle.set_menu(menu).ok();
+        }
+    }
+
+    /// Puts every window the host opened since on the screen.
+    fn show_new_windows(&self) {
+        let Some(screen) = &self.screen else { return };
+        for shell in self.host.open_windows() {
+            let window = shell.window;
+            if !screen.windows().contains_key(&window) {
+                open_window(WindowSpec::from_app(format!("window-{}", window.get()), shell.on_screen(screen.clone())));
+            }
+        }
+    }
+
+    /// A link that arrived while the application runs. It lands at once, and the window it landed in
+    /// comes forward: whoever opened it is looking at another application (ADR-017).
+    fn take_link(&self, link: &str) {
+        let landed = self.host.ingest_deep_link(link);
+        let own = match &landed {
+            Ok(
+                LinkOutcome::Delivered(window)
+                | LinkOutcome::Opening(window)
+                | LinkOutcome::NotConnected(window)
+                | LinkOutcome::Refused(window),
+            ) => Some(*window),
+            // A sign-in belongs to no window.
+            Ok(LinkOutcome::Queued | LinkOutcome::SignedIn { .. } | LinkOutcome::SigningIn) | Err(_) => None,
+        };
+        let window = own.or_else(|| self.screen.as_ref().and_then(Screen::front)).unwrap_or(self.window);
+        if let Err(error) = landed {
+            self.host.record_intent_result(window, Err(error));
+        }
+        if let Some(screen) = &self.screen {
+            screen.wake();
+            screen.bring_forward(window);
+        }
+    }
+
+    /// The application was started again: the folder that launch names opens in a window of its own,
+    /// its links land, and without either the application comes forward.
+    fn take_launch(&self, LaterLaunch { workspace, links }: LaterLaunch) {
+        let nothing_asked = workspace.is_none() && links.is_empty();
+        if let Some(folder) = workspace {
+            self.host.open_window_in(folder);
+            self.show_new_windows();
+        }
+        for link in &links {
+            self.take_link(link);
+        }
+        if nothing_asked && let Some(screen) = &self.screen {
+            screen.bring_forward(screen.front().unwrap_or(self.window));
+        }
+    }
+
+    /// Runs a command picked in the menu. Picked while no window is shown, it shows the one it ran in.
+    fn take_menu(&self, command: Command) {
+        let taken = self.host.run_command(self.window, command);
+        self.host.record_intent_result(self.window, taken);
+        self.show_new_windows();
+        if command != Command::WindowNew
+            && let Some(screen) = &self.screen
+        {
+            screen.bring_forward(self.window);
+        }
+    }
+}
+
+fn window_link(shell: &mut WindowShell, link: &str, _tx: &mut Tx) {
+    shell.take_link(link);
+}
+
+fn window_menu(shell: &mut WindowShell, command: Command, _tx: &mut Tx) {
+    shell.take_menu(command);
+}
+
+/// The Dock icon was clicked, or the application opened again. Rune brings the window forward itself; one
+/// that is on its way out stays.
+fn window_reopen(shell: &mut WindowShell, _shows_a_window: bool, _tx: &mut Tx) -> bool {
+    if let Some(screen) = &shell.screen {
+        screen.keep(shell.window);
+    }
+    false
+}
+
+/// The user closes a window.
+fn window_close_request(shell: &mut WindowShell, tx: &mut Tx) -> CloseResponse {
+    let Some(screen) = shell.screen.clone() else { return CloseResponse::Close };
+    if !closes_by_hiding(host_target(), screen.shows_another(shell.window)) {
+        return CloseResponse::Close;
+    }
+    if shell.full_screen.get() {
+        tx.set_full_screen(false);
+        screen.hide_after_full_screen(shell.window);
+    } else {
+        screen.hide(shell.window);
+    }
+    CloseResponse::Defer
+}
+
+/// A window has gone: the host lets go of what it held.
+fn window_closed(shell: &mut WindowShell, _tx: &mut Tx) {
+    if let Some(screen) = &shell.screen {
+        screen.keep(shell.window);
+        screen.windows().remove(&shell.window);
+    }
+    shell.host.close_window(shell.window);
 }
 
 fn ignore(_: &mut WindowShell, _: UiIntent) {}
@@ -80,6 +349,7 @@ fn ignore(_: &mut WindowShell, _: UiIntent) {}
 /// The view function every window runs: the frame the application projected, drawn with the
 /// window's own locale and theme.
 pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
+    shell.full_screen.set(cx.is_full_screen());
     match shell.host.present(shell.window, cx.env()) {
         Frame::Closed { locale, theme } => {
             let catalog = I18nCatalog::new(locale);
@@ -151,8 +421,15 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 /// Redraws a window when another window, a background write or a memory read changed what it
 /// shows. The automations are due whatever page is open, so every window keeps them going.
 fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
-    shell.host.poll_automation_schedule();
-    shell.host.poll_background();
+    for launch in shell.host.later_launches() {
+        shell.take_launch(launch);
+    }
+    shell.host.run_due_work();
+    shell.show_new_windows();
+    shell.refresh_menu();
+    if let Some(screen) = &shell.screen {
+        screen.hide_when_due(shell.window);
+    }
     shell.host.is_stale(shell.window)
 }
 
@@ -178,5 +455,99 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
             None => {}
         }
     }
-    shell.host.handle_key(shell.window, event, tx.focused())
+    let taken = shell.host.handle_key(shell.window, event, tx.focused());
+    shell.show_new_windows();
+    taken
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::bootstrap::{desktop_host, run_at};
+
+    /// The first window of an application of its own, and what it last asked the operating system for.
+    struct Live {
+        rt: Runtime<WindowShell>,
+        handle: AppHandle<WindowShell>,
+        reopened: Option<fn(&mut WindowShell, bool, &mut Tx) -> bool>,
+    }
+
+    impl Live {
+        /// Its data root is never written.
+        fn start(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("cp-shell-{name}"));
+            let host = desktop_host(&run_at(Some(&root)).unwrap(), None).unwrap();
+            let app = host.open_window(Surface::Models).app("Code Puppy (test)");
+            let (handle, reopened) = (app.handle(), app.on_reopen);
+            let mut rt = app.headless_runtime(WINDOW_SIZE, Env::new(false, 2.0));
+            rt.frame(0.0);
+            Self { rt, handle, reopened }
+        }
+
+        /// The user closes the window while it fills its display.
+        fn close_in_full_screen(&mut self) {
+            self.rt.state.full_screen.set(true);
+            let kept = host_target() == HostTarget::MacOs;
+            assert_eq!(self.rt.request_close() == CloseResponse::Defer, kept);
+            assert_eq!(self.asked(), None, "it leaves its full-screen space first");
+        }
+
+        /// The last thing the window asked for since this was asked.
+        fn asked(&self) -> Option<String> {
+            self.handle.shared.core.take_window().window.map(|asked| format!("{asked:?}"))
+        }
+    }
+
+    /// A way a window is brought back, by its name.
+    type Way = (&'static str, fn(&mut Live));
+
+    /// A window that is brought back while it still leaves full screen stays: the hide it was closed
+    /// with is off.
+    #[test]
+    fn a_window_reopened_while_it_leaves_full_screen_is_not_hidden_afterwards() {
+        const LINK: &str = "codepuppy://settings?section=memory";
+        let cases: [Way; 4] = [
+            ("dock", |live| {
+                let Some(reopened) = live.reopened else { return };
+                live.rt.update(|shell, tx| assert!(!reopened(shell, true, tx), "Rune still brings it forward"));
+            }),
+            ("link", |live| live.rt.update(|shell, tx| window_link(shell, LINK, tx))),
+            ("launch", |live| live.rt.update(|shell, _| shell.take_launch(LaterLaunch::default()))),
+            ("menu", |live| live.rt.update(|shell, tx| window_menu(shell, Command::SurfaceSettings, tx))),
+        ];
+        let mut left_closed = Live::start("closed");
+        left_closed.close_in_full_screen();
+        let mut reopened: Vec<(&str, Live)> = Vec::new();
+        for (how, reopen) in cases {
+            let mut live = Live::start(how);
+            live.close_in_full_screen();
+            reopen(&mut live);
+            let asked = live.asked();
+            assert!(asked.as_deref().is_none_or(|asked| asked.starts_with("Open")), "{how}: {asked:?}");
+            reopened.push((how, live));
+        }
+
+        std::thread::sleep(LEAVES_FULL_SCREEN_WITHIN + Duration::from_millis(50));
+        let tick = |live: &mut Live| {
+            live.rt.update(|shell, tx| {
+                window_poll(shell, 0.0, tx);
+            });
+            live.asked()
+        };
+        let gone: Vec<_> = reopened.iter_mut().filter_map(|(how, live)| Some((*how, tick(live)?))).collect();
+        assert_eq!(gone, [], "a window that was brought back stays");
+        let hidden = (host_target() == HostTarget::MacOs).then(|| String::from("Hide"));
+        assert_eq!(tick(&mut left_closed), hidden, "one nobody brought back is hidden");
+    }
+
+    /// #1753: the last window of macOS stays for the Dock, and only that one.
+    #[test]
+    fn only_the_last_shown_window_of_macos_closes_by_hiding() {
+        assert!(closes_by_hiding(HostTarget::MacOs, false));
+        assert!(!closes_by_hiding(HostTarget::MacOs, true), "another window is still there");
+        for target in [HostTarget::Windows, HostTarget::Linux, HostTarget::Other] {
+            assert!(!closes_by_hiding(target, false), "{target:?} has nothing to bring it back with");
+        }
+    }
 }

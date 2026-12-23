@@ -491,3 +491,149 @@ test("golden vectors: the engine end of the pipe takes, ignores and refuses the 
     rmSync(scratch, { recursive: true, force: true })
   }
 })
+
+// R2: the header alone routes and fences a control message, so one that is not whole ends the process instead of being
+// guessed at. Rust reads the same header in `ControlEnvelopeHeader::parse`.
+test("a control message whose envelope header is malformed is refused as a pipe-protocol error, never delivered or ignored", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "wire-header-"))
+  try {
+    const entry = join(scratch, "entry.mjs")
+    writeFileSync(entry, 'process.parentPort.on("message", ({ data }) => console.error(JSON.stringify(data)))\n')
+    const whole = { v: 1, generation: GENERATION, requestId: 3, kind: "note", type: "note", note: "frame" }
+    const text = (changed: Record<string, unknown>): FrameInput => ({ kind: 1, text: JSON.stringify({ ...whole, ...changed }) })
+    expect(received(entry, [text({})]), "the whole header").toBe("delivered")
+    expect(received(entry, [text({ requestId: 0 })]), "request 0 is a request id").toBe("delivered")
+    expect(received(entry, [text({ generation: 0xffffffff })]), "the last generation is another one, not a malformed one").toBe("nothing")
+    const malformed: Record<string, FrameInput> = {
+      "version missing": text({ v: undefined }),
+      "version of another protocol": text({ v: 2 }),
+      "version as text": text({ v: "1" }),
+      "generation missing": text({ generation: undefined }),
+      "generation 0": text({ generation: 0 }),
+      "generation negative": text({ generation: -1 }),
+      "generation fractional": text({ generation: 2.5 }),
+      "generation as text": text({ generation: "2" }),
+      "generation null": text({ generation: null }),
+      "generation beyond 32 bits": text({ generation: 2 ** 32 }),
+      "requestId missing": text({ requestId: undefined }),
+      "requestId negative": text({ requestId: -1 }),
+      "requestId fractional": text({ requestId: 0.5 }),
+      "requestId as text": text({ requestId: "3" }),
+      "requestId null": text({ requestId: null }),
+      "requestId beyond what JSON numbers keep apart": text({ requestId: 2 ** 53 }),
+      "kind missing": text({ kind: undefined }),
+      "kind empty": text({ kind: "" }),
+      "kind a number": text({ kind: 7 }),
+      "kind a list": text({ kind: ["note"] }),
+      "kind with a control character": text({ kind: "note\n" }),
+      "kind longer than 128": text({ kind: "k".repeat(129) }),
+      "null instead of an object": { kind: 1, text: "null" },
+      "a list instead of an object": { kind: 1, text: JSON.stringify([1, GENERATION, 3, "note"]) },
+      "an empty list": { kind: 1, text: "[]" },
+      "a number instead of an object": { kind: 1, text: "1" },
+      "text instead of an object": { kind: 1, text: '"note"' },
+      "a truth value instead of an object": { kind: 1, text: "true" },
+    }
+    const outcome = (frame: FrameInput) => {
+      try {
+        return received(entry, [frame])
+      } catch {
+        return "crashed without saying why"
+      }
+    }
+    const outcomes = Object.fromEntries(Object.entries(malformed).map(([name, frame]) => [name, outcome(frame)]))
+    expect(outcomes).toEqual(Object.fromEntries(Object.keys(malformed).map(name => [name, "refused"])))
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}, 60_000)
+
+// R2 again, on the bytes themselves: what `JSON.parse` would repair, overwrite or round away before anybody looks at it.
+// `ControlEnvelopeHeader::parse` refuses each of these on the desktop's side.
+test("a control message whose bytes or header lexemes are not strict is refused before it is parsed", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "wire-lexemes-"))
+  try {
+    const entry = join(scratch, "entry.mjs")
+    writeFileSync(entry, 'process.parentPort.on("message", ({ data }) => console.error(JSON.stringify(data)))\n')
+    const raw = (text: string): FrameInput => ({ kind: 1, text })
+    const header = (changed: Partial<Record<"v" | "generation" | "requestId" | "kind", string>>) => {
+      const whole = { v: "1", generation: String(GENERATION), requestId: "3", kind: '"note"', ...changed }
+      return raw(`{"v":${whole.v},"generation":${whole.generation},"requestId":${whole.requestId},"kind":${whole.kind},"type":"note","note":"frame"}`)
+    }
+    const twice = (member: string) => raw(`{"v":1,"generation":${GENERATION},"requestId":3,"kind":"note",${member},"type":"note","note":"frame"}`)
+    const body = Buffer.from(`{"v":1,"generation":${GENERATION},"requestId":3,"kind":"note","type":"note","note":"frame","text":"?"}`)
+    const invalid = (bytes: number[]) => {
+      const at = body.lastIndexOf("?")
+      return { kind: 1, hex: Buffer.concat([body.subarray(0, at), Buffer.from(bytes), body.subarray(at + 1)]).toString("hex") } as FrameInput
+    }
+
+    // What only looks like a second or an odd header member is the message's own.
+    const delivered: Record<string, FrameInput> = {
+      "the whole header": header({}),
+      "spaces between the tokens": raw(` {\n "v" : 1 , "generation":\t${GENERATION}, "requestId" : 3 ,"kind":"note","type":"note","note":"frame" } `),
+      "header names inside the body": raw(`{"v":1,"generation":${GENERATION},"requestId":3,"kind":"note","type":"note","note":"frame","inner":{"v":2,"v":1.5,"requestId":[1.0,{"kind":7}]},"list":["kind",{"generation":1e0}]}`),
+      "quotes, brackets and escapes inside a string": raw(`{"text":"\\"requestId\\":1.0,{[\\\\","v":1,"generation":${GENERATION},"requestId":3,"kind":"note","type":"note","note":"frame"}`),
+      "numbers of the body as they like": raw(`{"v":1,"generation":${GENERATION},"requestId":3,"kind":"note","type":"note","note":"frame","ratio":-1.5e3}`),
+      "text beyond ASCII": raw(`{"v":1,"generation":${GENERATION},"requestId":3,"kind":"note","type":"note","note":"frame","text":"你好 🐶"}`),
+    }
+    const refused: Record<string, FrameInput> = {
+      "a byte that starts nothing": invalid([0xff]),
+      "a sequence cut short": invalid([0xe4, 0xbd]),
+      "an overlong encoding": invalid([0xc0, 0xaf]),
+      "half a surrogate pair": invalid([0xed, 0xa0, 0x80]),
+      "a byte order mark": { kind: 1, hex: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]).toString("hex") },
+      "two of v": twice('"v":1'),
+      "two of generation": twice(`"generation":${GENERATION}`),
+      "two of requestId": twice('"requestId":3'),
+      "two of kind": twice('"kind":"note"'),
+      "a second requestId that corrects the first": raw(`{"v":1,"generation":${GENERATION},"requestId":"bad","requestId":1,"kind":"note","type":"note","note":"frame"}`),
+      "a second requestId spelled with an escape": twice('"request\\u0049d":3'),
+      "v as 1.0": header({ v: "1.0" }),
+      "v as 1e0": header({ v: "1e0" }),
+      "generation as 2.0": header({ generation: "2.0" }),
+      "generation as 2e0": header({ generation: "2e0" }),
+      "requestId as 1.0": header({ requestId: "1.0" }),
+      "requestId as 1e0": header({ requestId: "1e0" }),
+      "requestId as 1E+0": header({ requestId: "1E+0" }),
+      "requestId as -0": header({ requestId: "-0" }),
+      "requestId as +1": header({ requestId: "+1" }),
+      "requestId as 01": header({ requestId: "01" }),
+      "nothing after the object may follow": raw(`{"v":1,"generation":${GENERATION},"requestId":3,"kind":"note","type":"note","note":"frame"}{}`),
+      "an object that does not end": raw(`{"v":1,"generation":${GENERATION},"requestId":3,"kind":"note"`),
+      "a string that does not end": raw(`{"v":1,"generation":${GENERATION},"requestId":3,"kind":"note`),
+    }
+    const outcome = (frame: FrameInput) => {
+      try {
+        return received(entry, [frame])
+      } catch {
+        return "crashed without saying why"
+      }
+    }
+    const outcomes = (frames: Record<string, FrameInput>) => Object.fromEntries(Object.entries(frames).map(([name, frame]) => [name, outcome(frame)]))
+    const all = (frames: Record<string, FrameInput>, said: string) => Object.fromEntries(Object.keys(frames).map(name => [name, said]))
+    expect(outcomes(delivered)).toEqual(all(delivered, "delivered"))
+    expect(outcomes(refused)).toEqual(all(refused, "refused"))
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}, 60_000)
+
+test("the first control message sets the generation only with a whole header", () => {
+  const bridge = readFileSync(join(import.meta.dir, "../../../../codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs"), "utf8")
+  const secret = "sk-first-message"
+  const sent = (frame: FrameInput) => {
+    const run = spawnSync("node", ["--eval", bridge, "--", "/nowhere/entry.mjs"], { input: bytesOf(frame), timeout: 10_000 })
+    expect(run.stdout.toString("utf8") + run.stderr.toString("utf8")).not.toContain(secret)
+    return { status: run.status, said: JSON.parse(run.stdout.subarray(5, 5 + run.stdout.readUInt32BE(1)).toString("utf8")) }
+  }
+  const first = (changed: Record<string, unknown>) =>
+    sent({ kind: 1, text: JSON.stringify({ v: 1, generation: GENERATION, requestId: 1, kind: "start", type: "start", password: secret, ...changed }) })
+  const refused = { status: 1, said: { v: 1, kind: "fatal-startup-error", code: "pipe-protocol" } }
+  for (const changed of [{ generation: undefined }, { generation: "2" }, { generation: 0 }, { requestId: -1 }, { kind: 5 }])
+    expect(first(changed), JSON.stringify(changed)).toMatchObject(refused)
+  // The start message itself, in the bytes it came in.
+  const start = (header: string) => Buffer.from(`{${header},"kind":"start","type":"start","password":"sk-first-message"}`)
+  const cut = Buffer.concat([Buffer.from('{"v":1,"generation":1,"requestId":1,"kind":"start","password":"sk-first-message'), Buffer.from([0xff]), Buffer.from('"}')])
+  const starts = { duplicate: start('"v":1,"generation":1,"requestId":"bad","requestId":1'), fraction: start('"v":1,"generation":1,"requestId":1.0'), bytes: cut }
+  for (const [name, payload] of Object.entries(starts)) expect(sent({ kind: 1, hex: payload.toString("hex") }), name).toMatchObject(refused)
+}, 30_000)

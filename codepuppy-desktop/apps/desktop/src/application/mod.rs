@@ -32,7 +32,7 @@ use codepuppy_models::{
     EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot, preferred_model_ref,
 };
 use codepuppy_platform::web_surface::EpochWipeReport;
-use codepuppy_platform::{ProxyFence, PtySupervisor, SecretSource};
+use codepuppy_platform::{ProxyFence, PtySupervisor, RunningInstance, SecretSource};
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
     PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, SessionTimeline,
@@ -92,7 +92,7 @@ use self::approval_desk::{
     DecisionStores, EngineControl, EngineControlPort, PendingApproval, PresentedApproval,
 };
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
-use self::background::{HostAbort, HostApply};
+use self::background::{HostAbort, HostApply, ScheduleTicker};
 use self::cloud::CloudHost;
 use self::engine_events::EngineNews;
 use self::engine_use::StartingSend;
@@ -108,7 +108,7 @@ pub mod approval_desk;
 mod approvals;
 mod automation;
 pub mod automation_host;
-mod background;
+pub(crate) mod background;
 mod capabilities;
 mod cloud;
 mod conversation;
@@ -142,7 +142,7 @@ pub struct EpochPropagation {
     pub epoch: AccountEpoch,
     /// The epoch the models domain holds afterwards.
     pub models_epoch: AccountEpoch,
-    /// Wallet sessions of earlier epochs closed and their storage wiped.
+    /// Wallet sessions of earlier epochs closed, and their storage once the account lane has wiped it.
     pub wiped: EpochWipeReport,
     /// Egress tunnels of the previous fence that were revoked.
     pub revoked_tunnels: usize,
@@ -519,9 +519,23 @@ struct AccountScope {
     host: Option<AccountHost>,
     published_epoch: AccountEpoch,
     epoch_log: Vec<EpochPropagation>,
+    /// The epoch the stored sign-in was restored under. Any later one is of a sign-in of this run.
+    restored_epoch: Option<AccountEpoch>,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    wipe: EpochWipe,
     wallet_page: Option<Arc<dyn WalletPagePort>>,
     egress: Option<Arc<EngineEgress>>,
+}
+
+/// How far the wipe of what ended account epochs left on the disk is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EpochWipe {
+    /// Everything known of is wiped, or the account lane has it.
+    Settled,
+    /// The account lane is still to be asked.
+    Due,
+    /// Something could not be removed. The next account change and the end of the host try again.
+    Failed,
 }
 
 /// The server scope (`LifecycleScope::Server`): the engine generation and what reaches the engine.
@@ -655,6 +669,10 @@ struct HostCore {
     /// How much work the lanes were ever given; a data clear tells by it whether anything ran beside
     /// its last wipe.
     submitted: u64,
+    /// What keeps a live application going while no window draws.
+    ticker: Option<ScheduleTicker>,
+    /// This process as the one of its data root: where later launches arrive.
+    instance: Option<RunningInstance>,
     /// What the start still has to restore.
     start: StagedStart,
     diagnostics: Arc<RuntimeDiagnostics>,
@@ -833,7 +851,9 @@ impl DesktopHost {
             host: account_host,
             published_epoch: start_epoch,
             epoch_log: Vec::new(),
+            restored_epoch: None,
             web_surfaces,
+            wipe: EpochWipe::Settled,
             wallet_page,
             egress,
         };
@@ -902,6 +922,8 @@ impl DesktopHost {
             engine_reads: SerialLane::start("codepuppy-engine-reader", crate::runtime::DEFAULT_CAPACITY),
             connector_sign_ins: SerialLane::start("codepuppy-connector-sign-in", crate::runtime::DEFAULT_CAPACITY),
             submitted: 0,
+            ticker: None,
+            instance: None,
             start: StagedStart::new(order, credential_files),
             diagnostics,
             clock,

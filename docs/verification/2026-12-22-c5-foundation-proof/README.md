@@ -3,14 +3,20 @@ id: VERIFY-2026-12-22-c5-foundation-proof
 title: "C5 首个场景：设置与对话在正式装配上走通"
 kind: verification
 status: active
-summary: "在正式生产装配与真实无头 Rune 窗口上证明设置落盘重开（Path A）及经官方受管引擎受理对话、中途停止与断流只读对账不重发（Path B）。"
+summary: "在正式生产装配与真实无头 Rune 窗口上证明设置落盘重开（Path A）、经受管引擎受理对话、中途停止与断流只读对账不重发（Path B），以及记忆（含应用外的改动）、推理摘要、自动批准、用户自己的询问规则与登录用户的长期审批规则在运行中的引擎上生效（Path C）；附设置字段逐项消费表。"
 owners: [owner]
-last_reviewed: 2026-12-22
+last_reviewed: 2026-12-23
 ---
 
 # C5 首个场景：设置与对话在正式装配上走通
 
 日期 2026-12-22。基线 `alpha-code@619a3d0991`，代码与场景在分支 `foundation-proof`，到提交 `fix(desktop): 字号改为一行可步进、可输入，页面在窗口内滚动` 为止，已含 R1 审查的修复（见文末）。规格 `alpha-work@624bdac`。依据 ADR-036#generation、ADR-048#sovereignty、ADR-059#runtime、ADR-060#boundaries、ADR-062#governance、ADR-063#entry。
+
+2026-12-23 补充：分支 `native/s2c-c5-settings-consumption-proof`，基线 `alpha-code@5ecc903e40`，代码与场景到提交 `6599a343a2`。新增路径 C 和「设置字段消费表」，全部用例重跑一次。路径 A、B 两节的表是 2026-12-22 的记录，重跑结论相同。
+
+2026-12-23 三路组装后再补充：分支 `native/batch2-c3-c4-c5-foundation`，代码与场景到提交 `d3fc86359f`。路径 C 新增「启动时关闭、之后打开」与「始终允许」两个用例，全部 8 个用例在该提交上重跑。
+
+2026-12-23 第二批 R1 审查修复后再补充：分支 `native/batch2-fix-a`，代码与场景到提交 `86c1c2f9ea`。自动批准拆成「只有档位在问」与「用户自己写了询问规则」两例，新增「应用外改动记忆」一例，记忆断言改为直接看请求消息里的标记。全部 10 个用例在该提交上重跑，[`c5-evidence.json`](c5-evidence.json) 是这一次的读数。
 
 ## 命令
 
@@ -19,7 +25,7 @@ export CARGO_TARGET_DIR=<工作树以外的目录>   # bun 须在 PATH
 cargo test --manifest-path codepuppy-desktop/Cargo.toml -p codepuppy-desktop --test foundation_proof_c5 -- --nocapture
 ```
 
-macOS arm64、Bun 1.4.4。4 个用例全部通过，约 6.6 秒。场景不看任何环境变量，缺 `bun` 直接失败。文件只在 macOS 编译，因为进程、套接字的查证和断线都用 macOS 的手段。
+macOS arm64、Bun 1.4.4。10 个用例全部通过，约 19 秒（2026-12-22 时为 4 个用例、约 6.6 秒）。场景不看任何环境变量，缺 `bun` 直接失败。文件只在 macOS 编译，因为进程、套接字的查证和断线都用 macOS 的手段。
 
 ## 真实部件
 
@@ -31,7 +37,8 @@ macOS arm64、Bun 1.4.4。4 个用例全部通过，约 6.6 秒。场景不看�
 - 登录由测试的 HTTP 接缝应答。时钟是测试时钟，随机数与各类 ID 由测试的发生器给出。
 - `MasterKeyStore` 与 `BrowserOpener` 也是测试接缝：没有读写系统钥匙串，没有打开真实浏览器。
 - 工作目录由测试预先建好，并作为配置交给宿主，没有经过系统的目录选择框。
-- `Observed` 包在激活器外，原样转交并计数。它还能丢掉引擎**已经给出**的回执、推迟事件，用来造出「已受理但未确认」。
+- 权限档：原生桌面还没有选择它的页面。两个自动批准用例由 `Observed` 给每条提示写上助手 `codepuppy-ask`（「请求审批」档），与 V1 的选择器发送的相同。
+- `Observed` 包在激活器外，除此之外原样转交并计数，也记下引擎收到的每个审批答复。它还能丢掉引擎**已经给出**的回执、推迟事件，用来造出「已受理但未确认」。
 - 数据根里预先放好上次运行留下的引擎模型表和已应用平台目录。
 
 ## 路径 A：设置
@@ -69,6 +76,106 @@ macOS arm64、Bun 1.4.4。4 个用例全部通过，约 6.6 秒。场景不看�
 
 关联标识：会话 `ses_019af232b200_00000000000000c5_000000000008`，提示 `msg_019af232b200_00000000000000c5_000000000009`、`…18`、`…25`。引擎租约按 `req_…` 记录，首个为冷启动（`…10`），其后均命中已运行的实例。
 
+## 路径 C：运行中的对话跟随设置
+
+六个用例。改设置的用例有两个窗口，一个是对话，一个是设置页，设置都由按键改动并落盘；「应用外改动」与「始终允许」只用对话窗口。每个用例从头到尾是同一个引擎进程，启动 1 次，受观察接缝上的渲染线程等待 0。
+
+记忆：在模型端收到的请求消息里直接找每条测试记忆，比对出现了哪些、各几次、先后次序，不依赖引擎加的外框文字。
+
+| 回合 | 设置 | 请求里的记忆 |
+| --- | --- | --- |
+| 1 | 还没有记忆 | 无 |
+| 2 | 项目文件里 1 条已确认、1 条未确认，设置页存下「所有项目」1 条 | 项目条目，然后是「所有项目」条目。未确认的那条从未出现在任何请求里 |
+| 3 | 最多带入条数改为 1 | 只剩项目条目 |
+| 4 | 关闭「在对话中带入记忆」 | 无 |
+| 5 | 重新打开 | 项目条目。记忆本身没有丢 |
+
+启动时关闭、之后打开：引擎第一次启动之前，`U/settings.json` 里 `ui.memory.inject` 已经是 `false`，并且存有 1 条「所有项目」记忆。
+
+| 回合 | 设置 | 请求里的记忆 |
+| --- | --- | --- |
+| 1 | 关（引擎在此时启动） | 无 |
+| 2 | 在设置页打开 | 「所有项目」条目。引擎进程与启动次数不变 |
+| 3 | 再关 | 无 |
+
+应用外改动：测试直接改写 `state/memory/` 下的文件，没有刷新动作，应用只是照常轮询。引擎进程与启动次数不变。
+
+| 回合 | 之前在应用外做的改动 | 请求里的记忆 |
+| --- | --- | --- |
+| 1 | 无 | 「所有项目」条目 |
+| 2 | 删掉 `user-private.md` 的最后一条，给项目新建一个文件 | 只有项目条目 |
+| 3 | 删除项目的文件 | 无 |
+
+记忆工作线程每 0.5 秒核对一次存储中的修订号，两次改动都在约 0.44 秒后到达引擎读的文件。改完不到 0.5 秒就发送的那一条，仍可能带着旧内容。
+
+启动文档的 `memory.injectDisabled` 只表示运维变量 `CODEPUPPY_MEMORY_INJECT_DISABLE` 或 `ALPHA_MEMORY_INJECT_DISABLE` 已打开，与用户设置无关。用构建出的程序带 `--engine-smoke` 试过一次，由只记录启动文档的替身 `sidecar.js` 接收：用户设置为关而没有变量时没有这一项，`CODEPUPPY_…=1`、`ALPHA_…=yes` 时有，`CODEPUPPY_…=0` 时没有。这一次运行没有进入自动用例，变量的各种写法由 `wave1_engine_security` 覆盖。
+
+推理摘要：模型回了 `reasoning_content`。开关关着时页面没有这一行，打开后出现，再关又消失，已有的回复不变。
+
+自动批准，只有档位在问：用户没有 `config.jsonc`，「请求审批」档要求 `shell` 逐次询问，命令由引擎真实执行。
+
+| 步骤 | 观察 | 引擎收到的答复 |
+| --- | --- | --- |
+| 开关关，运行命令 | 出卡片，等满 0.5 秒仍在，按「允许一次」后执行 | 允许 |
+| 开关开，运行命令 | 不停在卡片上，命令执行，回合继续 | 允许（一次性） |
+| 开关开，写工作区外的文件 | 出卡片并一直等。按「拒绝」，文件没有写出 | 拒绝 |
+| 开关开，托管策略含本版本不认识的 `killSwitch` | 出卡片并一直等。按「拒绝」 | 拒绝 |
+| 开关再关，重复第二步的命令 | 又要询问 | 允许 |
+
+结束时规则文件不存在：自动批准没有留下任何长期规则。
+
+自动批准，用户自己写了规则：开关一直开着，档位同上。次序是拒绝、询问、自动批准，用户写明的询问不被开关越过。
+
+| `config.jsonc` | 命令 | 观察 |
+| --- | --- | --- |
+| `permission.shell."*"` 为 `ask`（引擎启动时就在） | 任一命令 | 出卡片，等满 0.5 秒仍在，按「允许一次」后执行 |
+| `permissions` 列表，只要求询问这一条命令 | 这一条 | 同上 |
+| 同上 | 另一条 | 不出卡片，直接执行 |
+| 内容不完整，读不懂 | 上一行的命令 | 又出卡片 |
+
+四次都是一次性答复，结束时规则文件不存在。
+
+始终允许：账户已登录，`shell` 逐次询问，三次运行同一条命令。
+
+| 步骤 | 观察 |
+| --- | --- |
+| 第 1 次，按「始终允许」 | 规则写进 `state/policy/capability-rules.json`，账户分区只有 `acct:<sha256(账户 id)>` 一个，等于激活器交给引擎的 `policy.account`。文件里没有原始账户 id |
+| 第 2 次 | 不出卡片，命令执行。引擎仍来问，由桌面审批台按规则代答 |
+| 把同一条规则用桌面的写入函数存到该账户的 `user-global` 分区，第 3 次 | 引擎自己认出规则，没有来问 |
+
+第 2 步与第 3 步的差别见「没有证明的」中的项目分区一条。
+
+反向验证：断开记忆的连接，第 2 回合的请求里没有记忆，用例失败；让开关恒为关，第二步的命令停在卡片上，用例失败；启动文档带上用户的开关（组装时的原样），「之后打开」的回合 2 没有记忆，用例失败；规则按原始账户 id 保存（组装时的原样），分区名比对失败；应用与各 crate 退回 `a7547fcf6d`，用户要求询问的命令不出卡片就执行了，应用外删除的记忆 60 秒后仍在引擎读的文件里，两个用例失败。随后已还原。
+
+## 设置字段消费表
+
+从 `U/settings.json`（`UserSettingsV1`）查到用它的代码。「只存」表示值能改、能存、能在重开后保留，但原生桌面没有代码按它行事。
+
+| 字段 | 使用方 | 结论 | 证据 |
+| --- | --- | --- | --- |
+| `ui.general.followup` | `application/mod.rs` 的 `followup`：回车与发送的投递方式、状态栏 | 生效 | 路径 A |
+| `ui.general.showReasoningSummaries` | `application/conversation.rs` → 对话页的行 | 生效 | 路径 C |
+| `ui.general.openFilesWith` | 无 | 只存。V1 用它选打开文件的编辑器 | 查代码 |
+| `ui.general.shellToolPartsExpanded`、`editToolPartsExpanded` | 无。对话页的工具卡没有展开状态 | 只存 | 查代码 |
+| `ui.general.autoSave`、`releaseNotes`、`showFileTree`、`showNavigation`、`showSearch`、`showStatus`、`showTerminal`、`showSessionProgressBar`、`showCustomAgents`、`mobileTitlebarPosition`、`shouldDisplayTabsToast` | 无 | 只存。V1 的 `packages/ui-mac` 除设置页、适配器和初始值外也没有读取方 | 查代码 |
+| `ui.appearance.fontSize` | `application/frame.rs` → `DesktopTheme` | 生效 | 路径 A |
+| `ui.appearance.sans`、`mono`、`terminal` | 无。`DesktopTheme::for_env` 只收字号 | 只存 | 查代码 |
+| `ui.keybinds` | `application/input.rs` → `CommandRegistry` | 生效 | `wave1_settings_memory_deeplink` |
+| `ui.permissions.autoApprove` | `application/approvals.rs` → 权限域 `evaluate` | 生效（本次接通） | 路径 C |
+| `ui.memory.inject`、`maxItems` | `composition/local.rs` 的 `MemoryContext` → `memory-context/` → 引擎每次请求现读 | 生效（本次接通） | 路径 C |
+| `ui.models.newChat` | `application/mod.rs` 的 `sync_preference` → 模型域 | 生效 | `codepuppy-models` 的 `issue_2000_*` |
+| `ui.notifications.agent`、`permissions`、`errors` | 无。原生桌面没有系统通知适配器 | 只存。V1 有 | 查代码 |
+| `ui.sounds.*`（6 个字段） | 无。原生桌面没有播放声音的适配器 | 只存。V1 有 | 查代码 |
+| `desktop.defaultServerUrl`、`wslServers`、`pinchZoomEnabled` | 无。设置域有写入方法，应用没有调用，也没有读取 | 只存 | 查代码 |
+| `updater.ready` | 无。同上，更新器还没有接入 | 只存 | 查代码 |
+| `endpoints.web` | 登录与换取令牌、钱包页、对话存档，引擎出网名单 | 生效 | 查代码 |
+| `endpoints.platform` | 模型路由（引擎启动参数）、云端工具（搜索、抓取等），引擎出网名单 | 生效 | 「凭据与路由」用例 |
+| `endpoints.cloud` | 云任务与账户状态的地址 | 生效 | 查代码 |
+| `endpoints.account` | 只进入引擎出网名单，没有请求直接发往它 | 部分生效 | 查代码 |
+| `endpoints.mcp` | 无。能解析、能显示，没有请求用它 | 只存 | 查代码 |
+
+`bindings/{models,settings}.rs` 填的页面属性都有来源，没有断开的。上面「只存」的字段要接在对话页、主题、平台适配器或更新器里，不在本次写入范围内。
+
 ## 在源头修复的共有缺陷
 
 | 缺陷 | 影响 | 修复 | 回归 |
@@ -76,6 +183,8 @@ macOS arm64、Bun 1.4.4。4 个用例全部通过，约 6.6 秒。场景不看�
 | 正式装配给引擎空的凭据表，也不给平台模型地址 | 任何模型都调不通 | `account_link.rs`、`engine.rs`、`managed_engine.rs`、`production.rs` | `production_composition_g6`：`an_engine_is_started_with_the_model_route_and_credentials_of_its_account` |
 | 数据根经符号链接到达时，引擎收到的不是真实路径 | ext 拒绝，引擎启动失败 | `managed_engine.rs` | `production_composition_g6`：`the_fence_and_the_engine_know_the_same_listening_proxy` |
 | 余额未知被当成负余额且无有效套餐 | 平台模型全部不可选 | `codepuppy-models/src/resolve.rs` | `a_platform_model_is_offered_until_the_account_is_known_to_be_unable_to_pay` |
+| 用户关掉的「带入记忆」写进启动文档，扩展在该引擎存续期间不登记钩子 | 启动时为关，之后打开也不生效 | `managed_engine.rs`、`bootstrap.rs` | `memories_that_were_switched_off_when_the_engine_started_reach_it_once_they_are_switched_on` |
+| 桌面按原始账户 id 存长期审批规则，引擎按 `acct:<sha256>` 查 | 登录用户的规则在引擎一侧不命中 | `local.rs` 的 `policy_account`，保存、查找与启动文档共用 | `what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by` |
 | 字号只列 8 个固定值 | 17 等合法值选不到 | `feature-settings` | `every_font_size_from_eight_to_seventy_two_can_be_stepped_to_and_typed` |
 
 ## R1 审查与修复
@@ -103,7 +212,16 @@ M3 与 M5 的场景断言另做过反向验证：让中断等提示返回，或�
 - 引擎从源码在 Bun 上运行，握手版本报 `local`。没有进入系统围栏（ADR-051#sandbox），也不含连接器启动器、远程技能确认和代理环境。安装包内的 `sidecar.js` 加 Node 未在此验证。
 - 渲染线程等待为 0 只指生产装配里包了 `Watched` 的接缝：HTTP、浏览器、`MasterKeyStore`、工作目录访问和引擎模型表文件。其余读写不在计数内。
 - 对外流量：端点全部指向本机，两次抽查引擎进程组的连接对端都是 `127.0.0.1`。这是抽样，不是抓包。
-- 引擎仍是仓库当前代次，不是 2.6.7。审批、附件、未信任项目、BYOK 与自定义服务商、Windows 不在本场景内。
-- `EngineHttpReady` 与 `ExtensionActivated` 两个启动里程碑没有任何写入方，启动报告总显示未发生。阶段 `L0–L3` 是真实读数，里程碑耗时不能引用。
+- 引擎仍是仓库当前代次，不是 2.6.7。附件、未信任项目、BYOK 与自定义服务商、Windows 不在本场景内。
+- 审批只走了命令、工作区外写入和托管策略三种。电脑操作、出网连接、安装、云派发、目录授权和规则文档损坏时仍由用户回答，由 `application/engine_events.rs` 的用例在进程内引擎上证明，没有经过真实引擎。
+- 原生桌面还没有权限档选择，默认助手运行命令不询问。用例里的档位由测试给出。
+- 引擎内置的改文件请求不带工作区目录，自动批准打开时仍出卡片。这一点早于本次修改，这次没有改。
+- 引擎的审批请求不带助手名。只给某个助手写的询问规则，会让所有助手的同类调用都询问。
+- 项目自己的配置文件（例如项目里的 `opencode.json`）写的命令询问规则，请求里没有出处，桌面看不出是用户写的，自动批准会代答。
+- 原生桌面没有托管审批策略的来源与格式。V1 写的内置助手、技能、命令策略逐键逐类型核对，对不上就算读不懂，每个调用都等用户；对得上的由引擎自己执行，不算审批上限，其中给助手的权限规则并入用户的规则。本场景只走了含未知键的一种，其余写法由 `application/engine_events.rs` 的用例覆盖。
+- 设置文件读不出来时，记忆的改动暂不送达。应用外改了记忆，已打开的记忆页要重新打开才显示新内容。
+- 项目级的「始终允许」只有桌面认得，引擎认不出。桌面用自己的项目 id（`prj_<路径摘要>`）作工作区键，扩展按引擎的项目 id 查，不在 Git 仓库里的目录查 `user-global`。实测把规则移到引擎的键下，引擎就不再询问。对话里没有影响，桌面会代答；没有桌面代答的运行得不到这条规则。两边的范围不同：桌面是单个文件夹；引擎是同一仓库的所有克隆，不在 Git 仓库里时则是该账户在所有地方。采用哪一个尚未决定。
+- 以前写在原始账户 id 下的规则没有迁移，登录用户会再被询问一次。
+- `EngineHttpReady` 与 `ExtensionActivated` 由 `composition/engine.rs` 的 `note_readiness` 写入，都是宿主看到的时刻：前者是引擎第一次应答带口令的请求，后者是 sidecar 报告就绪的时刻，不含随后订阅事件流的时间，也不是扩展内部激活的时刻，没有装扩展时为空。证据在 `wave1_engine_security` 与 `production_composition_g6`。本场景的 `Observed` 不转交这些时刻，所以这里的里程碑耗时不能引用。
 - 原生桌面还不会读取账户余额，也不会自己写入已应用平台目录，本场景里的目录是预置的。
-- 受管引擎向宿主提出的扩展、云端、固定文件等请求一律得到「不提供」。
+- 本场景的 `Observed` 不把宿主的应答交给激活器，所以引擎提出的扩展、云端等请求在这里都得到「不提供」。应用里由 `SidecarAnswers` 应答，证据不在本场景。

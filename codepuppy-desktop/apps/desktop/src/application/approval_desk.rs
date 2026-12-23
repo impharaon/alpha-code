@@ -9,6 +9,10 @@
 //! egress proxies until the user allows their destination, and remembers the sites that are allowed
 //! for good. [`ComputerUse`] holds what the user allowed the computer-use driver, in memory only.
 //!
+//! A user who has permissions approved automatically is not asked about the calls the permissions
+//! domain lets through then. That answers the one call and is never remembered. What opens a folder,
+//! the computer, a connection or the cloud, or installs code, is the user's own answer either way.
+//!
 //! The engine-control need belongs to the session domain and the approval-reply need to the
 //! permissions domain; both are re-exported here for their callers.
 
@@ -57,7 +61,7 @@ pub use codepuppy_permissions::{ApprovalReplyPort, can_remember};
 pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 
 use crate::composition::egress::{EgressListener, KnownDestinations, NotListening};
-use crate::composition::local::{is_remembered, partition_of, persist_rules};
+use crate::composition::local::{is_remembered, partition_of, passes_unasked, persist_rules};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -82,6 +86,15 @@ pub struct ApprovalOrigin {
     pub directory: CanonicalDirectory,
 }
 
+/// What the engine said it asks for, in the terms the permission rules of the user are written in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineRequest {
+    pub action: String,
+    pub resources: Vec<String>,
+    /// It asks because a rule says so.
+    pub by_rule: bool,
+}
+
 /// One approval request the engine asked for, with the facts the card shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingApproval {
@@ -95,8 +108,12 @@ pub struct PendingApproval {
     /// The workspace the request came from; `None` when nothing names a single one.
     pub origin: Option<ApprovalOrigin>,
     pub asker: ApprovalAsker,
+    /// `None` when the engine did not ask, or not in these terms.
+    pub engine: Option<EngineRequest>,
     /// The user allowed this very call for good, in the project it came from.
     pub remembered: bool,
+    /// The call runs without a card while the user has permissions approved automatically.
+    pub passes_unasked: bool,
 }
 
 impl PendingApproval {
@@ -144,6 +161,9 @@ pub enum ApprovalChoice {
     UnderSession,
     /// Not an answer of its own either: the user allowed this very call for good before.
     UnderRule,
+    /// Nor this: the user has permissions approved automatically. It answers this one call and is
+    /// never remembered.
+    UnderAutoApproval,
     Deny,
 }
 
@@ -271,6 +291,8 @@ pub enum ApprovalError {
     Unknown,
     #[error("a decision id could not be minted")]
     NoDecisionId,
+    #[error("this call is the user's to answer")]
+    AsksTheUser,
     #[error(transparent)]
     Permissions(#[from] PermissionsError),
     #[error(transparent)]
@@ -362,7 +384,9 @@ impl ApprovalDesk {
             fence,
             origin: None,
             asker: ApprovalAsker::Engine,
+            engine: None,
             remembered: false,
+            passes_unasked: false,
         });
         Ok(())
     }
@@ -412,7 +436,9 @@ impl ApprovalDesk {
                     fence: fence.clone(),
                     origin: None,
                     asker: ApprovalAsker::Egress,
+                    engine: None,
                     remembered: false,
+                    passes_unasked: false,
                 });
             }
         }
@@ -420,14 +446,20 @@ impl ApprovalDesk {
     }
 
     /// A request the user answered before, and how: computer use in a chat it was allowed for the
-    /// session in, or a call that was allowed for good. It is answered without asking again.
-    pub fn answered_before(&self, clock: &dyn ClockPort) -> Option<(PresentedApproval, ApprovalChoice)> {
+    /// session in, a call that was allowed for good, or any the policy lets through while the user has
+    /// permissions approved automatically (`auto_approve`). It is answered without asking again.
+    pub fn answered_before(
+        &self,
+        auto_approve: bool,
+        clock: &dyn ClockPort,
+    ) -> Option<(PresentedApproval, ApprovalChoice)> {
         self.pending.iter().find_map(|pending| {
             let choice = match pending.facts.action {
                 _ if pending.remembered => ApprovalChoice::UnderRule,
                 ApprovalAction::ComputerUse { .. } if self.computer_use.session_allowed(&pending.session, clock) => {
                     ApprovalChoice::UnderSession
                 }
+                _ if auto_approve && pending.passes_unasked => ApprovalChoice::UnderAutoApproval,
                 _ => return None,
             };
             Some((pending.presented(), choice))
@@ -446,6 +478,13 @@ impl ApprovalDesk {
         }
     }
 
+    /// Records what the engine said of the pending `request`.
+    pub fn bind_engine_request(&mut self, request: &ApprovalRequestId, said: EngineRequest) {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
+            pending.engine = Some(said);
+        }
+    }
+
     /// Looks up whether `account` allowed the pending `request` for good in the project it came from.
     /// Reads the disk.
     pub fn look_up_rule(
@@ -460,6 +499,20 @@ impl ApprovalDesk {
         let scope = ApprovalScope::Project { project_id: origin.project.clone(), workspace_key };
         pending.remembered =
             partition_of(&scope, account).is_some_and(|partition| is_remembered(policy, &partition, &pending.facts));
+    }
+
+    /// Looks up whether the pending `request` runs without a card while permissions are approved
+    /// automatically. Reads the disk.
+    pub fn look_up_policy(
+        &mut self,
+        request: &ApprovalRequestId,
+        account: Option<&AccountId>,
+        policy: &PolicyJsonStores,
+        protected: &ProtectedRoots,
+    ) {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
+            pending.passes_unasked = passes_without_card(pending, account, policy, protected);
+        }
     }
 
     fn mint_decision(ids: &dyn IdMintPort) -> Result<DecisionId, ApprovalError> {
@@ -499,6 +552,16 @@ impl ApprovalDesk {
         if &target.fence != self.service.fence() {
             return Err(PermissionsError::StaleFence.into());
         }
+        if choice == ApprovalChoice::UnderAutoApproval {
+            // One try, under the policy as it is now. Whatever keeps it from being answered, the card is
+            // there again and the user answers it.
+            let passes = pending.passes_unasked
+                && passes_without_card(&pending, context.account.as_ref(), stores.policy, stores.protected);
+            self.leave_to_the_user(&pending.request);
+            if !passes {
+                return Err(ApprovalError::AsksTheUser);
+            }
+        }
         let fence = target.fence.clone();
         let unresolved = self.journal().unresolved(&pending.request, &fence).cloned();
         let ports = DeskPorts {
@@ -531,7 +594,8 @@ impl ApprovalDesk {
             | ApprovalChoice::AlwaysEverywhere
             | ApprovalChoice::Session
             | ApprovalChoice::UnderSession
-            | ApprovalChoice::UnderRule => {
+            | ApprovalChoice::UnderRule
+            | ApprovalChoice::UnderAutoApproval => {
                 if choice == ApprovalChoice::UnderSession && !self.computer_use.session_allowed(&pending.session, clock)
                 {
                     return Err(ComputerUseError::NoGrant.into());
@@ -592,6 +656,13 @@ impl ApprovalDesk {
         Ok(receipt)
     }
 
+    /// `request` waits for the user from now on, however permissions are approved.
+    pub fn leave_to_the_user(&mut self, request: &ApprovalRequestId) {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
+            pending.passes_unasked = false;
+        }
+    }
+
     /// The account, engine generation or workspace changed: nothing shown before can be decided, and
     /// no unresolved decision of the earlier identity is replayed.
     pub fn fence_advanced(&mut self, fence: EpochFence, clock: &dyn ClockPort) {
@@ -602,6 +673,55 @@ impl ApprovalDesk {
         self.journal().fence_advanced(&fence);
         self.pending.clear();
     }
+}
+
+/// The tool that hands a task to the cloud. Letting it through is the user's consent for the project
+/// (ADR-021#data).
+pub(super) const CLOUD_DISPATCH: &str = "plugin:codepuppy-cloud:cloud_dispatch";
+
+/// Whether the call of `pending` needs no card once permissions are approved automatically: it asks
+/// for nothing that is the user's own to give, and the permissions domain lets it through. A request
+/// the engine said nothing about is the user's.
+fn passes_without_card(
+    pending: &PendingApproval,
+    account: Option<&AccountId>,
+    policy: &PolicyJsonStores,
+    protected: &ProtectedRoots,
+) -> bool {
+    let facts = &pending.facts;
+    let ordinary = match facts.action {
+        ApprovalAction::ComputerUse { .. }
+        | ApprovalAction::NetworkTunnel { .. }
+        | ApprovalAction::PackageInstall
+        | ApprovalAction::HostCode { .. } => false,
+        ApprovalAction::Write => writes_in_workspace(facts, protected),
+        ApprovalAction::Read
+        | ApprovalAction::Shell { .. }
+        | ApprovalAction::Outbound { .. }
+        | ApprovalAction::Tool => true,
+    };
+    let own = pending.asker == ApprovalAsker::Engine
+        && facts.target_identity.is_none()
+        && facts.canonical_tool_id.as_str() != CLOUD_DISPATCH;
+    let Some(asked) = pending.engine.as_ref().filter(|_| ordinary && own) else { return false };
+    let project = pending.origin.as_ref().and_then(|origin| {
+        let workspace_key = origin.workspace.as_str().to_owned();
+        partition_of(&ApprovalScope::Project { project_id: origin.project.clone(), workspace_key }, account)
+    });
+    let user = partition_of(&ApprovalScope::User, account);
+    passes_unasked(policy, project.as_ref(), user.as_ref(), facts, asked)
+}
+
+/// Whether everything the call writes lies in the workspace it runs in. A path that leads out of it, or
+/// into what no answer opens, does not.
+fn writes_in_workspace(facts: &ApprovalFacts, protected: &ProtectedRoots) -> bool {
+    let Some(workspace) = &facts.workspace_directory else { return false };
+    facts.normalized_resources.iter().all(|resource| {
+        let leads_out = resource.starts_with('~') || resource.split(['/', '\\']).any(|segment| segment == "..");
+        let path = Path::new(workspace.as_str()).join(resource);
+        let standing = protected.standing(&path.to_string_lossy(), std::slice::from_ref(workspace));
+        !leads_out && standing == WriteStanding::Writable
+    })
 }
 
 /// The permissions ports of one decision.
@@ -1675,13 +1795,13 @@ mod tests {
         assert_eq!(answer(&mut desk, &card, ApprovalChoice::Session).unwrap().unwrap().scope, ApprovalScope::Session);
         assert_eq!((driver.authorize(&own, &clock), driver.authorize(&own, &clock)), (Ok(()), Ok(())));
         let next = ask(&mut desk, "per_next");
-        assert_eq!(desk.answered_before(&clock), Some((next.clone(), ApprovalChoice::UnderSession)));
+        assert_eq!(desk.answered_before(false, &clock), Some((next.clone(), ApprovalChoice::UnderSession)));
         answer(&mut desk, &next, ApprovalChoice::UnderSession).unwrap();
 
         // Stopped: the next call is refused, and so is an answer on its way in the user's name.
         let next = ask(&mut desk, "per_after");
         assert_eq!(driver.stop(), 1, "answering under the session gave nothing of its own");
-        assert_eq!((driver.authorize(&own, &clock), desk.answered_before(&clock)), (NO_GRANT, None));
+        assert_eq!((driver.authorize(&own, &clock), desk.answered_before(false, &clock)), (NO_GRANT, None));
         let sent = lock(&replies.sent).len();
         assert_eq!(answer(&mut desk, &next, ApprovalChoice::UnderSession), Err(ComputerUseError::NoGrant.into()));
         assert_eq!((lock(&replies.sent).len(), desk.pending().len()), (sent, 1), "the user is asked");

@@ -1405,7 +1405,7 @@ pub struct UnattendedSession {
     pub prompt_id: String,
 }
 
-/// The full unattended list main pushes; only the ack of this exact `(seq, nonce)` counts.
+/// The full unattended list main pushes; only an ack of this exact `(seq, nonce)` counts for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnattendedLive {
     pub seq: u64,
@@ -1441,19 +1441,23 @@ struct UnattendedAckBody {
 pub enum UnattendedAckError {
     #[error("no unattended list has been published")]
     NothingPublished,
-    #[error("the ack is for sequence {acked}, the current list is {current}")]
-    Stale { acked: u64, current: u64 },
-    #[error("the ack nonce does not match the current list")]
+    #[error("the ack is for list {acked}, but the newest that was published is {newest}")]
+    Unknown { acked: u64, newest: u64 },
+    #[error("the ack nonce does not match the list it names")]
     NonceMismatch,
-    #[error("the current list was already acknowledged")]
-    Duplicate,
+    #[error("nobody waits for an ack of list {acked}")]
+    Settled { acked: u64 },
 }
 
-/// Correlates the unattended list main publishes with the ack ext returns.
+/// Correlates the unattended lists main publishes with the acks ext returns. Each list waits for its
+/// own ack, whatever was published after it (`codepuppy-unattended.ts`): ext answers them in turn, so
+/// the ack of one may arrive once the next is on its way.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnattendedLedger {
-    seq: u64,
-    current: Option<(u64, String, bool)>,
+    /// The newest list that was published; lists count from 1.
+    newest: u64,
+    /// The nonce of every list that still waits for its ack.
+    pending: BTreeMap<u64, String>,
 }
 
 impl UnattendedLedger {
@@ -1467,29 +1471,40 @@ impl UnattendedLedger {
         if nonce.is_empty() {
             return Err(WireError::InvalidField("unattended nonce"));
         }
-        let seq = self.seq.saturating_add(1);
+        let seq = self.newest.saturating_add(1);
         let body = UnattendedLiveBody { message_type: kind::UNATTENDED_LIVE, seq, nonce: &nonce, sessions: &sessions };
         let frame = mux.notify(kind::UNATTENDED_LIVE, &body)?;
-        self.seq = seq;
-        self.current = Some((seq, nonce.clone(), false));
+        self.newest = seq;
+        self.pending.insert(seq, nonce.clone());
         Ok((UnattendedLive { seq, nonce, sessions }, frame))
     }
 
+    /// Settles the list `ack` names.
     pub fn accept_ack(&mut self, ack: &UnattendedAck) -> Result<(), UnattendedAckError> {
-        let Some((seq, nonce, acked)) = self.current.as_mut() else {
+        if self.newest == 0 {
             return Err(UnattendedAckError::NothingPublished);
-        };
-        if ack.seq != *seq {
-            return Err(UnattendedAckError::Stale { acked: ack.seq, current: *seq });
         }
-        if ack.nonce != *nonce {
-            return Err(UnattendedAckError::NonceMismatch);
+        if ack.seq > self.newest {
+            return Err(UnattendedAckError::Unknown { acked: ack.seq, newest: self.newest });
         }
-        if *acked {
-            return Err(UnattendedAckError::Duplicate);
+        match self.pending.get(&ack.seq) {
+            None => Err(UnattendedAckError::Settled { acked: ack.seq }),
+            Some(nonce) if *nonce != ack.nonce => Err(UnattendedAckError::NonceMismatch),
+            Some(_) => {
+                self.pending.remove(&ack.seq);
+                Ok(())
+            }
         }
-        *acked = true;
-        Ok(())
+    }
+
+    /// Whether list `seq` still waits for its ack.
+    pub fn is_pending(&self, seq: u64) -> bool {
+        self.pending.contains_key(&seq)
+    }
+
+    /// Nobody waits for the ack of list `seq` any more.
+    pub fn forget(&mut self, seq: u64) {
+        self.pending.remove(&seq);
     }
 }
 

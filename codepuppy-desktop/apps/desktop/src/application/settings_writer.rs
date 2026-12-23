@@ -28,6 +28,7 @@ use codepuppy_storage::CapabilityConfigFileStore;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
 use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view};
+use crate::composition::local::MemoryContext;
 use crate::runtime::{DrainOutcome, LaneOutcome, SerialLane};
 
 /// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
@@ -56,6 +57,8 @@ struct WriterState {
     service: Arc<DesktopSettings>,
     /// window → (the base revision its last commit was queued against, what that commit produced).
     chain: BTreeMap<WindowId, (Option<RevisionToken>, SettingsAuthority)>,
+    /// What running engines read of the memory; `None` until the composition connects it.
+    context: Option<Arc<MemoryContext>>,
 }
 
 impl WriteDone {
@@ -79,7 +82,17 @@ impl WriterState {
         if let Some(produced) = produced {
             self.chain.insert(job.window, (named, produced));
         }
-        effect
+        // Whether and how much memory goes along holds for engines that run already. A choice they do
+        // not hear of did not take effect, and making it again tries again.
+        let carries = matches!(
+            job.action,
+            SettingsAction::SetMemoryInject(_) | SettingsAction::SetMemoryMaxItems(_) | SettingsAction::Repair
+        );
+        let context = self.context.as_ref().filter(|_| carries && matches!(effect, SettingsEffect::Committed { .. }));
+        match context.map(|context| context.refresh()) {
+            Some(Err(_)) => SettingsEffect::Refused(SettingsWriteError::WriteFailed),
+            _ => effect,
+        }
     }
 }
 
@@ -177,11 +190,16 @@ impl SettingsWriter {
     pub fn start(service: Arc<DesktopSettings>) -> SettingsWriter {
         SettingsWriter {
             lane: SerialLane::start("codepuppy-settings-writer", QUEUE_CAPACITY),
-            state: Arc::new(Mutex::new(WriterState { service, chain: BTreeMap::new() })),
+            state: Arc::new(Mutex::new(WriterState { service, chain: BTreeMap::new(), context: None })),
             local: Vec::new(),
             seq: 0,
             capability: CapabilityDesk::default(),
         }
+    }
+
+    /// Brings `context` up to date with every memory setting this writer saves from now on.
+    pub fn connect_memory(&self, context: Arc<MemoryContext>) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).context = Some(context);
     }
 
     /// The number of an edit another writer commits, so its refusal keeps its place among the others.

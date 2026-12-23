@@ -32,6 +32,8 @@ pub enum CommandRoute {
     SignOut,
     /// Collapse the approval bar of the window, or show what it collapsed again. Answers nothing.
     CollapseApproval,
+    /// Open another window of the same host, in the language and theme of the one that asked.
+    NewWindow,
 }
 
 /// The route of `command`.
@@ -66,6 +68,7 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::WorkspaceChoose => CommandRoute::Workspace(WorkspaceAction::ChooseDirectory),
         Command::CustomizationRefresh => CommandRoute::Customization(CustomizationAction::RefreshCatalog),
         Command::ApprovalDismiss => CommandRoute::CollapseApproval,
+        Command::WindowNew => CommandRoute::NewWindow,
     }
 }
 

@@ -19,6 +19,7 @@ use codepuppy_storage::{WriteHardening, engine_config_path, read_raw, writable_p
 use serde_json::{Map, Value};
 
 use crate::jsonc::{JsoncError, KeyPath, key_lines, parse_jsonc, strip_jsonc};
+use crate::permission_rules::{PermissionRule, PermissionRules};
 
 /// Retired top-level spellings and their replacements.
 const LEGACY_TOP_LEVEL: [(&str, &str); 2] = [("agent", "agents"), ("command", "commands")];
@@ -167,6 +168,20 @@ fn strip_legacy(
     (config, diagnostics)
 }
 
+/// Writes the permission rules of `source`, the text of `user`, as the one list the engine makes of them:
+/// the order they are written in is part of what they say, and a [`Map`] does not keep it. Rules that
+/// cannot be read stay as they are, for the engine to judge.
+fn list_permission_rules(user: &mut Map<String, Value>, source: &[u8]) {
+    if !["tools", "permission"].iter().any(|section| user.contains_key(*section)) {
+        return;
+    }
+    let Ok(rules) = PermissionRules::of_config(source) else { return };
+    user.remove("tools");
+    user.remove("permission");
+    let rules = rules.everywhere().iter().map(PermissionRule::to_json).collect();
+    user.insert("permissions".to_owned(), Value::Array(rules));
+}
+
 fn normalize_lexically(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -312,6 +327,7 @@ fn project_locked(
     };
     let lines = strip_jsonc(&source).map(|stripped| key_lines(&stripped, &["mcp"])).unwrap_or_default();
     let (mut user, diagnostics) = strip_legacy(parsed, &lines);
+    list_permission_rules(&mut user, &source);
     if let Some(base) = store.user_config_dir() {
         user.values_mut().for_each(|value| rebase_value(value, base));
     }

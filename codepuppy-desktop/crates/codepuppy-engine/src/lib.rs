@@ -5,11 +5,13 @@
 pub mod catalog;
 pub mod client;
 pub mod connection;
+pub mod instructions;
 pub mod jsonc;
 pub mod managed;
 pub mod model_stream;
 pub mod multiplexer;
 pub mod perception;
+pub mod permission_rules;
 pub mod ports;
 pub mod projection;
 pub mod registration;
@@ -30,10 +32,11 @@ pub use connection::{
     DirectoryTranslator, DisconnectReport, EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError,
     EngineTraffic, OpenError, SignInState, StopAuthority,
 };
+pub use instructions::{SessionCapabilities, plan_instructions};
 pub use managed::{
     EngineLost, EngineStreamChannel, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,
-    ManagedNodeRuntime, PendingReply, SidecarCall, SidecarHost, SidecarReply, StartError, StartFailure, StartedEngine,
-    StopReport, StreamEnded,
+    ManagedNodeRuntime, PendingReply, PublishedUnattended, SidecarCall, SidecarHost, SidecarReply, StartError,
+    StartFailure, StartedEngine, StopReport, StreamEnded, UnattendedDelivery,
 };
 pub use model_stream::{
     LocalModelStream, ModelCallSpec, ModelRoute, ModelStreamError, PreparedCall, RouteCredential, RouteCredentials,
@@ -47,6 +50,7 @@ pub use perception::{
     PerceptionBudgets, PerceptionError, PerceptionFiles, PerceptionInputs, PerceptionPlan, ReloadDecision,
     plan_perception,
 };
+pub use permission_rules::{PermissionRule, PermissionRules, PermissionRulesError};
 pub use ports::LiveEngineRegistrationSource;
 pub use projection::{
     ConfigDiagnostic, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause, LastGoodState,
@@ -59,7 +63,7 @@ pub use sidecar_wire::{
     send_reply,
 };
 pub use sse::{
-    ApprovalSource, EngineApproval, EngineEventStream, EngineLiveNotification, EngineSubscription, OversizedEvent,
-    SseFrame, SseParser, SubscriptionEnd,
+    ApprovalSource, AskedBy, EngineApproval, EngineEventStream, EngineLiveNotification, EngineSubscription,
+    OversizedEvent, SseFrame, SseParser, SubscriptionEnd,
 };
 pub use storage::{EngineStorageSet, prepare_engine_directory, resolve_engine_storage};

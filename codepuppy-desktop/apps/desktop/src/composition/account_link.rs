@@ -10,7 +10,7 @@ use codepuppy_account::{
     PlatformPurposeScope, ProcessEndpointOverrides, RouteSelection, TokenPurpose,
 };
 use codepuppy_cloud::CloudRoute;
-use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_models::byok_adapter;
@@ -56,6 +56,12 @@ impl AccountLink {
         let account = self.0.get()?;
         let manual = account.manual_endpoints();
         account.service.resolve_endpoints(&account.process, &manual).ok()
+    }
+
+    /// Who is signed in while `epoch` is the current one's; `None` when nobody is.
+    pub fn account_id(&self, epoch: AccountEpoch) -> Option<AccountId> {
+        let current = self.0.get()?.service.snapshot();
+        current.account.filter(|_| current.epoch == epoch)
     }
 
     /// What an engine started for the account of `epoch` calls models with; `None` once another

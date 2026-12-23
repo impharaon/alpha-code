@@ -27,6 +27,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{
@@ -37,7 +38,7 @@ use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCl
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration,
-    EnginePurpose, InstallScope, PreviewResourceRef, SessionId, ToolOrigin, WindowId,
+    EnginePurpose, InstallScope, McpAppViewId, PreviewResourceRef, SessionId, ToolOrigin, WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
@@ -56,9 +57,9 @@ use codepuppy_desktop::composition::{CompositionError, DenyPreviews};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics};
 use codepuppy_desktop::{
-    AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError, HostSeams, LinkOutcome,
-    ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile, compose_with_sealer,
-    production_host,
+    AccountEpochSink, AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError,
+    HostSeams, LinkOutcome, ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile,
+    compose_with_sealer, production_host,
 };
 use codepuppy_engine::sidecar_wire::{CloudCallContext, CloudCallRequest, CloudCallTool, JsonDocument};
 use codepuppy_engine::{
@@ -69,8 +70,13 @@ use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
+use codepuppy_platform::web_surface::{
+    BackendOperation, EpochWipeReport, McpAppBinding, OffscreenCaptureSpec, SurfaceSpec, WalletOwner,
+    preview_document_url,
+};
 use codepuppy_platform::{
-    EgressProxyHost, EgressTarget, HostTarget, ProxyFence, PtySessionSpec, PtySize, directory_identity, host_target,
+    EgressProxyHost, EgressTarget, HostTarget, ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend,
+    PreviewDocumentSource, ProxyFence, PtySessionSpec, PtySize, WebSurfaceError, directory_identity, host_target,
 };
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
@@ -92,6 +98,9 @@ use support::*;
 
 const WIRING: &str = include_str!("../../../scripts/native-architecture/baseline/capability-wiring.json");
 const SUBJECT: &str = "acct_g6";
+
+/// The carrier Production wires.
+type ProductionCarrier = ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>;
 
 // ── one capability, used the way it is used ─────────────────────────────────────────────────
 
@@ -509,22 +518,36 @@ fn a_defective_composition_is_named_by_the_capability_it_cannot_serve() {
 
 // ── the composition refuses a defective set itself ──────────────────────────────────────────
 
+/// What Production wires at `root`, before a host is built over it.
+fn production_ports_of(root: &TempRoot, outside: &Outside) -> ProductionPorts {
+    let sealer = Arc::new(codepuppy_platform::PlatformCredentialSealer::new(
+        outside.keys.clone(),
+        codepuppy_platform::KeyStoreLabel::new("g6", "dev").unwrap(),
+        Arc::new(fixtures::CountingSecrets::default()),
+    ));
+    let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
+    let composition = compose_with_sealer(&root.layout(), &roots, sealer.clone()).unwrap();
+    let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
+    let diagnostics = Arc::new(RuntimeDiagnostics::default());
+    production_ports(&composition, BuildChannel::Dev, sealer, outside.seams(), diagnostics)
+}
+
+fn app_binding() -> McpAppBinding {
+    McpAppBinding {
+        view: McpAppViewId::new("view-1").unwrap(),
+        origin_id: "a1".to_owned(),
+        proxy_port: 47011,
+        proxy_token: Redacted::new("0123456789abcdef".repeat(4)),
+        connect_origins: vec!["https://api.example.com".to_owned()],
+        resource_origins: Vec::new(),
+    }
+}
+
 #[test]
 fn production_refuses_a_port_without_its_adapter_by_capability() {
     let root = TempRoot::new("g6-verify", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    let ports = || -> ProductionPorts {
-        let sealer = Arc::new(codepuppy_platform::PlatformCredentialSealer::new(
-            outside.keys.clone(),
-            codepuppy_platform::KeyStoreLabel::new("g6", "dev").unwrap(),
-            Arc::new(fixtures::CountingSecrets::default()),
-        ));
-        let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
-        let composition = compose_with_sealer(&root.layout(), &roots, sealer.clone()).unwrap();
-        let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
-        let diagnostics = Arc::new(RuntimeDiagnostics::default());
-        production_ports(&composition, BuildChannel::Dev, sealer, outside.seams(), diagnostics)
-    };
+    let ports = || production_ports_of(&root, &outside);
     assert!(HostEnvironment::production(ports()).is_ok());
 
     let missing: [(&str, &str, Defect); 11] = [
@@ -577,6 +600,222 @@ fn production_refuses_a_port_without_its_adapter_by_capability() {
     let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
     let refused = codepuppy_desktop::compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams);
     assert!(matches!(refused.err(), Some(CompositionError::MissingProvider { .. })));
+}
+
+/// `web.surface`: every profile opens on the backend Production wires, whose type is fixed, and is
+/// answered from what is registered with it. Only the wallet has storage, below this data root.
+#[test]
+fn every_web_surface_profile_opens_on_the_production_carrier() {
+    struct Report;
+    impl PreviewDocumentSource for Report {
+        fn document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
+            (*digest == Sha256Digest::hash_bytes(REPORT)).then(|| Arc::from(REPORT))
+        }
+    }
+    const REPORT: &[u8] = b"<!doctype html><p>report";
+    let root = TempRoot::new("g6-web", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let carrier = production_ports_of(&root, &outside).web_surfaces;
+    assert!(!root.path.exists(), "wiring it creates nothing");
+    carrier.backend().serve_documents(Arc::new(Report));
+
+    let capture =
+        OffscreenCaptureSpec { css_width: 800, css_height: 600, device_scale_factor_percent: 200, timeout_ms: 5_000 };
+    let report = preview_document_url(&Sha256Digest::hash_bytes(REPORT));
+    let web = HostEnvironment::registry().unwrap().entry(EnvironmentTier::Prod).unwrap().direct.web.as_str().to_owned();
+    let surfaces = [
+        (SurfaceSpec::McpAppSandbox(app_binding()), "codepuppy-mcp-app://shell-a1/".to_owned()),
+        (SurfaceSpec::HtmlPreviewSandbox, report.clone()),
+        (SurfaceSpec::OffscreenHtmlCapture(capture), report),
+        (SurfaceSpec::WalletSession, web),
+    ];
+    let stored = |root: &TempRoot| wallet_storages(root).len() == 1;
+    for (spec, url) in &surfaces {
+        let profile = spec.profile();
+        assert!(!root.path.exists(), "{profile:?} is the first to write");
+        let handle = carrier.open_surface(spec, AccountEpoch::new(1)).unwrap_or_else(|error| {
+            panic!("web.surface: {profile:?}: {error}");
+        });
+        assert_eq!(carrier.navigate(handle, url), Ok(()), "web.surface: {profile:?}");
+        assert_eq!(
+            carrier.navigate(handle, "https://evil.example.com/"),
+            Err(WebSurfaceError::NavigationRefused(profile))
+        );
+        let shown = carrier.backend().surface(handle).unwrap();
+        assert_eq!(shown.storage.is_some(), stored(&root), "{profile:?}");
+        assert_eq!(shown.slot.is_none(), profile == WebSurfaceProfile::OffscreenHtmlCapture);
+        let frame = shown.capture.map(|frame| (frame.pixel_width, frame.pixel_height));
+        assert_eq!(frame, shown.slot.is_none().then_some((1600, 1200)));
+    }
+    assert!(stored(&root), "the wallet session has its storage");
+}
+
+/// The directories below `Partitions/` of `root`.
+fn wallet_storages(root: &TempRoot) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(root.path.join("Partitions")).into_iter().flatten();
+    entries.map(|entry| entry.unwrap().path()).collect()
+}
+
+/// Opens the wallet of the account that is signed in; the directory its session is kept in.
+fn open_wallet_view(host: &DesktopHost, carrier: &ProductionCarrier) -> PathBuf {
+    let epoch = host.account_service().unwrap().snapshot().epoch;
+    let wallet = carrier.open_surface(&SurfaceSpec::WalletSession, epoch).unwrap();
+    carrier.backend().surface(wallet).unwrap().storage.unwrap()
+}
+
+/// What the wallet's web view leaves in `storage` while its account is signed in to it.
+fn sign_wallet_in(storage: &Path) -> PathBuf {
+    std::fs::create_dir(storage.join("Cookies")).unwrap();
+    let session = storage.join("Cookies/session");
+    std::fs::write(&session, "the session of an account").unwrap();
+    session
+}
+
+/// A Production host of `root` with a window and everything the start restores.
+fn restored_host(
+    root: &TempRoot,
+    outside: &Outside,
+) -> (DesktopHost, Arc<ProductionCarrier>, WindowId, Runtime<WindowShell>) {
+    let ports = production_ports_of(root, outside);
+    let carrier = Arc::clone(&ports.web_surfaces);
+    // The sealer keeps a sign-in for the next run.
+    let composition = fixtures::sealed_composition(root);
+    let host = composition.desktop_host(outside.config(), HostEnvironment::production(ports).unwrap());
+    let (window, rt) = open_drawn(&host, Surface::Account);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    (host, carrier, window, rt)
+}
+
+/// AC-08, RT-13, R5: signing out ends the wallet session in the frame that says so without using the
+/// disk there. The account lane removes the session's directory afterwards.
+#[test]
+fn signing_out_uses_no_disk_on_the_ui_thread_and_the_wallet_session_is_removed_behind_it() {
+    let root = TempRoot::new("g6-wallet", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, carrier, window, _rt) = restored_host(&root, &outside);
+    sign_in(&host, &outside, window, SUBJECT);
+    let signed_in = host.account_service().unwrap().snapshot().epoch;
+    let session = sign_wallet_in(&open_wallet_view(&host, &carrier));
+
+    let used = host.runtime_diagnostics().frame().blocking_io();
+    assert!(used > 0, "the watch sees this thread use the disk for the wallet it opens");
+    sign_out(&host, window);
+    let stale = carrier.open_surface(&SurfaceSpec::WalletSession, signed_in);
+    assert_eq!(stale, Err(WebSurfaceError::StaleAccountEpoch), "it ended before it is wiped");
+    poll_until(&host, "the wipe", |_| !session.exists());
+    assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "the wipe is not the UI thread's");
+    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
+    poll_until(&host, "word of the wipe", |host| !host.epoch_log().last().unwrap().wiped.wiped.is_empty());
+    let wiped = host.epoch_log().last().unwrap().wiped.clone();
+    assert_eq!((wiped.closed.len(), wiped.wiped.len(), wiped.failures), (1, 1, Vec::new()));
+}
+
+/// The application may end in the same moment: it does not leave the session on the disk.
+#[test]
+fn quitting_right_after_the_sign_out_leaves_no_wallet_session_on_the_disk() {
+    let root = TempRoot::new("g6-wallet-quit", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, carrier, window, _rt) = restored_host(&root, &outside);
+    sign_in(&host, &outside, window, SUBJECT);
+    let session = sign_wallet_in(&open_wallet_view(&host, &carrier));
+    let epoch = host.account_snapshot().unwrap().epoch;
+    let used = host.runtime_diagnostics().frame().blocking_io();
+    host.account_action(window, AccountAction::SignOut { epoch }).unwrap();
+    let report = host.shutdown(Duration::from_secs(10));
+    assert_eq!(report.unconfirmed_work, 0);
+    assert!(!session.exists());
+    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
+    assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "the wipe is not the UI thread's");
+}
+
+/// A wipe the disk refuses is tried again at the next account change and at the end of the host, and
+/// one that never succeeds is reported as unfinished. The thread that draws hears of a change; another
+/// one wipes.
+#[test]
+fn a_wipe_the_disk_refuses_is_tried_again_and_never_on_the_ui_thread() {
+    struct StubbornDisk {
+        refusals: Mutex<u32>,
+        ended_on: Mutex<Vec<ThreadId>>,
+        wiped_on: Mutex<Vec<ThreadId>>,
+    }
+    impl AccountEpochSink for StubbornDisk {
+        fn account_epoch_changed(&self, _: AccountEpoch, _: WalletOwner) -> EpochWipeReport {
+            self.ended_on.lock().unwrap().push(std::thread::current().id());
+            EpochWipeReport::default()
+        }
+        fn wipe_ended_epochs(&self) -> EpochWipeReport {
+            self.wiped_on.lock().unwrap().push(std::thread::current().id());
+            let mut refusals = self.refusals.lock().unwrap();
+            let failures = if *refusals > 0 { vec![BackendOperation::WipePartition] } else { Vec::new() };
+            *refusals = refusals.saturating_sub(1);
+            EpochWipeReport { failures, ..EpochWipeReport::default() }
+        }
+    }
+
+    // The start wipes once, the sign-in and the sign-out once each, and the end only what is left.
+    for (refusals, wipes, unfinished) in [(0, 3, 0), (2, 3, 0), (3, 4, 0), (u32::MAX, 4, 1)] {
+        let root = TempRoot::new("g6-stubborn", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let mut environment = HostEnvironment::production(production_ports_of(&root, &outside)).unwrap();
+        let disk =
+            StubbornDisk { refusals: Mutex::new(refusals), ended_on: Mutex::default(), wiped_on: Mutex::default() };
+        let disk = Arc::new(disk);
+        environment.web_surfaces = Some(disk.clone());
+        let host = fixtures::sealed_composition(&root).desktop_host(outside.config(), environment);
+        let (window, _rt) = open_drawn(&host, Surface::Account);
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        sign_in(&host, &outside, window, SUBJECT);
+        sign_out(&host, window);
+        poll_until(&host, "the wipes", |host| host.pending_background_jobs() == 0);
+        let report = host.shutdown(Duration::from_secs(10));
+        assert_eq!(report.unconfirmed_work, unfinished, "{refusals} refusals");
+        let (ui, wiped_on) = (std::thread::current().id(), disk.wiped_on.lock().unwrap());
+        assert_eq!(wiped_on.len(), wipes, "{refusals} refusals");
+        assert!(wiped_on.iter().all(|thread| *thread != ui), "a wipe on the UI thread");
+        assert_eq!(*disk.ended_on.lock().unwrap(), [ui, ui], "a sign-in and a sign-out");
+    }
+}
+
+/// AC-13: the epoch starts over with every run. Account A leaves a wallet session and is not restored;
+/// account B signs in to the next run under the same epoch number.
+#[test]
+fn an_account_never_opens_the_wallet_session_another_account_left_under_its_epoch() {
+    let root = TempRoot::new("g6-wallet-leftover", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, carrier, window, rt) = restored_host(&root, &outside);
+    sign_in(&host, &outside, window, "acct_a");
+    let epoch = host.account_snapshot().unwrap().epoch;
+    let session = sign_wallet_in(&open_wallet_view(&host, &carrier));
+    drop((rt, host, carrier));
+    assert!(session.exists(), "nobody signed out");
+    // The run ended before the sign-in was stored.
+    std::fs::remove_file(root.path.join("credentials/auth.json")).unwrap();
+
+    let (host, carrier, window, _rt) = restored_host(&root, &outside);
+    assert_eq!(account_of(&host), None, "nobody is restored");
+    sign_in(&host, &outside, window, "acct_b");
+    assert_eq!(host.account_snapshot().unwrap().epoch, epoch, "both have the same epoch number");
+    let storage = open_wallet_view(&host, &carrier);
+    assert_eq!(std::fs::read_dir(&storage).unwrap().count(), 0, "the wallet of B starts with nothing");
+    assert!(!session.exists(), "what A left is gone");
+    assert_eq!(wallet_storages(&root), [storage]);
+}
+
+/// The account whose stored sign-in is restored goes on with the wallet session it left.
+#[test]
+fn a_restored_account_goes_on_with_its_own_wallet_session() {
+    let root = TempRoot::new("g6-wallet-restored", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, carrier, window, rt) = restored_host(&root, &outside);
+    sign_in(&host, &outside, window, SUBJECT);
+    let session = sign_wallet_in(&open_wallet_view(&host, &carrier));
+    host.shutdown(Duration::from_secs(10));
+    drop((rt, host, carrier));
+
+    let (host, carrier, _, _rt) = restored_host(&root, &outside);
+    assert_eq!(account_of(&host).as_deref(), Some(SUBJECT));
+    assert_eq!(open_wallet_view(&host, &carrier), session.parent().unwrap().parent().unwrap());
+    assert!(session.exists());
 }
 
 // ── the profiles ────────────────────────────────────────────────────────────────────────────
@@ -698,7 +937,12 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
             ext_plugin: None,
             office_manifest: folder.join("office-tools.json"),
         };
-        let config = ManagedEngineConfig { install, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+        let config = ManagedEngineConfig {
+            install,
+            home: Some(folder.join("home")),
+            limits: ManagedLimits::DEFAULT,
+            memory_inject_disabled: false,
+        };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
         let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
@@ -867,8 +1111,12 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         ext_plugin: Some(folder.join("ext")),
         office_manifest: folder.join("office-tools.json"),
     };
-    let config =
-        ManagedEngineConfig { install: install_of, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+    let config = ManagedEngineConfig {
+        install: install_of,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
     let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
@@ -1002,7 +1250,12 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
         ext_plugin: None,
         office_manifest: folder.join("office-tools.json"),
     };
-    let config = ManagedEngineConfig { install, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+    let config = ManagedEngineConfig {
+        install,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
     let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
@@ -1172,7 +1425,12 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         ext_plugin: None,
         office_manifest: file("tools.json"),
     };
-    let config = ManagedEngineConfig { install, home: Some(app.join("home")), limits: ManagedLimits::DEFAULT };
+    let config = ManagedEngineConfig {
+        install,
+        home: Some(app.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
     let listener = Arc::new(LoopbackPorts::default());
@@ -1527,7 +1785,12 @@ fn an_engine_is_started_with_the_model_route_and_credentials_of_its_account() {
         ext_plugin: None,
         office_manifest: file("tools.json"),
     };
-    let config = ManagedEngineConfig { install, home: Some(app.join("home")), limits: ManagedLimits::DEFAULT };
+    let config = ManagedEngineConfig {
+        install,
+        home: Some(app.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
     let process_endpoints =

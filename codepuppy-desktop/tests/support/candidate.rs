@@ -330,7 +330,12 @@ impl Machine {
         let world = &self.world;
         let service = || Some(world.platform.url.clone());
         let limits = ManagedLimits { start: ENGINE_PATIENCE, ..ManagedLimits::DEFAULT };
-        let config = ManagedEngineConfig { install: self.install.clone(), home: Some(self.home.clone()), limits };
+        let config = ManagedEngineConfig {
+            install: self.install.clone(),
+            home: Some(self.home.clone()),
+            limits,
+            memory_inject_disabled: false,
+        };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let layout = world.root.layout();
         let activator = Arc::new(ManagedEngineActivator::new(&layout, &roots, config).unwrap());

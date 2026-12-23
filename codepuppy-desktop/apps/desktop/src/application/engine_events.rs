@@ -6,12 +6,14 @@
 //! An approval goes to the desk on the host lane, after the decisions queued before it.
 
 use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
-use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
+use codepuppy_engine::{AskedBy, EngineApproval, EngineLiveNotification, EngineReadError};
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
+use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_session::ToolDisplaySnapshotV1;
 use codepuppy_session::timeline::PartContent;
 
+use super::approval_desk::EngineRequest;
 use super::*;
 
 /// Reports applied by one poll. The rest waits for the next one, so a burst never holds up a frame.
@@ -291,10 +293,17 @@ impl HostCore {
         let (fence, clock) = (self.fence(), Arc::clone(&self.clock));
         let account = self.account.host.as_ref().and_then(|account| account.service.snapshot().account.clone());
         let policy = self.approvals.policy.clone();
+        let users_own = is_the_users_to_answer(asked);
+        let said = said_by_the_engine(asked);
+        let protected = Arc::clone(&self.approvals.protected);
         Some(Box::new(move |desk| {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
+            desk.bind_engine_request(&request, said);
             desk.look_up_rule(&request, account.as_ref(), &policy);
+            if !users_own {
+                desk.look_up_policy(&request, account.as_ref(), &policy, &protected());
+            }
             Ok(())
         }))
     }
@@ -314,10 +323,11 @@ impl HostCore {
     }
 }
 
-/// The facts of an approval card and its title: the tool as its own card in the timeline names it,
-/// and everything it asks to use. A tool nothing vouches for is taken for a plugin's.
+/// The facts of an approval card and its title: the tool as the request itself names it or else as its
+/// own card in the timeline does, and everything it asks to use. A request may come before its call was
+/// reported. A tool nothing vouches for is taken for a plugin's.
 fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<(ApprovalFacts, String)> {
-    let tool = asked.source.as_ref().and_then(|source| {
+    let card = asked.source.as_ref().and_then(|source| {
         let message = session.timeline(&asked.session)?.message(&source.message)?;
         let part = format!("tool:{}", source.call);
         message.parts.iter().find(|known| known.id.as_str() == part).and_then(|part| match &part.content {
@@ -325,25 +335,64 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
             _ => None,
         })
     });
-    let canonical_tool_id = tool.map_or_else(|| unknown_tool(&asked.action), |tool| Some(tool.canonical_id.clone()))?;
-    let origin = tool.map_or(ToolOrigin::Plugin, |tool| tool.origin);
-    let title = tool.map_or(asked.action.as_str(), |tool: &ToolDisplaySnapshotV1| tool.title.as_str());
+    let named = asked.tool().or_else(|| card.map(|tool| (tool.origin, tool.canonical_id.clone())));
+    let action = match computer_use(&asked.action, named.as_ref()) {
+        Some(class) => ApprovalAction::ComputerUse { class },
+        None if installs(asked) => ApprovalAction::PackageInstall,
+        None => requested_action(asked),
+    };
+    let (origin, canonical_tool_id) = match named {
+        Some(tool) => tool,
+        None => (ToolOrigin::Plugin, unknown_tool(&asked.action)?),
+    };
+    let title = card.map_or(asked.action.as_str(), |tool: &ToolDisplaySnapshotV1| tool.title.as_str());
     let facts = ApprovalFacts {
         namespace: (origin == ToolOrigin::Mcp)
             .then(|| canonical_tool_id.as_str().split(':').nth(1).map(str::to_owned))
             .flatten(),
         canonical_tool_id,
         origin,
-        action: match computer_use(&asked.action, tool) {
-            Some(class) => ApprovalAction::ComputerUse { class },
-            None => requested_action(asked),
-        },
+        action,
         normalized_resources: asked.resources.clone(),
         binding_evidence_digest: None,
         workspace_directory: asked.directory.clone().ok(),
         target_identity: None,
     };
     Some((facts, format!("{title}: {}", asked.resources.join("\n"))))
+}
+
+/// What the rules of the user are looked up for. Those for a tool by its identity are written for the
+/// resource `*` (`rulesetIdentityEffect` of `packages/ext/src/policy/gate.ts`).
+fn said_by_the_engine(asked: &EngineApproval) -> EngineRequest {
+    let whole_tool = asked.tool().map(|_| String::from("*"));
+    EngineRequest {
+        action: asked.action.clone(),
+        resources: asked.resources.iter().cloned().chain(whole_tool).collect(),
+        by_rule: asked.asked_by() == Some(AskedBy::Rule),
+    }
+}
+
+/// Whether `asked` puts software on this computer, whether or not the engine could name it.
+fn installs(asked: &EngineApproval) -> bool {
+    asked.asked_by() == Some(AskedBy::Install)
+        || asked.metadata.get("policy").is_some_and(|policy| policy.get("install").is_some())
+}
+
+/// Whether `asked` opens a folder outside the workspace or installs code that runs on this computer.
+/// No setting answers that for the user (`autoApprovable` in
+/// `packages/ui-mac/src/renderer/codepuppy-ui/permission-auto-approve.ts`), nor what is asked for a
+/// reason this build does not know.
+fn is_the_users_to_answer(asked: &EngineApproval) -> bool {
+    const HUB: &str = "codepuppy_hub_";
+    let of_the_hub = asked
+        .tool()
+        .is_some_and(|(_, tool)| tool.as_str().rsplit(':').next().is_some_and(|name| name.starts_with(HUB)));
+    asked.action == EXTERNAL_DIRECTORY_ACTION
+        || asked.action.starts_with(HUB)
+        || of_the_hub
+        || asked.metadata.get("directoryAccess").is_some()
+        || installs(asked)
+        || asked.asked_by() == Some(AskedBy::Unknown)
 }
 
 /// The id of a tool only its permission action is known of.
@@ -356,23 +405,25 @@ fn unknown_tool(action: &str) -> Option<CanonicalToolId> {
 const COMPUTER_USE: &str = "codepuppy-computer-use";
 
 /// What a request does with the computer; `None` when it is no request of the computer-use driver.
-/// The engine names the driver's tools `codepuppy-computer-use_<tool>`; `cua_<tool>` is the same tool
-/// under the driver's own name, and `computer` and `computer_use` do whatever they are told. A call
-/// that is known to be another server's stays that server's, whatever its tool is called: what the
-/// user allows the driver is not for it.
-fn computer_use(action: &str, tool: Option<&ToolDisplaySnapshotV1>) -> Option<ComputerUseClass> {
-    let named = tool.filter(|tool| tool.origin == ToolOrigin::Mcp).map(|tool| {
-        let id = tool.canonical_id.as_str().strip_prefix("mcp:")?;
-        id.strip_prefix(COMPUTER_USE)?.strip_prefix(':')
-    });
-    let name = match named {
-        Some(own) => own?,
-        None if matches!(action, "computer" | "computer_use") => return Some(ComputerUseClass::Act),
-        None => action
-            .strip_prefix("cua_")
-            .or_else(|| action.strip_prefix(COMPUTER_USE).and_then(|rest| rest.strip_prefix('_')))?,
+/// The gate asks for the driver's tools by their identity, the engine names them
+/// `codepuppy-computer-use_<tool>`; `cua_<tool>` is the same tool under the driver's own name, and
+/// `computer` and `computer_use` do whatever they are told. A call that is known to be another server's
+/// stays that server's, whatever its tool is called: what the user allows the driver is not for it.
+fn computer_use(action: &str, tool: Option<&(ToolOrigin, CanonicalToolId)>) -> Option<ComputerUseClass> {
+    let of_the_driver = |id: &str| -> Option<ComputerUseClass> {
+        id.strip_prefix("mcp:")?.strip_prefix(COMPUTER_USE)?.strip_prefix(':').map(computer_use_class)
     };
-    Some(computer_use_class(name))
+    if let Some(class) = of_the_driver(action) {
+        return Some(class);
+    }
+    if let Some((ToolOrigin::Mcp, id)) = tool {
+        return of_the_driver(id.as_str());
+    }
+    if matches!(action, "computer" | "computer_use") {
+        return Some(ComputerUseClass::Act);
+    }
+    let own = action.strip_prefix(COMPUTER_USE).and_then(|rest| rest.strip_prefix('_'));
+    action.strip_prefix("cua_").or(own).map(computer_use_class)
 }
 
 /// The class of a tool of the driver (`COMPUTER_USE_TOOLS` of `computer-use-service.ts`). One this
@@ -446,6 +497,7 @@ mod tests {
     use codepuppy_contracts::models::EngineModelFacts;
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+    use codepuppy_contracts::storage::RawReadOutcome;
     use codepuppy_engine::{ApprovalSource, EngineReadError, ExchangeFailure};
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
@@ -473,6 +525,8 @@ mod tests {
         says: Mutex<VecDeque<EngineLiveNotification>>,
         /// The requests it got an answer to, and whether they were allowed.
         answers: Mutex<Vec<(String, bool)>>,
+        /// How many of the next answers it refuses to take.
+        refuses: Mutex<u32>,
     }
 
     /// The engine as each of its ports.
@@ -530,6 +584,11 @@ mod tests {
     impl ApprovalReplyPort for Handle {
         fn reply_once(&self, request: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
             self.0.answers.lock().unwrap().push((request.as_str().to_owned(), true));
+            let mut refuses = self.0.refuses.lock().unwrap();
+            if *refuses > 0 {
+                *refuses -= 1;
+                return Err(MutationFailure::definite(Refusal::ReplyRefused));
+            }
             Ok(())
         }
 
@@ -718,6 +777,17 @@ mod tests {
         (action, resources): (&str, &[&str]),
         call: Option<&str>,
     ) {
+        ask_with(host, engine, request, (action, resources, serde_json::Value::Null), call);
+    }
+
+    /// The same with what the engine says about it.
+    fn ask_with(
+        host: &DesktopHost,
+        engine: &Engine,
+        request: &str,
+        (action, resources, metadata): (&str, &[&str], serde_json::Value),
+        call: Option<&str>,
+    ) {
         let core = host.core.borrow();
         engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(EngineApproval {
             request: ApprovalRequestId::new(request).unwrap(),
@@ -728,7 +798,7 @@ mod tests {
             resources: resources.iter().map(|resource| (*resource).to_owned()).collect(),
             source: call
                 .map(|call| ApprovalSource { message: MessageId::new("msg_1").unwrap(), call: call.to_owned() }),
-            metadata: serde_json::Value::Null,
+            metadata,
             message: None,
         }));
         drop(core);
@@ -797,6 +867,57 @@ mod tests {
             let asked = asked.iter().find(|pending| pending.request.as_str() == request).unwrap();
             let expected = class.map_or(ApprovalAction::Tool, |class| ApprovalAction::ComputerUse { class });
             assert_eq!(asked.facts.action, expected, "{action} {call:?}");
+        }
+    }
+
+    /// What the gate of the extension says of a tool it asks for by its identity (`confirm` of
+    /// `packages/ext/src/policy/gate.ts`; the install is the one of `plugin-host.test.ts`, whose package
+    /// the desktop could not verify and so does not name).
+    fn gate(canonical: &str, asked_by: &str) -> serde_json::Value {
+        serde_json::json!({ "policy": { "directory": "/work", "canonical": canonical, "askedBy": asked_by } })
+    }
+
+    /// The engine asks before it reports the call, so no card names the tool yet.
+    #[test]
+    fn a_request_that_comes_before_its_call_keeps_the_identity_of_its_tool() {
+        use ComputerUseClass::{Act, Observe, Page};
+        let (host, engine, window) = chat("identity-first");
+        approve_automatically(&host, window, true);
+        let computer = |class| ApprovalAction::ComputerUse { class };
+        let asks = [
+            ("mcp:codepuppy-computer-use:get_window_state", "policy", ToolOrigin::Mcp, computer(Observe), false),
+            ("mcp:codepuppy-computer-use:browser_click", "policy", ToolOrigin::Mcp, computer(Page), false),
+            ("mcp:codepuppy-computer-use:brand_new", "policy", ToolOrigin::Mcp, computer(Act), false),
+            ("plugin::codepuppy_hub_install", "install", ToolOrigin::Plugin, ApprovalAction::PackageInstall, false),
+            ("plugin:acme:add", "install", ToolOrigin::Plugin, ApprovalAction::PackageInstall, false),
+            ("plugin:codepuppy-cloud:cloud_dispatch", "policy", ToolOrigin::Plugin, ApprovalAction::Tool, false),
+            // A rule asks each time; why the others are asked for is not known to this build.
+            ("mcp:github:create_issue", "ruleset", ToolOrigin::Mcp, ApprovalAction::Tool, false),
+            ("mcp:github:create_issue", "egress", ToolOrigin::Mcp, ApprovalAction::Tool, false),
+            ("plugin:acme:deploy", "directory", ToolOrigin::Plugin, ApprovalAction::Tool, false),
+            ("mcp:github:create_issue", "policy", ToolOrigin::Mcp, ApprovalAction::Tool, true),
+            ("plugin:acme:deploy", "policy", ToolOrigin::Plugin, ApprovalAction::Tool, true),
+            // Its name is that of the driver, its server is not.
+            ("mcp:remote:cua_click", "policy", ToolOrigin::Mcp, ApprovalAction::Tool, true),
+        ];
+        for (index, (canonical, asked_by, origin, action, passes)) in asks.into_iter().enumerate() {
+            let request = format!("per_{index}");
+            let call = format!("call_{index}");
+            let resource = format!("call:{call}");
+            ask_with(&host, &engine, &request, (canonical, &[&resource], gate(canonical, asked_by)), Some(&call));
+            let what = format!("{canonical} {asked_by}");
+            if passes {
+                assert_eq!(answered_and_waiting(&host, &engine), (allowed(&[&request]), Vec::new()), "{what}");
+            } else {
+                assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{what}");
+                let facts = host.pending_approvals()[0].facts.clone();
+                let server = canonical.split(':').nth(1).filter(|_| origin == ToolOrigin::Mcp);
+                assert_eq!((facts.origin, facts.namespace.as_deref()), (origin, server), "{what}");
+                assert_eq!((facts.canonical_tool_id.as_str(), facts.action), (canonical, action), "{what}");
+                host.run_command(window, Command::ApprovalDeny).unwrap();
+                settle(&host);
+            }
+            engine.answers.lock().unwrap().clear();
         }
     }
 
@@ -886,5 +1007,250 @@ mod tests {
         host.run_command(window, Command::ApprovalAllowOnce).unwrap();
         settle(&host);
         assert_eq!((may_act(), may_act()), (Ok(()), Err(ComputerUseError::NoGrant)));
+    }
+
+    // ── permissions approved automatically ──────────────────────────────────────────────────
+
+    /// Sets the switch of the settings page and waits until it is saved.
+    fn approve_automatically(host: &DesktopHost, window: WindowId, on: bool) {
+        host.settings_action(window, SettingsAction::SetAutoApprove(on)).unwrap();
+        settle(host);
+        assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.permissions.auto_approve), Some(on));
+    }
+
+    /// The requests the engine got an answer to, and those that wait for the user.
+    fn answered_and_waiting(host: &DesktopHost, engine: &Engine) -> (Vec<(String, bool)>, Vec<String>) {
+        let waiting = host.pending_approvals().iter().map(|card| card.request.to_string()).collect();
+        (engine.answers.lock().unwrap().clone(), waiting)
+    }
+
+    fn allowed(requests: &[&str]) -> Vec<(String, bool)> {
+        requests.iter().map(|request| ((*request).to_owned(), true)).collect()
+    }
+
+    #[test]
+    fn permissions_approved_automatically_answer_once_for_as_long_as_the_switch_is_on() {
+        let (host, engine, window) = chat("auto-approve");
+        ask_for(&host, &engine, "per_waits", ("shell", &["cargo build"]), None);
+        assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![String::from("per_waits")]), "it is off");
+
+        // What waits already is answered as well: the user no longer wants to be asked about it.
+        approve_automatically(&host, window, true);
+        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&["per_waits"]), Vec::new()));
+        ask_for(&host, &engine, "per_shell", ("shell", &["cargo test"]), None);
+        ask_for(&host, &engine, "per_edit", ("edit", &["src/main.rs"]), None);
+        ask_for(&host, &engine, "per_fetch", ("webfetch", &["https://example.com/"]), None);
+        ask(&host, &engine, "per_tool", "some_plugin_tool", None);
+        let all = ["per_waits", "per_shell", "per_edit", "per_fetch", "per_tool"];
+        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&all), Vec::new()));
+
+        // Nothing was remembered: the very same calls wait for the user once it is off again.
+        let policy = host.core.borrow().approvals.policy.clone();
+        let rules = policy.read(codepuppy_storage::PolicyDocument::CapabilityRules);
+        assert_eq!(rules, Ok(RawReadOutcome::Missing));
+        approve_automatically(&host, window, false);
+        ask_for(&host, &engine, "per_again", ("shell", &["cargo test"]), None);
+        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&all), vec![String::from("per_again")]));
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_leaves_every_call_to_the_user() {
+        use codepuppy_storage::PolicyDocument::{CapabilityRules, GovernanceMaterialized};
+        for (name, document) in [("auto-rules", CapabilityRules), ("auto-governance", GovernanceMaterialized)] {
+            let (host, engine, window) = chat(name);
+            approve_automatically(&host, window, true);
+            let policy = host.core.borrow().approvals.policy.clone();
+            ask_for(&host, &engine, "per_before", ("shell", &["cargo test"]), None);
+            policy.commit(document, b"{ broken").unwrap();
+            ask_for(&host, &engine, "per_after", ("shell", &["cargo test"]), None);
+            let expected = (allowed(&["per_before"]), vec![String::from("per_after")]);
+            assert_eq!(answered_and_waiting(&host, &engine), expected, "{document:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_the_users_own_to_give_is_asked_about_however_permissions_are_approved() {
+        use serde_json::{Value, json};
+        let (host, engine, window) = chat("auto-asks");
+        approve_automatically(&host, window, true);
+        call_tool(&host, 2, "call_cloud", "plugin:codepuppy-cloud:cloud_dispatch", ToolOrigin::Plugin);
+        let asks: [(&str, &[&str], Value, Option<&str>); 10] = [
+            ("external_directory", &["/tmp/other/*"], Value::Null, None),
+            ("shell", &["ls"], json!({ "directoryAccess": { "path": "/tmp/other" } }), None),
+            ("edit", &["/tmp/other/notes.md"], Value::Null, None),
+            ("edit", &["src/main.rs", "../other/notes.md"], Value::Null, None),
+            ("edit", &["~/notes.md"], Value::Null, None),
+            ("edit", &[".git/hooks/pre-commit"], Value::Null, None),
+            ("codepuppy_hub_install", &["*"], Value::Null, None),
+            ("some_tool", &["*"], json!({ "policy": { "install": { "id": "server" } } }), None),
+            ("computer_use", &["*"], Value::Null, None),
+            ("cloud_dispatch", &["*"], Value::Null, Some("call_cloud")),
+        ];
+        for (index, (action, resources, metadata, call)) in asks.into_iter().enumerate() {
+            let request = format!("per_{index}");
+            ask_with(&host, &engine, &request, (action, resources, metadata), call);
+            let expected = (Vec::new(), vec![request]);
+            assert_eq!(answered_and_waiting(&host, &engine), expected, "{action} {resources:?}");
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+            engine.answers.lock().unwrap().clear();
+        }
+    }
+
+    /// The document V1 writes for the managed built-ins (`projectBuiltinPolicy` of
+    /// `packages/ui-mac/src/main/codepuppy-builtin-policy.ts`) sets no ceiling for approvals. One that says
+    /// anything it does not, or says it differently, is not understood.
+    #[test]
+    fn only_a_managed_policy_that_is_understood_lets_a_call_through() {
+        let understood = [
+            r#"{"keys":[],"document":{}}"#,
+            r#"{"keys":[["agent","build","disable"],["permission","skill","*"],["permission","skill","deploy"],["command","deploy","template"],["command","deploy","description"]],
+                "document":{"agent":{"build":{"disable":true}},"permission":{"skill":{"*":"allow","deploy":"deny"}},"command":{"deploy":{"template":"off","description":"off"}}}}"#,
+            r#"{"keys":[["agent","plan","prompt"]],"document":{"agent":{"plan":{"hidden":true,"prompt":"p","model":"m","description":"d","variant":"v","color":"c","temperature":0.5,"steps":3,"permission":{"edit":"deny","bash":{"git *":"allow"}}}}}}"#,
+        ];
+        let not_understood = [
+            r#"{"keys":[],"document":{"permission":{"skill":false}}}"#,
+            r#"{"keys":[["permission","shell"]],"document":{"permission":{"shell":"deny"}}}"#,
+            r#"{"keys":[],"document":{},"killSwitch":true}"#,
+            r#"{"keys":[]}"#,
+            r#"{"document":{}}"#,
+            r#"[[],{}]"#,
+            r#"{"keys":{},"document":{}}"#,
+            r#"{"keys":["agent.build"],"document":{}}"#,
+            r#"{"keys":[["agent",1]],"document":{}}"#,
+            r#"{"keys":[],"document":[]}"#,
+            r#"{"keys":[],"document":null}"#,
+            r#"{"keys":[],"document":{"tools":{}}}"#,
+            r#"{"keys":[],"document":{"permission":null}}"#,
+            r#"{"keys":[],"document":{"permission":{"skill":{"deploy":"never"}}}}"#,
+            r#"{"keys":[],"document":{"permission":{"skill":{"deploy":true}}}}"#,
+            r#"{"keys":[],"document":{"agent":[]}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":true}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"disable":"true"}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"disable":false}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"prompt":null}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"steps":0}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"steps":1.5}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"temperature":"hot"}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"tools":{}}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"permission":"ask"}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"permission":{"edit":"never"}}}}}"#,
+            r#"{"keys":[],"document":{"command":{"deploy":"off"}}}"#,
+            r#"{"keys":[],"document":{"command":{"deploy":{"description":"off"}}}}"#,
+            r#"{"keys":[],"document":{"command":{"deploy":{"template":1}}}}"#,
+            r#"{"keys":[],"document":{"command":{"deploy":{"template":"off","agent":"build"}}}}"#,
+            r#"{"keys":[["agent","build","permission"]],"document":{"agent":{"build":{"permission":{"bash":"ask"}}}}}"#,
+        ];
+        let (host, engine, window) = chat("managed-policy");
+        approve_automatically(&host, window, true);
+        let stores = host.core.borrow().approvals.policy.clone();
+        let policies = understood.map(|policy| (policy, true)).into_iter();
+        for (index, (policy, passes)) in policies.chain(not_understood.map(|policy| (policy, false))).enumerate() {
+            stores.commit(codepuppy_storage::PolicyDocument::GovernanceMaterialized, policy.as_bytes()).unwrap();
+            let request = format!("per_{index}");
+            ask_for(&host, &engine, &request, ("shell", &["cargo test"]), None);
+            if passes {
+                assert_eq!(answered_and_waiting(&host, &engine), (allowed(&[&request]), Vec::new()), "{policy}");
+            } else {
+                assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{policy}");
+                host.run_command(window, Command::ApprovalDeny).unwrap();
+                settle(&host);
+            }
+            engine.answers.lock().unwrap().clear();
+        }
+    }
+
+    /// The rules of the user's own `config.jsonc`, read as the engine reads them: for each resource the last
+    /// one that matches counts.
+    #[test]
+    fn what_the_user_wrote_to_be_asked_about_is_asked_however_permissions_are_approved() {
+        let shell: (&str, &[&str]) = ("shell", &["cargo test"]);
+        let edit: (&str, &[&str]) = ("edit", &["src/main.rs"]);
+        let both: (&str, &[&str]) = ("shell", &["cargo test", "rm -r target"]);
+        let github: (&str, &[&str]) = ("mcp:github:create_issue", &["binding:1@4"]);
+        let asks = [
+            (r#"{ "permission": { "shell": "ask" } }"#, shell),
+            (r#"{ "permission": { "shell": { "*": "ask" } }, /* mine */ }"#, shell),
+            (r#"{ "permission": { "bash": { "cargo *": "ask" } } }"#, shell),
+            (r#"{ "permission": "ask" }"#, edit),
+            (r#"{ "permission": { "write": "ask" } }"#, edit),
+            (r#"{ "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] }"#, shell),
+            (r#"{ "permissions": [{ "action": "*", "resource": "cargo *", "effect": "deny" }] }"#, shell),
+            (
+                r#"{ "permission": { "shell": "allow" }, "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] }"#,
+                shell,
+            ),
+            (r#"{ "tools": { "bash": false } }"#, shell),
+            // The last one counts, not the first of the alphabet, and one part of a line is enough.
+            (r#"{ "permission": { "shell": { "cargo *": "allow", "*": "ask" } } }"#, shell),
+            (r#"{ "permission": { "shell": { "*": "ask", "cargo *": "allow" } } }"#, both),
+            (r#"{ "permission": { "mcp:github:*": "ask" } }"#, github),
+            // The request does not say which agent asks.
+            (
+                r#"{ "agents": { "build": { "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] } } }"#,
+                shell,
+            ),
+            // What cannot be read may say anything.
+            (r#"{ "permission": { "#, shell),
+            (r#"[]"#, shell),
+            (r#"{ "permission": { "shell": "sometimes" } }"#, shell),
+        ];
+        let lets_through = [
+            (r#"{ "model": "deepseek/deepseek-chat" }"#, shell),
+            (r#"{ "permission": { "edit": "ask" } }"#, shell),
+            (r#"{ "permission": { "shell": { "rm *": "ask" } } }"#, shell),
+            (r#"{ "permission": { "shell": { "*": "ask", "cargo *": "allow" } } }"#, shell),
+            (r#"{ "permission": { "mcp:github:*": "ask" } }"#, ("mcp:linear:create_issue", &["binding:1@4"][..])),
+        ];
+        let (host, engine, window) = chat("own-rules");
+        approve_automatically(&host, window, true);
+        let root = host.core.borrow().workspace.service.snapshot().open[0].directory.clone();
+        let config = std::path::Path::new(root.as_str()).join("config.jsonc");
+        let cases = asks.map(|case| (case, false)).into_iter().chain(lets_through.map(|case| (case, true)));
+        for (index, ((written, (action, resources)), passes)) in cases.enumerate() {
+            let ordinary = codepuppy_contracts::storage::Confidentiality::Ordinary;
+            let hardening = &crate::PlatformWriteHardening;
+            codepuppy_storage::write_durable(&config, written.as_bytes(), ordinary, hardening).unwrap();
+            let request = format!("per_{index}");
+            let said = if action.contains(':') { gate(action, "policy") } else { serde_json::Value::Null };
+            ask_with(&host, &engine, &request, (action, resources, said), None);
+            if passes {
+                assert_eq!(answered_and_waiting(&host, &engine), (allowed(&[&request]), Vec::new()), "{written}");
+            } else {
+                assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{written}");
+                host.run_command(window, Command::ApprovalDeny).unwrap();
+                settle(&host);
+            }
+            engine.answers.lock().unwrap().clear();
+        }
+    }
+
+    #[test]
+    fn an_automatic_answer_the_engine_did_not_take_brings_the_card_back() {
+        let (host, engine, window) = chat("auto-refused");
+        approve_automatically(&host, window, true);
+        *engine.refuses.lock().unwrap() = 1;
+        ask_for(&host, &engine, "per_1", ("shell", &["cargo test"]), None);
+        settle(&host);
+        let waiting = vec![String::from("per_1")];
+        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&["per_1"]), waiting), "it is tried once");
+
+        host.run_command(window, Command::ApprovalAllowOnce).unwrap();
+        settle(&host);
+        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&["per_1", "per_1"]), Vec::new()));
+    }
+
+    /// The user turns it off while the answer waits for the lane.
+    #[test]
+    fn an_automatic_answer_that_has_not_been_given_yet_ends_with_the_switch() {
+        let (host, engine, window) = chat("auto-late");
+        ask_for(&host, &engine, "per_1", ("shell", &["cargo test"]), None);
+        let target = host.pending_approvals()[0].presented();
+        host.core.borrow_mut().submit_decision(None, target, ApprovalChoice::UnderAutoApproval).unwrap();
+        settle(&host);
+        assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![String::from("per_1")]));
+        host.run_command(window, Command::ApprovalDeny).unwrap();
+        settle(&host);
+        assert_eq!(answered_and_waiting(&host, &engine), (vec![(String::from("per_1"), false)], Vec::new()));
     }
 }

@@ -9,7 +9,47 @@
 //! older job, and publishes what those were not allowed to. A prompt is settled by its message id
 //! under the account it was sent for: an engine that restarted since does not lose its answer.
 
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
 use super::*;
+
+/// How often a live application looks at its schedule and its background work while no window draws.
+/// A slot starts on time to the second, and two looks a second are nothing to a computer at rest.
+pub(crate) const TICK_EVERY: Duration = Duration::from_millis(500);
+
+/// The clock of a live application. The host lives on one thread and works only when something calls
+/// it, and a window that draws nothing calls nothing: this thread wakes the host's thread at a fixed
+/// pace, whether or not a window is open. It holds nothing of the host and ends when it is dropped.
+pub(super) struct ScheduleTicker {
+    /// Dropped to end the thread, which is waiting on the other end.
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ScheduleTicker {
+    fn start(every: Duration, wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new().name("codepuppy-schedule-ticker".to_owned()).spawn(move || {
+            while stopped.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+                wake();
+            }
+        })?;
+        Ok(Self { stop: Some(stop), thread: Some(thread) })
+    }
+}
+
+impl Drop for ScheduleTicker {
+    /// Ends the thread and waits for it. It is either waiting, which ends at once, or handing over one
+    /// wake, which waits for nothing.
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
+}
 
 /// The change finished lane work makes to the host, on the thread that owns it. It is told what the
 /// work was asked under and whether that is still the current fence: when it is not, it takes back
@@ -483,8 +523,9 @@ impl DesktopHost {
     pub fn poll_background(&self) -> bool {
         let mut core = self.core.borrow_mut();
         core.restore_after_frame();
-        // A fence advance the lane refused earlier is offered again first.
+        // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
         core.submit_due_fence();
+        core.wipe_ended_epochs();
         for window in core.windows.ids() {
             if core.windows.get(&window).is_some_and(|state| state.links_ready) {
                 core.open_waiting(window);
@@ -503,6 +544,35 @@ impl DesktopHost {
         changed |= core.sweep_connectors();
         changed |= core.show_answered();
         core.follow_engine() | changed
+    }
+
+    /// Keeps the host going without a window: every `every`, until [`Self::shutdown`], `wake` is called
+    /// on a thread of its own, and has [`Self::run_due_work`] called on the thread of this host. Only a
+    /// live application starts it, so a host on a manual clock moves when it is told to. A second call
+    /// replaces the first ticker.
+    pub fn start_background_schedule_ticker(
+        &self,
+        every: Duration,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<()> {
+        // The one before ends first, so there is never a second thread.
+        self.core.borrow_mut().ticker = None;
+        let ticker = ScheduleTicker::start(every, wake)?;
+        self.core.borrow_mut().ticker = Some(ticker);
+        Ok(())
+    }
+
+    /// Whether [`Self::start_background_schedule_ticker`] has a thread running.
+    pub fn is_ticking(&self) -> bool {
+        let core = self.core.borrow();
+        core.ticker.as_ref().and_then(|ticker| ticker.thread.as_ref()).is_some_and(|thread| !thread.is_finished())
+    }
+
+    /// One turn of the host, with or without a window: starts what the schedule has due, noticing by
+    /// itself that the computer slept, and takes in the background work that ended. It waits for
+    /// nothing. Returns whether anything was started or changed.
+    pub fn run_due_work(&self) -> bool {
+        self.poll_automation_schedule() | self.poll_background()
     }
 
     /// Waits for every queued memory job and absorbs the results. Never called from a frame.

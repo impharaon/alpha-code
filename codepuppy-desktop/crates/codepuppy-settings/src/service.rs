@@ -281,6 +281,22 @@ impl<P: Ports> SettingsService<P> {
         self.commit_ui(&mut inner, &next, &sections)
     }
 
+    /// Edits the preferences a window shows and submits them against the revision it shows. `edit`
+    /// returns whether it could make the change; one it could not make is refused as input, and without
+    /// a value that was read there is nothing to edit.
+    pub fn edit_ui(
+        &self,
+        base: Option<&SettingsAuthority>,
+        edit: impl FnOnce(&mut CodePuppySettings) -> bool,
+    ) -> SettingsWriteResult {
+        let Some(base) = base else { return reject(SettingsWriteError::ReadFailed, None, None) };
+        let mut candidate = base.value.clone();
+        if !edit(&mut candidate) {
+            return reject(SettingsWriteError::InvalidInput, None, None);
+        }
+        self.submit_ui(Some(&base.value), &base.revision, candidate)
+    }
+
     /// Background requesters change only their own fields; `v`, `endpoints` and `ui` are
     /// carried over, an invalid `ui` byte-exact.
     fn patch_sections(&self, edit: impl FnOnce(&mut Sections)) -> Result<Snapshot, DomainError> {

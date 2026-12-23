@@ -31,9 +31,10 @@ pub use identity::{
 };
 pub use memory::{
     DecodedMemory, InjectedMemory, MAX_MEMORY_ENTRIES, MAX_MEMORY_ENTRY_BYTES, MAX_MEMORY_TEXT_BYTES,
-    MEMORY_INJECTION_MAX_BYTES, MemoryCommitError, MemoryDocument, MemoryEditOutcome, MemoryEntry, MemoryEntryId,
-    MemoryError, MemoryInjection, MemoryPorts, MemoryProjection, MemoryScope, MemoryService, build_injection,
-    decode_memory, encode_memory, memory_revision,
+    MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR, MEMORY_CONTEXT_LIMIT_FILE, MEMORY_INJECTION_MAX_BYTES,
+    MemoryCommitError, MemoryContextKey, MemoryDocument, MemoryEditOutcome, MemoryEntry, MemoryEntryId, MemoryError,
+    MemoryInjection, MemoryPorts, MemoryProjection, MemoryScope, MemoryService, build_injection, decode_memory,
+    encode_memory, memory_context_limit, memory_revision,
 };
 pub use registry::{Attached, Released, WorkspaceRegistry};
 pub use terminal::{TERMINAL_LINE_CELLS, TERMINAL_LINES, TerminalText};

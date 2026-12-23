@@ -1,0 +1,84 @@
+//! The door of a data root on systems without sockets in the file system: a port on the loopback
+//! interface, and a note in this user's temporary directory that says which one. Any program on this
+//! computer can reach the port, so the note also holds a secret a launch has to repeat. Nothing here
+//! belongs to one system, and its tests run on every one.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::Door;
+use crate::crypto::{OsSecretSource, mint_token};
+use crate::hardening::{restrict_directory_to_owner, restrict_file_to_owner};
+
+pub(super) struct LoopbackDoor {
+    folder: PathBuf,
+    name: String,
+}
+
+impl LoopbackDoor {
+    /// The door called `name`. The temporary directory of a Windows user is their own.
+    #[cfg(not(unix))]
+    pub(super) fn of(_root: &Path, name: &str) -> io::Result<Self> {
+        Self::within(&std::env::temp_dir().join("codepuppy-instances"), name)
+    }
+
+    pub(super) fn within(folder: &Path, name: &str) -> io::Result<Self> {
+        if !folder.is_dir() {
+            std::fs::create_dir_all(folder)?;
+            restrict_directory_to_owner(folder)?;
+        }
+        Ok(Self { folder: folder.to_owned(), name: name.to_owned() })
+    }
+
+    /// The note: the port and the secret, with a space between them.
+    pub(super) fn note(&self) -> PathBuf {
+        self.folder.join(format!("{}.door", self.name))
+    }
+}
+
+impl Door for LoopbackDoor {
+    type Listener = TcpListener;
+    type Stream = TcpStream;
+
+    fn lock_target(&self) -> io::Result<File> {
+        // Not every system can lock a directory.
+        let path = self.folder.join(format!("{}.lock", self.name));
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+    }
+
+    fn open(&self) -> io::Result<(TcpListener, Vec<u8>)> {
+        self.remove();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let secret = mint_token(&OsSecretSource)?.into_secret();
+        let note = self.note();
+        // Nobody else can read it before the secret is in it.
+        File::create(&note)?;
+        restrict_file_to_owner(&note)?;
+        std::fs::write(&note, format!("{} {secret}", listener.local_addr()?.port()))?;
+        Ok((listener, secret.into_bytes()))
+    }
+
+    fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
+        listener.accept().map(|(stream, _)| stream)
+    }
+
+    fn knock(&self) -> io::Result<(TcpStream, Vec<u8>)> {
+        let note = std::fs::read_to_string(self.note())?;
+        let unread = || io::Error::from(io::ErrorKind::InvalidData);
+        let (port, secret) = note.split_once(' ').ok_or_else(unread)?;
+        let port: u16 = port.parse().map_err(|_| unread())?;
+        Ok((TcpStream::connect((Ipv4Addr::LOCALHOST, port))?, secret.as_bytes().to_vec()))
+    }
+
+    fn limit(stream: &TcpStream, within: Duration) -> io::Result<()> {
+        stream.set_read_timeout(Some(within))?;
+        stream.set_write_timeout(Some(within))
+    }
+
+    fn remove(&self) {
+        std::fs::remove_file(self.note()).ok();
+    }
+}

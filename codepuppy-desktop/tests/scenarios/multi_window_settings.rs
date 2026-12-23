@@ -14,15 +14,19 @@ use std::fs;
 use std::sync::Arc;
 use std::thread;
 
-use codepuppy_contracts::entities::EnginePurpose;
+use codepuppy_contracts::entities::{EnginePurpose, MessageId, PartId, SessionId};
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentStateV1, UpdaterReadyRecord};
-use codepuppy_desktop::Surface;
+use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
+use codepuppy_session::timeline::{
+    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload, ReasoningPart,
+    TextPart,
+};
 use codepuppy_settings::{Command as SettingsCommand, DocumentState};
-use codepuppy_ui::host::Env;
+use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{Locale, Node, ThemeChoice};
 use feature_models::DRAFT_KEY;
 use support::*;
@@ -270,6 +274,78 @@ fn each_engine_purpose_keeps_its_own_last_good_config_and_never_rewrites_the_use
     assert_eq!(fs::read(last_good(EnginePurpose::Automation)).unwrap(), automation_doc);
     assert_eq!(fs::read(&config_path).unwrap(), b"{ broken");
     assert_ne!(last_good(EnginePurpose::Interactive), last_good(EnginePurpose::Automation));
+}
+
+/// The reasoning preference decides what every conversation shows. It is read from the committed
+/// document: an edit still on its way to the disk changes nothing, one that landed changes every open
+/// window, and a restart keeps it.
+#[test]
+fn the_committed_reasoning_preference_shows_and_hides_summaries_in_every_conversation() {
+    const SUMMARY: &str = "先读文字稿，再按议题归纳";
+    const ANSWER: &str = "会议有三个议题";
+    const TOGGLE: &str = "settings/show-reasoning-summaries";
+
+    let part = |id: &str, payload| HistoryPart { id: PartId::new(id).unwrap(), payload };
+    let history = || HistorySnapshot {
+        generation: GENERATION,
+        seq: EventSeq::new(1),
+        messages: vec![HistoryMessage {
+            id: MessageId::new("msg_answer").unwrap(),
+            role: MessageRole::Assistant,
+            turn_id: None,
+            parts: vec![
+                part("prt_reasoning", PartPayload::Reasoning(ReasoningPart { summary: SUMMARY.to_owned() })),
+                part("prt_text", PartPayload::Text(TextPart { text: ANSWER.to_owned() })),
+            ],
+        }],
+        execution: HistoryExecution::Idle,
+        inbox: Vec::new(),
+    };
+    let session = SessionId::new("ses_reasoning").unwrap();
+    let chat = |host: &DesktopHost| {
+        let shell = host.open_window(Surface::Conversation);
+        // No engine is attached to read the history from; it is handed over instead.
+        host.open_chat_session(shell.window(), Some(session.clone())).ok();
+        host.session_history(session.clone(), history()).unwrap();
+        runtime(shell, false)
+    };
+    // Draws a frame as it is, without waiting for what is still being written.
+    let shows = |rt: &mut Runtime<WindowShell>| {
+        rt.invalidate();
+        rt.frame(0.0);
+        let drawn = |text: &str| rt.elements().into_iter().any(|info| info.text.as_deref() == Some(text));
+        assert!(drawn(ANSWER), "the answer is shown whatever the preference is");
+        drawn(SUMMARY)
+    };
+
+    let stored = MemorySettings::default();
+    let gate = Arc::new(CommitGate::default());
+    let settings = GatedSettings { inner: stored.clone(), gate: Arc::clone(&gate) };
+    let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
+    let root = TempRoot::new("reasoning", BuildChannel::Dev);
+    let environment = environment_with_settings(Box::new(settings), Box::new(registration.clone()), None);
+    let host = host_in(&root, config(Locale::ZhCn), environment);
+    let (mut first, mut second) = (chat(&host), chat(&host));
+    let mut editor = runtime(host.open_window(Surface::Settings), false);
+    assert!(!shows(&mut first), "summaries are hidden until the user asks for them");
+
+    CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
+    press_only(&mut editor, TOGGLE);
+    gate.wait_entered();
+    assert!(!shows(&mut first), "an edit that has not landed is not in force");
+    assert!(!gate.rescued(), "a frame waited for the commit");
+    gate.open();
+    settle_writes(&mut editor);
+    assert!(shows(&mut first) && shows(&mut second), "every open conversation follows the commit");
+    drop((first, second, editor, host));
+
+    let environment = environment_with_settings(Box::new(stored), Box::new(registration), None);
+    let host = host_in(&root, config(Locale::ZhCn), environment);
+    let mut reopened = chat(&host);
+    let mut editor = runtime(host.open_window(Surface::Settings), false);
+    assert!(shows(&mut reopened), "the preference survives a restart");
+    press(&mut editor, TOGGLE);
+    assert!(!shows(&mut reopened), "turned off, the summaries are hidden again");
 }
 
 /// A settings commit stuck in storage (a slow fsync) never holds up a frame, typing in another

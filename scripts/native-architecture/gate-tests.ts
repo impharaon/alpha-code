@@ -99,6 +99,12 @@ export function readUnitTests(files: Map<string, string>, dir: string, parent: s
   return readTests(files, file).tests.filter(one => !one.skipped)
 }
 
+/** The tests in `file`, which the test file `parent` declares as its module `name` for every build. */
+export function readModuleTests(files: Map<string, string>, parent: string, name: string, file: string) {
+  const declared = parseItems(lexRust(files.get(parent) ?? "", parent), parent).find(item => item.kind === "mod" && item.name === name && !item.body)
+  return declared && declared.attrs.length === 0 ? readTests(files, file).tests.filter(one => !one.skipped) : []
+}
+
 function readTests(files: Map<string, string>, file: string) {
   const problems: Problem[] = []
   const raw = files.get(file)

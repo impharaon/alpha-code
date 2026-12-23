@@ -2,10 +2,12 @@
 //! Messages resolve through the [`I18nCatalog`]; presses become [`UiIntent`]s handed to the
 //! caller's dispatcher, so pages stay free of Rune and of state mutation.
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use codepuppy_contracts::entities::RiskClassification;
-use rune::{El, FocusGroupAxis, col, el, row, text};
+use rune::{El, FocusGroupAxis, Pixels, col, el, row, text};
 
 use crate::commands::Command;
 use crate::i18n::{I18nCatalog, Message};
@@ -13,7 +15,7 @@ use crate::theme::{DesktopTheme, Tone, risk_tone};
 use crate::widgets::{
     BannerRole, action_button, composer_box, control_label, info_banner, status_badge, switch_control, text_preview_box,
 };
-use crate::{Choice, ChoiceLabel, Node, Role};
+use crate::{Choice, ChoiceLabel, CodeFace, Node, Role};
 
 /// Key of the heading inside a [`Node::Section`] keyed `key`.
 pub fn section_title_key(key: &str) -> String {
@@ -87,16 +89,62 @@ fn entry_index(choices: &[Choice]) -> Option<usize> {
     choices.iter().position(|choice| choice.selected && choice.enabled)
 }
 
+/// A picture as Rune draws it, and the bytes it was made from.
+struct Raster {
+    size: (u32, u32),
+    bytes: Weak<[u8]>,
+    pixels: Pixels,
+}
+
+thread_local! {
+    /// The pictures on the screen. Rune sends a new [`Pixels`] to the graphics card, so one is kept for
+    /// as long as anybody but this list holds its bytes.
+    static RASTERS: RefCell<Vec<Raster>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lets go of the pictures nobody shows any more.
+fn forget_unused_rasters() {
+    RASTERS.with_borrow_mut(|rasters| rasters.retain(|raster| raster.bytes.strong_count() > 1));
+}
+
+/// The bytes of a picture, as Rune draws them. Bytes that are not its pixels are an empty picture.
+fn raster_pixels(width: u32, height: u32, rgba: &Arc<[u8]>) -> Pixels {
+    if crate::rgba_bytes(width, height) != Some(rgba.len()) {
+        return Pixels::new();
+    }
+    let bytes = Arc::downgrade(rgba);
+    RASTERS.with_borrow_mut(|rasters| {
+        let known = rasters.iter().find(|raster| raster.size == (width, height) && raster.bytes.ptr_eq(&bytes));
+        known.map(|raster| raster.pixels.clone()).unwrap_or_else(|| {
+            let pixels = Pixels::from_shared(width, height, Arc::clone(rgba));
+            // The bytes have one shape at a time, so they are held once and seen to be unused.
+            rasters.retain(|raster| !raster.bytes.ptr_eq(&bytes));
+            rasters.push(Raster { size: (width, height), bytes, pixels: pixels.clone() });
+            pixels
+        })
+    })
+}
+
 /// Renders `node`; presses call `dispatch` with the intent.
 pub fn render_node<S, F>(node: &Node, context: RenderContext<'_>, dispatch: F) -> El
 where
     S: 'static,
     F: Fn(&mut S, UiIntent) + 'static,
 {
-    render_with(node, &context, &Rc::new(dispatch))
+    render_node_selecting(node, context, None, dispatch)
 }
 
-fn render_with<S, F>(node: &Node, context: &RenderContext<'_>, dispatch: &Rc<F>) -> El
+/// [`render_node`] with all the text of the editable field keyed `selected` shown as selected.
+pub fn render_node_selecting<S, F>(node: &Node, context: RenderContext<'_>, selected: Option<&str>, dispatch: F) -> El
+where
+    S: 'static,
+    F: Fn(&mut S, UiIntent) + 'static,
+{
+    forget_unused_rasters();
+    render_with(node, &context, selected, &Rc::new(dispatch))
+}
+
+fn render_with<S, F>(node: &Node, context: &RenderContext<'_>, selected: Option<&str>, dispatch: &Rc<F>) -> El
 where
     S: 'static,
     F: Fn(&mut S, UiIntent) + 'static,
@@ -110,7 +158,7 @@ where
             .key(*key)
             .w_full()
             .gap(theme.space(3))
-            .children(children.iter().map(|child| render_with(child, context, dispatch))),
+            .children(children.iter().map(|child| render_with(child, context, selected, dispatch))),
         Node::Heading { key, message } => text(say(message))
             .key(*key)
             .role(Role::Heading.aria())
@@ -121,6 +169,21 @@ where
             .font(type_scale.regular(type_scale.body))
             .color(palette.text_primary.color())
             .wrap(),
+        Node::Code { key, face, text: content } => text(content.clone())
+            .key(*key)
+            .font(match face {
+                CodeFace::Code => type_scale.code(type_scale.body),
+                CodeFace::Terminal => type_scale.terminal(type_scale.body),
+            })
+            .color(palette.text_primary.color())
+            .wrap(),
+        Node::RasterImage { key, alt, width, height, rgba } => el()
+            .key(*key)
+            .role(Role::Img.aria())
+            .label(alt.clone())
+            .w_full()
+            .max_w(*width as f32)
+            .pixels(&raster_pixels(*width, *height, rgba)),
         Node::Notice { key, message } => info_banner(key, BannerRole::Status, say(message), "", Tone::Info, theme),
         Node::Alert { key, message } => info_banner(key, BannerRole::Alert, say(message), "", Tone::Warning, theme),
         Node::Button { key, message, command, enabled } => {
@@ -158,13 +221,13 @@ where
             }))
         }
         Node::Textbox { key, message, value, preedit } => {
-            composer_box::<S>(key, say(message), value, preedit.as_deref(), "", theme)
+            composer_box::<S>(key, say(message), value, preedit.as_deref(), "", selected == Some(*key), theme)
         }
         Node::Row { key, children } => {
             // What does not fit beside its neighbours, at a large font size say, goes on the next line.
             let line = row().key(*key).w_full().flex_wrap().items_center().gap(theme.space(2));
             line.children(children.iter().map(|child| {
-                let drawn = render_with(child, context, dispatch);
+                let drawn = render_with(child, context, selected, dispatch);
                 // A text box takes the width its neighbours leave, instead of pushing them out.
                 if matches!(child, Node::TextInput { .. } | Node::Textbox { .. }) {
                     drawn.grow(1.0).flex_basis(type_scale.body * TEXT_BOX_EMS)
@@ -187,7 +250,7 @@ where
                     .font(type_scale.strong(type_scale.body))
                     .color(palette.text_primary.color()),
             )
-            .children(children.iter().map(|child| render_with(child, context, dispatch))),
+            .children(children.iter().map(|child| render_with(child, context, selected, dispatch))),
         Node::Tabs { key, label_message, tabs } => {
             let list = row()
                 .key(*key)
@@ -216,7 +279,8 @@ where
         }
         Node::TextInput { key, label_message, value, placeholder_message, editable } => {
             if *editable {
-                composer_box::<S>(key, say(label_message), value, None, say(placeholder_message), theme)
+                let selected = selected == Some(*key);
+                composer_box::<S>(key, say(label_message), value, None, say(placeholder_message), selected, theme)
             } else {
                 text_preview_box(key, say(label_message), value, say(placeholder_message), theme)
             }
@@ -277,7 +341,7 @@ where
                         .role(Role::ListItem.aria())
                         .position_in_set(position.saturating_add(1), *total_count)
                         .w_full()
-                        .child(render_with(item, context, dispatch))
+                        .child(render_with(item, context, selected, dispatch))
                 }),
             )
         }

@@ -3,11 +3,13 @@
 //! the host binds the domain once and until then every question is answered with "nothing". A
 //! managed engine asks here too, once per start, for what it calls models with.
 
+use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
 use codepuppy_account::{
-    AccountService, ByokKeyStatus, Command as AccountCommand, Edition, EndpointInputs, EndpointSet, EnvironmentTier,
-    EnvironmentsV1, ModelAccess, PlatformPurposeScope, ProcessEndpointOverrides, RouteSelection, TokenPurpose,
+    AccountService, ByokKeyStatus, ByokKeyTable, Command as AccountCommand, Edition, EndpointInputs, EndpointSet,
+    EnvironmentTier, EnvironmentsV1, ModelAccess, PlatformPurposeScope, Ports, ProcessEndpointOverrides,
+    RouteSelection, TokenPurpose,
 };
 use codepuppy_cloud::CloudRoute;
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
@@ -18,7 +20,7 @@ use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_models::{StoredModels, byok_adapter};
 use codepuppy_platform::{CatalogFetchError, CloudCredentialPort, EndpointSource, PlatformModelCatalog};
-use codepuppy_storage::{CustomProvidersFileStore, read_raw};
+use codepuppy_storage::{CredentialFileStore, CustomProvidersFileStore, read_raw};
 
 use super::PlatformWriteHardening;
 use crate::application::HostError;
@@ -41,13 +43,22 @@ impl AccountFactsSource {
     }
 }
 
+/// The provider keys in the credential files the account domain writes. Files that cannot be opened hold
+/// none, as when a start restores them.
+fn stored_keys(ports: &dyn Ports) -> ByokKeyTable {
+    let files = (ports as &dyn Any).downcast_ref::<CredentialFileStore>();
+    files.map(|files| files.read_restored().restored.byok).unwrap_or_default()
+}
+
 /// The account domain of one host, bound when the host is assembled.
 #[derive(Default)]
 pub struct AccountLink(OnceLock<AccountFactsSource>);
 
 impl AccountLink {
-    /// Binds the account domain. The first one stays: a host has one account domain for its life.
+    /// Binds the account domain. The first one stays: a host has one account domain for its life. From
+    /// here on a key can be edited, which a start that restores the stored ones later has not read yet.
     pub fn bind(&self, source: AccountFactsSource) {
+        source.service.read_stored_keys_with(stored_keys);
         self.0.set(source).ok();
     }
 

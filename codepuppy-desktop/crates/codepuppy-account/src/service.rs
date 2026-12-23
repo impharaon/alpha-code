@@ -14,7 +14,7 @@
 //! exchange for a caller that can wait: it asks the issuer or waits for the one who does.
 
 use std::collections::BTreeMap;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
@@ -194,6 +194,9 @@ struct State {
     discovery: Option<DiscoveredEndpoints>,
     pkce: Option<PkceChallengeState>,
     byok: ByokKeyTable,
+    /// Whether `byok` stands for what is stored: the stored keys were taken over, or this run stored or
+    /// cleared them itself. Until then an empty table says nothing about the stored one.
+    byok_known: bool,
     env_secrets: AllowedEnvSecrets,
     status: Option<AccountStatusV1>,
     renewals: BTreeMap<(AccountEpoch, TokenPurpose), RenewalSlot>,
@@ -214,6 +217,17 @@ impl State {
         self.status = None;
         self.renewals.clear();
         self.retired.clear();
+    }
+
+    /// Takes over the provider keys read from storage. They may have been read before an edit or a clear of
+    /// this run, which then stands, also when it left no key.
+    fn take_stored_keys(&mut self, stored: ByokKeyTable) {
+        // Finding none decides nothing: a staged start restores nothing first and reads the files later.
+        if !self.byok_known && !stored.configured_providers().is_empty() {
+            self.byok = stored;
+            self.byok_known = true;
+            self.revision = self.revision.next();
+        }
     }
 
     fn snapshot(&self, other_edition: Edition) -> Snapshot {
@@ -242,9 +256,13 @@ impl State {
     }
 }
 
+/// Reads the stored provider keys back from the ports they are written through.
+pub type StoredKeysReader = fn(&dyn Ports) -> ByokKeyTable;
+
 /// Owns the account state of one application instance.
 pub struct AccountService {
     ports: Box<dyn Ports>,
+    stored_keys: OnceLock<StoredKeysReader>,
     clock: Box<dyn ClockPort>,
     registry: EnvironmentsV1,
     tier: EnvironmentTier,
@@ -295,6 +313,7 @@ impl AccountService {
     ) -> Self {
         Self {
             ports,
+            stored_keys: OnceLock::new(),
             clock,
             registry,
             tier,
@@ -309,6 +328,7 @@ impl AccountService {
                 discovery: None,
                 pkce: None,
                 byok: ByokKeyTable::default(),
+                byok_known: false,
                 env_secrets: AllowedEnvSecrets::default(),
                 status: None,
                 renewals: BTreeMap::new(),
@@ -346,6 +366,12 @@ impl AccountService {
         state.snapshot(self.registry.other_edition())
     }
 
+    /// Says how the stored provider keys are read, for a key that is edited before the start has restored
+    /// them: the whole table is written at once, so an edit needs the rest of it. The first reader stays.
+    pub fn read_stored_keys_with(&self, reader: StoredKeysReader) {
+        self.stored_keys.set(reader).ok();
+    }
+
     /// Restores what a previous run stored, once at a cold start. Only state this process has not
     /// produced itself is taken: a sign-in, key or discovery of this run is never overwritten.
     /// A restored identity continues under the newer of its stored epoch and the current one.
@@ -367,10 +393,7 @@ impl AccountService {
         if state.pkce.is_none() {
             state.pkce = pending_sign_in;
         }
-        if state.byok.configured_providers().is_empty() && !byok.configured_providers().is_empty() {
-            state.byok = byok;
-            state.revision = state.revision.next();
-        }
+        state.take_stored_keys(byok);
         if state.env_secrets.names().is_empty() {
             state.env_secrets = env_secrets;
         }
@@ -425,6 +448,7 @@ impl AccountService {
         state.edition = None;
         state.pkce = None;
         state.byok = ByokKeyTable::default();
+        state.byok_known = true;
         state.env_secrets = AllowedEnvSecrets::default();
         let mut persisted = Ok(());
         for slot in CredentialSlot::ALL {
@@ -704,11 +728,17 @@ impl AccountService {
         &self,
         edit: impl FnOnce(&mut ByokKeyTable) -> Result<(), crate::CredentialError>,
     ) -> Result<Applied, DomainError> {
+        let known = self.state().byok_known;
+        // Read without the lock, which every frame takes. Of several edits that read, the first to get the
+        // lock again brings the stored keys; the others find them there, edited.
+        let stored = self.stored_keys.get().filter(|_| !known).map(|read| read(self.ports.as_ref()));
         let mut state = self.state();
+        state.take_stored_keys(stored.unwrap_or_default());
         let mut next = state.byok.clone();
         edit(&mut next)?;
         self.ports.store(CredentialRecord::ByokKeys(&next)).map_err(DomainError::CredentialStore)?;
         state.byok = next;
+        state.byok_known = true;
         state.revision = state.revision.next();
         Ok(self.applied(&state, Ok(())))
     }

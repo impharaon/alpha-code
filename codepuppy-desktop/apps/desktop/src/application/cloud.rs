@@ -886,11 +886,11 @@ impl HostCore {
         self.cloud.read().map_or(0, |service| service.runs().iter().filter(|run| run.is_frozen()).count())
     }
 
-    /// Freezes the runs of every account but the one of `epoch`, and saves that on the cloud lane:
-    /// an account change waits for no disk. Sends nothing.
+    /// Freezes the runs of every account but the one of `epoch`, drops the questions they were
+    /// answered, and saves that on the cloud lane: an account change waits for no disk. Sends nothing.
     pub(super) fn fence_cloud(&mut self, epoch: AccountEpoch) {
         let Some(service) = self.cloud.read() else { return };
-        if service.account_changed(epoch) == 0 {
+        if !service.account_changed(epoch).changed {
             return;
         }
         let cloud = Arc::clone(&self.cloud);
@@ -2363,6 +2363,34 @@ mod tests {
         let [(file, bytes, writer)] = &written[before..] else { panic!("saved {} times", written.len() - before) };
         assert_eq!(*file, CloudStateFile::PendingRuns);
         assert!(String::from_utf8_lossy(bytes).contains("\"frozen\""));
+        assert_ne!(*writer, std::thread::current().id(), "no frame waits for the disk");
+    }
+
+    #[test]
+    fn an_account_change_takes_answered_questions_off_the_disk_although_nothing_runs() {
+        let cloud = Cloud::start(|line| match line {
+            DISPATCH => (202, clip_job("queued", &serde_json::Value::Null)),
+            CLIP_JOB => (200, clip_job("completed", &part_answer())),
+            _ => (404, Vec::new()),
+        });
+        let (files, media) = (Arc::new(Files::default()), Folder::new("signs-out"));
+        write(&media.0.join("a.mp4"), CLIP);
+        let connected = connected_with(&cloud, Arc::clone(&files), clock());
+        let epoch = connected.1;
+        let id = step(&connected, &media, "call_1", start_of("a.mp4")).unwrap().request_id;
+        let answered = step(&connected, &media, "call_1", VideoAction::Query(id)).unwrap();
+        assert!(matches!(answered.state, VideoState::Answered { .. }), "{answered:?}");
+        let (host, _) = application("signs-out", connected);
+        let before = files.0.lock().unwrap().len();
+
+        // Once per account: the same one again changes nothing.
+        host.core.borrow_mut().fence_cloud(epoch.next());
+        host.core.borrow_mut().fence_cloud(epoch.next());
+        host.flush_background();
+        let written = files.0.lock().unwrap();
+        let [(file, bytes, writer)] = &written[before..] else { panic!("saved {} times", written.len() - before) };
+        assert_eq!((*file, host.core.borrow().cloud_frozen()), (CloudStateFile::PendingRuns, 0));
+        assert!(!String::from_utf8_lossy(bytes).contains("job_clip"));
         assert_ne!(*writer, std::thread::current().id(), "no frame waits for the disk");
     }
 

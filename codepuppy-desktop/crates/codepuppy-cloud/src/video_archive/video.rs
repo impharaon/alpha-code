@@ -299,13 +299,6 @@ impl VideoCloudRecovery {
         Ok(transcript)
     }
 
-    /// Drops the transcript of the request whose body has the digest `asked`.
-    pub(crate) fn forget(&mut self, epoch: AccountEpoch, source: VideoSource, asked: Sha256Digest) {
-        let gone: CacheKey = (epoch, source, asked);
-        self.transcripts.remove(&gone);
-        self.order.retain(|key| *key != gone);
-    }
-
     /// Keeps the transcript `epoch`'s account paid for with the request whose body has the digest
     /// `asked`.
     pub(crate) fn keep(
@@ -355,7 +348,7 @@ impl CloudJobService {
         let Question { epoch, video: source, body_digest: asked } = question;
         let upload = call.uploads.iter().find(|upload| upload.digest == source.digest);
         let verified = || upload.ok_or(DomainError::InvalidCall).and_then(|upload| upload.verify(clip));
-        self.join(&question, caller, ctx);
+        self.join(&question, caller, ctx)?;
         let known = || self.video().plan_for(self, epoch, &source, Some(asked));
         let mut plan = known();
         if plan == VideoPlan::Dispatch
@@ -378,7 +371,19 @@ impl CloudJobService {
             }
             VideoPlan::Dispatch => {
                 verified()?;
-                self.send_new(caller, call, planner, ctx)?
+                match self.send_new(caller, call, planner, ctx) {
+                    // Another call has asked the same since this one looked.
+                    Err(DomainError::InvalidState) => match known() {
+                        VideoPlan::UseCached(transcript) => return Ok(VideoAnswer::Transcript(transcript)),
+                        VideoPlan::AttachInflight { job } => return Ok(VideoAnswer::Running { job }),
+                        // It has ended, but its answer is not in memory: following the job reads it.
+                        _ => {
+                            let job = self.answered(&question).ok_or(DomainError::InvalidState)?;
+                            return Ok(VideoAnswer::Running { job });
+                        }
+                    },
+                    sent => sent?,
+                }
             }
         };
         Ok(match outcome {

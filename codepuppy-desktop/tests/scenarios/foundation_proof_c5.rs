@@ -1501,7 +1501,6 @@ fn a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the
     let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
     let one_engine = |machine: &Machine| {
         assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process);
-        assert!(activator.process(EnginePurpose::Automation).is_none());
         assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (1, 1));
     };
 

@@ -496,10 +496,14 @@ pub struct CredentialsSnapshot {
     pub credentials: CredentialsTable,
 }
 
-/// The loopback port of the desktop's own policy proxy, which decides where a fenced engine may connect
-/// to. Its Seatbelt profile lets the engine reach that port and nothing else, so it stands in the place of
-/// whatever proxy the user has set up and must never carry theirs. Only macOS has such a fence: anywhere
-/// else no engine is given one, and the user's own proxy settings stay in force.
+/// The proxy environment of an engine that leaves through the desktop's own policy proxy: a port of this
+/// computer that decides, connection by connection, where the engine may go, and that serves only those
+/// who present the credential minted for that engine. The profile of a fenced engine opens that port and
+/// no other.
+///
+/// This is never the proxy the user has set up, and carries neither its address nor its list of
+/// exceptions; those would lead a fenced engine to a port that is shut. Only macOS has such a fence.
+/// Anywhere else no engine is given one of these, and the user's own proxy settings stay in force.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EgressProxyEnv {

@@ -55,7 +55,7 @@ use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngin
 use codepuppy_desktop::composition::production::{Wired, production_ports};
 use codepuppy_desktop::composition::{CompositionError, DenyPreviews};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
-use codepuppy_desktop::runtime::{AcquireError, ResourceKind, RuntimeDiagnostics};
+use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics};
 use codepuppy_desktop::{
     AccountEpochSink, AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError,
     HostSeams, LinkOutcome, ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile,
@@ -410,8 +410,8 @@ fn automation_run(run: &Run) -> Acquired {
     let due = run.host.tick_automations().map_err(failed("the due slot did not start"))?;
     let scheduled = running().ok_or_else(|| run.not("the due slot does not run"))?;
     ensure(due == 1, format!("{due} slots started"))?;
-    let starts = EnginePurpose::ALL.map(|purpose| run.outside.engine.starts_for(purpose));
-    ensure(starts == [1, 0], format!("not on the primary engine alone: {starts:?}"))?;
+    let starts = run.outside.engine.start_count();
+    ensure(starts == 1, format!("{starts} engines started for one run"))?;
     let separate = run.host.runtime_diagnostics().separate_activations();
     ensure(separate.get(&ActivationReason::ScheduledTask) == Some(&1), format!("started for {separate:?}"))?;
     // A minute later the user runs it again by hand, on the same engine.
@@ -1503,14 +1503,11 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
     assert!(listener.0.lock().unwrap().is_empty(), "composing opens no port");
 
     // U-28: there is one engine and one proxy, whatever the engine is needed for.
-    let primary = egress.proxy(EnginePurpose::Interactive);
-    assert!(Arc::ptr_eq(primary, egress.proxy(EnginePurpose::Automation)), "a second engine has a proxy");
+    let primary = egress.proxy();
     let engine = composed.environment.engine.clone().unwrap();
-    let second = EngineDemand { purpose: EnginePurpose::Automation, ..EngineDemand::user("test") };
-    let refused = engine.request_blocking(LeaseOwner::Application, second).unwrap_err();
-    assert!(matches!(&refused, AcquireError::StartFailed(why) if why.code.as_str() == "engine-not-primary"));
     let run = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
-    assert_eq!(run.purpose, EnginePurpose::Interactive);
+    let keys = [EngineDemand::user("test"), run].map(|demand| engine.key(demand.purpose).unwrap());
+    assert_eq!(keys[0], keys[1], "an automation run asks for an engine of its own");
 
     let start = |epoch, generation| EngineStart {
         purpose: EnginePurpose::Interactive,
@@ -1619,7 +1616,7 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     write(composition.runtime_snapshot.path(), &snapshot);
     host.open_chat_session(window, Some(SessionId::new("ses_net").unwrap())).unwrap();
 
-    let generation = egress.proxy(EnginePurpose::Interactive).current_fence().engine_generation;
+    let generation = egress.proxy().current_fence().engine_generation;
     let way_out = |epoch: AccountEpoch| {
         let (purpose, cancel) = (EnginePurpose::Interactive, CancelFlag::default());
         egress.way_out(&EngineStart { purpose, account_epoch: epoch, generation, cancel }).unwrap().unwrap()
@@ -1673,7 +1670,7 @@ fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
     let ways_out = || {
         host.open_chat_session(window, Some(SessionId::new("ses_net").unwrap())).unwrap();
         poll_until(&host, "the conversation", |host| host.pending_background_jobs() == 0);
-        let generation = egress.proxy(EnginePurpose::Interactive).current_fence().engine_generation;
+        let generation = egress.proxy().current_fence().engine_generation;
         let account_epoch = host.account_snapshot().unwrap().epoch;
         let (purpose, cancel) = (EnginePurpose::Interactive, CancelFlag::default());
         let engine = egress.way_out(&EngineStart { purpose, account_epoch, generation, cancel }).unwrap().unwrap();

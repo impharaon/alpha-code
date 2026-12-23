@@ -46,7 +46,7 @@ use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeInvariantReport, ZeroPerRun};
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_engine::{EngineTraffic, ManagedEngineProcess};
+use codepuppy_engine::{ConnectorState, EngineTraffic, ManagedEngineProcess};
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
@@ -227,10 +227,28 @@ fn idle(rt: &mut Runtime<WindowShell>, host: &DesktopHost) {
     });
 }
 
-/// Installs the population the way a user does, with nothing of it in use, and signs in.
+/// Works in the folder of `machine`, which a later start opens by itself, and shows its chat.
+fn in_the_folder(machine: &Machine, rt: &mut Runtime<WindowShell>) {
+    go(rt, Surface::Workspace);
+    if element(rt, "workspace/folder-input").is_some() {
+        fill(rt, "workspace/folder-input", machine.world.directory().as_str());
+        press(rt, "workspace/choose");
+    }
+    let open = |rt: &Runtime<WindowShell>| Some(host_of(rt).chat(id_of(rt))?.directory);
+    until(rt, "the folder", |rt| open(rt) == Some(machine.world.directory()));
+    go(rt, Surface::Conversation);
+}
+
+/// How many programs of installed connectors run now.
+fn connector_programs() -> usize {
+    tree().iter().filter(|process| process.command.contains("server.mjs")).count()
+}
+
+/// Installs the population the way a user does, with nothing of it in use, and signs in. One prompt has the
+/// engine run each connector for the first and only time: from then on it knows what each has to offer.
 fn fill_data_root(order: &Order) {
     let machine = machine(order, &RunningClock::start());
-    let (host, _activator) = machine.start();
+    let (host, activator) = machine.start();
     let mut rt = opened(host.open_window(Surface::Account).headless(VIEWPORT, Env::new(false, 2.0)));
     sign_in(&machine.world, &mut rt, "account/sign-in", SUBJECT);
     let layout = machine.world.root.compose().layout;
@@ -238,7 +256,8 @@ fn fill_data_root(order: &Order) {
         host.install_package(&skill_package(&layout, &format!("plugin-{index}"))).unwrap();
     }
     for index in 0..order.connectors {
-        let package = connector_package(&layout, &format!("connector-{index}"), &started_file(order));
+        let package =
+            connector_package(&layout, &machine.install.runtime, &format!("connector-{index}"), &started_file(order));
         host.install_package(&package).unwrap();
     }
     go(&mut rt, Surface::Models);
@@ -260,6 +279,28 @@ fn fill_data_root(order: &Order) {
             saved(host_of(rt)) == index + 1 && host_of(rt).pending_background_jobs() == 0
         });
     }
+    until_within(&mut rt, ENGINE_PATIENCE, "the platform's models", |rt| {
+        offers(rt, "models/picker-option-platform", FLASH).is_some()
+    });
+    choose(&mut rt, "models/picker-option-platform", FLASH);
+    in_the_folder(&machine, &mut rt);
+    machine.gateway.says_next("noted");
+    Sent::press(&mut rt, MESSAGE);
+    until_within(&mut rt, ENGINE_PATIENCE, "the answer", |rt| shows(rt, "noted"));
+    let connection = activator.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
+    let folder = machine.world.directory();
+    until_within(&mut rt, ENGINE_PATIENCE, "every connector to be known and at rest", |_| {
+        let known = |index| {
+            let listed = connection.connector(&format!("connector-{index}"), Some(&folder)).unwrap();
+            listed.is_some_and(|listed| listed.state == ConnectorState::Connected)
+        };
+        numbered(known) == order.connectors && connector_programs() == 0
+    });
+    idle(&mut rt, &host);
+    let ran = std::fs::read_to_string(started_file(order)).unwrap_or_default();
+    let ran: BTreeSet<_> = ran.lines().collect();
+    assert_eq!(ran.len(), order.connectors, "each ran: {ran:?}");
+    std::fs::remove_file(started_file(order)).ok();
     let report = host.shutdown(END);
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
     // The next process goes on with what is there.
@@ -432,8 +473,8 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let signed_in = account(&host);
     assert_eq!(signed_in.0.as_deref(), Some(SUBJECT), "the start brought the sign-in back");
 
-    // A start remembers neither the chosen model nor the last folder. The picker is what needs the engine
-    // first: only an engine says which models there are, so opening it bears the engine's start.
+    // The picker is what needs the engine first: it shows the catalog the last engine left at once, and has
+    // the next one started to say which models there are now.
     assert_eq!(host.resource_states(ResourceKind::Engine), [], "nothing so far needed an engine");
     go(&mut rt, Surface::Models);
     let picker = Instant::now();
@@ -442,17 +483,16 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
         offers(rt, "models/picker-option-platform", FLASH).is_some()
     });
     let offered = Instant::now();
+    until_within(&mut rt, ENGINE_PATIENCE, "the engine", |_| {
+        activator.process(EnginePurpose::Interactive).is_some_and(|process| process.connection().is_some())
+    });
     let process = activator.process(EnginePurpose::Interactive).unwrap();
     assert!(tree().iter().any(|one| one.pid == process.pid()), "the engine is a child of the application");
     let port = port_of(&process);
     let mut engine_accepted = Accepted::by(port, picker);
     engine_accepted.look().unwrap();
     choose(&mut rt, "models/picker-option-platform", FLASH);
-    go(&mut rt, Surface::Workspace);
-    fill(&mut rt, "workspace/folder-input", machine.world.directory().as_str());
-    press(&mut rt, "workspace/choose");
-    until(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
-    go(&mut rt, Surface::Conversation);
+    in_the_folder(&machine, &mut rt);
 
     // The first message of this start. The model answers at once.
     machine.gateway.says_next("answer one");

@@ -752,18 +752,17 @@ fn a_chat_and_a_scheduled_run_share_one_engine_that_ends_when_both_are_done() {
         runs.iter().find(|run| matches!(run.phase, RunPhase::Running { .. })).map(|run| run.run_id.clone())
     };
     let run = running().expect("the due slot runs");
-    let engines =
-        || (EnginePurpose::ALL.map(|purpose| outside.engine.starts_for(purpose)), outside.engine.stop_count());
-    assert_eq!(engines(), ([1, 0], 0), "a second engine started beside the chat");
+    let engines = || (outside.engine.start_count(), outside.engine.stop_count());
+    assert_eq!(engines(), (1, 0), "a second engine started beside the chat");
 
     says(2, TimelineEvent::ExecutionIdle);
     outside.idle();
     host.poll_background();
-    assert_eq!((engines(), running()), (([1, 0], 0), Some(run.clone())), "the run keeps the engine it is on");
+    assert_eq!((engines(), running()), ((1, 0), Some(run.clone())), "the run keeps the engine it is on");
     host.settle_automation(&run, TurnOutcome::Cancelled).unwrap();
     outside.idle();
     poll_until(&host, "the idle stop", |_| outside.engine.stop_count() == 1);
-    assert_eq!(engines(), ([1, 0], 1));
+    assert_eq!(engines(), (1, 1));
     assert_eq!(host.shutdown(Duration::from_secs(5)).owned_children_remaining, 0);
 }
 
@@ -1245,7 +1244,7 @@ fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind
     })
     .unwrap();
     assert!(host.is_ticking());
-    let starts = || outside.engine.starts_for(EnginePurpose::Interactive);
+    let starts = || outside.engine.start_count();
     ticks.recv_timeout(Duration::from_secs(10)).expect("the ticker never ticked");
     host.run_due_work();
     assert_eq!(starts(), 0, "nothing is due yet");

@@ -361,8 +361,7 @@ fn an_automation_runs_on_the_one_engine_and_one_that_does_not_start_leaves_no_ru
     host.flush_background();
     let run = host.automation_snapshot().unwrap().runs[0].clone();
     assert!(matches!(run.phase, RunPhase::Running { .. }), "{:?}", run.phase);
-    assert_eq!(outside.engine.starts_for(EnginePurpose::Interactive), 2);
-    assert_eq!(outside.engine.starts_for(EnginePurpose::Automation), 0, "a run takes the one engine there is");
+    assert_eq!(outside.engine.start_count(), 2, "a run takes the one engine there is");
 
     outside.idle();
     host.poll_background();

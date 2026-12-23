@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_account::{PlatformPurposeScope, ProcessEndpointOverrides, base64url};
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, SessionId, WindowId,
+    ApprovalRequestId, CanonicalDirectory, EngineGeneration, ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
@@ -210,10 +210,6 @@ impl CountingEngine {
 
     pub fn start_count(&self) -> usize {
         self.starts.lock().unwrap().len()
-    }
-
-    pub fn starts_for(&self, purpose: EnginePurpose) -> usize {
-        self.starts.lock().unwrap().iter().filter(|start| start.purpose == purpose).count()
     }
 
     pub fn stop_count(&self) -> usize {

@@ -64,12 +64,6 @@ fn consumers_of_one_engine_share_a_connection_and_its_stream() {
         assert_eq!(stream.recv_timeout(SOON), Some(EngineLiveNotification::Connected));
     }
     assert_eq!((connections.len(), server.lines().len()), (1, 1));
-
-    let mut automation = external(&server, 1);
-    automation.identity.purpose = EnginePurpose::Automation;
-    let other = connections.open(automation).unwrap();
-    assert_eq!(other.subscribe().recv_timeout(SOON), Some(EngineLiveNotification::Connected));
-    assert_eq!((connections.len(), server.lines().len()), (2, 2), "another purpose has its own");
 }
 
 #[test]

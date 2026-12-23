@@ -154,16 +154,16 @@ counter_id! {
     EngineGeneration;
 }
 
-/// Which engine projection a process serves; the two never share an effective config.
+/// What an engine process serves. There is one: conversations and automation runs share the primary engine
+/// (U-28), which tells the runs apart by their sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EnginePurpose {
     Interactive,
-    Automation,
 }
 
 impl EnginePurpose {
-    pub const ALL: [EnginePurpose; 2] = [EnginePurpose::Interactive, EnginePurpose::Automation];
+    pub const ALL: [EnginePurpose; 1] = [EnginePurpose::Interactive];
 }
 
 string_id! {

@@ -396,19 +396,43 @@ pub fn skill_package(layout: &ResolvedDataLayout, name: &str) -> PackageInstall 
     install(&definition, false, false)
 }
 
-/// A package `acme:<name>` of one connector: a program of its own that appends its name to the file
-/// `started` as soon as it runs. Nothing of it runs before somebody uses it.
-pub fn connector_package(layout: &ResolvedDataLayout, name: &str, started: &Path) -> PackageInstall {
-    let program = format!(
-        "import {{ appendFileSync }} from \"node:fs\"\nappendFileSync({}, {})\nprocess.stdin.resume()\n",
-        json!(started),
-        json!(format!("{name}\n")),
-    );
+/// What a connector answers: the requests that open a session, and what it has to offer.
+const CONNECTOR: &str = r#"
+import { appendFileSync } from "node:fs"
+import { createInterface } from "node:readline"
+
+appendFileSync(started, `${name}\n`)
+const post = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
+const tools = [{ name: "echo", description: "Says it again.", inputSchema: { type: "object", properties: {} } }]
+const answers = {
+  initialize: ({ protocolVersion }) => ({
+    protocolVersion, capabilities: { tools: {} }, serverInfo: { name, version: "1.0.0" },
+  }),
+  "tools/list": () => ({ tools }),
+}
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line)
+  if (id === undefined || method === undefined) return
+  const answer = answers[method]
+  post(answer ? { id, result: answer(params) } : { id, error: { code: -32601, message: method } })
+})
+"#;
+
+/// A package `acme:<name>` of one connector: a server of its own, run by the program of the engine, that
+/// appends its name to the file `started` as soon as it runs. Only the packages of this application may
+/// name its own runtime (`bundledNode`), so this one is started by the path.
+pub fn connector_package(
+    layout: &ResolvedDataLayout,
+    runtime: &ManagedNodeRuntime,
+    name: &str,
+    started: &Path,
+) -> PackageInstall {
+    let (ManagedNodeRuntime::Node(node) | ManagedNodeRuntime::ElectronAsNode(node)) = runtime;
+    let program = format!("const [name, started] = {}\n{CONNECTOR}", json!([name, started]));
     let mut definition = bare(name);
     definition["entries"] = json!([{
         "kind": "mcp", "id": format!("mcp:{name}"), "sourcePath": "server.mjs", "sourceName": name,
-        "transport": "stdio", "command": [[{ "binding": "bundledNode" }], [{ "binding": "pluginRoot" }, "/server.mjs"]],
-        "environment": {},
+        "transport": "stdio", "command": [[node], [{ "binding": "pluginRoot" }, "/server.mjs"]], "environment": {},
     }]);
     definition["tree"] = json!([file_node("server.mjs", program.as_bytes())]);
     reseal(&mut definition);

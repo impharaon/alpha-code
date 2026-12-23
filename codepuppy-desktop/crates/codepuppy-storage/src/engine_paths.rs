@@ -1,8 +1,7 @@
-//! Engine session database and data/cache/state/config directories per purpose (D3, AC-16).
+//! Session database and data/cache/state/config directories of the one engine (D3, AC-16, U-28).
 
 use std::path::{Component, Path, PathBuf};
 
-use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_contracts::layout::{
     BuildChannel, EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout, XdgEnvironment,
 };
@@ -18,11 +17,13 @@ pub enum EngineStorageError {
     XdgBaseNotAbsolute,
 }
 
-/// Inputs for one engine purpose.
+/// Session database of the engine, for conversations and automation runs alike.
+const DATABASE: &str = "opencode.db";
+
+/// Where the engine of one data root keeps its storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineStorageInput<'a> {
     pub layout: &'a ResolvedDataLayout,
-    pub purpose: EnginePurpose,
     pub roots: &'a EngineStorageRoots,
     /// Explicit database path requested by the operator, if any.
     pub database_override: Option<&'a Path>,
@@ -33,13 +34,6 @@ const fn channel_segment(channel: BuildChannel) -> &'static str {
         BuildChannel::Dev => "dev",
         BuildChannel::Beta => "beta",
         BuildChannel::Prod => "prod",
-    }
-}
-
-const fn database_file(purpose: EnginePurpose) -> &'static str {
-    match purpose {
-        EnginePurpose::Interactive => "opencode.db",
-        EnginePurpose::Automation => "opencode-automation.db",
     }
 }
 
@@ -59,7 +53,7 @@ fn canonical_absolute(path: &Path) -> bool {
         && path.components().all(|component| !matches!(component, Component::CurDir | Component::ParentDir))
 }
 
-/// Derives the engine storage of one purpose. Isolated mode anchors every directory and the
+/// Derives the engine storage of a data root. Isolated mode anchors every directory and the
 /// database under the data root, so a development build never opens a production database.
 pub fn resolve_engine_storage_paths(input: &EngineStorageInput<'_>) -> Result<EngineStoragePaths, EngineStorageError> {
     let layout = input.layout;
@@ -78,7 +72,7 @@ pub fn resolve_engine_storage_paths(input: &EngineStorageInput<'_>) -> Result<En
     };
     let data = data_home.join("opencode");
     let database = match input.database_override {
-        None => data.join(database_file(input.purpose)),
+        None => data.join(DATABASE),
         Some(path) if !canonical_absolute(path) => return Err(EngineStorageError::OverrideNotCanonical),
         Some(path) => {
             if matches!(input.roots, EngineStorageRoots::IsolatedUnderDataRoot) && !path.starts_with(layout.root()) {
@@ -115,49 +109,21 @@ mod tests {
     fn isolated_mode_keeps_engine_storage_and_database_inside_the_data_root() {
         let layout = layout("/tmp/cp-iso", BuildChannel::Dev);
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-        for purpose in EnginePurpose::ALL {
-            let paths = resolve_engine_storage_paths(&EngineStorageInput {
-                layout: &layout,
-                purpose,
-                roots: &roots,
-                database_override: None,
-            })
-            .unwrap();
-            for path in [
-                &paths.data_home,
-                &paths.cache_home,
-                &paths.state_home,
-                &paths.data,
-                &paths.cache,
-                &paths.state,
-                &paths.database,
-                &paths.config,
-            ] {
-                assert!(path.starts_with("/tmp/cp-iso"), "{path:?}");
-            }
+        let input = EngineStorageInput { layout: &layout, roots: &roots, database_override: None };
+        let paths = resolve_engine_storage_paths(&input).unwrap();
+        assert_eq!(paths.database, paths.data.join("opencode.db"));
+        for path in [
+            &paths.data_home,
+            &paths.cache_home,
+            &paths.state_home,
+            &paths.data,
+            &paths.cache,
+            &paths.state,
+            &paths.database,
+            &paths.config,
+        ] {
+            assert!(path.starts_with("/tmp/cp-iso"), "{path:?}");
         }
-    }
-
-    #[test]
-    fn purposes_never_share_a_database() {
-        let layout = layout("/tmp/cp-iso", BuildChannel::Dev);
-        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-        let interactive = resolve_engine_storage_paths(&EngineStorageInput {
-            layout: &layout,
-            purpose: EnginePurpose::Interactive,
-            roots: &roots,
-            database_override: None,
-        })
-        .unwrap();
-        let automation = resolve_engine_storage_paths(&EngineStorageInput {
-            layout: &layout,
-            purpose: EnginePurpose::Automation,
-            roots: &roots,
-            database_override: None,
-        })
-        .unwrap();
-        assert_ne!(interactive.database, automation.database);
-        assert_eq!(interactive.config, automation.config);
     }
 
     #[test]
@@ -167,7 +133,6 @@ mod tests {
         let outside = Path::new("/Users/someone/.local/share/opencode/opencode.db");
         let refused = resolve_engine_storage_paths(&EngineStorageInput {
             layout: &layout,
-            purpose: EnginePurpose::Interactive,
             roots: &roots,
             database_override: Some(outside),
         });
@@ -175,7 +140,6 @@ mod tests {
         let inside = Path::new("/tmp/cp-iso/custom/engine.db");
         let accepted = resolve_engine_storage_paths(&EngineStorageInput {
             layout: &layout,
-            purpose: EnginePurpose::Interactive,
             roots: &roots,
             database_override: Some(inside),
         })
@@ -192,20 +156,12 @@ mod tests {
         };
         let dev = layout("/tmp/cp-dev", BuildChannel::Dev);
         let prod = layout("/tmp/cp-prod", BuildChannel::Prod);
-        let a = resolve_engine_storage_paths(&EngineStorageInput {
-            layout: &dev,
-            purpose: EnginePurpose::Interactive,
-            roots: &roots,
-            database_override: None,
-        })
-        .unwrap();
-        let b = resolve_engine_storage_paths(&EngineStorageInput {
-            layout: &prod,
-            purpose: EnginePurpose::Interactive,
-            roots: &roots,
-            database_override: None,
-        })
-        .unwrap();
+        let a =
+            resolve_engine_storage_paths(&EngineStorageInput { layout: &dev, roots: &roots, database_override: None })
+                .unwrap();
+        let b =
+            resolve_engine_storage_paths(&EngineStorageInput { layout: &prod, roots: &roots, database_override: None })
+                .unwrap();
         assert_eq!(a.data_home, Path::new("/home/u/.local/share/codepuppy/dev"));
         assert_ne!(a.database, b.database);
         let relative = EngineStorageRoots::Xdg {
@@ -216,7 +172,6 @@ mod tests {
         assert_eq!(
             resolve_engine_storage_paths(&EngineStorageInput {
                 layout: &dev,
-                purpose: EnginePurpose::Interactive,
                 roots: &relative,
                 database_override: None
             }),

@@ -41,9 +41,7 @@ pub use domain_stores::{
 pub use engine_inputs::{EngineInputFiles, PublishedRoute};
 pub use engine_paths::{EngineStorageError, EngineStorageInput, engine_xdg_roots, resolve_engine_storage_paths};
 pub use io::{WriteHardening, read_raw, write_durable};
-pub use layout::{
-    cloud_state_path, engine_config_path, is_retired_in_native, relative_path, resolve_data_layout, writable_path,
-};
+pub use layout::{cloud_state_path, is_retired_in_native, relative_path, resolve_data_layout, writable_path};
 pub use memory_store::{MemoryFileStore, data_root_memory_dir, user_memory_dir};
 pub use packages_db::{
     AfterCommit, Cleanup, CommittedTx, EntryKey, LedgerCommit, PACKAGES_TABLES, PackagesDb, PackagesDbError,

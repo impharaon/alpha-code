@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use codepuppy_account::{PlatformPurposeScope, ProcessEndpointOverrides, base64url};
 use codepuppy_automation::{RunPhase, RunRecord};
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, PackageId, ServerConnectionKey, ServerEndpoint,
-    ServerOwner, SessionId, WindowId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, PackageId, ServerConnectionKey, ServerEndpoint, ServerOwner,
+    SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
@@ -809,14 +809,13 @@ impl Engine {
         self.state().chats[session].running
     }
 
-    /// The engine of the windows ends by itself, as a crashed process does. Its sessions are on disk.
+    /// The engine ends by itself, as a crashed process does. Its sessions are on disk.
     pub fn crash(&self) {
         let (instance, generation) = {
             let mut state = self.state();
             state.asking.clear();
             state.chats.values_mut().for_each(|chat| chat.running = false);
-            let of_windows = |(_, start): &(usize, &EngineStart)| start.purpose == EnginePurpose::Interactive;
-            let (at, start) = state.starts.iter().enumerate().rfind(of_windows).unwrap();
+            let (at, start) = state.starts.iter().enumerate().next_back().unwrap();
             (EngineInstanceId(at as u64 + 1), start.generation)
         };
         self.disconnect_engine(instance);
@@ -824,20 +823,20 @@ impl Engine {
         watcher.unwrap().engine_lost(generation);
     }
 
-    pub fn starts_for(&self, purpose: EnginePurpose) -> usize {
-        self.state().starts.iter().filter(|start| start.purpose == purpose).count()
+    pub fn start_count(&self) -> usize {
+        self.state().starts.len()
     }
 }
 
-/// What a running engine says by itself. Automation runs are looked up, never followed.
+/// What a running engine says by itself.
 pub struct Live {
     pub connection: EngineConnectionHandle,
-    pub events: Option<EngineEventStream>,
+    pub events: EngineEventStream,
 }
 
 impl EngineLivePort for Live {
     fn next_notification(&self) -> Option<EngineLiveNotification> {
-        self.events.as_ref()?.recv_timeout(Duration::ZERO)
+        self.events.recv_timeout(Duration::ZERO)
     }
 
     fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
@@ -880,8 +879,8 @@ impl EngineActivatorPort for Engine {
             let mut state = self.state();
             state.models = state.platform.iter().cloned().chain(own).collect();
         }
-        let events = (start.purpose == EnginePurpose::Interactive).then(|| handle.subscribe());
-        if events.is_some() && !handle.subscription().wait_connected(PATIENCE) {
+        let events = handle.subscribe();
+        if !handle.subscription().wait_connected(PATIENCE) {
             return Err(StartFailure::clean("engine-stream-refused"));
         }
         let port = Arc::new(handle.clone());
@@ -1027,7 +1026,7 @@ impl World {
         let composed = self.root.compose();
         let ledger = PackagesDb::open_existing(&composed.layout, Arc::new(PlatformWriteHardening)).unwrap().unwrap();
         let inputs = RuntimeSnapshotInputs {
-            plugin_data: &composed.engine_storage.interactive.data_home,
+            plugin_data: &composed.engine_storage.data_home,
             platform: None,
             trust_prompt_version: 1,
             unavailable_entries: &HashSet::new(),

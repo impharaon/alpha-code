@@ -3,15 +3,19 @@
 //! workspace comes only from an explicit choice: `--workspace <absolute dir>`, a `codepuppy://chat`
 //! link or a later choice in a window.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, IdError, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_models::{AccountFacts, CatalogFacts};
+use codepuppy_platform::{
+    DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, claim_instance, directory_identity, host_target,
+    prepare_channel_root,
+};
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{Env, single_instance, url_schemes};
 use feature_settings::SettingsSectionTab;
@@ -66,6 +70,9 @@ const APPLICATION_ID: &str = match BUILD_CHANNEL {
     BuildChannel::Beta => "com.tide.codepuppy.native.beta",
     BuildChannel::Prod => "com.tide.codepuppy.native",
 };
+
+/// How long a launch waits for the process that runs already: longer than that one takes to quit.
+const HANDED_OVER_WITHIN: Duration = Duration::from_secs(15);
 
 /// How the process runs its window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,13 +213,18 @@ pub(crate) struct LaterLaunch {
     pub(crate) links: Vec<String>,
 }
 
-/// Reads the arguments a later launch hands over. That process has checked them before it did, so what
-/// cannot be read here asks for nothing and the running application only comes forward.
-pub(crate) fn later_launch(arguments: Vec<OsString>) -> LaterLaunch {
-    let arguments = arguments.into_iter().filter_map(|argument| argument.into_string().ok());
-    let Ok(options) = parse_arguments(arguments) else { return LaterLaunch::default() };
-    let workspace = options.workspace.and_then(|path| chosen_folder(&path).ok());
-    LaterLaunch { workspace, links: options.deep_links }
+impl From<HandedLaunch> for LaterLaunch {
+    /// A folder that cannot be opened here is not asked for.
+    fn from(launch: HandedLaunch) -> Self {
+        let workspace = launch.workspace.and_then(|path| chosen_folder(Path::new(&path)).ok());
+        Self { workspace, links: launch.deep_links }
+    }
+}
+
+/// What `options` ask of the process that runs already.
+fn handed_launch(options: &LaunchOptions) -> HandedLaunch {
+    let workspace = options.workspace.as_deref().map(|path| path.to_string_lossy().into_owned());
+    HandedLaunch { workspace, deep_links: options.deep_links.clone() }
 }
 
 /// The folder a `--workspace` argument names.
@@ -220,21 +232,34 @@ fn chosen_folder(path: &Path) -> Result<CanonicalDirectory, IdError> {
     CanonicalDirectory::new(path.to_string_lossy().into_owned())
 }
 
-/// Makes this process the only one of its data root, and says whether it is. When another one runs
-/// already, this launch's links and folder are with it by now. macOS does the same for a package by
-/// itself. Copies on data roots of their own run side by side.
-fn claim_data_root(options: &LaunchOptions) -> Result<bool, LaunchError> {
-    // Every argument is read here, the ones of a later launch by `later_launch`. The window toolkit
-    // would hand on the links among them a second time, so it is told that none is one. Links the
-    // system opens in a running application do not come as arguments and are not affected.
+/// Makes this process the only one of its data root, however that is spelled and wherever the program
+/// lies. When another one runs already, this launch's links and folder are with it. Copies on data roots of
+/// their own run side by side. A root that cannot be prepared is nobody's; starting on it says why.
+pub fn claim_data_root(options: &LaunchOptions) -> Result<InstanceClaim, LaunchError> {
+    // Every argument is read here. The window toolkit would hand on the links among them a second time,
+    // so it is told that none is one. Links the system opens in a running application do not come as
+    // arguments and are not affected.
     url_schemes(std::iter::empty::<&str>());
-    let root = channel_layout(options.data_root.as_deref())?.root;
-    Ok(single_instance(&instance_id(root.as_path())))
+    let layout = channel_layout(options.data_root.as_deref())?;
+    if prepare_channel_root(&layout).is_err() {
+        return Ok(InstanceClaim::Unanswered);
+    }
+    let claim = claim_instance(layout.root.as_path(), &handed_launch(options), HANDED_OVER_WITHIN);
+    if host_target() != HostTarget::MacOs
+        && !matches!(claim, InstanceClaim::Unanswered)
+        && let Ok(root) = directory_identity(layout.root.as_path())
+    {
+        // Windows and Linux let a window come forward only when the process the user just started passes
+        // that right on, which the window toolkit does. It carries nothing else and decides nothing.
+        single_instance(&instance_id(&root));
+    }
+    Ok(claim)
 }
 
-/// The name under which the process of `data_root` is found. It names a socket, whose path is short.
-fn instance_id(data_root: &Path) -> String {
-    let digest = codepuppy_platform::crypto::sha256(data_root.as_os_str().as_encoded_bytes()).to_hex();
+/// The name under which the window toolkit finds the process of `root`.
+fn instance_id(root: &DirectoryIdentity) -> String {
+    let named = format!("{}:{}", root.device, root.inode);
+    let digest = codepuppy_platform::crypto::sha256(named.as_bytes()).to_hex();
     format!("{APPLICATION_ID}.{}", digest.get(..12).unwrap_or_default())
 }
 
@@ -408,10 +433,16 @@ pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchErro
 pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
     match options.mode {
         LaunchMode::Window => {
-            if !claim_data_root(options)? {
-                return Ok(());
-            }
+            let instance = match claim_data_root(options)? {
+                InstanceClaim::First(instance) => Some(instance),
+                InstanceClaim::HandedOver => return Ok(()),
+                // The user asked for a window: a process nobody can reach does not keep it from them.
+                InstanceClaim::Unanswered => None,
+            };
             let host = production_host(options.data_root.as_deref(), options.workspace.as_deref())?;
+            if let Some(instance) = instance {
+                host.answer_launches(instance);
+            }
             // A refused link changes nothing; the window still opens.
             hand_over_links(&host, &options.deep_links);
             host.open_window(Surface::Models).app(WINDOW_TITLE).run();
@@ -484,10 +515,10 @@ mod tests {
     }
 
     #[test]
-    fn a_later_launch_asks_for_its_folder_and_links_and_an_unreadable_one_for_nothing() {
+    fn a_later_launch_asks_for_its_folder_and_links_and_an_unusable_folder_for_nothing() {
         let folder = std::env::temp_dir().join("cp-later-folder");
         let text = folder.to_string_lossy().into_owned();
-        let asked = |arguments: &[&str]| later_launch(arguments.iter().map(Into::into).collect());
+        let asked = |arguments: &[&str]| LaterLaunch::from(handed_launch(&parse(arguments).unwrap()));
         let links = vec![String::from("codepuppy://chat?prompt=hi")];
         assert_eq!(
             asked(&["--workspace", &text, &links[0]]),
@@ -495,13 +526,15 @@ mod tests {
         );
         assert_eq!(asked(&[&links[0]]), LaterLaunch { workspace: None, links });
         assert_eq!(asked(&[]), LaterLaunch::default());
-        assert_eq!(asked(&["--surprise"]), LaterLaunch::default());
+        let unusable = HandedLaunch { workspace: Some(String::from("beside/me")), deep_links: Vec::new() };
+        assert_eq!(LaterLaunch::from(unusable), LaterLaunch::default());
     }
 
     #[test]
     fn copies_on_data_roots_of_their_own_are_applications_of_their_own() {
-        let (one, other) = (instance_id(Path::new("/data/one")), instance_id(Path::new("/data/other")));
-        assert_eq!(one, instance_id(Path::new("/data/one")), "a later launch finds the one that runs");
+        let root = |path: &str, inode| DirectoryIdentity { canonical: PathBuf::from(path), device: 1, inode };
+        let (one, other) = (instance_id(&root("/data/one", 1)), instance_id(&root("/data/other", 2)));
+        assert_eq!(one, instance_id(&root("/data/moved", 1)), "a later launch finds the one that runs");
         assert_ne!(one, other);
         assert!(one.starts_with(APPLICATION_ID) && one.len() < 48, "{one} names a socket");
     }

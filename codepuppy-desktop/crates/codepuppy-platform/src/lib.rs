@@ -22,6 +22,7 @@ pub mod proxy;
 pub mod pty;
 pub mod release_manifest;
 pub mod signature;
+pub mod single_instance;
 mod subprocess;
 pub mod wake;
 pub mod web_surface;
@@ -71,10 +72,11 @@ pub use release_manifest::{
     ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError, verify_release_manifest,
 };
 pub use signature::{CatalogSignatureVerifier, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES, ed25519_spki_der};
+pub use single_instance::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
 pub use wake::{DEFAULT_WAKE_THRESHOLD, WakeDetector};
 pub use web_surface::{
     ManagedWebSurfaceCarrier, NativeWebViewBackend, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfacePolicy,
-    SurfaceSpec, WebOrigin, WebSurfaceCarrier, WebSurfaceError, WebSurfaceHandle, WebSurfaceRequest,
+    SurfaceSpec, WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError, WebSurfaceHandle, WebSurfaceRequest,
 };
 
 /// Operating system the binary was built for.

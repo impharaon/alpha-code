@@ -2,8 +2,8 @@
 //! the surface policy enforced a second time, and the documents of the two registered schemes.
 //!
 //! What it does itself, on every target and without `unsafe`:
-//! - a wallet session owns `<Partitions>/wallet-epoch-<N>`, readable by its owner only, and a wipe
-//!   removes that directory from the disk; every other profile leaves nothing there;
+//! - a wallet session owns the directory of its partition below `Partitions/`, readable by its owner
+//!   only, and a wipe removes that directory from the disk; every other profile leaves nothing there;
 //! - a load is answered from the bytes registered for it, with the response headers its policy
 //!   demands, and is refused outside the policy's scope whatever the caller checked before;
 //! - each on-screen surface has a [`NativeSlotToken`] and its placement, and an offscreen capture has
@@ -16,7 +16,7 @@
 //! admitted address and not a drawn page, and a [`CaptureFrame`] is a layout without pixels. No
 //! browser process is started in its place.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{fmt, fs, io};
@@ -101,11 +101,17 @@ pub struct WebSurfaceState {
 struct Open {
     slots: u64,
     surfaces: BTreeMap<WebSurfaceHandle, WebSurfaceState>,
+    /// The partitions being removed from the disk now: no surface may open one.
+    wiping: BTreeSet<String>,
 }
+
+/// Hears of every use of the disk, on the thread that is about to make it.
+type DiskWatch = Arc<dyn Fn() + Send + Sync>;
 
 /// Web surfaces over the `Partitions/` directory of one channel data root.
 pub struct PlatformWebSurfaceBackend {
     partitions: PathBuf,
+    disk: Mutex<Option<DiskWatch>>,
     documents: Mutex<Option<Arc<dyn PreviewDocumentSource>>>,
     open: Mutex<Open>,
 }
@@ -123,7 +129,19 @@ impl PlatformWebSurfaceBackend {
     /// A backend that keeps persistent partitions below `partitions`. Nothing is created or read
     /// before a surface is opened.
     pub fn new(partitions: PathBuf) -> Self {
-        Self { partitions, documents: Mutex::default(), open: Mutex::default() }
+        Self { partitions, disk: Mutex::default(), documents: Mutex::default(), open: Mutex::default() }
+    }
+
+    /// Has `watch` called before every use of the disk, on the thread that makes it.
+    pub fn watch_disk(&self, watch: impl Fn() + Send + Sync + 'static) {
+        *self.disk.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(watch));
+    }
+
+    fn note_disk(&self) {
+        let watch = self.disk.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(watch) = watch {
+            watch();
+        }
     }
 
     /// Registers where preview documents come from. Without a source none can be loaded.
@@ -157,6 +175,7 @@ impl PlatformWebSurfaceBackend {
     /// Creates the directory of the partition `name`, or takes the one an earlier run left.
     fn create_storage(&self, name: &str) -> io::Result<PathBuf> {
         let directory = self.storage_of(name)?;
+        self.note_disk();
         if let Some(root) = self.partitions.parent().filter(|root| !root.exists()) {
             fs::create_dir_all(root)?;
             restrict_directory_to_owner(root)?;
@@ -170,6 +189,7 @@ impl PlatformWebSurfaceBackend {
     /// Removes the directory of the partition `name` from the disk. One that is not there is wiped.
     fn remove_storage(&self, name: &str) -> io::Result<()> {
         let directory = self.storage_of(name)?;
+        self.note_disk();
         let Some(root) = existing(&self.partitions)? else { return Ok(()) };
         if !root.is_dir() {
             return Err(io::Error::from(io::ErrorKind::NotADirectory));
@@ -268,7 +288,8 @@ fn is_origin_root(url: &str) -> bool {
 impl NativeWebViewBackend for PlatformWebSurfaceBackend {
     fn create(&self, handle: WebSurfaceHandle, policy: &SurfacePolicy) -> Result<(), BackendFailure> {
         let mut open = self.open();
-        if open.surfaces.contains_key(&handle) || !is_closed_profile(policy) {
+        let taken = open.surfaces.contains_key(&handle) || open.wiping.contains(&policy.partition.name);
+        if taken || !is_closed_profile(policy) {
             return Err(BackendFailure);
         }
         let storage = if policy.partition.persistent {
@@ -340,15 +361,25 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
     }
 
     fn wipe_partition(&self, partition: &PartitionSpec) -> Result<(), BackendFailure> {
-        let open = self.open();
-        // Storage a surface still writes to would be back after the wipe.
-        if open.surfaces.values().any(|state| state.policy.partition.name == partition.name) {
-            return Err(BackendFailure);
+        if !partition.persistent {
+            return Ok(());
         }
-        if partition.persistent { self.remove_storage(&partition.name).map_err(|_| BackendFailure) } else { Ok(()) }
+        {
+            let mut open = self.open();
+            // Storage a surface still writes to would be back after the wipe.
+            let used = open.surfaces.values().any(|state| state.policy.partition.name == partition.name);
+            if used || !open.wiping.insert(partition.name.clone()) {
+                return Err(BackendFailure);
+            }
+        }
+        // The disk may take its time: no other surface waits for it.
+        let removed = self.remove_storage(&partition.name);
+        self.open().wiping.remove(&partition.name);
+        removed.map_err(|_| BackendFailure)
     }
 
     fn stored_partitions(&self) -> Result<Vec<PartitionSpec>, BackendFailure> {
+        self.note_disk();
         let entries = match fs::read_dir(&self.partitions) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

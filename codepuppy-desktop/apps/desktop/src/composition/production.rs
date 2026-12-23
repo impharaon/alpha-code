@@ -468,7 +468,10 @@ pub fn production_ports(
             .map(|connectors| Arc::new(EngineConnectorLauncher(connectors)) as Arc<dyn ConnectorLauncher>),
     };
     let partitions = composition.layout.path(LayoutKey::Partitions).to_path_buf();
-    let web_surfaces = ManagedWebSurfaceCarrier::new(PlatformWebSurfaceBackend::new(partitions), wallet, FIRST_EPOCH);
+    let web_views = PlatformWebSurfaceBackend::new(partitions);
+    let watched = Arc::clone(&diagnostics);
+    web_views.watch_disk(move || watched.frame().note_blocking());
+    let web_surfaces = ManagedWebSurfaceCarrier::new(web_views, wallet, FIRST_EPOCH);
     ProductionPorts {
         clock,
         ids,

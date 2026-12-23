@@ -7,7 +7,9 @@ status: approved
 spec: SPEC-child-process-write-fence
 spec_version: 9
 coverage:
-  - {spec_version: 10, clauses: [BR-03, BR-09, BR-10, BR-11, AC-05, AC-10, AC-11, AC-12, AC-13, AC-14], by: DESIGN-safety-4tier-scheme-b, evidence: "四档设计 §4.6、§4.7、§10"}
+  - {spec_version: 10, clauses: [BR-03, AC-05], evidence: "本设计的机制继续有效"}
+  - {spec_version: 10, clauses: [BR-03, AC-05], by: DESIGN-safety-4tier-scheme-b, evidence: "四档设计 §4.6、§4.7、§10"}
+  - {spec_version: 10, clauses: [BR-09, BR-10, BR-11, AC-10, AC-11, AC-12, AC-13, AC-14], unaffected: "只改档位名称，机制不变"}
 review:
   rounds: 1
   reviewed_sha: "33a2ec3a08b936b9171ed9f757f097d0705e630d"
@@ -21,7 +23,7 @@ last_reviewed: 2026-11-30
 > **状态与适用范围（2026-12-23 登记）**　原状态 `frozen` 指「技术设计审查后由编排器冻结」，契约 1.1 不再使用这个词，改记为 `approved`，含义不变，也不是新的 owner 批准。
 >
 > - 历史基线：按规格 v9 冻结（2026-11-30），历次审查见文首 `review` 与各增量 §10。
-> - 已批准的要求：规格 v10，owner 2026-11-30 批准。v9 之后的十条改动由四档设计承接。
+> - 已批准的要求：规格 v10，owner 2026-11-30 批准。v9 之后，BR-03、AC-05 的改动由本设计和四档设计共同承接，另八条只改档位名称。
 > - 现在怎么用：引擎侧执行单元与围栏内容两端共用。桌面侧的写入方、界面和进程接法只适用于旧端，原生端由 EP-01、EP-04、EP-12 承接。
 
 

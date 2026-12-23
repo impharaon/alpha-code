@@ -7,6 +7,7 @@ status: approved
 spec: SPEC-safety-4tier-scheme-b
 spec_version: 1
 coverage:
+  - {spec_version: 2, clauses: [BR-04], evidence: "§4.8 主进程拒绝自动化解除沙盒"}
   - {spec_version: 2, clauses: [BR-04], by: DESIGN-unattended-run-permissions, evidence: "自动化一律按自动档"}
 review:
   rounds: 2

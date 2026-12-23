@@ -8,7 +8,10 @@ design_version: "3.6"
 spec: SPEC-secrets-usable-not-visible
 spec_version: 7
 coverage:
-  - {spec_version: 8, clauses: [BR-01, BR-02, BR-03, BR-05, BR-06, BR-07, AC-01, AC-02, AC-05, AC-11], by: DESIGN-safety-4tier-scheme-b, evidence: "四档设计 §4.12、§10"}
+  - {spec_version: 8, clauses: [BR-02, BR-05, AC-01, AC-02], evidence: "本设计的机制继续有效"}
+  - {spec_version: 8, clauses: [BR-02, BR-05, AC-01, AC-02], by: DESIGN-safety-4tier-scheme-b, evidence: "四档设计 §4.1、§4.2、§4.6、§4.9、§4.10、§4.12"}
+  - {spec_version: 8, clauses: [AC-05, AC-11], unaffected: "只改档位名称，机制不变"}
+  - {spec_version: 8, clauses: [BR-01, BR-03, BR-06, BR-07], unaffected: "只把引用补成跨仓全名，要求未变"}
 review:
   rounds: 4
   reviewed_sha: "929ede45f7"
@@ -22,7 +25,7 @@ last_reviewed: 2026-11-30
 > **状态与适用范围（2026-12-23 登记）**　原状态 `frozen` 指「技术设计审查后由编排器冻结」，契约 1.1 不再使用这个词，改记为 `approved`，含义不变，也不是新的 owner 批准。
 >
 > - 历史基线：v3.6 按规格 v7 冻结（2026-11-30）。
-> - 已批准的要求：规格 v8，owner 2026-11-30 批准。v7 之后的十条改动由四档设计承接。
+> - 已批准的要求：规格 v8，owner 2026-11-30 批准。v7 之后，四条的四档改动由本设计和四档设计共同承接，两条只改档位名称，四条只改引用。
 > - 现在怎么用：遮盖在引擎侧执行，两端共用。凭据表由桌面交付，旧端主进程的写入与推送只适用于旧端，原生端由 EP-06、EP-08 承接。
 
 

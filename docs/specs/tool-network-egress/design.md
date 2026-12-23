@@ -7,7 +7,10 @@ status: approved
 spec: SPEC-tool-network-egress
 spec_version: 3
 coverage:
-  - {spec_version: 4, clauses: [BR-02, BR-04, BR-05, BR-06, BR-07, BR-08, BR-11, AC-01, AC-06, AC-08], by: DESIGN-safety-4tier-scheme-b, evidence: "四档设计 §4.7、§4.12"}
+  - {spec_version: 4, clauses: [BR-02, BR-05, AC-01, AC-06], evidence: "本设计的机制继续有效"}
+  - {spec_version: 4, clauses: [BR-02, BR-05, AC-01, AC-06], by: DESIGN-safety-4tier-scheme-b, evidence: "四档设计 §4.1、§4.5、§4.6、§4.8、§4.12、§6"}
+  - {spec_version: 4, clauses: [BR-08, AC-08], unaffected: "只改档位名称，机制不变"}
+  - {spec_version: 4, clauses: [BR-04, BR-06, BR-07, BR-11], unaffected: "只把引用补成跨仓全名，要求未变"}
 review:
   rounds: 1
   reviewed_sha: "18cd91b67f"
@@ -21,11 +24,11 @@ last_reviewed: 2026-11-27
 > **状态与适用范围（2026-12-23 登记）**　原状态 `frozen` 指「技术设计审查后由编排器冻结」，契约 1.1 不再使用这个词，改记为 `approved`，含义不变，也不是新的 owner 批准。
 >
 > - 历史基线：按规格 v3 冻结（2026-11-27）。
-> - 已批准的要求：规格 v4，owner 2026-11-30 批准。v3 之后的十条改动由四档设计承接。
+> - 已批准的要求：规格 v4，owner 2026-11-30 批准。v3 之后，四条的执行单元与档位改动由本设计和四档设计共同承接，两条只改档位名称，四条只改引用。
 > - 现在怎么用：代理判定规则、站点记忆和对话卡片的行为继续有效。旧端 main 的代理与 IPC 实现只适用于旧端，原生端由 `codepuppy-permissions` 与平台代理承接，见 EP-13。
 
 
-> **规格 v3 → v4 差量（2026-12-23 登记）**　差量：四档命名与执行单元边界。承接：[四档设计](../../design/safety-4tier-scheme-b.md) §4.7、§4.12。实现：`4ea3f8e21b`（#1872）。旧端场景：`network-egress.engine.cases.ts`。代理规则不变。本次只登记对应关系，没有重跑场景。
+> **规格 v3 → v4 差量（2026-12-23 登记）**　差量：四档命名与执行单元边界。承接：[四档设计](../../design/safety-4tier-scheme-b.md) §4.1、§4.5、§4.6、§4.8、§4.12。实现：`4ea3f8e21b`（#1872）。旧端场景：`network-egress.engine.cases.ts`。代理规则不变。本次只登记对应关系，没有重跑场景。
 >
 > **原生端**　共用边界、哪些条款仍有约束、还缺什么，见[原生执行与权限](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md)。下文 Electron 路径和行号是旧端实现证据。
 

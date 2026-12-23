@@ -7,7 +7,9 @@ status: approved
 spec: SPEC-engine-config-fence
 spec_version: 3
 coverage:
-  - {spec_version: 4, clauses: [BR-01, AC-04, AC-08], by: DESIGN-safety-4tier-scheme-b, evidence: "执行单元边界与四档命名，四档设计 §4.6"}
+  - {spec_version: 4, clauses: [BR-01, AC-04], evidence: "本设计的机制继续有效"}
+  - {spec_version: 4, clauses: [BR-01, AC-04], by: DESIGN-safety-4tier-scheme-b, evidence: "四档设计 §4.1、§4.6、§4.7、§4.9、§4.10"}
+  - {spec_version: 4, clauses: [AC-08], unaffected: "只改档位名称，机制不变"}
 review:
   rounds: 4           # R1 审 4875af11e2 全文;R2 审 4875af11e2..6e372bc83f 修订范围(同一 Claude Opus 审查员,只读,非作者);R3 审代码 1dd5094c58 + 设计 af6b438b0c 的 D18 范围(Codex gpt-6.3-astra xhigh 与 agy gemini-4-carbon high 并行,只读,非作者);R4 审设计 3e15e2208d 的 D21–D24 范围(同两家并行,只读,非作者)
   reviewed_sha: "3e15e2208d"

@@ -513,6 +513,7 @@ fn an_automation_prompt_waits_until_it_is_steered() {
     };
     let request = StageRequest {
         automation: AutomationId::new("auto_1").unwrap(),
+        workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
         delivery: PromptDelivery::Queue,
@@ -1452,6 +1453,7 @@ fn the_engine_of_this_repository_works_through_every_port() {
     };
     let request = StageRequest {
         automation: AutomationId::new("auto_1").unwrap(),
+        workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
         delivery: PromptDelivery::Queue,

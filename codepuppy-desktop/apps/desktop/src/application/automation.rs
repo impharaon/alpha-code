@@ -255,9 +255,10 @@ impl HostCore {
         Ok(())
     }
 
-    /// Makes an automation that does `instructions` on the schedule at `index` of those on offer. They
-    /// are what `window` typed for it, or the message of its chat, and are gone from there once they
-    /// are on their way.
+    /// Makes an automation that does `instructions` on the schedule at `index` of those on offer, in the
+    /// project `window` has open now: it goes on working there whatever is opened later. The instructions
+    /// are what `window` typed for it, or the message of its chat, and are gone from there once they are on
+    /// their way.
     fn create_automation(&mut self, window: WindowId, instructions: String, index: usize) -> Result<(), HostError> {
         let unknown = AutomationError::Domain(codepuppy_automation::DomainError::InvalidSchedule);
         let schedule = *NEW_SCHEDULES.get(index).ok_or(unknown)?;
@@ -279,6 +280,8 @@ impl HostCore {
             next_due: None,
             queued: None,
         };
+        let project =
+            self.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| chat.directory.clone());
         let draft = written_in.clone();
         let settled = move |core: &mut HostCore, result: Result<(), AutomationError>| {
             // One that could not be written is part of the state all the same, and written with the next
@@ -300,8 +303,9 @@ impl HostCore {
             }
             result.err().map(HostError::from)
         };
-        let change =
-            |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| host.upsert(task, ids, clock);
+        let change = |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
+            host.create(task, project, ids, clock)
+        };
         let job = AutomationJob { window: Some(window), change: Box::new(change), settled: Box::new(settled) };
         self.automation_job(job, None)?;
         if typed && let Some(state) = self.windows.get_mut(&window) {
@@ -735,10 +739,14 @@ mod tests {
     use codepuppy_contracts::models::EngineModelFacts;
     use codepuppy_contracts::ports::{ManualClock, MonotonicInstant, SequentialIdMint};
     use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
-    use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
+    use codepuppy_contracts::session::{
+        ElicitationResolution, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot,
+    };
     use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
     use codepuppy_engine::sidecar_wire::UnattendedSession;
-    use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError, UnattendedDelivery};
+    use codepuppy_engine::{
+        EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, UnattendedDelivery,
+    };
     use codepuppy_models::{CatalogError, EngineModelsSnapshot};
     use codepuppy_session::timeline::{EventSeq, TimelineEvent};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
@@ -749,8 +757,8 @@ mod tests {
     use crate::HostEnvironment;
     use crate::composition::StartOrder;
     use crate::composition::engine::{
-        EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineSite,
-        EngineStart,
+        DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts,
+        EngineSite, EngineStart,
     };
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
@@ -835,6 +843,8 @@ mod tests {
         items: Mutex<BTreeMap<MessageId, Item>>,
         /// What the runs were told to do, in the order they were staged.
         prompts: Mutex<Vec<String>>,
+        /// The projects they were staged in.
+        projects: Mutex<Vec<Option<CanonicalDirectory>>>,
         loss: Mutex<Option<Loss>>,
         /// Lookups still to go unanswered.
         unreachable: AtomicUsize,
@@ -848,6 +858,13 @@ mod tests {
         asks: Mutex<Vec<EngineApproval>>,
         /// The subagents, each with the session it works for.
         works_for: Mutex<BTreeMap<SessionId, SessionId>>,
+        /// The folders opened in the fence, and how many prompts were staged before each.
+        opened: Mutex<Vec<(String, usize)>>,
+        /// What becomes of the next of them; the ones after are open.
+        fence: Mutex<VecDeque<DirectoryOpened>>,
+        /// The questions that wait, each with the folder it is asked in, and those that were taken back.
+        questions: Mutex<Vec<(CanonicalDirectory, EngineElicitation)>>,
+        taken_back: Mutex<Vec<String>>,
     }
 
     impl Inbox {
@@ -930,6 +947,7 @@ mod tests {
                 self.unannounced.fetch_add(1, Ordering::SeqCst);
             }
             self.prompts.lock().unwrap().push(request.prompt.clone());
+            self.projects.lock().unwrap().push(request.workspace_directory.clone());
             self.items.lock().unwrap().insert(request.staged.message_id.clone(), Item::Waiting);
             if self.lost(Loss::StageReceipt) { Err(unanswered()) } else { Ok(()) }
         }
@@ -1031,6 +1049,13 @@ mod tests {
         fn control(&self, _: &EngineControl) -> Result<(), ControlFailure> {
             panic!("an automation controls no chat turn")
         }
+
+        fn settle_elicitation(&self, reply: &codepuppy_session::ElicitationReply) -> Result<(), ControlFailure> {
+            assert!(matches!(reply.resolution, ElicitationResolution::Cancelled { .. }), "nobody answers for a run");
+            self.0.inbox.questions.lock().unwrap().retain(|(_, asked)| asked.prompt.id != reply.id);
+            self.0.inbox.taken_back.lock().unwrap().push(reply.id.to_string());
+            Ok(())
+        }
     }
 
     impl ApprovalReplyPort for Chat {
@@ -1074,6 +1099,18 @@ mod tests {
         fn lineage(&self, session: &SessionId, _: &CanonicalDirectory) -> Option<Vec<SessionId>> {
             let works_for = self.0.inbox.works_for.lock().unwrap();
             Some(std::iter::successors(Some(session.clone()), |session| works_for.get(session).cloned()).collect())
+        }
+
+        fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
+            let questions = self.0.inbox.questions.lock().unwrap();
+            Ok(questions.iter().filter(|(folder, _)| folder == directory).map(|(_, asked)| asked.clone()).collect())
+        }
+
+        fn open_directories(&self, directories: &[CanonicalDirectory], _: Duration) -> DirectoryOpened {
+            let staged = self.0.inbox.stages.load(Ordering::SeqCst);
+            let opened = directories.iter().map(|directory| (directory.as_str().to_owned(), staged));
+            self.0.inbox.opened.lock().unwrap().extend(opened);
+            self.0.inbox.fence.lock().unwrap().pop_front().unwrap_or(DirectoryOpened::Opened)
         }
 
         fn extension_active(&self) -> bool {
@@ -2195,6 +2232,92 @@ mod tests {
         press(&mut rt, "automation/new-create");
         rest(&host);
         assert_eq!(host.automation_snapshot().unwrap().tasks.len(), 1, "one press, one task");
+    }
+
+    /// The folder `name`, opened in `window` by typing its path.
+    fn open_folder(host: &DesktopHost, window: WindowId, name: &str) -> CanonicalDirectory {
+        let folder = std::env::temp_dir().join(name);
+        codepuppy_storage::write_durable(
+            &folder.join("README.md"),
+            b"a project",
+            codepuppy_contracts::storage::Confidentiality::Ordinary,
+            &crate::PlatformWriteHardening,
+        )
+        .unwrap();
+        host.workspace_action(window, WorkspaceAction::OpenDirectory { path: folder.to_str().unwrap().to_owned() })
+            .unwrap();
+        drive(host, "the folder", |host| host.chat(window).is_some_and(|chat| chat.directory.as_str().ends_with(name)));
+        host.chat(window).unwrap().directory
+    }
+
+    /// AC-11: an automation belongs to the project it was made in. It runs there after the window went on to
+    /// another one and the application was started again, in an engine that may write there; what the run asks
+    /// while nobody listens is taken back although no window has that project open.
+    #[test]
+    fn an_automation_runs_in_the_project_it_was_made_in_wherever_the_window_went_since() {
+        const FIELD: &str = "automation/new-instructions";
+        let world = World::new("made-in-a-project");
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        let project = open_folder(&host, window, "cp-automation-project-made-in");
+        host.set_surface(window, Surface::Automations);
+        type_into(&mut rt, FIELD, "summarise");
+        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !host.automation_snapshot().unwrap().tasks.is_empty());
+        let other = open_folder(&host, window, "cp-automation-project-went-to");
+        assert_ne!(project, other);
+        rest(&host);
+        let kept: serde_json::Value =
+            serde_json::from_slice(world.disk.automations.lock().unwrap().as_deref().unwrap()).unwrap();
+        assert_eq!(kept["tasks"][0]["workspaceDirectory"], project.as_str(), "{kept}");
+        drop((rt, host));
+
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        rest(&host);
+        assert_ne!(host.chat(window).map(|chat| chat.directory), Some(project.clone()));
+        world.clock.advance_millis(HOUR);
+        drive(&host, "its run", runs_now);
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
+        let opened = world.inbox().opened.lock().unwrap().clone();
+        assert_eq!(*world.inbox().projects.lock().unwrap(), [Some(project.clone())]);
+        assert_eq!(opened.first(), Some(&(project.as_str().to_owned(), 0)), "before anything of the run was sent");
+        assert!(opened.iter().all(|(folder, _)| folder == project.as_str()), "{opened:?}");
+
+        let run = only_run(&host).staged.session_id;
+        let form = format!(r#"{{ "id": "frm_1", "sessionID": "{}", "title": "?", "fields": [] }}"#, run.as_str());
+        let asked = EngineElicitation { prompt: serde_json::from_str(&form).unwrap(), directory: Ok(project.clone()) };
+        world.inbox().questions.lock().unwrap().push((project, asked));
+        world.inbox().says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+        rest(&host);
+        assert_eq!(*world.inbox().taken_back.lock().unwrap(), ["frm_1"]);
+    }
+
+    /// A run is not sent while it is open whether it may write in its project. One the engine will not open
+    /// keeps nothing back: what the run may not do there it is told as any other turn is.
+    #[test]
+    fn a_run_waits_until_it_is_known_whether_its_project_is_open_to_the_engine() {
+        const FIELD: &str = "automation/new-instructions";
+        let world = World::new("project-unsure");
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        let project = open_folder(&host, window, "cp-automation-project-unsure");
+        host.set_surface(window, Surface::Automations);
+        type_into(&mut rt, FIELD, "summarise");
+        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !host.automation_snapshot().unwrap().tasks.is_empty());
+        rest(&host);
+        let answers = [DirectoryOpened::Unconfirmed, DirectoryOpened::Refused];
+        world.inbox().fence.lock().unwrap().extend(answers);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the refusal", |host| host.job_error(window).is_some());
+        rest(&host);
+        assert_eq!((runs(&host).len(), world.inbox().counts()), (0, (0, 0, 0)));
+
+        world.pass(RETRY_AFTER);
+        drive(&host, "the run", runs_now);
+        assert_eq!((runs(&host).len(), world.inbox().counts()), (1, (1, 1, 1)), "the slot was still due");
+        assert_eq!(*world.inbox().projects.lock().unwrap(), [Some(project)]);
     }
 
     // ── changing and removing an automation ─────────────────────────────────────────────────

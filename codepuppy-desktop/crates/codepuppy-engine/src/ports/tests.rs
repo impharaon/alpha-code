@@ -596,6 +596,21 @@ fn a_question_is_ended_once_where_it_was_asked() {
         assert_eq!(external(&server).settle_elicitation(&reply(of_session, answer())), Err(failure));
         assert_eq!(server.lines().len(), 1, "sent once");
     }
+
+    // One that is over needs no taking back. Anything else says that the asker may still wait.
+    let cases: [(Answers, Result<(), ControlFailure>); 6] = [
+        (|_| error(404, "FormNotFoundError"), Ok(())),
+        (|_| error(404, "SessionNotFoundError"), Ok(())),
+        (|_| error(409, "FormAlreadySettledError"), Ok(())),
+        (|_| error(404, "RouteNotFound"), Err(ControlFailure::Refused)),
+        (|_| error(400, "InvalidRequestError"), Err(ControlFailure::Refused)),
+        (|_| Reply::Drop, Err(ControlFailure::Unconfirmed)),
+    ];
+    for (answered, outcome) in cases {
+        let server = questioning(answered);
+        assert_eq!(external(&server).settle_elicitation(&reply(of_session, cancelled(None))), outcome);
+        assert_eq!(server.lines().len(), 1, "sent once");
+    }
 }
 
 #[test]
@@ -770,21 +785,34 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
     let request = StageRequest {
         staged: staged(),
         automation: AutomationId::new("daily").unwrap(),
+        workspace_directory: None,
         prompt: String::from("summarise"),
         delivery: PromptDelivery::Queue,
         resume: false,
     };
-    assert_eq!(connect(spec).stage(&request), Ok(()));
+    assert_eq!(connect(spec.clone()).stage(&request), Ok(()));
     let requests = server.requests();
     assert_eq!(server.lines(), ["POST /api/session", "POST /api/session/ses_1/prompt"]);
     let run = json!({ "codepuppyAutomationRunId": "run_1" });
     assert_eq!(
         requests[0].json(),
-        json!({ "id": "ses_1", "location": { "directory": "/automations" }, "metadata": run })
+        json!({ "id": "ses_1", "location": { "directory": "/automations" }, "metadata": run, "agent": "build" })
     );
     assert_eq!(
         requests[1].json(),
-        json!({ "id": "msg_1", "text": "summarise", "delivery": "queue", "resume": false, "metadata": run })
+        json!({
+            "id": "msg_1", "text": "summarise", "delivery": "queue", "resume": false, "metadata": run, "agent": "build"
+        })
+    );
+
+    // One that was made in a project works there, wherever the engine starts its own sessions.
+    let project = CanonicalDirectory::new("/work/project-b").unwrap();
+    let in_project = StageRequest { workspace_directory: Some(project), ..request.clone() };
+    assert_eq!(connect(spec).stage(&in_project), Ok(()));
+    let created = server.requests()[2].json();
+    assert_eq!(
+        (&created["location"], &created["agent"]),
+        (&json!({ "directory": "/work/project-b" }), &json!("build"))
     );
 
     let dropping = LoopbackServer::start(|request| match request.line().as_str() {

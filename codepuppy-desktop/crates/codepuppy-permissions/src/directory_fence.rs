@@ -1,10 +1,12 @@
 //! Directory-write approval with a symlink-swap guard (#1994, R4).
 //!
-//! The card shows a directory with the `(device, inode)` it had at that moment; both are part
-//! of the fingerprint. At decision time the coordinator re-stats the requested path and refuses
-//! with [`DomainError::FingerprintMismatch`] when the canonical directory or its identity changed
-//! — before the fence, the policy or the engine is touched. Only then does it grant the fence,
-//! persist the folder rule (persistent scopes), record the decision and send one `once` reply.
+//! The card shows one directory or several, each with the `(device, inode)` it had at that moment; both
+//! are part of the fingerprint. At decision time the coordinator re-stats every requested path and
+//! refuses with [`DomainError::FingerprintMismatch`] when the canonical directory or its identity
+//! changed — before the fence, the policy or the engine is touched. Only then does it grant the fence
+//! for all of them at once, persist their folder rules (persistent scopes), record the decision and send
+//! one `once` reply. A directory is only ever opened as itself, never through a parent it shares with
+//! another one, and none is while any of them may not be.
 //! Protected locations ([`crate::protected`]) are refused whatever the scope; a folder that only holds
 //! one may be granted, and the fence keeps what is protected in it closed.
 
@@ -33,6 +35,51 @@ pub struct DirectoryTargetIdentity {
     pub is_protected_subpath: bool,
 }
 
+/// The directories one request wants to write in: at least one, in the order it names them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DirectoryTargets(Vec<DirectoryTargetIdentity>);
+
+impl DirectoryTargets {
+    /// `None` for no target at all: such a request is no directory write.
+    pub fn new(targets: Vec<DirectoryTargetIdentity>) -> Option<Self> {
+        (!targets.is_empty()).then_some(Self(targets))
+    }
+
+    pub fn as_slice(&self) -> &[DirectoryTargetIdentity] {
+        &self.0
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, DirectoryTargetIdentity> {
+        self.0.iter()
+    }
+
+    /// The real directories, each once.
+    pub fn directories(&self) -> Vec<CanonicalDirectory> {
+        let mut directories: Vec<CanonicalDirectory> = Vec::with_capacity(self.0.len());
+        for target in &self.0 {
+            if !directories.contains(&target.canonical_dir) {
+                directories.push(target.canonical_dir.clone());
+            }
+        }
+        directories
+    }
+}
+
+impl From<DirectoryTargetIdentity> for DirectoryTargets {
+    fn from(target: DirectoryTargetIdentity) -> Self {
+        Self(vec![target])
+    }
+}
+
+impl<'a> IntoIterator for &'a DirectoryTargets {
+    type Item = &'a DirectoryTargetIdentity;
+    type IntoIter = std::slice::Iter<'a, DirectoryTargetIdentity>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// What a fresh stat of the requested path found.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DirectoryStat {
@@ -59,18 +106,37 @@ pub enum FenceGrantFailure {
 pub trait DirectoryApprovalPorts: Send + Sync {
     /// Resolves and stats the requested path now.
     fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure>;
-    /// Advances the Seatbelt / Windows fence revision so fenced code may write `directory`.
+    /// Advances the Seatbelt / Windows fence by one revision, so that fenced code may write every one of
+    /// `directories`, or none of them.
+    fn grant_fence_directories(
+        &self,
+        directories: &[CanonicalDirectory],
+        fence: &EpochFence,
+    ) -> Result<(), MutationFailure<FenceGrantFailure>>;
+    /// Saves the folder rules in the partition of a persistent scope, in one write.
+    fn persist_folder_rules(
+        &self,
+        scope: &ApprovalScope,
+        rules: &[CapabilityRule],
+    ) -> Result<(), MutationFailure<StorageFailure>>;
+
+    /// [`Self::grant_fence_directories`] for one directory.
     fn grant_fence_directory(
         &self,
         directory: &CanonicalDirectory,
         fence: &EpochFence,
-    ) -> Result<(), MutationFailure<FenceGrantFailure>>;
-    /// Saves the folder rule in the partition of a persistent scope.
+    ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+        self.grant_fence_directories(std::slice::from_ref(directory), fence)
+    }
+
+    /// [`Self::persist_folder_rules`] for one rule.
     fn persist_folder_rule(
         &self,
         scope: &ApprovalScope,
         rule: &CapabilityRule,
-    ) -> Result<(), MutationFailure<StorageFailure>>;
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        self.persist_folder_rules(scope, std::slice::from_ref(rule))
+    }
 }
 
 /// The rule that remembers a folder grant, as V1 saves it: the engine's `external_directory`
@@ -144,8 +210,9 @@ fn verify_identity(shown: &DirectoryTargetIdentity, directory: &dyn DirectoryApp
 
 impl PermissionsService {
     /// Decides a directory-write request: replay, admission and the protected-location check,
-    /// then the identity re-stat, then fence grant, folder rule, decision record and one `once`
-    /// reply. A replay of an unconfirmed reply re-checks the identity and only replies again.
+    /// then the identity re-stat, each of every target, then one fence grant, the folder rules, the
+    /// decision record and one `once` reply. A replay of an unconfirmed reply re-checks the identities
+    /// and only replies again.
     pub fn decide_directory_write(
         &mut self,
         decision: &DirectoryWriteDecision<'_>,
@@ -168,13 +235,14 @@ impl PermissionsService {
             // Asked as a generic request: the card never showed a directory to re-check.
             return Err(DomainError::NotADirectoryTarget);
         }
-        if protected.protects(shown) {
+        if shown.iter().any(|target| protected.protects(target)) {
             return Err(DomainError::ProtectedTarget);
         }
-        verify_identity(shown, directory)?;
+        shown.iter().try_for_each(|target| verify_identity(target, directory))?;
         let (candidate, replaying) = candidate;
         if !replaying {
-            match directory.grant_fence_directory(&shown.canonical_dir, decision.fence) {
+            let directories = shown.directories();
+            match directory.grant_fence_directories(&directories, decision.fence) {
                 Ok(()) => {}
                 Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
                     return Err(DomainError::NoFence);
@@ -184,16 +252,13 @@ impl PermissionsService {
                 }
                 Err(MutationFailure::Ambiguous { .. }) => return Err(DomainError::FenceGrantUnconfirmed),
             }
-            if is_persistent(decision.scope)
-                && directory
-                    .persist_folder_rule(
-                        decision.scope,
-                        &folder_rule(&shown.canonical_dir, SavedAt::from_utc(clock.now_utc())),
-                    )
-                    .is_err()
-            {
-                // The fence grant cannot be withdrawn; a retry grants again and saves again first.
-                return Err(DomainError::SaveFailed);
+            if is_persistent(decision.scope) {
+                let saved_at = SavedAt::from_utc(clock.now_utc());
+                let rules: Vec<_> = directories.iter().map(|opened| folder_rule(opened, saved_at.clone())).collect();
+                if directory.persist_folder_rules(decision.scope, &rules).is_err() {
+                    // The fence grant cannot be withdrawn; a retry grants again and saves again first.
+                    return Err(DomainError::SaveFailed);
+                }
             }
         }
         self.reply_and_settle(decision.request, candidate, replaying, ports, clock)

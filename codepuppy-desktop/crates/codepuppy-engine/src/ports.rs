@@ -2,6 +2,7 @@
 //! an effect: it is written at most once. A refusal the engine stated is definite, as is a request
 //! that never left; anything else is ambiguous and is only ever looked up, never sent again.
 
+use codepuppy_automation::AUTOMATIC_AGENT;
 use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalDirectory, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
@@ -48,6 +49,13 @@ enum Effect {
 impl Effect {
     fn session_missing(status: u16, tag: Option<&str>) -> bool {
         status == 404 && tag == Some("SessionNotFoundError")
+    }
+
+    /// Whether the engine said that a question waits no longer: it has none under that id, its session is
+    /// gone, or somebody settled it.
+    fn question_over(status: u16, tag: Option<&str>) -> bool {
+        Self::session_missing(status, tag)
+            || matches!((status, tag), (404, Some("FormNotFoundError")) | (409, Some("FormAlreadySettledError")))
     }
 
     /// What it means for a control, whose answer has nothing to say but that it was done.
@@ -162,7 +170,9 @@ impl EngineConnectionHandle {
 
     /// Creates a session under an id minted here, in a directory as the engine names it. The engine
     /// returns the existing one for an id it already has, so this can be repeated.
-    /// An automation run says so in `run`, which keeps its session off the lists of conversations.
+    /// An automation run says so in `run`, which keeps its session off the lists of conversations, and works
+    /// as [`AUTOMATIC_AGENT`]: nobody is there to pick another, and the agent a user picked for new
+    /// conversations is none of its business.
     fn create_session(
         &self,
         session: &SessionId,
@@ -175,6 +185,7 @@ impl EngineConnectionHandle {
         }
         if let Some(run) = run {
             body["metadata"] = json!({ RUN_METADATA_KEY: run });
+            body["agent"] = json!(AUTOMATIC_AGENT);
         }
         match self.effect(&EngineRequest::post(&["api", "session"], &body)) {
             Effect::Done(answer) => {
@@ -439,7 +450,15 @@ impl EngineControlPort for EngineConnectionHandle {
             ElicitationOwner::Session(_) => None,
         };
         let request = folder.iter().fold(request, |request, folder| request.query("location[directory]", folder));
-        self.effect(&request).controlled()
+        match (self.effect(&request), &reply.resolution) {
+            // Nobody waits for the answer any more, which is all that taking the question back is for.
+            (Effect::Refused { status, tag }, ElicitationResolution::Cancelled { .. })
+                if Effect::question_over(status, tag.as_deref()) =>
+            {
+                Ok(())
+            }
+            (effect, _) => effect.controlled(),
+        }
     }
 }
 

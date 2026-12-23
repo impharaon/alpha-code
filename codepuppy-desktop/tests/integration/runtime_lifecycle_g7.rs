@@ -1189,10 +1189,13 @@ fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind
     assert_eq!(ticks.try_recv(), Err(TryRecvError::Disconnected), "the thread is only silent, not gone");
 }
 
+/// What a running application does with a later launch of itself.
+type LaunchHook = Box<dyn Fn(&mut WindowShell, LaunchArgs, &mut Tx)>;
+
 /// What the operating system calls in a running application, and the application without a window.
 struct Live {
     link: fn(&mut WindowShell, &str, &mut Tx),
-    launch: Box<dyn Fn(&mut WindowShell, LaunchArgs, &mut Tx)>,
+    launch: LaunchHook,
     closed: fn(&mut WindowShell, &mut Tx),
     rt: Runtime<WindowShell>,
 }
@@ -1307,7 +1310,7 @@ fn another_window_shares_the_host_and_either_may_close() {
     assert_eq!(live.rt.request_close() == CloseResponse::Defer, kept);
     assert_eq!(host.window(first).is_some(), kept);
     let closed = live.closed;
-    live.rt.update(|shell, tx| closed(shell, tx));
+    live.rt.update(closed);
     assert_eq!(host.window(first), None, "the host forgets a window that has gone");
     assert_eq!(host.run_command(first, Command::WindowNew), Err(HostError::UnknownWindow));
     assert_eq!(host.draft(second), "另一个窗口", "closing one takes nothing from another");

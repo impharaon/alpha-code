@@ -2,21 +2,21 @@
 //! automations page. Runs, their staging and their reconciliation belong to the automation host;
 //! this binding only labels what it reads.
 
-use codepuppy_automation::{CloudJobState, LinkedCloudJob, RunPhase, RunRecord, ScheduleSpec};
+use codepuppy_automation::{CloudJobState, LinkedCloudJob, RunFailureReason, RunPhase, RunRecord, ScheduleSpec};
 use codepuppy_contracts::entities::{AutomationId, CloudJobId};
 use codepuppy_ui::Locale;
 use feature_automation::{
-    AutomationRowView, CloudJobRowView, NewTaskView, RunBadge, RunHistoryRowView, RunView, ViewProps,
+    AutomationRowView, ChangedTaskView, CloudJobRowView, NewTaskView, RunBadge, RunHistoryRowView, RunView, ViewProps,
 };
 
-use crate::application::automation_host::{AutomationView, NEW_SCHEDULES, NewAutomation};
+use crate::application::automation_host::{AutomationView, NEW_SCHEDULES, NewAutomation, TaskDraft};
 
-/// The automations page, with `selected` chosen and `new` about to be made. `followed` says whether
-/// the end of a cloud job that has not ended can still arrive.
+/// The automations page, with `selected` chosen, `new` about to be made and `change` not saved yet.
+/// `followed` says whether the end of a cloud job that has not ended can still arrive.
 pub fn props(
     view: &AutomationView,
     selected: Option<&AutomationId>,
-    new: NewAutomation,
+    (new, change): (NewAutomation, Option<TaskDraft>),
     followed: impl Fn(&CloudJobId) -> bool,
     locale: Locale,
 ) -> ViewProps {
@@ -27,6 +27,7 @@ pub fn props(
             history: Vec::new(),
             cloud_jobs: Vec::new(),
             new_task: None,
+            changed_task: None,
         };
     };
     let snapshot = service.snapshot();
@@ -38,22 +39,31 @@ pub fn props(
             name: task.name.clone(),
             enabled: task.enabled,
             schedule: schedule_label(&task.schedule, locale),
-            last_run: service.history(&task.id).last().map(|run| run_view(run)),
+            last_run: service.history(&task.id).last().map(|run| run_view(run, locale)),
         })
         .collect();
-    let chosen = selected.cloned().or_else(|| automations.first().map(|row| row.id.clone()));
+    let listed = selected.filter(|id| automations.iter().any(|row| row.id == **id));
+    let chosen = listed.or_else(|| automations.first().map(|row| &row.id)).cloned();
     let runs = chosen.as_ref().map(|id| service.history(id)).unwrap_or_default();
     let cloud_jobs = runs.last().map_or(&[][..], |run| &run.cloud_jobs);
     let cloud_jobs = cloud_jobs.iter().rev().map(|linked| cloud_view(linked, &followed)).collect();
-    let history =
-        runs.iter().rev().map(|run| RunHistoryRowView { run: run_view(run), label: slot_label(run) }).collect();
+    let history = runs.iter().rev().map(|run| RunHistoryRowView { run: run_view(run, locale), label: slot_label(run) });
+    let history = history.collect();
     let new_task = NewTaskView {
         typed: new.typed,
         message: new.message,
         schedules: NEW_SCHEDULES.iter().map(|schedule| schedule_label(schedule, locale)).collect(),
         schedule: new.schedule,
     };
-    ViewProps { automations, selected: chosen, history, cloud_jobs, new_task: Some(new_task) }
+    let changed_task = change.map(|change| ChangedTaskView {
+        id: change.id,
+        name: change.name,
+        instructions: change.prompt,
+        field: change.field,
+        schedules: change.schedules.iter().map(|schedule| schedule_label(schedule, locale)).collect(),
+        schedule: change.schedule,
+    });
+    ViewProps { automations, selected: chosen, history, cloud_jobs, new_task: Some(new_task), changed_task }
 }
 
 fn cloud_view(linked: &LinkedCloudJob, followed: impl Fn(&CloudJobId) -> bool) -> CloudJobRowView {
@@ -72,18 +82,28 @@ fn cloud_view(linked: &LinkedCloudJob, followed: impl Fn(&CloudJobId) -> bool) -
     }
 }
 
-fn run_view(run: &RunRecord) -> RunView {
+fn run_view(run: &RunRecord, locale: Locale) -> RunView {
     let badge = match &run.phase {
         RunPhase::PendingStage | RunPhase::Staged => RunBadge::Pending,
         RunPhase::Running { .. } => RunBadge::Running,
         RunPhase::Succeeded { .. } => RunBadge::Succeeded,
         RunPhase::Cancelled => RunBadge::Cancelled,
-        RunPhase::Failed { reason: codepuppy_automation::RunFailureReason::BlockedByModeration } => {
-            RunBadge::BlockedByModeration
-        }
+        RunPhase::Failed { reason: RunFailureReason::BlockedByModeration } => RunBadge::BlockedByModeration,
         RunPhase::Failed { .. } => RunBadge::Failed,
     };
-    RunView { run_id: run.run_id.clone(), badge }
+    let refused = run.phase == RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused };
+    RunView { run_id: run.run_id.clone(), badge, note: refused.then(|| unsandboxed_note(locale).to_owned()) }
+}
+
+/// Why a run without a sandbox did not start, and what to do about it.
+const fn unsandboxed_note(locale: Locale) -> &'static str {
+    match locale {
+        Locale::ZhCn => "自动化任务不能以无沙盒方式运行，这次没有执行。请删除后重新创建这个任务，它会按自动档运行。",
+        Locale::EnUs => {
+            "Automations can’t run without a sandbox, so this run didn’t start. Remove this task and create it \
+             again to run it in the automatic tier."
+        }
+    }
 }
 
 /// `MM-DD HH:MM` of `at`, in UTC (civil-from-days on the proleptic Gregorian calendar).

@@ -8,6 +8,10 @@
 //!   slot executes at most once (AC-11). A run ends with its turn and the cloud jobs it started.
 //!   Opening a run's report never dispatches anything.
 //!
+//! Nobody is there to answer what a run asks for, so its engine has to know the run as unattended
+//! before the turn starts ([`UnattendedRunsPort`]). A run works in the fenced automatic tier and in no
+//! other: a task that asks for no sandbox is refused, on the record and before any engine call.
+//!
 //! The domain performs no I/O: the engine, the automation state, the clock and identifiers are
 //! ports the composition root supplies; the storage adapter decides where the state lives.
 #![forbid(unsafe_code)]
@@ -17,7 +21,7 @@ pub mod schedule;
 
 pub use runner::{
     AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, LinkedCloudJob,
-    RecoveredRun, RunFailureReason, RunPhase, RunRecord, TickReport, run_id_for,
+    RecoveredRun, RunFailureReason, RunPhase, RunRecord, TaskEdit, TickReport, run_id_for,
 };
 pub use schedule::{Busy, CatchUpPolicy, DueAction, DueDecision, DueSlot, OverlapPolicy, ScheduleSpec, evaluate};
 
@@ -53,6 +57,16 @@ pub enum Command {
         id: AutomationId,
         enabled: bool,
     },
+    /// The user changed a task.
+    UpdateTask {
+        id: AutomationId,
+        edit: TaskEdit,
+    },
+    /// The user removed a task. A run of it that has not ended is stopped by the next
+    /// [`AutomationService::follow`].
+    DeleteTask {
+        id: AutomationId,
+    },
     /// Evaluate every schedule at the clock's current instant (timer, wake from sleep).
     Tick,
     /// The engine reported the end of a run's turn.
@@ -71,6 +85,12 @@ pub enum DomainError {
     UnknownRun,
     #[error("the schedule is not valid")]
     InvalidSchedule,
+    #[error("an automation needs a name and instructions")]
+    BlankTask,
+    /// The engine did not say that it knows the run as unattended. The run was not started: what it
+    /// asks for would wait for an answer nobody gives.
+    #[error("the engine did not confirm that the run is unattended; it was not started")]
+    UnattendedUnconfirmed,
     #[error("a run of this automation is already in progress")]
     AlreadyRunning,
     #[error("the run is in a state that does not allow this")]
@@ -164,6 +184,17 @@ pub trait AutomationEnginePort: Send + Sync {
     fn probe(&self, staged: &StagedPromptRef) -> StagedProbe;
 }
 
+/// Tells the engine which runs nobody attends: its list decides whether a run that asks for something
+/// is answered by policy or waits for a person. An engine that starts knows of none.
+pub trait UnattendedRunsPort: Send + Sync {
+    /// Puts `runs` in place of what the engine was told before and waits, for a limited time, until it
+    /// works by them. `false` when it did not say so: no turn of theirs may start then. An engine that
+    /// works by them already is not told again.
+    fn confirm(&self, runs: &[StagedPromptRef]) -> bool;
+    /// The same without waiting, and only for an engine that runs.
+    fn tell(&self, runs: &[StagedPromptRef]);
+}
+
 /// The automation state document. The storage adapter decides its file.
 pub trait AutomationStoragePort: Send + Sync {
     fn read(&self) -> Result<RawReadOutcome, StorageFailure>;
@@ -179,6 +210,7 @@ impl<T: AutomationEnginePort + AutomationStoragePort> Ports for T {}
 #[derive(Clone, Copy)]
 pub struct AutomationContext<'a> {
     pub engine: &'a dyn AutomationEnginePort,
+    pub unattended: &'a dyn UnattendedRunsPort,
     pub storage: &'a dyn AutomationStoragePort,
     pub ids: &'a dyn IdMintPort,
     pub clock: &'a dyn ClockPort,

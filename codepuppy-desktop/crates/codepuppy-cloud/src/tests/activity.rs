@@ -86,13 +86,17 @@ fn a_status_that_arrives_after_an_account_switch_changes_nothing() {
 }
 
 /// Holds every send and lookup until the test lets it go.
-struct Held<'a> {
+pub(super) struct Held<'a> {
     inner: &'a dyn CloudTransportPort,
     entered: mpsc::SyncSender<()>,
     release: std::sync::Mutex<mpsc::Receiver<()>>,
 }
 
-impl Held<'_> {
+impl<'a> Held<'a> {
+    pub fn new(inner: &'a dyn CloudTransportPort, entered: mpsc::SyncSender<()>, release: mpsc::Receiver<()>) -> Self {
+        Self { inner, entered, release: std::sync::Mutex::new(release) }
+    }
+
     fn wait(&self) {
         self.entered.send(()).unwrap();
         self.release.lock().unwrap().recv().unwrap();
@@ -122,7 +126,7 @@ fn a_dispatch_that_waits_for_the_network_blocks_neither_readers_nor_an_account_c
     let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     let (entered, waits) = mpsc::sync_channel(1);
     let (release, released) = mpsc::channel();
-    let held = Held { inner: &h.transport, entered, release: std::sync::Mutex::new(released) };
+    let held = Held::new(&h.transport, entered, released);
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_a") }));
 
     let outcome = std::thread::scope(|scope| {

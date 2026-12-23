@@ -119,6 +119,17 @@ impl CloudToolCall {
             let part = format!("Only from {} ms to {} ms of the video: {question}", part.start_ms(), part.end_ms());
             body.insert(String::from("question"), Value::from(part));
         }
+        self.about(body, clip, range)
+    }
+
+    /// The question about `clip`, a file that was cut out of the part `range` of its source.
+    pub fn with_cut(self, clip: &[u8], range: SourceRange) -> Result<Self, InputRefusal> {
+        let body = serde_json::from_slice(&self.body).map_err(|_| invalid("the input must be a JSON object"))?;
+        self.about(body, clip, range)
+    }
+
+    /// The question in `body` about `clip`, which is uploaded as the part `range` of its source.
+    fn about(self, mut body: Map<String, Value>, clip: &[u8], range: SourceRange) -> Result<Self, InputRefusal> {
         let place = serde_json::json!({ "start_ms": range.start_ms(), "end_ms": range.end_ms() });
         body.insert(String::from("source_range"), place);
         let digest = Sha256Digest::hash_bytes(clip);

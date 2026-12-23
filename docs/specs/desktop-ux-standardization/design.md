@@ -3,7 +3,7 @@ id: DESIGN-desktop-ux-standardization
 title: 桌面前端分层与预览富块边界
 summary: 冻结分层、组件门禁、原生视图协调、富块格式与 U-06 前后端领域接口契约，供 Slice 1～4 按 plan.md 分层实施。
 kind: tech-design
-status: frozen
+status: approved
 spec: SPEC-desktop-ux-standardization
 spec_version: 1
 review:
@@ -15,6 +15,13 @@ last_reviewed: 2026-12-04
 ---
 
 # DESIGN-desktop-ux-standardization｜桌面前端分层与预览富块边界
+
+> **状态与适用范围（2026-12-23 登记）**　原状态 `frozen` 指「技术设计审查后由编排器冻结」，契约 1.1 不再使用这个词，改记为 `approved`，含义不变，也不是新的 owner 批准。
+>
+> - 历史基线：按规格 v1 冻结（2026-12-04），两轮审查。
+> - 已批准的要求：规格 v1，owner 2026-12-04 批准，条款未变。
+> - 现在怎么用：SolidJS 组件、preload 端口、IPC 领域接口和原生视图协调器只适用于旧端 `packages/ui-mac`。原生端只继承 ADR-056#frontend、ADR-057#ui、ADR-058#preview 的共同原则，界面与模块按统一设计实施，用户能力由 T24 逐项对照。
+
 
 ## 1. 依据
 

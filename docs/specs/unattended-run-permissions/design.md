@@ -6,6 +6,8 @@ kind: tech-design
 status: approved
 spec: SPEC-unattended-run-permissions
 spec_version: 5
+coverage:
+  - {spec_version: 5, clauses: [BR-07], unaffected: "只把引用补成跨仓全名，要求未变"}
 review:
   rounds: 3           # R1 Codex gpt-6.1-sol xhigh 会话 01a1d2c7,审 46ce5f39f6,BLOCK 1+6;R2 会话 01a1d2de,审 3b94f766ea,BLOCK 1+2;R3 会话 01a1d2ec,审 c815d4c620,BLOCK 1+3;处置见 §10
   reviewed_sha: "c815d4c620"

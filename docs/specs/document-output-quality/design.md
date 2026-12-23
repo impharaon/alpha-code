@@ -3,9 +3,11 @@ id: DESIGN-document-output-quality
 title: 助手文档与设计成品质量 技术设计
 summary: 固定引入 Anthropic 技能并适配随包运行环境，以 LibreOffice、PDFium 和内置 Chromium 生成自检图；复用固定文件下载与云端识图，归并 Excel 操作，保留中文模板和离线成品。
 kind: tech-design
-status: frozen
+status: approved
 spec: SPEC-document-output-quality
 spec_version: 1
+coverage:
+  - {spec_version: 1, clauses: [BR-07, BR-09, BR-13, BR-15], unaffected: "只把引用补成跨仓全名，要求未变"}
 review:
   rounds: 1
   reviewed_sha: d07c5aa8a8
@@ -15,6 +17,13 @@ last_reviewed: 2026-11-28
 ---
 
 # DESIGN-document-output-quality｜助手文档与设计成品质量 技术设计
+
+> **状态与适用范围（2026-12-23 登记）**　原状态 `frozen` 指「技术设计审查后由编排器冻结」，契约 1.1 不再使用这个词，改记为 `approved`，含义不变，也不是新的 owner 批准。
+>
+> - 历史基线：按规格 v1 冻结（2026-11-25），r5、r6 增量于 11-27、11-28 冻结。
+> - 已批准的要求：规格 v1，owner 2026-11-26 批准。此后只有四条的引用写法变化。
+> - 现在怎么用：随包技能、模板、LibreOffice 准备和 Excel 操作继续有效。用旧端内置 Chromium 渲染自检图的部分只适用于旧端，原生端的渲染载体由 T18、T19 证明。AC-01 至 AC-03 的数值以规格「待决」为准。
+
 
 本文采纳独立审查 R1，修正后冻结；按 §10 的 owner 平台范围澄清，仅覆盖 darwin-arm64 与 win32-x64，全部条款冻结。只决定契约、责任和取舍；不包含改动文件清单、实施步骤或测试清单。消费规格中的既有工具卡片与文件预览，不新增页面或绘制体验稿。
 

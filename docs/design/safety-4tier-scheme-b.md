@@ -5,7 +5,10 @@ summary: 引擎进程不再给自己套 Seatbelt；改为在引擎进程里装�
 kind: tech-design
 status: approved
 spec: SPEC-safety-4tier-scheme-b
-spec_version: 2
+spec_version: 1
+coverage:
+  - {spec_version: 2, clauses: [BR-04], evidence: "§4.8 主进程拒绝自动化解除沙盒"}
+  - {spec_version: 2, clauses: [BR-04], by: DESIGN-unattended-run-permissions, evidence: "自动化一律按自动档"}
 review:
   rounds: 2
   reviewed_sha: "d8423525ec"   # R2 审的是 d8423525ec 上的 R1 修订稿（只审改动段落）
@@ -30,7 +33,7 @@ last_reviewed: 2026-11-30
   - owner 2026-11-30「全部按照你的推荐。」已授权起草及同批六规格改写：child-process-write-fence v10、tool-network-egress v4、unattended-run-permissions v3、engine-config-fence v4、stored-credentials-fence v2、secrets-usable-not-visible v8。历史批准原话保留，新增四档规格仍是草稿。
   - 新增 environment.ts L3 及 tool.ts/shell.ts/adapter.ts 扩展已授权，登记于 [ADR-051](../../docs/decisions/ADR-051-scheme-b-subprocess-sandbox.md)；守卫与权威册随实现登记，本次不改生产代码。
   - AC-05 已选 (a)：新开终端与新启动连接器对新项目立即生效，已有终端或连接器需新开或重连；已有进程保持当前状态，不静默终止。
-  - **冻结前置仍未齐**：规格与 UX 待 owner 批准；§2 的最小命令 S0 已测，完整应用证据仍待验。因此保持 `status: draft`，不得据本次登记提前冻结。
+  - **冻结前置仍未齐（2026-11-30 当日，规格其后已批准）**：规格与 UX 待 owner 批准；§2 的最小命令 S0 已测，完整应用证据仍待验。因此当日仍登记为草稿，不得据本次登记提前冻结。
 - **覆盖（草稿 AC 映射，待规格批准后作为冻结基线）**：
   - AC-01 / O1 现行「全部批准」改名「自动（Auto，带沙盒）」并为默认档；
   - AC-02 / O2 新增「全部批准（无沙盒）」：不套 OS 写入沙盒、不走出网代理围栏、无审批拦截；

@@ -3,10 +3,15 @@ id: DESIGN-secrets-usable-not-visible
 title: 密钥文件程序可用、助手不可见 技术设计
 summary: v3.6 冻结：消费规格 v7——应用登记过的平台凭据值取自引擎进程内凭据表，按 env 凭据名变量的同一单位并入 SecretFiles 的保留集合，读、命令输出（含实时段）、连接器结果、审批卡与记录同一处遮盖，读到的值保留至 Location 释放；主进程写入凭据存放点后发有回执的整表推送，回执即登记完成，连接器启用生效与保存返回各自等它、停用不等；两处匹配循环复用下一命中位置（R1 修订）。v3.5 冻结内容不变：命令里字面写出的项目外名单文件在 Shell create.before 登记、capture start 读出，第一段输出起遮盖；项目外按项目规则命中的名单文件经 match 认定、读过后计入采集；env 只取凭据名变量与值里内嵌的连接地址密码；值里凭据名键的 key=value 段同样只遮其值；写回按位置换回每个遮盖符。SC-01/SC-02 与两处引擎授权不变。
 kind: tech-design
-status: frozen
+status: approved
 design_version: "3.6"
 spec: SPEC-secrets-usable-not-visible
-spec_version: 8
+spec_version: 7
+coverage:
+  - {spec_version: 8, clauses: [BR-02, BR-05, AC-01, AC-02], evidence: "本设计的机制继续有效"}
+  - {spec_version: 8, clauses: [BR-02, BR-05, AC-01, AC-02], by: DESIGN-safety-4tier-scheme-b, evidence: "四档设计 §4.1、§4.2、§4.6、§4.9、§4.10、§4.12"}
+  - {spec_version: 8, clauses: [AC-05, AC-11], unaffected: "只改档位名称，机制不变"}
+  - {spec_version: 8, clauses: [BR-01, BR-03, BR-06, BR-07], unaffected: "只把引用补成跨仓全名，要求未变"}
 review:
   rounds: 4
   reviewed_sha: "929ede45f7"
@@ -16,6 +21,13 @@ last_reviewed: 2026-11-30
 ---
 
 # DESIGN-secrets-usable-not-visible｜密钥文件程序可用、助手不可见 技术设计
+
+> **状态与适用范围（2026-12-23 登记）**　原状态 `frozen` 指「技术设计审查后由编排器冻结」，契约 1.1 不再使用这个词，改记为 `approved`，含义不变，也不是新的 owner 批准。
+>
+> - 历史基线：v3.6 按规格 v7 冻结（2026-11-30）。
+> - 已批准的要求：规格 v8，owner 2026-11-30 批准。v7 之后，四条的四档改动由本设计和四档设计共同承接，两条只改档位名称，四条只改引用。
+> - 现在怎么用：遮盖在引擎侧执行，两端共用。凭据表由桌面交付，旧端主进程的写入与推送只适用于旧端，原生端由 EP-06、EP-08 承接。
+
 
 > **规格 v7 → v8 差量（2026-12-23 登记）**　差量：四档命名与执行单元边界，遮盖四档都保留。承接：[四档设计](../../design/safety-4tier-scheme-b.md) §4.12、§10。实现：`4ea3f8e21b`（#1872）。旧端场景：规格所列遮盖用例。遮盖机制不变。本次只登记对应关系，没有重跑场景。
 >

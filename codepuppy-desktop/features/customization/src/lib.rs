@@ -8,6 +8,12 @@ use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
+mod options;
+
+pub use options::{
+    OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
+};
+
 const CHANNELS_KEY: &str = "customization/channels";
 const INSTALLED_KEY: &str = "customization/installed-list";
 const CATALOG_KEY: &str = "customization/catalog";
@@ -34,6 +40,11 @@ pub const DISMISS_CONSENT_COMMAND: &str = "customization.consent.dismiss";
 pub const CONFIRM_INSTALL_COMMAND: &str = "customization.install.confirm";
 /// Command id of the button that declines what an engine asked for in a chat.
 pub const DECLINE_INSTALL_COMMAND: &str = "customization.install.decline";
+/// The text field for the path of a file to import, and the button beside it.
+pub const IMPORT_INPUT_KEY: &str = "customization/import-path";
+pub const IMPORT_KEY: &str = "customization/import-start";
+/// Command id of the button that imports the file whose path was typed (ADR-023#import).
+pub const IMPORT_COMMAND: &str = "customization.import";
 /// Command id of the button that puts away the word about a command that was not run as approved.
 pub const DISMISS_UNSERVED_COMMAND: &str = "customization.unserved.dismiss";
 
@@ -163,22 +174,6 @@ pub struct ConnectorRowView {
     pub status: RuntimeStatus,
 }
 
-/// One option of the selected entry, as it applies now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OptionRow {
-    pub title: String,
-    /// What it is set to, or the package's own default. A sensitive one only says that it has a value.
-    pub value: OptionValue,
-    pub required: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OptionValue {
-    Unset,
-    Shown(String),
-    Hidden,
-}
-
 /// One quarantined entry the user may turn back on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuarantinedEntry {
@@ -248,6 +243,8 @@ pub struct ViewProps {
     /// Installable entries of the chosen channel.
     pub catalog: Vec<CatalogItemCard>,
     pub selected: Option<ItemRef>,
+    /// The path of a file to import, as far as it was typed.
+    pub import_path: String,
     /// The options of the selected entry's package.
     pub options: Vec<OptionRow>,
     pub quarantine: QuarantineBannerView,
@@ -280,6 +277,15 @@ pub enum FeatureAction {
     TestConnection(ItemRef),
     ResetQuarantine(ItemRef),
     RefreshCatalog,
+    /// Reads the file whose path was typed and asks for consent to what it becomes.
+    Import,
+    /// Turns the option of this key on or off, without saving it.
+    SwitchOption {
+        key: String,
+        on: bool,
+    },
+    /// Saves what was changed about the options of the entry.
+    SaveOptions(ItemRef),
     /// Agrees to install exactly what the prompt for this entry shows.
     AllowConsent(ItemRef),
     DismissConsent,
@@ -378,7 +384,7 @@ fn project_trust_prompt() -> Vec<Node> {
 }
 
 fn notice(message: Message) -> Node {
-    if message == Message::CustomizationConnectorFailed {
+    if matches!(message, Message::CustomizationConnectorFailed | Message::CustomizationImportFailed) {
         Node::Alert { key: "customization/notice", message: message.key() }
     } else {
         Node::Notice { key: "customization/notice", message: message.key() }
@@ -541,25 +547,26 @@ fn detail(channel: CustomizationChannel, entry: &InstalledEntry<'_>) -> Node {
     Node::Section { key: "customization/detail", title_message: channel.message().key(), children }
 }
 
-/// What the package of the selected entry is set to; the star is for what it cannot do without.
-fn options(rows: &[OptionRow]) -> Option<Node> {
-    let line = |row: &OptionRow| {
-        let star = if row.required { " *" } else { "" };
-        let value = match &row.value {
-            OptionValue::Unset => "—",
-            OptionValue::Shown(value) => value,
-            OptionValue::Hidden => "••••••",
-        };
-        format!("{}{star}: {value}", row.title)
-    };
-    (!rows.is_empty()).then(|| Node::Section {
-        key: "customization/options",
-        title_message: Message::CustomizationOptionsLabel.key(),
-        children: vec![Node::Text {
-            key: "customization/options-values",
-            text: rows.iter().map(line).collect::<Vec<_>>().join("\n"),
-        }],
-    })
+/// Where the user names a file of another tool to import: an MCP configuration, a skill or an agent.
+fn import_row(path: &str) -> Node {
+    Node::Row {
+        key: "customization/import",
+        children: vec![
+            Node::TextInput {
+                key: IMPORT_INPUT_KEY,
+                label_message: Message::CustomizationImport.key(),
+                value: path.to_owned(),
+                placeholder_message: Message::CustomizationImportPath.key(),
+                editable: true,
+            },
+            Node::Button {
+                key: IMPORT_KEY,
+                message: Message::CustomizationImport.key(),
+                command: IMPORT_COMMAND,
+                enabled: !path.trim().is_empty(),
+            },
+        ],
+    }
 }
 
 fn catalog(cards: &[CatalogItemCard]) -> Option<Node> {
@@ -593,6 +600,7 @@ pub fn view(props: &ViewProps) -> Node {
             Command::CustomizationRefresh.id_str(),
         )],
     });
+    children.push(import_row(&props.import_path));
     children.extend(props.notice.map(notice));
     children.extend(props.consent.as_ref().map(consent_prompt));
     children.extend(props.requested.as_ref().map(install_prompt));
@@ -601,7 +609,7 @@ pub fn view(props: &ViewProps) -> Node {
     children.push(installed_section(props));
     if let Some(entry) = selected(props) {
         children.push(detail(props.channel, &entry));
-        children.extend(options(&props.options));
+        children.extend(options::node(&props.options));
     }
     children.extend(catalog(&props.catalog));
     Node::Column { key: "customization/root", children }
@@ -628,7 +636,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let allows = index % SKILL_BUTTONS.len() == 0;
             Some(if allows { FeatureAction::AllowSkill(skill) } else { FeatureAction::PutOffSkill(skill) })
         }
-        UiIntent::Choose { .. } | UiIntent::Placed { .. } => None,
+        UiIntent::Choose { .. } => options::intent_action(props, selected(props)?.item, intent),
+        UiIntent::Placed { .. } => None,
+        UiIntent::Command(IMPORT_COMMAND) => (!props.import_path.trim().is_empty()).then_some(FeatureAction::Import),
         UiIntent::Command(CONFIRM_INSTALL_COMMAND) => {
             props.requested.as_ref().map(|prompt| FeatureAction::ConfirmInstall(prompt.request.clone()))
         }
@@ -663,7 +673,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                     Some(FeatureAction::ResetQuarantine(item))
                 }
                 TEST_CONNECTION_COMMAND if entry.transport.is_some() => Some(FeatureAction::TestConnection(item)),
-                _ => None,
+                _ => options::intent_action(props, &item, intent),
             }
         }
     }

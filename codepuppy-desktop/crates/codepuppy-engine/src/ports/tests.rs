@@ -585,7 +585,8 @@ fn a_question_is_ended_once_where_it_was_asked() {
     );
     assert_eq!(server.requests()[1].json(), json!({ "answer": { "answer": "yes" } }));
 
-    let cases: [(fn(&Request) -> Reply, ControlFailure); 3] = [
+    type Answers = fn(&Request) -> Reply;
+    let cases: [(Answers, ControlFailure); 3] = [
         (|_| error(409, "FormAlreadySettledError"), ControlFailure::Refused),
         (|_| error(400, "FormInvalidAnswerError"), ControlFailure::Refused),
         (|_| Reply::Drop, ControlFailure::Unconfirmed),

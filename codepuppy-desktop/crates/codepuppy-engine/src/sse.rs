@@ -265,6 +265,10 @@ pub enum EngineLiveNotification {
     ElicitationsRequired {
         directory: CanonicalDirectory,
     },
+    /// The engine has opened this folder and takes the connectors of the packages there.
+    FolderReady {
+        directory: CanonicalDirectory,
+    },
     /// Something made, changed or removed the file at the absolute path `file` in a folder the engine has
     /// open. `event` is the identity of the report.
     FolderChanged {

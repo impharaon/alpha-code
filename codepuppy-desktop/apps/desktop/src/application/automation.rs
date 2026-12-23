@@ -1311,8 +1311,10 @@ mod tests {
     impl World {
         fn new(name: &str) -> Self {
             let awake = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
+            // The last folder is kept in the data root, so no run finds that of the one before it.
+            let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
             Self {
-                name: format!("cp-automation-{name}"),
+                name: format!("cp-automation-{started}-{name}"),
                 workspace: None,
                 disk: Disk::default(),
                 clock: Arc::new(Clock { awake, slept_millis: AtomicI64::new(0) }),
@@ -1323,7 +1325,6 @@ mod tests {
         }
 
         /// The desktop, started over what is on disk. No window is open and nothing is restored yet.
-        /// Its data root itself is never written.
         fn start(&self) -> DesktopHost {
             let root = std::env::temp_dir().join(&self.name);
             let data_root = DataRootKey::of_path(&root);

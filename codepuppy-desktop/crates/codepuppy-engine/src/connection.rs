@@ -33,7 +33,9 @@ pub(crate) mod connectors;
 pub(crate) mod directories;
 pub(crate) mod history;
 
-pub use self::connectors::{ConnectorSignIn, ConnectorState, EngineConnector, SignInState};
+pub use self::connectors::{
+    ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInState,
+};
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
 pub use self::history::EngineReadError;
 
@@ -206,7 +208,8 @@ impl EngineConnectionHandle {
         &self.inner.directories
     }
 
-    pub(crate) fn default_directory(&self) -> Option<&CanonicalDirectory> {
+    /// The folder the engine works in when a request names none.
+    pub fn default_directory(&self) -> Option<&CanonicalDirectory> {
         self.inner.default_directory.as_ref()
     }
 

@@ -503,7 +503,8 @@ impl SidecarAnswers {
             | SidecarInbound::UnattendedAck(_)
             | SidecarInbound::CredentialsUnavailable
             | SidecarInbound::CredentialsPublished(_)
-            | SidecarInbound::FenceRevised(_) => return None,
+            | SidecarInbound::FenceRevised(_)
+            | SidecarInbound::FolderReady(_) => return None,
         })
     }
 

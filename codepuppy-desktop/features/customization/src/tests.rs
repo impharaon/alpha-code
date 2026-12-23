@@ -97,25 +97,85 @@ fn asked() -> ViewProps {
     }
 }
 
+fn option(title: &str, kind: OptionKind, value: OptionValue) -> OptionRow {
+    let sensitive = value == OptionValue::Hidden;
+    let (key, title) = (format!("option:{title}"), title.to_owned());
+    OptionRow { key, title, help: String::new(), kind, value, draft: None, sensitive, required: false }
+}
+
+fn with_options(options: Vec<OptionRow>) -> ViewProps {
+    ViewProps { selected: Some(item("pkg.review")), options, ..skills() }
+}
+
 #[test]
 fn the_options_of_the_selected_entry_show_what_they_are_set_to_and_of_a_sensitive_one_only_that_it_is() {
-    let row = |title: &str, value, required| OptionRow { title: title.to_owned(), value, required };
-    let options = vec![
-        row("地址", OptionValue::Shown(String::from("https://a.example")), true),
-        row("令牌", OptionValue::Hidden, true),
-        row("工作区", OptionValue::Unset, true),
-        row("行数", OptionValue::Shown(String::from("20")), false),
-    ];
-    let shown = |props: ViewProps| {
-        let rt = runtime(props, Locale::ZhCn);
-        (!absent(&rt, "customization/options-values")).then(|| a11y(&rt, "customization/options-values"))
+    let shown = |value: &str| OptionValue::Shown(value.to_owned());
+    let address = OptionRow {
+        required: true,
+        help: "服务的地址".into(),
+        ..option("地址", OptionKind::Text, shown("https://a.example"))
     };
-    let selected = ViewProps { selected: Some(item("pkg.review")), options, ..skills() };
-    let node = shown(selected.clone()).unwrap();
-    let text = node.value().or(node.label()).unwrap().to_owned();
-    assert_eq!(text, "地址 *: https://a.example\n令牌 *: ••••••\n工作区 *: —\n行数: 20");
-    assert_eq!(shown(ViewProps { selected: None, ..selected.clone() }), None);
-    assert_eq!(shown(ViewProps { options: Vec::new(), ..selected }), None, "a package without options");
+    let options = vec![
+        address,
+        option("令牌", OptionKind::Text, OptionValue::Hidden),
+        option("工作区", OptionKind::Text, OptionValue::Unset),
+        option("行数", OptionKind::Number, shown("20")),
+        option("只读", OptionKind::Switch, shown("true")),
+    ];
+    let props = with_options(options);
+    let rt = runtime(props.clone(), Locale::ZhCn);
+    let text = |key: &str| a11y(&rt, key).value().or(a11y(&rt, key).label()).unwrap_or_default().to_owned();
+    assert_eq!(text("customization/option-00:title"), "地址 *");
+    assert_eq!(text("customization/option-00:help"), "服务的地址");
+    assert_eq!(text(option_input(0)), "https://a.example");
+    assert_eq!((text("customization/option-01:title"), text(option_input(1))), ("令牌".into(), "••••••".into()));
+    assert_eq!(a11y(&rt, option_input(2)).value().unwrap_or_default(), "");
+    assert_eq!(text(option_input(3)), "20");
+    let read_only = a11y(&rt, "customization/option-04:option");
+    assert_eq!((read_only.label(), read_only.is_selected()), (Some("只读"), Some(true)));
+    for props in [ViewProps { selected: None, ..props.clone() }, with_options(Vec::new())] {
+        assert!(absent(&runtime(props, Locale::ZhCn), OPTIONS_SAVE), "nothing selected, or nothing to set");
+    }
+}
+
+#[test]
+fn only_a_changed_option_can_be_saved_and_a_switch_turns_from_what_it_shows() {
+    let live = option("启用", OptionKind::Switch, OptionValue::Unset);
+    let save = |props: &ViewProps| {
+        let mut rt = runtime(props.clone(), Locale::ZhCn);
+        let disabled = a11y(&rt, OPTIONS_SAVE).is_disabled();
+        assert_eq!(disabled, props.options.iter().all(|row| row.draft.is_none()));
+        let switched = press(&mut rt, "customization/option-00:option");
+        (switched, (!disabled).then(|| press(&mut rt, OPTIONS_SAVE)).flatten())
+    };
+    let switched = |on| Some(FeatureAction::SwitchOption { key: "option:启用".into(), on });
+    assert_eq!(save(&with_options(vec![live.clone()])), (switched(true), None));
+    let changed = with_options(vec![OptionRow { draft: Some("true".into()), ..live }]);
+    assert_eq!(save(&changed), (switched(false), Some(FeatureAction::SaveOptions(item("pkg.review")))));
+    let unchanged = with_options(vec![option("启用", OptionKind::Switch, OptionValue::Unset)]);
+    assert_eq!(intent_action(&unchanged, UiIntent::Command("customization.options.save")), None);
+}
+
+/// What the form has no field for is on the page all the same, and is not taken for changed.
+#[test]
+fn the_options_beyond_the_fields_of_the_form_are_named() {
+    let numbered = |at: usize| option(&format!("选项 {at}"), OptionKind::Text, OptionValue::Shown(at.to_string()));
+    let mut options: Vec<OptionRow> = (0..26).map(numbered).collect();
+    options[25].draft = Some("x".into());
+    let rt = runtime(with_options(options), Locale::ZhCn);
+    let beyond = a11y(&rt, OPTIONS_BEYOND);
+    assert_eq!(beyond.value().or(beyond.label()), Some("选项 24: 24\n选项 25: x"));
+    assert!(a11y(&rt, OPTIONS_SAVE).is_disabled());
+}
+
+#[test]
+fn a_file_is_imported_once_its_path_was_typed() {
+    let typed = |path: &str| ViewProps { import_path: path.to_owned(), ..skills() };
+    let mut rt = runtime(typed("/home/me/.mcp.json"), Locale::ZhCn);
+    assert_eq!(a11y(&rt, IMPORT_INPUT_KEY).value(), Some("/home/me/.mcp.json"));
+    assert_eq!(press(&mut rt, IMPORT_KEY), Some(FeatureAction::Import));
+    assert!(a11y(&runtime(typed("  "), Locale::ZhCn), IMPORT_KEY).is_disabled());
+    assert_eq!(intent_action(&typed("  "), UiIntent::Command(IMPORT_COMMAND)), None);
 }
 
 struct Window {

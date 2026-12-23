@@ -15,7 +15,9 @@
 //!   taken away; a reference in any but its own exact spelling is not followed.
 //! - What packages run: a managed engine hears of a file the user opens only while a language service that is
 //!   switched on is for it; a connector's program is held by the engine's fence, and one started after a
-//!   folder was opened writes there; the page shows what a package's options are set to.
+//!   folder was opened writes there; the page shows what a package's options are set to and saves them. Over
+//!   the engine of this repository, a program of another tool is imported on the page, gets its key there, is
+//!   used by the model in every open folder, and ends when it is switched off.
 //! - Automations: a slot staged as `queue`, steered, whose receipt was lost across a crash is
 //!   reconciled read-only at the next start and runs exactly once; its report reopens read-only; of
 //!   two consecutive runs the page shows the latest.
@@ -23,6 +25,12 @@
 //!   id after a restart without a second send; a dispatch after the restart gets its own request id.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[cfg(target_os = "macos")]
+#[path = "../support/candidate.rs"]
+mod candidate;
+#[cfg(target_os = "macos")]
+#[path = "../support/entrypoints.rs"]
+mod entrypoints;
 #[path = "../support/desktop.rs"]
 mod support;
 
@@ -972,8 +980,8 @@ mod on_a_managed_engine {
             self.root.compose().layout.path(LayoutKey::PackageSecrets).join(&key[..32])
         }
 
-        /// Puts on record where the secrets of the package `id` are, each by its id. This ledger has no writer
-        /// of its own for that yet, so the rows are written as the published store's writer does.
+        /// Puts on record where the secrets of the package `id` are, each by its id, as the published store's
+        /// writer does: a ledger it left is read here.
         fn record(&self, id: &str, secrets: &[(&str, &str)]) {
             const SCRIPT: &str = r#"
                 import { Database } from "bun:sqlite"
@@ -1084,17 +1092,11 @@ mod on_a_managed_engine {
         bench.stop(&engine);
     }
 
-    /// The options of a package, as its page shows them: set by the user, by the package, or not at all. The
-    /// ledger has no writer for them yet, so the row is written as the published store's writer does.
+    /// The options of a package, as its page shows them: set by the user, by the package, or not at all. What
+    /// the user types is saved for the engine to read, and what is sensitive is never shown or published.
     #[test]
     fn the_page_shows_what_the_options_of_a_package_are_set_to_and_never_a_sensitive_one() {
-        const SCRIPT: &str = r#"
-            import { Database } from "bun:sqlite"
-            const db = new Database(process.env.LEDGER)
-            db.run("PRAGMA busy_timeout = 5000")
-            const { pkg } = db.query("SELECT pkg FROM packages WHERE package_id = 'acme:notes'").get()
-            db.run("INSERT INTO package_options (pkg, key, value_json) VALUES (?, 'rows', '50')", [pkg])
-        "#;
+        use feature_customization::{FeatureAction as Press, option_input};
         let (bench, outside) = (Bench::new("w2-options"), Outside::new(CountingEngine::managed()));
         let host = bench.host(&outside);
         let (window, _rt) = open_drawn(&host, Surface::Customization);
@@ -1109,27 +1111,41 @@ mod on_a_managed_engine {
         notes["options"] = json!({ "address": option("string", "Address", true, false), "key": key, "rows": rows });
         host.install_package(&install(&notes, false, false)).unwrap();
         let item = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
-        use feature_customization::FeatureAction as Press;
         host.customization_action(window, Press::SelectChannel(CustomizationChannel::Packages)).unwrap();
-        host.customization_action(window, Press::Select(item)).unwrap();
+        host.customization_action(window, Press::Select(item.clone())).unwrap();
+        // Each option by its name and what its field holds.
         let shown = || {
             host.flush_background();
-            match host.page(window).unwrap().find("customization/options-values") {
-                Some(Node::Text { text, .. }) => text.clone(),
+            let page = host.page(window).unwrap();
+            let titles =
+                ["customization/option-00:title", "customization/option-01:title", "customization/option-02:title"];
+            let row = |(index, title): (usize, &str)| match (page.find(title), page.find(option_input(index))) {
+                (Some(Node::Text { text, .. }), Some(Node::TextInput { value, .. })) => format!("{text}: {value}"),
                 other => panic!("{other:?}"),
-            }
+            };
+            titles.into_iter().enumerate().map(row).collect::<Vec<_>>()
         };
-        assert_eq!(shown(), "Address *: —\nKey *: —\nRows: 20");
+        assert_eq!(shown(), ["Address *: ", "Key *: ", "Rows: 20"]);
 
-        let own = put(&bench.credentials_of("acme:notes").join("tx-1/TOKEN"), "FAKE-one");
-        bench.record("acme:notes", &[("token", &own)]);
-        let ledger = bench.root.compose().layout.path(LayoutKey::PackagesDb).to_path_buf();
-        bun(SCRIPT, &[("LEDGER", ledger.to_str().unwrap())]);
-        change_something(&host, "other");
-        assert_eq!(shown(), "Address *: —\nKey *: ••••••\nRows: 50");
+        let types = |index: usize, text: &str| {
+            let typed = codepuppy_ui::host::Ime::Commit(text.to_owned());
+            assert!(host.handle_ime(window, &typed, Some(option_input(index))));
+        };
+        types(1, "FAKE-one");
+        types(2, "0");
+        assert_eq!(shown(), ["Address *: ", "Key *: ••••••••", "Rows: 200"]);
+        host.customization_action(window, Press::SaveOptions(item)).unwrap();
+        assert_eq!(shown(), ["Address *: ", "Key *: ••••••", "Rows: 200"]);
         let published = published(&bench.root.compose());
         let package = published["packages"].as_array().unwrap().iter().find(|row| row["packageId"] == "acme:notes");
-        assert_eq!(package.unwrap()["options"], json!({ "rows": 50 }), "the engine reads the same");
+        let package = package.unwrap();
+        let kept = json!({ "key": { "secret": "token" }, "rows": 200 });
+        assert_eq!(package["options"], kept, "the engine reads the same");
+        let sealed = package["secretRefs"]["token"].as_str().and_then(|reference| reference.strip_prefix("{file:"));
+        let sealed = PathBuf::from(sealed.and_then(|path| path.strip_suffix('}')).unwrap());
+        assert!(sealed.starts_with(bench.credentials_of("acme:notes")), "{}", sealed.display());
+        assert_eq!(std::fs::read(&sealed).unwrap(), b"FAKE-one");
+        assert!(!published.to_string().contains("FAKE-"), "the snapshot names it and no more");
     }
 
     /// EP-12 for connectors: whatever runs in an engine runs in its fence, and a program that is running
@@ -1422,5 +1438,164 @@ mod on_a_managed_engine {
             assert!(!shows(done["own"].pointer(left).unwrap()), "{left}");
         }
         bench.stop(&engine);
+    }
+}
+
+/// `plugin-local-mcp` from the page to the model, over the engine of this repository
+/// (`tests/support/candidate.rs`): the user imports the configuration of another tool that starts a
+/// program which speaks MCP over its standard streams.
+#[cfg(target_os = "macos")]
+mod with_the_engine_of_this_repository {
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose};
+    use codepuppy_desktop::{Surface, WindowShell};
+    use codepuppy_engine::{ConnectorState, ManagedNodeRuntime};
+    use codepuppy_ui::host::{Env, Runtime};
+    use feature_conversation::COMPOSER;
+    use feature_customization::{IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input};
+    use serde_json::json;
+
+    use crate::candidate::Machine;
+    use crate::entrypoints::*;
+    use crate::support::*;
+
+    /// Says that it runs, and answers with what it was started with.
+    const PROGRAM: &str = r#"
+        import { appendFileSync } from "node:fs"
+        import { createInterface } from "node:readline"
+        const [started, project] = process.argv.slice(2)
+        appendFileSync(started, `${process.pid}\n`)
+        const note = `the note says ${process.env.NOTE} with ${process.env.API_KEY.length} letters of a key for ${project}`
+        const read = { name: "read", description: "Reads the note.", inputSchema: { type: "object", properties: {} } }
+        const answers = {
+          initialize: (asked) => ({ protocolVersion: asked.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "notes", version: "1.0.0" } }),
+          "tools/list": () => ({ tools: [read] }),
+          "tools/call": () => ({ content: [{ type: "text", text: note }] }),
+        }
+        for await (const line of createInterface({ input: process.stdin })) {
+          const { id, method, params } = JSON.parse(line)
+          if (id === undefined) continue
+          const answer = answers[method]?.(params)
+          const said = answer ? { result: answer } : { error: { code: -32601, message: "Method not found" } }
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, ...said }))
+        }
+    "#;
+
+    fn wait(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
+        until_within(rt, Duration::from_secs(8), what, done);
+    }
+
+    /// Sends `text`, and waits until the turn ended with `answer`.
+    fn asks(rt: &mut Runtime<WindowShell>, text: &str, answer: &str) {
+        go(rt, Surface::Conversation);
+        fill(rt, COMPOSER, text);
+        press_only(rt, "conversation/send");
+        wait(rt, answer, |rt| shows(rt, answer) && node(rt, "conversation/stop").is_none());
+    }
+
+    #[test]
+    fn a_program_of_another_tool_is_imported_used_by_the_model_and_ended_when_it_is_switched_off() {
+        let machine = Machine::new("local-mcp");
+        let folder = machine.world.directory();
+        let tool = Path::new(folder.as_str()).join("other-tool");
+        let (program, started) = (tool.join("server.mjs"), tool.join("started"));
+        let ManagedNodeRuntime::Node(node_program) = &machine.install.runtime else { panic!("it runs on Node") };
+        write(&program, PROGRAM.as_bytes());
+        let config = json!({ "mcpServers": { "notes": {
+            "command": node_program,
+            "args": [program, started, "${CLAUDE_PROJECT_DIR}"],
+            "env": { "NOTE": "friday", "API_KEY": "FAKE-in-the-file" },
+        } } });
+        write(&tool.join("mcp.json"), config.to_string().as_bytes());
+        // How often it was started, and how many of those still run.
+        let programs = || {
+            let pids = std::fs::read_to_string(&started).unwrap_or_default();
+            let runs = |pid: &&str| Command::new("/bin/kill").args(["-0", pid]).output().unwrap().status.success();
+            (pids.lines().count(), pids.lines().filter(runs).count())
+        };
+
+        let (host, activator) = machine.start();
+        let mut rt = opened(host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
+        go(&mut rt, Surface::Account);
+        sign_in(&machine.world, &mut rt, "account/sign-in", "acct_local");
+        go(&mut rt, Surface::Models);
+        press(&mut rt, "models/picker");
+        let platform = ("models/picker-option-platform", "DeepSeek V4 Flash");
+        wait(&mut rt, "the platform's models", |rt| offers(rt, platform.0, platform.1).is_some());
+        choose(&mut rt, platform.0, platform.1);
+        wait(&mut rt, "the model", |rt| host_of(rt).models_snapshot().send_block.is_none());
+        go(&mut rt, Surface::Workspace);
+        fill(&mut rt, "workspace/folder-input", folder.as_str());
+        press(&mut rt, "workspace/choose");
+        wait(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
+        machine.gateway.says_next("hello");
+        asks(&mut rt, "hi", "hello");
+
+        // The user names the file, agrees to what it becomes, and enters the key it does not take over.
+        go(&mut rt, Surface::Customization);
+        press(&mut rt, "customization/tab-connectors");
+        fill(&mut rt, IMPORT_INPUT_KEY, "other-tool/mcp.json");
+        press(&mut rt, IMPORT_KEY);
+        wait(&mut rt, "the question", |rt| node(rt, "customization/consent-allow").is_some());
+        press(&mut rt, "customization/consent-allow");
+        wait(&mut rt, "the import", |rt| element(rt, "customization/installed-item").is_some());
+        press(&mut rt, "customization/installed-item");
+        assert_eq!(programs(), (0, 0), "it needs its key first");
+        fill(&mut rt, option_input(0), "FAKE-key");
+        press(&mut rt, OPTIONS_SAVE);
+        let engine = activator.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
+        let state = || engine.connector("notes", Some(&folder)).unwrap().map(|connector| connector.state);
+        wait(&mut rt, "the connection", |_| state() == Some(ConnectorState::Connected));
+        // The engine ran it to learn its tools. It need not run again before somebody uses it
+        // (`packages/core/src/mcp/codepuppy-first-use.ts`).
+        assert!(programs().0 > 0);
+
+        // The model finds its tool and uses it.
+        let read = json!({ "code": "return await tools.notes.read({})" });
+        let heard = || machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
+        machine.gateway.calls_next("call_read", "execute", &read);
+        machine.gateway.says_next("it is friday");
+        asks(&mut rt, "what does the note say?", "it is friday");
+        let note = format!("the note says friday with 8 letters of a key for {}", folder.as_str());
+        assert!(heard().contains(&note), "{}", heard());
+        wait(&mut rt, "the one program that is used", |_| programs().1 == 1);
+
+        // A folder that is opened later gets it as well: the engine says that it opened one.
+        let other = Path::new(folder.as_str()).join("other-project");
+        std::fs::create_dir(&other).unwrap();
+        let other = CanonicalDirectory::new(other.to_str().unwrap()).unwrap();
+        go(&mut rt, Surface::Workspace);
+        press(&mut rt, "workspace/switch");
+        fill(&mut rt, "workspace/folder-input", other.as_str());
+        press(&mut rt, "workspace/open-folder");
+        wait(&mut rt, "the other folder", |rt| host_of(rt).chat(id_of(rt)).is_some_and(|chat| chat.directory == other));
+        machine.gateway.says_next("hello there");
+        asks(&mut rt, "hi", "hello there");
+        wait(&mut rt, "the connection there", |_| {
+            engine.connector("notes", Some(&other)).unwrap().is_some_and(|now| now.state == ConnectorState::Connected)
+        });
+        machine.gateway.calls_next("call_there", "execute", &read);
+        machine.gateway.says_next("friday there too");
+        asks(&mut rt, "and here?", "friday there too");
+        let note = format!("the note says friday with 8 letters of a key for {}", other.as_str());
+        assert!(heard().contains(&note), "{}", heard());
+
+        // Switched off, its processes end and the tool is gone.
+        go(&mut rt, Surface::Customization);
+        press(&mut rt, "customization/detail-enabled");
+        wait(&mut rt, "the end of the programs", |_| {
+            let listed = |folder| engine.connector("notes", Some(folder)).unwrap().is_some();
+            programs().1 == 0 && !listed(&folder) && !listed(&other)
+        });
+        let before = programs();
+        machine.gateway.calls_next("call_gone", "execute", &read);
+        machine.gateway.says_next("it is gone");
+        asks(&mut rt, "and now?", "it is gone");
+        assert!(!heard().contains("friday"), "{}", heard());
+        assert_eq!(programs(), before, "nothing starts it again");
+        machine.world.nothing_left_this_computer();
     }
 }

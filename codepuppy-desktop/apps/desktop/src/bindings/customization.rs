@@ -4,6 +4,7 @@
 //! decides nothing.
 
 use codepuppy_contracts::entities::{InstallScope, ProjectId};
+use codepuppy_contracts::primitives::Redacted;
 use codepuppy_extensions::admission::LedgerEntryKind;
 use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::definition::PackageDefinition;
@@ -17,7 +18,7 @@ use feature_customization::{
 };
 
 use crate::application::extensions_host::{ConsentView, ExtensionsView, PackageView};
-use crate::windows::CustomizationWindow;
+use crate::windows::{CustomizationWindow, dots};
 
 const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> RuntimeStatus {
     match state {
@@ -70,12 +71,21 @@ pub fn props(
     let describe = |package: &LedgerPackage| {
         package.components.iter().map(|component| component.name.as_str()).collect::<Vec<_>>().join(" · ")
     };
-    let mut props = ViewProps { channel: window.channel, selected: window.selected.clone(), ..ViewProps::default() };
+    let mut props = ViewProps {
+        channel: window.channel,
+        selected: window.selected.clone(),
+        import_path: window.import_input.clone(),
+        ..ViewProps::default()
+    };
     for PackageView { package, state, connector, transport, awaits_project_trust, options, .. } in
         view.packages.iter().filter(|row| wanted(&row.package))
     {
         if window.selected == Some(item(package)) {
             props.options.clone_from(options);
+            for option in &mut props.options {
+                let draft = window.option_drafts.get(&option.key).map(Redacted::expose_secret);
+                option.draft = draft.map(|draft| if option.sensitive { dots(draft) } else { draft.clone() });
+            }
         }
         if window.channel == CustomizationChannel::Connectors {
             let reported = connector.map(|facts| facts.transport);

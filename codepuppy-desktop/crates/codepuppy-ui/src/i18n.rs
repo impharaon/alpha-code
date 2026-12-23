@@ -452,6 +452,14 @@ messages! {
     CustomizationConnectorFailed = "customization.connector.failed" { zh: "连接失败", en: "Connection failed" }
     CustomizationCatalogLabel = "customization.catalog.label" { zh: "可安装的扩展", en: "Extensions you can install" }
     CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
+    CustomizationImportPath = "customization.import.path" {
+        zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",
+        en: "Path of an MCP configuration, a SKILL.md or an agent’s Markdown file"
+    }
+    CustomizationImportFailed = "customization.import.failed" {
+        zh: "没有导入：这个文件读不了，或者里面没有 MCP 服务器、技能或助手",
+        en: "Nothing was imported: the file can’t be read, or has no MCP server, skill or agent in it."
+    }
     CustomizationOptionsLabel = "customization.options.label" { zh: "扩展选项", en: "Extension options" }
     CustomizationOptionsSave = "customization.options.save" { zh: "保存选项", en: "Save options" }
     CustomizationInstallConfirm = "customization.install.confirm" { zh: "确认安装", en: "Confirm install" }

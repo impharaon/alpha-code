@@ -121,6 +121,7 @@ pub mod extensions_host;
 mod frame;
 mod input;
 mod links;
+mod local_import;
 pub(crate) mod memory_worker;
 mod models;
 mod settings;

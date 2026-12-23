@@ -907,8 +907,9 @@ fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_con
         host.settings_action(window, SettingsAction::SetFontSize(size)).unwrap();
     }
     gate.wait_entered();
-    let held = host.pending_settings_writes() + host.pending_background_jobs();
-    assert!(held >= 3, "the prompt and both edits: {held}");
+    // What the engine is asked beside the prompt it answers.
+    let held = |host: &DesktopHost| host.pending_settings_writes() + host.pending_background_jobs();
+    poll_until(&host, "the prompt and both edits alone", |host| held(host) == 3);
 
     let begun = Instant::now();
     let report = host.shutdown(Duration::from_millis(50));
@@ -916,7 +917,7 @@ fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_con
     let took = begun.elapsed();
     assert!(took < Duration::from_millis(500), "quitting took {took:?}");
     assert!(!gate.rescued(), "quitting waited for the disk");
-    assert_eq!(report.unconfirmed_work, held, "none of it is said to have landed");
+    assert_eq!(report.unconfirmed_work, 3, "none of it is said to have landed");
     gate.open();
     prompts.open();
 }

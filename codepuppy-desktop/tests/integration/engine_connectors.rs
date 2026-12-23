@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -11,11 +12,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, EngineGeneration, PackageId, ServerConnectionKey, ServerEndpoint, ServerOwner, SessionId, WindowId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, PackageId, ServerConnectionKey, ServerEndpoint, ServerOwner,
+    SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{IdMintPort, ManualClock, SequentialIdMint};
-use codepuppy_contracts::primitives::{LeaseGeneration, LeaseOwner, Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::primitives::{LeaseGeneration, LeaseOwner, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope};
 use codepuppy_engine::{
     ConnectionIdentity, ConnectionSpec, EngineApproval, EngineConnections, EngineLiveNotification,
@@ -69,18 +71,76 @@ struct Said {
     signed_in: bool,
     /// Where it was last said to be.
     address: String,
+    /// The connectors that are processes of the engine's, when it is asked about those.
+    runs: Option<Runs>,
     done: Vec<String>,
+}
+
+/// The processes an engine runs in the folders it has open, as `packages/core/src/mcp/index.ts` goes about
+/// them: the same definition again changes nothing, one that was ended stays so until it is connected.
+#[derive(Default)]
+struct Runs {
+    folders: Vec<&'static str>,
+    /// By folder and name: its definition and state.
+    held: BTreeMap<(String, String), (Value, &'static str)>,
+}
+
+impl Runs {
+    fn answer(&mut self, line: &str, body: &Value, done: &mut Vec<String>) -> Option<Value> {
+        let (path, folder) = line.split_once("?location%5Bdirectory%5D=").unwrap_or((line, ""));
+        let folder = folder.replace("%2F", "/");
+        // How a client finds out whether it speaks to the engine it means.
+        if path == "GET /api/model" {
+            return Some(json!({ "data": [] }));
+        }
+        if path == "GET /api/debug/location" {
+            return Some(self.folders.iter().map(|folder| json!({ "directory": folder })).collect());
+        }
+        assert!(self.folders.contains(&folder.as_str()), "{line} opens a folder");
+        if path == "GET /api/mcp" {
+            let here = self.held.iter().filter(|((of, _), _)| *of == folder);
+            let listed: Vec<_> =
+                here.map(|((_, name), (_, state))| json!({ "name": name, "status": { "status": state } })).collect();
+            return Some(json!({ "data": listed }));
+        }
+        let (verb, rest) = path.split_once(" /api/experimental/mcp/")?;
+        let (name, act) = rest.split_once('/').unwrap_or((rest, ""));
+        let key = (folder.clone(), name.to_owned());
+        done.push(format!("{} {name} in {folder}", if act.is_empty() { verb } else { act }));
+        match (verb, act) {
+            ("PUT", "") => {
+                let config = body["config"].clone();
+                if self.held.get(&key).is_none_or(|(held, _)| *held != config) {
+                    self.held.insert(key, (config, "connected"));
+                }
+            }
+            ("DELETE", "") => drop(self.held.remove(&key)?),
+            ("POST", "connect") => self.held.get_mut(&key)?.1 = "connected",
+            ("POST", "disconnect") => self.held.get_mut(&key)?.1 = "disabled",
+            _ => return None,
+        }
+        Some(Value::Null)
+    }
+
+    /// What runs in `folder` under `name`.
+    fn config(&self, folder: &str, name: &str) -> Option<&Value> {
+        let (config, state) = self.held.get(&(folder.to_owned(), name.to_owned()))?;
+        (*state == "connected").then_some(config)
+    }
 }
 
 impl Said {
     /// `None` is a path the engine does not have.
     fn answer(&mut self, line: &str, body: &Value) -> Option<Value> {
+        if let Some(runs) = &mut self.runs {
+            return runs.answer(line, body, &mut self.done);
+        }
         let (path, _) = line.split_once('?').unwrap_or((line, ""));
         if !path.starts_with("GET") {
             self.done.push(path.to_owned());
         }
         Some(match path {
-            "GET /api/debug/location" => json!([]),
+            "GET /api/debug/location" => json!([{ "directory": "/work" }]),
             "GET /api/model" => json!({ "data": [] }),
             "GET /api/mcp" if self.state.is_empty() => json!({ "data": [] }),
             "GET /api/mcp" => {
@@ -363,7 +423,7 @@ fn launch_of(desk: &Desk) -> (ConnectorLaunch, StartContext) {
         grants: Vec::new(),
     };
     let connector = connector_definitions(&[entry()], &[]).remove(0);
-    let launch = ConnectorLaunch { package, connector, directory: None };
+    let launch = ConnectorLaunch { package, connector, credentials: BTreeMap::new(), directory: None };
     let base = KeyBase::local(BuildChannel::Dev, DataRootKey::of_path(&desk.root));
     let context = StartContext {
         key: ResourceKey::new(
@@ -461,8 +521,12 @@ fn a_connector_ends_with_its_package_and_comes_back_with_it_without_a_new_sign_i
     let engine = Engine::start(Said::default());
     let desk = desk("package-off", &engine);
     let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
-    let turn = |is_on| [ConnectorTurn { name: "notes".into(), project: None, address: Some(ADDRESS.into()), is_on }];
-    launcher.follow(&turn(false));
+    let turn = |is_on| {
+        let setup = Sha256Digest::hash_bytes(b"notes");
+        let address = Some(ADDRESS.into());
+        [ConnectorTurn { name: "notes".into(), project: None, address, is_local: false, setup, is_on }]
+    };
+    launcher.follow(&turn(false), &[]);
     assert_eq!(engine.done(), Vec::<String>::new(), "no engine is started for it");
 
     // The engine runs: a page asked it something.
@@ -472,17 +536,196 @@ fn a_connector_ends_with_its_package_and_comes_back_with_it_without_a_new_sign_i
         let connected =
             Said { state: "connected", connects_to: "connected", local, signed_in: true, ..Said::default() };
         *engine.said.lock().unwrap() = connected;
-        launcher.follow(&turn(false));
+        launcher.follow(&turn(false), &[]);
         assert_eq!((engine.done(), engine.said.lock().unwrap().state), (vec![ends.to_owned()], "disabled"));
-        launcher.follow(&turn(false));
+        launcher.follow(&turn(false), &[]);
         assert_eq!(engine.done(), Vec::<String>::new(), "it ends once");
 
-        launcher.follow(&turn(true));
+        launcher.follow(&turn(true), std::slice::from_ref(&launch));
         assert_eq!((engine.done(), engine.said.lock().unwrap().state), (vec![comes_back.to_owned()], "connected"));
-        launcher.follow(&turn(true));
+        launcher.follow(&turn(true), std::slice::from_ref(&launch));
         assert_eq!(engine.done(), Vec::<String>::new(), "only what was ended comes back");
         let said = engine.said.lock().unwrap();
         assert_eq!((said.signed_in, said.address.as_str()), (!local, if local { "" } else { ADDRESS }));
+    }
+}
+
+/// The package `id` with one connector the engine calls `name`: a process that is told its project and the
+/// key the user entered.
+fn process(id: &str, name: &str, scope: RuntimeScope, key: Option<&str>) -> ConnectorLaunch {
+    let entry = json!({ "kind": "mcp", "id": "mcp:one", "sourceName": name, "transport": "stdio",
+        "command": [["serve"], [{ "binding": "projectDir" }]],
+        "environment": { "KEY": [{ "secret": "key" }] } });
+    let need = json!({ "id": "key", "componentId": "mcp:one", "label": "Key", "targets": [] });
+    let held = RuntimeEntry {
+        entry: entry.clone(),
+        host_name: Some(name.into()),
+        enabled: true,
+        tripped: false,
+        host_code: None,
+    };
+    let package = RuntimePackage {
+        package_id: id.into(),
+        provider: "claude-code".into(),
+        name: name.into(),
+        scope,
+        manifest_digest: Sha256Digest::hash_bytes(id.as_bytes()),
+        package_root: "/packages/one".into(),
+        executables: None,
+        plugin_data: std::env::temp_dir().join("cp-connectors-data").to_str().unwrap().into(),
+        host_code: false,
+        entries: vec![held],
+        secrets: vec![need.clone()],
+        option_defs: None,
+        defaults: None,
+        mcp_versions: None,
+        options: Default::default(),
+        secret_refs: Default::default(),
+        grants: Vec::new(),
+    };
+    let connector = connector_definitions(&[entry], &[need]).remove(0);
+    let credentials = key.map(|key| ("key".to_owned(), Redacted::new(key.to_owned()))).into_iter().collect();
+    ConnectorLaunch { package, connector, credentials, directory: None }
+}
+
+fn turn_of(launch: &ConnectorLaunch, is_on: bool) -> ConnectorTurn {
+    ConnectorTurn {
+        name: launch.entry().unwrap().host_name.clone().unwrap(),
+        project: launch.project(),
+        address: None,
+        is_local: true,
+        setup: launch.package.manifest_digest,
+        is_on,
+    }
+}
+
+/// `plugin-local-mcp`: the engine finds no connector of a package by itself, so it is told of it wherever
+/// it applies, and told again when it is set otherwise, opens a folder or the package goes.
+#[test]
+fn a_connector_that_is_a_process_runs_wherever_its_package_applies_and_nowhere_once_that_is_off() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let runs = Runs { folders: vec!["/work/site", "/other"], ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("processes", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let global = |key| process("local:1", "notes", RuntimeScope::Global, key);
+    let told = |folder: &str, key: &str| {
+        let engine = engine.said.lock().unwrap();
+        let config = engine.runs.as_ref().unwrap().config(folder, "notes").cloned();
+        config.is_some_and(|config| {
+            assert_eq!((&config["type"], &config["disabled"]), (&json!("local"), &json!(false)));
+            config["command"] == json!(["serve", folder]) && config["environment"]["KEY"] == key
+        })
+    };
+    launcher.follow(&[turn_of(&global(Some("FAKE-1")), true)], &[global(Some("FAKE-1"))]);
+    assert_eq!(engine.done(), Vec::<String>::new(), "no engine is started for it");
+
+    // A page asks for it in one folder: the engine learns of it there.
+    let (_, context) = launch_of(&desk);
+    let used = ConnectorLaunch { directory: Some(site.clone()), ..global(Some("FAKE-1")) };
+    let instance = launcher.launch(&used, &context).unwrap();
+    assert!(instance.answers() && told("/work/site", "FAKE-1") && !told("/other", "FAKE-1"));
+    assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
+    assert!(instance.answers(), "the conversations of that folder use it");
+    assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+
+    // Now everywhere, and with another key.
+    launcher.follow(&[turn_of(&global(Some("FAKE-1")), true)], &[global(Some("FAKE-1"))]);
+    assert!(told("/work/site", "FAKE-1") && told("/other", "FAKE-1"));
+    launcher.follow(&[turn_of(&global(Some("FAKE-2")), true)], &[global(Some("FAKE-2"))]);
+    assert!(told("/work/site", "FAKE-2") && told("/other", "FAKE-2"));
+    engine.done();
+
+    // Off, it is ended before it is forgotten with the key it was given; on, it runs again.
+    launcher.follow(&[turn_of(&global(Some("FAKE-2")), false)], &[]);
+    let ended = ["/work/site", "/other"]
+        .map(|folder| [format!("disconnect notes in {folder}"), format!("DELETE notes in {folder}")]);
+    assert_eq!(engine.done(), ended.concat());
+    launcher.follow(&[turn_of(&global(Some("FAKE-2")), false)], &[]);
+    assert_eq!(engine.done(), Vec::<String>::new(), "it ends once");
+    launcher.follow(&[turn_of(&global(Some("FAKE-2")), true)], &[global(Some("FAKE-2"))]);
+    assert!(told("/work/site", "FAKE-2") && told("/other", "FAKE-2"));
+
+    // Without the key it cannot do without, it does not go on with the one it had.
+    launcher.follow(&[turn_of(&global(None), true)], &[global(None)]);
+    assert!(engine.said.lock().unwrap().runs.as_ref().unwrap().held.is_empty());
+}
+
+#[test]
+fn a_folder_that_was_just_opened_gets_the_connectors_of_its_project_and_leaves_the_users_own_alone() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("opened", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let of_site = RuntimeScope::Project { scope_key: "p1".into(), project_path: "/work/site".into() };
+    let global = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-global"));
+    let project = process("local:2", "notes", of_site, Some("FAKE-project"));
+    let tracker = process("local:3", "tracker", RuntimeScope::Global, Some("FAKE-tracker"));
+    let on = [global.clone(), project.clone(), tracker.clone()];
+    let key = |folder: &str, name: &str| {
+        let engine = engine.said.lock().unwrap();
+        engine.runs.as_ref().unwrap().config(folder, name).map(|config| config["environment"]["KEY"].clone())
+    };
+    launcher.opened(std::slice::from_ref(&site), &on);
+    assert_eq!(engine.done(), Vec::<String>::new(), "no engine is started for it");
+    let (_, context) = launch_of(&desk);
+    let used = ConnectorLaunch { directory: Some(site.clone()), ..tracker.clone() };
+    launcher.launch(&used, &context).unwrap();
+
+    // The engine opens another folder, where the user has a `tracker` of their own.
+    {
+        let mut said = engine.said.lock().unwrap();
+        let runs = said.runs.as_mut().unwrap();
+        runs.folders.push("/other");
+        let own = json!({ "type": "local", "command": ["my-tracker"], "environment": { "KEY": "own" } });
+        runs.held.insert(("/other".into(), "tracker".into()), (own, "connected"));
+    }
+    let other = CanonicalDirectory::new("/other").unwrap();
+    launcher.opened(&[site.clone(), other.clone()], &on);
+    assert_eq!(key("/work/site", "notes"), Some(json!("FAKE-project")), "the one of the project counts there");
+    assert_eq!(key("/other", "notes"), Some(json!("FAKE-global")));
+    assert_eq!(
+        (key("/work/site", "tracker"), key("/other", "tracker")),
+        (Some(json!("FAKE-tracker")), Some(json!("own")))
+    );
+
+    // The package of the project goes: the other one of that name takes its place.
+    launcher.follow(&[turn_of(&global, true)], &[global.clone(), tracker.clone()]);
+    assert_eq!(key("/work/site", "notes"), Some(json!("FAKE-global")));
+    // What goes with a package is what came with it.
+    launcher.follow(&[turn_of(&tracker, false)], &[global]);
+    assert_eq!((key("/work/site", "tracker"), key("/other", "tracker")), (None, Some(json!("own"))));
+}
+
+/// An engine that starts with the packages installed holds the name of each of their connectors, switched
+/// off, and waits to be told what it is.
+#[test]
+fn the_place_an_engine_holds_for_a_connector_of_a_package_is_taken_by_it() {
+    let folders = ["/work/site", "/other"];
+    let placeholder = || (json!({ "type": "remote", "url": NOWHERE, "disabled": true }), "disabled");
+    let mut runs = Runs { folders: folders.to_vec(), ..Runs::default() };
+    for (folder, name) in folders.iter().flat_map(|folder| [(folder, "notes"), (folder, "tracker")]) {
+        runs.held.insert(((*folder).to_owned(), name.to_owned()), placeholder());
+    }
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("placeholders", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let config = |folder: &str, name: &str| {
+        let engine = engine.said.lock().unwrap();
+        engine.runs.as_ref().unwrap().config(folder, name).cloned().unwrap_or_default()
+    };
+    let (remote, context) = launch_of(&desk);
+    let tracker = process("local:3", "tracker", RuntimeScope::Global, Some("FAKE-tracker"));
+    let [site, other] = folders.map(|folder| CanonicalDirectory::new(folder).unwrap());
+    for launch in [&remote, &tracker] {
+        let used = ConnectorLaunch { directory: Some(site.clone()), ..launch.clone() };
+        assert!(launcher.launch(&used, &context).unwrap().answers());
+    }
+    launcher.opened(&[other], &[remote, tracker]);
+    for folder in folders {
+        assert_eq!(config(folder, "notes")["url"], ADDRESS, "{folder}");
+        assert_eq!(config(folder, "tracker")["command"], json!(["serve", folder]));
     }
 }
 

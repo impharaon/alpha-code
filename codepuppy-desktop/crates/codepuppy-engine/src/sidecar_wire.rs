@@ -133,6 +133,7 @@ pub mod kind {
     pub const SKILL_CONSENT_REQUEST: &str = "codepuppy.skill-consent.request";
     pub const SKILL_CONSENT_REPLY: &str = "codepuppy.skill-consent.reply";
     pub const PACKAGE_LSP_OPEN: &str = "codepuppy.package.lsp.open";
+    pub const PACKAGE_LOCATION_READY: &str = "codepuppy.package.location.ready";
     pub const VIDEO_UNDERSTAND: &str = "codepuppy.video.understand";
     pub const VIDEO_UNDERSTAND_REPLY: &str = "codepuppy.video.understand.reply";
     // Family 3.
@@ -1472,6 +1473,12 @@ pub struct UnattendedAck {
     pub nonce: String,
 }
 
+/// The folder an engine has opened, by the engine's own name for it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct FolderReady {
+    pub directory: String,
+}
+
 /// Why an unattended ack was not taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum UnattendedAckError {
@@ -1862,6 +1869,8 @@ pub enum SidecarInbound {
     CredentialsUnavailable,
     CredentialsPublished(CredentialsPublished),
     FenceRevised(FenceRevisionAnswer),
+    /// The engine has opened a folder and works in it: its packages' connectors can be added there.
+    FolderReady(FolderReady),
     Unfence(UnfenceRequest),
     NetworkActivity(NetworkActivityReport),
     ToolPolicyWrite(ToolPolicyWriteRequest),
@@ -1900,7 +1909,8 @@ impl SidecarInbound {
             | Self::UnattendedAck(_)
             | Self::CredentialsUnavailable
             | Self::CredentialsPublished(_)
-            | Self::FenceRevised(_) => return None,
+            | Self::FenceRevised(_)
+            | Self::FolderReady(_) => return None,
         })
     }
 }
@@ -2050,6 +2060,7 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
             let failure = Some(scrub_diagnostic_line(&detail));
             SidecarInbound::FenceRevised(FenceRevisionAnswer { revision, failure })
         }
+        kind::PACKAGE_LOCATION_READY => SidecarInbound::FolderReady(uncorrelated(control)?),
         kind::UNFENCE => SidecarInbound::Unfence(uncorrelated(control)?),
         kind::NETWORK_ACTIVITY => SidecarInbound::NetworkActivity(family2::<NetworkActivityBody>(control)?.into()),
         kind::NETWORK_SNAPSHOT => SidecarInbound::NetworkActivity(whole::<NetworkSnapshotBody>(control)?.into()),

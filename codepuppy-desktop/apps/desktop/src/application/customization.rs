@@ -6,19 +6,23 @@
 //! without holding the extensions host, and the host lane checks and commits what came back. The
 //! window says it is loading until the last step, and every step's failure is named there.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
 use codepuppy_extensions::conversion::ConvertedPlugin;
+use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::PackagesDbError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
-use feature_customization::{ItemRef, SkillRef};
+use feature_customization::{ItemRef, OptionKind, OptionRow, OptionValue, SkillRef, option_field};
 
 use super::extensions_host::{AskedSkill, ConnectorRuntime, CustomizationServices, InstallStep, ShownFile, Verdict};
+use super::local_import::read_import;
 use super::*;
+use crate::windows::PageTextField;
 
 /// How far one step of a press got it.
 enum Step {
@@ -35,6 +39,8 @@ fn refused(error: CustomizationError) -> HostError {
     HostError::OperationRefused(match error {
         E::AddressRefused | E::Unreachable(_) | E::Answered(_) | E::WrongSize => Message::CustomizationConnectorFailed,
         E::SecretsMissing | E::AwaitsAuthorization | E::Authorization(_) => Message::CustomizationNeedsAuth,
+        E::Setting(_) => Message::SettingsErrorInvalidInput,
+        E::Import(_) | E::ImportUnread(_) | E::ImportUnfit(_) => Message::CustomizationImportFailed,
         E::NotConnected(_)
         | E::WrongContent
         | E::CatalogUntrusted(_)
@@ -46,7 +52,6 @@ fn refused(error: CustomizationError) -> HostError {
         | E::RequestGone
         | E::Refused(_)
         | E::Archive(_)
-        | E::Import(_)
         | E::HostCode(_)
         | E::NothingToAuthorize
         | E::ConnectionRecord(_)
@@ -108,6 +113,7 @@ impl HostCore {
     /// and reclaims idle ones once in a while, as their limit is minutes.
     pub(super) fn sweep_connectors(&mut self) -> bool {
         let settled = self.settle_turned_connectors();
+        self.run_connectors_in_opened_folders();
         let now = self.clock.monotonic();
         if self.extensions.swept.is_some_and(|last| now.saturating_elapsed_since(last) < SWEEP_NANOS) {
             return settled;
@@ -154,6 +160,25 @@ impl HostCore {
             }
         }
         host.saw(shown);
+    }
+
+    /// Has the connectors that are on run in the folders the engine has just opened: it knows none of them
+    /// by itself (`plugin-local-mcp`).
+    fn run_connectors_in_opened_folders(&mut self) {
+        if self.server.news.folders_opened.is_empty() {
+            return;
+        }
+        let host = Arc::clone(&self.extensions.host);
+        // A busy ledger or a full lane is asked again with the next turn.
+        let Ok(held) = host.try_lock() else { return };
+        let tell = held.opened_in(self.server.news.folders_opened.iter().cloned().collect());
+        let work = move || -> HostApply {
+            tell();
+            Box::new(|_, _, _| None)
+        };
+        if self.submit_lane_work(None, LaneName::Engine, work).is_ok() {
+            self.server.news.folders_opened.clear();
+        }
     }
 
     /// Settles what is under way in the connectors whose package the user switched off or removed, or
@@ -443,6 +468,86 @@ impl HostCore {
         Ok(LedgerScope::Project { project, path: directory.clone() })
     }
 
+    /// The options of the entry `window` has selected.
+    fn selected_options(&self, window: WindowId) -> Option<&[OptionRow]> {
+        let state = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Customization)?;
+        let selected = state.customization.selected.as_ref()?;
+        let mut rows = self.extensions.view.packages.iter().map(|row| (&row.package.key, &row.options));
+        rows.find(|(key, _)| key.id == selected.id && key.scope == selected.scope).map(|(_, options)| &**options)
+    }
+
+    /// The text field of an option on the page of `window` that is keyed `key`, with what typing goes on
+    /// from: what is not shown is typed anew.
+    pub(super) fn option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
+        let field = option_field(key)?;
+        let row = self.selected_options(window)?.get(field).filter(|row| row.kind != OptionKind::Switch)?;
+        let draft = self.windows.get(&window)?.customization.option_drafts.get(&row.key);
+        let text = match (draft, &row.value) {
+            (Some(draft), _) => draft.expose_secret().clone(),
+            (None, OptionValue::Shown(value)) => value.clone(),
+            (None, OptionValue::Hidden | OptionValue::Unset) => String::new(),
+        };
+        Some((PageTextField::Option { field, secret: row.sensitive }, text))
+    }
+
+    /// Keeps `text` for the option at index `field` of the entry `window` shows, until it is saved.
+    pub(super) fn type_option(&mut self, window: WindowId, field: usize, text: String) {
+        let Some(key) = self.selected_options(window).and_then(|rows| Some(rows.get(field)?.key.clone())) else {
+            return;
+        };
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.customization.option_drafts.insert(key, Redacted::new(text));
+        }
+    }
+
+    /// Saves what `window` typed for the options of `item`. The fields keep it until the ledger has it.
+    fn save_options(&mut self, window: WindowId, item: ItemRef) -> Result<(), HostError> {
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let typed = state.customization.option_drafts.clone();
+        let key = PackageKey { id: item.id.clone(), scope: item.scope.clone() };
+        self.extensions_step(
+            window,
+            move |host, clock| host.save_options(&key, &typed, clock.now_utc()).map(|()| typed),
+            move |core, saved: BTreeMap<String, Redacted<String>>| {
+                let state = core.windows.get_mut(&window);
+                let shown = state.map(|state| &mut state.customization);
+                if let Some(shown) = shown.filter(|shown| shown.selected.as_ref() == Some(&item)) {
+                    // What was typed since is not saved yet.
+                    shown.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
+                }
+                Ok(Step::Ends(None))
+            },
+        )
+    }
+
+    /// Reads the file whose path `window` typed and asks there for consent to what it becomes, for all
+    /// projects. The path stays in its field until the file was read.
+    fn import_file(&mut self, window: WindowId) -> Result<(), HostError> {
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let typed = state.customization.import_input.clone();
+        let folder = state.chat.as_ref().map_or("", |chat| chat.directory.as_str());
+        let path = Path::new(folder).join(typed.trim());
+        if !path.is_absolute() {
+            return Err(refused(CustomizationError::ImportUnread(PreviewReadError::NotFound)));
+        }
+        self.outside_step(
+            window,
+            LaneName::Folder,
+            move || read_import(&path),
+            move |core, plugin, _| {
+                let open = core.windows.ids().into_iter().collect();
+                core.install(window, move |host| {
+                    host.request_import(window, &open, plugin, LedgerScope::Global).map(|()| InstallStep::AwaitsConsent)
+                })?;
+                let shown = core.windows.get_mut(&window).map(|state| &mut state.customization);
+                if let Some(shown) = shown.filter(|shown| shown.import_input == typed) {
+                    shown.import_input.clear();
+                }
+                Ok(Step::GoesOn)
+            },
+        )
+    }
+
     /// The skill the page showed as `shown`, as long as it is that one.
     fn asked_skill(&self, shown: &SkillRef) -> Result<AskedSkill, HostError> {
         let mut asked = self.extensions.view.skills.iter();
@@ -505,9 +610,23 @@ impl DesktopHost {
         core.generation += 1;
         match action {
             CustomizationAction::SelectChannel(channel) => {
-                state.customization = CustomizationWindow { channel, ..CustomizationWindow::default() };
+                let import_input = std::mem::take(&mut state.customization.import_input);
+                state.customization = CustomizationWindow { channel, import_input, ..CustomizationWindow::default() };
             }
-            CustomizationAction::Select(item) => state.customization.selected = Some(item),
+            CustomizationAction::Select(item) => {
+                let shown = &mut state.customization;
+                if shown.selected.as_ref() != Some(&item) {
+                    shown.option_drafts.clear();
+                }
+                shown.selected = Some(item);
+            }
+            CustomizationAction::SwitchOption { key, on } => {
+                state.customization.option_drafts.insert(key, Redacted::new(on.to_string()));
+            }
+            CustomizationAction::SaveOptions(item) => {
+                core.begin_press(window, |core| core.save_options(window, item))?;
+            }
+            CustomizationAction::Import => core.begin_press(window, |core| core.import_file(window))?,
             CustomizationAction::ToggleEnabled { item, enabled } => {
                 let key = key(item);
                 core.extensions_job(window, None, move |host, now| host.set_enabled(&key, enabled, now))?;
@@ -751,6 +870,7 @@ mod tests {
     use codepuppy_storage::{PackagesDb, TxOp, read_raw, write_durable};
     use codepuppy_ui::host::{Env, Runtime};
     use codepuppy_ui::{ChoiceLabel, action_list_key};
+    use feature_customization::{IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input, option_switch};
     use serde_json::{Value, json};
 
     use super::*;
@@ -1040,6 +1160,8 @@ mod tests {
         stopped: Arc<AtomicUsize>,
         /// The connectors that went on or off, as it was told.
         turned: Mutex<Vec<(String, bool)>>,
+        /// The connectors that were on when it was told last, each with the credentials it is given.
+        on: Mutex<Vec<(String, Vec<String>)>>,
     }
 
     struct Instance(Arc<AtomicUsize>);
@@ -1063,7 +1185,12 @@ mod tests {
             Ok(Arc::new(Instance(Arc::clone(&self.stopped))))
         }
 
-        fn follow(&self, turned: &[ConnectorTurn]) {
+        fn follow(&self, turned: &[ConnectorTurn], on: &[ConnectorLaunch]) {
+            let name = |launch: &ConnectorLaunch| launch.entry().unwrap().host_name.clone().unwrap();
+            let given = |launch: &ConnectorLaunch| {
+                launch.credentials.values().map(|value| value.expose_secret().clone()).collect()
+            };
+            *self.on.lock().unwrap() = on.iter().map(|launch| (name(launch), given(launch))).collect();
             self.turned.lock().unwrap().extend(turned.iter().map(|turn| (turn.name.clone(), turn.is_on)));
         }
     }
@@ -2006,5 +2133,232 @@ mod tests {
         settle(&mut rt);
         assert_eq!(prompt(&rt).len(), 1, "the user is asked about what it became");
         assert_eq!(consent(&rt, read()), "changed");
+    }
+
+    // ── files the user names, and what a package lets them set ──────────────────────────────────
+
+    /// Types `text` into the field keyed `key`, as an input method hands it over.
+    fn type_text(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
+        assert!(host(rt).handle_ime(rt.state.window(), &Ime::Commit(text.to_owned()), Some(key)), "{key} takes text");
+        settle(rt);
+    }
+
+    /// The text the field keyed `key` shows.
+    fn field(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+        match page(rt).find(key)? {
+            Node::TextInput { value, .. } => Some(value.clone()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Writes a file of another tool and has its path typed and imported on the page that is shown.
+    fn import_file(rt: &mut Runtime<WindowShell>, path: &Path, content: &[u8]) {
+        write_durable(path, content, Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        type_text(rt, IMPORT_INPUT_KEY, path.to_str().unwrap());
+        press(rt, IMPORT_KEY);
+    }
+
+    /// The packages on record that came from a file on this computer.
+    fn imported(desk: &Desk) -> Vec<PackageKey> {
+        let ledger = PackagesDb::open_existing(&desk.compose().layout, Arc::new(PlatformWriteHardening)).unwrap();
+        let packages = ledger.map(|ledger| ledger.installed_packages().unwrap()).unwrap_or_default();
+        packages.into_iter().map(|package| package.key).filter(|key| key.id.as_str().starts_with("local:")).collect()
+    }
+
+    /// ADR-023#import and ADR-024#inheritance: the user names a file of another tool, sees what it would
+    /// become, and agrees; a credential in it is not taken over but asked for, sealed, and never shown.
+    #[test]
+    fn a_connector_of_another_tool_is_imported_by_its_path_and_runs_once_its_key_was_entered() {
+        const CONFIG: &str = r#"{
+            "numStartups": 3,
+            // As the README of the npm package has it.
+            "mcpServers": {
+                "github": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-github"],
+                    "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "FAKE-in-the-file" },
+                },
+            },
+        }"#;
+        let desk = Desk::new("import-connector");
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        import_file(&mut rt, &desk.root.join("other-tool/mcp.json"), CONFIG.as_bytes());
+        assert_eq!((error(&rt), field(&rt, IMPORT_INPUT_KEY).as_deref()), (None, Some("")));
+        let Some(Node::Text { text: notes, .. }) = page(&rt).find("customization/consent-notes").cloned() else {
+            panic!("the user reads what comes along")
+        };
+        assert!(!notes.contains("FAKE-"), "{notes}");
+        assert_eq!(imported(&desk), [], "nothing is installed before the user agreed");
+
+        press(&mut rt, "customization/consent-allow");
+        let [key] = &imported(&desk)[..] else { panic!("one package") };
+        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::NeedsAuth)));
+        let package = desk.published_package(key).unwrap();
+        let root = PathBuf::from(package["packageRoot"].as_str().unwrap());
+        let copy = String::from_utf8(read(&root.join("mcp.json"))).unwrap();
+        assert!(copy.contains("{secret:") && !copy.contains("FAKE-"), "{copy}");
+
+        // Its key is typed as dots, and saved sealed.
+        press(&mut rt, "customization/installed-item");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""));
+        type_text(&mut rt, option_input(0), "FAKE-typed");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••••••"));
+        press(&mut rt, OPTIONS_SAVE);
+        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::PendingReload)));
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"), "it only says that there is one");
+        let on = || desk.launcher.on.lock().unwrap().clone();
+        assert_eq!(
+            on(),
+            [(String::from("github"), vec![String::from("FAKE-typed")])],
+            "an engine that runs has it now"
+        );
+        let package = desk.published_package(key).unwrap();
+        let [reference] = &package["secretRefs"].as_object().unwrap().values().collect::<Vec<_>>()[..] else {
+            panic!("{package}")
+        };
+        let sealed = reference.as_str().unwrap().strip_prefix("{file:").and_then(|path| path.strip_suffix('}'));
+        assert_eq!(read(Path::new(sealed.unwrap())), b"FAKE-typed");
+        assert!(!desk.published().to_string().contains("FAKE-"), "the snapshot names it and no more");
+        drop(rt);
+
+        // It is there after a start, and gone with the package.
+        let sealed = PathBuf::from(sealed.unwrap());
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "customization/installed-item");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"));
+        press(&mut rt, "customization/detail-uninstall");
+        assert_eq!((error(&rt), imported(&desk), on()), (None, Vec::new(), Vec::new()));
+        assert_eq!(read_raw(&sealed).unwrap(), RawReadOutcome::Missing);
+    }
+
+    /// The recorded skill and agent of `testdata/local-imports.json`.
+    #[test]
+    fn a_skill_is_imported_with_its_folder_and_an_agent_as_the_one_file_it_is() {
+        let desk = Desk::new("import-files");
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-skills");
+        let samples = json_file("codepuppy-desktop/crates/codepuppy-extensions/testdata/local-imports.json");
+        let bytes = |value: &Value| decode_base64(value.as_str().unwrap()).unwrap();
+        let folder = desk.root.join("other-tool/skills/frontend-design");
+        let skill = samples["samples"]["recorded skill"]["skill"].as_object().unwrap();
+        for (path, content) in skill.iter().filter(|(path, _)| *path != "SKILL.md") {
+            let path = folder.join(path);
+            write_durable(&path, &bytes(content), Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        }
+        let agent = &samples["samples"]["recorded agent"]["agent"];
+        let agent_path = desk.root.join("other-tool/agents/code-reviewer.md");
+        for (path, content) in [(folder.join("SKILL.md"), &skill["SKILL.md"]), (agent_path, agent)] {
+            let before = imported(&desk);
+            import_file(&mut rt, &path, &bytes(content));
+            assert!(page(&rt).find("customization/consent").is_some(), "{}: {:?}", path.display(), error(&rt));
+            press(&mut rt, "customization/consent-allow");
+            assert_eq!(error(&rt), None);
+            let new: Vec<PackageKey> = imported(&desk).into_iter().filter(|key| !before.contains(key)).collect();
+            let [key] = &new[..] else { panic!("{new:?}") };
+            assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload));
+            let package = desk.published_package(key).unwrap();
+            let root = PathBuf::from(package["packageRoot"].as_str().unwrap());
+            if path.ends_with("SKILL.md") {
+                assert_eq!(package["entries"][0]["entry"]["kind"], "skill");
+                for (path, content) in skill {
+                    assert_eq!(read(&root.join(path)), bytes(content), "{path}");
+                }
+            } else {
+                assert_eq!(package["entries"][0]["entry"]["kind"], "agent");
+                assert_eq!(read(&root.join("agents/code-reviewer.md")), bytes(content));
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_imported_is_named_so_and_its_path_can_be_corrected() {
+        let desk = Desk::new("import-refused");
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        let missing = desk.root.join("other-tool/no-such.json");
+        type_text(&mut rt, IMPORT_INPUT_KEY, missing.to_str().unwrap());
+        press(&mut rt, IMPORT_KEY);
+        let failed = Some(HostError::OperationRefused(Message::CustomizationImportFailed));
+        assert_eq!((error(&rt), field(&rt, IMPORT_INPUT_KEY).as_deref()), (failed.clone(), missing.to_str()));
+        assert!(page(&rt).find("customization/consent").is_none());
+
+        // The same field, a file that is there, and no server in it.
+        write_durable(&missing, b"{ \"theme\": \"dark\" }", Confidentiality::Ordinary, &PlatformWriteHardening)
+            .unwrap();
+        press(&mut rt, IMPORT_KEY);
+        assert_eq!((error(&rt), page(&rt).find("customization/consent").is_none()), (failed, true));
+        write_durable(
+            &missing,
+            br#"{ "notes": { "command": "./notes" } }"#,
+            Confidentiality::Ordinary,
+            &PlatformWriteHardening,
+        )
+        .unwrap();
+        press(&mut rt, IMPORT_KEY);
+        assert_eq!((error(&rt), page(&rt).find("customization/consent").is_some()), (None, true));
+    }
+
+    /// `PluginOption` of the kernel: a number is one, and what does not fit saves none of the form.
+    #[test]
+    fn options_are_saved_together_or_not_at_all_and_what_was_typed_belongs_to_its_package() {
+        let desk = Desk::new("options");
+        let mut offer = Offer::connector(false);
+        let option = |of: &str, title: &str| json!({ "type": of, "title": title, "description": title, "required": false, "sensitive": false });
+        let mut rows = option("number", "Rows");
+        rows["default"] = json!(20);
+        offer.definition["options"] =
+            json!({ "a_folder": option("string", "Folder"), "b_rows": rows, "c_quiet": option("boolean", "Quiet") });
+        let key = offer.key();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        let options = |desk: &Desk| desk.published_package(&key).unwrap()["options"].clone();
+        assert_eq!(
+            (field(&rt, option_input(0)), field(&rt, option_input(1))),
+            (Some(String::new()), Some("20".into()))
+        );
+
+        type_text(&mut rt, option_input(0), "/tmp/a");
+        type_text(&mut rt, option_input(1), "x");
+        press(&mut rt, OPTIONS_SAVE);
+        let refused = Some(HostError::OperationRefused(Message::SettingsErrorInvalidInput));
+        assert_eq!((error(&rt), options(&desk)), (refused, json!({})));
+        assert_eq!(field(&rt, option_input(1)).as_deref(), Some("20x"), "it can be corrected");
+
+        // Another entry of the page has fields of its own.
+        import_file(&mut rt, &desk.root.join("other-tool/mcp.json"), br#"{ "notes": { "command": "./notes" } }"#);
+        press(&mut rt, "customization/consent-allow");
+        let own = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let [other] = &imported(&desk)[..] else { panic!("one package") };
+        let other = ItemRef { id: other.id.clone(), scope: other.scope.clone() };
+        let window = rt.state.window();
+        host(&rt).customization_action(window, CustomizationAction::Select(other)).unwrap();
+        settle(&mut rt);
+        assert_eq!(field(&rt, option_input(0)), None, "it has nothing to set");
+        host(&rt).customization_action(window, CustomizationAction::Select(own)).unwrap();
+        settle(&mut rt);
+        assert_eq!(
+            (field(&rt, option_input(0)), field(&rt, option_input(1))),
+            (Some(String::new()), Some("20".into()))
+        );
+
+        type_text(&mut rt, option_input(0), "/tmp/b");
+        type_text(&mut rt, option_input(1), "0");
+        press(&mut rt, option_switch(2));
+        press(&mut rt, OPTIONS_SAVE);
+        assert_eq!(
+            (error(&rt), options(&desk)),
+            (None, json!({ "a_folder": "/tmp/b", "b_rows": 200, "c_quiet": true }))
+        );
+        assert_eq!(field(&rt, option_input(1)).as_deref(), Some("200"));
+        // Left as it is, a field is not saved again; changed, only it is.
+        type_text(&mut rt, option_input(1), "1");
+        press(&mut rt, OPTIONS_SAVE);
+        assert_eq!(
+            (error(&rt), options(&desk)),
+            (None, json!({ "a_folder": "/tmp/b", "b_rows": 2001, "c_quiet": true }))
+        );
     }
 }

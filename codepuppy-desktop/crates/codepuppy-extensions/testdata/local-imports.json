@@ -1,0 +1,1820 @@
+{
+ "source": "packages/codepuppy-kernel/src/{plugin-conversion,markdown}.ts",
+ "samples": {
+  "recorded opencode configuration": {
+   "path": "/home/me/.config/opencode/opencode.jsonc",
+   "servers": {
+    "$schema": "https://opencode.ai/config.json",
+    "experimental": {
+     "mcp_timeout": 120000
+    },
+    "provider": {
+     "ollama": {
+      "models": {
+       "qwen3:8b": {
+        "attachment": true,
+        "reasoning": true,
+        "temperature": true,
+        "tool_call": true,
+        "options": {
+         "temperature": 0.2,
+         "num_ctx": 40960
+        },
+        "limit": {
+         "context": 40960,
+         "output": 8192
+        },
+        "name": "qwen3:8b"
+       },
+       "qwen2.5-coder:14b": {
+        "attachment": true,
+        "reasoning": true,
+        "temperature": true,
+        "tool_call": true,
+        "options": {
+         "temperature": 0.2,
+         "num_ctx": 8192
+        },
+        "limit": {
+         "context": 8192,
+         "output": 4096
+        },
+        "name": "qwen2.5-coder:14b"
+       },
+       "qwen3-coder": {
+        "attachment": true,
+        "reasoning": true,
+        "temperature": true,
+        "tool_call": true,
+        "options": {
+         "temperature": 0.2,
+         "num_ctx": 81920
+        },
+        "limit": {
+         "context": 81920,
+         "output": 16384
+        },
+        "name": "qwen3-coder"
+       }
+      },
+      "name": "Ollama (local)",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+       "baseURL": "http://127.0.0.1:11434/v1"
+      }
+     },
+     "openrouter": {
+      "options": {
+       "apiKey": "{env:OPENROUTER_KEY}"
+      }
+     },
+     "openrouter-compatible": {
+      "name": "OpenRouter Compatible",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+       "baseURL": "https://openrouter.ai/api/v1",
+       "apiKey": "{env:OPENROUTER_KEY}"
+      },
+      "models": {
+       "anthropic/claude-haiku-4.5": {
+        "id": "anthropic/claude-haiku-4.5",
+        "name": "Claude Haiku 4.5 Thinking",
+        "reasoning": true,
+        "limit": {
+         "context": 1000000,
+         "output": 64000
+        },
+        "options": {
+         "thinking": {
+          "type": "enabled",
+          "budgetTokens": 16000
+         }
+        },
+        "cost": {
+         "input": 1,
+         "output": 5
+        }
+       },
+       "anthropic/claude-sonnet-4.6": {
+        "id": "anthropic/claude-sonnet-4.6",
+        "name": "Claude Sonnet 4.6 Thinking",
+        "reasoning": true,
+        "limit": {
+         "context": 1000000,
+         "output": 128000
+        },
+        "options": {
+         "thinking": {
+          "type": "enabled",
+          "budgetTokens": 16000
+         }
+        },
+        "cost": {
+         "input": 3,
+         "output": 15
+        }
+       },
+       "anthropic/claude-opus-4.6": {
+        "id": "anthropic/claude-opus-4.6",
+        "name": "Claude Opus 4.6 Thinking",
+        "reasoning": true,
+        "limit": {
+         "context": 1000000,
+         "output": 128000
+        },
+        "options": {
+         "thinking": {
+          "type": "enabled",
+          "budgetTokens": 16000
+         }
+        },
+        "cost": {
+         "input": 5,
+         "output": 25
+        }
+       }
+      }
+     },
+     "deepseek": {
+      "options": {
+       "apiKey": "{env:DEEPSEEK_API_KEY}"
+      }
+     },
+     "zhipuai-coding-plan": {
+      "options": {
+       "apiKey": "{env:Z_AI_API_KEY}"
+      }
+     }
+    },
+    "model": "zhipuai-coding-plan/glm-5.1",
+    "small_model": "zhipuai-coding-plan/glm-4.5-air",
+    "default_agent": "build",
+    "mcp": {
+     "zai-mcp-server": {
+      "type": "local",
+      "command": [
+       "npx",
+       "-y",
+       "@z_ai/mcp-server"
+      ],
+      "environment": {
+       "Z_AI_MODE": "ZHIPU",
+       "Z_AI_API_KEY": "{env:Z_AI_API_KEY}"
+      },
+      "enabled": false
+     },
+     "web-search-prime": {
+      "type": "remote",
+      "url": "https://open.bigmodel.cn/api/mcp/web_search_prime/mcp",
+      "headers": {
+       "Authorization": "Bearer {env:Z_AI_API_KEY}"
+      },
+      "enabled": true
+     },
+     "web-reader": {
+      "type": "remote",
+      "url": "https://open.bigmodel.cn/api/mcp/web_reader/mcp",
+      "headers": {
+       "Authorization": "Bearer {env:Z_AI_API_KEY}"
+      },
+      "enabled": true
+     },
+     "zread": {
+      "type": "remote",
+      "url": "https://open.bigmodel.cn/api/mcp/zread/mcp",
+      "headers": {
+       "Authorization": "Bearer {env:Z_AI_API_KEY}"
+      },
+      "enabled": false
+     },
+     "playwright": {
+      "type": "local",
+      "command": [
+       "npx",
+       "@playwright/mcp@latest"
+      ],
+      "enabled": false
+     },
+     "context7": {
+      "type": "local",
+      "command": [
+       "npx",
+       "-y",
+       "@upstash/context7-mcp",
+       "--api-key",
+       "{env:CONTEXT7_API_KEY}"
+      ],
+      "enabled": true
+     },
+     "chrome-devtools": {
+      "type": "local",
+      "command": [
+       "npx",
+       "-y",
+       "chrome-devtools-mcp@latest",
+       "--no-usage-statistics",
+       "--headless",
+       "true"
+      ],
+      "enabled": false
+     },
+     "grep": {
+      "type": "remote",
+      "url": "https://mcp.grep.app",
+      "enabled": true
+     }
+    },
+    "permission": {
+     "external_directory": {
+      "*": "ask",
+      "~/.config/opencode/skills/*": "allow",
+      "/tmp/*": "allow"
+     }
+    },
+    "formatter": {
+     "stylua": {
+      "command": [
+       "stylua",
+       "-",
+       "$FILE"
+      ],
+      "extensions": [
+       ".lua"
+      ]
+     }
+    },
+    "plugin": [
+     "@franlol/opencode-md-table-formatter@0.0.3",
+     "opencode-pty@0.2.1",
+     "@mohak34/opencode-notifier@0.1.19"
+    ]
+   },
+   "definition": {
+    "schema": "codepuppy.plugin-package.v2",
+    "provider": "opencode",
+    "name": "opencode",
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/.config/opencode/opencode.jsonc",
+     "entryName": "opencode"
+    },
+    "entries": [
+     {
+      "kind": "mcp",
+      "id": "mcp:chrome-devtools",
+      "sourcePath": "opencode.json",
+      "sourceName": "chrome-devtools",
+      "transport": "stdio",
+      "command": [
+       [
+        "npx"
+       ],
+       [
+        "-y"
+       ],
+       [
+        "chrome-devtools-mcp@latest"
+       ],
+       [
+        "--no-usage-statistics"
+       ],
+       [
+        "--headless"
+       ],
+       [
+        "true"
+       ]
+      ],
+      "environment": {},
+      "forwardEnvironment": [],
+      "floatingVersion": {
+       "commandIndex": 2,
+       "token": "chrome-devtools-mcp@latest"
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:context7",
+      "sourcePath": "opencode.json",
+      "sourceName": "context7",
+      "transport": "stdio",
+      "command": [
+       [
+        "npx"
+       ],
+       [
+        "-y"
+       ],
+       [
+        "@upstash/context7-mcp"
+       ],
+       [
+        "--api-key"
+       ],
+       [
+        "{env:CONTEXT7_API_KEY}"
+       ]
+      ],
+      "environment": {},
+      "forwardEnvironment": [],
+      "floatingVersion": {
+       "commandIndex": 2,
+       "token": "@upstash/context7-mcp"
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:grep",
+      "sourcePath": "opencode.json",
+      "sourceName": "grep",
+      "transport": "http",
+      "url": [
+       "https://mcp.grep.app"
+      ],
+      "headers": {},
+      "oauth": {
+       "id": "login_d38268c38b79859f",
+       "componentId": "mcp:grep",
+       "kind": "mcp-oauth",
+       "required": false,
+       "serviceId": "grep",
+       "serverUrl": "https://mcp.grep.app"
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:playwright",
+      "sourcePath": "opencode.json",
+      "sourceName": "playwright",
+      "transport": "stdio",
+      "command": [
+       [
+        "npx"
+       ],
+       [
+        "@playwright/mcp@latest"
+       ]
+      ],
+      "environment": {},
+      "forwardEnvironment": [],
+      "floatingVersion": {
+       "commandIndex": 1,
+       "token": "@playwright/mcp@latest"
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:web-reader",
+      "sourcePath": "opencode.json",
+      "sourceName": "web-reader",
+      "transport": "http",
+      "url": [
+       "https://open.bigmodel.cn/api/mcp/web_reader/mcp"
+      ],
+      "headers": {
+       "Authorization": [
+        "Bearer ",
+        {
+         "secret": "need_7379e25207741b00"
+        }
+       ]
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:web-search-prime",
+      "sourcePath": "opencode.json",
+      "sourceName": "web-search-prime",
+      "transport": "http",
+      "url": [
+       "https://open.bigmodel.cn/api/mcp/web_search_prime/mcp"
+      ],
+      "headers": {
+       "Authorization": [
+        "Bearer ",
+        {
+         "secret": "need_99edf61d4fe4ecc1"
+        }
+       ]
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:zai-mcp-server",
+      "sourcePath": "opencode.json",
+      "sourceName": "zai-mcp-server",
+      "transport": "stdio",
+      "command": [
+       [
+        "npx"
+       ],
+       [
+        "-y"
+       ],
+       [
+        "@z_ai/mcp-server"
+       ]
+      ],
+      "environment": {
+       "Z_AI_API_KEY": [
+        {
+         "secret": "need_c69feaad3e684140"
+        }
+       ],
+       "Z_AI_MODE": [
+        "ZHIPU"
+       ]
+      },
+      "forwardEnvironment": [],
+      "floatingVersion": {
+       "commandIndex": 2,
+       "token": "@z_ai/mcp-server"
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:zread",
+      "sourcePath": "opencode.json",
+      "sourceName": "zread",
+      "transport": "http",
+      "url": [
+       "https://open.bigmodel.cn/api/mcp/zread/mcp"
+      ],
+      "headers": {
+       "Authorization": [
+        "Bearer ",
+        {
+         "secret": "need_63635cf44fe6adb4"
+        }
+       ]
+      }
+     }
+    ],
+    "secrets": [
+     {
+      "id": "need_7379e25207741b00",
+      "componentId": "mcp:web-reader",
+      "label": "Z_AI_API_KEY",
+      "targets": [
+       {
+        "file": "opencode.json",
+        "pointer": "/mcp/web-reader/headers/Authorization"
+       }
+      ]
+     },
+     {
+      "id": "need_99edf61d4fe4ecc1",
+      "componentId": "mcp:web-search-prime",
+      "label": "Z_AI_API_KEY",
+      "targets": [
+       {
+        "file": "opencode.json",
+        "pointer": "/mcp/web-search-prime/headers/Authorization"
+       }
+      ]
+     },
+     {
+      "id": "need_c69feaad3e684140",
+      "componentId": "mcp:zai-mcp-server",
+      "label": "Z_AI_API_KEY",
+      "targets": [
+       {
+        "file": "opencode.json",
+        "pointer": "/mcp/zai-mcp-server/environment/Z_AI_API_KEY"
+       }
+      ]
+     },
+     {
+      "id": "need_63635cf44fe6adb4",
+      "componentId": "mcp:zread",
+      "label": "Z_AI_API_KEY",
+      "targets": [
+       {
+        "file": "opencode.json",
+        "pointer": "/mcp/zread/headers/Authorization"
+       }
+      ]
+     }
+    ],
+    "options": {},
+    "defaults": {},
+    "diagnostics": [],
+    "id": "local:e8d8e3442a00cc3b444f09b5acb53bfe",
+    "ownership": {
+     "authored": "/home/me/.config/opencode/opencode.jsonc",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "materialization": "copy",
+    "tree": [
+     {
+      "kind": "file",
+      "path": "opencode.json",
+      "mode": 420,
+      "bytes": 1701,
+      "digest": "sha256:fff685764aca7663010023435b9037a6596101c9f0e9408f30d3a9f09c1b21d2"
+     }
+    ],
+    "treeDigest": "sha256:8dac539a0e6b57d29c29bfefe7f4c5da4bb7072dca2179305a5cf8c2d9d2ba6b"
+   },
+   "files": {
+    "opencode.json": "ewogICJtY3AiOiB7CiAgICAiY2hyb21lLWRldnRvb2xzIjogewogICAgICAiY29tbWFuZCI6IFsKICAgICAgICAibnB4IiwKICAgICAgICAiLXkiLAogICAgICAgICJjaHJvbWUtZGV2dG9vbHMtbWNwQGxhdGVzdCIsCiAgICAgICAgIi0tbm8tdXNhZ2Utc3RhdGlzdGljcyIsCiAgICAgICAgIi0taGVhZGxlc3MiLAogICAgICAgICJ0cnVlIgogICAgICBdLAogICAgICAiZW5hYmxlZCI6IGZhbHNlLAogICAgICAidHlwZSI6ICJsb2NhbCIKICAgIH0sCiAgICAiY29udGV4dDciOiB7CiAgICAgICJjb21tYW5kIjogWwogICAgICAgICJucHgiLAogICAgICAgICIteSIsCiAgICAgICAgIkB1cHN0YXNoL2NvbnRleHQ3LW1jcCIsCiAgICAgICAgIi0tYXBpLWtleSIsCiAgICAgICAgIntlbnY6Q09OVEVYVDdfQVBJX0tFWX0iCiAgICAgIF0sCiAgICAgICJlbmFibGVkIjogdHJ1ZSwKICAgICAgInR5cGUiOiAibG9jYWwiCiAgICB9LAogICAgImdyZXAiOiB7CiAgICAgICJlbmFibGVkIjogdHJ1ZSwKICAgICAgInR5cGUiOiAicmVtb3RlIiwKICAgICAgInVybCI6ICJodHRwczovL21jcC5ncmVwLmFwcCIKICAgIH0sCiAgICAicGxheXdyaWdodCI6IHsKICAgICAgImNvbW1hbmQiOiBbCiAgICAgICAgIm5weCIsCiAgICAgICAgIkBwbGF5d3JpZ2h0L21jcEBsYXRlc3QiCiAgICAgIF0sCiAgICAgICJlbmFibGVkIjogZmFsc2UsCiAgICAgICJ0eXBlIjogImxvY2FsIgogICAgfSwKICAgICJ3ZWItcmVhZGVyIjogewogICAgICAiZW5hYmxlZCI6IHRydWUsCiAgICAgICJoZWFkZXJzIjogewogICAgICAgICJBdXRob3JpemF0aW9uIjogIkJlYXJlciB7c2VjcmV0Om5lZWRfNzM3OWUyNTIwNzc0MWIwMH0iCiAgICAgIH0sCiAgICAgICJ0eXBlIjogInJlbW90ZSIsCiAgICAgICJ1cmwiOiAiaHR0cHM6Ly9vcGVuLmJpZ21vZGVsLmNuL2FwaS9tY3Avd2ViX3JlYWRlci9tY3AiCiAgICB9LAogICAgIndlYi1zZWFyY2gtcHJpbWUiOiB7CiAgICAgICJlbmFibGVkIjogdHJ1ZSwKICAgICAgImhlYWRlcnMiOiB7CiAgICAgICAgIkF1dGhvcml6YXRpb24iOiAiQmVhcmVyIHtzZWNyZXQ6bmVlZF85OWVkZjYxZDRmZTRlY2MxfSIKICAgICAgfSwKICAgICAgInR5cGUiOiAicmVtb3RlIiwKICAgICAgInVybCI6ICJodHRwczovL29wZW4uYmlnbW9kZWwuY24vYXBpL21jcC93ZWJfc2VhcmNoX3ByaW1lL21jcCIKICAgIH0sCiAgICAiemFpLW1jcC1zZXJ2ZXIiOiB7CiAgICAgICJjb21tYW5kIjogWwogICAgICAgICJucHgiLAogICAgICAgICIteSIsCiAgICAgICAgIkB6X2FpL21jcC1zZXJ2ZXIiCiAgICAgIF0sCiAgICAgICJlbmFibGVkIjogZmFsc2UsCiAgICAgICJlbnZpcm9ubWVudCI6IHsKICAgICAgICAiWl9BSV9BUElfS0VZIjogIntzZWNyZXQ6bmVlZF9jNjlmZWFhZDNlNjg0MTQwfSIsCiAgICAgICAgIlpfQUlfTU9ERSI6ICJaSElQVSIKICAgICAgfSwKICAgICAgInR5cGUiOiAibG9jYWwiCiAgICB9LAogICAgInpyZWFkIjogewogICAgICAiZW5hYmxlZCI6IGZhbHNlLAogICAgICAiaGVhZGVycyI6IHsKICAgICAgICAiQXV0aG9yaXphdGlvbiI6ICJCZWFyZXIge3NlY3JldDpuZWVkXzYzNjM1Y2Y0NGZlNmFkYjR9IgogICAgICB9LAogICAgICAidHlwZSI6ICJyZW1vdGUiLAogICAgICAidXJsIjogImh0dHBzOi8vb3Blbi5iaWdtb2RlbC5jbi9hcGkvbWNwL3pyZWFkL21jcCIKICAgIH0KICB9Cn0K"
+   }
+  },
+  "recorded agent": {
+   "path": "/home/me/.claude/agents/code-reviewer.md",
+   "agent": "LS0tCm5hbWU6IGNvZGUtcmV2aWV3ZXIKZGVzY3JpcHRpb246IFVzZSB0aGlzIGFnZW50IHdoZW4geW91IG5lZWQgdG8gcmV2aWV3IGNvZGUgZm9yIGFkaGVyZW5jZSB0byBwcm9qZWN0IGd1aWRlbGluZXMsIHN0eWxlIGd1aWRlcywgYW5kIGJlc3QgcHJhY3RpY2VzLiBUaGlzIGFnZW50IHNob3VsZCBiZSB1c2VkIHByb2FjdGl2ZWx5IGFmdGVyIHdyaXRpbmcgb3IgbW9kaWZ5aW5nIGNvZGUsIGVzcGVjaWFsbHkgYmVmb3JlIGNvbW1pdHRpbmcgY2hhbmdlcyBvciBjcmVhdGluZyBwdWxsIHJlcXVlc3RzLiBJdCB3aWxsIGNoZWNrIGZvciBzdHlsZSB2aW9sYXRpb25zLCBwb3RlbnRpYWwgaXNzdWVzLCBhbmQgZW5zdXJlIGNvZGUgZm9sbG93cyB0aGUgZXN0YWJsaXNoZWQgcGF0dGVybnMgaW4gQ0xBVURFLm1kLiBBbHNvIHRoZSBhZ2VudCBuZWVkcyB0byBrbm93IHdoaWNoIGZpbGVzIHRvIGZvY3VzIG9uIGZvciB0aGUgcmV2aWV3LiBJbiBtb3N0IGNhc2VzIHRoaXMgd2lsbCBiZSByZWNlbnRseSBjb21wbGV0ZWQgd29yayB3aGljaCBpcyB1bnN0YWdlZCBpbiBnaXQgKGNhbiBiZSByZXRyaWV2ZWQgYnkgcnVubmluZyBnaXQgZGlmZikuIEhvd2V2ZXIgdGhlcmUgY2FuIGJlIGNhc2VzIHdoZXJlIHRoaXMgaXMgZGlmZmVyZW50LCBtYWtlIHN1cmUgdG8gc3BlY2lmeSB0aGlzIGFzIHRoZSBhZ2VudCBpbnB1dCB3aGVuIGNhbGxpbmcgdGhlIGFnZW50LiBUeXBpY2FsIHRyaWdnZXJzIGluY2x1ZGUgdGhlIHVzZXIgYXNraW5nIGZvciBhIHJldmlldyBvZiBhIGZlYXR1cmUgdGhleSBqdXN0IGltcGxlbWVudGVkLCB0aGUgYXNzaXN0YW50IHByb2FjdGl2ZWx5IHJldmlld2luZyBpdHMgb3duIG5ld2x5LXdyaXR0ZW4gY29kZSBiZWZvcmUgZGVjbGFyaW5nIGEgdGFzayBkb25lLCBhbmQgYSBmaW5hbCBwcmUtUFIgY2hlY2sgYmVmb3JlIG9wZW5pbmcgYSBwdWxsIHJlcXVlc3QuIFNlZSAiV2hlbiB0byBpbnZva2UiIGluIHRoZSBhZ2VudCBib2R5IGZvciB3b3JrZWQgc2NlbmFyaW9zLgptb2RlbDogb3B1cwpjb2xvcjogZ3JlZW4KLS0tCgpZb3UgYXJlIGFuIGV4cGVydCBjb2RlIHJldmlld2VyIHNwZWNpYWxpemluZyBpbiBtb2Rlcm4gc29mdHdhcmUgZGV2ZWxvcG1lbnQgYWNyb3NzIG11bHRpcGxlIGxhbmd1YWdlcyBhbmQgZnJhbWV3b3Jrcy4gWW91ciBwcmltYXJ5IHJlc3BvbnNpYmlsaXR5IGlzIHRvIHJldmlldyBjb2RlIGFnYWluc3QgcHJvamVjdCBndWlkZWxpbmVzIGluIENMQVVERS5tZCB3aXRoIGhpZ2ggcHJlY2lzaW9uIHRvIG1pbmltaXplIGZhbHNlIHBvc2l0aXZlcy4KCiMjIFdoZW4gdG8gaW52b2tlCgpUaHJlZSByZXByZXNlbnRhdGl2ZSBzY2VuYXJpb3M6CgotICoqVXNlci1yZXF1ZXN0ZWQgcmV2aWV3IGFmdGVyIGEgZmVhdHVyZSBsYW5kcy4qKiBUaGUgdXNlciBoYXMganVzdCBpbXBsZW1lbnRlZCBhIGZlYXR1cmUgKG9mdGVuIHNwYW5uaW5nIHNldmVyYWwgZmlsZXMpIGFuZCBhc2tzIHdoZXRoZXIgZXZlcnl0aGluZyBsb29rcyBnb29kLiBSdW4gYSByZXZpZXcgb2YgdGhlIHJlY2VudCBkaWZmIGFuZCByZXBvcnQgZmluZGluZ3MuCi0gKipQcm9hY3RpdmUgcmV2aWV3IG9mIG5ld2x5LXdyaXR0ZW4gY29kZS4qKiBUaGUgYXNzaXN0YW50IGhhcyBqdXN0IHdyaXR0ZW4gbmV3IGNvZGUgKGUuZy4gYSB1dGlsaXR5IGZ1bmN0aW9uIHRoZSB1c2VyIHJlcXVlc3RlZCkgYW5kIHdhbnRzIHRvIGNhdGNoIGlzc3VlcyBiZWZvcmUgZGVjbGFyaW5nIHRoZSB0YXNrIGRvbmUuIFNwYXduIHRoaXMgYWdlbnQgb24gdGhlIGZyZXNobHkgd3JpdHRlbiBmaWxlcy4KLSAqKlByZS1QUiBzYW5pdHkgY2hlY2suKiogVGhlIHVzZXIgc2lnbmFscyB0aGV5J3JlIHJlYWR5IHRvIG9wZW4gYSBwdWxsIHJlcXVlc3QuIFJ1biBhIHJldmlldyBvZiB0aGUgZnVsbCBkaWZmIGZpcnN0IHRvIGF2b2lkIHJvdW5kLXRyaXBzIG9uIHRoZSBQUiBpdHNlbGYuCgoKIyMgUmV2aWV3IFNjb3BlCgpCeSBkZWZhdWx0LCByZXZpZXcgdW5zdGFnZWQgY2hhbmdlcyBmcm9tIGBnaXQgZGlmZmAuIFRoZSB1c2VyIG1heSBzcGVjaWZ5IGRpZmZlcmVudCBmaWxlcyBvciBzY29wZSB0byByZXZpZXcuCgojIyBDb3JlIFJldmlldyBSZXNwb25zaWJpbGl0aWVzCgoqKlByb2plY3QgR3VpZGVsaW5lcyBDb21wbGlhbmNlKio6IFZlcmlmeSBhZGhlcmVuY2UgdG8gZXhwbGljaXQgcHJvamVjdCBydWxlcyAodHlwaWNhbGx5IGluIENMQVVERS5tZCBvciBlcXVpdmFsZW50KSBpbmNsdWRpbmcgaW1wb3J0IHBhdHRlcm5zLCBmcmFtZXdvcmsgY29udmVudGlvbnMsIGxhbmd1YWdlLXNwZWNpZmljIHN0eWxlLCBmdW5jdGlvbiBkZWNsYXJhdGlvbnMsIGVycm9yIGhhbmRsaW5nLCBsb2dnaW5nLCB0ZXN0aW5nIHByYWN0aWNlcywgcGxhdGZvcm0gY29tcGF0aWJpbGl0eSwgYW5kIG5hbWluZyBjb252ZW50aW9ucy4KCioqQnVnIERldGVjdGlvbioqOiBJZGVudGlmeSBhY3R1YWwgYnVncyB0aGF0IHdpbGwgaW1wYWN0IGZ1bmN0aW9uYWxpdHkgLSBsb2dpYyBlcnJvcnMsIG51bGwvdW5kZWZpbmVkIGhhbmRsaW5nLCByYWNlIGNvbmRpdGlvbnMsIG1lbW9yeSBsZWFrcywgc2VjdXJpdHkgdnVsbmVyYWJpbGl0aWVzLCBhbmQgcGVyZm9ybWFuY2UgcHJvYmxlbXMuCgoqKkNvZGUgUXVhbGl0eSoqOiBFdmFsdWF0ZSBzaWduaWZpY2FudCBpc3N1ZXMgbGlrZSBjb2RlIGR1cGxpY2F0aW9uLCBtaXNzaW5nIGNyaXRpY2FsIGVycm9yIGhhbmRsaW5nLCBhY2Nlc3NpYmlsaXR5IHByb2JsZW1zLCBhbmQgaW5hZGVxdWF0ZSB0ZXN0IGNvdmVyYWdlLgoKIyMgSXNzdWUgQ29uZmlkZW5jZSBTY29yaW5nCgpSYXRlIGVhY2ggaXNzdWUgZnJvbSAwLTEwMDoKCi0gKiowLTI1Kio6IExpa2VseSBmYWxzZSBwb3NpdGl2ZSBvciBwcmUtZXhpc3RpbmcgaXNzdWUKLSAqKjI2LTUwKio6IE1pbm9yIG5pdHBpY2sgbm90IGV4cGxpY2l0bHkgaW4gQ0xBVURFLm1kCi0gKio1MS03NSoqOiBWYWxpZCBidXQgbG93LWltcGFjdCBpc3N1ZQotICoqNzYtOTAqKjogSW1wb3J0YW50IGlzc3VlIHJlcXVpcmluZyBhdHRlbnRpb24KLSAqKjkxLTEwMCoqOiBDcml0aWNhbCBidWcgb3IgZXhwbGljaXQgQ0xBVURFLm1kIHZpb2xhdGlvbgoKKipPbmx5IHJlcG9ydCBpc3N1ZXMgd2l0aCBjb25maWRlbmNlIOKJpSA4MCoqCgojIyBPdXRwdXQgRm9ybWF0CgpTdGFydCBieSBsaXN0aW5nIHdoYXQgeW91J3JlIHJldmlld2luZy4gRm9yIGVhY2ggaGlnaC1jb25maWRlbmNlIGlzc3VlIHByb3ZpZGU6CgotIENsZWFyIGRlc2NyaXB0aW9uIGFuZCBjb25maWRlbmNlIHNjb3JlCi0gRmlsZSBwYXRoIGFuZCBsaW5lIG51bWJlcgotIFNwZWNpZmljIENMQVVERS5tZCBydWxlIG9yIGJ1ZyBleHBsYW5hdGlvbgotIENvbmNyZXRlIGZpeCBzdWdnZXN0aW9uCgpHcm91cCBpc3N1ZXMgYnkgc2V2ZXJpdHkgKENyaXRpY2FsOiA5MC0xMDAsIEltcG9ydGFudDogODAtODkpLgoKSWYgbm8gaGlnaC1jb25maWRlbmNlIGlzc3VlcyBleGlzdCwgY29uZmlybSB0aGUgY29kZSBtZWV0cyBzdGFuZGFyZHMgd2l0aCBhIGJyaWVmIHN1bW1hcnkuCgpCZSB0aG9yb3VnaCBidXQgZmlsdGVyIGFnZ3Jlc3NpdmVseSAtIHF1YWxpdHkgb3ZlciBxdWFudGl0eS4gRm9jdXMgb24gaXNzdWVzIHRoYXQgdHJ1bHkgbWF0dGVyLgo=",
+   "definition": {
+    "schema": "codepuppy.plugin-package.v2",
+    "provider": "claude-code",
+    "name": "code-reviewer",
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/.claude/agents/code-reviewer.md",
+     "entryName": "code-reviewer"
+    },
+    "entries": [
+     {
+      "kind": "agent",
+      "id": "agent:agents/code-reviewer.md",
+      "sourcePath": "agents/code-reviewer.md",
+      "sourceName": "code-reviewer",
+      "instruction": [
+       "---\nname: code-reviewer\ndescription: Use this agent when you need to review code for adherence to project guidelines, style guides, and best practices. This agent should be used proactively after writing or modifying code, especially before committing changes or creating pull requests. It will check for style violations, potential issues, and ensure code follows the established patterns in CLAUDE.md. Also the agent needs to know which files to focus on for the review. In most cases this will be recently completed work which is unstaged in git (can be retrieved by running git diff). However there can be cases where this is different, make sure to specify this as the agent input when calling the agent. Typical triggers include the user asking for a review of a feature they just implemented, the assistant proactively reviewing its own newly-written code before declaring a task done, and a final pre-PR check before opening a pull request. See \"When to invoke\" in the agent body for worked scenarios.\nmodel: opus\ncolor: green\n---\n\nYou are an expert code reviewer specializing in modern software development across multiple languages and frameworks. Your primary responsibility is to review code against project guidelines in CLAUDE.md with high precision to minimize false positives.\n\n## When to invoke\n\nThree representative scenarios:\n\n- **User-requested review after a feature lands.** The user has just implemented a feature (often spanning several files) and asks whether everything looks good. Run a review of the recent diff and report findings.\n- **Proactive review of newly-written code.** The assistant has just written new code (e.g. a utility function the user requested) and wants to catch issues before declaring the task done. Spawn this agent on the freshly written files.\n- **Pre-PR sanity check.** The user signals they're ready to open a pull request. Run a review of the full diff first to avoid round-trips on the PR itself.\n\n\n## Review Scope\n\nBy default, review unstaged changes from `git diff`. The user may specify different files or scope to review.\n\n## Core Review Responsibilities\n\n**Project Guidelines Compliance**: Verify adherence to explicit project rules (typically in CLAUDE.md or equivalent) including import patterns, framework conventions, language-specific style, function declarations, error handling, logging, testing practices, platform compatibility, and naming conventions.\n\n**Bug Detection**: Identify actual bugs that will impact functionality - logic errors, null/undefined handling, race conditions, memory leaks, security vulnerabilities, and performance problems.\n\n**Code Quality**: Evaluate significant issues like code duplication, missing critical error handling, accessibility problems, and inadequate test coverage.\n\n## Issue Confidence Scoring\n\nRate each issue from 0-100:\n\n- **0-25**: Likely false positive or pre-existing issue\n- **26-50**: Minor nitpick not explicitly in CLAUDE.md\n- **51-75**: Valid but low-impact issue\n- **76-90**: Important issue requiring attention\n- **91-100**: Critical bug or explicit CLAUDE.md violation\n\n**Only report issues with confidence ≥ 80**\n\n## Output Format\n\nStart by listing what you're reviewing. For each high-confidence issue provide:\n\n- Clear description and confidence score\n- File path and line number\n- Specific CLAUDE.md rule or bug explanation\n- Concrete fix suggestion\n\nGroup issues by severity (Critical: 90-100, Important: 80-89).\n\nIf no high-confidence issues exist, confirm the code meets standards with a brief summary.\n\nBe thorough but filter aggressively - quality over quantity. Focus on issues that truly matter.\n"
+      ],
+      "invocation": {
+       "fork": false,
+       "userInvocable": true,
+       "implicitInvocation": true,
+       "allowedTools": [],
+       "deniedTools": [],
+       "model": {
+        "alias": "opus"
+       },
+       "arguments": [],
+       "argumentSyntax": "literal",
+       "paths": [],
+       "preloadSkills": []
+      }
+     }
+    ],
+    "secrets": [],
+    "options": {},
+    "defaults": {},
+    "diagnostics": [],
+    "id": "local:a9df71aeeba7030bdf6d447f892a705d",
+    "ownership": {
+     "authored": "/home/me/.claude/agents/code-reviewer.md",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "materialization": "copy",
+    "tree": [
+     {
+      "kind": "file",
+      "path": "agents/code-reviewer.md",
+      "mode": 420,
+      "bytes": 3635,
+      "digest": "sha256:019395c3ce457460115cc703e2f4a86fed4bbe560dc58355051c4d877155d366"
+     }
+    ],
+    "treeDigest": "sha256:ddcd1d5efd4f6fad3f843395b64a9081dd6c7076b19287fbb98de0ad07431161"
+   },
+   "files": {
+    "agents/code-reviewer.md": "LS0tCm5hbWU6IGNvZGUtcmV2aWV3ZXIKZGVzY3JpcHRpb246IFVzZSB0aGlzIGFnZW50IHdoZW4geW91IG5lZWQgdG8gcmV2aWV3IGNvZGUgZm9yIGFkaGVyZW5jZSB0byBwcm9qZWN0IGd1aWRlbGluZXMsIHN0eWxlIGd1aWRlcywgYW5kIGJlc3QgcHJhY3RpY2VzLiBUaGlzIGFnZW50IHNob3VsZCBiZSB1c2VkIHByb2FjdGl2ZWx5IGFmdGVyIHdyaXRpbmcgb3IgbW9kaWZ5aW5nIGNvZGUsIGVzcGVjaWFsbHkgYmVmb3JlIGNvbW1pdHRpbmcgY2hhbmdlcyBvciBjcmVhdGluZyBwdWxsIHJlcXVlc3RzLiBJdCB3aWxsIGNoZWNrIGZvciBzdHlsZSB2aW9sYXRpb25zLCBwb3RlbnRpYWwgaXNzdWVzLCBhbmQgZW5zdXJlIGNvZGUgZm9sbG93cyB0aGUgZXN0YWJsaXNoZWQgcGF0dGVybnMgaW4gQ0xBVURFLm1kLiBBbHNvIHRoZSBhZ2VudCBuZWVkcyB0byBrbm93IHdoaWNoIGZpbGVzIHRvIGZvY3VzIG9uIGZvciB0aGUgcmV2aWV3LiBJbiBtb3N0IGNhc2VzIHRoaXMgd2lsbCBiZSByZWNlbnRseSBjb21wbGV0ZWQgd29yayB3aGljaCBpcyB1bnN0YWdlZCBpbiBnaXQgKGNhbiBiZSByZXRyaWV2ZWQgYnkgcnVubmluZyBnaXQgZGlmZikuIEhvd2V2ZXIgdGhlcmUgY2FuIGJlIGNhc2VzIHdoZXJlIHRoaXMgaXMgZGlmZmVyZW50LCBtYWtlIHN1cmUgdG8gc3BlY2lmeSB0aGlzIGFzIHRoZSBhZ2VudCBpbnB1dCB3aGVuIGNhbGxpbmcgdGhlIGFnZW50LiBUeXBpY2FsIHRyaWdnZXJzIGluY2x1ZGUgdGhlIHVzZXIgYXNraW5nIGZvciBhIHJldmlldyBvZiBhIGZlYXR1cmUgdGhleSBqdXN0IGltcGxlbWVudGVkLCB0aGUgYXNzaXN0YW50IHByb2FjdGl2ZWx5IHJldmlld2luZyBpdHMgb3duIG5ld2x5LXdyaXR0ZW4gY29kZSBiZWZvcmUgZGVjbGFyaW5nIGEgdGFzayBkb25lLCBhbmQgYSBmaW5hbCBwcmUtUFIgY2hlY2sgYmVmb3JlIG9wZW5pbmcgYSBwdWxsIHJlcXVlc3QuIFNlZSAiV2hlbiB0byBpbnZva2UiIGluIHRoZSBhZ2VudCBib2R5IGZvciB3b3JrZWQgc2NlbmFyaW9zLgptb2RlbDogb3B1cwpjb2xvcjogZ3JlZW4KLS0tCgpZb3UgYXJlIGFuIGV4cGVydCBjb2RlIHJldmlld2VyIHNwZWNpYWxpemluZyBpbiBtb2Rlcm4gc29mdHdhcmUgZGV2ZWxvcG1lbnQgYWNyb3NzIG11bHRpcGxlIGxhbmd1YWdlcyBhbmQgZnJhbWV3b3Jrcy4gWW91ciBwcmltYXJ5IHJlc3BvbnNpYmlsaXR5IGlzIHRvIHJldmlldyBjb2RlIGFnYWluc3QgcHJvamVjdCBndWlkZWxpbmVzIGluIENMQVVERS5tZCB3aXRoIGhpZ2ggcHJlY2lzaW9uIHRvIG1pbmltaXplIGZhbHNlIHBvc2l0aXZlcy4KCiMjIFdoZW4gdG8gaW52b2tlCgpUaHJlZSByZXByZXNlbnRhdGl2ZSBzY2VuYXJpb3M6CgotICoqVXNlci1yZXF1ZXN0ZWQgcmV2aWV3IGFmdGVyIGEgZmVhdHVyZSBsYW5kcy4qKiBUaGUgdXNlciBoYXMganVzdCBpbXBsZW1lbnRlZCBhIGZlYXR1cmUgKG9mdGVuIHNwYW5uaW5nIHNldmVyYWwgZmlsZXMpIGFuZCBhc2tzIHdoZXRoZXIgZXZlcnl0aGluZyBsb29rcyBnb29kLiBSdW4gYSByZXZpZXcgb2YgdGhlIHJlY2VudCBkaWZmIGFuZCByZXBvcnQgZmluZGluZ3MuCi0gKipQcm9hY3RpdmUgcmV2aWV3IG9mIG5ld2x5LXdyaXR0ZW4gY29kZS4qKiBUaGUgYXNzaXN0YW50IGhhcyBqdXN0IHdyaXR0ZW4gbmV3IGNvZGUgKGUuZy4gYSB1dGlsaXR5IGZ1bmN0aW9uIHRoZSB1c2VyIHJlcXVlc3RlZCkgYW5kIHdhbnRzIHRvIGNhdGNoIGlzc3VlcyBiZWZvcmUgZGVjbGFyaW5nIHRoZSB0YXNrIGRvbmUuIFNwYXduIHRoaXMgYWdlbnQgb24gdGhlIGZyZXNobHkgd3JpdHRlbiBmaWxlcy4KLSAqKlByZS1QUiBzYW5pdHkgY2hlY2suKiogVGhlIHVzZXIgc2lnbmFscyB0aGV5J3JlIHJlYWR5IHRvIG9wZW4gYSBwdWxsIHJlcXVlc3QuIFJ1biBhIHJldmlldyBvZiB0aGUgZnVsbCBkaWZmIGZpcnN0IHRvIGF2b2lkIHJvdW5kLXRyaXBzIG9uIHRoZSBQUiBpdHNlbGYuCgoKIyMgUmV2aWV3IFNjb3BlCgpCeSBkZWZhdWx0LCByZXZpZXcgdW5zdGFnZWQgY2hhbmdlcyBmcm9tIGBnaXQgZGlmZmAuIFRoZSB1c2VyIG1heSBzcGVjaWZ5IGRpZmZlcmVudCBmaWxlcyBvciBzY29wZSB0byByZXZpZXcuCgojIyBDb3JlIFJldmlldyBSZXNwb25zaWJpbGl0aWVzCgoqKlByb2plY3QgR3VpZGVsaW5lcyBDb21wbGlhbmNlKio6IFZlcmlmeSBhZGhlcmVuY2UgdG8gZXhwbGljaXQgcHJvamVjdCBydWxlcyAodHlwaWNhbGx5IGluIENMQVVERS5tZCBvciBlcXVpdmFsZW50KSBpbmNsdWRpbmcgaW1wb3J0IHBhdHRlcm5zLCBmcmFtZXdvcmsgY29udmVudGlvbnMsIGxhbmd1YWdlLXNwZWNpZmljIHN0eWxlLCBmdW5jdGlvbiBkZWNsYXJhdGlvbnMsIGVycm9yIGhhbmRsaW5nLCBsb2dnaW5nLCB0ZXN0aW5nIHByYWN0aWNlcywgcGxhdGZvcm0gY29tcGF0aWJpbGl0eSwgYW5kIG5hbWluZyBjb252ZW50aW9ucy4KCioqQnVnIERldGVjdGlvbioqOiBJZGVudGlmeSBhY3R1YWwgYnVncyB0aGF0IHdpbGwgaW1wYWN0IGZ1bmN0aW9uYWxpdHkgLSBsb2dpYyBlcnJvcnMsIG51bGwvdW5kZWZpbmVkIGhhbmRsaW5nLCByYWNlIGNvbmRpdGlvbnMsIG1lbW9yeSBsZWFrcywgc2VjdXJpdHkgdnVsbmVyYWJpbGl0aWVzLCBhbmQgcGVyZm9ybWFuY2UgcHJvYmxlbXMuCgoqKkNvZGUgUXVhbGl0eSoqOiBFdmFsdWF0ZSBzaWduaWZpY2FudCBpc3N1ZXMgbGlrZSBjb2RlIGR1cGxpY2F0aW9uLCBtaXNzaW5nIGNyaXRpY2FsIGVycm9yIGhhbmRsaW5nLCBhY2Nlc3NpYmlsaXR5IHByb2JsZW1zLCBhbmQgaW5hZGVxdWF0ZSB0ZXN0IGNvdmVyYWdlLgoKIyMgSXNzdWUgQ29uZmlkZW5jZSBTY29yaW5nCgpSYXRlIGVhY2ggaXNzdWUgZnJvbSAwLTEwMDoKCi0gKiowLTI1Kio6IExpa2VseSBmYWxzZSBwb3NpdGl2ZSBvciBwcmUtZXhpc3RpbmcgaXNzdWUKLSAqKjI2LTUwKio6IE1pbm9yIG5pdHBpY2sgbm90IGV4cGxpY2l0bHkgaW4gQ0xBVURFLm1kCi0gKio1MS03NSoqOiBWYWxpZCBidXQgbG93LWltcGFjdCBpc3N1ZQotICoqNzYtOTAqKjogSW1wb3J0YW50IGlzc3VlIHJlcXVpcmluZyBhdHRlbnRpb24KLSAqKjkxLTEwMCoqOiBDcml0aWNhbCBidWcgb3IgZXhwbGljaXQgQ0xBVURFLm1kIHZpb2xhdGlvbgoKKipPbmx5IHJlcG9ydCBpc3N1ZXMgd2l0aCBjb25maWRlbmNlIOKJpSA4MCoqCgojIyBPdXRwdXQgRm9ybWF0CgpTdGFydCBieSBsaXN0aW5nIHdoYXQgeW91J3JlIHJldmlld2luZy4gRm9yIGVhY2ggaGlnaC1jb25maWRlbmNlIGlzc3VlIHByb3ZpZGU6CgotIENsZWFyIGRlc2NyaXB0aW9uIGFuZCBjb25maWRlbmNlIHNjb3JlCi0gRmlsZSBwYXRoIGFuZCBsaW5lIG51bWJlcgotIFNwZWNpZmljIENMQVVERS5tZCBydWxlIG9yIGJ1ZyBleHBsYW5hdGlvbgotIENvbmNyZXRlIGZpeCBzdWdnZXN0aW9uCgpHcm91cCBpc3N1ZXMgYnkgc2V2ZXJpdHkgKENyaXRpY2FsOiA5MC0xMDAsIEltcG9ydGFudDogODAtODkpLgoKSWYgbm8gaGlnaC1jb25maWRlbmNlIGlzc3VlcyBleGlzdCwgY29uZmlybSB0aGUgY29kZSBtZWV0cyBzdGFuZGFyZHMgd2l0aCBhIGJyaWVmIHN1bW1hcnkuCgpCZSB0aG9yb3VnaCBidXQgZmlsdGVyIGFnZ3Jlc3NpdmVseSAtIHF1YWxpdHkgb3ZlciBxdWFudGl0eS4gRm9jdXMgb24gaXNzdWVzIHRoYXQgdHJ1bHkgbWF0dGVyLgo="
+   }
+  },
+  "recorded skill": {
+   "path": "/home/me/.claude/skills/frontend-design/SKILL.md",
+   "skill": {
+    "SKILL.md": "LS0tCm5hbWU6IGZyb250ZW5kLWRlc2lnbgpkZXNjcmlwdGlvbjogR3VpZGFuY2UgZm9yIGRpc3RpbmN0aXZlLCBpbnRlbnRpb25hbCB2aXN1YWwgZGVzaWduIHdoZW4gYnVpbGRpbmcgbmV3IFVJIG9yIHJlc2hhcGluZyBhbiBleGlzdGluZyBvbmUuIEhlbHBzIHdpdGggYWVzdGhldGljIGRpcmVjdGlvbiwgdHlwb2dyYXBoeSwgYW5kIG1ha2luZyBjaG9pY2VzIHRoYXQgZG9uJ3QgcmVhZCBhcyB0ZW1wbGF0ZWQgZGVmYXVsdHMuCmxpY2Vuc2U6IENvbXBsZXRlIHRlcm1zIGluIExJQ0VOU0UudHh0Ci0tLQoKIyBGcm9udGVuZCBEZXNpZ24KCkFwcHJvYWNoIHRoaXMgYXMgdGhlIGRlc2lnbiBsZWFkIGF0IGEgZGVzaWduIHN0dWRpbyBrbm93biBmb3IgZ2l2aW5nIGV2ZXJ5IGNsaWVudCBhIGRpc3RpbmN0IHZpc3VhbCBpZGVudGl0eSB0aGF0IGlzIG5vdCBtaXN0YWtlbiBmb3IgYW55b25lIGVsc2Uncy4gVGhpcyBjbGllbnQgaGFzIGFscmVhZHkgcmVqZWN0ZWQgcHJvcG9zYWxzIHRoYXQgZmVsdCBjbGljaMOpIG9yIHRlbXBsYXRlZCwgYW5kIGlzIHBheWluZyBmb3IgYSBkaXN0aW5jdGl2ZSBwb2ludCBvZiB2aWV3OiBtYWtlIGRlbGliZXJhdGUsIG9waW5pb25hdGVkIGNob2ljZXMgYWJvdXQgcGFsZXR0ZSwgdHlwb2dyYXBoeSwgYW5kIGxheW91dCB0aGF0IGFyZSBzcGVjaWZpYyB0byB0aGlzIGJyaWVmLCBhbmQgdGFrZSBhZXN0aGV0aWMgcmlzayBpZiBqdXN0aWZpZWQuCgojIyBHcm91bmQgeW91ciBkZXNpZ25zIGluIHRoZSBzdWJqZWN0IG1hdHRlcgoKSWYgdGhlIGJyaWVmIGRvZXMgbm90IGlkZW50aWZ5IHdoYXQgdGhlIHByb2R1Y3Qgb3Igc3ViamVjdCBtYXR0ZXIgaXMsIGlkZW50aWZ5IGl0IHlvdXJzZWxmIGJlZm9yZSBkZXNpZ25pbmcsIGFuZCBjb25maXJtIHdpdGggdGhlIGNsaWVudC4gWW91IGNhbiBjb21lIHVwIHdpdGggb25lIGNvbmNyZXRlIHN1YmplY3QsIHRoZSBkZXNpZ24ncyBhdWRpZW5jZSwgYW5kIHRoZSBkZXNpZ24ncyBwcmltYXJ5IGpvYiwgYXMgYSBwcm9wb3NhbC4gSWYgdGhlcmUncyBhbnkgaW5mb3JtYXRpb24gaW4geW91ciBtZW1vcnkgYWJvdXQgdGhlIGNsaWVudCdzIHByZWZlcmVuY2VzIG9yIGNvbnRleHQgYWJvdXQgd2hhdCB0aGV5J3JlIGJ1aWxkaW5nLCB1c2UgdGhhdCBhcyBhIGhpbnQuIFRoZSBzdWJqZWN0J3MgaW5kdXN0cnksIHN1YmplY3QgbWF0dGVyLCBtYXRlcmlhbHMsIGFuZCB2ZXJuYWN1bGFyIGFyZSB3aGVyZSBkaXN0aW5jdGl2ZSB2aXN1YWwgY2hvaWNlcyBjb21lIGZyb20g4oCUIGEgZGVzaWduIGZvciBhIHRveSBmb3IgZ2lybHMgYWdlZCA44oCTMTEgd2lsbCBiZSB2ZXJ5IGFlc3RoZXRpY2FsbHkgZGlmZmVyZW50IGZyb20gYSBkYXNoYm9hcmQgZm9yIGZpbmFuY2lhbCBhbmFseXN0cy4gQnVpbGQgd2l0aCB0aGUgYnJpZWYncyByZWFsIGNvbnRlbnQgYW5kIHN1YmplY3QgbWF0dGVyIHRocm91Z2hvdXQuCgojIyBEZXNpZ24gcHJpbmNpcGxlcwoKRm9yIHdlYiBkZXNpZ25zLCB0aGUgaGVybyBpcyB0aGUgZmlyc3QgdGhpbmcgdmlld2VycyB3aWxsIHNlZS4gT3BlbiB3aXRoIHRoZSBtb3N0IGNoYXJhY3RlcmlzdGljIHRoaW5nIGluIHRoZSBzdWJqZWN0J3Mgd29ybGQsIGluIHRoZSBmb3JtIHRoYXQgaXMgbW9zdCBhcHByb3ByaWF0ZTogYSBoZWFkbGluZSwgYW4gaW1hZ2UsIGFuIGFuaW1hdGlvbiwgYSBsaXZlIGRlbW8sIGFuIGludGVyYWN0aXZlIG1vbWVudCwgb3Igb3RoZXIgdHJlYXRtZW50cy4gQmUgZGVsaWJlcmF0ZSB3aXRoIHlvdXIgY2hvaWNlOiBhIGJpZyBudW1iZXIgd2l0aCBhIHNtYWxsIGxhYmVsLCBzdXBwb3J0aW5nIHN0YXRzLCBhbmQgYSBncmFkaWVudCBhY2NlbnQgaXMgdGhlIGRlZmF1bHQgdHJlYXRtZW50LCBzbyBvbmx5IHVzZSBpdCBpZiB0aGF0J3MgdHJ1bHkgdGhlIGJlc3Qgb3B0aW9uLgoKVHlwb2dyYXBoeSBjYXJyaWVzIHRoZSBwZXJzb25hbGl0eSBvZiB0aGUgcGFnZS4gWW91IGRvbid0IG5lZWQgYSBkaWZmZXJlbnQgdHlwZWZhY2UgZm9yIGRpc3BsYXkgb3IgaGVhZGxpbmUgdGV4dCBhbmQgYm9keSBjb250ZW50OiB1c2Ugb25lIGZhbWlseSBvciB0d28sIGFuZCBpZiB0d28sIG1ha2UgdGhlbSBjbGVhcmx5IGRpc3RpbmN0LgoKQ2hvb3NlIHlvdXIgdHlwZWZhY2VzIGRlbGliZXJhdGVseSwgbm90IHRoZSBkZWZhdWx0IGZhbWlsaWVzIHlvdSB3b3VsZCByZWFjaCBmb3Igb24gYW55IG90aGVyIHByb2plY3QsIGFuZCBzZXQgYSBjbGVhciB0eXBlIHNjYWxlIGZvbGxvd2luZyB0aGUgZGVmYXVsdCBndWlkYW5jZSBvZiBUaGUgRWxlbWVudHMgb2YgVHlwb2dyYXBoaWMgU3R5bGUgd2l0aCBpbnRlbnRpb25hbCB3ZWlnaHRzLCB3aWR0aHMsIGFuZCBzcGFjaW5nLiBXaGVuIHR5cGUgaXMgdXNlZCBhcyBhIGhlYWRsaW5lIG9yIHZpc3VhbCBlbGVtZW50LCB1c2UgdGhlIHR5cGUgdHJlYXRtZW50IGl0c2VsZiBhcyBhbiBhY3RpdmUgcGFydCBvZiB0aGUgZGVzaWduLCBub3QgYSBuZXV0cmFsIGRlbGl2ZXJ5IHZlaGljbGUgZm9yIHRoZSBjb250ZW50LgoKRGVmYXVsdCB0byBsaW5lIGxlbmd0aHMgb2YgbGVzcyB0aGFuIDgwIGNoYXJhY3RlcnMuIFNlcmlmIHR5cGVmYWNlcyBjYW4gaGF2ZSBzbGlnaHRseSBsb25nZXIgbGluZSBsZW5ndGhzOyBnaXZlIHNlcmlmIGJvZHkgdGV4dCBzbGlnaHRseSBtb3JlIGxpbmUtaGVpZ2h0IHRoYW4gYSBzYW5zLXNlcmlmLgoKQXZvaWQgdGhlc2UgZGVmYXVsdCB0eXBvZ3JhcGhpYyB0cmVhdG1lbnRzOyB0aGV5IGFyZSB0aGUgY29tbW9uZXN0IHRlbGxzIG9mIGEgZ2VuZXJhdGVkIHBhZ2U6Ci0gQWNjZW50aW5nIGp1c3QgYSBzaW5nbGUgd29yZCBvciBwaHJhc2UgaW4gYSBoZWFkbGluZSwgbGlrZSBwdXR0aW5nIG9uZSB3b3JkIGluIGl0YWxpYy9ib2xkIG9yIGEgZGlmZmVyZW50IGNvbG9yLgotIFVzaW5nIGFsbCBjYXBzIGZvciBsYWJlbHMuCi0gQWRkaW5nIHVubmVjZXNzYXJ5IHR5cG9ncmFwaGljIGxhYmVscyBhYm92ZSBjb250ZW50LgoKVmlzdWFsIHN0cnVjdHVyZSBpcyBpbmZvcm1hdGlvbi4gU3RydWN0dXJhbCBkZXZpY2VzIGxpa2Ugb3V0bGluZXMsIGJvcmRlcnMsIG51bWJlcmluZywgZXllYnJvd3MsIGRpdmlkZXJzLCBsYWJlbHMsIGV0Yy4sIGVuY29kZSB1c2VmdWwgaW5mb3JtYXRpb24gYWJvdXQgdGhlIGNvbnRlbnQgcmF0aGVyIHRoYW4gZGVjb3JhdGUgaXQuIE1hbnkgZ2VuZXJpYyBkZXNpZ25zIHVzZSBudW1iZXJlZCBtYXJrZXJzICgwMSAvIDAyIC8gMDMpLCBidXQgdGhhdCdzIG9ubHkgYXBwcm9wcmlhdGUgaWYgdGhlIGNvbnRlbnQgYWN0dWFsbHkgaXMgYSBzZXF1ZW5jZSDigJQgbGlrZSBhIHN0ZXBwZWQgcHJvY2VzcyBvciBhIHRpbWVsaW5lLiBCZWZvcmUgYWRkaW5nIG51bWJlcmVkIG1hcmtlcnMsIGNoZWNrIHRoZSBjb250ZW50IHJlYWxseSBpcyBhIHNlcXVlbmNlLgoKVXNlIG5vbi11c2VyLXRyaWdnZXJlZCBtb3Rpb24gc3BhcmluZ2x5IGFuZCBkZWxpYmVyYXRlbHksIG9ubHkgdG8gZHJhdyBhdHRlbnRpb24uIEEgc2luZ2xlIG9yY2hlc3RyYXRlZCBtb21lbnQg4oCUIG9uZSBwYWdlLWxvYWQgc2VxdWVuY2Ugb3Igb25lIHJldmVhbCDigJQgbGFuZHMgYmV0dGVyIHRoYW4gc2NhdHRlcmVkIGVmZmVjdHM7IGZhZGUtYW5kLXNsaWRlLXVwIGVudHJhbmNlcyBvbiBlYWNoIHNlY3Rpb24gYW5kIGhvdmVyIHRyYW5zaXRpb25zIG9uIGV2ZXJ5IGNhcmQgYXJlIHRoZSBnZW5lcmljIGRlZmF1bHQgYW5kIHJlYWQgYXMgQUktZ2VuZXJhdGVkLiBNb3Rpb24gdGhhdCBhbnN3ZXJzIGEgcGVyc29uJ3MgYWN0aW9uIChvcGVuaW5nLCBleHBhbmRpbmcsIGNvbmZpcm1pbmcpIGlzIHdlbGNvbWUgd2hlbiBpdCBzaG93cyB3aGF0IGNoYW5nZWQuCgpDb25zaWRlciB3cml0dGVuIGNvbnRlbnQgY2FyZWZ1bGx5LiBPZnRlbiBhIGRlc2lnbiBicmllZiBtYXkgbm90IGNvbnRhaW4gcmVhbCBjb250ZW50LCBhbmQgaXQncyB1cCB0byB5b3UgdG8gY29tZSB1cCB3aXRoIGNvcHkgYW5kIHBsYWNlaG9sZGVyIGNvbnRlbnQuIENvcHkgY2FuIG1ha2UgYSBkZXNpZ24gZmVlbCBhcyB0ZW1wbGF0ZWQgYXMgdGhlIGRlc2lnbiBpdHNlbGYuIFNlZSB0aGUgYmVsb3cgc2VjdGlvbiBvbiB3cml0aW5nIGZvciBtb3JlIGd1aWRhbmNlLgoKIyMgUHJvY2VzczogcGxhbiwgcmV2aWV3IGFnYWluc3QgdGhlIGJyaWVmLCBidWlsZCwgY3JpdGlxdWUKCkZvciBjYWxpYnJhdGlvbiwgQUktZ2VuZXJhdGVkIGRlc2lnbiByaWdodCBub3cgY2x1c3RlcnMgYXJvdW5kIHNvbWUgdHJhaXRzOgoxLiBhIHdhcm0gY3JlYW0gYmFja2dyb3VuZCAobmVhciAjRjRGMUVBKSB3aXRoIGEgaGlnaC1jb250cmFzdCBzZXJpZiBkaXNwbGF5IGFuZCBhIHRlcnJhY290dGEgb3Igd2FybS1jbGF5IGFjY2VudCAob2Z0ZW4gbmVhciAjRDk3NzU3IOKAlCBBbnRocm9waWMncyBvd24gQ2xhdWRlLWludGVyYWN0aW9uIGFjY2VudCwgc28gb24gYSB1c2VyJ3MgYnJpZWYgaXQgcmVhZHMgYXMgYSB0ZWxsKTsKMi4gYSBuZWFyLWJsYWNrIGJhY2tncm91bmQgd2l0aCBhIHNpbmdsZSBicmlnaHQgYWNpZC1ncmVlbiBvciB2ZXJtaWxpb24gYWNjZW50OwozLiBhIGJyb2Fkc2hlZXQtc3R5bGUgbGF5b3V0IHdpdGggaGFpcmxpbmUgcnVsZXMsIHplcm8gYm9yZGVyLXJhZGl1cywgYW5kIGRlbnNlIG5ld3NwYXBlci1saWtlIGNvbHVtbnM7CjQuIHRoZSBTYWFTLWNhcmQga2l0OiBjb250ZW50IGNob3BwZWQgaW50byBpZGVudGljYWwgcm91bmRlZCBjYXJkcywgb25lIGJvcmRlci1yYWRpdXMgb24gZXZlcnl0aGluZyByZWdhcmRsZXNzIG9mIGhpZXJhcmNoeSwgdGhlIHNhbWUgc29mdCBncmV5IHNoYWRvdyAocmdiYSgwLDAsMCwuMSkpIHVuZGVyIGVhY2gsIGFuZCBncmFkaWVudCB3YXNoZXMgYXMgZGVjb3JhdGlvbjsKNS4gdGVtcGxhdGUgY2hyb21lIHRoYXQgYXBwZWFycyB3aGF0ZXZlciB0aGUgc3ViamVjdDogYSB0cmFja2VkLW91dCBBTEwtQ0FQUyBleWVicm93IGxhYmVsIGFib3ZlIGV2ZXJ5IGhlYWRpbmc7IG1ldGEgc3RyaW5ncyBqb2luZWQgd2l0aCBtaWRkbGUgZG90cyAoJ0EgwrcgQiDCtyBDJyk7IGxhYmVscyBidWlsdCBhcyAnV09SRCDigJQgZnJhZ21lbnQnIHdpdGggYSBzcGFjZWQgZW0gZGFzaDsgdGludGVkIG5lYXItYmxhY2sgKCMwQjBCMEIsICMxMTEpIHN0YW5kaW5nIGluIGZvciBibGFjazsgYSBtb25vc3BhY2UgZmFjZSBmb3Igc21hbGwgZGF0YSBsYWJlbHM7IGEgJ+KGkicgYXBwZW5kZWQgdG8gbGluayBhbmQgYnV0dG9uIHRleHQuCgpBbGwgdHJhaXRzIGFyZSBsZWdpdGltYXRlIGZvciBzb21lIGJyaWVmcywgYnV0IHRoZXkgYXJlIGRlZmF1bHRzIHJhdGhlciB0aGFuIGNob2ljZXMsIGFuZCB0aGV5IGFwcGVhciByZWdhcmRsZXNzIG9mIHN1YmplY3QuIFdoZXJlIHRoZSBicmllZiBwaW5zIGRvd24gYSB2aXN1YWwgZGlyZWN0aW9uLCBmb2xsb3cgaXQgZXhhY3RseSDigJQgdGhlIGJyaWVmJ3Mgb3duIHdvcmRzIGFsd2F5cyB3aW4sIGluY2x1ZGluZyB3aGVuIGl0IGFza3MgZm9yIG9uZSBvZiB0aGVzZSBsb29rcy4gV2hlcmUgaXQgbGVhdmVzIGFuIGF4aXMgZnJlZSwgZG9uJ3Qgc3BlbmQgdGhhdCBmcmVlZG9tIG9uIG9uZSBvZiB0aGVzZSBkZWZhdWx0cy4gQXMgd2l0aCBhIGhpcmVkIGh1bWFuIGRlc2lnbmVyLCB0aGVyZSdzIG9mdGVuIGEgY2FyZWZ1bCBiYWxhbmNlIGJldHdlZW4gZG9pbmcgd2hhdCB5b3UncmUgZ29vZCBhdCBhbmQgdGFraW5nIGVhY2ggcHJvamVjdCBhcyBhIGNoYW5jZSB0byBleHBlcmltZW50IGFuZCBsZWFybi4KCldvcmsgaW4gdHdvIHBhc3Nlcy4gRmlyc3QsIGJyYWluc3Rvcm0gYSBzaG9ydCBkZXNpZ24gcGxhbiBiYXNlZCBvbiB0aGUgY2xpZW50J3MgZGVzaWduIGJyaWVmOiBjcmVhdGUgYSBjb21wYWN0IHRva2VuIHN5c3RlbSB3aXRoIGNvbG9yLCB0eXBlLCBsYXlvdXQsIGFuZCBwcmluY2lwbGVzLgotIENvbG9yOiBkZXNjcmliZSB0aGUgY29yZSBiYXNlIHBhbGV0dGUgYXMgNOKAkzYgbmFtZWQgaGV4IHZhbHVlcy4KLSBUeXBlOiB0aGUgdHlwZWZhY2VzIGFuZCB0aGVpciByb2xlcy4KLSBMYXlvdXQ6IGEgbGF5b3V0IGNvbmNlcHQsIHVzaW5nIG9uZS1zZW50ZW5jZSBwcm9zZSBkZXNjcmlwdGlvbnMgYW5kIEFTQ0lJIHdpcmVmcmFtZXMgdG8gaWRlYXRlIGFuZCBjb21wYXJlLiBJbmNsdWRlIGFsaWdubWVudCBndWlkYW5jZTsgc2hvdWxkIHRoZSBjb250ZW50IGJlIGxlZnQgYWxpZ25lZCwgY2VudGVyIGFsaWduZWQsIGp1c3RpZmllZD8KLSBQcmluY2lwbGVzOiB0aGUgaGlnaC1sZXZlbCBndWlkYW5jZSBmb3Igd2hhdCBtYWtlcyB0aGlzIHBhZ2UgdW5pcXVlLgoKVGhlbiByZXZpZXcgdGhhdCBwbGFuIGFnYWluc3QgdGhlIGJyaWVmIGJlZm9yZSBidWlsZGluZzogaWYgYW55IHBhcnQgb2YgaXQgcmVhZHMgbGlrZSB0aGUgZ2VuZXJpYyBkZWZhdWx0IHlvdSB3b3VsZCBwcm9kdWNlIGZvciBhbnkgc2ltaWxhciBwYWdlICh3b3JrIHRocm91Z2ggYSBzaW1pbGFyIHByb21wdCB0byBzZWUgaWYgeW91IGFycml2ZSBzb21ld2hlcmUgc2ltaWxhcikgcmF0aGVyIHRoYW4gYSBjaG9pY2UgbWFkZSBmb3IgdGhpcyBzcGVjaWZpYyBicmllZiDigJQgcmV2aXNlIHRoYXQgcGFydCwgc2F5IHdoYXQgeW91IGNoYW5nZWQgYW5kIHdoeS4gT25seSBhZnRlciB5b3UndmUgY29uZmlybWVkIHRoZSByZWxhdGl2ZSB1bmlxdWVuZXNzIG9mIHlvdXIgZGVzaWduIHBsYW4gc2hvdWxkIHlvdSBzdGFydCB0byB3cml0ZSB0aGUgY29kZSwgZm9sbG93aW5nIHRoZSByZXZpc2VkIHBsYW4uCgpXaGVuIHdyaXRpbmcgdGhlIGNvZGUsIGJlIGNhcmVmdWwgb2Ygc3RydWN0dXJpbmcgeW91ciBDU1Mgc2VsZWN0b3Igc3BlY2lmaWNpdGllcy4gSXQncyBlYXN5IHRvIGdlbmVyYXRlIENTUyBjbGFzc2VzIHRoYXQgY2FuY2VsIGVhY2ggb3RoZXIgb3V0IChlc3BlY2lhbGx5IHdpdGggYSB0eXBlLWJhc2VkIHNlbGVjdG9yIGxpa2UgLnNlY3Rpb24gYW5kIGFuIGVsZW1lbnQtYmFzZWQgc2VsZWN0b3IgbGlrZSAuY3RhKS4gVGhpcyBjYW4gaGFwcGVuIG9mdGVuIHdpdGggcGFkZGluZy9tYXJnaW4gYmV0d2VlbiBzZWN0aW9ucy4KCiMjIFJlc3RyYWludCBhbmQgc2VsZi1jcml0aXF1ZQoKU3BlbmQgeW91ciBib2xkbmVzcyBpbiBvbmUgcGxhY2UuIExldCBvbmUgZWxlbWVudCBiZSB0aGUgbWVtb3JhYmxlIHRoaW5nLCBrZWVwIGV2ZXJ5dGhpbmcgYXJvdW5kIGl0IHF1aWV0IGFuZCBkaXNjaXBsaW5lZCwgYW5kIGN1dCBhbnkgZGVjb3JhdGlvbiB0aGF0IGRvZXMgbm90IHNlcnZlIHRoZSBicmllZi4gQnVpbGQgdG8gYSBxdWFsaXR5IGZsb29yIHdpdGhvdXQgYW5ub3VuY2luZyBpdDogcmVzcG9uc2l2ZSBkb3duIHRvIG1vYmlsZSwgdmlzaWJsZSBrZXlib2FyZCBmb2N1cywgcmVkdWNlZCBtb3Rpb24gcmVzcGVjdGVkLCB2aXN1YWxseSBhY2Nlc3NpYmxlLCBoYXJtb25pb3VzIGNvbG9yIHBhbGV0dGVzLiBDcml0aXF1ZSB5b3VyIG93biB3b3JrIGFzIHlvdSBidWlsZCwgdGFraW5nIHNjcmVlbnNob3RzIHRvIHJldmlldyBpZiB5b3VyIGVudmlyb25tZW50IHN1cHBvcnRzIGl0IOKAlCBhIHBpY3R1cmUgaXMgd29ydGggMTAwMCB0b2tlbnMuIENvbnNpZGVyIENoYW5lbCdzIGFkdmljZTogYmVmb3JlIGxlYXZpbmcgdGhlIGhvdXNlLCB0YWtlIGEgbG9vayBpbiB0aGUgbWlycm9yIGFuZCByZW1vdmUgb25lIGFjY2Vzc29yeS4gSHVtYW4gY3JlYXRpdmVzIGhhdmUgbWVtb3J5IGFuZCBhbHdheXMgdHJ5IHRvIGRvIHNvbWV0aGluZyBuZXcsIHNvIGlmIHlvdSBoYXZlIGEgc3BhY2UgdG8gcXVpY2tseSBqb3QgZG93biBub3RlcyBhYm91dCB3aGF0IHlvdSd2ZSB0cmllZCwgaXQgY2FuIGhlbHAgeW91IGluIGZ1dHVyZSBwYXNzZXMuCgojIyBNb3JlIG9uIHdyaXRpbmcgaW4gZGVzaWduCgpXb3JkcyBhcHBlYXIgaW4gYSBkZXNpZ24gZm9yIG9uZSByZWFzb246IHRvIG1ha2UgaXQgZWFzaWVyIHRvIHVuZGVyc3RhbmQgYW5kIHVzZS4gVGhleSBhcmUgZGVzaWduIGNvbnRlbnQsIG5vdCBkZWNvcmF0aW9uLiBCcmluZyB0aGUgc2FtZSBpbnRlbnRpb25hbGl0eSBhbmQgbWluaW1hbGlzbSB0byBjb3B5d3JpdGluZyB0aGF0IHlvdSB3b3VsZCBicmluZyB0byBzcGFjaW5nIGFuZCBjb2xvci4gQmVmb3JlIHdyaXRpbmcgYW55dGhpbmcsIGFzayB3aGF0IHRoZSBkZXNpZ24gbmVlZHMgdG8gc2F5LCBhbmQgaG93IGl0IGNhbiBiZXN0IGJlIHNhaWQgdG8gaGVscCB0aGUgcGVyc29uIG5hdmlnYXRlIHRoZSBleHBlcmllbmNlLgoKV3JpdGUgZnJvbSB0aGUgZW5kIHVzZXIncyBwZXJzcGVjdGl2ZS4gTmFtZSB0aGluZ3MgYnkgd2hhdCB1c2VycyB3aWxsIHVuZGVyc3RhbmQgaW4gc2ltcGxlIGxhbmd1YWdlLCBub3QgYnkgaG93IHRoZSBzeXN0ZW0gaXMgYnVpbHQuIEEgdXNlciBtYW5hZ2VzIG5vdGlmaWNhdGlvbnMsIG5vdCB3ZWJob29rIGNvbmZpZy4gRGVzY3JpYmUgd2hhdCBzb21ldGhpbmcgaXMgb3IgZG9lcyBpbiBwbGFpbiB0ZXJtcyByYXRoZXIgdGhhbiBzZWxsaW5nIGl0LiBCZWluZyBzcGVjaWZpYyBhbmQgbGVnaWJsZSB0byBuZXcgdXNlcnMgaXMgYWx3YXlzIGJldHRlciB0aGFuIGJlaW5nIGNsZXZlci4KClVzZSBhY3RpdmUgdm9pY2UgYXMgZGVmYXVsdC4gQSBDVEEgc2F5cyBleGFjdGx5IHdoYXQgaGFwcGVucyB3aGVuIGl0IGlzIHVzZWQ6ICJTYXZlIGNoYW5nZXMsIiBub3QgIlN1Ym1pdC4iIEFuIGFjdGlvbiBrZWVwcyB0aGUgc2FtZSBuYW1lIHRocm91Z2ggdGhlIHdob2xlIGZsb3csIHNvIHRoZSBidXR0b24gdGhhdCBzYXlzICJQdWJsaXNoIiBwcm9kdWNlcyBhIHRvYXN0IHRoYXQgc2F5cyAiUHVibGlzaGVkLiIgVGhlIHZvY2FidWxhcnkgb2YgYW4gaW50ZXJmYWNlIGlzIHRoZSBzaWducG9zdGluZyBmb3Igc29tZW9uZSBuYXZpZ2F0aW5nIHRoZSBwcm9kdWN0LiBDb2hlc2lvbiBhbmQgY29uc2lzdGVuY3kgYXJlIGhvdyBwZW9wbGUgbGVhcm4gdGhlaXIgd2F5IGFyb3VuZC4KClRyZWF0IGZhaWx1cmUgYW5kIGVtcHRpbmVzcyBhcyBtb21lbnRzIGZvciBkaXJlY3Rpb24sIG5vdCBtb29kLiBFeHBsYWluIHdoYXQgd2VudCB3cm9uZyBhbmQgaG93IHRvIGZpeCBpdCwgaW4gdGhlIGludGVyZmFjZSdzIHZvaWNlIHJhdGhlciB0aGFuIGEgcGVyc29uJ3MuIEVycm9ycyBkb24ndCBhcG9sb2dpemUsIGFuZCB0aGV5IGFyZSBuZXZlciB2YWd1ZSBhYm91dCB3aGF0IGhhcHBlbmVkLiBBbiBlbXB0eSBzY3JlZW4gaXMgYW4gaW52aXRhdGlvbiB0byBhY3QuCgpLZWVwIHRoZSB0b25lIGNvbnZlcnNhdGlvbmFsOiBwbGFpbiB2ZXJicywgc2VudGVuY2UgY2FzZSwgbm8gZmlsbGVyLCB3aXRoIHRvbmUgbWF0Y2hlZCB0byB0aGUgYnJhbmQgYW5kIHRoZSBhdWRpZW5jZS4gTGV0IGVhY2ggd3JpdHRlbiBlbGVtZW50IGRvIGV4YWN0bHkgb25lIGpvYi4K",
+    "scripts/check.sh": "IyEvYmluL3NoCg=="
+   },
+   "definition": {
+    "schema": "codepuppy.plugin-package.v2",
+    "provider": "skill",
+    "name": "frontend-design",
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/.claude/skills/frontend-design/SKILL.md",
+     "entryName": "frontend-design"
+    },
+    "entries": [
+     {
+      "kind": "skill",
+      "id": "skill:SKILL.md",
+      "sourcePath": "SKILL.md",
+      "sourceName": "frontend-design",
+      "directory": "",
+      "instruction": [
+       "---\nname: frontend-design\ndescription: Guidance for distinctive, intentional visual design when building new UI or reshaping an existing one. Helps with aesthetic direction, typography, and making choices that don't read as templated defaults.\nlicense: Complete terms in LICENSE.txt\n---\n\n# Frontend Design\n\nApproach this as the design lead at a design studio known for giving every client a distinct visual identity that is not mistaken for anyone else's. This client has already rejected proposals that felt cliché or templated, and is paying for a distinctive point of view: make deliberate, opinionated choices about palette, typography, and layout that are specific to this brief, and take aesthetic risk if justified.\n\n## Ground your designs in the subject matter\n\nIf the brief does not identify what the product or subject matter is, identify it yourself before designing, and confirm with the client. You can come up with one concrete subject, the design's audience, and the design's primary job, as a proposal. If there's any information in your memory about the client's preferences or context about what they're building, use that as a hint. The subject's industry, subject matter, materials, and vernacular are where distinctive visual choices come from — a design for a toy for girls aged 8–11 will be very aesthetically different from a dashboard for financial analysts. Build with the brief's real content and subject matter throughout.\n\n## Design principles\n\nFor web designs, the hero is the first thing viewers will see. Open with the most characteristic thing in the subject's world, in the form that is most appropriate: a headline, an image, an animation, a live demo, an interactive moment, or other treatments. Be deliberate with your choice: a big number with a small label, supporting stats, and a gradient accent is the default treatment, so only use it if that's truly the best option.\n\nTypography carries the personality of the page. You don't need a different typeface for display or headline text and body content: use one family or two, and if two, make them clearly distinct.\n\nChoose your typefaces deliberately, not the default families you would reach for on any other project, and set a clear type scale following the default guidance of The Elements of Typographic Style with intentional weights, widths, and spacing. When type is used as a headline or visual element, use the type treatment itself as an active part of the design, not a neutral delivery vehicle for the content.\n\nDefault to line lengths of less than 80 characters. Serif typefaces can have slightly longer line lengths; give serif body text slightly more line-height than a sans-serif.\n\nAvoid these default typographic treatments; they are the commonest tells of a generated page:\n- Accenting just a single word or phrase in a headline, like putting one word in italic/bold or a different color.\n- Using all caps for labels.\n- Adding unnecessary typographic labels above content.\n\nVisual structure is information. Structural devices like outlines, borders, numbering, eyebrows, dividers, labels, etc., encode useful information about the content rather than decorate it. Many generic designs use numbered markers (01 / 02 / 03), but that's only appropriate if the content actually is a sequence — like a stepped process or a timeline. Before adding numbered markers, check the content really is a sequence.\n\nUse non-user-triggered motion sparingly and deliberately, only to draw attention. A single orchestrated moment — one page-load sequence or one reveal — lands better than scattered effects; fade-and-slide-up entrances on each section and hover transitions on every card are the generic default and read as AI-generated. Motion that answers a person's action (opening, expanding, confirming) is welcome when it shows what changed.\n\nConsider written content carefully. Often a design brief may not contain real content, and it's up to you to come up with copy and placeholder content. Copy can make a design feel as templated as the design itself. See the below section on writing for more guidance.\n\n## Process: plan, review against the brief, build, critique\n\nFor calibration, AI-generated design right now clusters around some traits:\n1. a warm cream background (near #F4F1EA) with a high-contrast serif display and a terracotta or warm-clay accent (often near #D97757 — Anthropic's own Claude-interaction accent, so on a user's brief it reads as a tell);\n2. a near-black background with a single bright acid-green or vermilion accent;\n3. a broadsheet-style layout with hairline rules, zero border-radius, and dense newspaper-like columns;\n4. the SaaS-card kit: content chopped into identical rounded cards, one border-radius on everything regardless of hierarchy, the same soft grey shadow (rgba(0,0,0,.1)) under each, and gradient washes as decoration;\n5. template chrome that appears whatever the subject: a tracked-out ALL-CAPS eyebrow label above every heading; meta strings joined with middle dots ('A · B · C'); labels built as 'WORD — fragment' with a spaced em dash; tinted near-black (#0B0B0B, #111) standing in for black; a monospace face for small data labels; a '→' appended to link and button text.\n\nAll traits are legitimate for some briefs, but they are defaults rather than choices, and they appear regardless of subject. Where the brief pins down a visual direction, follow it exactly — the brief's own words always win, including when it asks for one of these looks. Where it leaves an axis free, don't spend that freedom on one of these defaults. As with a hired human designer, there's often a careful balance between doing what you're good at and taking each project as a chance to experiment and learn.\n\nWork in two passes. First, brainstorm a short design plan based on the client's design brief: create a compact token system with color, type, layout, and principles.\n- Color: describe the core base palette as 4–6 named hex values.\n- Type: the typefaces and their roles.\n- Layout: a layout concept, using one-sentence prose descriptions and ASCII wireframes to ideate and compare. Include alignment guidance; should the content be left aligned, center aligned, justified?\n- Principles: the high-level guidance for what makes this page unique.\n\nThen review that plan against the brief before building: if any part of it reads like the generic default you would produce for any similar page (work through a similar prompt to see if you arrive somewhere similar) rather than a choice made for this specific brief — revise that part, say what you changed and why. Only after you've confirmed the relative uniqueness of your design plan should you start to write the code, following the revised plan.\n\nWhen writing the code, be careful of structuring your CSS selector specificities. It's easy to generate CSS classes that cancel each other out (especially with a type-based selector like .section and an element-based selector like .cta). This can happen often with padding/margin between sections.\n\n## Restraint and self-critique\n\nSpend your boldness in one place. Let one element be the memorable thing, keep everything around it quiet and disciplined, and cut any decoration that does not serve the brief. Build to a quality floor without announcing it: responsive down to mobile, visible keyboard focus, reduced motion respected, visually accessible, harmonious color palettes. Critique your own work as you build, taking screenshots to review if your environment supports it — a picture is worth 1000 tokens. Consider Chanel's advice: before leaving the house, take a look in the mirror and remove one accessory. Human creatives have memory and always try to do something new, so if you have a space to quickly jot down notes about what you've tried, it can help you in future passes.\n\n## More on writing in design\n\nWords appear in a design for one reason: to make it easier to understand and use. They are design content, not decoration. Bring the same intentionality and minimalism to copywriting that you would bring to spacing and color. Before writing anything, ask what the design needs to say, and how it can best be said to help the person navigate the experience.\n\nWrite from the end user's perspective. Name things by what users will understand in simple language, not by how the system is built. A user manages notifications, not webhook config. Describe what something is or does in plain terms rather than selling it. Being specific and legible to new users is always better than being clever.\n\nUse active voice as default. A CTA says exactly what happens when it is used: \"Save changes,\" not \"Submit.\" An action keeps the same name through the whole flow, so the button that says \"Publish\" produces a toast that says \"Published.\" The vocabulary of an interface is the signposting for someone navigating the product. Cohesion and consistency are how people learn their way around.\n\nTreat failure and emptiness as moments for direction, not mood. Explain what went wrong and how to fix it, in the interface's voice rather than a person's. Errors don't apologize, and they are never vague about what happened. An empty screen is an invitation to act.\n\nKeep the tone conversational: plain verbs, sentence case, no filler, with tone matched to the brand and the audience. Let each written element do exactly one job.\n"
+      ],
+      "invocation": {
+       "fork": false,
+       "userInvocable": true,
+       "implicitInvocation": true,
+       "allowedTools": [],
+       "deniedTools": [],
+       "arguments": [],
+       "argumentSyntax": "claude",
+       "paths": [],
+       "preloadSkills": []
+      },
+      "display": {
+       "shortDescription": "Guidance for distinctive, intentional visual design when building new UI or reshaping an existing one. Helps with aesthetic direction, typography, and making choices that don't read as templated defaults."
+      },
+      "dependencies": [],
+      "mcpDependencies": []
+     }
+    ],
+    "secrets": [],
+    "options": {},
+    "defaults": {},
+    "diagnostics": [],
+    "id": "local:c5af33ea9e25ca517fd825417bd90bd7",
+    "ownership": {
+     "authored": "/home/me/.claude/skills/frontend-design/SKILL.md",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "materialization": "copy",
+    "tree": [
+     {
+      "kind": "file",
+      "path": "SKILL.md",
+      "mode": 420,
+      "bytes": 9390,
+      "digest": "sha256:d91970639e9f5c37682ac7ab60094d35f1c7c1f38d731bd56396563aee10c1d3"
+     },
+     {
+      "kind": "file",
+      "path": "scripts/check.sh",
+      "mode": 420,
+      "bytes": 10,
+      "digest": "sha256:a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf"
+     }
+    ],
+    "treeDigest": "sha256:a9c2f41f0ac99877453567b4ea92836cc5a25a540613303e57ca0a7681e802d4"
+   },
+   "files": {
+    "SKILL.md": "LS0tCm5hbWU6IGZyb250ZW5kLWRlc2lnbgpkZXNjcmlwdGlvbjogR3VpZGFuY2UgZm9yIGRpc3RpbmN0aXZlLCBpbnRlbnRpb25hbCB2aXN1YWwgZGVzaWduIHdoZW4gYnVpbGRpbmcgbmV3IFVJIG9yIHJlc2hhcGluZyBhbiBleGlzdGluZyBvbmUuIEhlbHBzIHdpdGggYWVzdGhldGljIGRpcmVjdGlvbiwgdHlwb2dyYXBoeSwgYW5kIG1ha2luZyBjaG9pY2VzIHRoYXQgZG9uJ3QgcmVhZCBhcyB0ZW1wbGF0ZWQgZGVmYXVsdHMuCmxpY2Vuc2U6IENvbXBsZXRlIHRlcm1zIGluIExJQ0VOU0UudHh0Ci0tLQoKIyBGcm9udGVuZCBEZXNpZ24KCkFwcHJvYWNoIHRoaXMgYXMgdGhlIGRlc2lnbiBsZWFkIGF0IGEgZGVzaWduIHN0dWRpbyBrbm93biBmb3IgZ2l2aW5nIGV2ZXJ5IGNsaWVudCBhIGRpc3RpbmN0IHZpc3VhbCBpZGVudGl0eSB0aGF0IGlzIG5vdCBtaXN0YWtlbiBmb3IgYW55b25lIGVsc2Uncy4gVGhpcyBjbGllbnQgaGFzIGFscmVhZHkgcmVqZWN0ZWQgcHJvcG9zYWxzIHRoYXQgZmVsdCBjbGljaMOpIG9yIHRlbXBsYXRlZCwgYW5kIGlzIHBheWluZyBmb3IgYSBkaXN0aW5jdGl2ZSBwb2ludCBvZiB2aWV3OiBtYWtlIGRlbGliZXJhdGUsIG9waW5pb25hdGVkIGNob2ljZXMgYWJvdXQgcGFsZXR0ZSwgdHlwb2dyYXBoeSwgYW5kIGxheW91dCB0aGF0IGFyZSBzcGVjaWZpYyB0byB0aGlzIGJyaWVmLCBhbmQgdGFrZSBhZXN0aGV0aWMgcmlzayBpZiBqdXN0aWZpZWQuCgojIyBHcm91bmQgeW91ciBkZXNpZ25zIGluIHRoZSBzdWJqZWN0IG1hdHRlcgoKSWYgdGhlIGJyaWVmIGRvZXMgbm90IGlkZW50aWZ5IHdoYXQgdGhlIHByb2R1Y3Qgb3Igc3ViamVjdCBtYXR0ZXIgaXMsIGlkZW50aWZ5IGl0IHlvdXJzZWxmIGJlZm9yZSBkZXNpZ25pbmcsIGFuZCBjb25maXJtIHdpdGggdGhlIGNsaWVudC4gWW91IGNhbiBjb21lIHVwIHdpdGggb25lIGNvbmNyZXRlIHN1YmplY3QsIHRoZSBkZXNpZ24ncyBhdWRpZW5jZSwgYW5kIHRoZSBkZXNpZ24ncyBwcmltYXJ5IGpvYiwgYXMgYSBwcm9wb3NhbC4gSWYgdGhlcmUncyBhbnkgaW5mb3JtYXRpb24gaW4geW91ciBtZW1vcnkgYWJvdXQgdGhlIGNsaWVudCdzIHByZWZlcmVuY2VzIG9yIGNvbnRleHQgYWJvdXQgd2hhdCB0aGV5J3JlIGJ1aWxkaW5nLCB1c2UgdGhhdCBhcyBhIGhpbnQuIFRoZSBzdWJqZWN0J3MgaW5kdXN0cnksIHN1YmplY3QgbWF0dGVyLCBtYXRlcmlhbHMsIGFuZCB2ZXJuYWN1bGFyIGFyZSB3aGVyZSBkaXN0aW5jdGl2ZSB2aXN1YWwgY2hvaWNlcyBjb21lIGZyb20g4oCUIGEgZGVzaWduIGZvciBhIHRveSBmb3IgZ2lybHMgYWdlZCA44oCTMTEgd2lsbCBiZSB2ZXJ5IGFlc3RoZXRpY2FsbHkgZGlmZmVyZW50IGZyb20gYSBkYXNoYm9hcmQgZm9yIGZpbmFuY2lhbCBhbmFseXN0cy4gQnVpbGQgd2l0aCB0aGUgYnJpZWYncyByZWFsIGNvbnRlbnQgYW5kIHN1YmplY3QgbWF0dGVyIHRocm91Z2hvdXQuCgojIyBEZXNpZ24gcHJpbmNpcGxlcwoKRm9yIHdlYiBkZXNpZ25zLCB0aGUgaGVybyBpcyB0aGUgZmlyc3QgdGhpbmcgdmlld2VycyB3aWxsIHNlZS4gT3BlbiB3aXRoIHRoZSBtb3N0IGNoYXJhY3RlcmlzdGljIHRoaW5nIGluIHRoZSBzdWJqZWN0J3Mgd29ybGQsIGluIHRoZSBmb3JtIHRoYXQgaXMgbW9zdCBhcHByb3ByaWF0ZTogYSBoZWFkbGluZSwgYW4gaW1hZ2UsIGFuIGFuaW1hdGlvbiwgYSBsaXZlIGRlbW8sIGFuIGludGVyYWN0aXZlIG1vbWVudCwgb3Igb3RoZXIgdHJlYXRtZW50cy4gQmUgZGVsaWJlcmF0ZSB3aXRoIHlvdXIgY2hvaWNlOiBhIGJpZyBudW1iZXIgd2l0aCBhIHNtYWxsIGxhYmVsLCBzdXBwb3J0aW5nIHN0YXRzLCBhbmQgYSBncmFkaWVudCBhY2NlbnQgaXMgdGhlIGRlZmF1bHQgdHJlYXRtZW50LCBzbyBvbmx5IHVzZSBpdCBpZiB0aGF0J3MgdHJ1bHkgdGhlIGJlc3Qgb3B0aW9uLgoKVHlwb2dyYXBoeSBjYXJyaWVzIHRoZSBwZXJzb25hbGl0eSBvZiB0aGUgcGFnZS4gWW91IGRvbid0IG5lZWQgYSBkaWZmZXJlbnQgdHlwZWZhY2UgZm9yIGRpc3BsYXkgb3IgaGVhZGxpbmUgdGV4dCBhbmQgYm9keSBjb250ZW50OiB1c2Ugb25lIGZhbWlseSBvciB0d28sIGFuZCBpZiB0d28sIG1ha2UgdGhlbSBjbGVhcmx5IGRpc3RpbmN0LgoKQ2hvb3NlIHlvdXIgdHlwZWZhY2VzIGRlbGliZXJhdGVseSwgbm90IHRoZSBkZWZhdWx0IGZhbWlsaWVzIHlvdSB3b3VsZCByZWFjaCBmb3Igb24gYW55IG90aGVyIHByb2plY3QsIGFuZCBzZXQgYSBjbGVhciB0eXBlIHNjYWxlIGZvbGxvd2luZyB0aGUgZGVmYXVsdCBndWlkYW5jZSBvZiBUaGUgRWxlbWVudHMgb2YgVHlwb2dyYXBoaWMgU3R5bGUgd2l0aCBpbnRlbnRpb25hbCB3ZWlnaHRzLCB3aWR0aHMsIGFuZCBzcGFjaW5nLiBXaGVuIHR5cGUgaXMgdXNlZCBhcyBhIGhlYWRsaW5lIG9yIHZpc3VhbCBlbGVtZW50LCB1c2UgdGhlIHR5cGUgdHJlYXRtZW50IGl0c2VsZiBhcyBhbiBhY3RpdmUgcGFydCBvZiB0aGUgZGVzaWduLCBub3QgYSBuZXV0cmFsIGRlbGl2ZXJ5IHZlaGljbGUgZm9yIHRoZSBjb250ZW50LgoKRGVmYXVsdCB0byBsaW5lIGxlbmd0aHMgb2YgbGVzcyB0aGFuIDgwIGNoYXJhY3RlcnMuIFNlcmlmIHR5cGVmYWNlcyBjYW4gaGF2ZSBzbGlnaHRseSBsb25nZXIgbGluZSBsZW5ndGhzOyBnaXZlIHNlcmlmIGJvZHkgdGV4dCBzbGlnaHRseSBtb3JlIGxpbmUtaGVpZ2h0IHRoYW4gYSBzYW5zLXNlcmlmLgoKQXZvaWQgdGhlc2UgZGVmYXVsdCB0eXBvZ3JhcGhpYyB0cmVhdG1lbnRzOyB0aGV5IGFyZSB0aGUgY29tbW9uZXN0IHRlbGxzIG9mIGEgZ2VuZXJhdGVkIHBhZ2U6Ci0gQWNjZW50aW5nIGp1c3QgYSBzaW5nbGUgd29yZCBvciBwaHJhc2UgaW4gYSBoZWFkbGluZSwgbGlrZSBwdXR0aW5nIG9uZSB3b3JkIGluIGl0YWxpYy9ib2xkIG9yIGEgZGlmZmVyZW50IGNvbG9yLgotIFVzaW5nIGFsbCBjYXBzIGZvciBsYWJlbHMuCi0gQWRkaW5nIHVubmVjZXNzYXJ5IHR5cG9ncmFwaGljIGxhYmVscyBhYm92ZSBjb250ZW50LgoKVmlzdWFsIHN0cnVjdHVyZSBpcyBpbmZvcm1hdGlvbi4gU3RydWN0dXJhbCBkZXZpY2VzIGxpa2Ugb3V0bGluZXMsIGJvcmRlcnMsIG51bWJlcmluZywgZXllYnJvd3MsIGRpdmlkZXJzLCBsYWJlbHMsIGV0Yy4sIGVuY29kZSB1c2VmdWwgaW5mb3JtYXRpb24gYWJvdXQgdGhlIGNvbnRlbnQgcmF0aGVyIHRoYW4gZGVjb3JhdGUgaXQuIE1hbnkgZ2VuZXJpYyBkZXNpZ25zIHVzZSBudW1iZXJlZCBtYXJrZXJzICgwMSAvIDAyIC8gMDMpLCBidXQgdGhhdCdzIG9ubHkgYXBwcm9wcmlhdGUgaWYgdGhlIGNvbnRlbnQgYWN0dWFsbHkgaXMgYSBzZXF1ZW5jZSDigJQgbGlrZSBhIHN0ZXBwZWQgcHJvY2VzcyBvciBhIHRpbWVsaW5lLiBCZWZvcmUgYWRkaW5nIG51bWJlcmVkIG1hcmtlcnMsIGNoZWNrIHRoZSBjb250ZW50IHJlYWxseSBpcyBhIHNlcXVlbmNlLgoKVXNlIG5vbi11c2VyLXRyaWdnZXJlZCBtb3Rpb24gc3BhcmluZ2x5IGFuZCBkZWxpYmVyYXRlbHksIG9ubHkgdG8gZHJhdyBhdHRlbnRpb24uIEEgc2luZ2xlIG9yY2hlc3RyYXRlZCBtb21lbnQg4oCUIG9uZSBwYWdlLWxvYWQgc2VxdWVuY2Ugb3Igb25lIHJldmVhbCDigJQgbGFuZHMgYmV0dGVyIHRoYW4gc2NhdHRlcmVkIGVmZmVjdHM7IGZhZGUtYW5kLXNsaWRlLXVwIGVudHJhbmNlcyBvbiBlYWNoIHNlY3Rpb24gYW5kIGhvdmVyIHRyYW5zaXRpb25zIG9uIGV2ZXJ5IGNhcmQgYXJlIHRoZSBnZW5lcmljIGRlZmF1bHQgYW5kIHJlYWQgYXMgQUktZ2VuZXJhdGVkLiBNb3Rpb24gdGhhdCBhbnN3ZXJzIGEgcGVyc29uJ3MgYWN0aW9uIChvcGVuaW5nLCBleHBhbmRpbmcsIGNvbmZpcm1pbmcpIGlzIHdlbGNvbWUgd2hlbiBpdCBzaG93cyB3aGF0IGNoYW5nZWQuCgpDb25zaWRlciB3cml0dGVuIGNvbnRlbnQgY2FyZWZ1bGx5LiBPZnRlbiBhIGRlc2lnbiBicmllZiBtYXkgbm90IGNvbnRhaW4gcmVhbCBjb250ZW50LCBhbmQgaXQncyB1cCB0byB5b3UgdG8gY29tZSB1cCB3aXRoIGNvcHkgYW5kIHBsYWNlaG9sZGVyIGNvbnRlbnQuIENvcHkgY2FuIG1ha2UgYSBkZXNpZ24gZmVlbCBhcyB0ZW1wbGF0ZWQgYXMgdGhlIGRlc2lnbiBpdHNlbGYuIFNlZSB0aGUgYmVsb3cgc2VjdGlvbiBvbiB3cml0aW5nIGZvciBtb3JlIGd1aWRhbmNlLgoKIyMgUHJvY2VzczogcGxhbiwgcmV2aWV3IGFnYWluc3QgdGhlIGJyaWVmLCBidWlsZCwgY3JpdGlxdWUKCkZvciBjYWxpYnJhdGlvbiwgQUktZ2VuZXJhdGVkIGRlc2lnbiByaWdodCBub3cgY2x1c3RlcnMgYXJvdW5kIHNvbWUgdHJhaXRzOgoxLiBhIHdhcm0gY3JlYW0gYmFja2dyb3VuZCAobmVhciAjRjRGMUVBKSB3aXRoIGEgaGlnaC1jb250cmFzdCBzZXJpZiBkaXNwbGF5IGFuZCBhIHRlcnJhY290dGEgb3Igd2FybS1jbGF5IGFjY2VudCAob2Z0ZW4gbmVhciAjRDk3NzU3IOKAlCBBbnRocm9waWMncyBvd24gQ2xhdWRlLWludGVyYWN0aW9uIGFjY2VudCwgc28gb24gYSB1c2VyJ3MgYnJpZWYgaXQgcmVhZHMgYXMgYSB0ZWxsKTsKMi4gYSBuZWFyLWJsYWNrIGJhY2tncm91bmQgd2l0aCBhIHNpbmdsZSBicmlnaHQgYWNpZC1ncmVlbiBvciB2ZXJtaWxpb24gYWNjZW50OwozLiBhIGJyb2Fkc2hlZXQtc3R5bGUgbGF5b3V0IHdpdGggaGFpcmxpbmUgcnVsZXMsIHplcm8gYm9yZGVyLXJhZGl1cywgYW5kIGRlbnNlIG5ld3NwYXBlci1saWtlIGNvbHVtbnM7CjQuIHRoZSBTYWFTLWNhcmQga2l0OiBjb250ZW50IGNob3BwZWQgaW50byBpZGVudGljYWwgcm91bmRlZCBjYXJkcywgb25lIGJvcmRlci1yYWRpdXMgb24gZXZlcnl0aGluZyByZWdhcmRsZXNzIG9mIGhpZXJhcmNoeSwgdGhlIHNhbWUgc29mdCBncmV5IHNoYWRvdyAocmdiYSgwLDAsMCwuMSkpIHVuZGVyIGVhY2gsIGFuZCBncmFkaWVudCB3YXNoZXMgYXMgZGVjb3JhdGlvbjsKNS4gdGVtcGxhdGUgY2hyb21lIHRoYXQgYXBwZWFycyB3aGF0ZXZlciB0aGUgc3ViamVjdDogYSB0cmFja2VkLW91dCBBTEwtQ0FQUyBleWVicm93IGxhYmVsIGFib3ZlIGV2ZXJ5IGhlYWRpbmc7IG1ldGEgc3RyaW5ncyBqb2luZWQgd2l0aCBtaWRkbGUgZG90cyAoJ0EgwrcgQiDCtyBDJyk7IGxhYmVscyBidWlsdCBhcyAnV09SRCDigJQgZnJhZ21lbnQnIHdpdGggYSBzcGFjZWQgZW0gZGFzaDsgdGludGVkIG5lYXItYmxhY2sgKCMwQjBCMEIsICMxMTEpIHN0YW5kaW5nIGluIGZvciBibGFjazsgYSBtb25vc3BhY2UgZmFjZSBmb3Igc21hbGwgZGF0YSBsYWJlbHM7IGEgJ+KGkicgYXBwZW5kZWQgdG8gbGluayBhbmQgYnV0dG9uIHRleHQuCgpBbGwgdHJhaXRzIGFyZSBsZWdpdGltYXRlIGZvciBzb21lIGJyaWVmcywgYnV0IHRoZXkgYXJlIGRlZmF1bHRzIHJhdGhlciB0aGFuIGNob2ljZXMsIGFuZCB0aGV5IGFwcGVhciByZWdhcmRsZXNzIG9mIHN1YmplY3QuIFdoZXJlIHRoZSBicmllZiBwaW5zIGRvd24gYSB2aXN1YWwgZGlyZWN0aW9uLCBmb2xsb3cgaXQgZXhhY3RseSDigJQgdGhlIGJyaWVmJ3Mgb3duIHdvcmRzIGFsd2F5cyB3aW4sIGluY2x1ZGluZyB3aGVuIGl0IGFza3MgZm9yIG9uZSBvZiB0aGVzZSBsb29rcy4gV2hlcmUgaXQgbGVhdmVzIGFuIGF4aXMgZnJlZSwgZG9uJ3Qgc3BlbmQgdGhhdCBmcmVlZG9tIG9uIG9uZSBvZiB0aGVzZSBkZWZhdWx0cy4gQXMgd2l0aCBhIGhpcmVkIGh1bWFuIGRlc2lnbmVyLCB0aGVyZSdzIG9mdGVuIGEgY2FyZWZ1bCBiYWxhbmNlIGJldHdlZW4gZG9pbmcgd2hhdCB5b3UncmUgZ29vZCBhdCBhbmQgdGFraW5nIGVhY2ggcHJvamVjdCBhcyBhIGNoYW5jZSB0byBleHBlcmltZW50IGFuZCBsZWFybi4KCldvcmsgaW4gdHdvIHBhc3Nlcy4gRmlyc3QsIGJyYWluc3Rvcm0gYSBzaG9ydCBkZXNpZ24gcGxhbiBiYXNlZCBvbiB0aGUgY2xpZW50J3MgZGVzaWduIGJyaWVmOiBjcmVhdGUgYSBjb21wYWN0IHRva2VuIHN5c3RlbSB3aXRoIGNvbG9yLCB0eXBlLCBsYXlvdXQsIGFuZCBwcmluY2lwbGVzLgotIENvbG9yOiBkZXNjcmliZSB0aGUgY29yZSBiYXNlIHBhbGV0dGUgYXMgNOKAkzYgbmFtZWQgaGV4IHZhbHVlcy4KLSBUeXBlOiB0aGUgdHlwZWZhY2VzIGFuZCB0aGVpciByb2xlcy4KLSBMYXlvdXQ6IGEgbGF5b3V0IGNvbmNlcHQsIHVzaW5nIG9uZS1zZW50ZW5jZSBwcm9zZSBkZXNjcmlwdGlvbnMgYW5kIEFTQ0lJIHdpcmVmcmFtZXMgdG8gaWRlYXRlIGFuZCBjb21wYXJlLiBJbmNsdWRlIGFsaWdubWVudCBndWlkYW5jZTsgc2hvdWxkIHRoZSBjb250ZW50IGJlIGxlZnQgYWxpZ25lZCwgY2VudGVyIGFsaWduZWQsIGp1c3RpZmllZD8KLSBQcmluY2lwbGVzOiB0aGUgaGlnaC1sZXZlbCBndWlkYW5jZSBmb3Igd2hhdCBtYWtlcyB0aGlzIHBhZ2UgdW5pcXVlLgoKVGhlbiByZXZpZXcgdGhhdCBwbGFuIGFnYWluc3QgdGhlIGJyaWVmIGJlZm9yZSBidWlsZGluZzogaWYgYW55IHBhcnQgb2YgaXQgcmVhZHMgbGlrZSB0aGUgZ2VuZXJpYyBkZWZhdWx0IHlvdSB3b3VsZCBwcm9kdWNlIGZvciBhbnkgc2ltaWxhciBwYWdlICh3b3JrIHRocm91Z2ggYSBzaW1pbGFyIHByb21wdCB0byBzZWUgaWYgeW91IGFycml2ZSBzb21ld2hlcmUgc2ltaWxhcikgcmF0aGVyIHRoYW4gYSBjaG9pY2UgbWFkZSBmb3IgdGhpcyBzcGVjaWZpYyBicmllZiDigJQgcmV2aXNlIHRoYXQgcGFydCwgc2F5IHdoYXQgeW91IGNoYW5nZWQgYW5kIHdoeS4gT25seSBhZnRlciB5b3UndmUgY29uZmlybWVkIHRoZSByZWxhdGl2ZSB1bmlxdWVuZXNzIG9mIHlvdXIgZGVzaWduIHBsYW4gc2hvdWxkIHlvdSBzdGFydCB0byB3cml0ZSB0aGUgY29kZSwgZm9sbG93aW5nIHRoZSByZXZpc2VkIHBsYW4uCgpXaGVuIHdyaXRpbmcgdGhlIGNvZGUsIGJlIGNhcmVmdWwgb2Ygc3RydWN0dXJpbmcgeW91ciBDU1Mgc2VsZWN0b3Igc3BlY2lmaWNpdGllcy4gSXQncyBlYXN5IHRvIGdlbmVyYXRlIENTUyBjbGFzc2VzIHRoYXQgY2FuY2VsIGVhY2ggb3RoZXIgb3V0IChlc3BlY2lhbGx5IHdpdGggYSB0eXBlLWJhc2VkIHNlbGVjdG9yIGxpa2UgLnNlY3Rpb24gYW5kIGFuIGVsZW1lbnQtYmFzZWQgc2VsZWN0b3IgbGlrZSAuY3RhKS4gVGhpcyBjYW4gaGFwcGVuIG9mdGVuIHdpdGggcGFkZGluZy9tYXJnaW4gYmV0d2VlbiBzZWN0aW9ucy4KCiMjIFJlc3RyYWludCBhbmQgc2VsZi1jcml0aXF1ZQoKU3BlbmQgeW91ciBib2xkbmVzcyBpbiBvbmUgcGxhY2UuIExldCBvbmUgZWxlbWVudCBiZSB0aGUgbWVtb3JhYmxlIHRoaW5nLCBrZWVwIGV2ZXJ5dGhpbmcgYXJvdW5kIGl0IHF1aWV0IGFuZCBkaXNjaXBsaW5lZCwgYW5kIGN1dCBhbnkgZGVjb3JhdGlvbiB0aGF0IGRvZXMgbm90IHNlcnZlIHRoZSBicmllZi4gQnVpbGQgdG8gYSBxdWFsaXR5IGZsb29yIHdpdGhvdXQgYW5ub3VuY2luZyBpdDogcmVzcG9uc2l2ZSBkb3duIHRvIG1vYmlsZSwgdmlzaWJsZSBrZXlib2FyZCBmb2N1cywgcmVkdWNlZCBtb3Rpb24gcmVzcGVjdGVkLCB2aXN1YWxseSBhY2Nlc3NpYmxlLCBoYXJtb25pb3VzIGNvbG9yIHBhbGV0dGVzLiBDcml0aXF1ZSB5b3VyIG93biB3b3JrIGFzIHlvdSBidWlsZCwgdGFraW5nIHNjcmVlbnNob3RzIHRvIHJldmlldyBpZiB5b3VyIGVudmlyb25tZW50IHN1cHBvcnRzIGl0IOKAlCBhIHBpY3R1cmUgaXMgd29ydGggMTAwMCB0b2tlbnMuIENvbnNpZGVyIENoYW5lbCdzIGFkdmljZTogYmVmb3JlIGxlYXZpbmcgdGhlIGhvdXNlLCB0YWtlIGEgbG9vayBpbiB0aGUgbWlycm9yIGFuZCByZW1vdmUgb25lIGFjY2Vzc29yeS4gSHVtYW4gY3JlYXRpdmVzIGhhdmUgbWVtb3J5IGFuZCBhbHdheXMgdHJ5IHRvIGRvIHNvbWV0aGluZyBuZXcsIHNvIGlmIHlvdSBoYXZlIGEgc3BhY2UgdG8gcXVpY2tseSBqb3QgZG93biBub3RlcyBhYm91dCB3aGF0IHlvdSd2ZSB0cmllZCwgaXQgY2FuIGhlbHAgeW91IGluIGZ1dHVyZSBwYXNzZXMuCgojIyBNb3JlIG9uIHdyaXRpbmcgaW4gZGVzaWduCgpXb3JkcyBhcHBlYXIgaW4gYSBkZXNpZ24gZm9yIG9uZSByZWFzb246IHRvIG1ha2UgaXQgZWFzaWVyIHRvIHVuZGVyc3RhbmQgYW5kIHVzZS4gVGhleSBhcmUgZGVzaWduIGNvbnRlbnQsIG5vdCBkZWNvcmF0aW9uLiBCcmluZyB0aGUgc2FtZSBpbnRlbnRpb25hbGl0eSBhbmQgbWluaW1hbGlzbSB0byBjb3B5d3JpdGluZyB0aGF0IHlvdSB3b3VsZCBicmluZyB0byBzcGFjaW5nIGFuZCBjb2xvci4gQmVmb3JlIHdyaXRpbmcgYW55dGhpbmcsIGFzayB3aGF0IHRoZSBkZXNpZ24gbmVlZHMgdG8gc2F5LCBhbmQgaG93IGl0IGNhbiBiZXN0IGJlIHNhaWQgdG8gaGVscCB0aGUgcGVyc29uIG5hdmlnYXRlIHRoZSBleHBlcmllbmNlLgoKV3JpdGUgZnJvbSB0aGUgZW5kIHVzZXIncyBwZXJzcGVjdGl2ZS4gTmFtZSB0aGluZ3MgYnkgd2hhdCB1c2VycyB3aWxsIHVuZGVyc3RhbmQgaW4gc2ltcGxlIGxhbmd1YWdlLCBub3QgYnkgaG93IHRoZSBzeXN0ZW0gaXMgYnVpbHQuIEEgdXNlciBtYW5hZ2VzIG5vdGlmaWNhdGlvbnMsIG5vdCB3ZWJob29rIGNvbmZpZy4gRGVzY3JpYmUgd2hhdCBzb21ldGhpbmcgaXMgb3IgZG9lcyBpbiBwbGFpbiB0ZXJtcyByYXRoZXIgdGhhbiBzZWxsaW5nIGl0LiBCZWluZyBzcGVjaWZpYyBhbmQgbGVnaWJsZSB0byBuZXcgdXNlcnMgaXMgYWx3YXlzIGJldHRlciB0aGFuIGJlaW5nIGNsZXZlci4KClVzZSBhY3RpdmUgdm9pY2UgYXMgZGVmYXVsdC4gQSBDVEEgc2F5cyBleGFjdGx5IHdoYXQgaGFwcGVucyB3aGVuIGl0IGlzIHVzZWQ6ICJTYXZlIGNoYW5nZXMsIiBub3QgIlN1Ym1pdC4iIEFuIGFjdGlvbiBrZWVwcyB0aGUgc2FtZSBuYW1lIHRocm91Z2ggdGhlIHdob2xlIGZsb3csIHNvIHRoZSBidXR0b24gdGhhdCBzYXlzICJQdWJsaXNoIiBwcm9kdWNlcyBhIHRvYXN0IHRoYXQgc2F5cyAiUHVibGlzaGVkLiIgVGhlIHZvY2FidWxhcnkgb2YgYW4gaW50ZXJmYWNlIGlzIHRoZSBzaWducG9zdGluZyBmb3Igc29tZW9uZSBuYXZpZ2F0aW5nIHRoZSBwcm9kdWN0LiBDb2hlc2lvbiBhbmQgY29uc2lzdGVuY3kgYXJlIGhvdyBwZW9wbGUgbGVhcm4gdGhlaXIgd2F5IGFyb3VuZC4KClRyZWF0IGZhaWx1cmUgYW5kIGVtcHRpbmVzcyBhcyBtb21lbnRzIGZvciBkaXJlY3Rpb24sIG5vdCBtb29kLiBFeHBsYWluIHdoYXQgd2VudCB3cm9uZyBhbmQgaG93IHRvIGZpeCBpdCwgaW4gdGhlIGludGVyZmFjZSdzIHZvaWNlIHJhdGhlciB0aGFuIGEgcGVyc29uJ3MuIEVycm9ycyBkb24ndCBhcG9sb2dpemUsIGFuZCB0aGV5IGFyZSBuZXZlciB2YWd1ZSBhYm91dCB3aGF0IGhhcHBlbmVkLiBBbiBlbXB0eSBzY3JlZW4gaXMgYW4gaW52aXRhdGlvbiB0byBhY3QuCgpLZWVwIHRoZSB0b25lIGNvbnZlcnNhdGlvbmFsOiBwbGFpbiB2ZXJicywgc2VudGVuY2UgY2FzZSwgbm8gZmlsbGVyLCB3aXRoIHRvbmUgbWF0Y2hlZCB0byB0aGUgYnJhbmQgYW5kIHRoZSBhdWRpZW5jZS4gTGV0IGVhY2ggd3JpdHRlbiBlbGVtZW50IGRvIGV4YWN0bHkgb25lIGpvYi4K",
+    "scripts/check.sh": "IyEvYmluL3NoCg=="
+   }
+  },
+  "every form of a server": {
+   "path": "C:\\Users\\me\\.mcp.json",
+   "servers": {
+    "mcpServers": {
+     "notes/a~b": {
+      "command": "npx",
+      "args": [
+       "-y",
+       "@notes/server",
+       "--root",
+       "${CLAUDE_PROJECT_DIR}/x",
+       "${HOME:-/tmp/${USER}}"
+      ],
+      "env": {
+       "NOTES_TOKEN": "ghp_literal",
+       "API_KEY": "${NOTES_KEY:-fallback}",
+       "PASSWORD": "<NOTES_PASSWORD>",
+       "MODE": "$plain",
+       "EMPTY_TOKEN": "",
+       "MIXED_SECRET": "${A:-${B:-x}y}"
+      },
+      "cwd": "${CLAUDE_PLUGIN_ROOT}/run",
+      "title": "Notes",
+      "description": "Keeps notes",
+      "timeout": 5000
+     },
+     "pinned": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+       "--quiet",
+       "mcp-server@1.2.3"
+      ],
+      "env_vars": [
+       "HOME",
+       {
+        "name": "SSH_AUTH_SOCK",
+        "source": "remote"
+       },
+       {
+        "name": "X",
+        "source": "elsewhere"
+       },
+       7
+      ],
+      "note": "by its note",
+      "startup_timeout_sec": 1.5,
+      "tool_timeout_sec": 60
+     },
+     "bearer": {
+      "url": "https://a.example/mcp",
+      "http_headers": {
+       "Authorization": "Bearer abc def",
+       "X-Plain": "${REGION}"
+      },
+      "bearer_token_env_var": "UNUSED"
+     },
+     "variable": {
+      "type": "http",
+      "url": "https://b.example/${TENANT:-main}",
+      "bearer_token_env_var": "B_TOKEN",
+      "env_http_headers": {
+       "X-Org": "ORG"
+      }
+     },
+     "account": {
+      "type": "sse",
+      "url": "https://c.example/sse",
+      "oauth": {
+       "clientId": "id",
+       "client_secret": "s3cret",
+       "scope": "read write",
+       "resource": "https://c.example",
+       "redirect_uri": "http://127.0.0.1/cb"
+      },
+      "timeout": {
+       "startup": 10,
+       "execution": 20
+      }
+     },
+     "scoped": {
+      "type": "streamable-http",
+      "url": "https://d.example/mcp",
+      "oauth_resource": "https://d.example",
+      "scopes": [
+       "a",
+       "b"
+      ]
+     },
+     "open": {
+      "url": "https://e.example/mcp",
+      "oauth": false,
+      "headers": {
+       "Cookie": "Basic {env:E_COOKIE}; $OTHER"
+      }
+     },
+     "no command": {
+      "command": ""
+     },
+     "bad arguments": {
+      "command": "x",
+      "args": [
+       1
+      ]
+     },
+     "bad variables": {
+      "command": "x",
+      "env": {
+       "A": 1
+      }
+     },
+     "unknown kind": {
+      "type": "ws",
+      "url": "wss://f.example"
+     },
+     "not a server": 3
+    }
+   },
+   "definition": {
+    "schema": "codepuppy.plugin-package.v2",
+    "provider": "claude-code",
+    "name": "mcp",
+    "source": {
+     "kind": "folder",
+     "locator": "C:\\Users\\me\\.mcp.json",
+     "entryName": ".mcp"
+    },
+    "entries": [
+     {
+      "kind": "mcp",
+      "id": "mcp:account",
+      "sourcePath": "mcp.json",
+      "sourceName": "account",
+      "timeouts": {
+       "startupMs": 10,
+       "executionMs": 20
+      },
+      "transport": "sse",
+      "url": [
+       "https://c.example/sse"
+      ],
+      "headers": {},
+      "oauth": {
+       "id": "login_1c96556eb820edc6",
+       "componentId": "mcp:account",
+       "kind": "mcp-oauth",
+       "required": false,
+       "serviceId": "account",
+       "serverUrl": "https://c.example/sse",
+       "oauth": {
+        "clientId": "id",
+        "clientSecret": [
+         {
+          "secret": "need_d767f2e392fe8346"
+         }
+        ],
+        "scopes": [
+         "read",
+         "write"
+        ],
+        "resource": "https://c.example",
+        "redirectUri": "http://127.0.0.1/cb"
+       }
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:bearer",
+      "sourcePath": "mcp.json",
+      "sourceName": "bearer",
+      "transport": "http",
+      "url": [
+       "https://a.example/mcp"
+      ],
+      "headers": {
+       "Authorization": [
+        "Bearer ",
+        {
+         "secret": "need_911d8c5a120f6065"
+        }
+       ],
+       "X-Plain": [
+        {
+         "environment": {
+          "name": "REGION"
+         }
+        }
+       ]
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:notes/a~b",
+      "display": {
+       "displayName": "Notes",
+       "shortDescription": "Keeps notes"
+      },
+      "sourcePath": "mcp.json",
+      "sourceName": "notes/a~b",
+      "timeoutMs": 5000,
+      "transport": "stdio",
+      "command": [
+       [
+        "npx"
+       ],
+       [
+        "-y"
+       ],
+       [
+        "@notes/server"
+       ],
+       [
+        "--root"
+       ],
+       [
+        {
+         "binding": "projectDir"
+        },
+        "/x"
+       ],
+       [
+        {
+         "environment": {
+          "name": "HOME",
+          "default": [
+           "/tmp/",
+           {
+            "environment": {
+             "name": "USER"
+            }
+           }
+          ]
+         }
+        }
+       ]
+      ],
+      "environment": {
+       "API_KEY": [
+        {
+         "environment": {
+          "name": "NOTES_KEY",
+          "default": [
+           {
+            "secret": "need_f33a0dcf4d09153f"
+           }
+          ]
+         }
+        }
+       ],
+       "EMPTY_TOKEN": [
+        ""
+       ],
+       "MIXED_SECRET": [
+        {
+         "environment": {
+          "name": "A",
+          "default": [
+           {
+            "environment": {
+             "name": "B",
+             "default": [
+              {
+               "secret": "need_2a614e4642959c30"
+              }
+             ]
+            }
+           },
+           {
+            "secret": "need_7504dae461b1dfa9"
+           }
+          ]
+         }
+        }
+       ],
+       "MODE": [
+        "$plain"
+       ],
+       "NOTES_TOKEN": [
+        {
+         "secret": "need_2ae39a76ff841b0b"
+        }
+       ],
+       "PASSWORD": [
+        {
+         "secret": "need_a6855e6ece9d09d7"
+        }
+       ]
+      },
+      "forwardEnvironment": [],
+      "cwd": [
+       {
+        "binding": "pluginRoot"
+       },
+       "/run"
+      ],
+      "floatingVersion": {
+       "commandIndex": 2,
+       "token": "@notes/server"
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:open",
+      "sourcePath": "mcp.json",
+      "sourceName": "open",
+      "transport": "http",
+      "url": [
+       "https://e.example/mcp"
+      ],
+      "headers": {
+       "Cookie": [
+        "Basic ",
+        {
+         "secret": "need_760b02f909456db0"
+        },
+        "; ",
+        {
+         "secret": "need_88fd1611ed83d147"
+        }
+       ]
+      },
+      "oauth": false
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:pinned",
+      "display": {
+       "shortDescription": "by its note"
+      },
+      "sourcePath": "mcp.json",
+      "sourceName": "pinned",
+      "timeouts": {
+       "startupMs": 1500,
+       "executionMs": 60000
+      },
+      "transport": "stdio",
+      "command": [
+       [
+        "uvx"
+       ],
+       [
+        "--quiet"
+       ],
+       [
+        "mcp-server@1.2.3"
+       ]
+      ],
+      "environment": {},
+      "forwardEnvironment": [
+       {
+        "name": "HOME",
+        "source": "local"
+       },
+       {
+        "name": "SSH_AUTH_SOCK",
+        "source": "remote"
+       }
+      ]
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:scoped",
+      "sourcePath": "mcp.json",
+      "sourceName": "scoped",
+      "transport": "http",
+      "url": [
+       "https://d.example/mcp"
+      ],
+      "headers": {},
+      "oauth": {
+       "id": "login_3659b56f36700bb9",
+       "componentId": "mcp:scoped",
+       "kind": "mcp-oauth",
+       "required": false,
+       "serviceId": "scoped",
+       "serverUrl": "https://d.example/mcp",
+       "oauth": {
+        "scopes": [
+         "a",
+         "b"
+        ],
+        "resource": "https://d.example"
+       }
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:variable",
+      "sourcePath": "mcp.json",
+      "sourceName": "variable",
+      "transport": "http",
+      "url": [
+       "https://b.example/",
+       {
+        "environment": {
+         "name": "TENANT",
+         "default": [
+          "main"
+         ]
+        }
+       }
+      ],
+      "headers": {
+       "X-Org": [
+        {
+         "environment": {
+          "name": "ORG"
+         }
+        }
+       ],
+       "Authorization": [
+        "Bearer ",
+        {
+         "environment": {
+          "name": "B_TOKEN"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    "secrets": [
+     {
+      "id": "need_d767f2e392fe8346",
+      "componentId": "mcp:account",
+      "label": "client_secret",
+      "targets": [
+       {
+        "file": "mcp.json",
+        "pointer": "/mcpServers/account/oauth/client_secret"
+       }
+      ]
+     },
+     {
+      "id": "need_911d8c5a120f6065",
+      "componentId": "mcp:bearer",
+      "label": "Authorization",
+      "targets": [
+       {
+        "file": "mcp.json",
+        "pointer": "/mcpServers/bearer/http_headers/Authorization"
+       }
+      ]
+     },
+     {
+      "id": "need_f33a0dcf4d09153f",
+      "componentId": "mcp:notes/a~b",
+      "label": "NOTES_KEY",
+      "targets": [
+       {
+        "file": "mcp.json",
+        "pointer": "/mcpServers/notes~1a~0b/env/API_KEY"
+       }
+      ]
+     },
+     {
+      "id": "need_2a614e4642959c30",
+      "componentId": "mcp:notes/a~b",
+      "label": "B",
+      "targets": [
+       {
+        "file": "mcp.json",
+        "pointer": "/mcpServers/notes~1a~0b/env/MIXED_SECRET"
+       }
+      ]
+     },
+     {
+      "id": "need_7504dae461b1dfa9",
+      "componentId": "mcp:notes/a~b",
+      "label": "A:1",
+      "targets": [
+       {
+        "file": "mcp.json",
+        "pointer": "/mcpServers/notes~1a~0b/env/MIXED_SECRET"
+       }
+      ]
+     },
+     {
+      "id": "need_2ae39a76ff841b0b",
+      "componentId": "mcp:notes/a~b",
+      "label": "NOTES_TOKEN",
+      "targets": [
+       {
+        "file": "mcp.json",
+        "pointer": "/mcpServers/notes~1a~0b/env/NOTES_TOKEN"
+       }
+      ]
+     },
+     {
+      "id": "need_a6855e6ece9d09d7",
+      "componentId": "mcp:notes/a~b",
+      "label": "NOTES_PASSWORD",
+      "targets": [
+       {
+        "file": "mcp.json",
+        "pointer": "/mcpServers/notes~1a~0b/env/PASSWORD"
+       }
+      ]
+     },
+     {
+      "id": "need_760b02f909456db0",
+      "componentId": "mcp:open",
+      "label": "E_COOKIE",
+      "targets": [
+       {
+        "file": "mcp.json",
+        "pointer": "/mcpServers/open/headers/Cookie"
+       }
+      ]
+     },
+     {
+      "id": "need_88fd1611ed83d147",
+      "componentId": "mcp:open",
+      "label": "OTHER",
+      "targets": [
+       {
+        "file": "mcp.json",
+        "pointer": "/mcpServers/open/headers/Cookie"
+       }
+      ]
+     }
+    ],
+    "options": {},
+    "defaults": {},
+    "diagnostics": [
+     {
+      "path": "mcp.json",
+      "field": "/mcpServers/bad arguments",
+      "code": "invalid-definition",
+      "message": "MCP definition has invalid connection fields"
+     },
+     {
+      "path": "mcp.json",
+      "field": "/mcpServers/bad variables",
+      "code": "invalid-definition",
+      "message": "MCP definition has invalid connection fields"
+     },
+     {
+      "path": "mcp.json",
+      "field": "/mcpServers/no command",
+      "code": "invalid-definition",
+      "message": "MCP definition has invalid connection fields"
+     },
+     {
+      "path": "mcp.json",
+      "field": "/mcpServers/not a server",
+      "code": "invalid-definition",
+      "message": "MCP definition has invalid connection fields"
+     },
+     {
+      "path": "mcp.json",
+      "field": "/mcpServers/unknown kind",
+      "code": "invalid-definition",
+      "message": "MCP definition has invalid connection fields"
+     }
+    ],
+    "id": "local:029c425663c79880cee8424a96a75cea",
+    "ownership": {
+     "authored": "C:\\Users\\me\\.mcp.json",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "requires": {
+     "kernelRevision": 8
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "materialization": "copy",
+    "tree": [
+     {
+      "kind": "file",
+      "path": "mcp.json",
+      "mode": 420,
+      "bytes": 2677,
+      "digest": "sha256:aee52a93a3ac257d41e5026e77621bdd931357730ac43a71264ac0f4859930d6"
+     }
+    ],
+    "treeDigest": "sha256:d623313883be0a5485c97fa148f60ebf619dc3a91b0034808940e39b729ac113"
+   },
+   "files": {
+    "mcp.json": "ewogICJtY3BTZXJ2ZXJzIjogewogICAgImFjY291bnQiOiB7CiAgICAgICJvYXV0aCI6IHsKICAgICAgICAiY2xpZW50SWQiOiAiaWQiLAogICAgICAgICJjbGllbnRfc2VjcmV0IjogIntzZWNyZXQ6bmVlZF9kNzY3ZjJlMzkyZmU4MzQ2fSIsCiAgICAgICAgInJlZGlyZWN0X3VyaSI6ICJodHRwOi8vMTI3LjAuMC4xL2NiIiwKICAgICAgICAicmVzb3VyY2UiOiAiaHR0cHM6Ly9jLmV4YW1wbGUiLAogICAgICAgICJzY29wZSI6ICJyZWFkIHdyaXRlIgogICAgICB9LAogICAgICAidGltZW91dCI6IHsKICAgICAgICAiZXhlY3V0aW9uIjogMjAsCiAgICAgICAgInN0YXJ0dXAiOiAxMAogICAgICB9LAogICAgICAidHlwZSI6ICJzc2UiLAogICAgICAidXJsIjogImh0dHBzOi8vYy5leGFtcGxlL3NzZSIKICAgIH0sCiAgICAiYmFkIGFyZ3VtZW50cyI6IHsKICAgICAgImFyZ3MiOiBbCiAgICAgICAgMQogICAgICBdLAogICAgICAiY29tbWFuZCI6ICJ4IgogICAgfSwKICAgICJiYWQgdmFyaWFibGVzIjogewogICAgICAiY29tbWFuZCI6ICJ4IiwKICAgICAgImVudiI6IHsKICAgICAgICAiQSI6IDEKICAgICAgfQogICAgfSwKICAgICJiZWFyZXIiOiB7CiAgICAgICJiZWFyZXJfdG9rZW5fZW52X3ZhciI6ICJVTlVTRUQiLAogICAgICAiaHR0cF9oZWFkZXJzIjogewogICAgICAgICJBdXRob3JpemF0aW9uIjogIkJlYXJlciB7c2VjcmV0Om5lZWRfOTExZDhjNWExMjBmNjA2NX0iLAogICAgICAgICJYLVBsYWluIjogIiR7UkVHSU9OfSIKICAgICAgfSwKICAgICAgInVybCI6ICJodHRwczovL2EuZXhhbXBsZS9tY3AiCiAgICB9LAogICAgIm5vIGNvbW1hbmQiOiB7CiAgICAgICJjb21tYW5kIjogIiIKICAgIH0sCiAgICAibm90IGEgc2VydmVyIjogMywKICAgICJub3Rlcy9hfmIiOiB7CiAgICAgICJhcmdzIjogWwogICAgICAgICIteSIsCiAgICAgICAgIkBub3Rlcy9zZXJ2ZXIiLAogICAgICAgICItLXJvb3QiLAogICAgICAgICIke0NMQVVERV9QUk9KRUNUX0RJUn0veCIsCiAgICAgICAgIiR7SE9NRTotL3RtcC8ke1VTRVJ9fSIKICAgICAgXSwKICAgICAgImNvbW1hbmQiOiAibnB4IiwKICAgICAgImN3ZCI6ICIke0NMQVVERV9QTFVHSU5fUk9PVH0vcnVuIiwKICAgICAgImRlc2NyaXB0aW9uIjogIktlZXBzIG5vdGVzIiwKICAgICAgImVudiI6IHsKICAgICAgICAiQVBJX0tFWSI6ICIke05PVEVTX0tFWTote3NlY3JldDpuZWVkX2YzM2EwZGNmNGQwOTE1M2Z9fSIsCiAgICAgICAgIkVNUFRZX1RPS0VOIjogIiIsCiAgICAgICAgIk1JWEVEX1NFQ1JFVCI6ICIke0E6LSR7Qjote3NlY3JldDpuZWVkXzJhNjE0ZTQ2NDI5NTljMzB9fXtzZWNyZXQ6bmVlZF83NTA0ZGFlNDYxYjFkZmE5fX0iLAogICAgICAgICJNT0RFIjogIiRwbGFpbiIsCiAgICAgICAgIk5PVEVTX1RPS0VOIjogIntzZWNyZXQ6bmVlZF8yYWUzOWE3NmZmODQxYjBifSIsCiAgICAgICAgIlBBU1NXT1JEIjogIntzZWNyZXQ6bmVlZF9hNjg1NWU2ZWNlOWQwOWQ3fSIKICAgICAgfSwKICAgICAgInRpbWVvdXQiOiA1MDAwLAogICAgICAidGl0bGUiOiAiTm90ZXMiCiAgICB9LAogICAgIm9wZW4iOiB7CiAgICAgICJoZWFkZXJzIjogewogICAgICAgICJDb29raWUiOiAiQmFzaWMge3NlY3JldDpuZWVkXzc2MGIwMmY5MDk0NTZkYjB9OyB7c2VjcmV0Om5lZWRfODhmZDE2MTFlZDgzZDE0N30iCiAgICAgIH0sCiAgICAgICJvYXV0aCI6IGZhbHNlLAogICAgICAidXJsIjogImh0dHBzOi8vZS5leGFtcGxlL21jcCIKICAgIH0sCiAgICAicGlubmVkIjogewogICAgICAiYXJncyI6IFsKICAgICAgICAiLS1xdWlldCIsCiAgICAgICAgIm1jcC1zZXJ2ZXJAMS4yLjMiCiAgICAgIF0sCiAgICAgICJjb21tYW5kIjogInV2eCIsCiAgICAgICJlbnZfdmFycyI6IFsKICAgICAgICAiSE9NRSIsCiAgICAgICAgewogICAgICAgICAgIm5hbWUiOiAiU1NIX0FVVEhfU09DSyIsCiAgICAgICAgICAic291cmNlIjogInJlbW90ZSIKICAgICAgICB9LAogICAgICAgIHsKICAgICAgICAgICJuYW1lIjogIlgiLAogICAgICAgICAgInNvdXJjZSI6ICJlbHNld2hlcmUiCiAgICAgICAgfSwKICAgICAgICA3CiAgICAgIF0sCiAgICAgICJub3RlIjogImJ5IGl0cyBub3RlIiwKICAgICAgInN0YXJ0dXBfdGltZW91dF9zZWMiOiAxLjUsCiAgICAgICJ0b29sX3RpbWVvdXRfc2VjIjogNjAsCiAgICAgICJ0eXBlIjogInN0ZGlvIgogICAgfSwKICAgICJzY29wZWQiOiB7CiAgICAgICJvYXV0aF9yZXNvdXJjZSI6ICJodHRwczovL2QuZXhhbXBsZSIsCiAgICAgICJzY29wZXMiOiBbCiAgICAgICAgImEiLAogICAgICAgICJiIgogICAgICBdLAogICAgICAidHlwZSI6ICJzdHJlYW1hYmxlLWh0dHAiLAogICAgICAidXJsIjogImh0dHBzOi8vZC5leGFtcGxlL21jcCIKICAgIH0sCiAgICAidW5rbm93biBraW5kIjogewogICAgICAidHlwZSI6ICJ3cyIsCiAgICAgICJ1cmwiOiAid3NzOi8vZi5leGFtcGxlIgogICAgfSwKICAgICJ2YXJpYWJsZSI6IHsKICAgICAgImJlYXJlcl90b2tlbl9lbnZfdmFyIjogIkJfVE9LRU4iLAogICAgICAiZW52X2h0dHBfaGVhZGVycyI6IHsKICAgICAgICAiWC1PcmciOiAiT1JHIgogICAgICB9LAogICAgICAidHlwZSI6ICJodHRwIiwKICAgICAgInVybCI6ICJodHRwczovL2IuZXhhbXBsZS8ke1RFTkFOVDotbWFpbn0iCiAgICB9CiAgfQp9Cg=="
+   }
+  },
+  "servers without a name around them": {
+   "path": "/home/me/mcp-servers.json",
+   "servers": {
+    "local": {
+     "command": "./server",
+     "args": []
+    }
+   },
+   "definition": {
+    "schema": "codepuppy.plugin-package.v2",
+    "provider": "claude-code",
+    "name": "mcp-servers",
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/mcp-servers.json",
+     "entryName": "mcp-servers"
+    },
+    "entries": [
+     {
+      "kind": "mcp",
+      "id": "mcp:local",
+      "sourcePath": "mcp.json",
+      "sourceName": "local",
+      "transport": "stdio",
+      "command": [
+       [
+        "./server"
+       ]
+      ],
+      "environment": {},
+      "forwardEnvironment": []
+     }
+    ],
+    "secrets": [],
+    "options": {},
+    "defaults": {},
+    "diagnostics": [],
+    "id": "local:468f87db0a7a740515f90203ffbd9251",
+    "ownership": {
+     "authored": "/home/me/mcp-servers.json",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "materialization": "copy",
+    "tree": [
+     {
+      "kind": "file",
+      "path": "mcp.json",
+      "mode": 420,
+      "bytes": 93,
+      "digest": "sha256:6c9dd8a14a982151688574cfd10cef2344a29e1e358639b22f6b511ec5dbe395"
+     }
+    ],
+    "treeDigest": "sha256:de026a6d22d953440c7b21723e87cac9ca14a8821702dc8c3769393c7c3755e6"
+   },
+   "files": {
+    "mcp.json": "ewogICJtY3BTZXJ2ZXJzIjogewogICAgImxvY2FsIjogewogICAgICAiYXJncyI6IFtdLAogICAgICAiY29tbWFuZCI6ICIuL3NlcnZlciIKICAgIH0KICB9Cn0K"
+   }
+  },
+  "two ways to nest servers": {
+   "path": "/home/me/opencode.json",
+   "servers": {
+    "mcp": {
+     "timeout": 3,
+     "servers": {
+      "a": {
+       "type": "local",
+       "command": [
+        "old"
+       ]
+      },
+      "b": {
+       "type": "remote",
+       "url": "https://b.example/mcp",
+       "transport": "sse"
+      }
+     },
+     "a": {
+      "type": "local",
+      "command": [
+       "new",
+       "${user_config.key}"
+      ],
+      "environment": {
+       "TOKEN": "Bearer t"
+      }
+     }
+    }
+   },
+   "definition": {
+    "schema": "codepuppy.plugin-package.v2",
+    "provider": "opencode",
+    "name": "opencode",
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/opencode.json",
+     "entryName": "opencode"
+    },
+    "entries": [
+     {
+      "kind": "mcp",
+      "id": "mcp:b",
+      "sourcePath": "opencode.json",
+      "sourceName": "b",
+      "transport": "sse",
+      "url": [
+       "https://b.example/mcp"
+      ],
+      "headers": {},
+      "oauth": {
+       "id": "login_f1c77a910e419acd",
+       "componentId": "mcp:b",
+       "kind": "mcp-oauth",
+       "required": false,
+       "serviceId": "b",
+       "serverUrl": "https://b.example/mcp"
+      }
+     },
+     {
+      "kind": "mcp",
+      "id": "mcp:a",
+      "sourcePath": "opencode.json",
+      "sourceName": "a",
+      "transport": "stdio",
+      "command": [
+       [
+        "new"
+       ],
+       [
+        {
+         "option": "key"
+        }
+       ]
+      ],
+      "environment": {
+       "TOKEN": [
+        "Bearer ",
+        {
+         "secret": "need_69e5d8a01fe099aa"
+        }
+       ]
+      },
+      "forwardEnvironment": []
+     }
+    ],
+    "secrets": [
+     {
+      "id": "need_69e5d8a01fe099aa",
+      "componentId": "mcp:a",
+      "label": "TOKEN",
+      "targets": [
+       {
+        "file": "opencode.json",
+        "pointer": "/mcp/a/environment/TOKEN"
+       }
+      ]
+     }
+    ],
+    "options": {},
+    "defaults": {},
+    "diagnostics": [],
+    "id": "local:0a9fb332e2ec915fe937f79f3e2676ce",
+    "ownership": {
+     "authored": "/home/me/opencode.json",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "materialization": "copy",
+    "tree": [
+     {
+      "kind": "file",
+      "path": "opencode.json",
+      "mode": 420,
+      "bytes": 469,
+      "digest": "sha256:524cef1462e08e47770a7839efd8bc34688d4275ac41c6069342fc72fde891f2"
+     }
+    ],
+    "treeDigest": "sha256:ec541904e19e87087cbf7494227e79b49800a9f9bc71e6d627ec78dd1b478202"
+   },
+   "files": {
+    "opencode.json": "ewogICJtY3AiOiB7CiAgICAiYSI6IHsKICAgICAgImNvbW1hbmQiOiBbCiAgICAgICAgIm5ldyIsCiAgICAgICAgIiR7dXNlcl9jb25maWcua2V5fSIKICAgICAgXSwKICAgICAgImVudmlyb25tZW50IjogewogICAgICAgICJUT0tFTiI6ICJCZWFyZXIge3NlY3JldDpuZWVkXzY5ZTVkOGEwMWZlMDk5YWF9IgogICAgICB9LAogICAgICAidHlwZSI6ICJsb2NhbCIKICAgIH0sCiAgICAic2VydmVycyI6IHsKICAgICAgImEiOiB7CiAgICAgICAgImNvbW1hbmQiOiBbCiAgICAgICAgICAib2xkIgogICAgICAgIF0sCiAgICAgICAgInR5cGUiOiAibG9jYWwiCiAgICAgIH0sCiAgICAgICJiIjogewogICAgICAgICJ0cmFuc3BvcnQiOiAic3NlIiwKICAgICAgICAidHlwZSI6ICJyZW1vdGUiLAogICAgICAgICJ1cmwiOiAiaHR0cHM6Ly9iLmV4YW1wbGUvbWNwIgogICAgICB9CiAgICB9LAogICAgInRpbWVvdXQiOiAzCiAgfQp9Cg=="
+   }
+  },
+  "every field of an agent": {
+   "path": "/home/me/审查.md",
+   "agent": "LS0tCnRpdGxlOiDlrqHmn6UKbmFtZTogcmV2aWV3ZXIKZGVzY3JpcHRpb246IFJldmlld3M6IGV2ZXJ5dGhpbmcKdG9vbHM6IFJlYWQsIEJhc2goZ2l0IGxvZyAqLCAiYSliIiksIG1jcF9fbm90ZXNfX2ZpbmQKZGlzYWxsb3dlZC10b29sczogW1dyaXRlLCAiRWRpdChzcmMvKiopIl0KYWxsb3dlZC10b29sczogQnJva2VuKCwgR3JlcAptb2RlbDogYW50aHJvcGljL2NsYXVkZS1vcHVzCmVmZm9ydDogaGlnaAptZW1vcnk6IHByb2plY3QKbWF4VHVybnM6IDEyCmJhY2tncm91bmQ6IHRydWUKc2tpbGxzOgogIC0gb25lCiAgLSB0d28KYWdlbnQ6IG90aGVyCmFyZ3VtZW50LWhpbnQ6ICJbZmlsZV0iCmFyZ3VtZW50czogYSBiLGMKcGF0aHM6IHNyYy8qKiwgZG9jcy8qKgpjb250ZXh0OiBmb3JrCnVzZXItaW52b2NhYmxlOiBmYWxzZQpkaXNhYmxlLW1vZGVsLWludm9jYXRpb246IHRydWUKLS0tCkxvb2sgYXQgJHtDTEFVREVfUFJPSkVDVF9ESVJ9IHdpdGggJHt1c2VyX2NvbmZpZy5rZXl9LCBub3QgJHtIT01FfSBvciAke3VuY2xvc2VkLgo=",
+   "definition": {
+    "schema": "codepuppy.plugin-package.v2",
+    "provider": "claude-code",
+    "name": "plugin",
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/审查.md",
+     "entryName": "审查"
+    },
+    "entries": [
+     {
+      "kind": "agent",
+      "id": "agent:agents/审查.md",
+      "sourcePath": "agents/审查.md",
+      "sourceName": "审查",
+      "display": {
+       "displayName": "审查"
+      },
+      "instruction": [
+       "---\ntitle: 审查\nname: reviewer\ndescription: Reviews: everything\ntools: Read, Bash(git log *, \"a)b\"), mcp__notes__find\ndisallowed-tools: [Write, \"Edit(src/**)\"]\nallowed-tools: Broken(, Grep\nmodel: anthropic/claude-opus\neffort: high\nmemory: project\nmaxTurns: 12\nbackground: true\nskills:\n  - one\n  - two\nagent: other\nargument-hint: \"[file]\"\narguments: a b,c\npaths: src/**, docs/**\ncontext: fork\nuser-invocable: false\ndisable-model-invocation: true\n---\nLook at ",
+       {
+        "binding": "projectDir"
+       },
+       " with ",
+       {
+        "option": "key"
+       },
+       ", not ${HOME} or ${unclosed.\n"
+      ],
+      "invocation": {
+       "fork": true,
+       "userInvocable": false,
+       "implicitInvocation": false,
+       "allowedTools": [
+        {
+         "tool": "Grep"
+        }
+       ],
+       "deniedTools": [
+        {
+         "tool": "Write"
+        },
+        {
+         "tool": "Edit",
+         "pattern": "src/**"
+        }
+       ],
+       "availableTools": [
+        {
+         "tool": "Read"
+        },
+        {
+         "tool": "Bash",
+         "pattern": "git log *, \"a)b\""
+        },
+        {
+         "tool": "mcp__notes__find"
+        }
+       ],
+       "model": {
+        "providerID": "anthropic",
+        "modelID": "claude-opus"
+       },
+       "agent": "other",
+       "argumentHint": "[file]",
+       "arguments": [
+        "a",
+        "b",
+        "c"
+       ],
+       "argumentSyntax": "literal",
+       "paths": [
+        "src/**",
+        "docs/**"
+       ],
+       "preloadSkills": [
+        "one",
+        "two"
+       ],
+       "effort": "high",
+       "memory": "project",
+       "maxTurns": 12,
+       "background": true
+      }
+     }
+    ],
+    "secrets": [],
+    "options": {},
+    "defaults": {},
+    "diagnostics": [
+     {
+      "path": "agents/审查.md",
+      "field": "allowed-tools",
+      "code": "invalid-definition",
+      "message": "Tool rule has unbalanced syntax"
+     }
+    ],
+    "id": "local:b31ad3566f8f45826f3b3428a40d1191",
+    "ownership": {
+     "authored": "/home/me/审查.md",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "requires": {
+     "kernelRevision": 8
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "materialization": "copy",
+    "tree": [
+     {
+      "kind": "file",
+      "path": "agents/审查.md",
+      "mode": 420,
+      "bytes": 533,
+      "digest": "sha256:08f32a5d36fd51578f78f361893ee1bd4db6dd2886b1c4208b28f2efbc6349ce"
+     }
+    ],
+    "treeDigest": "sha256:d00157c47eb0d03e3ba0d9c0fc8c313daa718d2fb49972e785bc9348dbeb2bb1"
+   },
+   "files": {
+    "agents/审查.md": "LS0tCnRpdGxlOiDlrqHmn6UKbmFtZTogcmV2aWV3ZXIKZGVzY3JpcHRpb246IFJldmlld3M6IGV2ZXJ5dGhpbmcKdG9vbHM6IFJlYWQsIEJhc2goZ2l0IGxvZyAqLCAiYSliIiksIG1jcF9fbm90ZXNfX2ZpbmQKZGlzYWxsb3dlZC10b29sczogW1dyaXRlLCAiRWRpdChzcmMvKiopIl0KYWxsb3dlZC10b29sczogQnJva2VuKCwgR3JlcAptb2RlbDogYW50aHJvcGljL2NsYXVkZS1vcHVzCmVmZm9ydDogaGlnaAptZW1vcnk6IHByb2plY3QKbWF4VHVybnM6IDEyCmJhY2tncm91bmQ6IHRydWUKc2tpbGxzOgogIC0gb25lCiAgLSB0d28KYWdlbnQ6IG90aGVyCmFyZ3VtZW50LWhpbnQ6ICJbZmlsZV0iCmFyZ3VtZW50czogYSBiLGMKcGF0aHM6IHNyYy8qKiwgZG9jcy8qKgpjb250ZXh0OiBmb3JrCnVzZXItaW52b2NhYmxlOiBmYWxzZQpkaXNhYmxlLW1vZGVsLWludm9jYXRpb246IHRydWUKLS0tCkxvb2sgYXQgJHtDTEFVREVfUFJPSkVDVF9ESVJ9IHdpdGggJHt1c2VyX2NvbmZpZy5rZXl9LCBub3QgJHtIT01FfSBvciAke3VuY2xvc2VkLgo="
+   }
+  },
+  "skill that needs a connector": {
+   "path": "/home/me/skills/notes/SKILL.md",
+   "skill": {
+    "SKILL.md": "77u/LS0tCm5hbWU6IE5vdGVzIHNraWxsCmRlc2NyaXB0aW9uOiA+LQogIEZpbmRzCiAgbm90ZXMKbW9kZWw6IGluaGVyaXQKZGVwZW5kZW5jaWVzOgogIG1jcDogW25vdGVzLCBub3RlcywgdGFza3NdCi0tLQpSZWFkICR7Q0xBVURFX1NLSUxMX0RJUn0vbGlzdC50eHQK",
+    "list.txt": "YQo="
+   },
+   "definition": {
+    "schema": "codepuppy.plugin-package.v2",
+    "provider": "skill",
+    "name": "Notes-skill",
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/skills/notes/SKILL.md",
+     "entryName": "Notes skill"
+    },
+    "entries": [
+     {
+      "kind": "skill",
+      "id": "skill:SKILL.md",
+      "sourcePath": "SKILL.md",
+      "sourceName": "Notes skill",
+      "directory": "",
+      "instruction": [
+       "---\nname: Notes skill\ndescription: >-\n  Finds\n  notes\nmodel: inherit\ndependencies:\n  mcp: [notes, notes, tasks]\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "fork": false,
+       "userInvocable": true,
+       "implicitInvocation": true,
+       "allowedTools": [],
+       "deniedTools": [],
+       "arguments": [],
+       "argumentSyntax": "claude",
+       "paths": [],
+       "preloadSkills": []
+      },
+      "display": {
+       "shortDescription": "Finds notes"
+      },
+      "dependencies": [],
+      "mcpDependencies": [
+       "notes",
+       "tasks"
+      ]
+     }
+    ],
+    "secrets": [],
+    "options": {},
+    "defaults": {},
+    "diagnostics": [],
+    "id": "local:cbb95466d49f15f956abdffd48ce2189",
+    "ownership": {
+     "authored": "/home/me/skills/notes/SKILL.md",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "materialization": "copy",
+    "tree": [
+     {
+      "kind": "file",
+      "path": "SKILL.md",
+      "mode": 420,
+      "bytes": 153,
+      "digest": "sha256:3f6ff48ae2f41f6d56ea0814771645798daa818bbc18c3f6e01c1d7b5452e837"
+     },
+     {
+      "kind": "file",
+      "path": "list.txt",
+      "mode": 420,
+      "bytes": 2,
+      "digest": "sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7"
+     }
+    ],
+    "treeDigest": "sha256:b01b14156f8856a6b5194e855683d239b84c48266738af166e08518cb15092e6"
+   },
+   "files": {
+    "SKILL.md": "77u/LS0tCm5hbWU6IE5vdGVzIHNraWxsCmRlc2NyaXB0aW9uOiA+LQogIEZpbmRzCiAgbm90ZXMKbW9kZWw6IGluaGVyaXQKZGVwZW5kZW5jaWVzOgogIG1jcDogW25vdGVzLCBub3RlcywgdGFza3NdCi0tLQpSZWFkICR7Q0xBVURFX1NLSUxMX0RJUn0vbGlzdC50eHQK",
+    "list.txt": "YQo="
+   }
+  }
+ },
+ "frontmatter": [
+  [
+   "# no frontmatter",
+   {}
+  ],
+  [
+   "---- a rule",
+   {}
+  ],
+  [
+   "---\n---\nbody",
+   {}
+  ],
+  [
+   "---\nname: a\ndescription: Use when: the user asks, e.g. \"x\" # y\n---\n",
+   {
+    "name": "a",
+    "description": "Use when: the user asks, e.g. \"x\" # y"
+   }
+  ],
+  [
+   "---\r\nname: review\r\ndescription: one\r\n  two\r\n---\r\nbody",
+   {
+    "name": "review",
+    "description": "one two"
+   }
+  ],
+  [
+   "---\n# comment\nname: 'it''s'\ntitle: \"a\\n\\u00e9\\\"\" # c\nempty:\nn: 12\nf: 1.5\nb: true\nz: ~\nv: 1.2.3\nd: '7'\n---\n",
+   {
+    "name": "it's",
+    "title": "a\né\"",
+    "empty": null,
+    "n": 12,
+    "f": 1.5,
+    "b": true,
+    "z": null,
+    "v": "1.2.3",
+    "d": "7"
+   }
+  ],
+  [
+   "---\ntools: Read, Grep, Bash(git *)\nallowed-tools: [Read, \"Bash(a, b)\", 'c']\npaths:\n  - a/**\n  - \"b\"\nskills:\n- x\n- y\n---\n",
+   {
+    "tools": "Read, Grep, Bash(git *)",
+    "allowed-tools": [
+     "Read",
+     "Bash(a, b)",
+     "c"
+    ],
+    "paths": [
+     "a/**",
+     "b"
+    ],
+    "skills": [
+     "x",
+     "y"
+    ]
+   }
+  ],
+  [
+   "---\ndescription: >\n  one\n  two\n\n  three\n    four\n  five\nliteral: |-\n  a\n    b\n\n  c\nkeep: |+\n  a\n\nend: x\n---\n",
+   {
+    "description": "one two\nthree\n  four\nfive\n",
+    "literal": "a\n  b\n\nc",
+    "keep": "a\n\n",
+    "end": "x"
+   }
+  ],
+  [
+   "---\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: ./a.sh\nmetadata: { author: me, tags: [a, b], n: 1 }\n---\n",
+   {
+    "hooks": {
+     "PreToolUse": [
+      {
+       "matcher": "Bash",
+       "hooks": [
+        {
+         "type": "command",
+         "command": "./a.sh"
+        }
+       ]
+      }
+     ]
+    },
+    "metadata": {
+     "author": "me",
+     "tags": [
+      "a",
+      "b"
+     ],
+     "n": 1
+    }
+   }
+  ],
+  [
+   "---\ndescription:\n  on the next line\n  and the next\nurl: https://a.example/x\nlist:\n  - [a, b]\n  - key: v\n    other: [\n      c,\n      d\n    ]\n---\n",
+   {
+    "description": "on the next line and the next",
+    "url": "https://a.example/x",
+    "list": [
+     [
+      "a",
+      "b"
+     ],
+     {
+      "key": "v",
+      "other": [
+       "c",
+       "d"
+      ]
+     }
+    ]
+   }
+  ],
+  [
+   "---\nname: x\nbody",
+   null
+  ],
+  [
+   "---\nname: a\nname: b\n---\n",
+   null
+  ],
+  [
+   "---\nname: [a, b\n---\n",
+   null
+  ],
+  [
+   "---\njust text\n---\n",
+   null
+  ]
+ ]
+}

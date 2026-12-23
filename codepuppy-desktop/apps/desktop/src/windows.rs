@@ -12,7 +12,7 @@ use codepuppy_contracts::entities::{
     SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::models::{ModelKey, ReasoningVariantId};
-use codepuppy_contracts::primitives::{LeaseOwner, ResourceLease};
+use codepuppy_contracts::primitives::{LeaseOwner, Redacted, ResourceLease};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
 use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
@@ -118,6 +118,10 @@ pub struct WorkspaceWindow {
 pub struct CustomizationWindow {
     pub channel: CustomizationChannel,
     pub selected: Option<ItemRef>,
+    /// What the window typed for the options of the selected entry and has not saved, by option.
+    pub option_drafts: BTreeMap<String, Redacted<String>>,
+    /// The path of a file to import the window typed.
+    pub import_input: String,
     /// What the window's last connector test or install ended in, as the page says it.
     pub notice: Option<String>,
 }
@@ -193,6 +197,11 @@ pub(crate) enum Opening {
     Link(DeepLinkRoute),
 }
 
+/// What is shown of `typed` in a field for a key: a dot for each character.
+pub(crate) fn dots(typed: &str) -> String {
+    "•".repeat(typed.chars().count())
+}
+
 /// A single-line text field of a page whose text is the window's own draft.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageTextField {
@@ -205,6 +214,14 @@ pub(crate) enum PageTextField {
     /// The field at this index of the question the conversation page shows. Its text is kept with the
     /// question, for every window that shows it.
     Elicitation(usize),
+    /// The path of a file to import into the extensions.
+    Import,
+    /// The option at this index of the entry the Customization Center shows; `secret` for one whose value
+    /// is never shown.
+    Option {
+        field: usize,
+        secret: bool,
+    },
 }
 
 impl PageTextField {
@@ -217,7 +234,14 @@ impl PageTextField {
             Self::AutomationPrompt => feature_automation::INSTRUCTIONS_INPUT_KEY,
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
+            Self::Import => feature_customization::IMPORT_INPUT_KEY,
+            Self::Option { field, .. } => feature_customization::option_input(field),
         }
+    }
+
+    /// Whether what is typed into the field is shown as dots and never kept beside it.
+    pub(crate) const fn is_secret(self) -> bool {
+        matches!(self, Self::CustomProvider(CustomProviderField::ApiKey) | Self::Option { secret: true, .. })
     }
 }
 
@@ -349,7 +373,9 @@ impl WindowState {
                 .then_some((PageTextField::Attachment, self.attachment_input.as_str())),
             Surface::Automations => (key == feature_automation::INSTRUCTIONS_INPUT_KEY)
                 .then_some((PageTextField::AutomationPrompt, self.automation_prompt_input.as_str())),
-            Surface::Customization | Surface::Settings | Surface::Account => None,
+            Surface::Customization => (key == feature_customization::IMPORT_INPUT_KEY)
+                .then_some((PageTextField::Import, self.customization.import_input.as_str())),
+            Surface::Settings | Surface::Account => None,
         }
     }
 
@@ -369,8 +395,9 @@ impl WindowState {
                     *query = text;
                 }
             }
-            // The question itself keeps it.
-            PageTextField::Elicitation(_) => {}
+            PageTextField::Import => self.customization.import_input = text,
+            // The question itself keeps it, and the option at an index is the host's to know.
+            PageTextField::Elicitation(_) | PageTextField::Option { .. } => {}
         }
     }
 

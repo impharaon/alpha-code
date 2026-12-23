@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{EngineGeneration, HostCodeAttemptId};
+use codepuppy_contracts::primitives::Redacted;
 
 use super::*;
 use crate::test_support::{Counting, Root, root};
@@ -379,6 +380,96 @@ fn a_commit_that_fails_midway_rolls_back_every_row_and_stays_prepared() {
     let db = reopen(&layout, &hardening);
     assert_eq!(db.recover_incomplete_transactions(AT).unwrap().aborted, vec![tx]);
     assert!(db.installed_packages().unwrap().is_empty());
+}
+
+fn config(options: &[(&str, &str)], secrets: &[(&str, &str)]) -> PackageConfig {
+    let owned = |(name, value): &(&str, &str)| ((*name).to_owned(), (*value).to_owned());
+    PackageConfig {
+        options: options.iter().map(owned).collect(),
+        secrets: secrets.iter().map(owned).map(|(id, value)| (id, Redacted::new(value))).collect(),
+    }
+}
+
+/// The rows of a table of two texts.
+type Rows = Vec<(String, String)>;
+
+/// What the ledger holds of the one package's options and credentials, with the text of each credential.
+fn saved(db: &PackagesDb) -> (Rows, Rows) {
+    db.with_connection(|connection| {
+        let rows = |sql: &str| -> Vec<(String, String)> {
+            let mut statement = connection.prepare(sql).unwrap();
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let secrets = rows("SELECT secret_id, credential_path FROM package_secrets ORDER BY secret_id");
+        let read = |(id, path)| (id, std::fs::read_to_string::<String>(path).unwrap());
+        (rows("SELECT key, value_json FROM package_options ORDER BY key"), secrets.into_iter().map(read).collect())
+    })
+}
+
+/// The credential files below the store, whether a row names them or not.
+fn credential_files(layout: &ResolvedDataLayout) -> usize {
+    let below = |dir: &Path| entries(dir).unwrap();
+    let packages = below(layout.path(LayoutKey::PackageSecrets));
+    packages.iter().flat_map(|package| below(package)).flat_map(|tx| below(&tx)).count()
+}
+
+#[test]
+fn a_saved_configuration_replaces_what_it_names_and_leaves_no_old_credential_behind() {
+    let (_root, layout, hardening, db) = open("db-config");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let restricted = hardening.restricted();
+    let first = config(&[("region", r#""eu""#), ("limit", "3")], &[("need_a", "one"), ("need.b/c", "two")]);
+    let committed = db.save_package_config(&alpha, &first, AT).unwrap();
+    assert!(committed.after_commit().runtime_snapshot, "the engine reads the options from the snapshot");
+    db.finish(committed, AT).unwrap();
+    assert_eq!(hardening.restricted() - restricted, 2, "a credential is its owner's to read");
+    let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    let options = vec![pair("limit", "3"), pair("region", r#""eu""#)];
+    assert_eq!(saved(&db), (options, vec![pair("need.b/c", "two"), pair("need_a", "one")]));
+
+    // Only what is named changes; the credential that was replaced is gone once that is published.
+    let committed = db.save_package_config(&alpha, &config(&[("limit", "4")], &[("need_a", "new")]), AT).unwrap();
+    assert_eq!(credential_files(&layout), 3, "until then it is there");
+    db.finish(committed, AT).unwrap();
+    let options = vec![pair("limit", "4"), pair("region", r#""eu""#)];
+    assert_eq!(saved(&db), (options, vec![pair("need.b/c", "two"), pair("need_a", "new")]));
+
+    let committed = db.uninstall_package_tx(&alpha, AT).unwrap();
+    db.finish(committed, AT).unwrap();
+    assert_eq!((credential_files(&layout), saved(&db)), (0, (Vec::new(), Vec::new())));
+}
+
+#[test]
+fn a_configuration_that_was_not_saved_changes_nothing_and_leaves_no_credential() {
+    let (_root, layout, hardening, db) = open("db-config-refused");
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let entered = config(&[("limit", "3")], &[("need_a", "one")]);
+    assert_eq!(db.save_package_config(&alpha, &entered, AT), Err(PackagesDbError::NotInstalled));
+    assert_eq!(credential_files(&layout), 0);
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let unreadable = config(&[("limit", "{")], &[("need_a", "one")]);
+    assert_eq!(db.save_package_config(&alpha, &unreadable, AT), Err(PackagesDbError::InvalidInput));
+    db.finish(db.save_package_config(&alpha, &entered, AT).unwrap(), AT).unwrap();
+
+    // The process dies with a credential written and nothing committed.
+    let prepared = db.begin(TxOp::SaveConfig, AT).unwrap();
+    let folder = layout.path(LayoutKey::PackageSecrets).join(snapshot::package_key("global", "", "pkg.alpha"));
+    let staged = folder.join(prepared.tx_id().as_str());
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(staged.join("need_a"), b"two").unwrap();
+    let dirs = serde_json::to_string(&[&staged, &folder]).unwrap();
+    db.with_connection(|connection| {
+        let named = "UPDATE tx_log SET prepared_secret_dirs_json = ?2 WHERE tx_id = ?1";
+        connection.execute(named, params![prepared.tx_id().as_str(), dirs]).unwrap()
+    });
+    drop(db);
+    let db = reopen(&layout, &hardening);
+    assert_eq!(db.recover_incomplete_transactions(AT).unwrap().aborted, vec![prepared.tx_id().clone()]);
+    assert!(!staged.exists());
+    let pair = |name: &str, value: &str| vec![(name.to_owned(), value.to_owned())];
+    assert_eq!(saved(&db), (pair("limit", "3"), pair("need_a", "one")), "what was saved before is still there");
 }
 
 #[test]

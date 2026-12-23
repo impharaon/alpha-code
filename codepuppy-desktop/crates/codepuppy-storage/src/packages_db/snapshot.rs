@@ -51,7 +51,7 @@ fn short_hex(text: &str) -> String {
 }
 
 /// The published `packageKey(scope, scopeKey, packageId)`.
-fn package_key(scope: &str, scope_key: &str, package_id: &str) -> String {
+pub(super) fn package_key(scope: &str, scope_key: &str, package_id: &str) -> String {
     short_hex(&format!("{scope}\n{scope_key}\n{package_id}"))
 }
 

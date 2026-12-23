@@ -5,7 +5,10 @@
 //! the token, for the server's name and address. This side starts an attempt, shows its page and asks
 //! how it ended (`packages/ui-mac/src/renderer/services/engine-mcp-signin.ts` does the same).
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::entities::CanonicalDirectory;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::EngineConnectionHandle;
@@ -32,6 +35,42 @@ pub struct EngineConnector {
     folder: Option<String>,
     /// What a sign-in with its service is started on.
     integration: Option<String>,
+}
+
+/// How long the parts of a connection with a connector may take; the engine's own limits where nothing is said.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ConnectorTimeouts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<u64>,
+}
+
+impl ConnectorTimeouts {
+    fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A connector that is a process on the engine's computer, ready to be started (`Mcp.LocalConfig` of
+/// `packages/schema/src/mcp.ts`).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct LocalConnector {
+    pub command: Vec<String>,
+    #[serde(rename = "cwd", skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    pub environment: BTreeMap<String, String>,
+    #[serde(rename = "timeout", skip_serializing_if = "ConnectorTimeouts::is_unset")]
+    pub timeouts: ConnectorTimeouts,
+}
+
+impl std::fmt::Debug for LocalConnector {
+    /// Not what it is started with: a credential may be in any of it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalConnector").field("arguments", &self.command.len()).finish_non_exhaustive()
+    }
 }
 
 /// A sign-in the user has not finished yet. It lives in the folder that started it.
@@ -148,6 +187,43 @@ impl EngineConnectionHandle {
         let config = json!({ "config": { "type": "remote", "url": url } });
         let request = EngineRequest::put(&["api", "experimental", "mcp", name], &config);
         self.done(&at(request, folder.as_deref()))
+    }
+
+    /// Has the engine reach the remote `connector` at `url` from now on.
+    pub fn point_connector(&self, connector: &EngineConnector, url: &str) -> Result<(), EngineReadError> {
+        let config = json!({ "config": { "type": "remote", "url": url } });
+        let path = ["api", "experimental", "mcp", &connector.name];
+        self.done(&at(EngineRequest::put(&path, &config), connector.folder.as_deref()))
+    }
+
+    /// The folders the engine has open, as this host names them. One it cannot name is none of its own.
+    pub fn folders(&self) -> Result<Vec<CanonicalDirectory>, EngineReadError> {
+        let listed = read(self, &EngineRequest::get(&["api", "debug", "location"]))?;
+        let listed = listed.as_array().ok_or(EngineReadError::Malformed)?.iter();
+        Ok(listed.filter_map(|location| self.directories().to_host(text(location, "directory")?).ok()).collect())
+    }
+
+    /// Has the engine run `connector` under `name` in `directory` as it runs: it starts it as it does those
+    /// of its own settings. The same one again changes nothing, another one takes its place. It lasts until
+    /// the engine closes that folder.
+    pub fn add_local_connector(
+        &self,
+        name: &str,
+        connector: &LocalConnector,
+        directory: &CanonicalDirectory,
+    ) -> Result<(), EngineReadError> {
+        let folder = self.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
+        let mut config = serde_json::to_value(connector).map_err(|_| EngineReadError::Malformed)?;
+        config["type"] = json!("local");
+        config["disabled"] = json!(false);
+        let path = ["api", "experimental", "mcp", name];
+        self.done(&at(EngineRequest::put(&path, &json!({ "config": config })), Some(&folder)))
+    }
+
+    /// Has the engine forget `connector`, with what it was added with.
+    pub fn remove_connector(&self, connector: &EngineConnector) -> Result<(), EngineReadError> {
+        let path = ["api", "experimental", "mcp", &connector.name];
+        self.done(&at(EngineRequest::delete(&path), connector.folder.as_deref()))
     }
 
     /// Has the engine connect `connector` now. How that ends is in its state afterwards.

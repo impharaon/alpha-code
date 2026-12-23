@@ -10,7 +10,7 @@
 //! platform) is written before the process exists. The connection that comes back is every engine port
 //! at once.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -316,6 +316,8 @@ struct KnownEngine {
     /// What it writes under now; `None` where this system has no fence.
     fence: Mutex<Option<WriteFence>>,
     sessions: Mutex<EngineSessions>,
+    /// The folders it has opened that nobody was told of yet, by its own names for them.
+    opened: Mutex<VecDeque<String>>,
     /// The platform's endpoint it was started for.
     endpoint: Option<EndpointUrl>,
     /// The keys of providers it was started with, as [`told_apart`]. They are part of what it loaded then.
@@ -624,7 +626,8 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         | SidecarInbound::UnattendedAck(_)
         | SidecarInbound::CredentialsUnavailable
         | SidecarInbound::CredentialsPublished(_)
-        | SidecarInbound::FenceRevised(_) => return None,
+        | SidecarInbound::FenceRevised(_)
+        | SidecarInbound::FolderReady(_) => return None,
     })
 }
 
@@ -679,8 +682,12 @@ impl SidecarHost for EngineDesk {
         let engine = lock(&self.engines).get(&generation).cloned();
         let credentials = Arc::clone(&self.credentials);
         let Some(reply) = reply else {
-            if let (SidecarInbound::CredentialsUnavailable, Some(engine)) = (message, engine) {
-                engine.recover(&credentials);
+            match (message, engine) {
+                (SidecarInbound::CredentialsUnavailable, Some(engine)) => engine.recover(&credentials),
+                (SidecarInbound::FolderReady(ready), Some(engine)) => {
+                    lock(&engine.opened).push_back(ready.directory);
+                }
+                _ => {}
             }
             return;
         };
@@ -1248,6 +1255,7 @@ impl ManagedEngineActivator {
             tool_policy: Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
             fence: Mutex::new(writes),
             sessions: Mutex::new(sessions),
+            opened: Mutex::default(),
             endpoint: given.platform.clone(),
             provider_keys,
             handed: Mutex::new(Handed { last: given, revision: 0, receipt: None }),
@@ -1326,6 +1334,12 @@ struct LiveConnection {
 
 impl EngineLivePort for LiveConnection {
     fn next_notification(&self) -> Option<EngineLiveNotification> {
+        while let Some(opened) = lock(&self.known.opened).pop_front() {
+            // One this host has no name for is none of its folders.
+            if let Ok(directory) = self.connection.directories().to_host(&opened) {
+                return Some(EngineLiveNotification::FolderReady { directory });
+            }
+        }
         self.events.as_ref()?.recv_timeout(Duration::ZERO)
     }
 

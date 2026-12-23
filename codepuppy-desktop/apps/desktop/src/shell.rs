@@ -27,7 +27,6 @@ use codepuppy_ui::{
     ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NavTab, Node, RenderContext,
     UiIntent, app_frame, name_menus, press_scope, render_node, render_node_selecting,
 };
-use feature_models::CustomProviderField;
 use feature_settings::SettingsTextField;
 
 use crate::application::background::TICK_EVERY;
@@ -231,10 +230,9 @@ impl TextEditing {
         self.steps.pop()
     }
 
-    /// Remembers the text as it is. An API key is not kept: one that was erased is gone.
+    /// Remembers the text as it is. A key is not kept: one that was erased is gone.
     fn remember(&mut self) {
-        let api_key = PageTextField::CustomProvider(CustomProviderField::ApiKey);
-        if self.field.as_ref().is_some_and(|(_, field)| *field == EditedField::Page(api_key)) {
+        if matches!(self.field, Some((_, EditedField::Page(field))) if field.is_secret()) {
             return;
         }
         self.steps.push(self.text.clone());

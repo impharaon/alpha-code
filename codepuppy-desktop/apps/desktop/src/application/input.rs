@@ -5,17 +5,13 @@ use std::path::PathBuf;
 
 use codepuppy_platform::directory_identity;
 use codepuppy_ui::EditChord;
-use feature_models::CustomProviderField;
 
 use self::background::HostApply;
 use super::*;
 use crate::shell::{DropInbox, DroppedPaths, EditOrigin, EditedField, TextEditing};
 use codepuppy_session::ElicitationEdit;
 
-use crate::windows::PageTextField;
-
-/// Shown for each character composed into an API key.
-const KEY_DOT: &str = "•";
+use crate::windows::{PageTextField, dots};
 
 /// Text arriving in a single-line field: it takes no line breaks.
 fn single_line(typed: &str) -> String {
@@ -226,7 +222,7 @@ impl DesktopHost {
     /// The page text field `focused` names in `window`, with its current text.
     fn focused_page_text(&self, window: WindowId, focused: Option<&str>) -> Option<(PageTextField, String)> {
         let core = self.core.borrow();
-        if let Some(asked) = core.elicitation_text(window, focused?) {
+        if let Some(asked) = core.elicitation_text(window, focused?).or_else(|| core.option_text(window, focused?)) {
             return Some(asked);
         }
         let (field, text) = core.windows.get(&window)?.page_text(focused?)?;
@@ -238,6 +234,8 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         if let PageTextField::Elicitation(asked) = field {
             core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
+        } else if let PageTextField::Option { field, .. } = field {
+            core.type_option(window, field, text);
         } else if let Some(state) = core.windows.get_mut(&window) {
             state.set_page_text(field, text);
         }
@@ -245,19 +243,15 @@ impl DesktopHost {
     }
 
     /// Keeps the composition the input method has open in the page text field or picker search keyed
-    /// `field`, for that field to show; a committed or abandoned one is gone. `false` for an event that
-    /// says nothing about a composition.
-    fn compose_in_page(&self, window: WindowId, field: &'static str, event: &Ime) -> bool {
+    /// `field`, for that field to show, as dots when it is `secret`; a committed or abandoned one is gone.
+    /// `false` for an event that says nothing about a composition.
+    fn compose_in_page(&self, window: WindowId, field: &'static str, secret: bool, event: &Ime) -> bool {
         let composition = match event {
             Ime::Preedit(text, ..) => text.as_str(),
             Ime::Commit(_) | Ime::Disabled => "",
             _ => return false,
         };
-        let shown = if field == CustomProviderField::ApiKey.key() {
-            KEY_DOT.repeat(composition.chars().count())
-        } else {
-            composition.to_owned()
-        };
+        let shown = if secret { dots(composition) } else { composition.to_owned() };
         let mut core = self.core.borrow_mut();
         if let Some(state) = core.windows.get_mut(&window) {
             state.page_composing = (!shown.is_empty()).then_some((field, shown));
@@ -325,14 +319,14 @@ impl DesktopHost {
             return true;
         }
         if self.search_focused(window, focused) {
-            let taken = self.compose_in_page(window, feature_models::SEARCH_KEY, event);
+            let taken = self.compose_in_page(window, feature_models::SEARCH_KEY, false, event);
             if let Ime::Commit(text) = event {
                 self.edit_search(window, SearchEdit::Append(text.clone()));
             }
             return taken;
         }
         if let Some((field, current)) = self.focused_page_text(window, focused) {
-            let taken = self.compose_in_page(window, field.key(), event);
+            let taken = self.compose_in_page(window, field.key(), field.is_secret(), event);
             if let Ime::Commit(text) = event {
                 self.edit_page_text(window, field, current + &single_line(text));
             }
@@ -474,7 +468,7 @@ pub(super) mod tests {
     use codepuppy_ui::host::{A11yRole, Mods, Runtime};
     use feature_automation::INSTRUCTIONS_INPUT_KEY;
     use feature_conversation::{ATTACHMENT_INPUT, CHAT_SEARCH, COMPOSER, elicitation_input};
-    use feature_models::CustomProviderForm;
+    use feature_models::{CustomProviderField, CustomProviderForm};
     use feature_workspace::FOLDER_INPUT_KEY;
 
     use super::*;

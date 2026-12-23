@@ -427,6 +427,48 @@ fn waiting_approvals_are_read_with_the_sessions_directory() {
     assert_eq!(handle.fetch_pending_approvals(&session("ses_3")), Err(EngineReadError::SessionNotFound));
 }
 
+/// `Mcp.LocalConfig` of `packages/schema/src/mcp.ts`, put as `experimental.mcp.add` takes it.
+#[test]
+fn a_connector_that_is_a_process_is_added_to_one_folder_and_forgotten_there_with_what_it_was_given() {
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "GET /api/debug/location" => Reply::Json(200, json!([{ "directory": "/a b" }, { "directory": "relative" }])),
+        "GET /api/mcp?location%5Bdirectory%5D=%2Fa%20b" => {
+            let server = json!({ "name": "notes", "status": { "status": "connected" } });
+            Reply::Json(200, json!({ "data": [server] }))
+        }
+        line if line.starts_with("GET") => error(404, "NotFound"),
+        _ => Reply::Json(204, Value::Null),
+    });
+    let connections = EngineConnections::new();
+    let engine = connections.open(external(&server, 1)).unwrap();
+    let folder = CanonicalDirectory::new("/a b").unwrap();
+    assert_eq!(engine.folders(), Ok(vec![folder.clone()]), "one that cannot be named is none of ours");
+
+    let mut notes = LocalConnector {
+        command: vec!["npx".into(), "notes".into()],
+        folder: None,
+        environment: [("NOTES_TOKEN".to_owned(), "FAKE-key".to_owned())].into(),
+        timeouts: ConnectorTimeouts::default(),
+    };
+    engine.add_local_connector("notes", &notes, &folder).unwrap();
+    notes.folder = Some("/packages/one".into());
+    notes.timeouts.startup = Some(300_000);
+    engine.add_local_connector("notes", &notes, &folder).unwrap();
+    assert!(!format!("{notes:?}").contains("FAKE-"));
+    engine.remove_connector(&engine.connector("notes", Some(&folder)).unwrap().unwrap()).unwrap();
+
+    let config = json!({ "type": "local", "command": ["npx", "notes"], "environment": { "NOTES_TOKEN": "FAKE-key" }, "disabled": false });
+    let mut whole = config.clone();
+    whole["cwd"] = json!("/packages/one");
+    whole["timeout"] = json!({ "startup": 300_000 });
+    let requests = server.requests();
+    let asked = |method: &str| requests.iter().filter(|request| request.method == method).cloned().collect::<Vec<_>>();
+    let path = "/api/experimental/mcp/notes?location%5Bdirectory%5D=%2Fa%20b";
+    let puts: Vec<_> = asked("PUT").iter().map(|request| (request.line(), request.json())).collect();
+    assert_eq!(puts, [config, whole].map(|config| (format!("PUT {path}"), json!({ "config": config }))));
+    assert_eq!(asked("DELETE").iter().map(|request| request.line()).collect::<Vec<_>>(), [format!("DELETE {path}")]);
+}
+
 /// Answers and paths as `packages/protocol/src/groups/{mcp,integration,debug}.ts` declare them.
 #[test]
 fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {

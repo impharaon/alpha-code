@@ -44,6 +44,8 @@ pub(super) struct EngineNews {
     questions_over: BTreeSet<ElicitationRequestId>,
     models_wanted: bool,
     models_reading: bool,
+    /// The folders it has opened that its connectors are not in yet.
+    pub(super) folders_opened: BTreeSet<CanonicalDirectory>,
     /// What the desk has not heard yet, in the order the engine said it.
     approvals: VecDeque<ApprovalNews>,
     /// Requests this engine no longer waits for; a read that began before may still list them.
@@ -92,6 +94,7 @@ impl EngineNews {
         self.questions_wanted.clear();
         self.questions.clear();
         self.questions_over.clear();
+        self.folders_opened.clear();
     }
 }
 
@@ -141,6 +144,9 @@ impl HostCore {
             EngineLiveNotification::ElicitationSettled { id, .. } => self.question_over(id),
             EngineLiveNotification::ElicitationsRequired { directory } => {
                 self.server.news.questions_wanted.insert(directory);
+            }
+            EngineLiveNotification::FolderReady { directory } => {
+                self.server.news.folders_opened.insert(directory);
             }
             // Its page looks again with the next poll that shows it.
             EngineLiveNotification::FolderChanged { event, directory, file } => {

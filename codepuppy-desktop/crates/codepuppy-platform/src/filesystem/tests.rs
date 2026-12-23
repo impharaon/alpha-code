@@ -294,6 +294,45 @@ fn a_pinned_file_is_delivered_whole_or_not_at_all() {
     assert_eq!(read("docs/gone.md", 5), Err(PreviewReadError::NotFound));
 }
 
+#[test]
+fn a_file_the_user_names_is_read_where_its_links_lead_and_never_cut() {
+    let (scratch, elsewhere) = (Scratch::new("named"), Scratch::new("named-elsewhere"));
+    put(&elsewhere, "agents/reviewer.md", "12345");
+    let real = elsewhere.path().join("agents/reviewer.md");
+    assert_eq!(read_named_file(&real, 5), Ok((real.clone(), b"12345".to_vec())));
+    assert_eq!(read_named_file(&real, 4), Err(PreviewReadError::TooLarge));
+    assert_eq!(read_named_file(elsewhere.path(), 5), Err(PreviewReadError::NotAFile));
+    assert_eq!(read_named_file(&scratch.path().join("gone"), 5), Err(PreviewReadError::NotFound));
+    #[cfg(unix)]
+    {
+        let link = scratch.path().join("reviewer.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(read_named_file(&link, 5), Ok((real, b"12345".to_vec())));
+    }
+}
+
+#[test]
+fn a_folder_is_read_whole_or_not_at_all() {
+    let scratch = Scratch::new("folder");
+    let files = [("SKILL.md", "# a"), ("scripts/lib/run.sh", "run"), ("scripts/.env", "")];
+    for (path, content) in files {
+        put(&scratch, path, content);
+    }
+    put(&scratch, ".git/HEAD", "ref");
+    let expected = files.map(|(path, content)| (path.to_owned(), content.as_bytes().to_vec()));
+    // Three files, two folders, six bytes.
+    assert_eq!(read_folder(scratch.path(), 5, 6), Ok(BTreeMap::from(expected)));
+    assert_eq!(read_folder(scratch.path(), 4, 6), Err(PreviewReadError::TooLarge));
+    assert_eq!(read_folder(scratch.path(), 5, 5), Err(PreviewReadError::TooLarge));
+    assert_eq!(read_folder(&scratch.path().join("gone"), 5, 6), Err(PreviewReadError::NotFound));
+    #[cfg(unix)]
+    {
+        // A file from outside the folder is not the folder's to give.
+        std::os::unix::fs::symlink("/etc/hosts", scratch.path().join("hosts")).unwrap();
+        assert_eq!(read_folder(scratch.path(), 9, 1 << 20), Err(PreviewReadError::NotContained));
+    }
+}
+
 /// A repository with one commit of `files`, made by the git under test.
 fn repository(tag: &str, files: &[(&str, &str)]) -> (Scratch, WorkspaceGit) {
     let scratch = Scratch::new(tag);

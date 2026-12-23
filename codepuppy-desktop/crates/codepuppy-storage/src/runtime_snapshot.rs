@@ -8,6 +8,7 @@
 //! defaults) are carried verbatim: this crate does not reinterpret the package grammar.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Serialize, Serializer};
@@ -141,6 +142,15 @@ pub struct RuntimePackage {
     /// Secret need id → `{file:<credential path>}` reference.
     pub secret_refs: BTreeMap<String, String>,
     pub grants: Vec<String>,
+}
+
+impl RuntimePackage {
+    /// Where the package keeps its own data, which outlives its versions (`pluginDataDirectory` of
+    /// `packages/ui-mac/src/shared/installed-plugin-settings.ts`).
+    pub fn data_folder(&self) -> PathBuf {
+        let of_package = Sha256Digest::hash_bytes(self.package_id.as_bytes()).to_hex();
+        Path::new(&self.plugin_data).join("opencode").join("plugin-data").join(of_package)
+    }
 }
 
 fn prefixed_digest<S: Serializer>(digest: &Sha256Digest, serializer: S) -> Result<S::Ok, S::Error> {

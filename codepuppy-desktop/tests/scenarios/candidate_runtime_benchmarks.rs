@@ -208,7 +208,7 @@ fn resources() -> Value {
 
 /// The computer of `order`: the same data root, folder and key store in every process.
 fn machine(order: &Order, clock: &Arc<RunningClock>) -> Machine {
-    let at = |name: &str| TempRoot { path: order.folder.join(name), channel: BuildChannel::Dev };
+    let at = |name: &str| TempRoot::borrowed(order.folder.join(name), BuildChannel::Dev);
     let world = World::over(at("data"), at("work"), CountingKeys::lasting());
     Machine::over(world, clock.clone(), order.starts)
 }

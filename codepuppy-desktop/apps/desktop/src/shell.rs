@@ -431,8 +431,96 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::bootstrap::{desktop_host, run_at};
+
+    /// A data root of its own that is gone when the test ends.
+    struct Root(PathBuf);
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    /// The first window of an application of its own, and what it last asked the operating system for.
+    struct Live {
+        rt: Runtime<WindowShell>,
+        handle: AppHandle<WindowShell>,
+        reopened: Option<fn(&mut WindowShell, bool, &mut Tx) -> bool>,
+        _root: Root,
+    }
+
+    impl Live {
+        fn start(name: &str) -> Self {
+            let root = Root(std::env::temp_dir().join(format!("cp-shell-{name}-{}", std::process::id())));
+            let host = desktop_host(&run_at(Some(&root.0)).unwrap(), None).unwrap();
+            let app = host.open_window(Surface::Models).app("Code Puppy (test)");
+            let (handle, reopened) = (app.handle(), app.on_reopen);
+            let mut rt = app.headless_runtime(WINDOW_SIZE, Env::new(false, 2.0));
+            rt.frame(0.0);
+            Self { rt, handle, reopened, _root: root }
+        }
+
+        /// The user closes the window while it fills its display.
+        fn close_in_full_screen(&mut self) {
+            self.rt.state.full_screen.set(true);
+            let kept = host_target() == HostTarget::MacOs;
+            assert_eq!(self.rt.request_close() == CloseResponse::Defer, kept);
+            assert_eq!(self.asked(), None, "it leaves its full-screen space first");
+        }
+
+        /// The last thing the window asked for since this was asked.
+        fn asked(&self) -> Option<String> {
+            self.handle.shared.core.take_window().window.map(|asked| format!("{asked:?}"))
+        }
+    }
+
+    /// A window that is brought back while it still leaves full screen stays: the hide it was closed
+    /// with is off.
+    #[test]
+    fn a_window_reopened_while_it_leaves_full_screen_is_not_hidden_afterwards() {
+        const LINK: &str = "codepuppy://settings?section=memory";
+        let cases: [(&str, fn(&mut Live)); 4] = [
+            ("dock", |live| {
+                let Some(reopened) = live.reopened else { return };
+                live.rt.update(|shell, tx| assert!(!reopened(shell, true, tx), "Rune still brings it forward"));
+            }),
+            ("link", |live| live.rt.update(|shell, tx| window_link(shell, LINK, tx))),
+            ("launch", |live| {
+                let launch = LaunchArgs::new(Vec::new(), None);
+                live.rt.update(|shell, tx| window_launch(shell, launch, tx));
+            }),
+            ("menu", |live| live.rt.update(|shell, tx| window_menu(shell, Command::SurfaceSettings, tx))),
+        ];
+        let mut left_closed = Live::start("closed");
+        left_closed.close_in_full_screen();
+        let mut reopened: Vec<(&str, Live)> = Vec::new();
+        for (how, reopen) in cases {
+            let mut live = Live::start(how);
+            live.close_in_full_screen();
+            reopen(&mut live);
+            let asked = live.asked();
+            assert!(asked.as_deref().is_none_or(|asked| asked.starts_with("Open")), "{how}: {asked:?}");
+            reopened.push((how, live));
+        }
+
+        std::thread::sleep(LEAVES_FULL_SCREEN_WITHIN + Duration::from_millis(50));
+        let tick = |live: &mut Live| {
+            live.rt.update(|shell, tx| {
+                window_poll(shell, 0.0, tx);
+            });
+            live.asked()
+        };
+        let gone: Vec<_> = reopened.iter_mut().filter_map(|(how, live)| Some((*how, tick(live)?))).collect();
+        assert_eq!(gone, [], "a window that was brought back stays");
+        let hidden = (host_target() == HostTarget::MacOs).then(|| String::from("Hide"));
+        assert_eq!(tick(&mut left_closed), hidden, "one nobody brought back is hidden");
+    }
 
     /// #1753: the last window of macOS stays for the Dock, and only that one.
     #[test]

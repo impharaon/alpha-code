@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { captureFixture, captureStandardFixture, fixtureRoot } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
 import { canonicalJson, convertPluginTree, convertMcpServerDefinition, convertBundledPlugin, decodePluginPackageV2, pinContainerImages, pluginInstructionDefinition, entrySecretNeeds, requiredKernelRevision, sha256Hex } from "./index"
-import type { Json, PluginIdentity, Capture, PluginPackageV2 } from "./index"
+import type { CaptureError, CopiedPluginPackage, Json, PluginIdentity, Capture, PluginPackageV2, Source } from "./index"
 import { manifest } from "../test/fixture"
 import githubRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/github-registry-version.json"
 import pypiRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/pypi-registry-version.json"
@@ -12,6 +12,7 @@ import apithresholdRegistry from "../../ui-mac/test-fixtures/plugin-helper/regis
 import { parseMarkdown } from "./markdown"
 import { ConfigMarkdown } from "../../core/src/config/markdown"
 import parity from "../test/converter-v1-parity.json"
+import conversions from "../../../docs/verification/2026-12-23-t08-shared-package-parity/corpus/conversions.json"
 
 const identity: PluginIdentity = { id: "claude-code:fixture", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party", supportTier: "community" } }
 
@@ -354,4 +355,47 @@ test("Codex .agents/skills, declared command/agent paths and Codex http_headers 
   expect(headers.package.secrets.map(need => need.label)).toEqual(["Authorization"])
   expect(new TextDecoder().decode(headers.replacements.get(".mcp.json"))).not.toContain("sk-live-456")
   expect(new TextDecoder().decode(headers.privateCredentials.values().next().value)).toBe("sk-live-456")
+})
+
+// The corpus codepuppy-extensions (Rust) reads too (T08): this converter still makes the recorded packages, and what Rust is
+// handed says what the source said. captureStandardFixture supplies the pinned upstream files.
+type CorpusCapture = { sample: string; keep?: string[]; change?: Record<string, string> } | { source: Source; files: Record<string, string> }
+async function corpusCapture(from: CorpusCapture): Promise<Extract<Capture, { materialization: "copy" }>> {
+  if ("sample" in from) {
+    const sample = await captureStandardFixture(from.sample, from.change)
+    if (sample.materialization !== "copy") throw Error("Expected a copied sample")
+    return { ...sample, nodes: sample.nodes.filter(node => !from.keep || from.keep.includes(node.path)) }
+  }
+  const files = new Map(Object.entries(from.files).map(([path, text]) => [path, new TextEncoder().encode(text)]))
+  return { source: from.source, materialization: "copy", readFile: async path => files.get(path) ?? Promise.reject(Error("Missing file")),
+    nodes: [...files].map(([path, bytes]) => ({ kind: "file", path, mode: 0o644, bytes: bytes.length, digest: `sha256:${sha256Hex(bytes)}` })) }
+}
+
+test("shared package corpus: conversions keep their recorded bytes, diagnostics, invocation policy and secrets", async () => {
+  for (const item of conversions.cases) {
+    const captured = await corpusCapture(item.capture as CorpusCapture)
+    const converted = await convertPluginTree(captured, conversions.identity as PluginIdentity)
+    const pkg = converted.package as CopiedPluginPackage
+    const definition = canonicalJson(pkg)
+    expect(Buffer.from(definition).toString("base64"), item.name).toBe(item.recorded.definition)
+    expect([sha256Hex(new TextEncoder().encode(definition)), pkg.treeDigest], item.name).toEqual([item.recorded.definitionSha256, item.recorded.treeDigest])
+    expect(decodePluginPackageV2(pkg), item.name).toMatchObject({ ok: true })
+    expect(pkg.diagnostics.map(diagnostic => [diagnostic.path, diagnostic.code]), item.name).toEqual(item.expect.diagnostics)
+    expect(Object.fromEntries(pkg.entries.flatMap(entry => "invocation" in entry ? [[entry.id, entry.invocation.implicitInvocation]] : [])), item.name).toEqual(item.expect.implicitInvocation as Record<string, boolean>)
+    const recorded = item.recorded.files as Record<string, string>
+    const files = await Promise.all(pkg.tree.flatMap(node => node.kind === "file" ? [node.path] : []).map(async path => [path, Buffer.from(converted.replacements.get(path) ?? await captured.readFile(path)).toString("base64")] as const))
+    expect(Object.fromEntries(files), item.name).toEqual(recorded)
+    // A credential found in the source is handed over apart from the package, which only names it.
+    const secrets = Object.fromEntries([...converted.privateCredentials].map(([id, value]) => [pkg.secrets.find(need => need.id === id)!.label, new TextDecoder().decode(value)]))
+    expect(secrets, item.name).toEqual(item.expect.secrets as Record<string, string>)
+    for (const value of Object.values(secrets)) expect([definition, ...Object.values(recorded).map(content => Buffer.from(content, "base64").toString())].some(text => text.includes(value)), item.name).toBe(false)
+  }
+})
+
+test("shared package corpus: a capture that changed underneath yields no package", async () => {
+  for (const item of conversions.staging) {
+    const captured = await corpusCapture(conversions.cases.find(({ name }) => name === item.of)!.capture as CorpusCapture)
+    const changed: Capture = { ...captured, readFile: async path => path !== item.path ? captured.readFile(path) : item.content === null ? Promise.reject(Error("gone")) : new TextEncoder().encode(item.content) }
+    expect(await convertPluginTree(changed, identity).then(() => undefined, (error: CaptureError) => [error.code, error.path]), item.name).toEqual([item.kernel, item.path])
+  }
 })

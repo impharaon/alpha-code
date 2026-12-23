@@ -1,0 +1,1060 @@
+// T24 + EP-14: what the published desktop offers, and what stands for it in the native one (AC-17, AC-18).
+//
+// `t24-parity-manifest.json` holds the claims. This file proves them on the files of this checkout: every
+// denominator (surfaces, IPC names, menus, shortcuts, operating-system callbacks, authorities) is read from
+// its live source, every native symbol from Rust code without its comments and tests, and a claim never
+// ranks above what its tests can show. Node and Bun both run it, so it uses neither `Bun` nor `import.meta.dir`.
+//
+//   bun scripts/native-architecture/verify-t24-parity.ts [--json]
+import { execFileSync } from "node:child_process"
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { SHORTCUTS } from "../../packages/ui-mac/src/renderer/features/settings/keybinds"
+import { codepuppyDesktopMenu } from "../../packages/ui-mac/src/shared/desktop-menu-policy"
+import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
+import manifestJson from "./t24-parity-manifest.json"
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
+const NATIVE = "codepuppy-desktop"
+const REGISTRY = "docs/architecture/codepuppy-authority-registry.json"
+const BASELINE = "scripts/native-architecture/baseline/architecture.json"
+const READINESS = "docs/verification/2026-12-22-c6-t24-t25-t26-readiness/readiness-report.json"
+/** The commit whose readiness report split the authorities and said what EP-14 corrects. Later reports replace it. */
+const REPORTED_AT = "939bd1ecc0d04e5f42c2b8a9c4b4ed92c54cbe9f"
+const COMMANDS = `${NATIVE}/crates/codepuppy-ui/src/commands.rs`
+const LEVELS = ["②", "③", "④", "⑤", "⑥", "⑦"] as const
+const STATUSES = ["verified", "partial-with-gap", "justified-not-applicable"] as const
+/** What a test that drives an engine started from this checkout names (`tests/support/candidate.rs`). */
+const REPOSITORY_ENGINE = "Machine::new"
+
+/** The capabilities S4-2 names, by family. Each needs an entry of its own, whatever IPC names it covers. */
+export const IPC_FAMILIES = {
+  "account/cloud/wallet": ["account", "cloud", "wallet"],
+  "models/BYOK/custom-providers": ["models", "byok", "custom-providers"],
+  "session/turn/elicitation/archive": ["session", "turn", "elicitation", "archive"],
+  "permissions/tier/fence/egress/cua": ["permissions", "tier", "fence", "egress", "cua"],
+  "workspace/files/diff/terminal/memory": ["workspace", "files", "diff", "terminal", "memory"],
+  "preview/office/raster/web-surface": ["preview", "office", "raster", "web-surface"],
+  "extensions/hub-install/local-import/connectors/lsp/skill-consent": [
+    "extensions",
+    "hub-install",
+    "local-import",
+    "connectors",
+    "lsp",
+    "skill-consent",
+  ],
+  "automations/runner": ["automations", "runner"],
+  "settings/wipe/feedback/cli": ["settings", "wipe", "feedback", "cli"],
+} as const
+
+/** The callbacks S4-2 names. The live registrations of the published main process come on top. */
+export const SYSTEM_CALLBACKS = [
+  "deep-link",
+  "single-instance",
+  "cli-installer",
+  "feedback-report",
+  "data-wipe",
+  "sleep-wake",
+  "shutdown-drain",
+] as const
+
+/** The upstream component groups S4-2 names, in its order. */
+export const UPSTREAM_GROUPS = [
+  "rune-ui-primitives",
+  "agent-turn-orchestration",
+  "model-protocol-streaming",
+  "engine-model-registration",
+  "builtin-tool-execution",
+  "generic-mcp-runtime",
+  "plugin-api-execution",
+  "session-history-persistence",
+  "engine-config-interpretation",
+  "engine-server-event-stream",
+  "rust-ai-sdk-candidate",
+] as const
+
+/** The Rust components the approved plan lists for T24. Each belongs to exactly one group. */
+export const PLAN_COMPONENTS = [
+  "rune-kit",
+  "opencode-ui",
+  "opencode-pickers",
+  "session-view",
+  "opencode-code-view",
+  "terminal",
+  "opencode-feature-composer-input",
+  "opencode-kit",
+  "opencode-runtime",
+  "opencode-servers",
+  "ai",
+] as const
+
+type Level = (typeof LEVELS)[number]
+type Proof = {
+  nativeOwnerCrate: string
+  nativeSourceFiles: string[]
+  requiredSymbols: string[]
+  verificationTests: string[]
+  evidenceLevel: string
+  status: string
+  gap?: string
+  justification?: string
+  /** Names the native sources must not have: a gap that was closed since has to leave the manifest. */
+  absentInNative?: string[]
+}
+/** `none` says that nothing native stands for the entry; what it cites is then the nearest code there is. */
+type Entry = Proof & { id: string; nativeCounterpart?: "none" }
+type IpcEntry = Entry & {
+  family: string
+  channels: string[]
+  /** What nobody does here. */
+  unservedChannels?: string[]
+  /** What only bridges a page and its process, which are one here; `justification` says so. */
+  inProcessChannels?: string[]
+  legacySourceFiles?: string[]
+}
+type CommandEntry = Entry & { legacyIds: string[]; nativeCommands: string[] }
+type SystemEntry = Entry & { legacyEvents: string[] }
+type Citation = { file: string; contains: string[] }
+/** `at` names the commit whose file said so; without it the file of this checkout has to. */
+type Fact = { file: string; at?: string; pointer: string; equals: unknown }
+type UpstreamGroup = Entry & {
+  component: string
+  planComponents: string[]
+  consumers: Citation[]
+  probes: Citation[]
+  facts: Fact[]
+  hold: string
+}
+type Authority = {
+  id: string
+  class: "previously-gapped" | "previously-static" | "other"
+  proofSide: "native" | "engine-ts"
+  evidenceLevel: string
+  closedBy?: string[]
+  closure?: string
+  gap?: string
+  nativeSourceFiles?: string[]
+  requiredSymbols?: string[]
+  verificationTests?: string[]
+}
+type Correction = { id: string; corrects: Fact[]; correction: string; requires: Citation[]; authorities: string[] }
+
+/** What the manifest file has to hold. JSON gives no literal types, so the checks below read it as this. */
+export type T24Manifest = {
+  schemaVersion: number
+  surfaces: Entry[]
+  ipc: IpcEntry[]
+  commands: CommandEntry[]
+  systemCallbacks: SystemEntry[]
+  upstreamGroups: UpstreamGroup[]
+  authorities: Authority[]
+  ep14Corrections: Correction[]
+}
+
+export const T24_MANIFEST = manifestJson as unknown as T24Manifest
+
+// ── the files of the checkout ────────────────────────────────────────────────────────────────
+
+const once = <K, V>(make: (key: K) => V) => {
+  const made = new Map<K, V>()
+  return (key: K): V => {
+    if (!made.has(key)) made.set(key, make(key))
+    return made.get(key)!
+  }
+}
+const isFile = once((file: string) => {
+  const path = join(ROOT, file)
+  return !file.includes("..") && existsSync(path) && statSync(path).isFile()
+})
+const text = once((file: string) => readFileSync(join(ROOT, file), "utf8"))
+const json = once((file: string): any => JSON.parse(text(file)))
+
+function filesBelow(directory: string, extension: string): string[] {
+  return readdirSync(join(ROOT, directory), { withFileTypes: true }).flatMap((entry) => {
+    const path = `${directory}/${entry.name}`
+    if (entry.isDirectory()) return ["target", "node_modules"].includes(entry.name) ? [] : filesBelow(path, extension)
+    return entry.name.endsWith(extension) ? [path] : []
+  })
+}
+
+/**
+ * `source` without comments, every other byte where it was. With `blankStrings` the contents of literals are
+ * blanked too, which leaves only brackets that are code. Rust nests block comments and has lifetimes and raw
+ * strings; TypeScript has two more kinds of quotes.
+ */
+function withoutComments(source: string, language: "rust" | "ts", blankStrings = false): string {
+  const out: string[] = []
+  const blank = (part: string) => part.replace(/[^\n]/g, " ")
+  let at = 0
+  while (at < source.length) {
+    const rest = source.slice(at, at + 2)
+    if (rest === "//") {
+      const end = source.indexOf("\n", at)
+      const part = source.slice(at, end < 0 ? source.length : end)
+      out.push(blank(part))
+      at += part.length
+      continue
+    }
+    if (rest === "/*") {
+      let depth = 1
+      let end = at + 2
+      while (end < source.length && depth > 0) {
+        const two = source.slice(end, end + 2)
+        if (two === "*/") depth--
+        else if (two === "/*" && language === "rust") depth++
+        end += two === "*/" || (two === "/*" && language === "rust") ? 2 : 1
+      }
+      out.push(blank(source.slice(at, end)))
+      at = end
+      continue
+    }
+    const raw =
+      language === "rust" && !/\w/.test(source[at - 1] ?? "") ? /^b?r(#*)"/.exec(source.slice(at, at + 24)) : null
+    if (raw) {
+      const close = source.indexOf(`"${raw[1]}`, at + raw[0].length)
+      const end = close < 0 ? source.length : close + 1 + raw[1]!.length
+      const part = source.slice(at, end)
+      out.push(blankStrings ? blank(part) : part)
+      at = end
+      continue
+    }
+    const char = source[at]!
+    // A lifetime has no closing quote right behind its first character; a character literal has.
+    const lifetime = language === "rust" && char === "'" && !/^'(\\.[^']*|[^\\'])'/u.test(source.slice(at, at + 14))
+    if (char === '"' || ((char === "'" || (char === "`" && language === "ts")) && !lifetime)) {
+      let end = at + 1
+      while (end < source.length && source[end] !== char) end += source[end] === "\\" ? 2 : 1
+      const part = source.slice(at, end + 1)
+      out.push(blankStrings ? blank(part) : part)
+      at = end + 1
+      continue
+    }
+    out.push(char)
+    at++
+  }
+  return out.join("")
+}
+
+/** The product code of a Rust file: no comments, and no item that only a test build has. */
+const productCode = once((file: string) => {
+  let code = withoutComments(text(file), "rust")
+  const shape = withoutComments(text(file), "rust", true)
+  for (const found of [...shape.matchAll(/#\[cfg\((?:test|all\(test\b[^\]]*)\)\]/g)]) {
+    let end = found.index + found[0].length
+    let depth = 0
+    let body = false
+    for (; end < shape.length; end++) {
+      const char = shape[end]!
+      if (char === "{" && depth === 0) body = true
+      if ("([{".includes(char)) depth++
+      if (")]}".includes(char)) depth--
+      if (depth === 0 && ((char === "}" && body) || char === ";")) break
+    }
+    code = code.slice(0, found.index) + code.slice(found.index, end + 1).replace(/[^\n]/g, " ") + code.slice(end + 1)
+  }
+  return code
+})
+
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/
+/** An identifier counts as a whole word, everything else (a wire name, a path, a call) as it is written. */
+const names = (code: string, symbol: string) =>
+  IDENTIFIER.test(symbol) ? new RegExp(`\\b${symbol}\\b`).test(code) : code.includes(symbol)
+/** Whether the product code of a Rust file has `symbol`. The mutations ask the same again and again. */
+const has = (file: string, symbol: string) => holders(symbol).get(file)
+const holders = once((symbol: string) => ({ get: once((file: string) => names(productCode(file), symbol)) }))
+
+const isTestSource = (file: string) => /(^|\/)tests?(\/|\.rs$)|test_support\.rs$|\.(test|cases)\.tsx?$/.test(file)
+const nativeProductFiles = once((_: "all") =>
+  ["apps", "crates", "features"]
+    .flatMap((part) => filesBelow(`${NATIVE}/${part}`, ".rs"))
+    .filter((file) => !isTestSource(file)),
+)
+
+/** The workspace members: package name → directory. */
+const crates = once(
+  (_: "all") =>
+    new Map(
+      ["apps", "crates", "features"].flatMap((part) =>
+        readdirSync(join(ROOT, NATIVE, part)).flatMap((name) => {
+          const manifest = `${NATIVE}/${part}/${name}/Cargo.toml`
+          const found = isFile(manifest) ? /^\[package\][^[]*?^name\s*=\s*"([^"]+)"/ms.exec(text(manifest)) : null
+          return found ? [[found[1]!, `${NATIVE}/${part}/${name}`] as const] : []
+        }),
+      ),
+    ),
+)
+
+// ── tests ────────────────────────────────────────────────────────────────────────────────────
+
+type TestProof = { ceiling: Level } | { error: string }
+
+/** The highest level a test can show, by where it stands and what it drives (`evidenceLevels` of the report). */
+const testProof = once((test: string): TestProof => {
+  const split = test.indexOf("::")
+  const [file, name] = split < 0 ? [test, ""] : [test.slice(0, split), test.slice(split + 2)]
+  if (!name) return { error: `${test} names no test` }
+  if (!isFile(file)) return { error: `test file ${file} does not exist` }
+  if (/\.tsx?$/.test(file)) {
+    return withoutComments(text(file), "ts").includes(name)
+      ? { ceiling: "②" }
+      : { error: `test ${name} is not in ${file}` }
+  }
+  const code = withoutComments(text(file), "rust")
+  const found = new RegExp(`((?:#\\[[^\\]]*\\]\\s*)+)(?:pub(?:\\([^)]*\\))?\\s+)?fn\\s+${name}\\s*\\(`).exec(code)
+  if (!found || !/#\[test\]/.test(found[1]!)) return { error: `test ${name} is not in ${file}` }
+  if (/#\[ignore/.test(found[1]!)) return { error: `test ${name} in ${file} is ignored` }
+  if (file.startsWith(`${NATIVE}/tests/contracts/`) || file.startsWith(`${NATIVE}/features/`)) return { ceiling: "②" }
+  if (file.startsWith(`${NATIVE}/crates/`)) return { ceiling: "③" }
+  const body = code.slice(found.index + found[0].length)
+  const next = body.search(/#\[test\]/)
+  return { ceiling: (next < 0 ? body : body.slice(0, next)).includes(REPOSITORY_ENGINE) ? "⑤" : "④" }
+})
+
+const rank = (level: string) => LEVELS.indexOf(level as Level)
+
+/** Whether the candidate the readiness report measured was built from the product sources of this commit. */
+const candidate = once((_: "report") => {
+  const sourceCommit = String(json(READINESS).candidate.sourceCommit)
+  const tree = (commit: string, path: string) => git("rev-parse", "--verify", `${commit}:${path}`)
+  try {
+    return {
+      sourceCommit,
+      current: [NATIVE, "packages"].every((path) => tree(sourceCommit, path) === tree("HEAD", path)),
+    }
+  } catch {
+    // A commit this checkout does not have proves nothing about it.
+    return { sourceCommit, current: false }
+  }
+})
+
+const git = (...args: string[]) =>
+  execFileSync("git", args, { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"] })
+
+const jsonAt = once((object: string): any => JSON.parse(git("show", object)))
+
+/** What the pull request `change` added to each native file, or null where this checkout has no such commit. */
+const batch = once((change: string): Map<string, string> | null => {
+  const commits = git("log", "--format=%H %s", "--fixed-strings", "--grep", `(${change})`, "HEAD").split("\n")
+  const commit = commits.find((line) => line.endsWith(`(${change})`))?.split(" ")[0]
+  if (!commit) return null
+  const added = new Map<string, string>()
+  for (const part of git("show", "--format=", "--unified=0", commit, "--", NATIVE)
+    .split(/^diff --git /m)
+    .slice(1)) {
+    const file = /^\+\+\+ b\/(.+)$/m.exec(part)?.[1]
+    if (file)
+      added.set(
+        file,
+        part
+          .split("\n")
+          .filter((line) => /^\+(?!\+\+ )/.test(line))
+          .join("\n"),
+      )
+  }
+  return added
+})
+
+// ── the denominators, from their live sources ────────────────────────────────────────────────
+
+/** Every IPC name the preload scripts of the published desktop hand to a page. */
+export const legacyChannels = once((_: "live"): string[] => {
+  const found = new Set<string>()
+  for (const file of filesBelow("packages/ui-mac/src/preload", ".ts")) {
+    if (isTestSource(file)) continue
+    const code = withoutComments(text(file), "ts")
+    for (const call of code.matchAll(
+      /\b(?:invoke|send|sendSync|on|subscribe|once)\(\s*["'`]([a-zA-Z0-9:._-]+)["'`]/g,
+    )) {
+      found.add(call[1]!)
+    }
+    if (/\bSTARTUP_TIMELINE_CHANNEL\b/.test(code)) found.add("STARTUP_TIMELINE_CHANNEL")
+  }
+  return [...found].sort()
+})
+
+/** Every entry of the published menus and shortcuts, and the entries `menu.ts` adds itself, by their label. */
+export const legacyCommands = once((_: "live"): string[] => {
+  const found = new Set<string>()
+  for (const platform of ["macos", "windows"] as const) {
+    for (const menu of codepuppyDesktopMenu(platform)) {
+      if (menu.role) found.add(`role:${menu.role}`)
+      for (const entry of menu.items ?? []) {
+        if (entry.type !== "item") continue
+        found.add(entry.command ?? entry.action ?? (entry.role ? `role:${entry.role}` : String(entry.href)))
+      }
+    }
+  }
+  for (const shortcut of SHORTCUTS) found.add(shortcut.id)
+  const added = withoutComments(text("packages/ui-mac/src/main/menu.ts"), "ts")
+  for (const label of added.matchAll(/label:\s*"([^"]+)"[^{}]*?click:/g)) found.add(`label:${label[1]}`)
+  return [...found].sort()
+})
+
+/** What the operating system calls the published main process for. */
+export const legacyEvents = once((_: "live"): string[] => {
+  const found = new Set<string>()
+  for (const file of filesBelow("packages/ui-mac/src/main", ".ts")) {
+    if (isTestSource(file) || /\.harness\.ts$/.test(file)) continue
+    const code = withoutComments(text(file), "ts")
+    for (const event of code.matchAll(/\bapp\.on\(\s*"([a-z-]+)"/g)) found.add(`app:${event[1]}`)
+    for (const event of code.matchAll(/\bpowerMonitor\.on\(\s*"([a-z-]+)"/g)) found.add(`power:${event[1]}`)
+    if (/\bsetAsDefaultProtocolClient\(/.test(code)) found.add("app:setAsDefaultProtocolClient")
+    if (/\brequestSingleInstanceLock\(/.test(code)) found.add("app:requestSingleInstanceLock")
+    if (/\bsetLoginItemSettings\(/.test(code)) found.add("app:setLoginItemSettings")
+    if (/\bnew Notification\(/.test(code)) found.add("notification")
+    if (/\bautoUpdater\.checkForUpdates\(/.test(code)) found.add("autoUpdater")
+  }
+  return [...found].sort()
+})
+
+/** The closed command set of the native desktop: variant → id and default chord, as `commands.rs` states them. */
+export const nativeCommands = once((_: "live"): Map<string, { id: string; chord: string }> => {
+  const code = productCode(COMMANDS)
+  const block = (start: string) => {
+    const from = code.indexOf(start)
+    if (from < 0) throw new Error(`${COMMANDS} has no \`${start}\``)
+    const end = code.indexOf("\n    }", from)
+    return code.slice(from, end)
+  }
+  const ids = [...block("fn id_str").matchAll(/Self::(\w+)\s*=>\s*"([^"]*)"/g)].map(
+    (arm) => [arm[1]!, arm[2]!] as const,
+  )
+  const chords = new Map(
+    [...block("fn default_keybind").matchAll(/((?:\|?\s*Self::\w+\s*)+)=>\s*"([^"]*)"/g)].flatMap((arm) =>
+      [...arm[1]!.matchAll(/Self::(\w+)/g)].map((variant) => [variant[1]!, arm[2]!] as const),
+    ),
+  )
+  return new Map(ids.map(([variant, id]) => [variant, { id, chord: chords.get(variant) ?? "" }]))
+})
+
+const activeAuthorities = once((_: "live"): any[] => json(REGISTRY).entries.filter((entry: any) => !entry.retired))
+
+/** The groups the readiness report left: 20 with a gap, 59 with a static proof only, 9 with a native one. */
+export const authorityClasses = once(
+  (_: "report") =>
+    new Map<string, Authority["class"]>(
+      jsonAt(`${REPORTED_AT}:${READINESS}`).authorities.map((row: any) => [
+        row.id,
+        row.level === "②"
+          ? row.gaps.length
+            ? "previously-gapped"
+            : "previously-static"
+          : row.gaps.length
+            ? "previously-gapped"
+            : "other",
+      ]),
+    ),
+)
+
+// ── the checks ───────────────────────────────────────────────────────────────────────────────
+
+type Report = (message: string) => void
+
+const blank = (value: unknown) => typeof value !== "string" || value.trim().length === 0
+const list = (value: unknown): string[] => (Array.isArray(value) ? value : [])
+
+function pointer(document: any, path: string): unknown {
+  return path
+    .split("/")
+    .slice(1)
+    .reduce<any>((value, key) => {
+      if (value === undefined || value === null) return undefined
+      const name = key.replaceAll("~1", "/").replaceAll("~0", "~")
+      // `[id=…]` picks the row of an array by its id, so that a reordered report still reads the same.
+      const row = /^\[id=(.+)\]$/.exec(name)
+      return row && Array.isArray(value) ? value.find((item) => item?.id === row[1]) : value[name]
+    }, document)
+}
+
+function checkFact(fact: Fact, report: Report): void {
+  if (!isFile(fact.file)) return report(`cites ${fact.file}, which does not exist`)
+  const found = pointer(fact.at ? jsonAt(`${fact.at}:${fact.file}`) : json(fact.file), fact.pointer)
+  if (JSON.stringify(found) !== JSON.stringify(fact.equals)) {
+    report(
+      `expects ${fact.file}#${fact.pointer} to be ${JSON.stringify(fact.equals)} and it is ${JSON.stringify(found)}`,
+    )
+  }
+}
+
+function checkCitation({ file, contains }: Citation, report: Report): void {
+  if (!isFile(file)) return report(`cites ${file}, which does not exist`)
+  if (list(contains).length === 0) return report(`cites ${file} without saying what it holds`)
+  const code = file.endsWith(".rs")
+    ? productCode(file)
+    : /\.tsx?$/.test(file)
+      ? withoutComments(text(file), "ts")
+      : text(file)
+  for (const symbol of contains) if (!names(code, symbol)) report(`does not find \`${symbol}\` in ${file}`)
+}
+
+/** The native files, symbols and tests of a claim, and that its level is one the tests can show. */
+function checkNative(proof: Partial<Proof> & { evidenceLevel: string }, report: Report): void {
+  const files = list(proof.nativeSourceFiles)
+  const symbols = list(proof.requiredSymbols)
+  const tests = list(proof.verificationTests)
+  if (files.length === 0) report("names no native source file")
+  if (symbols.length === 0) report("names no native symbol")
+  if (tests.length === 0) report("names no test")
+  const found = new Set<string>()
+  for (const file of files) {
+    if (!isFile(file)) report(`names native source file ${file}, which does not exist`)
+    else if (!file.startsWith(`${NATIVE}/`) || !file.endsWith(".rs") || isTestSource(file))
+      report(`names ${file}, which is no product source of the native desktop`)
+    else {
+      const here = symbols.filter((symbol) => has(file, symbol))
+      here.forEach((symbol) => found.add(symbol))
+      if (here.length === 0) report(`finds none of its symbols in ${file}`)
+    }
+  }
+  for (const symbol of symbols)
+    if (!found.has(symbol)) report(`does not find native symbol \`${symbol}\` in ${files.join(", ")}`)
+  let ceiling = -1
+  for (const test of tests) {
+    const result = testProof(test)
+    if ("error" in result) report(`has a broken test reference: ${result.error}`)
+    else ceiling = Math.max(ceiling, rank(result.ceiling))
+  }
+  if (rank(proof.evidenceLevel) < 0)
+    return report(`has evidence level ${proof.evidenceLevel}, which is none of ${LEVELS.join("")}`)
+  // What a candidate showed counts for the sources it was built from and for no others.
+  if (rank(proof.evidenceLevel) >= rank("⑥")) {
+    if (!candidate("report").current)
+      report(
+        `claims ${proof.evidenceLevel}, but the candidate of ${candidate("report").sourceCommit.slice(0, 10)} was built from other sources`,
+      )
+  } else if (ceiling >= 0 && rank(proof.evidenceLevel) > ceiling) {
+    report(`claims ${proof.evidenceLevel}, and its tests show no more than ${LEVELS[ceiling]}`)
+  }
+}
+
+function checkEntry(entry: Entry, report: Report): void {
+  checkNative(entry, report)
+  const home = crates("all").get(entry.nativeOwnerCrate)
+  if (!home) report(`names owner crate ${entry.nativeOwnerCrate}, which is no member of the native workspace`)
+  else if (!list(entry.nativeSourceFiles).some((file) => file.startsWith(`${home}/`)))
+    report(`names no source file of its owner crate ${entry.nativeOwnerCrate}`)
+  if (!(STATUSES as readonly string[]).includes(entry.status)) report(`has status ${entry.status}`)
+  if (entry.status === "partial-with-gap" && blank(entry.gap)) report("is partial and does not say what is missing")
+  if (entry.status === "justified-not-applicable" && blank(entry.justification))
+    report("does not apply and does not say why")
+  if (entry.status === "verified" && !blank(entry.gap)) report("is verified and still states a gap")
+  if (entry.nativeCounterpart === "none") {
+    if (entry.status !== "partial-with-gap" || entry.evidenceLevel !== "②")
+      report("has no native counterpart and claims more than a gap at ②")
+    if (list(entry.absentInNative).length === 0) report("has no native counterpart and names nothing that is absent")
+  }
+  for (const symbol of list(entry.absentInNative)) {
+    const file = nativeProductFiles("all").find((file) => has(file, symbol))
+    if (file) report(`says the native desktop has no \`${symbol}\`, and ${file} has it`)
+  }
+}
+
+/** `claimed` holds everything in `live` once and nothing else. */
+function checkCover(what: string, live: readonly string[], claimed: string[], errors: string[]): void {
+  const seen = new Set<string>()
+  for (const id of claimed) {
+    if (seen.has(id)) errors.push(`${what} ${id} is mapped more than once`)
+    seen.add(id)
+    if (!live.includes(id)) errors.push(`${what} ${id} is mapped and does not exist in its live source`)
+  }
+  for (const id of live) if (!seen.has(id)) errors.push(`${what} ${id} has no mapping`)
+}
+
+function checkEntries<T extends Entry>(
+  section: string,
+  entries: T[],
+  errors: string[],
+  more?: (entry: T, report: Report) => void,
+): void {
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    const report: Report = (message) => errors.push(`${section} ${entry.id} ${message}`)
+    if (seen.has(entry.id)) report("is there twice")
+    seen.add(entry.id)
+    checkEntry(entry, report)
+    more?.(entry, report)
+  }
+}
+
+function checkUpstream(groups: UpstreamGroup[], errors: string[]): void {
+  checkCover(
+    "upstream group",
+    UPSTREAM_GROUPS,
+    groups.map((group) => group.id),
+    errors,
+  )
+  checkCover(
+    "upstream component of the plan",
+    PLAN_COMPONENTS,
+    groups.flatMap((group) => list(group.planComponents)),
+    errors,
+  )
+  checkEntries("upstream group", groups, errors, (group, report) => {
+    if (blank(group.component)) report("does not name its upstream component")
+    if (blank(group.hold)) report("does not say what holds or replaces it")
+    if (list(group.consumers).length === 0) report("cites no consumer")
+    if (list(group.probes).length + list(group.facts).length === 0) report("cites no probe or recorded fact")
+    for (const citation of [...group.consumers, ...group.probes]) checkCitation(citation, report)
+    for (const fact of group.facts) checkFact(fact, report)
+  })
+}
+
+/** Nothing of the upstream desktop is linked into the native one, and none of its names is on a page. */
+const upstreamLeaks = once((_: "live"): string[] => {
+  const policy = json(BASELINE)
+  const found: string[] = []
+  const linked = [...text(`${NATIVE}/Cargo.lock`).matchAll(/^name = "([^"]+)"/gm)].map((name) => name[1]!)
+  for (const name of linked) {
+    if (/^opencode/.test(name) || (PLAN_COMPONENTS.includes(name as never) && name !== "rune-kit")) {
+      found.push(`upstream desktop crate ${name} is linked into ${NATIVE}/Cargo.lock`)
+    }
+  }
+  const pages = nativeProductFiles("all").filter((file) => /\/(crates\/codepuppy-ui|features)\//.test(file))
+  for (const file of pages) {
+    for (const literal of productCode(file).matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+      const brand = policy.brand_banned_literals.find((name: string) => names(literal[1]!, name))
+      if (brand) found.push(`upstream name ${brand} is in a text of ${file}`)
+    }
+  }
+  return found
+})
+
+function checkAuthorities(rows: Authority[], errors: string[]): void {
+  const active = activeAuthorities("live")
+  const ids = active.map((entry) => entry.id)
+  checkCover(
+    "active authority",
+    ids,
+    rows.map((row) => row.id),
+    errors,
+  )
+  const { codepuppyBindings, engineExtensionBindings } = json(BASELINE).authority
+  const bound = [codepuppyBindings, engineExtensionBindings].flatMap((bindings) =>
+    Object.values(bindings).flat(),
+  ) as string[]
+  checkCover("authority binding", ids, bound, errors)
+  const classes = authorityClasses("report")
+  for (const row of rows) {
+    const report: Report = (message) => errors.push(`authority ${row.id} ${message}`)
+    const entry = active.find((entry) => entry.id === row.id)
+    if (!entry) continue
+    if (classes.get(row.id) !== row.class)
+      report(`is classed ${row.class} and the readiness report makes it ${classes.get(row.id)}`)
+    // The proof the registry itself names, on the engine's side.
+    if (!isFile(entry.mechanism.file)) report(`has its mechanism in ${entry.mechanism.file}, which does not exist`)
+    if (list(entry.tests).length === 0) report("has no registered test")
+    for (const test of entry.tests) {
+      const result = testProof(`${test.file}::${test.name}`)
+      if ("error" in result) report(`has a broken registered proof: ${result.error}`)
+    }
+    if (row.proofSide === "native") checkNative(row, report)
+    else if (row.proofSide !== "engine-ts") report(`has proof side ${row.proofSide}`)
+    else {
+      if (row.evidenceLevel !== "②")
+        report(`claims ${row.evidenceLevel} for the native desktop with TypeScript proofs only`)
+      if (blank(row.gap)) report("has no native proof and does not say what is open")
+      if (row.nativeSourceFiles || row.requiredSymbols || row.verificationTests)
+        report("cites native proofs and is not on the native side")
+    }
+    if (row.class === "previously-gapped") {
+      if (blank(row.closure)) report("had a gap and does not say what became of it")
+      if (list(row.closedBy).length === 0 && blank(row.gap))
+        report("names neither the change that closed its gap nor what is left of it")
+    }
+    // Every file of the row with the names it is cited for.
+    const cited: [string, string[]][] = [
+      ...list(row.nativeSourceFiles).map((file): [string, string[]] => [file, list(row.requiredSymbols)]),
+      ...list(row.verificationTests).map((test): [string, string[]] => [test.split("::")[0]!, [test.split("::")[1]!]]),
+    ]
+    for (const change of list(row.closedBy)) {
+      if (!/^#20(58|60|62|63)$/.test(change)) {
+        report(`credits ${change}, which is no batch of 1 to 3B`)
+        continue
+      }
+      const added = batch(change)
+      if (!added) report(`credits ${change}, and this checkout has no such commit`)
+      else if (!cited.some(([file, wanted]) => wanted.some((name) => names(added.get(file) ?? "", name))))
+        report(`credits ${change}, which added none of its symbols or tests`)
+    }
+  }
+}
+
+function checkCorrections(corrections: Correction[], authorities: Authority[], errors: string[]): void {
+  checkCover(
+    "EP-14 correction",
+    ["execution-fence-scope", "execution-host-is-bundled", "tool-policy-partitions", "unattended-run-permissions"],
+    corrections.map((correction) => correction.id),
+    errors,
+  )
+  for (const correction of corrections) {
+    const report: Report = (message) => errors.push(`EP-14 correction ${correction.id} ${message}`)
+    if (blank(correction.correction)) report("does not say what is corrected")
+    if (list(correction.requires).length === 0) report("cites no source")
+    for (const fact of correction.corrects) checkFact(fact, report)
+    for (const citation of correction.requires) checkCitation(citation, report)
+    for (const id of correction.authorities) {
+      if (!authorities.some((row) => row.id === id && row.proofSide === "native"))
+        report(`is about ${id}, which has no native proof`)
+    }
+  }
+}
+
+const count = (values: string[]) =>
+  Object.fromEntries(
+    [...new Set(values)].sort().map((value) => [value, values.filter((other) => other === value).length]),
+  )
+
+/**
+ * Checks `manifest` against this checkout. `errors` names every surface, entry point, component or authority that
+ * is missing, broken or claimed too high; it is empty exactly when the manifest holds.
+ */
+export function verifyT24Parity(manifestOverride?: T24Manifest) {
+  const manifest = manifestOverride ?? T24_MANIFEST
+  const errors: string[] = []
+  if (manifest.schemaVersion !== 1) errors.push(`manifest has schema version ${manifest.schemaVersion}`)
+
+  checkCover(
+    "surface",
+    FRONTEND_SURFACE_MANIFEST.map((surface) => surface.id),
+    manifest.surfaces.map((entry) => entry.id),
+    errors,
+  )
+  checkEntries("surface", manifest.surfaces, errors)
+
+  const families = Object.entries(IPC_FAMILIES).flatMap(([family, names]) =>
+    names.map((name) => [`ipc.${name}`, family] as const),
+  )
+  checkCover(
+    "IPC capability",
+    families.map(([id]) => id),
+    manifest.ipc.map((entry) => entry.id),
+    errors,
+  )
+  checkCover(
+    "IPC channel",
+    legacyChannels("live"),
+    manifest.ipc.flatMap((entry) => list(entry.channels)),
+    errors,
+  )
+  checkEntries("IPC capability", manifest.ipc, errors, (entry, report) => {
+    if (new Map<string, string>(families).get(entry.id) !== entry.family) report(`is in family ${entry.family}`)
+    const unserved = list(entry.unservedChannels)
+    for (const channel of unserved)
+      if (!entry.channels.includes(channel)) report(`leaves ${channel} unserved, which is not among its channels`)
+    if (unserved.length && entry.status === "verified") report(`is verified and leaves ${unserved.join(", ")} unserved`)
+    const inProcess = list(entry.inProcessChannels)
+    for (const channel of inProcess) {
+      if (!entry.channels.includes(channel)) report(`has ${channel} in process, which is not among its channels`)
+      if (unserved.includes(channel)) report(`has ${channel} both unserved and in process`)
+    }
+    if (inProcess.length && blank(entry.justification)) report(`needs no ${inProcess.join(", ")} and does not say why`)
+    // Where no IPC name leads to a capability, the published file that carries it stands for it.
+    if (entry.channels.length === 0 && list(entry.legacySourceFiles).length === 0)
+      report("names neither an IPC channel nor a published source")
+    for (const file of list(entry.legacySourceFiles))
+      if (!isFile(file)) report(`names published source ${file}, which does not exist`)
+  })
+
+  const commands = nativeCommands("live")
+  const chords = new Map<string, string>(SHORTCUTS.map((shortcut) => [shortcut.id, shortcut.defaultKeybind]))
+  checkCover(
+    "menu or shortcut command",
+    legacyCommands("live"),
+    manifest.commands.flatMap((entry) => list(entry.legacyIds)),
+    errors,
+  )
+  checkCover(
+    "native command",
+    [...commands.keys()],
+    manifest.commands.flatMap((entry) => list(entry.nativeCommands)),
+    errors,
+  )
+  checkEntries("command", manifest.commands, errors, (entry, report) => {
+    if (entry.status !== "verified") return
+    for (const id of entry.legacyIds.filter((id) => chords.has(id))) {
+      const native = entry.nativeCommands.map((variant) => commands.get(variant)?.chord)
+      if (!native.includes(chords.get(id)!))
+        report(`is verified, and ${id} is on ${chords.get(id)} there and on ${native.join(", ") || "nothing"} here`)
+    }
+  })
+
+  checkCover(
+    "system callback",
+    SYSTEM_CALLBACKS,
+    manifest.systemCallbacks
+      .map((entry) => entry.id)
+      .filter((id) => (SYSTEM_CALLBACKS as readonly string[]).includes(id)),
+    errors,
+  )
+  checkCover(
+    "system event",
+    legacyEvents("live"),
+    manifest.systemCallbacks.flatMap((entry) => list(entry.legacyEvents)),
+    errors,
+  )
+  checkEntries("system callback", manifest.systemCallbacks, errors)
+
+  checkUpstream(manifest.upstreamGroups, errors)
+  errors.push(...upstreamLeaks("live"))
+  checkAuthorities(manifest.authorities, errors)
+  checkCorrections(manifest.ep14Corrections, manifest.authorities, errors)
+
+  const entryPoints = [...manifest.ipc, ...manifest.commands, ...manifest.systemCallbacks]
+  const byClass = (name: Authority["class"]) => manifest.authorities.filter((row) => row.class === name)
+  const open = (rows: Authority[]) => rows.filter((row) => !blank(row.gap)).map((row) => row.id)
+  return {
+    ok: errors.length === 0,
+    errors,
+    summary: {
+      surfaces: manifest.surfaces.length,
+      entrypoints: entryPoints.length,
+      ipcCapabilities: manifest.ipc.length,
+      ipcChannels: legacyChannels("live").length,
+      ipcChannelsUnserved: manifest.ipc.flatMap((entry) => list(entry.unservedChannels)).length,
+      ipcChannelsInProcess: manifest.ipc.flatMap((entry) => list(entry.inProcessChannels)).length,
+      commands: manifest.commands.length,
+      systemCallbacks: manifest.systemCallbacks.length,
+      status: count([...manifest.surfaces, ...entryPoints].map((entry) => entry.status)),
+      levels: count([...manifest.surfaces, ...entryPoints].map((entry) => entry.evidenceLevel)),
+      withoutNativeCounterpart: entryPoints
+        .filter((entry) => entry.nativeCounterpart === "none")
+        .map((entry) => entry.id),
+      upstreamGroups: manifest.upstreamGroups.length,
+      activeAuthorities: manifest.authorities.length,
+      previouslyGapped20: { total: byClass("previously-gapped").length, stillOpen: open(byClass("previously-gapped")) },
+      previouslyStatic59: {
+        total: byClass("previously-static").length,
+        nativeProof: byClass("previously-static")
+          .filter((row) => row.proofSide === "native")
+          .map((row) => row.id),
+      },
+      authorityLevels: count(manifest.authorities.map((row) => row.evidenceLevel)),
+      ep14CorrectionsVerified:
+        manifest.ep14Corrections.length > 0 && !errors.some((error) => error.startsWith("EP-14")),
+      candidate: candidate("report"),
+    },
+  }
+}
+
+// ── the mutations the verifier has to catch ──────────────────────────────────────────────────
+
+type Mutation = { name: string; change: (manifest: T24Manifest) => void; expects: string }
+
+const without = <T extends { id: string }>(entries: T[], id: string) =>
+  entries.splice(
+    entries.findIndex((entry) => entry.id === id),
+    1,
+  )
+const entryOf = <T extends { id: string }>(entries: T[], id: string) => entries.find((entry) => entry.id === id)!
+
+/** Each takes one thing away from a manifest that holds; the verifier must fail and name exactly that thing. */
+export const T24_MUTATIONS: Mutation[] = [
+  ...FRONTEND_SURFACE_MANIFEST.map(({ id }) => ({
+    name: `surface ${id} is deleted`,
+    change: (manifest: T24Manifest) => without(manifest.surfaces, id),
+    expects: `surface ${id} has no mapping`,
+  })),
+  ...Object.values(IPC_FAMILIES)
+    .flat()
+    .map((name) => ({
+      name: `IPC capability ipc.${name} is deleted`,
+      change: (manifest: T24Manifest) => without(manifest.ipc, `ipc.${name}`),
+      expects: `IPC capability ipc.${name} has no mapping`,
+    })),
+  {
+    name: "one IPC channel is dropped",
+    change: (manifest) => {
+      entryOf(manifest.ipc, "ipc.account").channels = entryOf(manifest.ipc, "ipc.account").channels.filter(
+        (channel) => channel !== "auth-start",
+      )
+    },
+    expects: "IPC channel auth-start has no mapping",
+  },
+  {
+    name: "a menu command is dropped",
+    change: (manifest) => {
+      for (const entry of manifest.commands) entry.legacyIds = entry.legacyIds.filter((id) => id !== "project.open")
+    },
+    expects: "menu or shortcut command project.open has no mapping",
+  },
+  {
+    name: "a shortcut is dropped",
+    change: (manifest) => {
+      for (const entry of manifest.commands) entry.legacyIds = entry.legacyIds.filter((id) => id !== "command.palette")
+    },
+    expects: "menu or shortcut command command.palette has no mapping",
+  },
+  {
+    name: "a native command is dropped",
+    change: (manifest) => {
+      for (const entry of manifest.commands)
+        entry.nativeCommands = entry.nativeCommands.filter((name) => name !== "ConversationStop")
+    },
+    expects: "native command ConversationStop has no mapping",
+  },
+  ...SYSTEM_CALLBACKS.map((id) => ({
+    name: `system callback ${id} is deleted`,
+    change: (manifest: T24Manifest) => without(manifest.systemCallbacks, id),
+    expects: `system callback ${id} has no mapping`,
+  })),
+  {
+    name: "a mapping names a Rust symbol that is not there",
+    change: (manifest) => {
+      entryOf(manifest.surfaces, "route.session").requiredSymbols.push("NoSuchSymbolInTheNativeDesktop")
+    },
+    expects: "surface route.session does not find native symbol `NoSuchSymbolInTheNativeDesktop`",
+  },
+  {
+    name: "a mapping names a Rust file that is not there",
+    change: (manifest) => {
+      entryOf(manifest.ipc, "ipc.turn").nativeSourceFiles.push(`${NATIVE}/crates/codepuppy-session/src/no_such_file.rs`)
+    },
+    expects: `IPC capability ipc.turn names native source file ${NATIVE}/crates/codepuppy-session/src/no_such_file.rs, which does not exist`,
+  },
+  {
+    name: "a mapping names a test that is not there",
+    change: (manifest) => {
+      entryOf(manifest.systemCallbacks, "single-instance").verificationTests = [
+        `${NATIVE}/crates/codepuppy-platform/src/single_instance/tests.rs::no_such_test`,
+      ]
+    },
+    expects: "system callback single-instance has a broken test reference: test no_such_test is not in",
+  },
+  {
+    name: "a level is claimed that no test shows",
+    change: (manifest) => {
+      entryOf(manifest.surfaces, "route.directory").evidenceLevel = "⑤"
+    },
+    expects: "surface route.directory claims ⑤, and its tests show no more than ④",
+  },
+  // A candidate of these very sources may show ⑦.
+  ...(candidate("report").current
+    ? []
+    : [
+        {
+          name: "a candidate of other sources is claimed",
+          change: (manifest: T24Manifest) => {
+            entryOf(manifest.surfaces, "overlay.settings").evidenceLevel = "⑦"
+          },
+          expects: "surface overlay.settings claims ⑦, but the candidate of",
+        },
+      ]),
+  {
+    name: "a partial entry loses its gap",
+    change: (manifest) => {
+      delete entryOf(manifest.systemCallbacks, "feedback-report").gap
+    },
+    expects: "system callback feedback-report is partial and does not say what is missing",
+  },
+  {
+    name: "a channel nobody needs here loses its reason",
+    change: (manifest) => {
+      delete entryOf(manifest.ipc, "ipc.skill-consent").justification
+    },
+    expects: "IPC capability ipc.skill-consent needs no mcp-skill-consents-changed and does not say why",
+  },
+  {
+    name: "an unserved channel is passed off as verified",
+    change: (manifest) => {
+      entryOf(manifest.ipc, "ipc.wipe").status = "verified"
+    },
+    expects: "IPC capability ipc.wipe is verified and leaves storage-usage unserved",
+  },
+  {
+    name: "a missing feature is given a native level",
+    change: (manifest) => {
+      entryOf(manifest.systemCallbacks, "cli-installer").evidenceLevel = "④"
+    },
+    expects: "system callback cli-installer has no native counterpart and claims more than a gap at ②",
+  },
+  {
+    name: "a missing feature is there after all",
+    change: (manifest) => {
+      entryOf(manifest.systemCallbacks, "cli-installer").absentInNative!.push("launch_config")
+    },
+    expects: "system callback cli-installer says the native desktop has no `launch_config`, and",
+  },
+  ...UPSTREAM_GROUPS.map((id) => ({
+    name: `upstream group ${id} is deleted`,
+    change: (manifest: T24Manifest) => without(manifest.upstreamGroups, id),
+    expects: `upstream group ${id} has no mapping`,
+  })),
+  {
+    name: "a recorded upstream fact is altered",
+    change: (manifest) => {
+      entryOf(manifest.upstreamGroups, "engine-server-event-stream").facts[0]!.equals = "altered"
+    },
+    expects: "upstream group engine-server-event-stream expects",
+  },
+  {
+    name: "an active authority is deleted",
+    change: (manifest) => without(manifest.authorities, "execution-fence-scope"),
+    expects: "active authority execution-fence-scope has no mapping",
+  },
+  {
+    name: "an authority nobody registered is added",
+    change: (manifest) => {
+      manifest.authorities.push({ ...manifest.authorities[0]!, id: "no-such-authority" })
+    },
+    expects: "active authority no-such-authority is mapped and does not exist in its live source",
+  },
+  {
+    name: "a batch is credited with what it did not do",
+    change: (manifest) => {
+      entryOf(manifest.authorities, "chat-install-main-owned").closedBy = ["#2058"]
+    },
+    expects: "authority chat-install-main-owned credits #2058",
+  },
+  {
+    name: "a TypeScript proof is passed off as a native one",
+    change: (manifest) => {
+      manifest.authorities.find((row) => row.proofSide === "engine-ts")!.evidenceLevel = "⑤"
+    },
+    expects: "claims ⑤ for the native desktop with TypeScript proofs only",
+  },
+  {
+    name: "an EP-14 correction is deleted",
+    change: (manifest) => without(manifest.ep14Corrections, "execution-host-is-bundled"),
+    expects: "EP-14 correction execution-host-is-bundled has no mapping",
+  },
+]
+
+/** The mutations the verifier let through or named wrongly. */
+export function missedMutations(mutations = T24_MUTATIONS): string[] {
+  return mutations.flatMap(({ name, change, expects }) => {
+    const manifest = structuredClone(T24_MANIFEST)
+    change(manifest)
+    const { errors } = verifyT24Parity(manifest)
+    return errors.some((error) => error.includes(expects))
+      ? []
+      : [`${name}: expected "${expects}", got ${JSON.stringify(errors.slice(0, 3))}`]
+  })
+}
+
+// ── the command ──────────────────────────────────────────────────────────────────────────────
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const { ok, errors, summary } = verifyT24Parity()
+  const missed = missedMutations()
+  const passed = ok && missed.length === 0
+  const compact = { ...summary, negativeChecks: T24_MUTATIONS.length, negativeChecksPassed: missed.length === 0 }
+  console.log(
+    process.argv.includes("--json")
+      ? JSON.stringify(
+          {
+            schemaVersion: 1,
+            ticket: "S4-2 T24 + EP-14",
+            ok: passed,
+            summary: compact,
+            errors: [...errors, ...missed],
+            manifest: T24_MANIFEST,
+          },
+          null,
+          2,
+        )
+      : JSON.stringify(compact, null, 2),
+  )
+  for (const error of [...errors, ...missed]) console.error(error)
+  process.exitCode = passed ? 0 : 1
+}

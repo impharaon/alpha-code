@@ -8,7 +8,8 @@
 //! composer and read off the frame, and a chat opened again shows its history. Two windows answer
 //! one approval and only the first answer takes effect; a connection of the engine waits at the
 //! loopback proxy for the same cards, and what was allowed ends the moment it is taken back. The
-//! engine runs the connectors and keeps their sign-ins.
+//! engine runs the connectors and keeps their sign-ins. Before an engine starts, its host has written
+//! what it reads and tells it whom it works for.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod engine_connectors;
@@ -1289,5 +1290,452 @@ mod approvals {
         host.poll_background();
         host.flush_background();
         assert_eq!((pending(&host), replies.sent().len()), (vec![request("apr_after")], 2), "the user is asked");
+    }
+}
+
+/// What the host writes and decides before an engine starts, and what it sees and tells it afterwards.
+/// The activator is the one of Production, on a real process that speaks the engine's protocol.
+mod launch_inputs {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use codepuppy_account::{AccountIdentity, CredentialTable, RestoredAccount, StoredAuth};
+    use codepuppy_contracts::entities::{
+        AccountEpoch, AccountId, EngineGeneration, EnginePurpose, ServerOwner, SessionId,
+    };
+    use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
+    use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant, SequentialIdMint};
+    use codepuppy_contracts::primitives::{LeaseOwner, Sha256Digest};
+    use codepuppy_contracts::telemetry::StartupMilestone;
+    use codepuppy_desktop::composition::engine::{
+        EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineReadiness, EngineRuntimePorts,
+        EngineSite, EngineStart, LazyEngine,
+    };
+    use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
+    use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey};
+    use codepuppy_desktop::runtime::{RuntimeDiagnostics, StartFailure, StopReport};
+    use codepuppy_desktop::{CompositionProfile, DesktopHost, HostSeams, Surface, compose_for_profile};
+    use codepuppy_engine::sidecar_wire::{BootstrapInput, UnattendedSession};
+    use codepuppy_engine::{
+        EngineApproval, EngineLiveNotification, EngineReadError, ManagedLimits, ManagedNodeRuntime, UnattendedDelivery,
+    };
+    use codepuppy_platform::SystemClock;
+    use codepuppy_session::timeline::HistorySnapshot;
+    use codepuppy_storage::engine_config_path;
+    use serde_json::{Value, json};
+
+    use crate::production::{CountingEngine, Outside, open_drawn, poll_until, sign_in, sign_out};
+    use crate::support::*;
+
+    /// Waits for the engine to confirm a list; it answers at once.
+    const SOON: Duration = Duration::from_secs(10);
+
+    /// The server that speaks the engine's protocol, which first prints what it finds at the moment it
+    /// is told to start: its instruction files and its configuration. It confirms every list of
+    /// unattended sessions.
+    const ENTRY: &str = r#"
+        import { existsSync, readFileSync } from "node:fs"
+        process.parentPort.on("message", ({ data }) => {
+          if (data.type === "codepuppy.unattended.live") {
+            console.log("unattended", ...data.sessions.map((one) => one.sessionID))
+            return process.parentPort.postMessage({ type: "codepuppy.unattended.ack", seq: data.seq, nonce: data.nonce })
+          }
+          if (data.type !== "start") return
+          const root = data.bootstrap.paths.userData
+          const read = (file) => (existsSync(`${root}/${file}`) ? readFileSync(`${root}/${file}`, "utf8") : null)
+          const found = Object.fromEntries(FILES.map((file) => [file, read(file)]))
+          for (const [file, text] of Object.entries(found)) {
+            const lines = text === null ? ["(missing)"] : text.split("\n").filter(Boolean)
+            for (const line of lines) console.log(`found ${file}: ${line}`)
+          }
+        })
+    "#;
+
+    /// A file below the data root, by its path in there.
+    type Below = fn(&ResolvedDataLayout) -> String;
+    const IDENTITY: Below = |layout| below(layout, layout.path(LayoutKey::Identity));
+    const BEHAVIOR: Below = |layout| below(layout, layout.path(LayoutKey::Behavior));
+    const CONFIG: Below = |layout| below(layout, &engine_config_path(layout, EnginePurpose::Interactive));
+
+    fn below(layout: &ResolvedDataLayout, path: &Path) -> String {
+        path.strip_prefix(layout.root()).unwrap().to_str().unwrap().to_owned()
+    }
+
+    struct Bench {
+        root: TempRoot,
+        app: PathBuf,
+        activator: Arc<ManagedEngineActivator>,
+        generation: AtomicU64,
+    }
+
+    impl Bench {
+        fn new(name: &str) -> Self {
+            Self::installed(name, false)
+        }
+
+        /// On an installation that has the extension or not.
+        fn installed(name: &str, extension: bool) -> Self {
+            let root = TempRoot::new(name, BuildChannel::Dev);
+            let app = root.path.with_file_name(format!("{}-app", root.path.file_name().unwrap().to_str().unwrap()));
+            std::fs::create_dir_all(&app).unwrap();
+            let app = std::fs::canonicalize(app).unwrap();
+            let engine = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs");
+            let layout = root.compose().layout;
+            let files = [IDENTITY, BEHAVIOR, CONFIG].map(|file| file(&layout));
+            let entry = app.join("engine.mjs");
+            let script = format!("import {:?}\n{}", format!("file://{}", engine.display()), ENTRY);
+            std::fs::write(&entry, script.replace("FILES", &json!(files).to_string())).unwrap();
+            let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|folder| folder.join("node"))
+                .find(|file| file.is_file())
+                .expect("the live tests need `node` on PATH");
+            let install = EngineInstall {
+                runtime: ManagedNodeRuntime::Node(node),
+                // This server enters no fence; that the module is there is all a start looks for.
+                fence_addon: entry.clone(),
+                ext_plugin: extension.then(|| {
+                    std::fs::create_dir_all(app.join("codepuppy-ext")).unwrap();
+                    std::fs::write(app.join("codepuppy-ext/server.js"), "").unwrap();
+                    app.join("codepuppy-ext")
+                }),
+                office_manifest: app.join("tools.json"),
+                entry,
+            };
+            let limits = ManagedLimits { drain: Duration::from_secs(2), ..ManagedLimits::DEFAULT };
+            let config = ManagedEngineConfig { install, home: Some(app.join("home")), limits };
+            let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+            let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+            Self { root, app, activator, generation: AtomicU64::new(1) }
+        }
+
+        fn layout(&self) -> ResolvedDataLayout {
+            self.root.compose().layout
+        }
+
+        fn write(&self, key: LayoutKey, text: &str) {
+            let path = self.layout().path(key).to_path_buf();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        /// The Production host on this activator.
+        fn host(&self, outside: &Outside) -> DesktopHost {
+            let seams = HostSeams { engine: Some(self.activator.clone()), ..outside.seams() };
+            let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+            let composed = compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams);
+            composed.unwrap().desktop_host(outside.config())
+        }
+
+        fn start(&self, account_epoch: AccountEpoch) -> EngineStart {
+            EngineStart {
+                purpose: EnginePurpose::Interactive,
+                account_epoch,
+                generation: EngineGeneration::new(self.generation.fetch_add(1, Ordering::SeqCst)),
+                cancel: CancelFlag::default(),
+            }
+        }
+
+        /// What an engine started now would be told.
+        fn told(&self, account_epoch: AccountEpoch) -> BootstrapInput {
+            self.activator.spec(&self.start(account_epoch)).unwrap().bootstrap
+        }
+
+        fn run(&self, account_epoch: AccountEpoch) -> EngineRuntimePorts {
+            self.activator.activate_engine(&self.start(account_epoch)).unwrap()
+        }
+
+        /// The lines of `file` as the running engine found them when it was told to start.
+        fn found(&self, file: Below) -> Vec<String> {
+            let mark = format!("found {}: ", file(&self.layout()));
+            let process = self.activator.process(EnginePurpose::Interactive).unwrap();
+            let lines = process.output();
+            lines.iter().filter_map(|line| line.strip_prefix(&mark)).map(str::to_owned).collect()
+        }
+
+        fn stop(&self, engine: &EngineRuntimePorts) {
+            assert_eq!(self.activator.deactivate_engine(engine.instance, 5_000), StopReport::Released);
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.app);
+        }
+    }
+
+    fn says(lines: &[String], part: &str) -> bool {
+        lines.iter().any(|line| line.contains(part))
+    }
+
+    const EPOCH: AccountEpoch = AccountEpoch::new(1);
+
+    #[test]
+    fn a_first_start_finds_its_instructions_and_a_valid_configuration_already_written() {
+        let bench = Bench::new("c3-first");
+        assert!(!bench.layout().path(LayoutKey::Config).exists(), "nobody configured anything");
+        let engine = bench.run(EPOCH);
+        let (identity, behavior) = (bench.found(IDENTITY), bench.found(BEHAVIOR));
+        assert!(says(&identity, "You are running inside **Code Puppy**"), "{identity:?}");
+        assert!(says(&identity, "Web search is enabled"), "{identity:?}");
+        assert!(says(&identity, "were not ready when this engine started"), "nobody is signed in: {identity:?}");
+        assert!(!says(&identity, "Computer use is on"), "{identity:?}");
+        assert!(says(&behavior, "# Code Puppy response guidance"), "{behavior:?}");
+        assert_eq!(bench.found(CONFIG), ["{}"]);
+        bench.stop(&engine);
+
+        // One that was valid is what the engine goes on with while the user's own is broken.
+        bench.write(LayoutKey::Config, r#"{ "model": "deepseek/deepseek-chat", /* mine */ }"#);
+        let engine = bench.run(EPOCH);
+        let valid = bench.found(CONFIG);
+        assert!(says(&valid, "deepseek/deepseek-chat"), "{valid:?}");
+        bench.stop(&engine);
+        bench.write(LayoutKey::Config, "{ \"model\": ");
+        let engine = bench.run(EPOCH);
+        assert_eq!(bench.found(CONFIG), valid);
+        bench.stop(&engine);
+    }
+
+    #[test]
+    fn factory_skills_and_live_packages_reach_the_engine_and_disabled_ones_do_not() {
+        let bench = Bench::new("c3-skills");
+        assert_eq!(bench.told(EPOCH).factory_skill_dirs, [""; 0], "this installation has none");
+        let factory = bench.app.join("skills");
+        std::fs::create_dir_all(factory.join("review")).unwrap();
+        let factory = factory.to_str().unwrap();
+        assert_eq!(bench.told(EPOCH).factory_skill_dirs, [factory]);
+
+        // `state/engine/skills` also keeps what is switched off; the snapshot names what is not.
+        let projected = bench.layout().path(LayoutKey::EngineSkills).to_path_buf();
+        for package in ["on", "off"] {
+            std::fs::create_dir_all(projected.join(package)).unwrap();
+        }
+        let on = projected.join("on").to_str().unwrap().to_owned();
+        let computer = json!({ "kind": "mcp", "sourceName": "codepuppy-computer-use" });
+        let snapshot = json!({
+            "v": 1, "revision": 1, "projectTrust": [],
+            "enabledSkillDirs": [{ "scope": "global", "dir": on }],
+            "packages": [{
+                "packageId": "package:computer-use", "provider": "bundled",
+                "entries": [{ "entry": computer, "enabled": true, "tripped": false }],
+            }],
+        });
+        bench.write(LayoutKey::RuntimeSnapshot, &snapshot.to_string());
+        bench.write(LayoutKey::Config, r#"{ "skills": ["/mine"] }"#);
+        let engine = bench.run(EPOCH);
+        let config: Value = serde_json::from_str(&bench.found(CONFIG).concat()).unwrap();
+        assert_eq!(config, json!({ "skills": [factory, on, "/mine"] }));
+        assert!(says(&bench.found(IDENTITY), "Computer use is on"));
+        bench.stop(&engine);
+    }
+
+    #[test]
+    fn only_a_saved_choice_against_memories_switches_them_off() {
+        let bench = Bench::new("c3-memory");
+        let disabled = || bench.told(EPOCH).memory_inject_disabled;
+        assert!(!disabled(), "nothing is saved yet");
+        for (ui, expected) in [
+            (json!({ "memory": { "inject": false } }), true),
+            (json!({ "memory": { "inject": true } }), false),
+            (json!({}), false),
+            // Not a valid choice, so none.
+            (json!({ "memory": { "inject": false }, "theme": 7 }), false),
+        ] {
+            bench.write(LayoutKey::Settings, &json!({ "v": 1, "ui": ui }).to_string());
+            assert_eq!(disabled(), expected, "{ui}");
+        }
+        bench.write(LayoutKey::Settings, "{ \"v\": 1, \"ui\":");
+        assert!(!disabled(), "a broken file is no choice");
+    }
+
+    /// The name the rules of `account` go by outside the host.
+    fn partition(account: &str) -> Option<String> {
+        Some(format!("acct:{}", Sha256Digest::hash_bytes(account.as_bytes()).to_hex()))
+    }
+
+    #[test]
+    fn an_engine_is_told_who_is_signed_in_and_that_the_cloud_is_ready_for_them() {
+        let (bench, outside) = (Bench::new("c3-account"), Outside::new(CountingEngine::managed()));
+        let host = bench.host(&outside);
+        let (window, _rt) = open_drawn(&host, Surface::Settings);
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        let epoch = || host.account_snapshot().unwrap().epoch;
+        assert_eq!(bench.told(epoch()).policy_account, None, "nobody is signed in");
+
+        sign_in(&host, &outside, window, "user-7");
+        let engine = bench.run(epoch());
+        let told = bench.told(epoch()).policy_account;
+        assert_eq!(told, partition("user-7"), "and never by the account's own id");
+        let identity = bench.found(IDENTITY);
+        assert!(
+            says(&identity, "cloud tools are ready for the signed-in account: `cloud_web_search`, "),
+            "{identity:?}"
+        );
+        assert!(bench.activator.refresh_models(engine.instance), "nothing changed");
+        bench.stop(&engine);
+
+        sign_out(&host, window);
+        assert_eq!(bench.told(epoch()).policy_account, None);
+        let engine = bench.run(epoch());
+        assert!(says(&bench.found(IDENTITY), "were not ready when this engine started"));
+        bench.stop(&engine);
+    }
+
+    /// A restored sign-in may keep the epoch the host started at, so the epoch alone does not tell that an
+    /// engine was started for nobody.
+    #[test]
+    fn an_engine_started_before_the_account_was_known_makes_way_for_one_that_works_for_it() {
+        let (bench, outside) = (Bench::new("c3-restored"), Outside::new(CountingEngine::managed()));
+        let host = bench.host(&outside);
+        let account = host.account_service().unwrap();
+        let epoch = account.snapshot().epoch;
+        let engine = bench.run(epoch);
+        assert!(bench.activator.refresh_models(engine.instance));
+
+        let identity = AccountIdentity {
+            account_id: AccountId::new("user-7").unwrap(),
+            display_name: String::from("seven"),
+            masked_phone_or_email: String::from("s***@example.test"),
+        };
+        // Its credentials are gone, so what models are called with stays the same.
+        let stored = StoredAuth { epoch, identity, edition: None, table: CredentialTable::default() };
+        account.restore_signed_in(RestoredAccount { auth: Some(stored), ..RestoredAccount::default() });
+        assert_eq!(account.snapshot().epoch, epoch);
+        assert!(!bench.activator.refresh_models(engine.instance), "it works for nobody");
+        bench.stop(&engine);
+        let engine = bench.run(epoch);
+        assert!(bench.activator.refresh_models(engine.instance), "the next one is up to date");
+        assert_eq!(bench.told(epoch).policy_account, partition("user-7"));
+        bench.stop(&engine);
+    }
+
+    /// The host's own engine over `activator`, and where it notes its milestones.
+    fn lazy(
+        activator: Arc<dyn EngineActivatorPort>,
+        clock: Arc<dyn ClockPort>,
+    ) -> (LazyEngine, Arc<RuntimeDiagnostics>) {
+        let diagnostics = Arc::new(RuntimeDiagnostics::default());
+        let site = EngineSite {
+            channel: BuildChannel::Dev,
+            data_root: DataRootKey::of_path(Path::new("/data")),
+            account_epoch: EPOCH,
+            generation: EngineGeneration::new(1),
+        };
+        let engine =
+            LazyEngine::new(activator, site, clock, Arc::new(SequentialIdMint::default()), diagnostics.clone());
+        (engine, diagnostics)
+    }
+
+    /// An engine whose start takes the time its test says, on the clock of that test.
+    struct TimedStart {
+        clock: Arc<ManualClock>,
+        /// Between the first answer and the extension; `None` for an engine without one.
+        extension_after_ms: Option<u32>,
+        /// Between the moment it is ready and the end of the start.
+        rest_ms: u32,
+    }
+
+    struct TimedLive {
+        clock: Arc<ManualClock>,
+        http_ready_at: MonotonicInstant,
+        extension_ready_at: Option<MonotonicInstant>,
+    }
+
+    impl EngineActivatorPort for TimedStart {
+        fn engine_owner(&self) -> ServerOwner {
+            ServerOwner::Managed
+        }
+
+        fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+            let ports = CountingEngine::managed().activate_engine(start)?;
+            let http_ready_at = self.clock.monotonic();
+            let extension_ready_at = self.extension_after_ms.map(|after| {
+                self.clock.advance_millis(after);
+                self.clock.monotonic()
+            });
+            self.clock.advance_millis(self.rest_ms);
+            let live = TimedLive { clock: self.clock.clone(), http_ready_at, extension_ready_at };
+            Ok(EngineRuntimePorts { live: Arc::new(live), ..ports })
+        }
+
+        fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
+            StopReport::Released
+        }
+
+        fn disconnect_engine(&self, _: EngineInstanceId) {}
+    }
+
+    impl EngineLivePort for TimedLive {
+        fn next_notification(&self) -> Option<EngineLiveNotification> {
+            None
+        }
+
+        fn history(&self, _: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+            Err(EngineReadError::SessionNotFound)
+        }
+
+        fn pending_approvals(&self, _: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+            Ok(Vec::new())
+        }
+
+        fn extension_active(&self) -> bool {
+            self.extension_ready_at.is_some()
+        }
+
+        fn readiness(&self) -> Option<EngineReadiness> {
+            let now = self.clock.monotonic();
+            let since = |at: MonotonicInstant| Duration::from_nanos(now.saturating_elapsed_since(at));
+            Some(EngineReadiness {
+                http_ready: since(self.http_ready_at),
+                extension_ready: self.extension_ready_at.map(since),
+            })
+        }
+    }
+
+    #[test]
+    fn the_answer_of_an_engine_and_its_extension_are_milestones_of_their_own() {
+        let at = |millis: u64| Some(MonotonicInstant::from_nanos(millis * 1_000_000));
+        for (extension_after_ms, extension_at) in [(Some(30), at(130)), (None, None)] {
+            let clock = clock();
+            clock.advance_millis(100);
+            let start = TimedStart { clock: clock.clone(), extension_after_ms, rest_ms: 20 };
+            let (engine, diagnostics) = lazy(Arc::new(start), clock);
+            let held = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
+            let milestones = diagnostics.milestones();
+            assert_eq!(milestones.get(&StartupMilestone::EngineHttpReady).copied(), at(100));
+            assert_eq!(milestones.get(&StartupMilestone::ExtensionActivated).copied(), extension_at);
+            engine.give_back(held);
+        }
+    }
+
+    fn unattended(id: &str) -> UnattendedSession {
+        UnattendedSession { session_id: id.to_owned(), agent: None, prompt_id: format!("msg_{id}") }
+    }
+
+    #[test]
+    fn the_running_engine_confirms_its_unattended_sessions_and_when_it_was_seen_ready() {
+        for extension in [true, false] {
+            let bench = Bench::installed(if extension { "c3-ext" } else { "c3-bare" }, extension);
+            let (engine, diagnostics) = lazy(bench.activator.clone(), Arc::new(SystemClock::new()));
+            let publish = |sessions| engine.publish_unattended(EnginePurpose::Interactive, sessions, SOON);
+            assert_eq!(publish(vec![unattended("ses_a")]), UnattendedDelivery::NotDelivered);
+            assert!(!engine.is_running(EnginePurpose::Interactive), "a list starts no engine");
+
+            let held = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
+            let milestones = diagnostics.milestones();
+            let http = milestones[&StartupMilestone::EngineHttpReady];
+            let extended = milestones.get(&StartupMilestone::ExtensionActivated);
+            assert_eq!(extended.is_some_and(|at| *at > http), extension, "{milestones:?}");
+            assert_eq!(extended.is_some(), extension, "{milestones:?}");
+
+            assert_eq!(publish(vec![unattended("ses_a"), unattended("ses_b")]), UnattendedDelivery::Acknowledged);
+            assert_eq!(publish(Vec::new()), UnattendedDelivery::Acknowledged, "the list may become empty again");
+            let output = bench.activator.process(EnginePurpose::Interactive).unwrap().output();
+            let told: Vec<_> = output.iter().filter(|line| line.starts_with("unattended")).collect();
+            assert_eq!(told, ["unattended ses_a ses_b", "unattended"]);
+            engine.give_back(held);
+        }
     }
 }

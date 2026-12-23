@@ -36,14 +36,16 @@ use crate::client::{ClientTimeouts, EngineEndpoint, EngineInfo, HandshakeError};
 use crate::connection::{ConnectionIdentity, ConnectionSpec, EngineConnectionHandle, EngineConnections, OpenError};
 use crate::sidecar_wire::{
     BootstrapInput, CodePuppyBootstrap, CredentialsTable, EngineHeartbeat, EngineLaunch, FatalStartupError,
-    FenceRuntime, HostNotice, PackageManagerEnvironment, StartCommand, StartCommandInput, WireError,
+    FenceRuntime, HostNotice, PackageManagerEnvironment, StartCommand, StartCommandInput, UnattendedSession, WireError,
 };
 use crate::sse::EngineEventStream;
 
 mod environment;
 mod link;
 
-pub use self::link::{EngineStreamChannel, PendingReply, SidecarCall, SidecarReply, StreamEnded};
+pub use self::link::{
+    EngineStreamChannel, PendingReply, PublishedUnattended, SidecarCall, SidecarReply, StreamEnded, UnattendedDelivery,
+};
 use self::link::{Link, Pipes, Startup};
 
 /// The bridge an engine process runs first. It travels on the command line, so there is no copy on
@@ -242,6 +244,23 @@ pub struct StartedEngine {
     pub connection: EngineConnectionHandle,
     pub info: EngineInfo,
     pub events: EngineEventStream,
+    /// When it first answered an authenticated request, on the supervisor's clock.
+    pub http_ready_at: MonotonicInstant,
+    /// When it was seen to work with the desktop's own extension: it said so (its sidecar reports
+    /// ready with the extension active or not at all) and what it does arrives here. `None` for an
+    /// engine that was given no extension. Never before `http_ready_at`.
+    pub extension_ready_at: Option<MonotonicInstant>,
+}
+
+/// What bringing an engine up came to.
+struct Up {
+    connection: EngineConnectionHandle,
+    info: EngineInfo,
+    events: EngineEventStream,
+    /// It answered an authenticated request.
+    answered_at: MonotonicInstant,
+    /// Its events arrive too, and nothing is left to wait for.
+    usable_at: MonotonicInstant,
 }
 
 impl Running {
@@ -290,10 +309,7 @@ impl Running {
         }
     }
 
-    fn bring_up(
-        &self,
-        spec: ConnectionSpec,
-    ) -> Result<(EngineConnectionHandle, EngineInfo, EngineEventStream), StartError> {
+    fn bring_up(&self, spec: ConnectionSpec) -> Result<Up, StartError> {
         let deadline = self.after(self.limits.start);
         let listening = self.wait_ready(deadline)?;
         // The password goes to the address this launch chose and to no other.
@@ -303,6 +319,7 @@ impl Running {
         let connection = self.connections.open(spec)?;
         let _ = self.connection.set(connection.clone());
         let info = connection.handshake()?;
+        let answered_at = self.clock.monotonic();
         let events = connection.subscribe();
         if !connection.subscription().wait_connected(self.left(deadline)) {
             return Err(StartError::NoEvents);
@@ -315,7 +332,7 @@ impl Running {
         if !self.step(RuntimeEvent::Started { generation_matches_and_demand: true }) {
             return Err(StartError::Cancelled);
         }
-        Ok((connection, info, events))
+        Ok(Up { connection, info, events, answered_at, usable_at: self.clock.monotonic() })
     }
 
     fn stop(&self) -> StopReport {
@@ -428,6 +445,14 @@ impl ManagedEngineProcess {
     /// ends first the outcome is ambiguous.
     pub fn request<B: Serialize>(&self, kind: &str, reply_kind: &str, body: &B) -> Result<PendingReply, WireError> {
         self.running.link.request(kind, reply_kind, body)
+    }
+
+    /// Tells the engine's extension every session that now runs without anybody to ask, in place of the
+    /// list before. The extension counts one as unattended only once it confirmed the list
+    /// ([`PublishedUnattended::wait`]). Refused once the engine ended.
+    pub fn publish_unattended(&self, sessions: Vec<UnattendedSession>) -> Result<PublishedUnattended, WireError> {
+        let nonce = mint_token(&OsSecretSource).map_err(|_| WireError::InvalidField("unattended nonce"))?;
+        self.running.link.publish_unattended(nonce.expose_secret().to_owned(), sessions)
     }
 
     /// Opens a stream to the engine. A message of a `codepuppy.` kind whose body carries
@@ -552,7 +577,14 @@ impl ManagedEngineSupervisor {
             process
         };
         match process.running.bring_up(launch.connection) {
-            Ok((connection, info, events)) => Ok(StartedEngine { process, connection, info, events }),
+            Ok(Up { connection, info, events, answered_at, usable_at }) => Ok(StartedEngine {
+                process,
+                connection,
+                info,
+                events,
+                http_ready_at: answered_at,
+                extension_ready_at: spec.bootstrap.paths.ext.is_some().then_some(usable_at),
+            }),
             Err(cause) => {
                 process.running.step(RuntimeEvent::StartFailed);
                 process.running.stop();

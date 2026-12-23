@@ -49,7 +49,7 @@ fn shell_facts(directory: &CanonicalDirectory, command: &str) -> ApprovalFacts {
         origin: ToolOrigin::Builtin,
         namespace: None,
         action: ApprovalAction::Shell { program: String::from("cargo") },
-        normalized_resources: vec![String::from("cargo"), command.to_owned()],
+        normalized_resources: vec![format!("cargo {command}")],
         binding_evidence_digest: None,
         workspace_directory: Some(directory.clone()),
         target_identity: None,

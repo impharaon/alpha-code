@@ -948,3 +948,6 @@ docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blo
 docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/ARCHITECTURE.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
 docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/GLOSSARY.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
 docs/runbooks/upstream-development.md	alpha-code	1	external-anchor	GitHub 仓库属主或跨仓决定的限定名
+scripts/native-package/verify-coexistence.ts	ALPHA_ENV:	1	external-anchor	旧端自己的构建入口(packages/ui-mac/scripts/main-build-contract.ts)只认这个变量名,并存验证按它的原名传入。
+scripts/native-package/verify-coexistence.ts	Support/alpha-code-state/env	1	historical	机主电脑上已装旧端写下的状态目录;并存验证只读它,用来证明没有被改动。
+scripts/native-package/verify-coexistence.ts	alpha.jsonc	1	historical	机主电脑上已装旧端写下的配置文件名;并存验证只读它,用来证明没有被改动。

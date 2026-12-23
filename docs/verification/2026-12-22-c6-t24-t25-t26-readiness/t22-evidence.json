@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "status": "passed",
-  "checkedAt": "2026-12-23T00:09:48.131Z",
+  "checkedAt": "2026-12-23T16:59:42.868Z",
   "machine": {
     "platform": "macOS-arm64",
     "model": "Mac16,11",
@@ -12,9 +12,9 @@
     "kernel": "25.3.0",
     "power": "AC Power",
     "loadAverage": [
-      2.86,
-      3.13,
-      3.17
+      3.25,
+      3.1,
+      3.16
     ]
   },
   "candidate": {
@@ -23,22 +23,22 @@
     "channel": "dev",
     "version": "0.1.0",
     "bundleId": "com.tide.codepuppy.native.dev",
-    "sourceCommit": "6692a3b5fa46f50ec840ac2c1349b91af36cb98b",
+    "sourceCommit": "a0cf8108e1d1896d9e807f34909636d17e817032",
     "modified": [],
     "node": "22.22.3",
     "engine": "2.2.5",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "bun": "1.4.4",
-    "desktopBytes": 45014832,
-    "bundleBytes": 211461198,
+    "desktopBytes": 47943008,
+    "bundleBytes": 214389531,
     "files": 55,
-    "bundleSha256": "18ea7b0df16e6ae56afa3fb96055a32ac35c77282d7b812f6a4e4d2e7d97b4c4",
+    "bundleSha256": "b00780870487989adbab8a631bfc2edb1f4e28b0b9202e827ff0e521f3e780e9",
     "sbom": {
       "components": 175,
-      "sha256": "eeaecaad41a64650ca2d6952784e60610569887d20b2ee42272f9cfee44c9ef5"
+      "sha256": "3a6935f711c30c508367fa38a4ac7fc587d9d1757db5fd69dd710adb37f37caa"
     },
     "manifest": {
-      "keyId": "cd887b3452a4dfdf3799487116b38e364df186c5506ae97fb72d3f85c42cef83",
+      "keyId": "67f0834ca3033beeae13dff81b3b2990b230cd68f3639bc974e59f8a4d775eb3",
       "testKey": true
     },
     "macSigning": {
@@ -51,9 +51,9 @@
   },
   "journey": {
     "test": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
-    "testProgramSha256": "7db1ad8d70be3c2147f8ab5aba683ba8677d00d4ac0e5458095599415cd16fc1",
+    "testProgramSha256": "76dcb67b71e5ad85794579c8a0a0c207f627eb935ad838fbe5e53dabc33ed58e",
     "exit": 0,
-    "seconds": 8.8,
+    "seconds": 31,
     "environment": [
       "CODEPUPPY_CANDIDATE_APP",
       "HOME",
@@ -62,19 +62,22 @@
     ],
     "programs": [
       "/Applications/CodePuppyNative.app/Contents/Resources/runtimes/engine/node/bin/node",
-      "/runner/candidate_core_journey",
-      "/usr/sbin/lsof"
+      "/runner/candidate_core_journey"
     ],
-    "samples": 65,
-    "openedFiles": 27,
+    "samples": 223,
+    "openedFiles": 38,
     "openedOutsideItsOwnFolder": [
       "/",
       "/Library/Preferences/Logging",
+      "/System/Library/AssetsV2",
       "/System/Library/Fonts",
+      "/System/Library/PrivateFrameworks",
       "/dev/null",
       "/private/var/db",
       "/usr/lib/dyld",
-      "/usr/share/icu"
+      "/usr/share/icu",
+      "/usr/share/langid",
+      "/usr/share/tokenizer"
     ],
     "developerFiles": 0,
     "electronFiles": 0,
@@ -82,10 +85,10 @@
   },
   "reopen": {
     "desktopHosts": 2,
-    "desktopProcesses": 1,
+    "desktopProcesses": 2,
     "engineProcesses": 2,
-    "how": "the second DesktopHost is assembled in the same test process and the same Machine, over the data root the first one left; the engine of the unpacked candidate is started again as a new process",
-    "acrossDesktopProcesses": "the packaged program is started again on its own data root by --headless-smoke and --engine-smoke only (verify-candidate.ts), which open no window and go through no step of this journey"
+    "how": "each start is a new process of the operating system. The second begins when the first has ended and nothing it started is left; the two share the data root, the file that stands for the key store, and the servers of the test. Font size, account, models, chosen model and folder are there before the second start has an engine; the chat is found in the list of past ones and read from a new process of the candidate's engine",
+    "packagedProgram": "the program of the application itself is started again on its own data root by --headless-smoke and --engine-smoke only (verify-candidate.ts), which open no window and go through no step of this journey"
   },
   "trace": [
     {
@@ -97,6 +100,21 @@
     },
     {
       "ids": {
+        "engineProcesses": 0,
+        "keyStoreReads": 0,
+        "requests": 0
+      },
+      "step": "first frame"
+    },
+    {
+      "ids": {
+        "after": 17,
+        "before": 14
+      },
+      "step": "font size"
+    },
+    {
+      "ids": {
         "accountEpoch": 2,
         "before": 1
       },
@@ -104,25 +122,74 @@
     },
     {
       "ids": {
+        "provider": "deepseek"
+      },
+      "step": "a key of a built-in provider"
+    },
+    {
+      "ids": {
+        "model": "lab-large",
+        "provider": "my-lab"
+      },
+      "step": "a custom provider"
+    },
+    {
+      "ids": {
+        "pagesOfTheDocument": 2,
+        "picture": {
+          "bytes": 3840,
+          "height": 24,
+          "width": 40
+        }
+      },
+      "step": "preview"
+    },
+    {
+      "ids": {
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:63260",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000031",
+          "prompts": 2
+        },
+        "model": {
+          "request": 4,
+          "toolCall": "call_shell",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000031",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "read only"
+    },
+    {
+      "ids": {
         "approval": {
-          "messageId": "msg_2a03b85f7001a5fDuHto66veZu",
-          "requestId": "per_2a03b8636001Xl1FkvnpoJf5gb",
+          "messageId": "msg_2a3d7cae10017y8LK4nZjbTp2z",
+          "requestId": "per_2a3d7cafc0016Z8nbJoek5UvX4",
           "toolCall": "call_once"
         },
         "engine": {
-          "endpoint": "http://127.0.0.1:50407",
+          "endpoint": "http://127.0.0.1:63260",
           "generation": 3,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000014",
-          "prompts": 1
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000036",
+          "prompts": 3
         },
         "model": {
-          "request": 2,
+          "request": 6,
           "toolCall": "call_once",
-          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000014",
-          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000036",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "ui": {
           "action": "conversation/send",
@@ -134,24 +201,24 @@
     {
       "ids": {
         "approval": {
-          "messageId": "msg_2a03b868e001LO5n6jSl5xdJTp",
-          "requestId": "per_2a03b86a50013W8gICD7gCGdt0",
+          "messageId": "msg_2a3d7cb5c001uvaq6dHfLGGi2j",
+          "requestId": "per_2a3d7cb70001fN4d9EDH97fD43",
           "toolCall": "call_always"
         },
         "engine": {
-          "endpoint": "http://127.0.0.1:50407",
+          "endpoint": "http://127.0.0.1:63260",
           "generation": 3,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000026",
-          "prompts": 2
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000044",
+          "prompts": 4
         },
         "model": {
-          "request": 4,
+          "request": 8,
           "toolCall": "call_always",
-          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000026",
-          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000044",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "ui": {
           "action": "conversation/send",
@@ -164,19 +231,19 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:50407",
+          "endpoint": "http://127.0.0.1:63260",
           "generation": 3,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000034",
-          "prompts": 3
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000052",
+          "prompts": 5
         },
         "model": {
-          "request": 6,
+          "request": 10,
           "toolCall": "call_ruled",
-          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000034",
-          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000052",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "ui": {
           "action": "conversation/send",
@@ -187,116 +254,387 @@
     },
     {
       "ids": {
-        "approval": null,
+        "approval": {
+          "messageId": "msg_2a3d7cc340012bVVHE4Bn83L0s",
+          "requestId": "per_2a3d7cc47001scQgteUUfXsY9a",
+          "toolCall": "call_planted"
+        },
         "engine": {
-          "endpoint": "http://127.0.0.1:50407",
+          "endpoint": "http://127.0.0.1:63260",
           "generation": 3,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000042",
-          "prompts": 4
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000057",
+          "prompts": 6
         },
         "model": {
-          "request": 7,
-          "toolCall": null,
-          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+          "request": 12,
+          "toolCall": "call_planted",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000042",
-          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000057",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "ui": {
           "action": "conversation/send",
           "window": 2
         }
       },
-      "step": "fourth prompt, stopped"
+      "step": "planted approvals"
     },
     {
       "ids": {
-        "approval": null,
+        "approval": {
+          "messageId": "msg_2a3d7cc92001I9X4RvGzLVKz8L",
+          "requestId": "per_2a3d7cca0001ixd1j0jsxoGa9I",
+          "toolCall": "call_install"
+        },
         "engine": {
-          "endpoint": "http://127.0.0.1:50407",
+          "endpoint": "http://127.0.0.1:63260",
           "generation": 3,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000049",
-          "prompts": 5
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000065",
+          "prompts": 7
         },
         "model": {
-          "request": 8,
-          "toolCall": null,
-          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+          "request": 14,
+          "toolCall": "call_install",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000049",
-          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000065",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "ui": {
           "action": "conversation/send",
           "window": 2
         }
       },
-      "step": "fifth prompt, over a broken stream"
+      "step": "an extension from the chat"
     },
     {
       "ids": {
-        "answered": false,
-        "model": "lab-large",
-        "tunnel": "lab.example.test:443"
+        "package": "local:c1d2bbf8708fcd0bad6691e3ccce6d49"
       },
-      "step": "a custom model"
+      "step": "a connector of another tool"
     },
     {
       "ids": {
-        "answered": false,
-        "model": "deepseek-flash",
-        "tunnel": "api.deepseek.com:443"
+        "approval": {
+          "messageId": "msg_2a3d81bc3001D332Uzm6quwZ5W",
+          "requestId": "per_2a3d81bf1001kqORrmcq3ADCEK",
+          "toolCall": "call_day"
+        },
+        "engine": {
+          "endpoint": "http://127.0.0.1:63260",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000075",
+          "prompts": 8
+        },
+        "model": {
+          "request": 16,
+          "toolCall": "call_day",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000075",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "a question of a connector"
+    },
+    {
+      "ids": {
+        "approval": {
+          "messageId": "msg_2a3d81c8a001irDhLQ6jhVlfNb",
+          "requestId": "per_2a3d81cb6001OrdQDDosCaFv4V",
+          "toolCall": "call_outside"
+        },
+        "engine": {
+          "endpoint": "http://127.0.0.1:63260",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000085",
+          "prompts": 9
+        },
+        "model": {
+          "request": 18,
+          "toolCall": "call_outside",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000085",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "a folder outside the project"
+    },
+    {
+      "ids": {
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:63260",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000108",
+          "prompts": 12
+        },
+        "model": {
+          "request": 23,
+          "toolCall": "call_free",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000108",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "without a sandbox"
+    },
+    {
+      "ids": {
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:63260",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000113",
+          "prompts": 13
+        },
+        "model": {
+          "request": 24,
+          "toolCall": null,
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000113",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "a prompt that is stopped"
+    },
+    {
+      "ids": {
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:63260",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000120",
+          "prompts": 14
+        },
+        "model": {
+          "request": 25,
+          "toolCall": null,
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000120",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "a prompt over a broken stream"
+    },
+    {
+      "ids": {
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:63260",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000131",
+          "prompts": 15
+        },
+        "model": {
+          "request": 27,
+          "toolCall": "call_plan",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000131",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "a plan"
+    },
+    {
+      "ids": {
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:63260",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000136",
+          "prompts": 16
+        },
+        "model": {
+          "request": 28,
+          "toolCall": null,
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000136",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
       },
       "step": "a byok model"
     },
     {
       "ids": {
-        "desktopPid": 49549,
-        "enginePid": 49729,
-        "ownedChildrenAfterExit": 0
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:63260",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000141",
+          "prompts": 17
+        },
+        "model": {
+          "request": 29,
+          "toolCall": null,
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000141",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "a custom model"
+    },
+    {
+      "ids": {
+        "desktopPid": 91176,
+        "enginePid": 91286,
+        "ownedChildrenAfterExit": 0,
+        "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
       },
       "step": "shutdown"
     },
     {
       "ids": {
-        "approval": null,
+        "account": "acct_t22",
+        "engineProcesses": 0,
+        "fontSize": 17,
+        "model": "lab-large",
+        "workspace": true
+      },
+      "step": "restored without an engine"
+    },
+    {
+      "ids": {
         "engine": {
-          "endpoint": "http://127.0.0.1:50497",
           "generation": 1,
-          "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000012",
-          "prompts": 8
-        },
-        "model": {
-          "request": 10,
-          "toolCall": "call_later",
-          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+          "prompts": 17
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000001_000000000012",
-          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000141",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "tier": "ask"
+      },
+      "step": "a chat of the last start"
+    },
+    {
+      "ids": {
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:63573",
+          "generation": 1,
+          "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000024",
+          "prompts": 18
+        },
+        "model": {
+          "request": 31,
+          "toolCall": "call_later",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000001_000000000024",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "ui": {
           "action": "conversation/send",
           "window": 1
         }
       },
-      "step": "a prompt after the next start"
+      "step": "a prompt after the restart"
     },
     {
       "ids": {
-        "desktopPid": 49549,
-        "enginePid": 49844,
-        "ownedChildrenAfterExit": 0
+        "approval": {
+          "messageId": "msg_2a3d82a020011nO2PTaMMJTlI3",
+          "requestId": "per_2a3d82a210014oaqGgjKIpGYEY",
+          "toolCall": "call_new"
+        },
+        "engine": {
+          "endpoint": "http://127.0.0.1:63573",
+          "generation": 1,
+          "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000030",
+          "prompts": 19
+        },
+        "model": {
+          "request": 33,
+          "toolCall": "call_new",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000001_000000000030",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 1
+        }
+      },
+      "step": "a new command after the restart"
+    },
+    {
+      "ids": {
+        "connectorsStarted": [
+          "calendar"
+        ]
+      },
+      "step": "planted source"
+    },
+    {
+      "ids": {
+        "desktopPid": 92203,
+        "enginePid": 92209,
+        "ownedChildrenAfterExit": 0,
+        "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
       },
       "step": "shutdown"
     }
   ],
   "notShown": [
-    "a second process of the desktop in this journey: closing the packaged application and opening it again with a window is open",
-    "a window on a screen: every frame was drawn without one",
-    "the program of the application as the desktop: its library ran inside the test program, over a key store, a browser and an account service of the test",
-    "an answer of a custom or a BYOK model: only that the request leaves for the right server through the application's proxy"
+    "a window on a screen: every frame was drawn without an NSWindow, and every press went to that drawing",
+    "the program of the application as the desktop: its library ran inside the test program",
+    "the Keychain of macOS: a file of the test keeps the key that seals the credentials",
+    "live services: account, catalog and models are servers on this computer. The BYOK and the custom model answer in full over the application's proxy and TLS, under a certificate made for the run; nothing was billed",
+    "a chat with the engine's own plan agent, which no page of the desktop offers: that its plan folder can be written and that no .opencode appears is shown, by a chat in the automatic tier",
+    "what the model hears of an install it asked for: the package is on record as soon as the user agrees, but the desktop does not answer the engine's question how it went (codepuppy.hub.request.request), so after twenty seconds the tool says that it was submitted"
   ]
 }

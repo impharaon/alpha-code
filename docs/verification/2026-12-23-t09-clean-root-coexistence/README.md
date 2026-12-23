@@ -10,7 +10,7 @@ last_reviewed: 2026-12-23
 
 # T09 纯净数据根、隔离钥匙串与真实旧端并行
 
-基线 `alpha-code@6901d04a06`，被测提交见记录里的 `sourceCommit`。依据 ADR-026#platforms、ADR-052#package、ADR-053#roots、ADR-059#runtime、ADR-060#boundaries、ADR-062#governance。机器可读记录见 [t09-evidence.json](t09-evidence.json)。
+基线 `alpha-code@939bd1ecc0`，被测提交 `a0cf8108e1`（记录里的 `sourceCommit`），与第四批候选包是同一提交。首次通过在 `6901d04a06` 基线上，下表是 2026-12-23 在本提交上重跑的读数。依据 ADR-026#platforms、ADR-052#package、ADR-053#roots、ADR-059#runtime、ADR-060#boundaries、ADR-062#governance。机器可读记录见 [t09-evidence.json](t09-evidence.json)。
 
 | AC | 结论 | 依据 |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ bun scripts/native-package/verify-coexistence.ts
 
 | 核对项 | 结果 |
 | --- | --- |
-| 同时工作期间的写入 | 旧端 20 次，原生端 55 次 |
+| 同时工作期间的写入 | 旧端 20 次，原生端 49 次 |
 | 原生端被强杀后旧端的写入 | 29 次，全部成功，退出码 0 |
 | 两端账本完整性 | 都是 `ok`，内容与各自报告的一致 |
 | 两端都打开过的文件 | 0 |

@@ -20,6 +20,7 @@ export type EngineCall = {
   messages: readonly Message[]
   tools?: ReadonlyArray<{ name: string; description: string; inputSchema: Record<string, unknown> }>
   maxTokens?: number
+  headers?: Record<string, string>
 }
 
 const plain = <T>(value: T) => JSON.parse(JSON.stringify(value)) as T
@@ -38,6 +39,7 @@ export const engineSdk = {
     const request = ai.request({
       model: engineModel(call.model, call.key), messages: [...call.messages], tools: call.tools ? [...call.tools] : [],
       ...(call.system === undefined ? {} : { system: call.system }), ...(call.maxTokens === undefined ? {} : { maxTokens: call.maxTokens }),
+      ...(call.headers === undefined ? {} : { headers: call.headers }),
     })
     const run = LLMClient.stream(request, options.http ? { http: options.http } : {}).pipe(
       Stream.runForEach(event => Effect.sync(() => {

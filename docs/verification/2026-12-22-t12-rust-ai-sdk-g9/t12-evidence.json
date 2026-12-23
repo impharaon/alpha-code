@@ -7,7 +7,7 @@
     "AC-17"
   ],
   "ac03Status": "isolated-verified-pending-adr037-production-switch",
-  "codepuppyRevision": "12d2c0f90d1b289eda27e7f86871d89838c18f00",
+  "codepuppyRevision": "ebadbf00d2c024f91cf0791678d436ef355f05af",
   "upstream": {
     "source": "anomalyco/opencode",
     "revision": "adc701182843aa571988547015c31c3117d3b82f",
@@ -29,16 +29,16 @@
     "sendsToOtherHosts": 0
   },
   "harness": {
-    "scripts/native-sdk-probe/capability-inventory.ts": "0a325da130f342295ecbf41985e78a60115f91d5576b3bed9949bfe5043f1292",
+    "scripts/native-sdk-probe/capability-inventory.ts": "18be91f336f8d85b22b54daaa2712ccaa84148d61b834ec086ba6f9b169eaee3",
     "scripts/native-sdk-probe/effect.ts": "7539610e2a74fbeb219e9223a8131b47062de1e1da6bab06376b4e7c5962e2a5",
     "scripts/native-sdk-probe/engine-session.ts": "87a833de880a56adec0e78a1234b72e8387614ab72f0498aeb19eaad18152605",
     "scripts/native-sdk-probe/engine-shapes.ts": "a93f28c661222fb864038584b60927c82a946e217452762e3ac604713c85c4d6",
-    "scripts/native-sdk-probe/host-turn.ts": "d12fbdcf426e5d3e6c5461918c7cb50a8dc33bfb568dea4b1183562f1f091659",
+    "scripts/native-sdk-probe/host-turn.ts": "961a3d0ed7f7197381632179ed9298caa6f2d1ca61ef7e138da6af03cba0c3b6",
     "scripts/native-sdk-probe/loopback-endpoint.ts": "ddefb91817931094dac119b44732bf8aa2f4924ab2e1e1de08302ab1c43b71b8",
-    "scripts/native-sdk-probe/rust-bridge.ts": "b9a9ab1c5a28ec904519822c4d4949b0340bbd8e3baba8d9b5701882515c3202",
-    "scripts/native-sdk-probe/switch-axes.ts": "539ce36dc8f44de924ad0bcf1f64d7fdf0a9a5f653559d72ffd835aa1b7538f3",
-    "scripts/native-sdk-probe/t12-client.rs": "86846fa0f853931e41898de58c5a8e0f1463a5ca98a1eef1e0851810380684be",
-    "scripts/native-sdk-probe/typescript-sdk.ts": "f0bc0d6e642d5b628b3ca4a5102513d89ea197f4cc7e3c0cc896acb390e99689",
+    "scripts/native-sdk-probe/rust-bridge.ts": "ae7ed3afdd7e3fad0e997bdb6d1ff560715a6e43b2793ad35cdbc0727697ad4c",
+    "scripts/native-sdk-probe/switch-axes.ts": "fb92d39718d282a4b9de443a67a92b92e5e5757c42ea61ae7a0d8acdb4330114",
+    "scripts/native-sdk-probe/t12-client.rs": "d12a4521bdd6d1e176aa3afcc31a20a104623cbaa97b95448a2bd1b7d77d26ac",
+    "scripts/native-sdk-probe/typescript-sdk.ts": "6df848c81d61ed4e608d2037ecbe59bd7339f33724704f66691c56713742e8fc",
     "scripts/native-sdk-probe/verify-t12.ts": "4be12c5984337d71945f98919124da41d4b76ae1cbe3b80fa50d78145636e0fd"
   },
   "scenarios": {
@@ -439,6 +439,24 @@
           "headerOfTheHookOnTheWire": true
         }
       },
+      "changedByHooks": {
+        "paths": [
+          "Rust SDK",
+          "TypeScript SDK"
+        ],
+        "headerOfModelRequestOnTheWire": true,
+        "bodyOfHttpRequestOnTheWire": true,
+        "sameBodyOnBothPaths": true,
+        "control": {
+          "shows": "a request that lacks either change fails the same claim",
+          "failedWith": {
+            "rust-without-the-header": "the header of model.request is not on the wire",
+            "rust-without-the-body": "the body of http.request is not on the wire",
+            "typescript-without-the-header": "the header of model.request is not on the wire",
+            "typescript-without-the-body": "the body of http.request is not on the wire"
+          }
+        }
+      },
       "httpResponse": {
         "ok": {
           "observed": [
@@ -797,7 +815,7 @@
   },
   "capabilityInventory": {
     "rule": "ADR-037#switch",
-    "todayAt": "12d2c0f90d1b289eda27e7f86871d89838c18f00",
+    "todayAt": "ebadbf00d2c024f91cf0791678d436ef355f05af",
     "targetAt": "adc701182843aa571988547015c31c3117d3b82f",
     "switchAllowed": false,
     "axes": {
@@ -851,7 +869,7 @@
         "shownBy": [
           "switchAxes.pluginHooks"
         ],
-        "isolated": "Through a process and JSON lines, the hook registry of the engine refuses, answers and rewrites requests and sees status and headers of each response, once per request. The abort signal drops the Rust stream and closes its socket.",
+        "isolated": "Through a process and JSON lines, the hook registry of the engine refuses, answers and rewrites requests and sees status and headers of each response, once per request. A header set in model.request and a body replaced in http.request reach the endpoint through both SDKs. The abort signal drops the Rust stream and closes its socket.",
         "open": "start(), the entry of the managed engine, takes no layer replacement, so there is no seam at which its hooks could meet the SDK. The bridge keeps the body of a response in Rust, so a hook that reads or replaces it is not served; the engine's plugins for Snowflake Cortex and OpenCode do that today. The form of the seam, Node-API or a process, is undecided and its cost unmeasured."
       },
       "events": {

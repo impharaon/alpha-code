@@ -25,6 +25,7 @@ export type RustCall = {
   messages: readonly unknown[]
   tools?: readonly unknown[]
   maxTokens?: number
+  headers?: Record<string, string>
 }
 export type CallOptions<Event> = { http?: HttpMiddleware; signal?: AbortSignal; onEvent?: (event: Event) => void }
 export type RustEvent = { type: string } & Record<string, unknown>

@@ -64,7 +64,7 @@ export const AXES: Record<(typeof SWITCH_AXES)[number], Axis> = {
       ["packages/server/src/process.ts", 'export const start = Effect.fn("ServerProcess.start")(function* <E, R>('],
     ],
     shownBy: ["switchAxes.pluginHooks"],
-    isolated: "Through a process and JSON lines, the hook registry of the engine refuses, answers and rewrites requests and sees status and headers of each response, once per request. The abort signal drops the Rust stream and closes its socket.",
+    isolated: "Through a process and JSON lines, the hook registry of the engine refuses, answers and rewrites requests and sees status and headers of each response, once per request. A header set in model.request and a body replaced in http.request reach the endpoint through both SDKs. The abort signal drops the Rust stream and closes its socket.",
     open: "start(), the entry of the managed engine, takes no layer replacement, so there is no seam at which its hooks could meet the SDK. The bridge keeps the body of a response in Rust, so a hook that reads or replaces it is not served; the engine's plugins for Snowflake Cortex and OpenCode do that today. The form of the seam, Node-API or a process, is undecided and its cost unmeasured.",
   },
   events: {

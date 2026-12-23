@@ -50,19 +50,24 @@ export class Host {
   /** One model request with its hooks: `prepare` of model-request.ts and the call in step.ts. */
   async request(call: EngineCall, options: { http?: HttpMiddleware; signal?: AbortSignal; onEvent?: (type: string) => void } = {}): Promise<LLMEvent[]> {
     const scope = { sessionID: "ses_t12", agent: "build", kind: "primary", model: { id: call.model.id, providerID: call.model.providerID } }
-    const { baseURL } = await Effect.runPromise(this.#trigger("model.request", { ...scope, baseURL: call.model.baseURL, headers: {} }))
-    const model = { ...call.model, baseURL }
+    const { baseURL, headers } = await Effect.runPromise(this.#trigger("model.request", { ...scope, baseURL: call.model.baseURL, headers: { ...call.headers } }))
+    const changed = { ...call, model: { ...call.model, baseURL }, headers: Object.keys(headers).length === 0 ? undefined : headers }
     const http = options.http ?? ((request, handler) => Effect.gen({ self: this }, function* () {
-      const before = yield* this.#trigger("http.request", { ...scope, request: yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie) })
-      const sent = HttpClientRequest.setBody(HttpClientRequest.fromWeb(before.request), request.body)
+      const web = yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie)
+      const before = yield* this.#trigger("http.request", { ...scope, request: web })
+      // Only a hook that kept the request object cannot have replaced its body.
+      const sent = before.request === web ? HttpClientRequest.setBody(HttpClientRequest.fromWeb(web), request.body)
+        : before.request.body ? HttpClientRequest.bodyUint8Array(HttpClientRequest.fromWeb(before.request),
+          new Uint8Array(yield* Effect.promise(() => before.request.clone().arrayBuffer())), before.request.headers.get("content-type") ?? undefined)
+        : HttpClientRequest.fromWeb(before.request)
       const { status, headers, stream } = yield* handler(sent)
       const body = [204, 205, 304].includes(status) ? null : yield* Stream.toReadableStreamEffect(stream)
       const after = yield* this.#trigger("http.response", { ...scope, request: before.request, response: new Response(body, { status, headers }) })
       return HttpClientResponse.fromWeb(sent, after.response)
     })) as HttpMiddleware
     const { signal, onEvent } = options
-    if (!this.rustSdk) return engineSdk.stream({ ...call, model }, { http, signal, onEvent: event => onEvent?.(event.type) })
-    const events = await this.bridge.stream(this.name + "-" + this.#calls++, { ...call, model, messages: toRustMessages(call.messages) },
+    if (!this.rustSdk) return engineSdk.stream(changed, { http, signal, onEvent: event => onEvent?.(event.type) })
+    const events = await this.bridge.stream(this.name + "-" + this.#calls++, { ...changed, messages: toRustMessages(call.messages) },
       { http, signal, onEvent: event => onEvent?.(event.type) })
     return toEngineEvents(events)
   }

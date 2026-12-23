@@ -19,8 +19,8 @@ use bytes::{Bytes, BytesMut};
 use opencode_ai::providers::{anthropic::Anthropic, google::Google, openai_compatible::OpenAiCompatible};
 use opencode_ai::transport::{BodyStream, BoxFuture};
 use opencode_ai::{
-    AiError, AuthSource, Client, EventStream, HttpRequest, HttpResponse, Message, Model, Request, StreamEvent,
-    ToolDefinition, Transport, TransportError, middleware_fn,
+    AiError, AuthSource, Client, EventStream, HttpOptions, HttpRequest, HttpResponse, Message, Model, Request,
+    StreamEvent, ToolDefinition, Transport, TransportError, middleware_fn,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -273,9 +273,7 @@ async fn hooked(
     let sent = &answer["send"];
     request.url = sent["url"].as_str().ok_or_else(|| broken("the host gave no url"))?.to_owned();
     request.headers = headers(sent);
-    if let Some(body) = sent["body"].as_str() {
-        request.body = Some(Bytes::from(body.to_owned()));
-    }
+    request.body = sent["body"].as_str().map(|body| Bytes::from(body.to_owned()));
     let mut response = next.run(request).await?;
     let facts = json!({ "status": response.status, "headers": response.headers });
     let seen = seam.ask("http.response", facts).await?;
@@ -295,6 +293,8 @@ async fn bridged(job: &Value, seam: &Arc<Seam>, transport: &Loopback) -> Result<
     if let Some(limit) = job["maxTokens"].as_u64() {
         request = request.max_tokens(limit);
     }
+    request = request
+        .http(headers(job).into_iter().fold(HttpOptions::default(), |http, (name, value)| http.header(name, value)));
     let hooks = Arc::clone(seam);
     let call = client.stream(request).middleware(middleware_fn(move |request, next| hooked(Arc::clone(&hooks), request, next)));
     let mut stream = match call.await {

@@ -23,6 +23,8 @@
 //!   consent to a skill of a connector ([`SkillConsents`]). Neither is written before they agree.
 //! - The credentials of the installed packages are read here and nowhere else, each only as its own
 //!   package names it and where that package keeps them ([`PackageCredentials`]).
+//! - Which packages may run is decided in one place, by the projection the pages show: the connectors an engine
+//!   is told of, what it is told when one turns and the credentials it gets are all those of that set.
 //! - A connector's authorization is a committed ledger row. Whether an instance of it runs is the
 //!   resource registry's business: reclaiming an idle one never touches the row (ADR-059#runtime).
 
@@ -348,6 +350,11 @@ fn entry_of<'a>(package: &'a RuntimePackage, connector: &ConnectorDefinition) ->
     package.entries.iter().find(|entry| id(entry))
 }
 
+/// Whether a package that is installed for `project` applies in `folder`; without one it applies everywhere.
+pub fn applies(project: Option<&CanonicalDirectory>, folder: &CanonicalDirectory) -> bool {
+    project.is_none_or(|project| Path::new(folder.as_str()).starts_with(project.as_str()))
+}
+
 fn project_of(package: &RuntimePackage) -> Option<CanonicalDirectory> {
     match &package.scope {
         RuntimeScope::Global => None,
@@ -356,20 +363,24 @@ fn project_of(package: &RuntimePackage) -> Option<CanonicalDirectory> {
 }
 
 /// A connector whose package was switched on or off, set to something else, removed, or taken out of use
-/// because its code broke.
+/// because its code broke. Its name and its project tell it from every other one: the ledger takes no second
+/// connector of that name for the same project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectorTurn {
     /// What the engine calls it.
     pub name: String,
     /// The project its package is installed for; `None` for one that applies everywhere.
     pub project: Option<CanonicalDirectory>,
-    /// Where a remote one is, when nothing has to be filled in there.
-    pub address: Option<String>,
-    /// It is a process on this computer.
-    pub is_local: bool,
     /// Stands for everything it is started from, which it is told anew when that changes.
     pub setup: Sha256Digest,
     pub is_on: bool,
+}
+
+impl ConnectorTurn {
+    /// Whether `other` is about the same connector.
+    pub fn is_about(&self, other: &Self) -> bool {
+        (&self.name, &self.project) == (&other.name, &other.project)
+    }
 }
 
 /// A file of a project that a window shows, as it was read.
@@ -402,8 +413,17 @@ pub trait ConnectorLauncher: Send + Sync {
 
     /// Has whatever runs connectors by itself follow `turned`: a call or a question to the user that is
     /// under way in one that went off ends there, once, and one that went on is run where its package
-    /// applies. `on` are all that are on now. Runs off the frame and starts nothing for it.
-    fn follow(&self, _turned: &[ConnectorTurn], _on: &[ConnectorLaunch]) {}
+    /// applies. `on` are all that are on now. Runs off the frame and starts nothing for it. Hands back those
+    /// that are not settled everywhere, to be told of again; a folder that fails holds up no other.
+    fn follow(&self, _turned: &[ConnectorTurn], _on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
+        Vec::new()
+    }
+
+    /// Whether what runs in `folder` under the name of `turn` is that connector, and not one of the user's own
+    /// or of another package. Waits for nothing.
+    fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
+        applies(turn.project.as_ref(), folder)
+    }
 
     /// Whatever runs connectors by itself has just opened `folders` and knows none of `on` there yet.
     fn opened(&self, _folders: &[CanonicalDirectory], _on: &[ConnectorLaunch]) {}
@@ -1012,7 +1032,14 @@ pub struct ExtensionsHost {
     /// The skills that wait for the user, as the ledger had it when that last changed.
     asked_skills: Vec<AskedSkill>,
     unserved_shell: Option<String>,
+    /// The packages that may run, by the projection every channel reads.
+    usable: HashSet<PackageKey>,
+    /// Their connectors.
+    on: Vec<ConnectorTurn>,
+    /// Those that turned and no engine was told of yet.
     turned: Vec<ConnectorTurn>,
+    /// Those an engine was told of and did not follow everywhere.
+    left: Vec<ConnectorTurn>,
     /// The package the user was last asked to sign in for.
     signing_in: Option<PackageKey>,
     /// The files the windows showed when they were last looked at.
@@ -1066,38 +1093,17 @@ fn connectors_of(package: &RuntimePackage) -> Vec<ConnectorDefinition> {
     connector_definitions(&entries, &package.secrets)
 }
 
-/// The connectors of the packages in `snapshot` that may run, each with its package. A package whose code
-/// broke is out of use as a whole until the user lets it back in.
-fn connectors_on(
-    snapshot: Option<&ExtensionRuntimeSnapshotV1>,
-) -> impl Iterator<Item = (&RuntimePackage, ConnectorDefinition)> {
-    let packages = snapshot.into_iter().flat_map(|snapshot| &snapshot.packages);
-    let usable = packages.filter(|package| !package.entries.iter().any(|entry| entry.tripped));
-    usable.flat_map(|package| connectors_of(package).into_iter().map(move |connector| (package, connector)))
-}
-
-/// [`connectors_on`] as whoever runs them is told of a change.
-fn turned_on(snapshot: Option<&ExtensionRuntimeSnapshotV1>) -> Vec<ConnectorTurn> {
-    let on = connectors_on(snapshot).filter_map(|(package, connector)| {
-        let entry = entry_of(package, &connector)?;
-        // A credential that was replaced is in another file.
-        let set =
-            json!([package.package_root, entry.entry, package.options, package.secret_refs, package.mcp_versions]);
-        Some(ConnectorTurn {
-            name: entry.host_name.clone()?,
-            project: project_of(package),
-            is_local: !matches!(connector.endpoint, ConnectorEndpoint::Http { .. }),
-            address: match connector.endpoint {
-                ConnectorEndpoint::Http { url, .. } => url,
-                ConnectorEndpoint::Stdio { .. }
-                | ConnectorEndpoint::LocalApp { .. }
-                | ConnectorEndpoint::Container { .. } => None,
-            },
-            setup: Sha256Digest::hash_bytes(set.to_string().as_bytes()),
-            is_on: true,
-        })
-    });
-    on.collect()
+/// The connector of `package` as whoever runs it is told of a change.
+fn turned_on(package: &RuntimePackage, connector: &ConnectorDefinition) -> Option<ConnectorTurn> {
+    let entry = entry_of(package, connector)?;
+    // A credential that was replaced is in another file.
+    let set = json!([package.package_root, entry.entry, package.options, package.secret_refs, package.mcp_versions]);
+    Some(ConnectorTurn {
+        name: entry.host_name.clone()?,
+        project: project_of(package),
+        setup: Sha256Digest::hash_bytes(set.to_string().as_bytes()),
+        is_on: true,
+    })
 }
 
 /// What the user can set for `package`, each as the engine reads it: what the user set, or else the
@@ -1136,12 +1142,8 @@ fn options_of(package: &RuntimePackage) -> Vec<OptionRow> {
 /// Whether `package` has a language service for `file`. It goes by the ending of the name, as the engine's
 /// own choice of a service does.
 fn speaks(package: &RuntimePackage, file: &ShownFile) -> bool {
-    let applies = match &package.scope {
-        RuntimeScope::Global => true,
-        RuntimeScope::Project { project_path, .. } => Path::new(file.project.as_str()).starts_with(project_path),
-    };
     let ending = Path::new(&file.path).extension().map(|ending| format!(".{}", ending.to_string_lossy()));
-    applies
+    applies(project_of(package).as_ref(), &file.project)
         && ending.is_some_and(|ending| {
             let mut services = package.entries.iter().filter(|entry| entry.live() && entry.entry["kind"] == "lsp");
             services.any(|entry| entry.entry["server"]["extensionToLanguage"].get(&ending).is_some())
@@ -1287,7 +1289,10 @@ impl ExtensionsHost {
             skills: SkillConsents::default(),
             asked_skills: Vec::new(),
             unserved_shell: None,
+            usable: HashSet::new(),
+            on: Vec::new(),
             turned: Vec::new(),
+            left: Vec::new(),
             signing_in: None,
             shown: Vec::new(),
             credentials: Arc::default(),
@@ -1345,33 +1350,58 @@ impl ExtensionsHost {
     /// before stay: a read failure is never shown, or published, as an empty ledger.
     fn reload(&mut self) -> Result<(), CustomizationError> {
         let Ledger::Open(db) = &self.ledger else { return Ok(()) };
-        let committed = self.read_committed(db)?;
-        let before = std::mem::replace(&mut self.committed, committed);
-        self.note_turned(&turned_on(before.snapshot.as_ref()));
-        self.keep_credentials();
+        self.committed = self.read_committed(db)?;
+        self.note_turned();
         Ok(())
     }
 
-    /// Notes which connectors are on now that were not `before`, and the other way round. Of one that
-    /// turned more than once only the last counts.
-    fn note_turned(&mut self, before: &[ConnectorTurn]) {
-        let now = turned_on(self.committed.snapshot.as_ref());
-        // Another package may have taken the name over: what runs under it is that one's now.
-        let off = before.iter().filter(|was| !now.iter().any(|is| is.name == was.name));
-        let off: Vec<_> = off.map(|was| ConnectorTurn { is_on: false, ..was.clone() }).collect();
-        let on: Vec<_> = now.into_iter().filter(|is| !before.contains(is)).collect();
-        for turn in off.into_iter().chain(on) {
-            self.turned.retain(|earlier| (&earlier.name, &earlier.project) != (&turn.name, &turn.project));
+    /// Decides anew which packages may run, and hands out their credentials. Returns the connectors that were on.
+    fn decide_usable(&mut self) -> Vec<ConnectorTurn> {
+        // What was last seen of a connector takes it from nobody: only by running it is it seen to ask for a
+        // sign-in, and that sign-in is made through it.
+        let rows: Vec<_> = self.committed.packages.iter().map(|package| self.inputs(package, None)).collect();
+        let projection = project_runtime(&rows);
+        let keys = projection.runtime_packages().into_iter();
+        self.usable = keys.map(|package| PackageKey { id: package.id.clone(), scope: package.scope.clone() }).collect();
+        self.keep_credentials();
+        let on = self.connectors_on().filter_map(|(package, connector)| turned_on(package, &connector)).collect();
+        std::mem::replace(&mut self.on, on)
+    }
+
+    /// The packages that may run, as the engine sees them.
+    fn in_use(&self) -> impl Iterator<Item = &RuntimePackage> {
+        let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
+        packages.filter(|package| key_of(package).is_some_and(|key| self.usable.contains(&key)))
+    }
+
+    /// The connectors that may run, each with its package.
+    fn connectors_on(&self) -> impl Iterator<Item = (&RuntimePackage, ConnectorDefinition)> {
+        self.in_use().flat_map(|package| connectors_of(package).into_iter().map(move |connector| (package, connector)))
+    }
+
+    /// Notes which connectors are on now that were not before, and the other way round. Of one that turned more
+    /// than once only the last counts.
+    fn note_turned(&mut self) {
+        let before = self.decide_usable();
+        let off = before.iter().filter(|was| !self.on.iter().any(|is| is.is_about(was)));
+        let off = off.map(|was| ConnectorTurn { is_on: false, ..was.clone() });
+        let on = self.on.iter().filter(|is| !before.contains(is)).cloned();
+        for turn in off.chain(on).collect::<Vec<_>>() {
+            for earlier in [&mut self.turned, &mut self.left] {
+                earlier.retain(|earlier| !earlier.is_about(&turn));
+            }
             self.turned.push(turn);
         }
     }
 
-    /// What tells the engine which connectors turned, if there is anything to tell. They count as told
-    /// once [`Self::told_turned`] says so.
-    pub fn turned(&self) -> Option<impl FnOnce() + Send + 'static> {
+    /// The connectors that turned, if any did, and what tells the engine of them. They are on their way once
+    /// [`Self::told_turned`] says so; what comes back of them, or never went, is for [`Self::tell_again`].
+    pub fn turned(&self) -> Option<(Vec<ConnectorTurn>, impl FnOnce() -> Vec<ConnectorTurn> + Send + 'static)> {
         let launcher = self.services.launcher.clone();
         let (turned, on) = (self.turned.clone(), self.launches());
-        (!turned.is_empty()).then_some(move || launcher.iter().for_each(|launcher| launcher.follow(&turned, &on)))
+        let told = turned.clone();
+        let tell = move || launcher.map_or_else(Vec::new, |launcher| launcher.follow(&told, &on));
+        (!turned.is_empty()).then_some((turned, tell))
     }
 
     /// What has the connectors that are on run in the `folders` the engine has just opened.
@@ -1382,8 +1412,7 @@ impl ExtensionsHost {
 
     /// The connectors that are on, with what each is started from.
     fn launches(&self) -> Vec<ConnectorLaunch> {
-        let on = connectors_on(self.committed.snapshot.as_ref());
-        on.map(|(package, connector)| self.launch_of(package, connector, None)).collect()
+        self.connectors_on().map(|(package, connector)| self.launch_of(package, connector, None)).collect()
     }
 
     fn launch_of(
@@ -1406,6 +1435,34 @@ impl ExtensionsHost {
         self.turned.clear();
     }
 
+    /// Keeps `left`, which the engine did not follow everywhere, until [`Self::turned_again`].
+    pub fn tell_again(&mut self, left: Vec<ConnectorTurn>) {
+        self.left.extend(left);
+    }
+
+    /// Has the engine told once more of what is [left](Self::tell_again), unless it turned again meanwhile.
+    /// Returns whether there is anything to tell.
+    pub fn turned_again(&mut self) -> bool {
+        for turn in std::mem::take(&mut self.left) {
+            let now = self.on.iter().find(|is| is.is_about(&turn));
+            let still_is = if turn.is_on { now == Some(&turn) } else { now.is_none() };
+            if still_is && !self.turned.iter().any(|later| later.is_about(&turn)) {
+                self.turned.push(turn);
+            }
+        }
+        !self.turned.is_empty()
+    }
+
+    /// Whether what waits for the user in `folder` under the name of `turn` waits in that connector. Where
+    /// nobody knows the folder, it does as long as no other one of that name is on.
+    pub fn waits_in(&self, turn: &ConnectorTurn, folder: Option<&CanonicalDirectory>) -> bool {
+        match (folder, &self.services.launcher) {
+            (Some(folder), Some(launcher)) => launcher.runs(turn, folder),
+            (Some(folder), None) => applies(turn.project.as_ref(), folder),
+            (None, _) => !self.on.iter().any(|is| is.name == turn.name),
+        }
+    }
+
     /// Of the files the windows show `now`, those opened since the last look that a language service the user
     /// has switched on is for. Switching one on opens nothing: it waits for the next file.
     pub fn opened(&self, now: &[ShownFile]) -> Vec<ShownFile> {
@@ -1419,11 +1476,10 @@ impl ExtensionsHost {
         self.shown = shown;
     }
 
-    /// Hands out the credentials of the packages the user has switched on, as they are now.
+    /// Hands out the credentials of the packages that may run, as they are now.
     fn keep_credentials(&self) {
         let Some(roots) = &self.roots else { return };
-        let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
-        let live = packages.filter(|package| package.entries.iter().any(RuntimeEntry::live));
+        let live = self.in_use().filter(|package| package.entries.iter().any(RuntimeEntry::live));
         let held = live.filter_map(|package| Some((key_of(package)?, package))).flat_map(|(key, package)| {
             let own = package.secret_refs.values();
             own.filter_map(|reference| own_credential(&roots.credentials, &key, reference)).collect::<Vec<_>>()
@@ -1471,7 +1527,6 @@ impl ExtensionsHost {
             }
         };
         self.committed = committed;
-        self.keep_credentials();
         if startup {
             let restored = quarantined.into_iter().map(|quarantined| {
                 let state = QuarantineState::Tripped {
@@ -1484,6 +1539,8 @@ impl ExtensionsHost {
             self.supervisor = std::mem::take(&mut self.supervisor).with_quarantines(restored);
             self.publish(report.proof()).ok();
         }
+        // An engine that starts later is told of all of them.
+        self.decide_usable();
         for committed in report.pending {
             if self.publish(committed.proof()).is_ok()
                 && let Ledger::Open(db) = &self.ledger
@@ -1553,7 +1610,8 @@ impl ExtensionsHost {
         }
     }
 
-    fn inputs(&self, package: &LedgerPackage) -> PackageRuntimeInputs {
+    /// What decides the state of `package`, of whose connector `seen` is the last that was seen.
+    fn inputs(&self, package: &LedgerPackage, seen: Option<ConnectorFacts>) -> PackageRuntimeInputs {
         let has_connector = package.components.iter().any(|component| component.kind == LedgerComponentKind::Mcp);
         let connector = if !has_connector {
             ConnectorHealth::NotApplicable
@@ -1561,7 +1619,7 @@ impl ExtensionsHost {
             // The ledger's own answer: whether an instance runs has no part in it.
             ConnectorHealth::NeedsAuth
         } else {
-            self.connector_facts(&package.key.id).map_or(ConnectorHealth::Starting, |facts| facts.health)
+            seen.map_or(ConnectorHealth::Starting, |facts| facts.health)
         };
         PackageRuntimeInputs {
             package: InstalledPackage {
@@ -1581,9 +1639,9 @@ impl ExtensionsHost {
 
     /// The one runtime projection every channel reads, over the committed rows as last read.
     fn projection(&self) -> ExtensionRuntimeProjection {
-        let rows: Vec<PackageRuntimeInputs> =
-            self.committed.packages.iter().map(|package| self.inputs(package)).collect();
-        project_runtime(&rows)
+        let rows = self.committed.packages.iter();
+        let rows = rows.map(|package| self.inputs(package, self.connector_facts(&package.key.id)));
+        project_runtime(&rows.collect::<Vec<_>>())
     }
 
     /// A copy of the committed packages and their states for reading.
@@ -1832,8 +1890,10 @@ impl ExtensionsHost {
                 });
             }
         }
-        // A quarantine the ledger refuses now stays queued and is retried before the next change.
+        // A quarantine the ledger refuses now stays queued and is retried before the next change. It counts
+        // all the same.
         self.save_quarantines(at).ok();
+        self.note_turned();
         events
     }
 
@@ -1849,7 +1909,9 @@ impl ExtensionsHost {
             let committed = self.db(at)?.clear_host_code_quarantine_tx(&key, at)?;
             self.settle(committed, at)?;
         }
-        Ok(self.supervisor.reenable(id)?)
+        self.supervisor.reenable(id)?;
+        self.note_turned();
+        Ok(())
     }
 
     /// What the current engine generation loaded, by package.
@@ -2310,6 +2372,10 @@ impl ExtensionsHost {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         if !self.unmet(key).is_empty() {
             return Err(CustomizationError::AwaitsAuthorization);
+        }
+        if !self.usable.contains(key) {
+            // To ask one that is a process means to start it.
+            return Err(CustomizationError::Untestable);
         }
         let connections = self.connections_of(key);
         let probes = connectors_of(package)

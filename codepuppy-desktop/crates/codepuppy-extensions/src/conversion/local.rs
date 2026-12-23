@@ -5,13 +5,17 @@
 //! (`packages/codepuppy-kernel/src/plugin-conversion.ts`), held to it by
 //! `testdata/generate-local-imports.ts`. What the converter hands over is judged as any other
 //! ([`ConvertedPlugin::accept`]) and waits for the user's consent. A credential the file carries is
-//! left out of the package: only its name comes along (ADR-024#inheritance).
+//! left out of the package: only its name comes along (ADR-024#inheritance). The converter looks for one among
+//! the variables and headers of a server only; those among its arguments are found here ([`arguments`]).
+
+mod arguments;
 
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::{Map, Value, json};
 
+use self::arguments::{Written, written_out};
 use super::ConvertedPlugin;
 use super::frontmatter::frontmatter;
 use crate::admission::{archive_tree, canonical_json};
@@ -227,6 +231,60 @@ fn placeholders(value: &str) -> Vec<(std::ops::Range<usize>, &str)> {
         }
     }
     found
+}
+
+/// `text` with each of `written` replaced by what `instead` says for it.
+fn replaced(text: &str, written: &[Written], mut instead: impl FnMut(&Written) -> String) -> String {
+    let (mut read, mut offset) = (String::new(), 0);
+    for one in written {
+        read += text.get(offset..one.at.start).unwrap_or_default();
+        read += &instead(one);
+        offset = one.at.end;
+    }
+    read + text.get(offset..).unwrap_or_default()
+}
+
+/// `parts` with each `\0n\0` in their texts as the `n`th of `needs`. No argument has that character itself.
+fn with_needs(parts: Vec<Value>, needs: &[Value]) -> Vec<Value> {
+    let parts = parts.into_iter().flat_map(|mut part| {
+        if let Some(Value::Array(default)) = part.pointer_mut("/environment/default") {
+            *default = with_needs(std::mem::take(default), needs);
+        }
+        let Some(text) = part.as_str() else { return vec![part] };
+        let pieces = text.split('\0').enumerate().filter_map(|(at, piece)| match at % 2 {
+            0 => (!piece.is_empty()).then(|| piece.into()),
+            _ => needs.get(piece.parse::<usize>().ok()?).cloned(),
+        });
+        pieces.collect()
+    });
+    parts.collect()
+}
+
+/// Takes the credentials out of what `document` says at `pointer` of a server that cannot run: nobody is asked
+/// for them.
+fn withhold(document: &mut Value, pointer: &str) {
+    let Some(server) = document.pointer_mut(pointer) else { return };
+    for field in ["command", "args"] {
+        let Some(arguments) = server.get_mut(field).and_then(Value::as_array_mut) else { continue };
+        let texts: Vec<String> = arguments.iter().map(|text| text.as_str().unwrap_or_default().to_owned()).collect();
+        let written = written_out(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+        for ((argument, text), written) in arguments.iter_mut().zip(&texts).zip(&written) {
+            if !written.is_empty() {
+                *argument = replaced(text, written, |_| String::new()).into();
+            }
+        }
+    }
+    for (field, words) in [
+        ("env", CREDENTIAL_VARIABLE_WORDS),
+        ("environment", CREDENTIAL_VARIABLE_WORDS),
+        ("headers", CREDENTIAL_HEADER_WORDS),
+        ("http_headers", CREDENTIAL_HEADER_WORDS),
+    ] {
+        let held = server.get_mut(field).and_then(Value::as_object_mut).into_iter().flatten();
+        for (_, text) in held.filter(|(key, text)| text.is_string() && names_credential(key, words)) {
+            *text = "".into();
+        }
+    }
 }
 
 /// `strings`: a list, or a text whose parts are separated by commas or blanks.
@@ -493,6 +551,7 @@ impl Made {
                 Some(entry) if counts => self.entries.push(entry),
                 Some(_) => {}
                 None => {
+                    withhold(&mut document, pointer);
                     let message = "MCP definition has invalid connection fields";
                     self.note(path, Some(pointer), "invalid-definition", message);
                 }
@@ -577,6 +636,37 @@ impl Made {
         parts
     }
 
+    /// The part `text` of a command as its own parts; the credentials `written` out in it are replaced in `document`
+    /// by their needs. `asked` are those the server is asked for already, by what they are asked for as.
+    fn argument(
+        &mut self,
+        document: &mut Value,
+        text: &str,
+        written: &[Written],
+        asked: &mut BTreeMap<String, String>,
+        field: &Field,
+    ) -> Vec<Value> {
+        if written.is_empty() {
+            return text_parts(text, false);
+        }
+        let mut needs = Vec::new();
+        let marked = replaced(text, written, |Written { at, label }| {
+            let credential = text.get(at.clone()).unwrap_or_default();
+            // Two that go by one name are asked for apart, unless they are one.
+            let labels = (2..).map(|count| format!("{label} {count}"));
+            let is_free = |label: &String| asked.get(label).is_none_or(|held| held == credential);
+            let label = std::iter::once(label.clone()).chain(labels).find(is_free).unwrap_or_default();
+            needs.push(self.need(&label, field));
+            asked.insert(label, credential.to_owned());
+            format!("\0{}\0", needs.len() - 1)
+        });
+        let parts = with_needs(text_parts(&marked, false), &needs);
+        if let Some(target) = document.pointer_mut(&field.pointer) {
+            *target = spelled(&parts).into();
+        }
+        parts
+    }
+
     /// `mcpEntry`: the server `value` at `pointer` as a connector; `None` when its fields do not fit.
     fn server(&mut self, document: &mut Value, name: &str, file: &str, pointer: &str, value: &Value) -> Option<Value> {
         let value = value.as_object()?;
@@ -633,13 +723,16 @@ impl Made {
             let variables = texts(value, variables_field)?;
             let cwd = value.get("cwd").map(|cwd| cwd.as_str().ok_or(())).transpose().ok()?;
             entry["transport"] = "stdio".into();
-            let parts = command.iter().enumerate().map(|(at, part)| {
+            let written = written_out(&command);
+            let named = variables.iter().filter(|(key, _)| names_credential(key, CREDENTIAL_VARIABLE_WORDS));
+            let mut asked = named.map(|(key, value)| (escaped(key), value.clone())).collect();
+            let parts = command.iter().zip(&written).enumerate().map(|(at, (part, written))| {
                 let at = match (listed.is_some(), at) {
                     (true, at) => format!("/command/{at}"),
                     (false, 0) => String::from("/command"),
                     (false, at) => format!("/args/{}", at - 1),
                 };
-                self.text(document, part, &field(format!("{pointer}{at}"), false))
+                self.argument(document, part, written, &mut asked, &field(format!("{pointer}{at}"), false))
             });
             entry["command"] = parts.collect();
             let mut environment = Map::new();
@@ -662,7 +755,10 @@ impl Made {
                 entry["cwd"] = text_parts(cwd, false).into();
             }
             if matches!(program, "npx" | "uvx") {
-                let package = command.iter().enumerate().skip(1).find(|(_, part)| !part.starts_with('-'));
+                // A credential is no name of a package, and is not told.
+                let named = command.iter().enumerate().skip(1).zip(written.iter().skip(1));
+                let mut named = named.filter(|(_, written)| written.is_empty()).map(|(part, _)| part);
+                let package = named.find(|(_, part)| !part.starts_with('-'));
                 let pinned = |part: &str| {
                     part.match_indices('@').any(|(at, _)| part.as_bytes().get(at + 1).is_some_and(u8::is_ascii_digit))
                 };
@@ -761,8 +857,11 @@ impl Made {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::primitives::Redacted;
+
     use super::*;
     use crate::encoding::decode_base64;
+    use crate::process::{ProcessPackage, Surroundings, local_process};
 
     fn golden() -> Value {
         serde_json::from_str(include_str!("../../testdata/local-imports.json")).unwrap()
@@ -818,6 +917,129 @@ mod tests {
         assert!(!plugin.definition.to_string().contains("ghp_1"));
         let left = "Only the MCP servers of this file are imported";
         assert_eq!(notes(plugin), [(String::from("mcp.json"), left.to_owned())]);
+    }
+
+    /// What `args` of a server become: the definition, and the configuration that is installed with it.
+    fn with_arguments(args: &[&str]) -> (ConvertedPlugin, Value) {
+        let document = json!({ "mcpServers": { "notes": { "command": "node", "args": args } } });
+        let plugin = convert("/home/me/mcp.json", LocalFile::Servers(document)).unwrap();
+        let kept = serde_json::from_slice(&plugin.files["mcp.json"]).unwrap();
+        (plugin, kept)
+    }
+
+    /// ADR-024#inheritance: the argument of a server is as good a place for a credential as a variable is.
+    #[test]
+    fn a_credential_among_the_arguments_is_asked_for_and_neither_in_the_definition_nor_in_the_installed_file() {
+        const ISSUED: &str = "sk-TEST-0123456789";
+        const LONG: &str = "tESTkEY0aB1cD2eF3gH4iJ5kL6mN7oP8qR9";
+        // The arguments, what of them is a credential, and what each is asked for as.
+        let mut cases: Vec<(Vec<String>, Vec<&str>, Vec<String>)> = Vec::new();
+        for flag in [
+            "--api-key",
+            "--apikey",
+            "--apiKey",
+            "--token",
+            "--access-token",
+            "--auth-token",
+            "--secret",
+            "--password",
+            "--client-secret",
+            "--key",
+        ] {
+            let name = flag.trim_start_matches('-').to_owned();
+            let apart = vec!["notes.js".to_owned(), flag.to_owned(), "TEST_KEY".to_owned()];
+            cases.push((apart, vec!["TEST_KEY"], vec![name.clone()]));
+            cases.push((vec!["notes.js".to_owned(), format!("{flag}=TEST_KEY")], vec!["TEST_KEY"], vec![name]));
+        }
+        for (args, secrets, labels) in [
+            (&["-H", "Authorization: Bearer TEST_KEY"][..], &["TEST_KEY"][..], &["Authorization"][..]),
+            (&["--header=X-Api-Key: TEST_KEY", "--verbose"], &["TEST_KEY"], &["X-Api-Key"]),
+            (&["--auth", "Bearer TEST_KEY"], &["TEST_KEY"], &["auth"]),
+            (&["run", "-e", "NOTES_TOKEN=TEST_KEY", "ghcr.io/a/notes"], &["TEST_KEY"], &["NOTES_TOKEN"]),
+            (&["https://a.example/mcp?api_key=TEST_KEY&mode=a"], &["TEST_KEY"], &["api_key"]),
+            (&["postgresql://me:TEST_KEY@localhost:5432/notes"], &["TEST_KEY"], &["password"]),
+            (&["--config", r#"{"apiKey":"TEST_KEY","mode":"a"}"#], &["TEST_KEY"], &["apiKey"]),
+            (&["--token", "${NOTES_TOKEN:-TEST_KEY}"], &["TEST_KEY"], &["token"]),
+            (&["notes.js", ISSUED], &[ISSUED], &["argument 2"]),
+            (&["-c", "npx notes --token TEST_KEY --verbose"], &["TEST_KEY"], &["token"]),
+            (&["-c", "NOTES_TOKEN=TEST_KEY notes"], &["TEST_KEY"], &["NOTES_TOKEN"]),
+            (&["-c", "notes -H 'Authorization: Bearer TEST_KEY' -v"], &["TEST_KEY"], &["Authorization"]),
+            (&["--openai", LONG], &[LONG], &["openai"]),
+            (&["--token", "TEST_ONE", "--token", "TEST_TWO"], &["TEST_ONE", "TEST_TWO"], &["token", "token 2"]),
+        ] {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect();
+            cases.push((args, secrets.to_vec(), labels.iter().map(|label| (*label).to_owned()).collect()));
+        }
+        for (args, secrets, labels) in cases {
+            let (plugin, kept) = with_arguments(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            for secret in &secrets {
+                let (definition, file) = (plugin.definition.to_string(), kept.to_string());
+                assert!(!definition.contains(secret), "{args:?}: {definition}");
+                assert!(!file.contains(secret), "{args:?}: {file}");
+            }
+            let needs = plugin.definition["secrets"].as_array().unwrap().clone();
+            let asked: Vec<_> = needs.iter().map(|need| need["label"].as_str().unwrap()).collect();
+            assert_eq!(asked, labels, "{args:?}");
+            for need in &needs {
+                let target = kept.pointer(need["targets"][0]["pointer"].as_str().unwrap()).unwrap();
+                let id = need["id"].as_str().unwrap();
+                assert!(target.as_str().unwrap().contains(&format!("{{secret:{id}}}")), "{args:?}: {target}");
+            }
+            let entry = plugin.definition["entries"][0].clone();
+            plugin.accept().unwrap_or_else(|refusal| panic!("{args:?}: {refusal:?}"));
+
+            // Once the user entered them, the server is started as the file had it.
+            let ids = needs.iter().map(|need| need["id"].as_str().unwrap().to_owned());
+            let values = secrets.iter().map(|secret| Redacted::new((*secret).to_owned()));
+            let credentials = ids.zip(values).collect();
+            let package = ProcessPackage {
+                is_bundled: false,
+                root: "/packages/notes",
+                data: "/data",
+                executables: None,
+                option_defs: None,
+                options: &BTreeMap::new(),
+                needs: &needs,
+            };
+            let around =
+                Surroundings { project: "/work", version: None, credentials: &credentials, variable: &|_| None };
+            let started = local_process(&entry, package, &around).unwrap().command;
+            let spelled = args.iter().map(|arg| arg.replace("${NOTES_TOKEN:-TEST_KEY}", "TEST_KEY"));
+            assert_eq!(started, std::iter::once("node".to_owned()).chain(spelled).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn an_argument_that_holds_no_credential_stays_as_it_is() {
+        for args in [
+            &["--max-tokens", "4096", "--tokenizer=cl100k", "--token-file", "/run/notes"][..],
+            &["--key", "./notes.pem", "--private-key=/etc/notes/id", "--sort-key", "name", "--public-key", "abc"],
+            &["--no-password", "notes", "--token", "--verbose", "--require-token=true", "--password"],
+            &["--api-key", "${NOTES_KEY}", "--token={env:NOTES_TOKEN}", "-e", "NOTES_TOKEN", "--secret", "<SECRET>"],
+            &["--header", "Authorization: Bearer ${NOTES_KEY}", "--header", "Accept: text/html"],
+            &["--sheet-id", "tESTsHEET0aB1cD2eF3gH4iJ5kL6mN7oP8q", "--rev", "0123456789abcdef0123456789abcdef01234567"],
+            &["-y", "@notes/server@1.2.3", "sk-learn-server", "https://me@a.example/mcp?mode=a", "C:\\notes\\a.js"],
+        ] {
+            let (plugin, kept) = with_arguments(args);
+            assert_eq!(plugin.definition["secrets"], json!([]), "{args:?}");
+            assert_eq!(kept["mcpServers"]["notes"]["args"], json!(args));
+        }
+    }
+
+    #[test]
+    fn a_credential_among_the_arguments_is_no_package_to_fetch_and_goes_with_a_server_that_cannot_run() {
+        let document = json!({ "mcpServers": {
+            "broken": { "command": "notes", "args": ["--token", "TEST_KEY", "--token=TEST_KEY", 1] },
+            "notes": { "command": "npx", "args": ["--token", "TEST_KEY", "@notes/server"] },
+        } });
+        let plugin = convert("/home/me/mcp.json", LocalFile::Servers(document)).unwrap();
+        let entry = &plugin.definition["entries"][0];
+        assert_eq!(entry["floatingVersion"], json!({ "commandIndex": 3, "token": "@notes/server" }));
+        assert!(!plugin.definition.to_string().contains("TEST_KEY"));
+        let kept: Value = serde_json::from_slice(&plugin.files["mcp.json"]).unwrap();
+        assert!(!kept.to_string().contains("TEST_KEY"), "{kept}");
+        assert_eq!(kept["mcpServers"]["broken"]["args"], json!(["--token", "", "--token=", 1]));
+        plugin.accept().unwrap();
     }
 
     #[test]

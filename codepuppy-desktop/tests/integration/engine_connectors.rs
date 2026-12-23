@@ -81,6 +81,8 @@ struct Said {
 #[derive(Default)]
 struct Runs {
     folders: Vec<&'static str>,
+    /// The folders where a request to disconnect is refused.
+    keeps: Vec<&'static str>,
     /// By folder and name: its definition and state.
     held: BTreeMap<(String, String), (Value, &'static str)>,
 }
@@ -116,6 +118,7 @@ impl Runs {
             }
             ("DELETE", "") => drop(self.held.remove(&key)?),
             ("POST", "connect") => self.held.get_mut(&key)?.1 = "connected",
+            ("POST", "disconnect") if self.keeps.contains(&folder.as_str()) => return None,
             ("POST", "disconnect") => self.held.get_mut(&key)?.1 = "disabled",
             _ => return None,
         }
@@ -155,6 +158,10 @@ impl Said {
                 let address = body.pointer("/config/url").and_then(Value::as_str).unwrap_or_default();
                 if *body != json!({ "config": { "type": "remote", "url": address } }) {
                     return None;
+                }
+                if address == self.address {
+                    // The same definition again changes nothing, as in `packages/core/src/mcp/index.ts`.
+                    return Some(Value::Null);
                 }
                 self.state = match address {
                     ADDRESS if self.signed_in => "connected",
@@ -523,8 +530,7 @@ fn a_connector_ends_with_its_package_and_comes_back_with_it_without_a_new_sign_i
     let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
     let turn = |is_on| {
         let setup = Sha256Digest::hash_bytes(b"notes");
-        let address = Some(ADDRESS.into());
-        [ConnectorTurn { name: "notes".into(), project: None, address, is_local: false, setup, is_on }]
+        [ConnectorTurn { name: "notes".into(), project: None, setup, is_on }]
     };
     launcher.follow(&turn(false), &[]);
     assert_eq!(engine.done(), Vec::<String>::new(), "no engine is started for it");
@@ -532,22 +538,51 @@ fn a_connector_ends_with_its_package_and_comes_back_with_it_without_a_new_sign_i
     // The engine runs: a page asked it something.
     let (launch, context) = launch_of(&desk);
     launcher.launch(&launch, &context).err().unwrap();
-    for (local, ends, comes_back) in [(true, DISCONNECT, CONNECT), (false, ADD, ADD)] {
-        let connected =
-            Said { state: "connected", connects_to: "connected", local, signed_in: true, ..Said::default() };
-        *engine.said.lock().unwrap() = connected;
-        launcher.follow(&turn(false), &[]);
+    let work = CanonicalDirectory::new("/work").unwrap();
+    let off = || launcher.follow(&turn(false), &[]);
+    let on = || launcher.follow(&turn(true), std::slice::from_ref(&launch));
+    for (local, ends, comes_back) in [(true, DISCONNECT, &[ADD, CONNECT][..]), (false, ADD, &[ADD][..])] {
+        let signed_in = Said { connects_to: "connected", local, signed_in: true, ..Said::default() };
+        *engine.said.lock().unwrap() = signed_in;
+        launcher.opened(std::slice::from_ref(&work), std::slice::from_ref(&launch));
+        assert_eq!((engine.done(), engine.said.lock().unwrap().state), (vec![ADD.to_owned()], "connected"));
+
+        assert_eq!(off(), []);
         assert_eq!((engine.done(), engine.said.lock().unwrap().state), (vec![ends.to_owned()], "disabled"));
-        launcher.follow(&turn(false), &[]);
+        assert_eq!(off(), []);
         assert_eq!(engine.done(), Vec::<String>::new(), "it ends once");
 
-        launcher.follow(&turn(true), std::slice::from_ref(&launch));
-        assert_eq!((engine.done(), engine.said.lock().unwrap().state), (vec![comes_back.to_owned()], "connected"));
-        launcher.follow(&turn(true), std::slice::from_ref(&launch));
+        assert_eq!(on(), []);
+        assert_eq!(engine.done(), comes_back);
+        assert_eq!(on(), []);
         assert_eq!(engine.done(), Vec::<String>::new(), "only what was ended comes back");
         let said = engine.said.lock().unwrap();
-        assert_eq!((said.signed_in, said.address.as_str()), (!local, if local { "" } else { ADDRESS }));
+        assert_eq!((said.state, said.signed_in, said.address.as_str()), ("connected", !local, ADDRESS));
     }
+}
+
+/// A package that waits for another sign-in is out of use until then, and so is its connector.
+#[test]
+fn a_connector_that_is_off_can_be_signed_in_to_and_stays_off_until_its_package_is_in_use() {
+    let engine = Engine::start(Said { sign_in: vec!["complete"], ..Said::default() });
+    let desk = desk("off-sign-in", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (launch, context) = launch_of(&desk);
+    launcher.launch(&launch, &context).err().unwrap();
+    launcher.opened(&[CanonicalDirectory::new("/work").unwrap()], std::slice::from_ref(&launch));
+    assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
+    assert_eq!(engine.done(), [ADD, ADD]);
+
+    const SIGN_IN: &str = "POST /api/integration/mcp_1/connect/oauth";
+    const GIVE_UP: &str = "DELETE /api/integration/mcp_1/connect/oauth/con_1";
+    for (ends, asked) in [("failed", &[ADD, SIGN_IN, GIVE_UP, ADD][..]), ("complete", &[ADD, SIGN_IN, ADD][..])] {
+        engine.said.lock().unwrap().sign_in = vec![ends];
+        assert_eq!(desk.connectors.authorize(&request()).is_ok(), ends == "complete");
+        assert_eq!(engine.done(), asked, "{ends}");
+        assert_eq!(engine.said.lock().unwrap().address, NOWHERE, "{ends}");
+    }
+    assert_eq!(launcher.follow(&[turn_of(&launch, true)], &[launch]), []);
+    assert_eq!((engine.done(), engine.said.lock().unwrap().address.as_str()), (vec![ADD.to_owned()], ADDRESS));
 }
 
 /// The package `id` with one connector the engine calls `name`: a process that is told its project and the
@@ -592,8 +627,6 @@ fn turn_of(launch: &ConnectorLaunch, is_on: bool) -> ConnectorTurn {
     ConnectorTurn {
         name: launch.entry().unwrap().host_name.clone().unwrap(),
         project: launch.project(),
-        address: None,
-        is_local: true,
         setup: launch.package.manifest_digest,
         is_on,
     }
@@ -696,6 +729,95 @@ fn a_folder_that_was_just_opened_gets_the_connectors_of_its_project_and_leaves_t
     // What goes with a package is what came with it.
     launcher.follow(&[turn_of(&tracker, false)], &[global]);
     assert_eq!((key("/work/site", "tracker"), key("/other", "tracker")), (None, Some(json!("own"))));
+}
+
+/// Two projects may each have a connector of one name, and one of them may stand in for one of all projects.
+#[test]
+fn a_connector_that_goes_off_leaves_those_of_the_same_name_of_other_packages_running() {
+    let folders = ["/work/a", "/work/b"];
+    let [a, b] = folders.map(|folder| CanonicalDirectory::new(folder).unwrap());
+    let engine =
+        Engine::start(Said { runs: Some(Runs { folders: folders.to_vec(), ..Runs::default() }), ..Said::default() });
+    let desk = desk("same-name", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let of = |folder: &CanonicalDirectory| RuntimeScope::Project {
+        scope_key: format!("of {folder:?}"),
+        project_path: folder.as_str().to_owned(),
+    };
+    let [of_a, of_b] = [&a, &b].map(|folder| process("local:1", "notes", of(folder), Some("FAKE-project")));
+    let global = process("local:2", "notes", RuntimeScope::Global, Some("FAKE-global"));
+    let key = |folder: &str| {
+        let engine = engine.said.lock().unwrap();
+        engine.runs.as_ref().unwrap().config(folder, "notes").map(|config| config["environment"]["KEY"].clone())
+    };
+    let (_, context) = launch_of(&desk);
+    launcher.launch(&of_a, &context).unwrap();
+    launcher.opened(&[a.clone(), b.clone()], &[of_a.clone(), of_b.clone()]);
+    assert_eq!((key("/work/a"), key("/work/b")), (Some(json!("FAKE-project")), Some(json!("FAKE-project"))));
+    engine.done();
+
+    launcher.follow(&[turn_of(&of_a, false)], std::slice::from_ref(&of_b));
+    assert_eq!(engine.done(), ["disconnect notes in /work/a", "DELETE notes in /work/a"], "the other one goes on");
+
+    // One for all projects runs wherever no project has its own, and goes from there only.
+    launcher.follow(&[turn_of(&global, true)], &[of_b.clone(), global.clone()]);
+    assert_eq!((key("/work/a"), key("/work/b")), (Some(json!("FAKE-global")), Some(json!("FAKE-project"))));
+    engine.done();
+    launcher.follow(&[turn_of(&global, false)], std::slice::from_ref(&of_b));
+    let done = engine.done();
+    assert!(done.iter().all(|done| done.ends_with(" in /work/a")), "{done:?}");
+    assert_eq!((key("/work/a"), key("/work/b")), (None, Some(json!("FAKE-project"))));
+}
+
+/// The user has a service of their own under the name of a connector of a package, which leaves it alone.
+#[test]
+fn a_service_of_the_users_own_outlasts_a_package_that_has_a_connector_of_its_name() {
+    let engine = Engine::start(Said::default());
+    let desk = desk("own-service", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (launch, context) = launch_of(&desk);
+    launcher.launch(&launch, &context).err().unwrap();
+    let work = CanonicalDirectory::new("/work").unwrap();
+    // With a service to sign in with, and without.
+    for local in [false, true] {
+        let connected =
+            Said { state: "connected", connects_to: "connected", local, signed_in: true, ..Said::default() };
+        *engine.said.lock().unwrap() = connected;
+        launcher.opened(std::slice::from_ref(&work), std::slice::from_ref(&launch));
+        for is_on in [true, false] {
+            assert_eq!(launcher.follow(&[turn_of(&launch, is_on)], &[]), []);
+            assert_eq!(engine.done(), Vec::<String>::new(), "it is not the package's");
+        }
+        let said = engine.said.lock().unwrap();
+        assert_eq!((said.state, said.signed_in), ("connected", true));
+    }
+}
+
+#[test]
+fn a_folder_where_a_connector_cannot_be_ended_holds_up_no_other_and_is_asked_again() {
+    let folders = ["/work/a", "/work/b"];
+    let [a, b] = folders.map(|folder| CanonicalDirectory::new(folder).unwrap());
+    let engine = Engine::start(Said {
+        runs: Some(Runs { folders: folders.to_vec(), keeps: vec!["/work/a"], ..Runs::default() }),
+        ..Said::default()
+    });
+    let desk = desk("refused-once", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-key"));
+    let (_, context) = launch_of(&desk);
+    launcher.launch(&ConnectorLaunch { directory: Some(a.clone()), ..notes.clone() }, &context).unwrap();
+    launcher.opened(&[a, b], std::slice::from_ref(&notes));
+    engine.done();
+
+    let off = [turn_of(&notes, false)];
+    assert_eq!(launcher.follow(&off, &[]), off, "it still runs in one of them");
+    let ended = ["disconnect notes in /work/a", "disconnect notes in /work/b", "DELETE notes in /work/b"];
+    assert_eq!(engine.done(), ended, "the first folder refuses, the second is done all the same");
+
+    engine.said.lock().unwrap().runs.as_mut().unwrap().keeps.clear();
+    assert_eq!(launcher.follow(&off, &[]), []);
+    assert_eq!(engine.done(), ["disconnect notes in /work/a", "DELETE notes in /work/a"], "only what was left");
+    assert!(engine.said.lock().unwrap().runs.as_ref().unwrap().held.is_empty());
 }
 
 /// An engine that starts with the packages installed holds the name of each of their connectors, switched

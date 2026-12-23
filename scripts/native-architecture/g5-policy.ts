@@ -1,14 +1,16 @@
 // The part of G5 that keeps the user's settings and the domains' verdicts in one place (ADR-060#boundaries, HC-01, HC-02).
 //   preference-bypass: a switch a page shows by (`ViewProps.show_reasoning_summaries`) comes from the committed
-//     `UserSettingsV1`. Whoever sets it is followed back through locals and callers to a read of that very member of the
-//     settings. `true`, `false`, a default or anything this cannot follow is reported, and so is a switch nobody sets.
+//     `UserSettingsV1`. Whoever sets it is followed back through locals and callers to a read of that very member of a
+//     snapshot the settings service gave out; what a variable is called says nothing. Every value a name may have been
+//     given by then counts, in branches and loops too. `true`, `false`, a default or anything this cannot follow is
+//     reported, and so is a switch nobody sets.
 //   application-policy: the application reacts to a verdict but neither makes one nor keeps a recovery table of its own.
 //     Comparing with a verdict, or asking for one with `if let` and `matches!`, is a reaction. Writing a verdict as a
-//     value, or a `match` with a verdict in an arm, is the decision of the domain in VERDICTS.
+//     value, or a `match` with a verdict in an arm, is the decision of the domain in VERDICTS, also under a type alias.
 import { fileReferences, lineOf, type ModuleNode, parseItems, type PathResolver, type ReferenceOptions, type RustItem, walkModules } from "./rust-items"
 import type { RustToken } from "./rules"
 import type { Expr } from "./rust-expr"
-import { below, type Func, functionsOf, paramsOf, partsOf, pathsOf } from "./rust-walk"
+import { below, type Func, functionsOf, pathsOf, type Use, usesOf } from "./rust-walk"
 
 export type PolicyRule = "preference-bypass" | "application-policy"
 type Crate = { name: string; dir: string; layer: string; root: ModuleNode; roots: ModuleNode[] }
@@ -89,55 +91,82 @@ export function collectPolicyViolations(files: Map<string, string>, crates: Map<
     if (one.owner && expr.kind === "method" && expr.name === one.name) return [{ caller, args: [expr.receiver, ...expr.args], offset: expr.offset }]
     return one.owner && expr.kind === "call" && expr.callee.kind === "path" && expr.callee.segments.at(-1) === one.name ? [{ caller, args: expr.args, offset: expr.offset }] : []
   }))
-  /** The last value a local of this name was given in `one`. */
-  const localIn = (one: Func, name: string, before: number) => {
-    let value: Expr | undefined
-    for (const expr of below(one.body!)) {
-      if (expr.kind !== "block") continue
-      for (const step of expr.statements) {
-        if (step.kind === "let" && step.pattern.kind === "bind" && step.pattern.name === name && step.value && step.value.offset < before && step.value.offset > (value?.offset ?? -1)) value = step.value
-      }
-    }
-    return value
+  const usesIn = new Map<Func, Map<Expr, Use>>()
+  /** Everything the name `expr` of `one` may hold, by the function that says so: its first value and the later ones, or
+   *  what each caller hands in. `fields` are the members read below it, unknown behind a call; what a value leaves of
+   *  them goes with it. */
+  const valuesOf = (one: Func, expr: Expr, fields?: string[]): Array<{ by: Func; value?: Expr; fields?: string[]; offset: number }> => {
+    if (!usesIn.has(one)) usesIn.set(one, usesOf(one))
+    const use = usesIn.get(one)!.get(expr)
+    if (!use || use.binding.kind === "part") return [{ by: one, fields, offset: expr.offset }]
+    const written = use.writes.filter(write => !fields || write.fields.every((field, idx) => fields[idx] === field)).map(write =>
+      ({ by: one, value: write.value, fields: fields?.slice(write.fields.length), offset: write.value?.offset ?? expr.offset }))
+    const { kind, value, param } = use.binding
+    const first = kind === "param"
+      ? callsOf(one).map(call => ({ by: call.caller, value: call.args[param!], fields, offset: call.offset }))
+      : value ? [{ by: one, value, fields, offset: value.offset }] : []
+    return first.length || (kind === "let" && written.length) ? [...first, ...written] : [{ by: one, fields, offset: expr.offset }, ...written]
   }
+  /** One fixed value among several decides for someone; short of that, one that is not known leaves all open. */
+  const worst = (reads: Array<Read | undefined>) => (["fixed", "unknown", "settings"] as const).find(read => reads.includes(read))
+  const holdsDefault = (expr: Expr) => [...below(expr)].some(part => (part.kind === "path" ? part.segments.at(-1) : part.kind === "method" ? part.name : "") === "default")
 
-  /** Whether the settings `expr` holds are the host's, through the locals and parameters they are handed on in. */
-  const origin = (one: Func, expr: Expr, seen: Set<string>): Read => {
-    const parts = [...below(expr)]
-    const names = parts.flatMap(part => (part.kind === "field" || part.kind === "method" ? [part.name] : part.kind === "path" ? part.segments : []))
-    if (names.includes("default")) return "fixed"
-    if (names.includes("settings")) return "settings"
-    for (const part of parts) {
-      if (part.kind !== "path" || part.segments.length !== 1) continue
-      const name = part.segments[0]!
-      const local = localIn(one, name, part.offset)
-      const index = paramsOf(one).indexOf(name)
-      const key = `${one.node.file}:${one.item.head}:${name} origin`
-      if (local) return origin(one, local, seen)
-      if (index < 0 || name === "self" || seen.has(key)) continue
-      seen.add(key)
-      const reads = callsOf(one).map(call => (call.args[index] ? origin(call.caller, call.args[index]!, seen) : "unknown"))
-      return reads.length ? reads.find(read => read !== "settings") ?? "settings" : "unknown"
-    }
-    return "unknown"
+  /** Whether `expr` is the service that owns the committed settings: the member `settings` of the host, or a name for it. */
+  const authority = (one: Func, expr: Expr, seen: Set<string>): Read | undefined => {
+    if (expr.kind === "field") return expr.name === "settings" ? "settings" : "unknown"
+    if (expr.kind !== "path" || expr.segments.length !== 1) return "unknown"
+    const key = `${one.node.file}:${expr.offset}: authority`
+    if (seen.has(key)) return undefined
+    seen.add(key)
+    return worst(valuesOf(one, expr, []).map(from => (from.value ? authority(from.by, from.value, seen) : "unknown")))
   }
-  /** Where the value of `expr` in `one` comes from, and the place that settles it. */
+  /** Whose settings `expr` holds, of which `fields` are read. Undefined for a name that is being looked at already. A
+   *  function is taken to pass on what it is given: which settings it falls back to without a file is its own affair. */
+  const origin = (one: Func, expr: Expr, fields: string[] | undefined, seen: Set<string>): Read | undefined => {
+    const each = (parts: Expr[], fields?: string[]) => worst(parts.map(part => origin(one, part, fields, seen)))
+    const all = (...parts: Expr[]) => each(parts, fields)
+    if (expr.kind === "method" && (expr.name === "settings_snapshot" || expr.name === "shared_snapshot" || expr.name === "snapshot")) {
+      return expr.name === "settings_snapshot" ? "settings" : authority(one, expr.receiver, seen)
+    }
+    if (expr.kind === "field") return origin(one, expr.receiver, fields && [expr.name, ...fields], seen)
+    if (expr.kind === "method") {
+      if (!expr.args.length) return all(expr.receiver)
+      // A closure gets a part of the receiver, so only what it puts in its place matters.
+      return expr.args.some(holdsDefault) ? "fixed" : each([expr.receiver, ...expr.args.filter(arg => arg.kind !== "closure")])
+    }
+    if (expr.kind === "call") return holdsDefault(expr.callee) ? "fixed" : expr.args.length ? each(expr.args) : "unknown"
+    if (expr.kind === "try" || expr.kind === "lend") return all(expr.value)
+    if (expr.kind === "block" && expr.tail) return all(expr.tail)
+    if (expr.kind === "if" && expr.otherwise) return all(expr.then, expr.otherwise)
+    if (expr.kind === "match") return all(...expr.arms.map(arm => arm.body))
+    if (expr.kind !== "path" || expr.segments.length !== 1) return holdsDefault(expr) ? "fixed" : "unknown"
+    const key = `${one.node.file}:${expr.offset}:${fields?.join(".")}`
+    if (seen.has(key)) return undefined
+    seen.add(key)
+    return worst(valuesOf(one, expr, fields).map(from => {
+      if (!from.value) return "unknown"
+      return from.fields?.length === 0 ? worst(trace(from.by, from.value, fields!.at(-1)!, seen).map(found => found.read)) : origin(from.by, from.value, from.fields, seen)
+    }))
+  }
+  /** Where the value of `expr` in `one` comes from, and the places that settle it: none for a name that is being looked at already. */
   const trace = (one: Func, expr: Expr, member: string, seen: Set<string>): Array<{ read: Read; at: string }> => {
     const here = (read: Read) => [{ read, at: at(one.node.file, expr.offset) }]
+    const all = (...parts: Expr[]) => parts.flatMap(part => trace(one, part, member, seen))
     if (expr.kind === "path" && expr.segments.length === 1) {
-      const name = expr.segments[0]!
-      if (name === "true" || name === "false") return here("fixed")
-      const local = localIn(one, name, expr.offset)
-      if (local) return trace(one, local, member, seen)
-      const index = paramsOf(one).indexOf(name)
-      const key = `${one.node.file}:${one.item.head}:${name}`
-      if (index < 0 || seen.has(key)) return here("unknown")
+      if (["true", "false"].includes(expr.segments[0]!)) return here("fixed")
+      const key = `${one.node.file}:${expr.offset}`
+      if (seen.has(key)) return []
       seen.add(key)
-      const calls = callsOf(one)
-      return calls.length ? calls.flatMap(call => (call.args[index] ? trace(call.caller, call.args[index]!, member, seen) : [{ read: "unknown" as const, at: at(call.caller.node.file, call.offset) }])) : here("unknown")
+      return valuesOf(one, expr, []).flatMap(from =>
+        (from.value ? trace(from.by, from.value, member, seen) : [{ read: "unknown" as const, at: at(from.by.node.file, from.offset) }]))
     }
-    if (expr.kind === "field" && expr.name === member) return here(origin(one, expr.receiver, seen))
-    if (expr.kind === "block" && expr.tail && !expr.statements.length) return trace(one, expr.tail, member, seen)
+    if (expr.kind === "field" && expr.name === member) {
+      const read = origin(one, expr.receiver, [member], seen)
+      return read ? here(read) : []
+    }
+    if (expr.kind === "block" && expr.tail) return all(expr.tail)
+    if (expr.kind === "if" && expr.otherwise) return all(expr.then, expr.otherwise)
+    if (expr.kind === "match") return all(...expr.arms.map(arm => arm.body))
     // Whatever else is mixed in, a fixed value among it decides for someone.
     return here([...below(expr)].some(part => part.kind === "path" && ["true", "false"].includes(part.segments.join())) ? "fixed" : "unknown")
   }
@@ -156,7 +185,10 @@ export function collectPolicyViolations(files: Map<string, string>, crates: Map<
       })
       for (const value of given) {
         isSet = true
-        for (const found of trace(one, value, member, new Set())) {
+        const reads = trace(one, value, member, new Set())
+        // A value that only comes from itself comes from nowhere.
+        if (!reads.length) reads.push({ read: "unknown", at: at(one.node.file, value.offset) })
+        for (const found of reads) {
           if (found.read === "settings") continue
           report("preference-bypass", app.name, found.at, `${member} of ${feature.name} is ${found.read === "fixed" ? "a fixed value" : "not read from the committed settings"}; it is the user's preference in UserSettingsV1`)
         }
@@ -165,9 +197,32 @@ export function collectPolicyViolations(files: Map<string, string>, crates: Map<
     if (!isSet) report("preference-bypass", app.name, at(app.root.file), `nothing sets ${member} of ${feature.name}, so the user's preference in UserSettingsV1 has no effect`)
   }
 
-  for (const node of modules.filter(node => inside(node, "application"))) {
+  const applications = modules.filter(node => inside(node, "application")).map(node => ({ node, named: fileReferences(node.file, node.tokens, options) }))
+  /** `type Why = PreflightBlockReason;`, in a module or in a function of it, by the path of the new name. */
+  const aliases = new Map<string, string[]>()
+  const pathIn = (node: ModuleNode, name: string) => [options.crateIdent, ...node.path, name].join("::")
+  for (const { node, named } of applications) {
+    for (const [idx, tok] of node.tokens.entries()) {
+      const [name, equals, target] = node.tokens.slice(idx + 1, idx + 4)
+      if (tok.kind !== "ident" || tok.value !== "type" || name?.kind !== "ident" || equals?.value !== "=") continue
+      const chain = named.find(ref => ref.offset === target?.offset)?.chain
+      if (chain) aliases.set(pathIn(node, name.value), chain)
+    }
+  }
+  /** The path of a verdict under the name of its own type. */
+  const unaliased = (node: ModuleNode, chain: string[]) => {
+    const seen = new Set<string>()
+    for (let type = chain.slice(0, -1); ; ) {
+      const key = type.length === 1 ? pathIn(node, type[0]!) : type.join("::")
+      const target = aliases.get(key)
+      if (!target || seen.has(key)) return [...type, chain.at(-1)!]
+      seen.add(key)
+      type = target
+    }
+  }
+  for (const { node, named } of applications) {
     const verdictsIn = new Map<string, string[]>()
-    const references = fileReferences(node.file, node.tokens, options).filter(ref => {
+    const references = named.map(ref => ({ ...ref, chain: unaliased(node, ref.chain) })).filter(ref => {
       const verdict = VERDICTS[ref.chain.at(-2) ?? ""]
       return ref.kind !== "use" && verdict && /^[A-Z]/.test(ref.chain.at(-1)!) && (!node.span || (ref.offset >= node.span[0] && ref.offset <= node.span[1]))
     })

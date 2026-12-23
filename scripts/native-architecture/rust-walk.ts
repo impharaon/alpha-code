@@ -114,3 +114,92 @@ export function paramsOf(one: Func) {
   }
   return []
 }
+
+/** A value given to a name, or to the member `fields` names below it, after it was bound; without a value it was lent out to be changed. */
+type Write = { order: number; loops: Expr[]; fields: string[]; value?: Expr }
+/** What a name stands for: a `let` with its value, the parameter `param`, or a part some other pattern took out. */
+export type Binding = { kind: "let" | "param" | "part"; value?: Expr; param?: number; loops: Expr[]; writes: Write[] }
+/** A name where it is read, with what it stands for there and what may have been written to it by then. */
+export type Use = { binding: Binding; writes: Write[] }
+
+function boundIn(pattern: Pattern): string[] {
+  if (pattern.kind === "bind") return [pattern.name, ...(pattern.inner ? boundIn(pattern.inner) : [])]
+  if (pattern.kind === "struct") return pattern.fields.flatMap(field => boundIn(field.pattern))
+  return pattern.kind === "variant" || pattern.kind === "tuple" || pattern.kind === "or" ? pattern.items.flatMap(boundIn) : []
+}
+/** `a.b.c` as the name `a` and the members behind it. */
+function placeOf(expr: Expr): { name: Expr & { kind: "path" }; fields: string[] } | undefined {
+  if (expr.kind === "path") return { name: expr, fields: [] }
+  const place = expr.kind === "field" ? placeOf(expr.receiver) : undefined
+  return place && expr.kind === "field" ? { name: place.name, fields: [...place.fields, expr.name] } : undefined
+}
+
+/** Every name read in the body of `one`. A write counts from where it stands, and in a loop for the next round too. */
+export function usesOf(one: Func): Map<Expr, Use> {
+  type Scope = Map<string, Binding>
+  const found = new Map<Expr, { binding: Binding; order: number; loops: Expr[] }>()
+  let order = 0
+  const add = (scope: Scope, pattern: Pattern, binding: Omit<Binding, "writes">) => {
+    for (const name of boundIn(pattern)) scope.set(name, { ...binding, writes: [] })
+  }
+  const write = (target: Expr, scope: Scope, loops: Expr[], value?: Expr) => {
+    const place = placeOf(target)
+    if (place?.name.segments.length === 1) scope.get(place.name.segments[0]!)?.writes.push({ order: order += 1, loops, fields: place.fields, value })
+  }
+  /** `let P = value && …`: what a condition binds holds in the rest of it and in the body. */
+  const condition = (expr: Expr, scope: Scope, loops: Expr[]) => {
+    if (expr.kind === "opaque" && expr.text === "&&") return expr.parts.forEach(part => condition(part, scope, loops))
+    visit(expr, scope, loops)
+    if (expr.kind === "test") add(scope, expr.pattern, { kind: "part", loops })
+  }
+  const visit = (expr: Expr, scope: Scope, loops: Expr[]): void => {
+    if (expr.kind === "block") {
+      const inner = new Map(scope)
+      for (const step of expr.statements) {
+        if (step.kind === "expr") visit(step.value, inner, loops)
+        if (step.kind !== "let") continue
+        if (step.value) visit(step.value, inner, loops)
+        if (step.otherwise) visit(step.otherwise, inner, loops)
+        const whole = step.pattern.kind === "bind" && !step.pattern.inner
+        add(inner, step.pattern, whole ? { kind: "let", value: step.value, loops } : { kind: "part", loops })
+      }
+      if (expr.tail) visit(expr.tail, inner, loops)
+    } else if (expr.kind === "closure") {
+      const inner = new Map(scope)
+      for (const param of expr.params) add(inner, param, { kind: "part", loops })
+      visit(expr.body, inner, loops)
+    } else if (expr.kind === "match") {
+      visit(expr.scrutinee, scope, loops)
+      for (const arm of expr.arms) {
+        const inner = new Map(scope)
+        add(inner, arm.pattern, { kind: "part", loops })
+        if (arm.guard) condition(arm.guard, inner, loops)
+        visit(arm.body, inner, loops)
+      }
+    } else if (expr.kind === "if") {
+      const inner = new Map(scope)
+      condition(expr.condition, inner, loops)
+      visit(expr.then, inner, loops)
+      if (expr.otherwise) visit(expr.otherwise, scope, loops)
+    } else if (expr.kind === "loop") {
+      const inner = new Map(scope)
+      const within = [...loops, expr]
+      for (const part of expr.parts) condition(part, inner, within)
+      if (expr.pattern) add(inner, expr.pattern, { kind: "part", loops: within })
+      visit(expr.body, inner, within)
+    } else {
+      const binding = expr.kind === "path" && expr.segments.length === 1 ? scope.get(expr.segments[0]!) : undefined
+      if (binding) found.set(expr, { binding, order: order += 1, loops })
+      for (const part of partsOf(expr)) visit(part, scope, loops)
+      if (expr.kind === "assign") write(expr.target, scope, loops, expr.value)
+      if (expr.kind === "lend") write(expr.value, scope, loops)
+    }
+  }
+  const params: Scope = new Map()
+  for (const [param, name] of paramsOf(one).entries()) if (name !== "self") params.set(name, { kind: "param", param, loops: [], writes: [] })
+  if (one.body) visit(one.body, params, [])
+  return new Map([...found].map(([expr, { binding, order, loops }]) => {
+    const again = loops.filter(loop => !binding.loops.includes(loop))
+    return [expr, { binding, writes: binding.writes.filter(write => write.order < order || write.loops.some(loop => again.includes(loop))) }]
+  }))
+}

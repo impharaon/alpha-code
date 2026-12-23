@@ -1088,7 +1088,7 @@ const g5Mutations: Array<{ name: string; expected: string | RegExp; apply: (tree
       from: "let show_reasoning = ui.general.show_reasoning_summaries;", to: "let mut show_reasoning = ui.general.show_reasoning_summaries;\n        if self.narrow() {\n            show_reasoning = false;\n        }",
     },
     {
-      name: "a value replaced on the next round of a loop", line: 10, found: "a fixed value",
+      name: "a value replaced on the next round of a loop", line: 11, found: "a fixed value",
       from: "        conversation_binding::props(self.session, show_reasoning)\n",
       to: "        let mut show_reasoning = show_reasoning;\n        while self.drawing() {\n            conversation_binding::props(self.session, show_reasoning);\n            show_reasoning = false;\n        }\n",
     },

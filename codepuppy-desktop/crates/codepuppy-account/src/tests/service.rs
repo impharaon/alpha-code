@@ -672,6 +672,37 @@ fn the_credential_revision_moves_with_everything_models_are_called_with_and_noth
     assert!(h.service.byok_status().configured.is_empty());
 }
 
+/// The start reads the stored keys on another thread, so what it read can be older than an edit.
+#[test]
+fn ep06_a_restore_that_comes_after_an_edit_brings_back_no_key_the_edit_or_a_clear_took() {
+    let provider = ProviderId::new("deepseek").unwrap();
+    let read_earlier = || {
+        let mut byok = ByokKeyTable::default();
+        byok.set(provider.clone(), secret("sk-raw-old")).unwrap();
+        RestoredAccount { byok, ..RestoredAccount::default() }
+    };
+    let remove = || Command::RemoveByokKey { provider: provider.clone() };
+
+    let h = harness();
+    h.service.apply(remove()).unwrap();
+    let removed = h.service.byok_status();
+    h.service.restore_signed_in(read_earlier());
+    assert_eq!(h.service.byok_status(), removed, "the last key was removed");
+
+    let h = harness();
+    h.service.forget_all_credentials();
+    let cleared = h.service.byok_status();
+    h.service.restore_signed_in(read_earlier());
+    assert_eq!(h.service.byok_status(), cleared, "every credential was cleared");
+
+    // An edit that could not be stored took nothing: the stored keys are still to come.
+    let h = harness();
+    h.store.fail_with(Some(MutationFailure::definite(StorageFailure::Other)));
+    h.service.apply(remove()).unwrap_err();
+    h.service.restore_signed_in(read_earlier());
+    assert_eq!(h.service.byok_key(&provider).unwrap().expose_secret(), "sk-raw-old");
+}
+
 /// The registered authority gap `l1r-telemetry-credential`: "telemetry never carries the credential".
 /// No issuer grants a purpose for telemetry (`TokenClaimsV1`), so there is no credential a telemetry
 /// request could take, and one that is announced is refused instead of being filed under another purpose.

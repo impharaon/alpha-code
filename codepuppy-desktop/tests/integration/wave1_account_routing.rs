@@ -34,13 +34,14 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
 
 use codepuppy_account::{
-    AuthState, ByokKeyStatus, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier, EnvironmentsV1,
-    PkceExchange, PlatformPurposeScope, ProcessEndpointOverrides, RenewalAction, RenewalOutcome, RenewalSettlement,
-    RouteMode, SignInGrant, WalletSession,
+    AuthState, ByokKeyStatus, CredentialSealer, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier,
+    EnvironmentsV1, PkceExchange, PlatformPurposeScope, ProcessEndpointOverrides, RenewalAction, RenewalOutcome,
+    RenewalSettlement, RouteMode, SealError, SignInGrant, WalletSession,
 };
 use codepuppy_automation::{
     AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome,
@@ -53,7 +54,7 @@ use codepuppy_cloud::{
 use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, AutomationId, CloudJobId, EngineGeneration, PreviewResourceRef, RequestId, WorkspaceId,
 };
-use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, ProviderId, SendBlockReason};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, CurrencyCode, MoneyMinor, MutationFailure, Redacted, Sha256Digest, UtcTimestamp,
@@ -68,7 +69,7 @@ use codepuppy_desktop::composition::engine::{
 use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{
     AccountGateway, CatalogFeedPort, Composition, DesktopHost, GatewayError, HostEnvironment, LinkOutcome, StartOrder,
-    Surface, WalletPagePort, WindowShell,
+    Surface, WalletPagePort, WindowShell, compose_with_sealer,
 };
 use codepuppy_engine::multiplexer::InboundControl;
 use codepuppy_engine::sidecar_wire::{
@@ -1206,6 +1207,169 @@ fn ep06_a_key_that_cannot_be_sealed_is_not_kept_and_not_used() {
     let epoch = host.account_snapshot().unwrap().epoch;
     assert_eq!(link.model_access(epoch).unwrap().provider_keys, []);
     assert!(!composition.layout.path(LayoutKey::ByokKeys).exists(), "nor written in clear");
+}
+
+/// A key store that holds the first opening it is asked for: whoever asked has read the file by then, and
+/// what it read grows old.
+struct OpensLater {
+    gate: Arc<StepGate>,
+    asked: AtomicBool,
+}
+
+impl CredentialSealer for OpensLater {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        ReversibleSealer.seal(plaintext)
+    }
+
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+        if !self.asked.swap(true, Ordering::SeqCst) {
+            self.gate.pass();
+        }
+        ReversibleSealer.open(sealed)
+    }
+}
+
+/// When a key is edited in a start that reads the stored ones after its first frame.
+#[derive(Clone, Copy, Debug)]
+enum Edited {
+    BeforeTheyAreRead,
+    BetweenReadAndRestored,
+}
+
+type Keys = Vec<(ProviderId, Redacted<String>)>;
+
+fn keys(of: &[(&str, &str)]) -> Keys {
+    of.iter().map(|(id, key)| (provider(id), secret(key))).collect()
+}
+
+/// What models are called with, which is also what a page is told has a key.
+fn given(link: &AccountLink, host: &DesktopHost) -> Keys {
+    let given = link.model_access(host.account_snapshot().unwrap().epoch).unwrap().provider_keys;
+    let named: BTreeSet<ProviderId> = given.iter().map(|(provider, _)| provider.clone()).collect();
+    assert_eq!(link.byok_status().configured, named);
+    given
+}
+
+/// A run over `root` whose stored credentials are there from the start.
+fn restarted(root: &TempRoot) -> (Arc<AccountLink>, DesktopHost) {
+    let link = Arc::new(AccountLink::default());
+    let host = linked(&sealed_composition(root), &link);
+    (link, host)
+}
+
+/// A start over the `stored` keys that reads them after its first frame. The first to read them, the start
+/// or an edit, waits at the gate with what it read.
+fn started_over(root: &TempRoot, stored: &[(&str, &str)]) -> (Arc<AccountLink>, DesktopHost, Arc<StepGate>) {
+    let (link, host) = restarted(root);
+    for (provider, key) in keys(stored) {
+        link.save_byok_key(provider, key).unwrap();
+    }
+    drop(host);
+    let gate = Arc::new(StepGate::default());
+    let sealer = Arc::new(OpensLater { gate: Arc::clone(&gate), asked: AtomicBool::default() });
+    let composition = compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealer).unwrap();
+    let link = Arc::new(AccountLink::default());
+    let mut environment = outside(&Arc::new(Website::default()), StartOrder::AfterFirstFrame, false);
+    environment.account_link = Some(Arc::clone(&link));
+    let host = composition.desktop_host(signed_out_config(), environment);
+    assert_eq!(given(&link, &host), [], "nothing is read before the first frame");
+    (link, host, gate)
+}
+
+/// Does `edit` in a start over the `stored` keys. Returns what models are called with right after it, once
+/// the start has restored the stored credentials, and in the start after that.
+fn edited_in_a_start(stored: &[(&str, &str)], when: Edited, edit: impl Fn(&AccountLink)) -> [Keys; 3] {
+    let root = TempRoot::new("w1-byok-start", BuildChannel::Dev);
+    let (link, host, gate) = started_over(&root, stored);
+    let open_window = || runtime(host.open_window(Surface::Account), false);
+    let (_rt, edited) = match when {
+        Edited::BeforeTheyAreRead => {
+            gate.open();
+            edit(&link);
+            let edited = given(&link, &host);
+            (open_window(), edited)
+        }
+        Edited::BetweenReadAndRestored => {
+            let rt = open_window();
+            production::poll_until(&host, "the read", |host| {
+                host.schedule_l2_restore();
+                gate.entered() == 1
+            });
+            edit(&link);
+            let edited = given(&link, &host);
+            gate.open();
+            (rt, edited)
+        }
+    };
+    production::poll_until(&host, "the restore", |host| {
+        host.schedule_l2_restore() && host.pending_background_jobs() == 0
+    });
+    assert_eq!(gate.overstayed(), 0, "{when:?}: the edit was made while the start waited");
+    let restored = given(&link, &host);
+    drop(host);
+    let written = fs::read(sealed_composition(&root).layout.path(LayoutKey::ByokKeys)).unwrap();
+    assert!(!String::from_utf8_lossy(&written).contains("sk-w1"), "{when:?}: the keys are sealed");
+    let (link, host) = restarted(&root);
+    [edited, restored, given(&link, &host)]
+}
+
+const BOTH_TIMES: [Edited; 2] = [Edited::BetweenReadAndRestored, Edited::BeforeTheyAreRead];
+
+#[test]
+fn ep06_a_key_removed_while_the_start_restores_the_stored_ones_stays_removed_and_costs_no_other() {
+    let (gone, other) = (("deepseek", "sk-w1-gone"), ("zhipuai", "sk-w1-other"));
+    for when in BOTH_TIMES {
+        for left in [&[][..], &[other]] {
+            let stored = [&[gone], left].concat();
+            let remove = |link: &AccountLink| {
+                link.remove_byok_key(provider(gone.0)).unwrap();
+            };
+            assert_eq!(edited_in_a_start(&stored, when, remove), std::array::from_fn(|_| keys(left)), "{when:?}");
+        }
+    }
+}
+
+#[test]
+fn ep06_a_key_saved_while_the_start_restores_the_stored_ones_joins_them_and_replaces_only_its_own() {
+    let stored = [("deepseek", "sk-w1-old"), ("zhipuai", "sk-w1-other")];
+    let edits = [
+        (("minimax", "sk-w1-new"), [stored[0], ("minimax", "sk-w1-new"), stored[1]].to_vec()),
+        (("deepseek", "sk-w1-new"), [("deepseek", "sk-w1-new"), stored[1]].to_vec()),
+    ];
+    for when in BOTH_TIMES {
+        for ((id, key), expected) in &edits {
+            let save = |link: &AccountLink| {
+                link.save_byok_key(provider(id), secret(key)).unwrap();
+            };
+            assert_eq!(
+                edited_in_a_start(&stored, when, save),
+                std::array::from_fn(|_| keys(expected)),
+                "{when:?}: {id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ep06_two_keys_edited_at_once_before_the_start_restored_the_stored_ones_both_count() {
+    let root = TempRoot::new("w1-byok-twice", BuildChannel::Dev);
+    let (gone, other) = (("deepseek", "sk-w1-gone"), ("zhipuai", "sk-w1-other"));
+    let (link, host, gate) = started_over(&root, &[gone, other]);
+    std::thread::scope(|scope| {
+        // It has read the stored keys and still waits when the other edit is done.
+        let saving = scope.spawn(|| link.save_byok_key(provider("minimax"), secret("sk-w1-new")).unwrap());
+        gate.wait_entered(1);
+        link.remove_byok_key(provider(gone.0)).unwrap();
+        assert_eq!(given(&link, &host), keys(&[other]));
+        gate.open();
+        saving.join().unwrap();
+    });
+    assert_eq!(gate.overstayed(), 0);
+    let both = keys(&[("minimax", "sk-w1-new"), other]);
+    assert_eq!(given(&link, &host), both);
+    drop(host);
+    let (link, host) = restarted(&root);
+    assert_eq!(given(&link, &host), both, "and so it is stored");
 }
 
 // ── a start without an engine (RT-01, AC-07) ────────────────────────────────────────────────

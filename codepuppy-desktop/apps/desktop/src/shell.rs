@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, LaunchArgs, MenuItem, Mods,
-    Runtime, Tx, WindowSpec, open_window,
+    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Tx,
+    WindowSpec, open_window,
 };
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NavTab, Node, RenderContext,
@@ -27,7 +27,7 @@ use codepuppy_ui::{
 
 use crate::application::background::TICK_EVERY;
 use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
-use crate::bootstrap::{LaterLaunch, later_launch};
+use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
 use crate::windows::WINDOW_SIZE;
 
@@ -192,7 +192,6 @@ impl WindowShell {
             .drawn(screen.title)
             .standard_menus()
             .on_open_url(window_link)
-            .on_open_args(window_launch)
             .on_reopen(window_reopen)
             .on_close_request(window_close_request)
             .on_close(window_closed);
@@ -306,10 +305,6 @@ impl WindowShell {
 
 fn window_link(shell: &mut WindowShell, link: &str, _tx: &mut Tx) {
     shell.take_link(link);
-}
-
-fn window_launch(shell: &mut WindowShell, launch: LaunchArgs, _tx: &mut Tx) {
-    shell.take_launch(later_launch(launch.args));
 }
 
 fn window_menu(shell: &mut WindowShell, command: Command, _tx: &mut Tx) {
@@ -468,37 +463,26 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
     use crate::bootstrap::{desktop_host, run_at};
-
-    /// A data root of its own that is gone when the test ends.
-    struct Root(PathBuf);
-
-    impl Drop for Root {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
-        }
-    }
 
     /// The first window of an application of its own, and what it last asked the operating system for.
     struct Live {
         rt: Runtime<WindowShell>,
         handle: AppHandle<WindowShell>,
         reopened: Option<fn(&mut WindowShell, bool, &mut Tx) -> bool>,
-        _root: Root,
     }
 
     impl Live {
+        /// Its data root is never written.
         fn start(name: &str) -> Self {
-            let root = Root(std::env::temp_dir().join(format!("cp-shell-{name}-{}", std::process::id())));
-            let host = desktop_host(&run_at(Some(&root.0)).unwrap(), None).unwrap();
+            let root = std::env::temp_dir().join(format!("cp-shell-{name}"));
+            let host = desktop_host(&run_at(Some(&root)).unwrap(), None).unwrap();
             let app = host.open_window(Surface::Models).app("Code Puppy (test)");
             let (handle, reopened) = (app.handle(), app.on_reopen);
             let mut rt = app.headless_runtime(WINDOW_SIZE, Env::new(false, 2.0));
             rt.frame(0.0);
-            Self { rt, handle, reopened, _root: root }
+            Self { rt, handle, reopened }
         }
 
         /// The user closes the window while it fills its display.
@@ -515,21 +499,21 @@ mod tests {
         }
     }
 
+    /// A way a window is brought back, by its name.
+    type Way = (&'static str, fn(&mut Live));
+
     /// A window that is brought back while it still leaves full screen stays: the hide it was closed
     /// with is off.
     #[test]
     fn a_window_reopened_while_it_leaves_full_screen_is_not_hidden_afterwards() {
         const LINK: &str = "codepuppy://settings?section=memory";
-        let cases: [(&str, fn(&mut Live)); 4] = [
+        let cases: [Way; 4] = [
             ("dock", |live| {
                 let Some(reopened) = live.reopened else { return };
                 live.rt.update(|shell, tx| assert!(!reopened(shell, true, tx), "Rune still brings it forward"));
             }),
             ("link", |live| live.rt.update(|shell, tx| window_link(shell, LINK, tx))),
-            ("launch", |live| {
-                let launch = LaunchArgs::new(Vec::new(), None);
-                live.rt.update(|shell, tx| window_launch(shell, launch, tx));
-            }),
+            ("launch", |live| live.rt.update(|shell, _| shell.take_launch(LaterLaunch::default()))),
             ("menu", |live| live.rt.update(|shell, tx| window_menu(shell, Command::SurfaceSettings, tx))),
         ];
         let mut left_closed = Live::start("closed");

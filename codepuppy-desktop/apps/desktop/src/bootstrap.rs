@@ -3,7 +3,6 @@
 //! workspace comes only from an explicit choice: `--workspace <absolute dir>`, a `codepuppy://chat`
 //! link or a later choice in a window.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -226,13 +225,6 @@ impl From<HandedLaunch> for LaterLaunch {
 fn handed_launch(options: &LaunchOptions) -> HandedLaunch {
     let workspace = options.workspace.as_deref().map(|path| path.to_string_lossy().into_owned());
     HandedLaunch { workspace, deep_links: options.deep_links.clone() }
-}
-
-/// Reads the arguments a later launch hands over. That process has checked them before it did, so what
-/// cannot be read here asks for nothing and the running application only comes forward.
-pub(crate) fn later_launch(arguments: Vec<OsString>) -> LaterLaunch {
-    let arguments = arguments.into_iter().filter_map(|argument| argument.into_string().ok());
-    parse_arguments(arguments).map(|options| handed_launch(&options).into()).unwrap_or_default()
 }
 
 /// The folder a `--workspace` argument names.
@@ -523,10 +515,10 @@ mod tests {
     }
 
     #[test]
-    fn a_later_launch_asks_for_its_folder_and_links_and_an_unreadable_one_for_nothing() {
+    fn a_later_launch_asks_for_its_folder_and_links_and_an_unusable_folder_for_nothing() {
         let folder = std::env::temp_dir().join("cp-later-folder");
         let text = folder.to_string_lossy().into_owned();
-        let asked = |arguments: &[&str]| later_launch(arguments.iter().map(Into::into).collect());
+        let asked = |arguments: &[&str]| LaterLaunch::from(handed_launch(&parse(arguments).unwrap()));
         let links = vec![String::from("codepuppy://chat?prompt=hi")];
         assert_eq!(
             asked(&["--workspace", &text, &links[0]]),
@@ -534,7 +526,8 @@ mod tests {
         );
         assert_eq!(asked(&[&links[0]]), LaterLaunch { workspace: None, links });
         assert_eq!(asked(&[]), LaterLaunch::default());
-        assert_eq!(asked(&["--surprise"]), LaterLaunch::default());
+        let unusable = HandedLaunch { workspace: Some(String::from("beside/me")), deep_links: Vec::new() };
+        assert_eq!(LaterLaunch::from(unusable), LaterLaunch::default());
     }
 
     #[test]

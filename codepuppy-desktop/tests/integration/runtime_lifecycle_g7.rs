@@ -66,11 +66,11 @@ use codepuppy_desktop::{
 use codepuppy_engine::EngineLiveNotification;
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_permissions::ApprovalReplyPort;
-use codepuppy_platform::{HostTarget, InstanceClaim, host_target};
+use codepuppy_platform::{HandedLaunch, HostTarget, InstanceClaim, claim_instance, host_target};
 use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, TimelineEvent};
 use codepuppy_session::{EngineControl, EngineControlPort, PromptReceipt, PromptReconcilePort, ReconcileOutcome};
 use codepuppy_storage::packages_db::PackageKey;
-use codepuppy_ui::host::{CloseResponse, Env, Key, KeyEvent, LaunchArgs, Mods, Runtime, Tx};
+use codepuppy_ui::host::{CloseResponse, Env, Key, KeyEvent, Mods, Runtime, Tx};
 use codepuppy_ui::{Command, ThemeChoice};
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
@@ -1193,29 +1193,29 @@ fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind
     assert_eq!(ticks.try_recv(), Err(TryRecvError::Disconnected), "the thread is only silent, not gone");
 }
 
-/// What a running application does with a later launch of itself.
-type LaunchHook = Box<dyn Fn(&mut WindowShell, LaunchArgs, &mut Tx)>;
-
 /// What the operating system calls in a running application, and the application without a window.
 struct Live {
     link: fn(&mut WindowShell, &str, &mut Tx),
-    launch: LaunchHook,
+    data_root: String,
     closed: fn(&mut WindowShell, &mut Tx),
     rt: Runtime<WindowShell>,
 }
 
 impl Live {
-    /// The first window of `host`, as `launch` runs it.
-    fn start(host: &DesktopHost, surface: Surface) -> (WindowId, Live) {
+    /// The first window of `host` on `root`, as `launch` runs it.
+    fn start(host: &DesktopHost, root: &TempRoot, surface: Surface) -> (WindowId, Live) {
+        let data_root = root.path.to_str().unwrap().to_owned();
+        let claim = claim_data_root(&window_options(&data_root)).unwrap();
+        let InstanceClaim::First(instance) = claim else { panic!("no other process runs here: {claim:?}") };
+        host.answer_launches(instance);
         let shell = host.open_window(surface);
         let window = shell.window();
-        let mut app = shell.app("Code Puppy (test)");
+        let app = shell.app("Code Puppy (test)");
         let link = app.on_open_url.expect("no link reaches the running application");
         let closed = app.on_close.expect("the host never hears that a window has gone");
-        let launch = app.on_open_args.take().expect("a later launch is lost");
         let mut rt = app.headless_runtime(VIEWPORT, Env::new(false, 2.0));
         rt.frame(0.0);
-        (window, Live { link, launch, closed, rt })
+        (window, Live { link, data_root, closed, rt })
     }
 
     fn link(&mut self, link: &str) {
@@ -1223,10 +1223,32 @@ impl Live {
         self.rt.update(|shell, tx| arrive(shell, link, tx));
     }
 
-    fn launch(&mut self, arguments: &[&str]) {
-        let launch = LaunchArgs::new(arguments.iter().map(Into::into).collect(), None);
-        let arrive = &self.launch;
-        self.rt.update(|shell, tx| arrive(shell, launch, tx));
+    /// Another process is started on the same data root, and ends once this one took its launch.
+    fn launch(&mut self, workspace: Option<&Path>, deep_links: &[&str]) {
+        let options = LaunchOptions {
+            workspace: workspace.map(Path::to_owned),
+            deep_links: deep_links.iter().map(|link| (*link).to_owned()).collect(),
+            ..window_options(&self.data_root)
+        };
+        std::thread::scope(|scope| {
+            let started = scope.spawn(|| claim_data_root(&options).unwrap());
+            while !started.is_finished() {
+                self.rt.frame(0.1);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let claim = started.join().unwrap();
+            assert!(matches!(claim, InstanceClaim::HandedOver), "a later launch is lost: {claim:?}");
+        });
+    }
+}
+
+/// A launch that opens a window on `data_root` and asks for nothing.
+fn window_options(data_root: &str) -> LaunchOptions {
+    LaunchOptions {
+        mode: LaunchMode::Window,
+        data_root: Some(PathBuf::from(data_root)),
+        workspace: None,
+        deep_links: Vec::new(),
     }
 }
 
@@ -1237,7 +1259,7 @@ fn a_link_reaches_the_running_application_and_lands_without_a_restart() {
     let root = TempRoot::new("g7-links", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let host = outside.start(&root);
-    let (window, mut live) = Live::start(&host, Surface::Models);
+    let (window, mut live) = Live::start(&host, &root, Surface::Models);
     assert!(host.is_ticking(), "a live application keeps itself going");
     host.flush_background();
     live.rt.frame(0.1);
@@ -1263,8 +1285,8 @@ fn a_link_reaches_the_running_application_and_lands_without_a_restart() {
     assert!(host.job_error(window).is_some(), "the refusal is not swallowed");
     assert_eq!(account_of(&host).as_deref(), Some("acct_hot"));
 
-    // Started again with a link, as Windows and Linux hand one over.
-    live.launch(&["codepuppy://settings?section=account"]);
+    // Started again with a link.
+    live.launch(None, &["codepuppy://settings?section=account"]);
     assert_eq!(host.open_windows().len(), 1, "a link opens no second window");
     host.shutdown(Duration::from_secs(10));
     assert!(!host.is_ticking());
@@ -1276,7 +1298,7 @@ fn another_window_shares_the_host_and_either_may_close() {
     let root = TempRoot::new("g7-windows", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let host = outside.start(&root);
-    let (first, mut live) = Live::start(&host, Surface::Conversation);
+    let (first, mut live) = Live::start(&host, &root, Surface::Conversation);
     host.run_command(first, Command::ThemeToggle).unwrap();
     live.rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD });
     live.rt.frame(0.1);
@@ -1300,7 +1322,7 @@ fn another_window_shares_the_host_and_either_may_close() {
     let folder = TempRoot::new("g7-windows-folder", BuildChannel::Dev);
     std::fs::create_dir_all(&folder.path).unwrap();
     let path = std::fs::canonicalize(&folder.path).unwrap();
-    live.launch(&["--workspace", path.to_str().unwrap()]);
+    live.launch(Some(&path), &[]);
     let third = others(&host).last().unwrap().window();
     assert_ne!(third, second);
     let mut other = host.open_windows().pop().unwrap().headless(VIEWPORT, Env::new(false, 2.0));
@@ -1369,24 +1391,6 @@ fn open_application(program: &Path, data_root: &str, link: &str) -> Started {
     Started(command.spawn().unwrap())
 }
 
-/// The first process of `data_root`, whose window nobody sees.
-fn first_process(host: &DesktopHost, data_root: &str) -> (WindowId, Runtime<WindowShell>) {
-    let options = LaunchOptions {
-        mode: LaunchMode::Window,
-        data_root: Some(PathBuf::from(data_root)),
-        workspace: None,
-        deep_links: Vec::new(),
-    };
-    let claim = claim_data_root(&options).unwrap();
-    let InstanceClaim::First(instance) = claim else { panic!("no other process runs here: {claim:?}") };
-    host.answer_launches(instance);
-    let shell = host.open_window(Surface::Models);
-    let window = shell.window();
-    let mut rt = shell.app("Code Puppy (test)").headless_runtime(VIEWPORT, Env::new(false, 2.0));
-    rt.frame(0.0);
-    (window, rt)
-}
-
 /// Another way to the directory at `path`, through a link beside it where the system has them.
 fn linked_beside(path: &Path) -> TempRoot {
     let link = TempRoot::new("g7-one-process-link", BuildChannel::Dev);
@@ -1403,7 +1407,7 @@ fn a_second_launch_reaches_the_first_however_the_data_root_is_spelled() {
     let outside = Outside::new(CountingEngine::managed());
     let host = outside.start(&root);
     let plain = root.path.to_str().unwrap().to_owned();
-    let (window, mut rt) = first_process(&host, &plain);
+    let (window, mut live) = Live::start(&host, &root, Surface::Models);
     let link = linked_beside(&root.path);
     let spellings = [
         (format!("{plain}/"), "models", SettingsSectionTab::Models),
@@ -1414,7 +1418,7 @@ fn a_second_launch_reaches_the_first_however_the_data_root_is_spelled() {
     for (spelled, section, shown) in spellings {
         let mut second = open_application(program, &spelled, &format!("codepuppy://settings?section={section}"));
         let ended = second.ended(ENDS_WITHIN, || {
-            rt.frame(0.1);
+            live.rt.frame(0.1);
         });
         let handed_over = ended.is_some_and(|status| status.success());
         assert!(handed_over, "{spelled} opened a second host beside the one of {plain}: {ended:?}");
@@ -1471,17 +1475,36 @@ fn play_first(data_root: &str) {
     let root = TempRoot::borrowed(PathBuf::from(data_root), BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let host = outside.start(&root);
-    let (window, mut rt) = first_process(&host, data_root);
+    let (window, mut live) = Live::start(&host, &root, Surface::Models);
     println!("{RUNS}");
     let deadline = Instant::now() + ENDS_WITHIN * 2;
     while host.settings_section(window) != Some(SettingsSectionTab::Memory) {
         assert!(Instant::now() < deadline, "no link arrived");
-        rt.frame(0.1);
+        live.rt.frame(0.1);
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(host.window(window).unwrap().surface, Surface::Settings);
     assert_eq!(host.open_windows().len(), 1);
     assert_eq!(host.shutdown(Duration::from_secs(10)).owned_children_remaining, 0);
+}
+
+/// A launch that arrives while the application quits is not lost with it, and no second host runs beside the
+/// one that ends: the launch waits until that process has gone, and is the first one then.
+#[test]
+fn a_launch_during_quitting_waits_for_its_end() {
+    let root = TempRoot::new("g7-quits", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let host = outside.start(&root);
+    let (_, live) = Live::start(&host, &root, Surface::Models);
+    let launch = HandedLaunch { workspace: None, deep_links: vec![String::from("codepuppy://settings")] };
+    let again = |within| claim_instance(&root.path, &launch, within);
+    let soon = Duration::from_millis(100);
+    // Nothing draws: the running application has the launch and lands it with its next look.
+    assert!(matches!(again(soon), InstanceClaim::HandedOver));
+    assert_eq!(host.shutdown(Duration::from_secs(10)).owned_children_remaining, 0);
+    assert!(matches!(again(soon), InstanceClaim::Unanswered), "a second host beside the one that ends");
+    drop((live, host));
+    assert!(matches!(again(ENDS_WITHIN), InstanceClaim::First(_)));
 }
 
 #[test]

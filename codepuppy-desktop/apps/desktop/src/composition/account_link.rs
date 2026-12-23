@@ -11,13 +11,18 @@ use codepuppy_account::{
 };
 use codepuppy_cloud::CloudRoute;
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
+use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::settings::EndpointOverridesV1;
-use codepuppy_models::byok_adapter;
+use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_models::{StoredModels, byok_adapter};
 use codepuppy_platform::{CatalogFetchError, CloudCredentialPort, EndpointSource, PlatformModelCatalog};
+use codepuppy_storage::{CustomProvidersFileStore, read_raw};
 
+use super::PlatformWriteHardening;
 use crate::application::HostError;
+use crate::bindings::models::custom_list_of;
 use crate::bindings::settings::DesktopSettings;
 
 /// The account domain and what its endpoint resolution reads.
@@ -96,6 +101,26 @@ impl AccountLink {
         let account = self.0.get().ok_or(HostError::AccountUnavailable)?;
         account.service.apply(edit)?;
         Ok(account.service.byok_status())
+    }
+
+    /// What an earlier run left of the models in `layout`, with the keys there are now: enough for the
+    /// picker and the checks before a send, so neither has to start an engine. What is missing or damaged
+    /// is left out. Reads files, so it is never called from a frame, and only once the stored credentials
+    /// were restored: until then no provider has a key.
+    pub fn stored_models(&self, layout: &ResolvedDataLayout) -> StoredModels {
+        let bytes = |key| match read_raw(layout.path(key)) {
+            Ok(RawReadOutcome::Bytes(bytes)) => Some(bytes),
+            Ok(RawReadOutcome::Missing) | Err(_) => None,
+        };
+        let (platform, byok) = (bytes(LayoutKey::LiveModels), bytes(LayoutKey::ByokCatalog));
+        let configured = self.byok_status().configured;
+        let keyed: Vec<ProviderId> = configured.iter().cloned().collect();
+        let endpoints = CustomProvidersFileStore::new(layout, Arc::new(PlatformWriteHardening)).read_document();
+        StoredModels {
+            custom: endpoints.ok().flatten().and_then(|document| custom_list_of(&document, &keyed).ok()),
+            configured_byok: self.0.get().map(|_| configured),
+            ..StoredModels::of_catalogs(platform.as_deref(), byok.as_deref())
+        }
     }
 
     /// The addresses an engine of the current account is sent to: the platform's website, models and

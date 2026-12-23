@@ -19,7 +19,10 @@ use codepuppy_contracts::models::{
 };
 use codepuppy_contracts::primitives::LeaseGeneration;
 
-use crate::catalog_wire::{ModelTraitsIndex, PlatformCatalogV4, assemble_model_catalog, model_traits_index};
+use crate::catalog_wire::{
+    ByokCatalogV2, ModelTraitsIndex, PlatformCatalogV4, assemble_model_catalog, decode_byok_catalog_v2,
+    decode_model_catalog_v4, model_traits_index, project_byok_providers,
+};
 use crate::custom_providers::{CustomProviderError, CustomProvidersV1, PLATFORM_PROVIDER_ID};
 use crate::resolve::{
     ModelCatalog, ModelResolveCtx, PreflightCtx, keyed_byok_providers, missing_byok_key, model_choices, model_variants,
@@ -72,6 +75,31 @@ impl CatalogFacts {
                 .or_else(|| ProviderId::new(PLATFORM_PROVIDER_ID).ok()),
             catalog: Some(ModelCatalog { byok_providers: current.byok_providers, ..assembled }),
             ..self.clone()
+        }
+    }
+}
+
+/// What the data root still has of the models from an earlier run. It is enough for the picker and for the
+/// checks before a send while no engine runs. `None` is a part that is not there or that this build does
+/// not read: it stays unknown, which refuses nothing and never moves an explicit selection elsewhere.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredModels {
+    pub platform: Option<PlatformCatalogV4>,
+    pub byok: Option<ByokCatalogV2>,
+    pub custom: Option<CustomProvidersV1>,
+    /// The providers the key table holds a key of, by display id.
+    pub configured_byok: Option<BTreeSet<ProviderId>>,
+}
+
+impl StoredModels {
+    /// Reads the bytes of the two stored catalogs. Only the generations this build fetches are read
+    /// (ADR-039#catalog).
+    pub fn of_catalogs(platform: Option<&[u8]>, byok: Option<&[u8]>) -> Self {
+        let text = |bytes| std::str::from_utf8(bytes).ok();
+        Self {
+            platform: platform.and_then(text).and_then(|text| decode_model_catalog_v4(text).ok()),
+            byok: byok.and_then(text).and_then(|text| decode_byok_catalog_v2(text).ok()),
+            ..Self::default()
         }
     }
 }
@@ -223,10 +251,8 @@ impl ModelsService {
             }
             Command::CatalogChanged(catalog) => self.catalog = catalog,
             Command::ConfiguredByokChanged(configured) => self.configured_byok = Some(configured),
-            Command::PlatformCatalogArrived(platform) => {
-                self.catalog = self.catalog.with_platform(&platform);
-                self.traits.platform = model_traits_index(Some(&platform), None).platform;
-            }
+            Command::PlatformCatalogArrived(platform) => self.take_platform_catalog(&platform),
+            Command::StoredModelsArrived(stored) => self.take_stored(stored),
             Command::PreferenceChanged(preferred) => self.preferred = preferred,
             Command::SelectVariant(variant) => self.requested_variant = variant,
             Command::ModelTraitsChanged(traits) => self.traits = traits,
@@ -264,6 +290,27 @@ impl ModelsService {
             self.account = None;
         }
         Ok(())
+    }
+
+    fn take_platform_catalog(&mut self, platform: &PlatformCatalogV4) {
+        self.catalog = self.catalog.with_platform(platform);
+        self.traits.platform = model_traits_index(Some(platform), None).platform;
+    }
+
+    /// Fills in what this run does not know yet. What it learned itself is newer than anything stored.
+    fn take_stored(&mut self, stored: StoredModels) {
+        let known = self.catalog.catalog.as_ref();
+        let platform_known = known.is_some_and(|catalog| !catalog.platform_models.is_empty());
+        let byok_known = known.is_some_and(|catalog| !catalog.byok_providers.is_empty());
+        if let Some(platform) = stored.platform.filter(|_| !platform_known) {
+            self.take_platform_catalog(&platform);
+        }
+        if let Some(byok) = stored.byok.filter(|_| !byok_known) {
+            self.catalog.catalog.get_or_insert_default().byok_providers = project_byok_providers(&byok);
+            self.traits.byok = model_traits_index(None, Some(&byok)).byok;
+        }
+        self.custom = self.custom.take().or(stored.custom);
+        self.configured_byok = self.configured_byok.take().or(stored.configured_byok);
     }
 
     fn missing_key(&self, engine_provider: &ProviderId) -> Option<ProviderId> {

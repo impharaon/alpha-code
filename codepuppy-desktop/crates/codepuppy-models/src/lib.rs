@@ -43,7 +43,7 @@ pub use resolve::{
     model_traits, model_variants, preferred_model_ref, preflight_block_reason, resolve_default_model,
     selection_verdict, send_verdict,
 };
-pub use service::{AccountFacts, CatalogFacts, ModelsService};
+pub use service::{AccountFacts, CatalogFacts, ModelsService, StoredModels};
 pub use variants::{
     ReasoningScalar, ReasoningScalarKind, ReasoningVariant, VARIANT_REASONING_OBJECTS, VARIANT_REASONING_SCALARS,
     VariantError, VariantOptions, VariantTable, resolve_active_variant, sanitize_variant_options,
@@ -178,6 +178,8 @@ pub enum Command {
     /// A platform catalog was fetched or read back: its models and their picker facts replace the
     /// ones before, and nothing else changes ([`CatalogFacts::with_platform`]).
     PlatformCatalogArrived(PlatformCatalogV4),
+    /// What an earlier run stored was read at the start. It fills in only what this run does not know yet.
+    StoredModelsArrived(StoredModels),
     /// The user's new-chat default model, parsed with [`preferred_model_ref`].
     PreferenceChanged(Option<EngineModelRef>),
     /// The requested reasoning variant; `None` asks for the model's default level.

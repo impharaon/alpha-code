@@ -8,9 +8,10 @@
 //! to the new epoch. With a cloud connection the page shows the account's own status and tasks: a
 //! refused credential is renewed once for everyone, an ambiguous dispatch is looked up and never
 //! sent again, a video job outlives the application, and nothing an earlier account asked for
-//! reaches the next one. The last tests run over real sockets: a provider key is sealed and in force
-//! at once (EP-06), and every managed request says its own purpose and account and stops with them
-//! (`l1r-telemetry-credential`).
+//! reaches the next one. A provider key is sealed and in force at once (EP-06), every managed request
+//! says its own purpose and account and stops with them (`l1r-telemetry-credential`), a cold start
+//! has the stored models without an engine (RT-01, AC-07), and the platform, a built-in provider and
+//! an endpoint of the user each stream a whole answer over a socket of this computer (P0-03).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/desktop.rs"]
@@ -29,10 +30,12 @@ mod packages;
 #[path = "../support/production.rs"]
 mod production;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
-use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
 
 use codepuppy_account::{
     AuthState, ByokKeyStatus, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier, EnvironmentsV1,
@@ -58,6 +61,11 @@ use codepuppy_contracts::primitives::{
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_desktop::application::AskingEngine;
 use codepuppy_desktop::composition::account_link::AccountLink;
+use codepuppy_desktop::composition::egress::EngineEgress;
+use codepuppy_desktop::composition::engine::{
+    EngineActivatorPort, EngineInstanceId, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+};
+use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{
     AccountGateway, CatalogFeedPort, Composition, DesktopHost, GatewayError, HostEnvironment, LinkOutcome, StartOrder,
     Surface, WalletPagePort, WindowShell,
@@ -1200,6 +1208,125 @@ fn ep06_a_key_that_cannot_be_sealed_is_not_kept_and_not_used() {
     assert!(!composition.layout.path(LayoutKey::ByokKeys).exists(), "nor written in clear");
 }
 
+// ── a start without an engine (RT-01, AC-07) ────────────────────────────────────────────────
+
+/// `BYOK_CATALOG` is what alpha-platform's own serializer writes.
+const BYOK_CATALOG: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json"
+);
+/// The bytes the published writer stores (`OPENAI_BYTES` of `custom-provider-truth-write.test.ts`).
+const OWN_ENDPOINTS: &str = r#"{"v":1,"providers":[{"id":"my-openai","name":"My OpenAI","compat":"openai","baseURL":"https://api.openai.com/v1","models":["gpt-5.4"]}]}
+"#;
+const OWN_ADDRESS: &str = "https://api.openai.com/v1";
+
+/// An engine nobody may start: whoever reads its registration fails the test.
+struct Asleep;
+
+impl codepuppy_models::RegistrationSource for Asleep {
+    fn snapshot(&self) -> Result<codepuppy_models::EngineModelsSnapshot, codepuppy_models::CatalogError> {
+        panic!("the start asked an engine")
+    }
+}
+
+#[test]
+fn rt01_a_cold_start_has_the_stored_models_and_says_what_each_lacks_without_an_engine() {
+    let root = TempRoot::new("w1-cold", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let layout = &composition.layout;
+    let read = |link: &Arc<AccountLink>| {
+        let (link, layout) = (Arc::clone(link), layout.clone());
+        // Off the thread that draws.
+        std::thread::spawn(move || link.stored_models(&layout)).join().expect("damaged files end no thread")
+    };
+    let first = Arc::new(AccountLink::default());
+    assert_eq!(read(&first), codepuppy_models::StoredModels::default(), "a first start has nothing");
+
+    // The run before: the host kept the platform's catalog as it signed in, and two keys were saved.
+    let website = Arc::new(Website::default());
+    let served = platform_catalog(&["deepseek-v4-flash", "deepseek-v4-pro"]);
+    website.catalogs.lock().unwrap().push_back(Ok(served.clone()));
+    let mut environment = outside(&website, StartOrder::BeforeFirstFrame, false);
+    environment.account_link = Some(Arc::clone(&first));
+    let rt = signed_in_at(&composition.desktop_host(signed_out_config(), environment), &website);
+    for own in ["deepseek", "my-openai"] {
+        first.save_byok_key(provider(own), secret("sk-w1-cold")).unwrap();
+    }
+    drop(rt);
+    let direct = serde_json::from_str::<Value>(BYOK_CATALOG).unwrap()["value"].take().to_string().into_bytes();
+    write(layout.path(LayoutKey::ByokCatalog), &direct);
+    write(layout.path(LayoutKey::CustomProviders), OWN_ENDPOINTS.as_bytes());
+
+    // The next start.
+    let start = || {
+        let link = Arc::new(AccountLink::default());
+        let host = linked(&composition, &link);
+        let epoch = host.account_snapshot().unwrap().epoch;
+        (link, host, epoch)
+    };
+    let judged = |stored: codepuppy_models::StoredModels, epoch, pick: &codepuppy_contracts::models::ModelKey| {
+        let mut models = ModelsService::new(Box::new(Asleep), epoch);
+        let paid = codepuppy_models::AccountFacts { epoch, ..support::signed_in() };
+        models.apply(ModelsCommand::AccountFactsArrived(paid)).unwrap();
+        models.apply(ModelsCommand::StoredModelsArrived(stored)).unwrap();
+        models.apply(ModelsCommand::Select(pick.clone())).unwrap().clone()
+    };
+    let (link, host, epoch) = start();
+    assert_eq!(host.account_snapshot().unwrap().auth_state, AuthState::SignedIn);
+    let stored = read(&link);
+    let own = model_key(ModelSource::Byok, BYOK, "deepseek-v4-pro");
+    let snapshot = judged(stored.clone(), epoch, &own);
+    let usable = snapshot.choices.iter().filter(|choice| choice.selectable);
+    let usable: BTreeSet<_> =
+        usable.map(|choice| (choice.key.provider_id.as_str(), choice.key.model_id.as_str())).collect();
+    let expected = [
+        (PLATFORM, "deepseek-v4-flash"),
+        (PLATFORM, "deepseek-v4-pro"),
+        (BYOK, "deepseek-flash"),
+        (BYOK, "deepseek-v4-pro"),
+        ("my-openai", "gpt-5.4"),
+    ];
+    assert_eq!(usable, expected.into());
+    let waits = Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
+    assert_eq!((snapshot.send_block, snapshot.missing_key), (waits, None), "only the engine is still to come");
+    let keyless = model_key(ModelSource::Byok, "zhipuai-byok", "glm-5.3");
+    let snapshot = judged(stored.clone(), epoch, &keyless);
+    assert_eq!((snapshot.missing_key, snapshot.selected), (Some(provider("zhipuai")), Some(keyless)));
+
+    // Damage to one file costs what that file says and nothing else.
+    let unknown = |part: LayoutKey| {
+        let mut left = stored.clone();
+        match part {
+            LayoutKey::LiveModels => left.platform = None,
+            LayoutKey::ByokCatalog => left.byok = None,
+            _ => left.custom = None,
+        }
+        left
+    };
+    for part in [LayoutKey::LiveModels, LayoutKey::ByokCatalog, LayoutKey::CustomProviders] {
+        let path = layout.path(part);
+        let whole = fs::read(path).unwrap();
+        for damage in [&whole[..whole.len() / 2], b"{}", b"", &[0xff, 0x00, 0xfe]] {
+            fs::write(path, damage).unwrap();
+            let left = read(&link);
+            assert_eq!(left, unknown(part), "{part:?}");
+            let snapshot = judged(left, epoch, &own);
+            assert_eq!((snapshot.selected.as_ref(), snapshot.executable_target), (Some(&own), None), "{part:?}");
+            assert_eq!(snapshot.send_block, waits, "{part:?}: the pick is still the user's own provider");
+        }
+        fs::write(path, whole).unwrap();
+    }
+    assert_eq!(read(&link), stored);
+    drop(host);
+
+    // Without its keys a pick is told what it lacks; it does not go to the platform instead.
+    fs::write(layout.path(LayoutKey::ByokKeys), b"damaged").unwrap();
+    let (link, _host, epoch) = start();
+    let snapshot = judged(read(&link), epoch, &own);
+    assert_eq!((snapshot.missing_key, snapshot.executable_target), (Some(provider("deepseek")), None));
+    assert_eq!(snapshot.selected, Some(own));
+    assert!(!layout.path(LayoutKey::AppliedCatalog).exists(), "which the start of an engine writes");
+}
+
 // ── what a managed request carries (l1r-telemetry-credential) ───────────────────────────────
 
 /// Every request the platform received: its line and the credential it carried.
@@ -1277,7 +1404,7 @@ fn l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_an
         for (line, credential) in &taken {
             assert_eq!(*credential, credential_of(line, subject, serial), "{line}");
         }
-        taken.into_iter().map(|(line, _)| line).collect::<std::collections::BTreeSet<_>>()
+        taken.into_iter().map(|(line, _)| line).collect::<BTreeSet<_>>()
     };
     let settled = |rt: &Runtime<WindowShell>| host_of(rt).pending_background_jobs() == 0;
     let search = || CloudToolCall::new(FirstPartyCloudTool::WebSearch, br#"{"query":"q"}"#.to_vec());
@@ -1355,5 +1482,305 @@ fn l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_an
     entrypoints::until(&mut rt, "the sign-out", |rt| settled(rt));
     carried.taken();
     without_account(host_of(&rt));
+    world.nothing_left_this_computer();
+}
+
+/// The epoch a request was made under decides, not who is signed in when it leaves.
+#[test]
+fn l1r_telemetry_credential_the_link_gives_a_request_only_the_credential_of_its_own_account_and_purpose() {
+    use codepuppy_contracts::entities::CloudAuthMode;
+    use codepuppy_platform::CloudCredentialPort;
+    const PURPOSES: [(CloudRoute, Option<&str>); 14] = [
+        (CloudRoute::WebSearch, Some("model.invoke")),
+        (CloudRoute::WebFetch, Some("model.invoke")),
+        (CloudRoute::Vision, Some("model.invoke")),
+        (CloudRoute::ImageGenerate, Some("model.invoke")),
+        (CloudRoute::Decide, Some("model.invoke")),
+        (CloudRoute::AccountStatus, Some("account.read")),
+        (CloudRoute::JobDispatch, Some("cloud.dispatch")),
+        (CloudRoute::JobCancel, Some("cloud.dispatch")),
+        (CloudRoute::VideoUnderstand, Some("cloud.dispatch")),
+        (CloudRoute::JobStatus, Some("cloud.read")),
+        // The sign-ins of this test bring no archive credential, and nothing else stands in for it.
+        (CloudRoute::ArchiveTurn, None),
+        (CloudRoute::ArchiveKeywords, None),
+        (CloudRoute::WalletTicket, None),
+        (CloudRoute::LedgerPage, None),
+    ];
+    let root = TempRoot::new("w1-link", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let (link, website) = (Arc::new(AccountLink::default()), Arc::new(Website::default()));
+    let mut environment = outside(&website, StartOrder::BeforeFirstFrame, false);
+    environment.account_link = Some(Arc::clone(&link));
+    let mut rt = signed_in_at(&composition.desktop_host(signed_out_config(), environment), &website);
+    let holds = |epoch, tag: Option<&str>| {
+        for (route, purpose) in PURPOSES {
+            let given = link.bearer(epoch, route.required_auth(), route).map(|token| token.expose_secret().clone());
+            assert_eq!(given, tag.zip(purpose).map(|(tag, purpose)| format!("{tag}-{purpose}")), "{route:?}");
+            for auth in [CloudAuthMode::PlatformAccess, CloudAuthMode::ArchiveAccess, CloudAuthMode::None] {
+                assert!(auth == route.required_auth() || link.bearer(epoch, auth, route).is_none(), "{route:?}");
+            }
+        }
+    };
+    let epoch_of = |rt: &Runtime<WindowShell>| host_of(rt).account_snapshot().unwrap().epoch;
+    let epoch_a = epoch_of(&rt);
+    holds(epoch_a, Some("a"));
+    website.browser.will_grant(grant("b", Edition::Cn, None));
+    browser_sign_in(&mut rt, &website.browser, "account/switch", "code-b");
+    let epoch_b = epoch_of(&rt);
+    holds(epoch_a, None);
+    holds(epoch_b, Some("b"));
+    press(&mut rt, "account/sign-out");
+    for epoch in [epoch_a, epoch_b, epoch_of(&rt)] {
+        holds(epoch, None);
+    }
+}
+
+// ── three ways to a model, each to the end of its answer (P0-03, AC-07) ─────────────────────
+
+/// A model service on this computer: whom it was asked by and for what, and the answers the test streams.
+#[derive(Default)]
+struct ModelPeer {
+    asked: Mutex<Vec<(Option<String>, Value)>>,
+    answers: Mutex<VecDeque<Receiver<String>>>,
+}
+
+impl ModelPeer {
+    fn answer(&self, asked: &entrypoints::Asked) -> Reply {
+        assert!(asked.line.ends_with("/chat/completions"), "{}", asked.line);
+        self.asked.lock().unwrap().push((asked.bearer.clone(), asked.body.clone()));
+        let next = self.answers.lock().unwrap().pop_front();
+        next.map_or_else(|| Reply::Json(500, json!({ "error": "nobody scripted an answer" })), Reply::Events)
+    }
+
+    /// The next answer, piece by piece, until the sender is gone.
+    fn streams(&self) -> Sender<String> {
+        let (pieces, answer) = channel();
+        self.answers.lock().unwrap().push_back(answer);
+        pieces
+    }
+
+    fn calls(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+/// One event of a streamed answer in the chat completions protocol all three routes speak.
+fn piece(text: &str) -> String {
+    json!({
+        "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "peer",
+        "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }],
+    })
+    .to_string()
+}
+
+/// The engine of `entrypoints`, which in a turn really calls the model the prompt was sent on: with the
+/// address and the credential Production hands an engine ([`AccountLink::model_access`]), over a socket,
+/// event by event. It stands in for the engine's own model client. The addresses of the built-in
+/// providers are fixed and an endpoint of the user is never on this computer, so `elsewhere` says who
+/// answers for each address here.
+struct CallingEngine {
+    engine: Arc<entrypoints::Engine>,
+    account: OnceLock<Arc<AccountLink>>,
+    elsewhere: [(&'static str, String); 2],
+}
+
+impl CallingEngine {
+    /// Where the models of `provider` are and what they are called with; `None` without a credential.
+    fn access(&self, provider: &str) -> Option<(String, String)> {
+        let epoch = self.engine.state().starts.last()?.account_epoch;
+        let access = self.account.get()?.model_access(epoch)?;
+        if provider == PLATFORM {
+            let platform = access.platform?;
+            return Some((platform.base_url.to_string(), platform.credential.expose_secret().clone()));
+        }
+        let display = provider.strip_suffix("-byok").unwrap_or(provider);
+        let (_, key) = access.provider_keys.into_iter().find(|(keyed, _)| keyed.as_str() == display)?;
+        let address = byok_adapter(display).map_or(OWN_ADDRESS, |adapter| adapter.base_url);
+        let (_, here) = self.elsewhere.iter().find(|(there, _)| *there == address)?;
+        Some((here.clone(), key.expose_secret().clone()))
+    }
+
+    /// Runs the turn of `session`: every piece the model sends is told as it arrives, and the turn ends
+    /// with the answer. An answer that breaks off fails the test.
+    fn run_turn(&self, session: &str) {
+        let (model, prompt) = {
+            let state = self.engine.state();
+            let text = state.prompts.iter().rfind(|(of, ..)| of == session).unwrap().2.clone();
+            (state.chats[session].model.clone(), text)
+        };
+        let (address, key) = self.access(model["providerID"].as_str().unwrap()).expect("the pick has a credential");
+        let (host, path) = address.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        let body = json!({ "model": model["id"], "stream": true, "messages": [{ "role": "user", "content": prompt }] });
+        let body = body.to_string();
+        let mut socket = TcpStream::connect(host).unwrap();
+        socket.set_read_timeout(Some(entrypoints::PATIENCE)).unwrap();
+        write!(
+            socket,
+            "POST /{path}/chat/completions HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut lines = BufReader::new(socket).lines().map(Result::unwrap);
+        assert_eq!(lines.next().as_deref(), Some("HTTP/1.1 200 OK"));
+
+        let message = self.engine.state().mint("msg_answer");
+        let tell = |kind: &str, more: Value| {
+            let mut data = json!({ "sessionID": session, "assistantMessageID": message, "ordinal": 0 });
+            data.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            self.engine.state().publish(kind, &data, session);
+        };
+        tell("session.step.started", json!({}));
+        let mut answer = String::new();
+        let mut events = lines.filter_map(|line| line.strip_prefix("data: ").map(str::to_owned));
+        loop {
+            let event = events.next().expect("the answer broke off before its end");
+            if event == "[DONE]" {
+                break;
+            }
+            let event: Value = serde_json::from_str(&event).unwrap();
+            let said = event["choices"][0]["delta"]["content"].as_str().unwrap();
+            answer.push_str(said);
+            tell("session.text.delta", json!({ "delta": said }));
+        }
+        let said = json!({
+            "id": message, "type": "assistant", "time": { "created": entrypoints::NOW },
+            "content": [{ "type": "text", "text": answer }],
+        });
+        self.engine.state().chats.get_mut(session).unwrap().messages.push(said);
+        tell("session.text.ended", json!({ "text": answer }));
+        self.engine.end_turn(session);
+    }
+}
+
+impl EngineActivatorPort for CallingEngine {
+    fn engine_owner(&self) -> codepuppy_contracts::entities::ServerOwner {
+        self.engine.engine_owner()
+    }
+
+    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        self.engine.activate_engine(start)
+    }
+
+    fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
+        self.engine.deactivate_engine(instance, within_ms)
+    }
+
+    fn disconnect_engine(&self, instance: EngineInstanceId) {
+        self.engine.disconnect_engine(instance);
+    }
+
+    fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
+        self.engine.watch_losses(watcher);
+    }
+
+    fn leave_through(&self, egress: Arc<EngineEgress>) {
+        self.engine.leave_through(egress);
+    }
+
+    fn call_models_as(&self, account: Arc<AccountLink>) {
+        self.account.set(account).ok();
+    }
+}
+
+#[test]
+fn p0_03_each_of_the_three_routes_streams_a_whole_answer_and_a_missing_key_never_spends_the_platform() {
+    let (paid, direct, own) =
+        (Arc::new(ModelPeer::default()), Arc::new(ModelPeer::default()), Arc::new(ModelPeer::default()));
+    let serve = |peer: &Arc<ModelPeer>| {
+        let peer = Arc::clone(peer);
+        format!("{}/v1", entrypoints::serve(move |asked| peer.answer(asked)))
+    };
+    let mut world = World::new("w1-routes");
+    let (state, models) = (Arc::clone(&world.platform.state), Arc::clone(&paid));
+    world.platform.url = entrypoints::serve(move |asked| match asked.line.as_str() {
+        "POST /v1/chat/completions" => models.answer(asked),
+        _ => Platform::answer(&state, asked),
+    });
+    let elsewhere = [(byok_adapter("deepseek").unwrap().base_url, serve(&direct)), (OWN_ADDRESS, serve(&own))];
+    let life = || {
+        let (engine, account) = (Arc::clone(&world.engine), OnceLock::new());
+        let engine = Arc::new(CallingEngine { engine, account, elsewhere: elsewhere.clone() });
+        let host = world.compose_with(engine.clone()).desktop_host(world.config(Some(world.directory())));
+        (engine, entrypoints::opened(runtime(host.open_window(Surface::Account), false)))
+    };
+    write(
+        &world.root.path.join(codepuppy_storage::relative_path(LayoutKey::CustomProviders)),
+        OWN_ENDPOINTS.as_bytes(),
+    );
+    let calls = || [paid.calls(), direct.calls(), own.calls()];
+    let pick = |rt: &mut Runtime<WindowShell>, key: &codepuppy_contracts::models::ModelKey| {
+        let window = rt.state.window();
+        host_of(rt).models_action(window, feature_models::FeatureAction::Select(key.clone())).unwrap();
+        refresh(rt);
+    };
+    // Sends `prompt`; its answer shows while the model still speaks, then whole, and the turn is over.
+    let converse = |engine: &CallingEngine, rt: &mut Runtime<WindowShell>, peer: &ModelPeer, prompt: &str| {
+        let pieces = peer.streams();
+        let session = entrypoints::send(&world, rt, prompt);
+        std::thread::scope(|scope| {
+            scope.spawn(|| engine.run_turn(&session));
+            pieces.send(piece("The first half,")).unwrap();
+            entrypoints::until(rt, "the first half", |rt| entrypoints::shows(rt, "The first half,"));
+            assert!(world.engine.is_running(&session), "the model still speaks");
+            pieces.send(piece(" and the rest.")).unwrap();
+            pieces.send(String::from("[DONE]")).unwrap();
+            drop(pieces);
+        });
+        entrypoints::until(rt, "the whole answer", |rt| {
+            entrypoints::shows(rt, "The first half, and the rest.")
+                && entrypoints::node(rt, "conversation/stop").is_none()
+        });
+        let (bearer, body) = peer.asked.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(body["messages"][0]["content"], prompt);
+        (bearer.unwrap(), body["model"].as_str().unwrap().to_owned())
+    };
+    let byok_pick = model_key(ModelSource::Byok, BYOK, "deepseek-v4-pro");
+    let own_pick = model_key(ModelSource::Custom, "my-openai", "gpt-5.4");
+
+    // The platform's relay, with the account's own credential for models.
+    let (engine, mut rt) = life();
+    entrypoints::ready_to_chat(&world, &mut rt, "acct_a");
+    let relayed = converse(&engine, &mut rt, &paid, "over the platform");
+    assert_eq!(relayed, (access_token("acct_a", "model.invoke", 1), String::from("deepseek-v4-flash")));
+    assert_eq!(calls(), [1, 0, 0]);
+
+    // A pick whose key is missing is not sent at all: not to its provider and not to the paid relay.
+    for unkeyed in [&byok_pick, &own_pick] {
+        pick(&mut rt, unkeyed);
+        entrypoints::fill(&mut rt, feature_conversation::COMPOSER, "without a key");
+        press(&mut rt, "conversation/send");
+        entrypoints::until(&mut rt, "the refusal", |rt| host_of(rt).pending_background_jobs() == 0);
+        let snapshot = host_of(&rt).models_snapshot();
+        assert_eq!(snapshot.selected.as_ref(), Some(unkeyed));
+        assert!(matches!(snapshot.send_block, Some(SendBlockReason::Selected(_))), "{:?}", snapshot.send_block);
+        assert_eq!((world.engine.prompts_of("without a key"), calls()), (0, [1, 0, 0]));
+        assert_eq!(entrypoints::value(&rt, feature_conversation::COMPOSER), "without a key", "nothing typed is lost");
+        entrypoints::empty(&mut rt, feature_conversation::COMPOSER);
+    }
+
+    // The keys are saved, and an engine that has them registers the provider.
+    let link = engine.account.get().unwrap();
+    link.save_byok_key(provider("deepseek"), secret("sk-w1-direct")).unwrap();
+    link.save_byok_key(provider("my-openai"), secret("sk-w1-own")).unwrap();
+    world.engine.state().platform.push((BYOK.to_owned(), String::from("deepseek-v4-pro")));
+    drop((engine, rt));
+    let (engine, mut rt) = life();
+    entrypoints::go(&mut rt, Surface::Models);
+    press(&mut rt, "models/picker");
+    entrypoints::until(&mut rt, "the engine's models", |rt| {
+        let facts = host_of(rt).models_snapshot().engine.facts;
+        matches!(facts, codepuppy_contracts::models::EngineModelFacts::Ready(models) if !models.is_empty())
+    });
+    press(&mut rt, "models/picker");
+    entrypoints::go(&mut rt, Surface::Conversation);
+
+    pick(&mut rt, &byok_pick);
+    let direct_call = converse(&engine, &mut rt, &direct, "straight to the provider");
+    assert_eq!(direct_call, (String::from("sk-w1-direct"), String::from("deepseek-v4-pro")));
+    pick(&mut rt, &own_pick);
+    let own_call = converse(&engine, &mut rt, &own, "to my own endpoint");
+    assert_eq!(own_call, (String::from("sk-w1-own"), String::from("gpt-5.4")));
+    assert_eq!(calls(), [1, 1, 1], "each answer came from its own service, and the paid one was asked once");
     world.nothing_left_this_computer();
 }

@@ -44,18 +44,18 @@ use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, EngineStorageRoo
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Redacted, ResourceLease, Sha256Digest};
-use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening, WayOut};
-use codepuppy_desktop::composition::engine::EngineStart;
+use codepuppy_desktop::composition::engine::{EngineDemand, EngineStart};
 use codepuppy_desktop::composition::local::LexicalWorkspaces;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::composition::production::{Wired, production_ports};
 use codepuppy_desktop::composition::{CompositionError, DenyPreviews};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
-use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics};
+use codepuppy_desktop::runtime::{AcquireError, ResourceKind, RuntimeDiagnostics};
 use codepuppy_desktop::{
     AccountEpochSink, AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError,
     HostSeams, LinkOutcome, ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile,
@@ -395,8 +395,8 @@ fn automation_run(run: &Run) -> Acquired {
     let due = run.host.tick_automations().map_err(failed("the due slot did not start"))?;
     let scheduled = running().ok_or_else(|| run.not("the due slot does not run"))?;
     ensure(due == 1, format!("{due} slots started"))?;
-    let starts = run.outside.engine.starts_for(EnginePurpose::Automation);
-    ensure(starts == 1, format!("{starts} engines started for it"))?;
+    let starts = EnginePurpose::ALL.map(|purpose| run.outside.engine.starts_for(purpose));
+    ensure(starts == [1, 0], format!("not on the primary engine alone: {starts:?}"))?;
     let separate = run.host.runtime_diagnostics().separate_activations();
     ensure(separate.get(&ActivationReason::ScheduledTask) == Some(&1), format!("started for {separate:?}"))?;
     // A minute later the user runs it again by hand, on the same engine.
@@ -1440,8 +1440,18 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
     let egress = composed.environment.egress.clone().unwrap();
     assert!(listener.0.lock().unwrap().is_empty(), "composing opens no port");
 
-    let start = |purpose, epoch, generation| EngineStart {
-        purpose,
+    // U-28: there is one engine and one proxy, whatever the engine is needed for.
+    let primary = egress.proxy(EnginePurpose::Interactive);
+    assert!(Arc::ptr_eq(primary, egress.proxy(EnginePurpose::Automation)), "a second engine has a proxy");
+    let engine = composed.environment.engine.clone().unwrap();
+    let second = EngineDemand { purpose: EnginePurpose::Automation, ..EngineDemand::user("test") };
+    let refused = engine.request_blocking(LeaseOwner::Application, second).unwrap_err();
+    assert!(matches!(&refused, AcquireError::StartFailed(why) if why.code.as_str() == "engine-not-primary"));
+    let run = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+    assert_eq!(run.purpose, EnginePurpose::Interactive);
+
+    let start = |epoch, generation| EngineStart {
+        purpose: EnginePurpose::Interactive,
         account_epoch: AccountEpoch::new(epoch),
         generation: EngineGeneration::new(generation),
         cancel: CancelFlag::default(),
@@ -1451,8 +1461,9 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         Some(lines.map(str::to_owned).collect())
     };
     let (mut ports, mut credentials) = (Vec::new(), Vec::new());
-    for (purpose, generation) in [(EnginePurpose::Interactive, 2), (EnginePurpose::Automation, 3)] {
-        let spec = activator.spec(&start(purpose, 1, generation)).unwrap();
+    // The engine and the one that takes its place.
+    for generation in [2, 3] {
+        let spec = activator.spec(&start(1, generation)).unwrap();
         let port = spec.bootstrap.egress_proxy_port.expect("the engine is told where its proxy is");
         TcpStream::connect(("127.0.0.1", port)).expect("the proxy accepts before the engine starts");
         // The temporary folder of macOS is reached through a link; the engine is told the folder it
@@ -1464,22 +1475,18 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
             let only = format!("(allow network-outbound (remote ip \"localhost:{port}\"))");
             assert_eq!(ways_out(&spec), Some(vec![only]), "the fence opens that port and no other");
         }
-        assert_eq!(egress.proxy(purpose).current_fence().engine_generation, EngineGeneration::new(generation));
+        assert_eq!(primary.current_fence().engine_generation, EngineGeneration::new(generation));
         ports.push(port);
         credentials.push(spec.egress_credential.expect("the engine is given what its proxy asks for"));
     }
-    assert_ne!(ports[0], ports[1], "each engine has a proxy of its own");
-    assert_ne!(credentials[0], credentials[1], "and a credential of its own");
-    let interactive = egress.proxy(EnginePurpose::Interactive);
-    assert_eq!(interactive.current_fence().engine_generation, EngineGeneration::new(2), "the automation left it alone");
+    assert_eq!(ports[0], ports[1], "the next engine finds the same port");
+    assert_ne!(credentials[0], credentials[1], "each engine has a credential of its own");
 
-    // The next engine finds the same port; a start the account left behind takes nothing back.
-    let next = activator.spec(&start(EnginePurpose::Interactive, 1, 4)).unwrap();
-    assert_eq!(next.bootstrap.egress_proxy_port, Some(ports[0]));
+    // A start the account left behind takes nothing back.
     egress.account_changed(AccountEpoch::new(2));
-    let late = activator.spec(&start(EnginePurpose::Interactive, 1, 5)).unwrap_err();
+    let late = activator.spec(&start(1, 5)).unwrap_err();
     assert_eq!(late.code.as_str(), "engine-start-superseded");
-    assert_eq!(interactive.current_fence().account_epoch, AccountEpoch::new(2));
+    assert_eq!(primary.current_fence().account_epoch, AccountEpoch::new(2));
 }
 
 /// Every destination is the server of the test: nothing leaves this computer.

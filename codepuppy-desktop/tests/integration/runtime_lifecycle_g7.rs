@@ -27,7 +27,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, ContentDigest, EngineGeneration, EnginePurpose, InstallScope,
@@ -711,6 +711,49 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     assert_eq!(seen.report().verify(), Ok(()));
 }
 
+/// U-28: a chat and a scheduled run beside it use one engine. It stays for whichever goes on, and ends
+/// once neither needs it.
+#[test]
+fn a_chat_and_a_scheduled_run_share_one_engine_that_ends_when_both_are_done() {
+    let root = TempRoot::new("g7-shared-engine", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
+    outside.engine.registers(&[(PLATFORM, "fable")]);
+    let host = outside.start(&root);
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    sign_in(&host, &outside, window, "acct_g7");
+    pick_platform_model(&host, window);
+    press_send(&host, window, "work");
+    host.flush_background();
+    let session = outside.engine.prompts.submitted()[0].session_id.clone().unwrap();
+    let generation = outside.engine.starts.lock().unwrap()[0].generation;
+    let says =
+        |seq, event| host.session_live_event(session.clone(), LiveEvent { generation, seq: EventSeq::new(seq), event });
+    says(1, TimelineEvent::ExecutionStarted { turn_id: None });
+
+    host.upsert_automation(hourly_brief(&outside)).unwrap();
+    outside.clock.advance_millis(3_600_000);
+    assert_eq!(host.tick_automations(), Ok(1));
+    let running = || {
+        let runs = host.automation_snapshot().unwrap().runs;
+        runs.iter().find(|run| matches!(run.phase, RunPhase::Running { .. })).map(|run| run.run_id.clone())
+    };
+    let run = running().expect("the due slot runs");
+    let engines =
+        || (EnginePurpose::ALL.map(|purpose| outside.engine.starts_for(purpose)), outside.engine.stop_count());
+    assert_eq!(engines(), ([1, 0], 0), "a second engine started beside the chat");
+
+    says(2, TimelineEvent::ExecutionIdle);
+    outside.idle();
+    host.poll_background();
+    assert_eq!((engines(), running()), (([1, 0], 0), Some(run.clone())), "the run keeps the engine it is on");
+    host.settle_automation(&run, TurnOutcome::Cancelled).unwrap();
+    outside.idle();
+    poll_until(&host, "the idle stop", |_| outside.engine.stop_count() == 1);
+    assert_eq!(engines(), ([1, 0], 1));
+    assert_eq!(host.shutdown(Duration::from_secs(5)).owned_children_remaining, 0);
+}
+
 #[test]
 fn an_end_of_an_earlier_engine_or_one_already_known_leaves_the_running_turn_its_engine() {
     let root = TempRoot::new("g7-turn-owner", BuildChannel::Dev);
@@ -1111,7 +1154,8 @@ fn an_engine_that_calls_models_the_earlier_way_finishes_its_work_and_the_next_pr
 }
 
 /// The runs of the automations are looked after through the engine they run on. A run that starts
-/// meanwhile joins it: waiting for the end of the others would keep everybody from hearing of it.
+/// meanwhile joins it: waiting for the end of the others would keep everybody from hearing of it. A
+/// prompt of the user waits for the run, as for any other work of the engine they share.
 #[test]
 fn an_engine_of_scheduled_work_is_replaced_between_its_runs() {
     let activator = CountingEngine::managed();
@@ -1129,26 +1173,27 @@ fn an_engine_of_scheduled_work_is_replaced_between_its_runs() {
     };
     assert_eq!(joined.ports().generation, earlier);
     engine.give_back(joined);
+    let EngineAnswer::Starting(prompt) = engine.request(window(1), EngineDemand::user("conversation.send")).unwrap()
+    else {
+        panic!("the prompt would call its model the earlier way")
+    };
+    assert!(matches!(engine.poll(&prompt), EnginePoll::Starting));
     assert_eq!((activator.stop_count(), engine.running_turns()), (0, vec![run.clone()]));
 
     engine.work_settled(&run);
     let next = engine.request_blocking(LeaseOwner::Application, scheduled()).unwrap();
     assert!(next.ports().generation > earlier);
+    let sent = engine.wait(&prompt).unwrap();
+    assert_eq!(sent.ports().instance, next.ports().instance);
     assert_eq!((activator.start_count(), activator.stop_count()), (2, 1));
     assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
 }
 
 // ── a live application: its ticker, its links and its windows ──────────────────────────────
 
-/// RT-01, AC-11: the last window has closed and nothing draws. The ticker keeps the host going, so
-/// what is due starts; shutting down ends its thread. Without it nobody would call the host again.
-#[test]
-fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind_it() {
-    let root = TempRoot::new("g7-ticker", BuildChannel::Dev);
-    let outside = Outside::new(CountingEngine::managed());
-    let host = outside.start(&root);
-    let (window, rt) = open_drawn(&host, Surface::Automations);
-    let task = AutomationTask {
+/// An automation that is due every hour from now on.
+fn hourly_brief(outside: &Outside) -> AutomationTask {
+    AutomationTask {
         id: AutomationId::new("brief").unwrap(),
         name: String::from("brief"),
         prompt: String::from("写一份晨报"),
@@ -1159,8 +1204,18 @@ fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind
         anchor: outside.clock.now_utc(),
         next_due: None,
         queued: None,
-    };
-    host.upsert_automation(task).unwrap();
+    }
+}
+
+/// RT-01, AC-11: the last window has closed and nothing draws. The ticker keeps the host going, so
+/// what is due starts; shutting down ends its thread. Without it nobody would call the host again.
+#[test]
+fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind_it() {
+    let root = TempRoot::new("g7-ticker", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let host = outside.start(&root);
+    let (window, rt) = open_drawn(&host, Surface::Automations);
+    host.upsert_automation(hourly_brief(&outside)).unwrap();
     host.flush_background();
     drop(rt);
     host.close_window(window);
@@ -1173,7 +1228,7 @@ fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind
     })
     .unwrap();
     assert!(host.is_ticking());
-    let starts = || outside.engine.starts_for(EnginePurpose::Automation);
+    let starts = || outside.engine.starts_for(EnginePurpose::Interactive);
     ticks.recv_timeout(Duration::from_secs(10)).expect("the ticker never ticked");
     host.run_due_work();
     assert_eq!(starts(), 0, "nothing is due yet");

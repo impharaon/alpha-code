@@ -417,11 +417,10 @@ pub fn production_ports(
     let uploads = Arc::new(UploadShelf::default());
     let catalog = PlatformModelCatalog::new(Arc::clone(&http), link.clone());
     let cloud = PlatformCloudTransport::new(Arc::clone(&http), link.clone(), link.clone(), routes, uploads.clone());
-    let proxy = || {
-        let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
-        Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence))
-    };
-    let egress = Arc::new(EngineEgress::new(proxy(), proxy(), egress_listener));
+    // The one engine there is, for conversations and automation runs alike, leaves through one proxy.
+    let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
+    let engines = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
+    let egress = Arc::new(EngineEgress::new(Arc::clone(&engines), engines, egress_listener));
     if let Some(desk) = egress.desk() {
         desk.send_engines_to(Arc::new(EngineDestinations {
             account: Arc::clone(&link),
@@ -438,7 +437,8 @@ pub fn production_ports(
             account_epoch: FIRST_EPOCH,
             generation: FIRST_GENERATION,
         };
-        Arc::new(LazyEngine::new(activator, site, Arc::clone(&clock), Arc::clone(&ids), Arc::clone(&diagnostics)))
+        let engine = LazyEngine::new(activator, site, Arc::clone(&clock), Arc::clone(&ids), Arc::clone(&diagnostics));
+        Arc::new(engine.primary_only())
     });
     let registration = engine.clone().map(|engine| {
         let file: Arc<dyn RegistrationSource> =

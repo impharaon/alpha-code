@@ -42,19 +42,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{Command as AccountCommand, ProcessEndpointOverrides, RenewalAction, RenewalOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, RunRecord, ScheduleSpec};
 use codepuppy_contracts::entities::{
-    AccountId, ApprovalRequestId, ApprovalScope, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId,
-    ServerOwner, SessionId, WindowId,
+    AccountId, ApprovalRequestId, ApprovalScope, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose,
+    MessageId, ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
-use codepuppy_contracts::ports::TimestampedIdMint;
+use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, EpochFence, MutationFailure, Redacted, RevisionToken, Sha256Digest,
 };
 use codepuppy_contracts::runtime::{RuntimeState, StartupPhase};
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
 use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_desktop::application::SidecarAnswers;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
@@ -67,9 +69,10 @@ use codepuppy_desktop::runtime::{ResourceKind, ShutdownReport, StartFailure, Sto
 use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostSeams, Surface, WINDOW_SIZE, WindowShell, compose_for_profile,
 };
+use codepuppy_engine::sidecar_wire::UnattendedSession;
 use codepuppy_engine::{
-    ClientTimeouts, ConnectionPhase, EngineApproval, EngineEndpoint, EngineHttpClient, EngineLiveNotification,
-    EngineReadError, HandshakeError, ManagedLimits, ManagedNodeRuntime,
+    ClientTimeouts, ConnectionPhase, EngineApproval, EngineConnectionHandle, EngineEndpoint, EngineHttpClient,
+    EngineLiveNotification, EngineReadError, HandshakeError, ManagedLimits, ManagedNodeRuntime, UnattendedDelivery,
 };
 use codepuppy_permissions::rules::CapabilityRulesDocument;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionsError};
@@ -80,6 +83,7 @@ use codepuppy_session::{
 use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{ThemeChoice, approval_part_key};
 use codepuppy_workspace::{MemoryPorts, MemoryScope};
+use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::COMPOSER;
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
 use production::*;
@@ -311,6 +315,10 @@ struct Traffic {
     /// Every answer to an approval the engine was given, and whether it allowed the call.
     approvals: Mutex<Vec<(ApprovalRequestId, bool)>>,
     histories: AtomicUsize,
+    /// Every list of the runs nobody attends the engine was told.
+    unattended: Mutex<Vec<Vec<UnattendedSession>>>,
+    /// The sessions the engine said it waits for an answer in.
+    asked_in: Mutex<Vec<SessionId>>,
     /// What the event stream said about itself.
     stream: Mutex<Vec<&'static str>>,
     /// What happened to a held answer and to the controls, in the order it happened.
@@ -391,6 +399,10 @@ impl EngineActivatorPort for Observed {
         self.activator.call_models_as(account);
     }
 
+    fn answer_with(&self, answers: SidecarAnswers) {
+        self.activator.answer_with(answers);
+    }
+
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
         self.activator.refresh_models(instance)
     }
@@ -464,6 +476,9 @@ impl EngineLivePort for ObservedPorts {
             _ => None,
         };
         self.traffic.stream.lock().unwrap().extend(said);
+        if let EngineLiveNotification::ApprovalAsked(asked) = &next {
+            self.traffic.asked_in.lock().unwrap().push(asked.session.clone());
+        }
         Some(next)
     }
 
@@ -474,6 +489,19 @@ impl EngineLivePort for ObservedPorts {
 
     fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
         self.ports.live.pending_approvals(session)
+    }
+
+    fn connection(&self) -> Option<&EngineConnectionHandle> {
+        self.ports.live.connection()
+    }
+
+    fn extension_active(&self) -> bool {
+        self.ports.live.extension_active()
+    }
+
+    fn publish_unattended(&self, sessions: Vec<UnattendedSession>, limit: Duration) -> UnattendedDelivery {
+        self.traffic.unattended.lock().unwrap().push(sessions.clone());
+        self.ports.live.publish_unattended(sessions, limit)
     }
 }
 
@@ -1436,6 +1464,107 @@ fn reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_
     assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process, "on one engine");
     assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
     println!("path C: approvals {:?}", machine.traffic.approvals.lock().unwrap());
+    let (report, _) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+}
+
+/// U-28, EP-10, AC-11: an automation falls due while the user has a chat. One engine process does both.
+/// The run works in the automatic tier and nobody attends it: what it would have to ask for is refused at
+/// once and shown nowhere, while the chat beside it asks its user as ever. The engine stays for whichever
+/// goes on and ends once neither needs it.
+#[test]
+fn a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the_chat_asks() {
+    let machine = Machine::new("c5-shared");
+    machine.ran_before();
+    *machine.traffic.tier.lock().unwrap() = Some(ASKING_TIER);
+    let (host, activator) = machine.start();
+    let mut desk = Desk::new(host, &machine);
+    let chat = desk.open(Surface::Models);
+    desk.settle();
+    desk.begin_chat(&machine, chat);
+    desk.say(&machine, chat, "hello", "reply-hello");
+    let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
+    let one_engine = |machine: &Machine| {
+        assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process);
+        assert!(activator.process(EnginePurpose::Automation).is_none());
+        assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (1, 1));
+    };
+
+    // The slot comes. The run would write outside its folder, and then goes on for a while.
+    let elsewhere = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("c5-run-{}", std::process::id()));
+    let input = json!({ "path": elsewhere.join("notes.md"), "content": "nobody allowed this" });
+    machine.model.answers_next(Answer::Calls { id: "run-writes", tool: "write", input });
+    let held = machine.model.holds_next("the brief", " is done");
+    let task = AutomationTask {
+        id: AutomationId::new("brief").unwrap(),
+        name: String::from("brief"),
+        prompt: String::from("write the brief"),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 5 },
+        overlap: OverlapPolicy::Skip,
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor: machine.outside.clock.now_utc(),
+        next_due: None,
+        queued: None,
+    };
+    desk.host.upsert_automation(task).unwrap();
+    machine.outside.clock.advance_millis(5 * 60_000);
+    let run = |desk: &Desk| -> RunRecord {
+        let runs = desk.host.automation_snapshot().unwrap().runs;
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        runs[0].clone()
+    };
+    desk.until("the run went on without an answer", |desk| {
+        assert_eq!(desk.host.pending_approvals(), [], "the run asks a user who does not attend it");
+        machine.model.turns().len() == 3
+    });
+    let of_run = run(&desk).staged;
+    assert!(matches!(run(&desk).phase, RunPhase::Running { .. }), "{:?}", run(&desk));
+    let refusal = machine.model.turns()[2].texts("tool");
+    assert!(refusal.len() == 1 && !refusal[0].is_empty() && !elsewhere.exists(), "{refusal:?}");
+    let told = machine.traffic.unattended.lock().unwrap().last().cloned().unwrap();
+    let [listed] = told.as_slice() else { panic!("{told:?}") };
+    assert_eq!((listed.session_id.as_str(), listed.agent.as_deref()), (of_run.session_id.as_str(), Some("build")));
+    assert!(desk.host.session_snapshot().timeline(&of_run.session_id).is_none(), "a run is no conversation");
+    one_engine(&machine);
+
+    // The chat goes on beside it, and its user is asked.
+    let input = json!({ "command": "echo c5-shared", "description": "say it" });
+    machine.model.answers_next(Answer::Calls { id: "chat-runs", tool: "shell", input });
+    desk.send(chat, "run it");
+    let allow = approval_part_key("conversation/approval", "allow-once");
+    desk.until("the card", |desk| desk.drawn(chat, &allow));
+    let session = desk.host.chat(desk.id(chat)).unwrap().session.unwrap();
+    let pending = desk.host.pending_approvals();
+    assert_eq!(pending.iter().map(|asked| &asked.session).collect::<Vec<_>>(), [&session]);
+    machine.model.answers_next(Answer::Whole("reply-shared"));
+    desk.press(chat, &allow);
+    desk.replied(chat, "reply-shared");
+    assert_eq!(machine.traffic.approvals.lock().unwrap().len(), 1, "one answer, to the chat");
+    assert_eq!(run(&desk).staged, of_run);
+    one_engine(&machine);
+
+    // The chat has nothing to do any more, and the run keeps the engine it is on.
+    machine.outside.idle();
+    let watched = Instant::now() + Duration::from_millis(500);
+    desk.until("a while", |_| Instant::now() > watched);
+    assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+    one_engine(&machine);
+    // No other slot comes, and the run is looked up every few seconds until it has ended.
+    let no_more = AutomationAction::SetEnabled { id: AutomationId::new("brief").unwrap(), enabled: false };
+    desk.host.automation_action(desk.id(chat), no_more).unwrap();
+    held.released.store(true, Ordering::SeqCst);
+    desk.until("the end of the run", |desk| {
+        machine.outside.clock.advance_millis(100);
+        run(desk).phase.is_terminal()
+    });
+    assert!(matches!(run(&desk).phase, RunPhase::Succeeded { .. }), "{:?}", run(&desk));
+    assert_eq!(machine.traffic.unattended.lock().unwrap().last(), Some(&Vec::new()), "it is over");
+
+    machine.outside.idle();
+    desk.until("the end of the engine", |_| activator.process(EnginePurpose::Interactive).is_none());
+    assert_eq!((machine.engine_processes(), machine.traffic.starts.load(Ordering::SeqCst)), (0, 1));
+    println!("shared: the engine asked in {:?}", machine.traffic.asked_in.lock().unwrap());
     let (report, _) = desk.end(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
 }

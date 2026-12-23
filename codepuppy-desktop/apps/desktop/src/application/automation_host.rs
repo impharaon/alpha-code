@@ -6,7 +6,8 @@
 //! probe and the slot fires exactly once. A run's report opens read-only in the preview pane.
 //!
 //! Nobody attends a run, and the desktop's extension in the engine has to know that before the turn
-//! starts: otherwise what the run asks for waits for a person until it runs out. [`UnattendedList`]
+//! starts: otherwise what the run asks for waits for a person until it runs out. That engine is the one
+//! the conversations use, so the windows must not take a run for a chat either. [`UnattendedList`]
 //! hands every engine the whole list and waits until it works by it. What a run needs of an engine is
 //! then asked under the very lease that engine confirmed the list under, so it never reaches another.
 //!
@@ -152,7 +153,8 @@ struct Told {
 
 type ToldLast = Arc<Mutex<Option<Told>>>;
 
-/// Hands the engine of automation runs the list of those nobody attends.
+/// Hands the engine the list of the runs nobody attends. It is the engine of the conversations too, so
+/// what the windows hear of it goes by the same list.
 struct UnattendedList<'a> {
     engine: &'a dyn AutomationEnginePort,
     /// The engine behind it. `None` for one that is always there: it has no extension that would ask
@@ -163,6 +165,13 @@ struct UnattendedList<'a> {
 }
 
 impl UnattendedList<'_> {
+    /// From here on no window hears of `runs`, and of every other session as ever.
+    fn keep_from_windows(&self, runs: &[StagedPromptRef]) {
+        if let Some(engine) = self.on_demand {
+            engine.attend_all_but(runs.iter().map(|staged| staged.session_id.clone()).collect());
+        }
+    }
+
     /// Hands `engine` the list through `send` unless it was handed that one already. Whether it works
     /// by it.
     fn publish(
@@ -236,6 +245,7 @@ impl UnattendedList<'_> {
 
 impl UnattendedRunsPort for UnattendedList<'_> {
     fn confirm(&self, runs: &[StagedPromptRef]) -> Option<Box<dyn AutomationEnginePort + '_>> {
+        self.keep_from_windows(runs);
         if let Some(on_demand) = self.on_demand {
             self.on_confirmed(on_demand, runs, |_| ())?;
         }
@@ -243,6 +253,7 @@ impl UnattendedRunsPort for UnattendedList<'_> {
     }
 
     fn tell(&self, runs: &[StagedPromptRef]) {
+        self.keep_from_windows(runs);
         let Some(engine) = self.on_demand else { return };
         let purpose = self.demand.purpose;
         let running = engine.key(purpose).ok().and_then(|key| {

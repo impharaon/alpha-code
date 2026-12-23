@@ -914,12 +914,12 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
         host.flush_background();
     }
     assert_eq!((sent(), runs_of(&host).len()), (1, 1), "one slot, one run");
-    assert_eq!(world.engine.starts_for(EnginePurpose::Interactive), 0, "no window's engine was needed");
+    assert_eq!(EnginePurpose::ALL.map(|purpose| world.engine.starts_for(purpose)), [1, 0], "one primary engine");
     world.engine.say(&session, "今天有三件事");
     world.engine.end_turn(&session);
     keep_going(&world, &host, "the end of the run", |host| has_ended(host, 0));
 
-    // A window comes up and shows its report. The engine of the runs is only read, and only once.
+    // A window comes up and shows its report. The engine is only read for it, and only once.
     let mut rt = window(&host, Surface::Automations);
     assert_text_fields(&rt, "automation/new-instructions");
     choose(&mut rt, "automation/task", "brief");
@@ -998,8 +998,8 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
 // ── 7. settings, and what every page owes its user ──────────────────────────────────────────
 
 /// AC-04, AC-05, AC-06, AC-15: two windows change neighbouring fields at the same moment and both
-/// changes last; the two kinds of engine each keep their own copy of what the capability editor saves;
-/// and the reset of all data ends every terminal and leaves a first run.
+/// changes last; the engine keeps the last copy it could use of what the capability editor saves; and
+/// the reset of all data ends every terminal and leaves a first run.
 #[test]
 fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running() {
     let world = World::new("g8-settings");
@@ -1044,10 +1044,13 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     press(&mut rt, "settings/tab-appearance");
     assert_eq!(value(&rt, "settings/font-sans"), "宋体");
 
-    // The capability document, typed on the page. An engine takes a copy when it starts: each purpose
-    // its own, and neither ever that of the other.
-    let kept = |purpose| std::fs::read_to_string(composition.engine_config.last_good_path(purpose)).unwrap_or_default();
-    let project = |purpose| composition.project_engine_config(purpose).outcome;
+    // The capability document, typed on the page. The one engine takes a copy when it starts, for the
+    // conversations and the automation runs alike.
+    let kept = || {
+        let path = composition.engine_config.last_good_path(EnginePurpose::Interactive);
+        std::fs::read_to_string(path).unwrap_or_default()
+    };
+    let project = || composition.project_engine_config(EnginePurpose::Interactive).outcome;
     let server = |name: &str| {
         let servers = json!({ name: { "type": "remote", "url": format!("https://{name}.example.test") } });
         json!({ "mcp": { "servers": servers } }).to_string()
@@ -1060,18 +1063,15 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
         assert_eq!(host.job_error(id_of(rt)), None);
     };
     write(&mut rt, &server("docs"));
-    assert_eq!(project(EnginePurpose::Interactive), ProjectionOutcome::Written);
-    assert_eq!(kept(EnginePurpose::Automation), "", "the other one has not started");
+    assert_eq!(project(), ProjectionOutcome::Written);
     write(&mut rt, &server("search"));
-    assert_eq!(project(EnginePurpose::Automation), ProjectionOutcome::Written);
-    assert!(kept(EnginePurpose::Automation).contains("search.example.test"));
-    let interactive = kept(EnginePurpose::Interactive);
-    assert!(interactive.contains("docs.example.test") && !interactive.contains("search.example.test"), "{interactive}");
+    let before = kept();
+    assert!(before.contains("docs.example.test") && !before.contains("search.example.test"), "{before}");
+    assert_eq!(project(), ProjectionOutcome::Written);
+    assert!(kept().contains("search.example.test"));
     std::fs::write(composition.layout.path(LayoutKey::Config), "{ \"mcp\": ").unwrap();
-    for (purpose, own) in [(EnginePurpose::Interactive, "docs"), (EnginePurpose::Automation, "search")] {
-        assert!(matches!(project(purpose), ProjectionOutcome::KeptLastGood { .. }), "{purpose:?}");
-        assert!(kept(purpose).contains(&format!("{own}.example.test")), "{purpose:?} keeps its own");
-    }
+    assert!(matches!(project(), ProjectionOutcome::KeptLastGood { .. }));
+    assert!(kept().contains("search.example.test"), "it keeps the last one it could use");
 
     // Two windows have a terminal each. The reset runs behind the page, ends both, and every window
     // shows a first run.

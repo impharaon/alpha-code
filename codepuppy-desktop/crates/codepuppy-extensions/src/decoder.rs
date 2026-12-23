@@ -3,10 +3,11 @@
 //! one consumer reads is one every consumer reads: the engine leaves out a package with an entry it
 //! cannot decode, so an install must not commit it first.
 //!
-//! Three things are judged elsewhere or not at all, because this crate carries no Unicode tables:
+//! Four things are judged elsewhere or not at all, because this crate carries no Unicode tables:
 //! a tree digest whose node order needs collation is left to
 //! [`validate_package`](crate::package_validator::validate_package), which names it; localized text is
-//! not checked for NFC; and an unknown field is named in key order when an object has several.
+//! not checked for NFC; a sign-in callback may have a host name whose letters the tables would refuse
+//! (`host.rs`); and an unknown field is named in key order when an object has several.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,8 +18,10 @@ use crate::admission::{PACKAGE_SCHEMA, archive_tree};
 use crate::package_validator::{
     KERNEL_REVISION, extension_name, package_content_digest, package_id_form, symlink_fault, unresolved_tree_order,
 };
-use shape::{Ecosystem, Object, UnknownField, integer, names, optional_string, pointer, relative};
+pub(crate) use shape::integer;
+use shape::{Ecosystem, Object, UnknownField, names, optional_string, pointer, relative};
 
+mod host;
 mod shape;
 
 /// The kernel's closed set of decoder findings.

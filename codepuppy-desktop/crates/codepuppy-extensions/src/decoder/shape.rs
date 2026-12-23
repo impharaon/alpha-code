@@ -2,18 +2,17 @@
 //! (`packages/codepuppy-kernel/src/plugin-package.ts`), check for check and in its order, because
 //! an unknown field is reported only when the checks before it passed.
 //!
-//! Lengths count UTF-16 units, as JavaScript does. Whether a sign-in callback parses as a URL is
-//! judged by the RFC 3986 forms; IPv4 addresses written as one number and percent-encoded or
-//! punycode hosts are not resolved the way a browser would.
+//! Lengths count UTF-16 units, as JavaScript does.
 
 // Address forms only; `core` has no sockets.
-use core::net::{Ipv4Addr, Ipv6Addr};
+use core::net::Ipv6Addr;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IntoDeserializer, value};
 use serde_json::{Map, Value};
 
+use super::host::is_web_host;
 use crate::package_validator::check_kernel_path;
 
 pub(super) type Object = Map<String, Value>;
@@ -97,7 +96,7 @@ fn number(value: Option<&Value>) -> Option<f64> {
 }
 
 /// `Number.isSafeInteger`, however the number is written.
-pub(super) fn integer(value: Option<&Value>) -> Option<i64> {
+pub(crate) fn integer(value: Option<&Value>) -> Option<i64> {
     let number = number(value)?;
     // 2^53 - 1; the value is whole and in range, so the conversion is exact.
     #[allow(clippy::cast_possible_truncation)]
@@ -763,7 +762,7 @@ fn login(value: &Value) -> Shape<'_> {
         })?)
 }
 
-/// An `http` or `https` address without a user name or password.
+/// An `http` or `https` address without a user name or password, as `new URL` reads it.
 fn callback_address(value: &str) -> bool {
     if value.chars().any(char::is_control) {
         return false;
@@ -786,13 +785,7 @@ fn callback_address(value: &str) -> bool {
     let port = port.strip_prefix(':').map_or(port.is_empty(), |port| {
         port.is_empty() || port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok()
     });
-    let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or_default();
-    let named = !host.is_empty()
-        && !host.contains([' ', '<', '>', '^', '|', '%', '[', ']'])
-        && (last.is_empty()
-            || !last.bytes().all(|byte| byte.is_ascii_digit())
-            || host.trim_end_matches('.').parse::<Ipv4Addr>().is_ok());
-    matches!(user, "" | ":") && port && (named || place.starts_with('['))
+    matches!(user, "" | ":") && port && (place.starts_with('[') || is_web_host(host))
 }
 
 /// What JavaScript's `\s` and `trim` call white space.

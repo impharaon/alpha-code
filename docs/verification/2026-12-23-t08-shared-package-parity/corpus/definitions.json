@@ -78,6 +78,7 @@
     {"name":"a sign-in callback that is not a web address","base":"bundle","change":{"/entries/4/oauth/oauth/redirectUri":"acme://callback"},"kernel":[["schema","/entries/4"]]},
     {"name":"a sign-in callback at a shortened IPv4 address","base":"bundle","change":{"/entries/4/oauth/oauth/redirectUri":"http://127.1:4321/callback"},"kernel":"ok","definitionSha256":"09b98d3a8e4aa4ec9b2e05cca2fbf079eef5785706e4370f547fb650b3927ca1"},
     {"name":"a sign-in callback whose punycode name is empty","base":"bundle","change":{"/entries/4/oauth/oauth/redirectUri":"https://xn--/cb"},"kernel":[["schema","/entries/4"]]},
+    {"name":"a sign-in callback at a name with a letter that Unicode maps away","base":"bundle","change":{"/entries/4/oauth/oauth/redirectUri":"https://xn--a-ecp/cb"},"kernel":[["schema","/entries/4"]],"native":"admits","why":"telling which letters a name may have needs the UTS #46 tables this crate does not carry"},
     {"name":"a hook that is both a command and a prompt","base":"bundle","change":{"/entries/5/hook/prompt":["x"]},"kernel":[["schema","/entries/5"]]},
     {"name":"a hook without time to run","base":"bundle","change":{"/entries/5/hook/timeoutSeconds":0},"kernel":[["schema","/entries/5"]]},
     {"name":"a monitor with an unknown condition","base":"bundle","change":{"/entries/6/when":{"kind":"startup"}},"kernel":[["schema","/entries/6"]]},
@@ -147,7 +148,7 @@
     ["http://xn--99999999:80/cb",false],
     ["http://xn--ü:80/cb",false],
     ["http://a.xn--.com:80/cb",false],
-    ["http://xn--a-ecp:80/cb",false],
+    ["http://xn--58d:80/cb",true],
     ["http://xn--mnchen-3ya:80/cb",true],
     ["http://xn--1.2:80/cb",false]
   ],

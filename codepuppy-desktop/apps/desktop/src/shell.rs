@@ -48,13 +48,15 @@ const LEAVES_FULL_SCREEN_WITHIN: Duration = Duration::from_secs(1);
 struct Screen {
     title: &'static str,
     windows: Arc<Mutex<BTreeMap<WindowId, AppHandle<WindowShell>>>>,
+    /// Closed windows that still leave full screen, and when each is hidden.
+    leaving: Arc<Mutex<BTreeMap<WindowId, Instant>>>,
     /// A window that quit has shut the host down.
     ended: Arc<AtomicBool>,
 }
 
 impl Screen {
     fn new(title: &'static str) -> Self {
-        Self { title, windows: Arc::default(), ended: Arc::default() }
+        Self { title, windows: Arc::default(), leaving: Arc::default(), ended: Arc::default() }
     }
 
     fn windows(&self) -> MutexGuard<'_, BTreeMap<WindowId, AppHandle<WindowShell>>> {
@@ -66,11 +68,42 @@ impl Screen {
         self.windows().values().for_each(AppHandle::wake);
     }
 
-    /// Shows `window`, whether it was hidden, minimized or behind another application.
+    fn leaving(&self) -> MutexGuard<'_, BTreeMap<WindowId, Instant>> {
+        self.leaving.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shows `window`, whether it was hidden, minimized or behind another application, or was about to
+    /// be hidden.
     fn bring_forward(&self, window: WindowId) {
+        self.keep(window);
         if let Some(handle) = self.windows().get(&window) {
             handle.open();
         }
+    }
+
+    /// Hides `window` now.
+    fn hide(&self, window: WindowId) {
+        self.keep(window);
+        if let Some(handle) = self.windows().get(&window) {
+            handle.hide();
+        }
+    }
+
+    /// Hides `window` once it left full screen, unless it is brought back sooner.
+    fn hide_after_full_screen(&self, window: WindowId) {
+        self.leaving().insert(window, Instant::now() + LEAVES_FULL_SCREEN_WITHIN);
+    }
+
+    /// Hides `window` if it is due.
+    fn hide_when_due(&self, window: WindowId) {
+        if self.leaving().get(&window).is_some_and(|at| *at <= Instant::now()) {
+            self.hide(window);
+        }
+    }
+
+    /// Takes back that `window` is about to be hidden.
+    fn keep(&self, window: WindowId) {
+        self.leaving().remove(&window);
     }
 
     /// The window that speaks for the application: the newest one shown, or the newest.
@@ -104,20 +137,11 @@ pub struct WindowShell {
     menu_keybinds: BTreeMap<String, String>,
     /// Whether the window filled its display when it was last drawn.
     full_screen: Cell<bool>,
-    /// When the window is hidden, which waits until it left full screen.
-    hide_at: Option<Instant>,
 }
 
 impl WindowShell {
     pub(crate) const fn new(host: DesktopHost, window: WindowId) -> WindowShell {
-        WindowShell {
-            host,
-            window,
-            screen: None,
-            menu_keybinds: BTreeMap::new(),
-            full_screen: Cell::new(false),
-            hide_at: None,
-        }
+        WindowShell { host, window, screen: None, menu_keybinds: BTreeMap::new(), full_screen: Cell::new(false) }
     }
 
     /// Waits for this host's queued settings writes; off the frame path only.
@@ -168,6 +192,7 @@ impl WindowShell {
             .standard_menus()
             .on_open_url(window_link)
             .on_open_args(window_launch)
+            .on_reopen(window_reopen)
             .on_close_request(window_close_request)
             .on_close(window_closed);
         let app = menu.into_iter().fold(app, App::menu_item);
@@ -291,6 +316,15 @@ fn window_menu(shell: &mut WindowShell, command: Command, _tx: &mut Tx) {
     shell.take_menu(command);
 }
 
+/// The Dock icon was clicked, or the application opened again. Rune brings the window forward itself; one
+/// that is on its way out stays.
+fn window_reopen(shell: &mut WindowShell, _shows_a_window: bool, _tx: &mut Tx) -> bool {
+    if let Some(screen) = &shell.screen {
+        screen.keep(shell.window);
+    }
+    false
+}
+
 /// The user closes a window.
 fn window_close_request(shell: &mut WindowShell, tx: &mut Tx) -> CloseResponse {
     let Some(screen) = shell.screen.clone() else { return CloseResponse::Close };
@@ -299,9 +333,9 @@ fn window_close_request(shell: &mut WindowShell, tx: &mut Tx) -> CloseResponse {
     }
     if shell.full_screen.get() {
         tx.set_full_screen(false);
-        shell.hide_at = Some(Instant::now() + LEAVES_FULL_SCREEN_WITHIN);
-    } else if let Some(handle) = screen.windows().get(&shell.window) {
-        handle.hide();
+        screen.hide_after_full_screen(shell.window);
+    } else {
+        screen.hide(shell.window);
     }
     CloseResponse::Defer
 }
@@ -309,6 +343,7 @@ fn window_close_request(shell: &mut WindowShell, tx: &mut Tx) -> CloseResponse {
 /// A window has gone: the host lets go of what it held.
 fn window_closed(shell: &mut WindowShell, _tx: &mut Tx) {
     if let Some(screen) = &shell.screen {
+        screen.keep(shell.window);
         screen.windows().remove(&shell.window);
     }
     shell.host.close_window(shell.window);
@@ -394,11 +429,8 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
     shell.host.run_due_work();
     shell.show_new_windows();
     shell.refresh_menu();
-    if shell.hide_at.is_some_and(|at| at <= Instant::now()) {
-        shell.hide_at = None;
-        if let Some(handle) = shell.screen.as_ref().and_then(|screen| screen.windows().get(&shell.window).cloned()) {
-            handle.hide();
-        }
+    if let Some(screen) = &shell.screen {
+        screen.hide_when_due(shell.window);
     }
     shell.host.is_stale(shell.window)
 }

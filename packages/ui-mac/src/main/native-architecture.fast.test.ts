@@ -871,9 +871,45 @@ function g5Workspace() {
     "",
   ].join("\n"))
   files.set("apps/desktop/src/lib.rs", "pub mod application;\npub mod bindings;\npub mod composition;\n")
-  files.set("apps/desktop/src/application/mod.rs", "pub fn run() {}\n")
+  // One switch of the settings that a page shows by, from the host's committed copy to the page.
+  files.set("crates/codepuppy-contracts/src/lib.rs", "pub mod models;\npub mod settings;\n")
+  files.set("crates/codepuppy-contracts/src/models.rs", "pub enum PreflightBlockReason {\n    NotReady,\n    ByokNotRegistered,\n}\n")
+  files.set("crates/codepuppy-contracts/src/settings.rs", [
+    "pub struct GeneralSettings {\n    pub show_reasoning_summaries: bool,\n    pub open_files_with: String,\n}",
+    "pub struct CodePuppySettings {\n    pub general: GeneralSettings,\n}",
+    "pub enum SettingsWriteError {\n    RevisionConflict,\n    WriteFailed,\n}",
+    "",
+  ].join("\n"))
+  files.set("features/conversation/src/lib.rs", files.get("features/conversation/src/lib.rs")!
+    .replace("pub struct ViewProps;", "pub struct ViewProps {\n    pub show_reasoning_summaries: bool,\n}"))
+  files.set("apps/desktop/src/application/mod.rs", "pub mod conversation;\n\npub fn run() {}\n")
+  files.set("apps/desktop/src/application/conversation.rs", [
+    "use codepuppy_contracts::models::PreflightBlockReason;\nuse codepuppy_contracts::settings::{CodePuppySettings, SettingsWriteError};",
+    "use crate::bindings::conversation as conversation_binding;",
+    "impl Host {",
+    "    fn page(&self) -> feature_conversation::ViewProps {",
+    "        let ui = ui_value(&self.settings.shared_snapshot());",
+    "        let show_reasoning = ui.general.show_reasoning_summaries;",
+    "        conversation_binding::props(self.session, show_reasoning)",
+    "    }",
+    "    fn blocked(&mut self, stopped: Option<PreflightBlockReason>) -> bool {",
+    "        if stopped == Some(PreflightBlockReason::ByokNotRegistered) {\n            self.register();\n        }",
+    "        matches!(stopped, Some(PreflightBlockReason::NotReady))",
+    "    }",
+    "}",
+    "",
+  ].join("\n"))
   files.set("apps/desktop/src/composition/mod.rs", "use codepuppy_storage::PackagesDb;\n\npub fn compose() -> PackagesDb {\n    PackagesDb::open()\n}\n")
-  files.set("apps/desktop/src/bindings.rs", "pub mod account;\n")
+  files.set("apps/desktop/src/bindings.rs", "pub mod account;\npub mod conversation;\n")
+  files.set("apps/desktop/src/bindings/conversation.rs", [
+    "use feature_conversation::ViewProps;",
+    "pub fn props(session: &Session, show_reasoning: bool) -> ViewProps {",
+    "    let mut props = ViewProps::new(session);",
+    "    props.show_reasoning_summaries = show_reasoning;",
+    "    props",
+    "}",
+    "",
+  ].join("\n"))
   files.set("apps/desktop/src/bindings/account.rs", "pub fn route() -> u8 {\n    1\n}\n")
   return files
 }
@@ -1019,6 +1055,63 @@ const g5Mutations: Array<{ name: string; expected: string | RegExp; apply: (tree
     expected: "G5 apps/desktop/src/wave1_host.rs: production module path carries a delivery wave name",
     apply: tree => appendSource("apps/desktop/src/lib.rs", "mod wave1_host;")(tree).set("apps/desktop/src/wave1_host.rs", "pub fn run() {}\n"),
   },
+  // What a page shows by comes from the committed settings.
+  ...[
+    { name: "a literal in the call", from: "props(self.session, show_reasoning)", to: "props(self.session, false)", line: 8 },
+    { name: "a literal in a local", from: "show_reasoning = ui.general.show_reasoning_summaries", to: "show_reasoning = true", line: 7 },
+    { name: "a literal on one of two ways", from: "show_reasoning = ui.general.show_reasoning_summaries", to: "show_reasoning = if self.wide() { ui.general.show_reasoning_summaries } else { false }", line: 7 },
+    { name: "the default settings", from: "ui = ui_value(&self.settings.shared_snapshot())", to: "ui = CodePuppySettings::default()", line: 7 },
+  ].map(({ name, from, to, line }) => ({
+    name: "shown preference from " + name,
+    expected: `G5 apps/desktop/src/application/conversation.rs:${line}: show_reasoning_summaries of feature-conversation is a fixed value; it is the user's preference in UserSettingsV1`,
+    apply: edit("apps/desktop/src/application/conversation.rs", from, to),
+  })),
+  {
+    name: "shown preference from a value of the host's own",
+    expected: "conversation.rs:7: show_reasoning_summaries of feature-conversation is not read from the committed settings",
+    apply: edit("apps/desktop/src/application/conversation.rs", "= ui.general.show_reasoning_summaries", "= self.show_reasoning"),
+  },
+  {
+    name: "shown preference from another switch",
+    expected: "conversation.rs:7: show_reasoning_summaries of feature-conversation is not read from the committed settings",
+    apply: edit("apps/desktop/src/application/conversation.rs", "= ui.general.show_reasoning_summaries", "= ui.general.auto_save"),
+  },
+  {
+    name: "shown preference fixed in the binding",
+    expected: "G5 apps/desktop/src/bindings/conversation.rs:4: show_reasoning_summaries of feature-conversation is a fixed value",
+    apply: edit("apps/desktop/src/bindings/conversation.rs", "= show_reasoning;", "= false;"),
+  },
+  {
+    name: "shown preference left at the page's default",
+    expected: "nothing sets show_reasoning_summaries of feature-conversation, so the user's preference in UserSettingsV1 has no effect",
+    apply: edit("apps/desktop/src/bindings/conversation.rs", "    props.show_reasoning_summaries = show_reasoning;\n", ""),
+  },
+  {
+    name: "a second caller with a literal",
+    expected: /G5 apps\/desktop\/src\/application\/mod\.rs:\d+: show_reasoning_summaries of feature-conversation is a fixed value/,
+    apply: appendSource("apps/desktop/src/application/mod.rs", "fn preview(session: &Session) -> feature_conversation::ViewProps {\n    crate::bindings::conversation::props(session, true)\n}"),
+  },
+  {
+    name: "settings the check cannot read",
+    expected: "the switches of CodePuppySettings cannot be read",
+    apply: edit("crates/codepuppy-contracts/src/settings.rs", "pub struct CodePuppySettings", "pub struct Preferences"),
+  },
+  // The application reacts to a verdict and makes none.
+  {
+    name: "verdict made in the application",
+    expected: /G5 apps\/desktop\/src\/application\/mod\.rs:\d+: the application makes the verdict PreflightBlockReason::ByokNotRegistered itself; codepuppy-models decides it/,
+    apply: appendSource("apps/desktop/src/application/mod.rs", "use codepuppy_contracts::models::PreflightBlockReason as Reason;\nfn check(models: &[Model], model: &Model) -> Option<Reason> {\n    (!models.contains(model)).then_some(Reason::ByokNotRegistered)\n}"),
+  },
+  {
+    name: "recovery table in the application",
+    expected: /G5 apps\/desktop\/src\/application\/mod\.rs:\d+: the application decides what follows from PreflightBlockReason; that is codepuppy-models's recovery/,
+    apply: appendSource("apps/desktop/src/application/mod.rs", "use codepuppy_contracts::models::PreflightBlockReason;\nfn recover(reason: PreflightBlockReason) -> u8 {\n    match reason {\n        PreflightBlockReason::NotReady => 0,\n        PreflightBlockReason::ByokNotRegistered => 1,\n    }\n}"),
+  },
+  {
+    name: "settings conflict decided in the application",
+    expected: /the application makes the verdict SettingsWriteError::RevisionConflict itself; codepuppy-settings decides it/,
+    apply: appendSource("apps/desktop/src/application/mod.rs", "use codepuppy_contracts::settings::SettingsWriteError;\nfn save(base: u8, current: u8) -> Result<(), SettingsWriteError> {\n    if base != current {\n        return Err(SettingsWriteError::RevisionConflict);\n    }\n    Ok(())\n}"),
+  },
 ]
 
 test("G5: a workspace following module-standards.json passes and every violation category fails at its location", () => {
@@ -1058,7 +1151,21 @@ test("G5: re-exported ports, private helpers, storage records, implementations a
         "#[cfg(test)]\nmod tests {\n    struct Wave1;\n}"),
   ].reduce((current, apply) => apply(current), g5Workspace())
   tree.set("tests/scenarios/wave1_journey.rs", "struct Wave1;\n")
+  // A write that failed on the way is the application's to report; so are verdicts its tests expect.
+  const reported = appendSource("apps/desktop/src/application/mod.rs",
+    "use codepuppy_contracts::settings::SettingsWriteError;\nfn lost() -> SettingsWriteError {\n    SettingsWriteError::WriteFailed\n}\n" +
+      "#[cfg(test)]\nmod tests {\n    fn conflict() -> super::SettingsWriteError {\n        super::SettingsWriteError::RevisionConflict\n    }\n}")(tree)
+  expect(collectG5Violations(reported, rules, moduleStandards)).toEqual([])
+})
+
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real conversation page shows reasoning by the committed preference, and a literal in its place fails", () => {
+  const tree = realSources()
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
+  const fixed = edit("apps/desktop/src/application/conversation.rs", "state.preedit.clone(), show_reasoning)", "state.preedit.clone(), false)")(tree)
+  expect(collectG5Violations(fixed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
+  const decided = edit("apps/desktop/src/application/models.rs", "(SendCheck::Ready { .. }, None) => Some(SendNotice::EngineOffline)",
+    "(SendCheck::Ready { .. }, None) => Some(SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
+  expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
 })
 
 // ---------------------------------------------------------------------------------------------------------------

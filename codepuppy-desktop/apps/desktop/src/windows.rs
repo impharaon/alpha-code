@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationId, CanonicalDirectory, SessionId, WindowId,
-    WorkspaceId,
+    AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationId, CanonicalDirectory, ElicitationRequestId, PartId,
+    SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::models::{ModelKey, ReasoningVariantId};
 use codepuppy_contracts::primitives::{LeaseOwner, ResourceLease};
@@ -19,7 +19,7 @@ use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::{DeepLinkRoute, MemoryError, MemoryProjection};
 use feature_customization::{CustomizationChannel, ItemRef};
 use feature_models::{CustomProviderField, CustomProviderForm, SendNotice};
-use feature_settings::{SettingsSectionTab, SettingsTextField};
+use feature_settings::{SavedRuleView, SettingsSectionTab, SettingsTextField};
 
 use crate::application::HostError;
 use crate::application::approval_desk::{ApprovalError, PresentedApproval};
@@ -122,6 +122,15 @@ pub struct CustomizationWindow {
     pub notice: Option<String>,
 }
 
+/// What the user allowed for good, as a window last read it: by the account signed in then, in the
+/// workspace the window was in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedRules {
+    pub account_epoch: AccountEpoch,
+    pub workspace: Option<WorkspaceId>,
+    pub rules: Vec<SavedRuleView>,
+}
+
 /// The window-local choices of one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowSummary {
@@ -159,6 +168,10 @@ pub struct Presented {
     pub status: Node,
     /// The approval card the window drew, if any: its buttons decide exactly this request.
     pub approval: Option<PresentedApproval>,
+    /// The question the window drew, if any: its card settles exactly this one.
+    pub elicitation: Option<ElicitationRequestId>,
+    /// The past chats the window listed: a press finds its chat by position.
+    pub chats: Option<Vec<feature_conversation::ChatView>>,
     /// What the page was drawn from while it was the workspace page.
     pub workspace: Option<Arc<PresentedWorkspace>>,
 }
@@ -187,6 +200,11 @@ pub(crate) enum PageTextField {
     WorkspaceFolder,
     Attachment,
     AutomationPrompt,
+    /// The search of the past chats.
+    ChatSearch,
+    /// The field at this index of the question the conversation page shows. Its text is kept with the
+    /// question, for every window that shows it.
+    Elicitation(usize),
 }
 
 impl PageTextField {
@@ -197,6 +215,8 @@ impl PageTextField {
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
             Self::AutomationPrompt => feature_automation::INSTRUCTIONS_INPUT_KEY,
+            Self::ChatSearch => feature_conversation::CHAT_SEARCH,
+            Self::Elicitation(field) => feature_conversation::elicitation_input(field),
         }
     }
 }
@@ -205,6 +225,8 @@ impl PageTextField {
 pub(crate) struct WindowState {
     pub(crate) summary: WindowSummary,
     pub(crate) section: SettingsSectionTab,
+    /// The saved rules its settings page lists; `None` until it asked for them.
+    pub(crate) saved_rules: Option<SavedRules>,
     pub(crate) memory: WindowMemory,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
@@ -255,6 +277,12 @@ pub(crate) struct WindowState {
     pub(crate) rendered_generation: u64,
     /// The waiting approval requests whose card this window collapsed.
     pub(crate) collapsed_approvals: BTreeSet<ApprovalRequestId>,
+    /// The tier selector of the conversation page is open.
+    pub(crate) choosing_tier: bool,
+    /// What the window searches the past chats for; `None` while their list is closed.
+    pub(crate) chat_search: Option<String>,
+    /// The tool cards this window opened or folded against what the settings say.
+    pub(crate) turned_cards: BTreeSet<PartId>,
     /// What the window's last background approval decision ended in, until read.
     pub(crate) approval_outcome: Option<Result<Option<ApprovalReceipt>, ApprovalError>>,
     /// Why the window's last press, or the background work it queued, failed; until a later press
@@ -267,6 +295,7 @@ impl WindowState {
         WindowState {
             summary,
             section: SettingsSectionTab::default(),
+            saved_rules: None,
             memory: WindowMemory::default(),
             chat,
             selected_model: None,
@@ -292,6 +321,9 @@ impl WindowState {
             workspace_on_screen: None,
             rendered_generation: 0,
             collapsed_approvals: BTreeSet::new(),
+            choosing_tier: false,
+            chat_search: None,
+            turned_cards: BTreeSet::new(),
             approval_outcome: None,
             job_error: None,
         }
@@ -307,6 +339,9 @@ impl WindowState {
             }
             Surface::Workspace => (key == feature_workspace::FOLDER_INPUT_KEY)
                 .then_some((PageTextField::WorkspaceFolder, self.workspace_folder_input.as_str())),
+            Surface::Conversation if key == feature_conversation::CHAT_SEARCH => {
+                self.chat_search.as_deref().map(|query| (PageTextField::ChatSearch, query))
+            }
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
                 .then_some((PageTextField::Attachment, self.attachment_input.as_str())),
             Surface::Automations => (key == feature_automation::INSTRUCTIONS_INPUT_KEY)
@@ -326,6 +361,13 @@ impl WindowState {
             PageTextField::WorkspaceFolder => self.workspace_folder_input = text,
             PageTextField::Attachment => self.attachment_input = text,
             PageTextField::AutomationPrompt => self.automation_prompt_input = text,
+            PageTextField::ChatSearch => {
+                if let Some(query) = self.chat_search.as_mut() {
+                    *query = text;
+                }
+            }
+            // The question itself keeps it.
+            PageTextField::Elicitation(_) => {}
         }
     }
 
@@ -333,6 +375,7 @@ impl WindowState {
     /// the page it shows and its theme stay, and its chat returns to the new-chat slot.
     pub(crate) fn reset_after_data_clear(&mut self) {
         self.memory = WindowMemory::default();
+        self.saved_rules = None;
         self.selected_model = None;
         self.selected_variant = None;
         self.picker_query.clear();
@@ -352,6 +395,9 @@ impl WindowState {
         self.presented = None;
         self.workspace_on_screen = None;
         self.collapsed_approvals.clear();
+        self.choosing_tier = false;
+        self.chat_search = None;
+        self.turned_cards.clear();
         self.approval_outcome = None;
         self.job_error = None;
         if let Some(chat) = self.chat.as_mut() {
@@ -441,6 +487,11 @@ mod tests {
         state.set_page_text(PageTextField::WorkspaceFolder, String::from("/project"));
         state.set_page_text(PageTextField::Attachment, String::from("/project/a.png"));
         state.set_page_text(PageTextField::AutomationPrompt, String::from("summarise"));
+        state.chat_search = Some(String::new());
+        state.set_page_text(PageTextField::ChatSearch, String::from("定价"));
+        state.saved_rules =
+            Some(SavedRules { account_epoch: AccountEpoch::new(1), workspace: None, rules: Vec::new() });
+        state.turned_cards.extend(PartId::new("prt_1"));
         state.workspace_view.expanded_folders.insert(String::from("src"));
         state.customization.notice = Some(String::from("search"));
 
@@ -449,6 +500,7 @@ mod tests {
         assert_eq!(state.custom_provider_form, None);
         assert_eq!((state.workspace_folder_input.as_str(), state.attachment_input.as_str()), ("", ""));
         assert_eq!(state.automation_prompt_input, "");
+        assert_eq!((state.chat_search, state.saved_rules.is_none(), state.turned_cards.len()), (None, true, 0));
         assert_eq!(state.workspace_view, WorkspaceWindow::default());
         assert_eq!(state.customization, CustomizationWindow::default());
         assert_eq!(state.summary, summary, "the page and theme stay");

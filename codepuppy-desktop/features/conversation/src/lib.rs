@@ -9,9 +9,18 @@
 //! focus (#1478): the timeline, tabs and composer stay usable.
 #![forbid(unsafe_code)]
 
+mod elicitation;
+
 use codepuppy_contracts::entities::{InboxItemId, PreviewResourceRef, RiskClassification, SessionId};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
+
+pub use elicitation::{
+    ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
+    ElicitationFieldView, ElicitationStatus, ElicitationView, elicitation_field, elicitation_input,
+    elicitation_options,
+};
 
 /// Rows of the timeline mounted at once.
 pub const VIEWPORT_ROWS: usize = 24;
@@ -41,6 +50,29 @@ pub const ATTACHED_FILES: &str = "conversation/attached-files";
 pub const ATTACH_COMMAND: &str = "conversation.attachment.add";
 const ATTACH_ROW: &str = "conversation/attach-row";
 const DOCK: &str = "conversation/dock";
+const TIER_BAR: &str = "conversation/tier-bar";
+/// The button next to the chat's tier; it opens and closes the selector.
+pub const TIER_BUTTON: &str = "conversation/tier-button";
+/// This page's own command: open or close the tier selector.
+pub const TIER_COMMAND: &str = "conversation.tier.toggle";
+/// The badge naming the tier the next message goes out in.
+pub const TIER_BADGE: &str = "conversation/tier-current";
+/// The open selector; choice `index` is the tier at that index of [`PermissionTier::ALL`].
+pub const TIERS: &str = "conversation/tiers";
+/// Says that this system has no sandbox, whatever the tier.
+pub const NO_OS_SANDBOX: &str = "conversation/no-os-sandbox";
+
+const CHATS_BAR: &str = "conversation/sessions-bar";
+/// The button that starts a new chat.
+pub const NEW_CHAT: &str = "conversation/new";
+const NEW_CHAT_COMMAND: &str = "conversation.new";
+/// The button that opens and closes the list of past chats.
+pub const CHATS_BUTTON: &str = "conversation/sessions-toggle";
+const CHATS_COMMAND: &str = "conversation.sessions.toggle";
+/// The search field of the open list; the shell routes typed text to it while focused.
+pub const CHAT_SEARCH: &str = "conversation/sessions-search";
+/// The past chats of the folder, each with a button that goes back to it.
+pub const CHATS: &str = "conversation/sessions";
 
 /// Submission state as projected by the session domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +163,20 @@ pub struct ToolCardView {
     pub provenance: ProvenanceView,
     pub risk: RiskClassification,
     pub status: ToolStatusView,
+    /// Whether a card that folds shows its summary now; `None` for one that always does.
+    pub expanded: Option<bool>,
+}
+
+impl ToolCardView {
+    /// What the card says besides its title.
+    fn details(&self) -> Option<&str> {
+        self.summary.as_deref().filter(|summary| !summary.is_empty())
+    }
+
+    /// Whether the card is open, when there is something to fold.
+    fn fold(&self) -> Option<bool> {
+        self.expanded.filter(|_| self.details().is_some())
+    }
 }
 
 /// What an attachment chip says about its file.
@@ -207,6 +253,13 @@ pub struct InlineApprovalView {
     pub allow_always: bool,
 }
 
+/// A past chat to go back to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatView {
+    pub session: SessionId,
+    pub title: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub session: Option<SessionId>,
@@ -223,6 +276,18 @@ pub struct ViewProps {
     /// The path typed into the attachment field.
     pub attachment_input: String,
     pub submission: SubmissionState,
+    /// The tier the next message goes out in; `None` for a chat whose tier is not known here.
+    pub tier: Option<PermissionTier>,
+    /// Whether the tier selector is open.
+    pub choosing_tier: bool,
+    /// Whether this system confines what the assistant runs.
+    pub os_sandbox: bool,
+    /// The past chats the search left, the one used last first; `None` while their list is closed.
+    pub chats: Option<Vec<ChatView>>,
+    /// What was typed into the search field of the list.
+    pub chat_query: String,
+    /// The question that waits for the user, or waited too long.
+    pub elicitation: Option<ElicitationView>,
 }
 
 impl ViewProps {
@@ -241,6 +306,12 @@ impl ViewProps {
             attachments: Vec::new(),
             attachment_input: String::new(),
             submission: SubmissionState::Idle,
+            tier: Some(PermissionTier::default()),
+            choosing_tier: false,
+            os_sandbox: true,
+            chats: None,
+            chat_query: String::new(),
+            elicitation: None,
         }
     }
 
@@ -361,6 +432,27 @@ pub enum FeatureAction {
     Attach,
     /// Take the attachment at this index of [`ViewProps::attachments`] off the draft.
     RemoveAttachment(usize),
+    /// Open the tier selector, or close it again.
+    ToggleTiers,
+    /// Send the next messages of this chat in this tier.
+    SelectTier(PermissionTier),
+    /// Open or fold the tool card at this index of [`ViewProps::timeline`].
+    ToggleToolCard(usize),
+    /// Go to a chat nothing was said in yet.
+    NewChat,
+    /// Open the list of past chats, or close it again.
+    ToggleChats,
+    /// Go back to a past chat.
+    OpenChat(SessionId),
+    /// Press the option of a field of the question, each by its index.
+    PickElicitation {
+        field: usize,
+        option: usize,
+    },
+    /// Send what was filled in as the answer of the question.
+    SubmitElicitation,
+    /// Take the question back unanswered.
+    CancelElicitation,
 }
 
 /// The keys one mounted timeline row uses.
@@ -423,6 +515,14 @@ const QUEUE_BUTTONS: [ActionListButton; 2] = [STEER_BUTTON, CANCEL_BUTTON];
 
 const REMOVE_BUTTON: ActionListButton =
     ActionListButton { part: "remove", message: Message::ConversationRemoveAttachment.key() };
+
+const OPEN_CHAT_BUTTON: ActionListButton = ActionListButton { part: "open", message: Message::WorkspaceDiffOpen.key() };
+
+/// The button of a tool card that folds, by whether it is open now.
+const fn fold_button(open: bool) -> ActionListButton {
+    let message = if open { Message::ApprovalDismiss } else { Message::WorkspaceDiffOpen };
+    ActionListButton { part: "fold", message: message.key() }
+}
 
 /// The rows the timeline shows, in order: reasoning is left out unless summaries are shown.
 fn visible(props: &ViewProps) -> Vec<(usize, &TimelineItemView)> {
@@ -490,20 +590,27 @@ fn row_node(keys: &'static SlotKeys, item: &TimelineItemView) -> Node {
         | TimelineItemView::Reasoning { summary: content }
         | TimelineItemView::CompactionSummary { summary: content } => vec![text(content)],
         TimelineItemView::ToolCard(card) => {
-            let header = Node::Row {
-                key: keys.header,
-                children: vec![
-                    message_badge(keys.provenance, card.provenance.tone(), card.provenance.message()),
-                    message_badge(keys.risk, risk_tone(card.risk), Message::risk(card.risk)),
-                    message_badge(keys.status, card.status.tone(), card.status.message()),
-                    text(&card.title),
-                ],
-            };
-            let mut children = vec![header];
-            if let Some(summary) = card.summary.as_deref().filter(|summary| !summary.is_empty()) {
-                children.push(Node::Text { key: keys.detail, text: summary.to_owned() });
+            let mut badges = vec![
+                message_badge(keys.provenance, card.provenance.tone(), card.provenance.message()),
+                message_badge(keys.risk, risk_tone(card.risk), Message::risk(card.risk)),
+                message_badge(keys.status, card.status.tone(), card.status.message()),
+            ];
+            let mut rest = Vec::new();
+            match card.fold() {
+                Some(open) => rest.push(Node::ActionList {
+                    key: keys.actions,
+                    label_message: fold_button(open).message,
+                    buttons: vec![fold_button(open)],
+                    entries: vec![card.title.clone()],
+                    enabled: true,
+                }),
+                None => badges.push(text(&card.title)),
             }
-            children
+            if let Some(details) = card.details().filter(|_| card.fold() != Some(false)) {
+                rest.push(Node::Text { key: keys.detail, text: details.to_owned() });
+            }
+            rest.insert(0, Node::Row { key: keys.header, children: badges });
+            rest
         }
         TimelineItemView::Attachment(chip) => {
             let mut children = vec![text_badge(keys.body, chip_tone(chip.status), &chip.name)];
@@ -613,8 +720,108 @@ fn dock_node(props: &ViewProps) -> Node {
     Node::Row { key: DOCK, children }
 }
 
+/// The keys of one tier in the open selector.
+struct TierKeys {
+    choice: &'static str,
+    row: &'static str,
+    name: &'static str,
+    hint: &'static str,
+}
+
+macro_rules! tier_keys {
+    ($($tier:literal)+) => {
+        [$(TierKeys {
+            choice: concat!("conversation/tier-", $tier),
+            row: concat!("conversation/tier-", $tier, ":row"),
+            name: concat!("conversation/tier-", $tier, ":name"),
+            hint: concat!("conversation/tier-", $tier, ":hint"),
+        },)+]
+    };
+}
+
+/// In the order of [`PermissionTier::ALL`].
+const TIER_KEYS: [TierKeys; PermissionTier::ALL.len()] = tier_keys!("read-only" "ask" "auto" "unsandboxed");
+
+const fn tier_tone(tier: PermissionTier) -> Tone {
+    match tier {
+        PermissionTier::ReadOnly | PermissionTier::Ask | PermissionTier::Auto => Tone::Neutral,
+        PermissionTier::FullUnsandboxed => Tone::Danger,
+    }
+}
+
+/// The chat's tier next to the composer and, while the selector is open, every tier with what it does.
+fn tier_nodes(props: &ViewProps) -> Vec<Node> {
+    let mut bar = vec![Node::Button {
+        key: TIER_BUTTON,
+        message: Message::PermissionTierLabel.key(),
+        command: TIER_COMMAND,
+        enabled: true,
+    }];
+    bar.extend(props.tier.map(|tier| message_badge(TIER_BADGE, tier_tone(tier), Message::permission_tier(tier))));
+    let mut nodes = vec![Node::Row { key: TIER_BAR, children: bar }];
+    if props.choosing_tier {
+        let tiers = || PermissionTier::ALL.into_iter().zip(&TIER_KEYS);
+        nodes.push(Node::Listbox {
+            key: TIERS,
+            message: Message::PermissionTierLabel.key(),
+            choices: tiers()
+                .map(|(tier, keys)| {
+                    let name = Message::permission_tier(tier).key();
+                    Choice::message(keys.choice, name, props.tier == Some(tier), true)
+                })
+                .collect(),
+        });
+        nodes.extend(tiers().map(|(tier, keys)| Node::Row {
+            key: keys.row,
+            children: vec![
+                message_badge(keys.name, tier_tone(tier), Message::permission_tier(tier)),
+                Node::Notice { key: keys.hint, message: Message::permission_tier_hint(tier).key() },
+            ],
+        }));
+    }
+    if !props.os_sandbox {
+        nodes.push(Node::Notice { key: NO_OS_SANDBOX, message: Message::PermissionNoOsSandbox.key() });
+    }
+    nodes
+}
+
+/// The way to a new chat and, while it is open, the list of the past ones with its search.
+fn chats_nodes(props: &ViewProps) -> Vec<Node> {
+    let new = Node::Button {
+        key: NEW_CHAT,
+        message: Message::ConversationNew.key(),
+        command: NEW_CHAT_COMMAND,
+        enabled: props.session.is_some(),
+    };
+    let past = Node::Button {
+        key: CHATS_BUTTON,
+        message: Message::ConversationSessionsLabel.key(),
+        command: CHATS_COMMAND,
+        enabled: true,
+    };
+    let mut nodes = vec![Node::Row { key: CHATS_BAR, children: vec![new, past] }];
+    if let Some(chats) = &props.chats {
+        nodes.push(Node::TextInput {
+            key: CHAT_SEARCH,
+            label_message: Message::ConversationSessionsSearch.key(),
+            value: props.chat_query.clone(),
+            placeholder_message: Message::ConversationSessionsSearch.key(),
+            editable: true,
+        });
+        nodes.push(Node::ActionList {
+            key: CHATS,
+            label_message: Message::ConversationSessionsLabel.key(),
+            buttons: vec![OPEN_CHAT_BUTTON],
+            entries: chats.iter().map(|chat| chat.title.clone()).collect(),
+            enabled: true,
+        });
+    }
+    nodes
+}
+
 pub fn view(props: &ViewProps) -> Node {
-    let mut children = vec![timeline_node(props)];
+    let mut children = chats_nodes(props);
+    children.push(timeline_node(props));
     children.extend(history_node(props));
     match props.execution {
         ExecutionView::Running => {
@@ -646,6 +853,7 @@ pub fn view(props: &ViewProps) -> Node {
             deny_cmd: Command::ApprovalDeny.id_str(),
         });
     }
+    children.extend(props.elicitation.as_ref().map(elicitation::node));
     match props.submission {
         SubmissionState::Reconciling => children
             .push(Node::Notice { key: "conversation/reconciling", message: Message::ConversationReconciling.key() }),
@@ -663,6 +871,7 @@ pub fn view(props: &ViewProps) -> Node {
         value: props.draft.clone(),
         preedit: props.preedit.clone(),
     });
+    children.extend(tier_nodes(props));
     children.push(dock_node(props));
     Node::Column { key: ROOT, children }
 }
@@ -670,8 +879,14 @@ pub fn view(props: &ViewProps) -> Node {
 /// The page action a press asks for, judged against the props it was drawn from. A press the
 /// page would not offer now (a disabled control, a gone row) asks for nothing.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
+    if let Some(action) = props.elicitation.as_ref().and_then(|asked| elicitation::intent_action(asked, intent)) {
+        return Some(action);
+    }
     match intent {
         UiIntent::Command(ATTACH_COMMAND) => props.can_attach().then_some(FeatureAction::Attach),
+        UiIntent::Command(TIER_COMMAND) => Some(FeatureAction::ToggleTiers),
+        UiIntent::Command(NEW_CHAT_COMMAND) => props.session.as_ref().map(|_| FeatureAction::NewChat),
+        UiIntent::Command(CHATS_COMMAND) => Some(FeatureAction::ToggleChats),
         UiIntent::Command(_) => match intent.command()? {
             Command::ConversationSend => props.can_send().then_some(FeatureAction::Send),
             Command::ConversationSendQueue => {
@@ -709,17 +924,28 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: ATTACHED_FILES, index } => {
             (index < props.attachments.len()).then_some(FeatureAction::RemoveAttachment(index))
         }
+        UiIntent::Choose { listbox: TIERS, index } => {
+            let tier = PermissionTier::ALL.get(index).copied();
+            tier.filter(|_| props.choosing_tier).map(FeatureAction::SelectTier)
+        }
+        UiIntent::Choose { listbox: CHATS, index } => {
+            props.chats.as_ref()?.get(index).map(|chat| FeatureAction::OpenChat(chat.session.clone()))
+        }
         // History controls move the window, which is not a page action (see `scroll_intent`).
         UiIntent::Choose { listbox, .. } if listbox == HISTORY => None,
         UiIntent::Choose { listbox, index: 0 } => {
             let rows = visible(props);
             let (start, mounted) = window(props, &rows);
-            mounted.iter().enumerate().find_map(|(offset, (_, item))| match item {
-                TimelineItemView::Artifact { preview, .. } if slot(start + offset).actions == listbox => {
+            let pressed = mounted.iter().enumerate().find(|(offset, _)| slot(start + offset).actions == listbox);
+            match pressed? {
+                (_, (_, TimelineItemView::Artifact { preview, .. })) => {
                     Some(FeatureAction::OpenPreview(preview.clone()))
                 }
+                (_, (item, TimelineItemView::ToolCard(card))) => {
+                    card.fold().map(|_| FeatureAction::ToggleToolCard(*item))
+                }
                 _ => None,
-            })
+            }
         }
         UiIntent::Choose { .. } => None,
     }

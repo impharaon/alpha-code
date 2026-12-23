@@ -16,14 +16,17 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, InboxItemId, MessageId, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, ElicitationRequestId, InboxItemId, MessageId, SessionId};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::IdMintPort;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
-    AmbiguousSendCause, DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot, SendFailure,
+    AmbiguousSendCause, DefiniteSendError, ElicitationOwner, PromptAdmission, PromptPartSnapshotV1,
+    PromptSubmissionSnapshot, SendFailure,
 };
 
 use crate::dock::{CancelQueuedRequest, request_stop};
+use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::media_prefetch::classify_attachment;
 use crate::prompt::{PromptInput, PromptOrigin, prepare_submission};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
@@ -32,9 +35,12 @@ use crate::timeline::{
 };
 use crate::tool_display::TrustedBindingSet;
 use crate::{
-    AttachmentRef, Command, DomainError, Draft, DraftKey, Ports, PromptReconcilePort, ReconcileOutcome, SessionEffect,
-    Snapshot, SubmissionRecord, SubmissionState,
+    AttachmentRef, Command, DomainError, Draft, DraftKey, LastAgent, Ports, PromptReconcilePort, ReconcileOutcome,
+    SessionEffect, Snapshot, SubmissionRecord, SubmissionState,
 };
+
+/// The engine's own agent, which works inside the sandbox without a tier of its own.
+const ENGINE_AGENT: &str = "build";
 
 /// Result of one submission attempt as the page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +152,9 @@ impl SessionService {
                 draft.variant = variant;
             }),
             Command::SetDraftAgent { key, agent } => self.edit_draft(key, |draft| draft.agent = agent),
+            Command::SelectTier { key, tier } => {
+                self.snapshot.chosen_tiers.insert(key, tier);
+            }
             Command::DiscardDraft { key } => {
                 self.snapshot.drafts.remove(&key);
                 self.release_attachments(&key);
@@ -168,6 +177,7 @@ impl SessionService {
             Command::StreamDisconnected => self.snapshot.timelines.values_mut().for_each(SessionTimeline::disconnect),
             Command::StreamReconnected { generation } => {
                 self.snapshot.timelines.values_mut().for_each(|timeline| timeline.reconnect(generation));
+                self.snapshot.elicitations_of(generation);
             }
             Command::LiveEvent { session, event } => {
                 self.apply_live_event(session, event);
@@ -191,8 +201,27 @@ impl SessionService {
                     self.effects.push(SessionEffect::Dock(effect));
                 }
             }
+            Command::ChatOpened { session, directory } => self.snapshot.chat_used(session, directory, None),
+            Command::ElicitationAsked { generation, prompt } => self.snapshot.elicitation_asked(generation, prompt),
+            Command::ElicitationSettled { id, resolution } => self.snapshot.elicitation_settled(&id, &resolution),
+            Command::EditElicitation { id, field, edit } => {
+                if let Some(asked) = self.snapshot.elicitations.get_mut(&id).filter(|asked| asked.is_open()) {
+                    asked.edit(field, edit);
+                }
+            }
+            Command::ElicitationReplied { reply, result } => self.snapshot.elicitation_replied(&reply, result),
         }
         Ok(&self.snapshot)
+    }
+
+    /// What the engine is to be told about the question `id`, once. `None` when there is nothing to tell: it
+    /// is over, already being settled, or not filled in. [`Command::ElicitationReplied`] says how it went.
+    pub fn settle_elicitation(
+        &mut self,
+        id: &ElicitationRequestId,
+        verdict: ElicitationVerdict,
+    ) -> Option<ElicitationReply> {
+        self.snapshot.settle_elicitation(id, verdict)
     }
 
     /// The request that withdraws a queued follow-up of `session`. Nothing changes here: the item
@@ -270,7 +299,7 @@ impl SessionService {
             origin,
             text: draft.text.clone(),
             parts: self.prompt_parts(key, &draft, previous),
-            agent: draft.agent.clone(),
+            agent: self.agent_to_name(key, &draft),
             model: draft.model.clone(),
             variant: draft.variant.clone(),
         };
@@ -289,6 +318,19 @@ impl SessionService {
         let PreparedPrompt { key, submission, confirmed } = prepared;
         let message_id = submission.message_id.clone();
         self.supersede_latest(&key, &message_id);
+        self.snapshot.forget_timed_out(&ElicitationOwner::Global);
+        if let Some(session) = &submission.session_id {
+            self.snapshot.forget_timed_out(&ElicitationOwner::Session(session.clone()));
+            let (directory, text) = (submission.directory.clone(), Some(submission.text.as_str()));
+            self.snapshot.chat_used(session.clone(), directory, text);
+        }
+        if key.session.is_none()
+            && let Some(session) = &submission.session_id
+        {
+            // The prompt starts the session, so nobody gave it another agent before.
+            let started = LastAgent { message_id: message_id.clone(), agent: submission.agent.clone() };
+            self.snapshot.last_agents.entry(session.clone()).or_insert(started);
+        }
         let record = SubmissionRecord { key, submission, confirmed, state: SubmissionState::Sending };
         self.snapshot.submissions.insert(message_id, record);
     }
@@ -359,8 +401,8 @@ impl SessionService {
     }
 
     /// The new-chat slot `slot` became `session`: the submissions sent to that session from the
-    /// slot now belong to the session's own draft, and so does what was typed and attached there
-    /// since, with the transcripts under way.
+    /// slot now belong to the session's own draft, and so does what was typed, attached and chosen
+    /// there since, with the transcripts under way.
     pub fn bind_submissions(&mut self, slot: &DraftKey, session: &SessionId) {
         let bound = DraftKey { session: Some(session.clone()), ..slot.clone() };
         for record in self.snapshot.submissions.values_mut() {
@@ -371,6 +413,9 @@ impl SessionService {
         let follows = self.snapshot.latest_submission(slot).is_some_and(|record| record.key == bound);
         if follows && let Some(latest) = self.snapshot.latest.remove(slot) {
             self.snapshot.latest.insert(bound.clone(), latest);
+        }
+        if let Some(tier) = self.snapshot.chosen_tiers.remove(slot) {
+            self.snapshot.chosen_tiers.entry(bound.clone()).or_insert(tier);
         }
         if !self.snapshot.drafts.contains_key(&bound)
             && let Some(draft) = self.snapshot.drafts.remove(slot)
@@ -431,6 +476,36 @@ impl SessionService {
             .unwrap_or_default();
         let cancelled = self.snapshot.media.release(key, &kept);
         self.effects.extend(cancelled.into_iter().map(SessionEffect::Prefetch));
+    }
+
+    /// The agent the next prompt of `key` names: that of its tier, else the one the user picked. The engine
+    /// goes on with the agent a session has until a prompt names another, so an automatic prompt names
+    /// one unless the session is known to have the engine's own.
+    fn agent_to_name(&self, key: &DraftKey, draft: &Draft) -> Option<String> {
+        let snapshot = &self.snapshot;
+        let latest = snapshot.latest_submission(key);
+        let chosen = snapshot.chosen_tiers.contains_key(key);
+        if let Some(record) = latest.filter(|_| !chosen)
+            && (&record.confirmed.text, &record.confirmed.agent) == (&draft.text, &draft.agent)
+        {
+            // The same words again are the same message, whatever became of the chat meanwhile.
+            return record.submission.agent.clone();
+        }
+        let Some(tier) = snapshot.tier(key) else { return draft.agent.clone() };
+        if let Some(agent) = tier.agent_name() {
+            return Some(agent.to_owned());
+        }
+        if draft.agent.is_some() {
+            return draft.agent.clone();
+        }
+        let last = key.session.as_ref().map(|session| snapshot.last_agents.get(session));
+        let sent = latest.and_then(|record| record.submission.agent.as_deref());
+        let named = sent.or_else(|| last.flatten().and_then(|last| last.agent.as_deref()));
+        match named {
+            Some(agent) if PermissionTier::from_agent_name(Some(agent)) == tier => Some(agent.to_owned()),
+            None if last.is_none_or(|last| last.is_some()) => None,
+            _ => Some(ENGINE_AGENT.to_owned()),
+        }
     }
 
     /// The parts of the next submission of `key`: each file, followed by its ready transcript.
@@ -528,6 +603,16 @@ impl SessionService {
         }
     }
 
+    /// The session goes on with the agent an admitted prompt named. Message ids sort by when they were
+    /// minted, so one whose admission is learned late never replaces what a later prompt named.
+    fn record_agent(&mut self, session: &SessionId, submission: &PromptSubmissionSnapshot) {
+        let known = self.snapshot.last_agents.get(session);
+        if submission.agent.is_some() && known.is_none_or(|last| last.message_id <= submission.message_id) {
+            let last = LastAgent { message_id: submission.message_id.clone(), agent: submission.agent.clone() };
+            self.snapshot.last_agents.insert(session.clone(), last);
+        }
+    }
+
     /// Records the admitted message once in the session projection and clears the draft of
     /// `key` only if it still equals the submitted draft. Other windows are never touched.
     fn record_admitted(&mut self, key: &DraftKey, submission: &PromptSubmissionSnapshot, confirmed: &Draft) -> bool {
@@ -537,6 +622,10 @@ impl SessionService {
             if !admitted.contains(message_id) {
                 admitted.push(message_id.clone());
             }
+            self.record_agent(session, submission);
+        }
+        if self.snapshot.chosen_tiers.get(key) == Some(&PermissionTier::from_agent_name(submission.agent.as_deref())) {
+            self.snapshot.chosen_tiers.remove(key);
         }
         if self.snapshot.latest.get(key) == Some(message_id) {
             self.snapshot.latest.remove(key);

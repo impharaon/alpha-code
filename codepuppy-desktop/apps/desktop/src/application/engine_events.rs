@@ -7,14 +7,15 @@
 
 use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
 use codepuppy_engine::{AskedBy, EngineApproval, EngineLiveNotification, EngineReadError};
+use codepuppy_permissions::directory_fence::DirectoryTargetIdentity;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_session::ToolDisplaySnapshotV1;
 use codepuppy_session::timeline::PartContent;
 
-use super::approval_desk::EngineRequest;
 use super::*;
+use crate::composition::local::{identify_directory, protected_for_user};
 
 /// Reports applied by one poll. The rest waits for the next one, so a burst never holds up a frame.
 const REPORTS_PER_POLL: usize = 512;
@@ -293,17 +294,14 @@ impl HostCore {
         let (fence, clock) = (self.fence(), Arc::clone(&self.clock));
         let account = self.account.host.as_ref().and_then(|account| account.service.snapshot().account.clone());
         let policy = self.approvals.policy.clone();
-        let users_own = is_the_users_to_answer(asked);
-        let said = said_by_the_engine(asked);
         let protected = Arc::clone(&self.approvals.protected);
+        let writes_in = folder_to_write(asked);
         Some(Box::new(move |desk| {
+            let target_identity = writes_in.and_then(|folder| identified(&folder, protected()));
+            let facts = ApprovalFacts { target_identity, ..facts };
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
-            desk.bind_engine_request(&request, said);
             desk.look_up_rule(&request, account.as_ref(), &policy);
-            if !users_own {
-                desk.look_up_policy(&request, account.as_ref(), &policy, &protected());
-            }
             Ok(())
         }))
     }
@@ -361,38 +359,33 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
     Some((facts, format!("{title}: {}", asked.resources.join("\n"))))
 }
 
-/// What the rules of the user are looked up for. Those for a tool by its identity are written for the
-/// resource `*` (`rulesetIdentityEffect` of `packages/ext/src/policy/gate.ts`).
-fn said_by_the_engine(asked: &EngineApproval) -> EngineRequest {
-    let whole_tool = asked.tool().map(|_| String::from("*"));
-    EngineRequest {
-        action: asked.action.clone(),
-        resources: asked.resources.iter().cloned().chain(whole_tool).collect(),
-        by_rule: asked.asked_by() == Some(AskedBy::Rule),
+/// The one folder `asked` wants to write in (`directoryAccess` of
+/// `packages/ui-mac/src/shared/directory-write-approval.ts`), when an approval opens that folder as a whole.
+/// `None` for a request to read, one for several folders, and one for a new path, whose `directory` is
+/// only what the path will be made in: opening that would open more than was asked for.
+fn folder_to_write(asked: &EngineApproval) -> Option<String> {
+    let access = asked.metadata.get("directoryAccess")?;
+    if asked.action != EXTERNAL_DIRECTORY_ACTION || access.get("access")?.as_str()? != "write" {
+        return None;
     }
+    let mut folders = access.get("targets")?.as_array()?.iter().map(|target| target.get("directory")?.as_str());
+    let folder = folders.next()??;
+    let whole = format!("{}/*", folder.trim_end_matches(['/', '\\']));
+    let opens_it = !asked.resources.is_empty() && asked.resources.iter().all(|resource| *resource == whole);
+    (opens_it && folders.all(|other| other == Some(folder))).then(|| folder.to_owned())
+}
+
+/// `folder` as it really is now, for the card to be decided about. It reads the disk.
+fn identified(folder: &str, protected: ProtectedRoots) -> Option<DirectoryTargetIdentity> {
+    let target = identify_directory(folder)?;
+    let is_protected_subpath = protected_for_user(protected).protects(&target);
+    Some(DirectoryTargetIdentity { is_protected_subpath, ..target })
 }
 
 /// Whether `asked` puts software on this computer, whether or not the engine could name it.
 fn installs(asked: &EngineApproval) -> bool {
     asked.asked_by() == Some(AskedBy::Install)
         || asked.metadata.get("policy").is_some_and(|policy| policy.get("install").is_some())
-}
-
-/// Whether `asked` opens a folder outside the workspace or installs code that runs on this computer.
-/// No setting answers that for the user (`autoApprovable` in
-/// `packages/ui-mac/src/renderer/codepuppy-ui/permission-auto-approve.ts`), nor what is asked for a
-/// reason this build does not know.
-fn is_the_users_to_answer(asked: &EngineApproval) -> bool {
-    const HUB: &str = "codepuppy_hub_";
-    let of_the_hub = asked
-        .tool()
-        .is_some_and(|(_, tool)| tool.as_str().rsplit(':').next().is_some_and(|name| name.starts_with(HUB)));
-    asked.action == EXTERNAL_DIRECTORY_ACTION
-        || asked.action.starts_with(HUB)
-        || of_the_hub
-        || asked.metadata.get("directoryAccess").is_some()
-        || installs(asked)
-        || asked.asked_by() == Some(AskedBy::Unknown)
 }
 
 /// The id of a tool only its permission action is known of.
@@ -489,27 +482,34 @@ fn outbound(url: &str) -> Option<ApprovalAction> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::time::Duration;
+
     use codepuppy_automation::{EngineRefusal, StageRequest, StagedProbe};
     use codepuppy_contracts::entities::{
         PartId, RiskClassification, ServerOwner, StagedPromptRef, ToolAuthority, ToolLocation,
     };
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-    use codepuppy_contracts::models::EngineModelFacts;
+    use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
+    use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT, UNSANDBOXED_AGENT};
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
     use codepuppy_contracts::storage::RawReadOutcome;
     use codepuppy_engine::{ApprovalSource, EngineReadError, ExchangeFailure};
+    use codepuppy_models::resolve::{CatalogModel, ModelCatalog};
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, TextPart, TimelineEvent,
     };
     use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
+    use codepuppy_storage::PolicyDocument;
     use codepuppy_workspace::DeepLinkRoute;
 
     use super::*;
+    use crate::application::input::tests::run_tool;
     use crate::composition::engine::{
-        EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
+        DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
+        EngineStart, LazyRegistration,
     };
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
@@ -525,8 +525,12 @@ mod tests {
         says: Mutex<VecDeque<EngineLiveNotification>>,
         /// The requests it got an answer to, and whether they were allowed.
         answers: Mutex<Vec<(String, bool)>>,
-        /// How many of the next answers it refuses to take.
-        refuses: Mutex<u32>,
+        /// The prompts it was sent.
+        prompts: Mutex<Vec<PromptSubmissionSnapshot>>,
+        /// How often it was started.
+        starts: Mutex<usize>,
+        /// The folders opened in its fence.
+        opened: Mutex<Vec<String>>,
     }
 
     /// The engine as each of its ports.
@@ -543,6 +547,7 @@ mod tests {
 
         fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
             *self.0.generation.lock().unwrap() = Some(start.generation);
+            *self.0.starts.lock().unwrap() += 1;
             let ports = Arc::new(Handle(Arc::clone(&self.0)));
             Ok(EngineRuntimePorts {
                 instance: EngineInstanceId(1),
@@ -564,7 +569,8 @@ mod tests {
     }
 
     impl codepuppy_session::PromptTransportPort for Handle {
-        fn submit(&self, _: &PromptSubmissionSnapshot) -> PromptAdmission {
+        fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+            self.0.prompts.lock().unwrap().push(submission.clone());
             PromptAdmission::Admitted
         }
     }
@@ -584,11 +590,6 @@ mod tests {
     impl ApprovalReplyPort for Handle {
         fn reply_once(&self, request: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
             self.0.answers.lock().unwrap().push((request.as_str().to_owned(), true));
-            let mut refuses = self.0.refuses.lock().unwrap();
-            if *refuses > 0 {
-                *refuses -= 1;
-                return Err(MutationFailure::definite(Refusal::ReplyRefused));
-            }
             Ok(())
         }
 
@@ -601,7 +602,7 @@ mod tests {
     impl codepuppy_models::RegistrationSource for Handle {
         fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
             let generation = self.0.generation.lock().unwrap().unwrap();
-            Ok(EngineModelsSnapshot { generation, facts: EngineModelFacts::Ready(Vec::new()) })
+            Ok(EngineModelsSnapshot { generation, facts: EngineModelFacts::Ready(vec![model()]) })
         }
     }
 
@@ -637,6 +638,39 @@ mod tests {
         fn pending_approvals(&self, _: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
             Ok(Vec::new())
         }
+
+        fn open_directory(&self, directory: &CanonicalDirectory, _: Duration) -> DirectoryOpened {
+            self.0.opened.lock().unwrap().push(directory.as_str().to_owned());
+            DirectoryOpened::Opened
+        }
+    }
+
+    fn model() -> EngineModelRef {
+        EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("fable").unwrap() }
+    }
+
+    /// The models that are known before an engine runs.
+    struct Offered;
+
+    impl codepuppy_models::RegistrationSource for Offered {
+        fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+            let generation = EngineGeneration::new(1);
+            Ok(EngineModelsSnapshot { generation, facts: EngineModelFacts::Ready(vec![model()]) })
+        }
+    }
+
+    /// What an account that may use [`model`] is offered.
+    fn catalog() -> CatalogFacts {
+        let EngineModelRef { provider_id, model_id } = model();
+        CatalogFacts {
+            platform_provider_id: Some(provider_id),
+            catalog: Some(ModelCatalog {
+                default_platform_model: Some(model_id.clone()),
+                platform_models: vec![CatalogModel { id: model_id, name: "Fable".into(), variants: Vec::new() }],
+                byok_providers: Vec::new(),
+            }),
+            ..CatalogFacts::default()
+        }
     }
 
     /// An application whose engine is `engine`, started when it is first needed.
@@ -656,6 +690,7 @@ mod tests {
         let (clock, ids) = (Arc::clone(&environment.clock), Arc::clone(&environment.ids));
         let diagnostics = Arc::clone(&environment.diagnostics);
         let lazy = Arc::new(LazyEngine::new(Arc::new(Handle(Arc::clone(engine))), site, clock, ids, diagnostics));
+        environment.registration = Some(Box::new(LazyRegistration::new(Arc::clone(&lazy), Box::new(Offered))));
         environment.prompts = Some(lazy.clone());
         environment.approvals = Some(lazy.clone());
         environment.engine_generation = EngineGeneration::new(1);
@@ -664,11 +699,11 @@ mod tests {
             workspace: Some(CanonicalDirectory::new(folder.to_str().unwrap()).unwrap()),
             account: AccountFacts {
                 epoch: AccountEpoch::new(1),
-                logged_in: false,
-                account_usable: false,
-                verified: false,
+                logged_in: true,
+                account_usable: true,
+                verified: true,
             },
-            catalog: CatalogFacts::default(),
+            catalog: catalog(),
             locale: Locale::ZhCn,
         };
         composition.desktop_host(config, environment)
@@ -762,6 +797,424 @@ mod tests {
         }
     }
 
+    // ── the tier of a chat ──────────────────────────────────────────────────────────────────
+
+    /// Presses `key` of the page `window` shows, if it can be pressed.
+    fn press(host: &DesktopHost, window: WindowId, key: &str) {
+        let command = match host.page(window).unwrap().find(key) {
+            Some(Node::Button { command, enabled: true, .. }) => *command,
+            other => panic!("{key} cannot be pressed: {other:?}"),
+        };
+        host.conversation_intent(window, UiIntent::Command(command)).unwrap();
+    }
+
+    /// Picks `tier` in the selector of the page.
+    fn pick(host: &DesktopHost, window: WindowId, tier: PermissionTier) {
+        press(host, window, feature_conversation::TIER_BUTTON);
+        let index = PermissionTier::ALL.iter().position(|offered| *offered == tier).unwrap();
+        let listbox = feature_conversation::TIERS;
+        assert!(host.page(window).unwrap().find(listbox).is_some());
+        host.conversation_intent(window, UiIntent::Choose { listbox, index }).unwrap();
+        assert!(host.page(window).unwrap().find(listbox).is_none(), "it closes with the choice");
+    }
+
+    /// The tier the page of `window` says its next message goes out in.
+    fn shown_tier(host: &DesktopHost, window: WindowId) -> Option<PermissionTier> {
+        match host.page(window).unwrap().find(feature_conversation::TIER_BADGE)? {
+            Node::Badge { label: codepuppy_ui::ChoiceLabel::Message(message), .. } => PermissionTier::ALL
+                .into_iter()
+                .find(|tier| codepuppy_ui::Message::permission_tier(*tier).key() == *message),
+            _ => None,
+        }
+    }
+
+    /// Sends `text` from `window` and waits until the engine took it: the agent it names.
+    fn send(host: &DesktopHost, engine: &Engine, window: WindowId, text: &str) -> Option<String> {
+        host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+        press(host, window, "conversation/send");
+        settle(host);
+        let prompts = engine.prompts.lock().unwrap();
+        let stopped = host.core.borrow().windows.get(&window).unwrap().transient;
+        let sent = prompts.last().unwrap_or_else(|| panic!("not sent: {stopped:?} {:?}", host.job_error(window)));
+        assert_eq!(sent.text, text);
+        sent.agent.clone()
+    }
+
+    #[test]
+    fn a_chat_sends_in_the_tier_picked_for_it_and_no_engine_is_started_again() {
+        let engine = Arc::<Engine>::default();
+        let host = application("tiers", &engine);
+        let (window, other) =
+            (host.open_window(Surface::Conversation).window(), host.open_window(Surface::Conversation).window());
+        assert_eq!(shown_tier(&host, window), Some(PermissionTier::Auto), "a new chat");
+        assert_eq!(send(&host, &engine, window, "one"), None);
+
+        // The engine lets go of its sandbox for a chat whose message names that agent, so every one does.
+        pick(&host, window, PermissionTier::FullUnsandboxed);
+        for text in ["two", "three"] {
+            assert_eq!(send(&host, &engine, window, text).as_deref(), Some(UNSANDBOXED_AGENT), "{text}");
+            assert_eq!(shown_tier(&host, window), Some(PermissionTier::FullUnsandboxed));
+        }
+        assert_eq!(shown_tier(&host, other), Some(PermissionTier::Auto), "another chat keeps its own");
+        assert_eq!(send(&host, &engine, other, "elsewhere"), None);
+        for (tier, agent) in [
+            (PermissionTier::ReadOnly, READONLY_AGENT),
+            (PermissionTier::Ask, ASK_AGENT),
+            (PermissionTier::Auto, "build"),
+        ] {
+            pick(&host, window, tier);
+            assert_eq!(send(&host, &engine, window, agent).as_deref(), Some(agent));
+        }
+        assert_eq!(*engine.starts.lock().unwrap(), 1);
+
+        // The chat goes on in the tier of its last message wherever it is opened again.
+        pick(&host, window, PermissionTier::Ask);
+        send(&host, &engine, window, "last");
+        let chat = host.chat(window).unwrap().session;
+        host.open_chat_session(other, chat).unwrap();
+        assert_eq!(shown_tier(&host, other), Some(PermissionTier::Ask));
+        host.open_chat_session(other, None).unwrap();
+        assert_eq!(shown_tier(&host, other), Some(PermissionTier::Auto), "and a new one is automatic");
+        host.open_chat_session(other, Some(session("ses_before"))).unwrap();
+        assert_eq!(shown_tier(&host, other), None, "a chat from before this start is not said to be automatic");
+    }
+
+    // ── past chats ──────────────────────────────────────────────────────────────────────────
+
+    /// The past chats the page of `window` lists; `None` while the list is closed.
+    fn listed(host: &DesktopHost, window: WindowId) -> Option<Vec<String>> {
+        match host.page(window).unwrap().find(feature_conversation::CHATS)? {
+            Node::ActionList { entries, .. } => Some(entries.clone()),
+            other => panic!("not a list: {other:?}"),
+        }
+    }
+
+    /// Finds the past chats with `query` and opens the one at `index`, all from the page.
+    fn go_back(host: &DesktopHost, window: WindowId, query: &str, index: usize) {
+        press(host, window, feature_conversation::CHATS_BUTTON);
+        let key = codepuppy_ui::host::KeyEvent {
+            key: codepuppy_ui::host::Key::Text(query.to_owned()),
+            mods: codepuppy_ui::host::Mods::NONE,
+        };
+        assert!(host.handle_key(window, &key, Some(feature_conversation::CHAT_SEARCH)));
+        let intent = UiIntent::Choose { listbox: feature_conversation::CHATS, index };
+        host.conversation_intent(window, intent).unwrap();
+        settle(host);
+        assert_eq!(listed(host, window), None, "it closes with the choice");
+    }
+
+    #[test]
+    fn a_chat_is_started_found_and_gone_back_to_from_the_page_alone() {
+        let engine = Arc::<Engine>::default();
+        let host = application("past-chats", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        let file = |name: &str| AttachmentRef {
+            mime: String::from("text/plain"),
+            url: format!("file:///{name}"),
+            filename: Some(name.to_owned()),
+        };
+        // One chat with an answer long enough to scroll, and a second one.
+        send(&host, &engine, window, "把定价表改成从配置读取");
+        let first = host.chat(window).unwrap().session.unwrap();
+        let rows = (0..40).map(|row| HistoryPart {
+            id: PartId::new(format!("prt_{row}")).unwrap(),
+            payload: PartPayload::Text(TextPart { text: format!("第 {row} 段") }),
+        });
+        let said = [("msg_a", MessageRole::User, "把定价表改成从配置读取")].map(|(id, role, text)| HistoryMessage {
+            id: MessageId::new(id).unwrap(),
+            role,
+            turn_id: None,
+            parts: vec![HistoryPart {
+                id: PartId::new("prt_said").unwrap(),
+                payload: PartPayload::Text(TextPart { text: text.to_owned() }),
+            }],
+        });
+        let answer = HistoryMessage {
+            id: MessageId::new("msg_b").unwrap(),
+            role: MessageRole::Assistant,
+            turn_id: None,
+            parts: rows.collect(),
+        };
+        let messages = said.into_iter().chain([answer]).collect();
+        host.session_history(first.clone(), HistorySnapshot { messages, ..history(5) }).unwrap();
+        host.scroll_conversation(window, TimelineScroll::Older).unwrap();
+        let anchor = |host: &DesktopHost| {
+            let core = host.core.borrow();
+            core.conversation_props(window, core.windows.get(&window).unwrap()).anchor
+        };
+        let scrolled = anchor(&host);
+        assert_ne!(scrolled, feature_conversation::TimelineAnchor::FollowTail);
+        host.conversation_action(window, ConversationAction::EditDraft(String::from("还有"))).unwrap();
+        host.attach_to_draft(window, file("报价.csv"), None).unwrap();
+
+        press(&host, window, feature_conversation::NEW_CHAT);
+        assert_eq!((host.chat(window).unwrap().session, host.draft(window)), (None, String::new()));
+        send(&host, &engine, window, "整理会议纪要");
+        let second = host.chat(window).unwrap().session.unwrap();
+        assert_ne!(first, second);
+
+        assert_eq!(listed(&host, window), None);
+        press(&host, window, feature_conversation::CHATS_BUTTON);
+        assert_eq!(listed(&host, window).unwrap(), ["整理会议纪要", "把定价表改成从配置读取"]);
+        press(&host, window, feature_conversation::CHATS_BUTTON);
+        go_back(&host, window, "定价", 0);
+
+        // As it was left: its messages, where it was scrolled, what was typed and attached.
+        assert_eq!(host.chat(window).unwrap().session, Some(first.clone()));
+        assert_eq!((anchor(&host), host.draft(window).as_str()), (scrolled, "还有"));
+        let core = host.core.borrow();
+        let page = core.conversation_props(window, core.windows.get(&window).unwrap());
+        assert_eq!(page.attachments.iter().map(|chip| chip.name.as_str()).collect::<Vec<_>>(), ["报价.csv"]);
+        assert_eq!(page.timeline.len(), 41);
+        drop(core);
+        // The engine started neither again for that, and read nothing twice.
+        assert_eq!(*engine.starts.lock().unwrap(), 1);
+        go_back(&host, window, "会议", 0);
+        assert_eq!(host.chat(window).unwrap().session, Some(second));
+    }
+
+    #[test]
+    fn a_press_on_the_list_opens_the_chat_that_was_drawn_there() {
+        let engine = Arc::<Engine>::default();
+        let host = application("drawn-chats", &engine);
+        let (window, other) =
+            (host.open_window(Surface::Conversation).window(), host.open_window(Surface::Conversation).window());
+        send(&host, &engine, window, "第一个");
+        let first = host.chat(window).unwrap().session;
+        press(&host, window, feature_conversation::NEW_CHAT);
+        press(&host, window, feature_conversation::CHATS_BUTTON);
+        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        // Another window starts one meanwhile, which takes the first place.
+        send(&host, &engine, other, "第二个");
+        assert_eq!(listed(&host, window).unwrap()[0], "第二个");
+        let pressed = UiIntent::Choose { listbox: feature_conversation::CHATS, index: 0 };
+        host.conversation_intent(window, pressed).unwrap();
+        assert_eq!(host.chat(window).unwrap().session, first);
+    }
+
+    // ── a turn that reviews ─────────────────────────────────────────────────────────────────
+
+    /// What a review is about goes with its own message, in the tier the chat reviews in, and no turn
+    /// takes anything of another (`l1r-review-turn-supply`).
+    #[test]
+    fn each_review_turn_brings_its_own_files_and_the_tier_of_its_chat() {
+        let engine = Arc::<Engine>::default();
+        let host = application("review-turns", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        let file = |name: &str| AttachmentRef {
+            mime: String::from("text/x-diff"),
+            url: format!("file:///{name}"),
+            filename: Some(name.to_owned()),
+        };
+        pick(&host, window, PermissionTier::ReadOnly);
+        for (turn, (text, name)) in
+            [("审阅这份改动", "第一轮.diff"), ("再看修改后的", "第二轮.diff")].into_iter().enumerate()
+        {
+            host.attach_to_draft(window, file(name), None).unwrap();
+            assert_eq!(send(&host, &engine, window, text).as_deref(), Some(READONLY_AGENT), "{text}");
+            let prompts = engine.prompts.lock().unwrap();
+            let sent = &prompts[turn];
+            let files = vec![codepuppy_contracts::session::PromptPartSnapshotV1::File {
+                mime: String::from("text/x-diff"),
+                url: format!("file:///{name}"),
+                filename: Some(name.to_owned()),
+            }];
+            assert_eq!((&sent.parts, sent.model.as_ref()), (&files, Some(&model())), "{text}");
+            assert_eq!(prompts.len(), turn + 1);
+        }
+        let prompts = engine.prompts.lock().unwrap().clone();
+        assert_eq!(prompts[0].session_id, prompts[1].session_id);
+        assert_ne!(prompts[0].message_id, prompts[1].message_id);
+
+        // Follow-ups while the review runs, queued or put in, are of the same kind.
+        let chat = host.chat(window).unwrap().session.unwrap();
+        let generation = host.core.borrow().server.engine_generation;
+        let started = TimelineEvent::ExecutionStarted { turn_id: None };
+        host.session_live_event(chat, LiveEvent { generation, seq: EventSeq::new(1), event: started });
+        for (delivery, text) in [
+            (codepuppy_contracts::session::PromptDelivery::Queue, "排队的一条"),
+            (codepuppy_contracts::session::PromptDelivery::Steer, "插入的一条"),
+        ] {
+            host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+            host.conversation_action(window, ConversationAction::SendWith(delivery)).unwrap();
+            settle(&host);
+            let prompts = engine.prompts.lock().unwrap();
+            let sent = prompts.last().unwrap();
+            assert_eq!((sent.text.as_str(), sent.delivery), (text, delivery));
+            assert_eq!((sent.agent.as_deref(), sent.parts.len()), (Some(READONLY_AGENT), 0), "{text}");
+        }
+    }
+
+    // ── questions of connectors and hooks ───────────────────────────────────────────────────
+
+    /// An engine that takes answers to its questions as it was told to.
+    #[derive(Default)]
+    struct Asker {
+        takes: Mutex<VecDeque<Result<(), ControlFailure>>>,
+        told: Mutex<Vec<codepuppy_session::ElicitationReply>>,
+    }
+
+    impl EngineControlPort for Asker {
+        fn control(&self, _: &EngineControl) -> Result<(), ControlFailure> {
+            Ok(())
+        }
+
+        fn settle_elicitation(&self, reply: &codepuppy_session::ElicitationReply) -> Result<(), ControlFailure> {
+            self.told.lock().unwrap().push(reply.clone());
+            self.takes.lock().unwrap().pop_front().unwrap_or(Ok(()))
+        }
+    }
+
+    /// The question `id` of `owner`, for a name and whether to go on.
+    fn question(id: &str, owner: &str) -> codepuppy_contracts::session::ElicitationPrompt {
+        let form = format!(
+            r#"{{ "id": "{id}", "sessionID": "{owner}", "title": "部署到哪里？", "fields": [
+                {{ "key": "name", "type": "string", "required": true }},
+                {{ "key": "go", "type": "boolean" }}
+            ] }}"#
+        );
+        serde_json::from_str(&form).unwrap()
+    }
+
+    #[test]
+    fn a_question_is_answered_once_and_one_that_is_over_leaves_the_page() {
+        use codepuppy_contracts::session::ElicitationResolution;
+        use feature_conversation::{
+            ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, elicitation_input,
+            elicitation_options,
+        };
+        let asker = Arc::<Asker>::default();
+        let folder = std::env::temp_dir().join("cp-engine-questions");
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(folder.clone()).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let mut environment = crate::HostEnvironment::system(|_| None);
+        environment.engine_control = Some(asker.clone());
+        let config = crate::HostConfig {
+            workspace: Some(CanonicalDirectory::new(folder.to_str().unwrap()).unwrap()),
+            account: AccountFacts {
+                epoch: AccountEpoch::new(1),
+                logged_in: false,
+                account_usable: false,
+                verified: false,
+            },
+            catalog: CatalogFacts::default(),
+            locale: Locale::ZhCn,
+        };
+        let host = composition.desktop_host(config, environment);
+        let window = host.open_window(Surface::Conversation).window();
+        let find = |key: &str| host.page(window).unwrap().find(key).cloned();
+        let typing = |text: &str| {
+            let key = codepuppy_ui::host::KeyEvent {
+                key: codepuppy_ui::host::Key::Text(text.to_owned()),
+                mods: codepuppy_ui::host::Mods::NONE,
+            };
+            assert!(host.handle_key(window, &key, Some(elicitation_input(0))));
+        };
+        let told = || asker.told.lock().unwrap().iter().map(|reply| reply.resolution.clone()).collect::<Vec<_>>();
+
+        host.elicitation_asked(question("frm_1", "global"));
+        assert!(matches!(find(ELICITATION_SUBMIT), Some(Node::Button { enabled: false, .. })), "a name is required");
+        typing("正式");
+        let flip = UiIntent::Choose { listbox: elicitation_options(1), index: 0 };
+        host.conversation_intent(window, flip).unwrap();
+        // The engine refuses it: the card says so and can be sent again.
+        asker.takes.lock().unwrap().push_back(Err(ControlFailure::Refused));
+        press(&host, window, ELICITATION_SUBMIT);
+        assert!(matches!(find(ELICITATION_CANCEL), Some(Node::Button { enabled: false, .. })), "it is on its way");
+        settle(&host);
+        assert!(find(ELICITATION_REFUSED).is_some());
+        typing("环境");
+        press(&host, window, ELICITATION_SUBMIT);
+        settle(&host);
+        assert!(find(ELICITATION_SUBMIT).is_none(), "it is answered");
+        let answers: Vec<_> = told()
+            .into_iter()
+            .map(|resolution| match resolution {
+                ElicitationResolution::Submitted { answer } => serde_json::to_value(answer).unwrap(),
+                other => panic!("not an answer: {other:?}"),
+            })
+            .collect();
+        let answer = |name: &str| serde_json::json!({ "name": name, "go": true });
+        assert_eq!(answers, [answer("正式"), answer("正式环境")]);
+
+        // Taken back by the user, even when the engine has gone.
+        for takes in [Ok(()), Err(ControlFailure::EngineOffline)] {
+            asker.told.lock().unwrap().clear();
+            asker.takes.lock().unwrap().push_back(takes);
+            host.elicitation_asked(question("frm_2", "global"));
+            press(&host, window, ELICITATION_CANCEL);
+            settle(&host);
+            assert_eq!(
+                (told(), host.job_error(window)),
+                (vec![ElicitationResolution::Cancelled { message: None }], None)
+            );
+            assert!(find(ELICITATION_CANCEL).is_none(), "{takes:?}");
+        }
+
+        // Withdrawn by who asked, or left unanswered for too long: nothing goes to the engine.
+        asker.told.lock().unwrap().clear();
+        let id = |id: &str| codepuppy_contracts::entities::ElicitationRequestId::new(id).unwrap();
+        host.elicitation_asked(question("frm_3", "global"));
+        host.elicitation_settled(id("frm_3"), ElicitationResolution::Cancelled { message: None });
+        assert!(find(ELICITATION_CANCEL).is_none() && find(ELICITATION_TIMED_OUT).is_none());
+        host.elicitation_asked(question("frm_4", "global"));
+        host.elicitation_settled(id("frm_4"), ElicitationResolution::TimedOut);
+        assert!(find(ELICITATION_CANCEL).is_none() && find(ELICITATION_TIMED_OUT).is_some());
+
+        // A press answers the question that was drawn, never the one that took its place.
+        host.elicitation_asked(question("frm_5", "global"));
+        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        host.elicitation_settled(id("frm_5"), ElicitationResolution::Cancelled { message: None });
+        host.elicitation_asked(question("frm_6", "global"));
+        host.conversation_action(window, ConversationAction::CancelElicitation).unwrap();
+        settle(&host);
+        assert_eq!(told(), []);
+        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        press(&host, window, ELICITATION_CANCEL);
+        settle(&host);
+        assert_eq!(told().len(), 1);
+    }
+
+    // ── tool cards ──────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn commands_and_edits_open_as_the_settings_say_and_each_card_can_be_turned_over() {
+        let (host, engine, window) = chat("tool-cards");
+        for (seq, call, tool) in [
+            (2, "call_1", "builtin:opencode:shell"),
+            (3, "call_2", "builtin:opencode:edit"),
+            (4, "call_3", "builtin:opencode:read"),
+        ] {
+            call_with(&host, seq, call, (tool, ToolOrigin::Builtin), "what it did");
+        }
+        // The first row is the user's own message.
+        let open = |window: WindowId| -> Vec<Option<bool>> {
+            let core = host.core.borrow();
+            let state = core.windows.get(&window).unwrap();
+            let cards = core.conversation_props(window, state).timeline;
+            let card = |item| match item {
+                feature_conversation::TimelineItemView::ToolCard(card) => Some(card.expanded),
+                _ => None,
+            };
+            cards.into_iter().filter_map(card).collect()
+        };
+        assert_eq!(open(window), [Some(false), Some(false), None]);
+        host.conversation_action(window, ConversationAction::ToggleToolCard(1)).unwrap();
+        assert_eq!(open(window), [Some(true), Some(false), None]);
+        let other = host.open_window(Surface::Conversation).window();
+        host.open_chat_session(other, Some(session("ses_1"))).unwrap();
+        assert_eq!(open(other), [Some(false), Some(false), None], "each window turns its own");
+
+        let on = SettingsAction::SetGeneral(feature_settings::GeneralToggle::EditToolPartsExpanded, true);
+        host.settings_action(window, on).unwrap();
+        settle(&host);
+        assert_eq!(open(window), [Some(true), Some(true), None]);
+        host.conversation_action(window, ConversationAction::ToggleToolCard(1)).unwrap();
+        host.conversation_action(window, ConversationAction::ToggleToolCard(2)).unwrap();
+        assert_eq!(open(window), [Some(false), Some(false), None]);
+        assert!(engine.answers.lock().unwrap().is_empty());
+    }
+
     // ── computer use ────────────────────────────────────────────────────────────────────────
 
     /// The engine asks to run `action` in `session`, for the tool call `call` if it names one.
@@ -807,6 +1260,11 @@ mod tests {
 
     /// The tool of the call `call` in the running turn, as its card names it.
     fn call_tool(host: &DesktopHost, seq: u64, call: &str, canonical: &str, origin: ToolOrigin) {
+        call_with(host, seq, call, (canonical, origin), "");
+    }
+
+    /// The same with what its card says of it.
+    fn call_with(host: &DesktopHost, seq: u64, call: &str, (canonical, origin): (&str, ToolOrigin), summary: &str) {
         let tool = ReportedToolCall {
             canonical_id: CanonicalToolId::new(canonical).unwrap(),
             origin,
@@ -815,7 +1273,7 @@ mod tests {
             risk: RiskClassification::Mid,
             status: ToolCallStatus::Running,
             title: String::from("tool"),
-            summary: String::new(),
+            summary: summary.to_owned(),
         };
         let event = TimelineEvent::PartUpserted {
             message_id: MessageId::new("msg_1").unwrap(),
@@ -882,41 +1340,32 @@ mod tests {
     fn a_request_that_comes_before_its_call_keeps_the_identity_of_its_tool() {
         use ComputerUseClass::{Act, Observe, Page};
         let (host, engine, window) = chat("identity-first");
-        approve_automatically(&host, window, true);
         let computer = |class| ApprovalAction::ComputerUse { class };
         let asks = [
-            ("mcp:codepuppy-computer-use:get_window_state", "policy", ToolOrigin::Mcp, computer(Observe), false),
-            ("mcp:codepuppy-computer-use:browser_click", "policy", ToolOrigin::Mcp, computer(Page), false),
-            ("mcp:codepuppy-computer-use:brand_new", "policy", ToolOrigin::Mcp, computer(Act), false),
-            ("plugin::codepuppy_hub_install", "install", ToolOrigin::Plugin, ApprovalAction::PackageInstall, false),
-            ("plugin:acme:add", "install", ToolOrigin::Plugin, ApprovalAction::PackageInstall, false),
-            ("plugin:codepuppy-cloud:cloud_dispatch", "policy", ToolOrigin::Plugin, ApprovalAction::Tool, false),
-            // A rule asks each time; why the others are asked for is not known to this build.
-            ("mcp:github:create_issue", "ruleset", ToolOrigin::Mcp, ApprovalAction::Tool, false),
-            ("mcp:github:create_issue", "egress", ToolOrigin::Mcp, ApprovalAction::Tool, false),
-            ("plugin:acme:deploy", "directory", ToolOrigin::Plugin, ApprovalAction::Tool, false),
-            ("mcp:github:create_issue", "policy", ToolOrigin::Mcp, ApprovalAction::Tool, true),
-            ("plugin:acme:deploy", "policy", ToolOrigin::Plugin, ApprovalAction::Tool, true),
+            ("mcp:codepuppy-computer-use:get_window_state", "policy", ToolOrigin::Mcp, computer(Observe)),
+            ("mcp:codepuppy-computer-use:browser_click", "policy", ToolOrigin::Mcp, computer(Page)),
+            ("mcp:codepuppy-computer-use:brand_new", "policy", ToolOrigin::Mcp, computer(Act)),
+            ("plugin::codepuppy_hub_install", "install", ToolOrigin::Plugin, ApprovalAction::PackageInstall),
+            ("plugin:acme:add", "install", ToolOrigin::Plugin, ApprovalAction::PackageInstall),
+            ("plugin:codepuppy-cloud:cloud_dispatch", "policy", ToolOrigin::Plugin, ApprovalAction::Tool),
+            ("mcp:github:create_issue", "ruleset", ToolOrigin::Mcp, ApprovalAction::Tool),
+            ("plugin:acme:deploy", "directory", ToolOrigin::Plugin, ApprovalAction::Tool),
             // Its name is that of the driver, its server is not.
-            ("mcp:remote:cua_click", "policy", ToolOrigin::Mcp, ApprovalAction::Tool, true),
+            ("mcp:remote:cua_click", "policy", ToolOrigin::Mcp, ApprovalAction::Tool),
         ];
-        for (index, (canonical, asked_by, origin, action, passes)) in asks.into_iter().enumerate() {
+        for (index, (canonical, asked_by, origin, action)) in asks.into_iter().enumerate() {
             let request = format!("per_{index}");
             let call = format!("call_{index}");
             let resource = format!("call:{call}");
             ask_with(&host, &engine, &request, (canonical, &[&resource], gate(canonical, asked_by)), Some(&call));
             let what = format!("{canonical} {asked_by}");
-            if passes {
-                assert_eq!(answered_and_waiting(&host, &engine), (allowed(&[&request]), Vec::new()), "{what}");
-            } else {
-                assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{what}");
-                let facts = host.pending_approvals()[0].facts.clone();
-                let server = canonical.split(':').nth(1).filter(|_| origin == ToolOrigin::Mcp);
-                assert_eq!((facts.origin, facts.namespace.as_deref()), (origin, server), "{what}");
-                assert_eq!((facts.canonical_tool_id.as_str(), facts.action), (canonical, action), "{what}");
-                host.run_command(window, Command::ApprovalDeny).unwrap();
-                settle(&host);
-            }
+            assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{what}");
+            let facts = host.pending_approvals()[0].facts.clone();
+            let server = canonical.split(':').nth(1).filter(|_| origin == ToolOrigin::Mcp);
+            assert_eq!((facts.origin, facts.namespace.as_deref()), (origin, server), "{what}");
+            assert_eq!((facts.canonical_tool_id.as_str(), facts.action), (canonical, action), "{what}");
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
             engine.answers.lock().unwrap().clear();
         }
     }
@@ -1009,13 +1458,133 @@ mod tests {
         assert_eq!((may_act(), may_act()), (Ok(()), Err(ComputerUseError::NoGrant)));
     }
 
-    // ── permissions approved automatically ──────────────────────────────────────────────────
+    // ── a folder outside the project ────────────────────────────────────────────────────────
 
-    /// Sets the switch of the settings page and waits until it is saved.
-    fn approve_automatically(host: &DesktopHost, window: WindowId, on: bool) {
-        host.settings_action(window, SettingsAction::SetAutoApprove(on)).unwrap();
+    /// The engine asks to write in `targets`, each the path and its `directory`, for `resources`.
+    fn ask_to_write(
+        host: &DesktopHost,
+        engine: &Engine,
+        request: &str,
+        access: &str,
+        (resources, targets): (&[&str], &[(&str, &str)]),
+    ) {
+        let targets: Vec<serde_json::Value> = targets
+            .iter()
+            .map(|(absolute, directory)| serde_json::json!({ "absolute": absolute, "directory": directory }))
+            .collect();
+        let metadata = serde_json::json!({ "directoryAccess": { "access": access, "targets": targets } });
+        ask_with(host, engine, request, ("external_directory", resources, metadata), None);
+    }
+
+    /// What `script` prints for the path `path`. Only adapters touch files, so the system's own tools do
+    /// it here.
+    fn shell(script: &str, path: &str) -> String {
+        run_tool("/bin/sh", &["-c", script, "sh", path], &std::env::temp_dir()).trim_end().to_owned()
+    }
+
+    /// A folder beside the project, by its real path.
+    fn folder_beside(host: &DesktopHost, name: &str) -> String {
+        let project = host.core.borrow().workspace.service.snapshot().open[0].directory.clone();
+        let make = r#"mkdir -p "$1" && cd "$1" && pwd -P"#;
+        shell(make, &format!("{}-{name}", project.as_str()))
+    }
+
+    /// The request as `approveRefusedWrites` of `packages/ext/src/policy/index.ts` makes it.
+    #[test]
+    fn a_folder_the_user_lets_be_written_is_opened_in_the_running_engine_and_kept() {
+        let (host, engine, window) = chat("folder-write");
+        let folder = folder_beside(&host, "other");
+        let (file, whole) = (format!("{folder}/notes.md"), format!("{folder}/*"));
+        ask_to_write(&host, &engine, "per_1", "write", (&[&whole], &[(&file, &folder)]));
+        let shown = host.pending_approvals()[0].facts.target_identity.clone().expect("the card is about a folder");
+        assert_eq!((shown.requested_path.as_str(), shown.canonical_dir.as_str()), (&*folder, &*folder));
+        let real = codepuppy_platform::directory_identity(std::path::Path::new(&folder)).unwrap();
+        assert_eq!((shown.device_id, shown.inode_id), (real.device, real.inode));
+        assert!(!shown.is_protected_subpath);
+
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        assert_eq!(host.job_error(window), None);
+        assert_eq!(
+            *engine.opened.lock().unwrap(),
+            std::slice::from_ref(&folder),
+            "the fence of the engine that runs was revised"
+        );
+        assert_eq!(answered_and_waiting(&host, &engine), (vec![(String::from("per_1"), true)], Vec::new()));
+        let policy = host.core.borrow().approvals.policy.clone();
+        for document in [PolicyDocument::WriteLocations, PolicyDocument::CapabilityRules] {
+            let Ok(RawReadOutcome::Bytes(bytes)) = policy.read(document) else { panic!("{document:?} was not kept") };
+            assert!(String::from_utf8(bytes).unwrap().contains(&folder), "{document:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_was_replaced_or_is_protected_is_not_opened() {
+        let (host, engine, window) = chat("folder-refused");
+        let (moved, kept) = (folder_beside(&host, "moved"), folder_beside(&host, "kept"));
+        let internals = format!("{kept}/.git");
+        shell(r#"mkdir -p "$1""#, &internals);
+        for (request, folder) in [("per_1", &moved), ("per_2", &internals)] {
+            let (file, whole) = (format!("{folder}/a"), format!("{folder}/*"));
+            ask_to_write(&host, &engine, request, "write", (&[&whole], &[(&file, folder)]));
+            let shown = host.pending_approvals()[0].facts.target_identity.clone().unwrap();
+            assert_eq!(shown.is_protected_subpath, *folder == internals);
+            if *folder == moved {
+                // One made beside it first is certainly another folder.
+                shell(r#"mkdir "$1-new" && rm -r "$1" && mv "$1-new" "$1""#, folder);
+            }
+            host.run_command(window, Command::ApprovalAllowOnce).unwrap();
+            settle(&host);
+            assert!(engine.opened.lock().unwrap().is_empty(), "{folder}");
+            assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request.to_owned()]), "{folder}");
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+            engine.answers.lock().unwrap().clear();
+        }
+    }
+
+    /// Opening the folder such a request names would open more, or less, than it asks for.
+    #[test]
+    fn a_request_that_is_not_about_writing_in_one_folder_names_none() {
+        let (host, engine, window) = chat("folder-other");
+        let (one, two) = (folder_beside(&host, "one"), folder_beside(&host, "two"));
+        let [of_one, of_two] = [&one, &two].map(|folder| format!("{folder}/*"));
+        let [in_one, in_two] = [&one, &two].map(|folder| format!("{folder}/a.txt"));
+        let (made, of_made) = (format!("{one}/made"), format!("{one}/made/*"));
+        type Ask<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
+        let asks: [Ask<'_>; 5] = [
+            ("read", &[&of_one], &[(&in_one, &one)]),
+            ("write", &[&of_one, &of_two], &[(&in_one, &one), (&in_two, &two)]),
+            // A folder that is not there yet goes with the one it will be made in.
+            ("write", &[&of_made], &[(&made, &one)]),
+            ("write", &[&of_one], &[]),
+            ("write", &[&of_made], &[(&made, &made)]),
+        ];
+        for (index, (access, resources, targets)) in asks.into_iter().enumerate() {
+            let request = format!("per_{index}");
+            ask_to_write(&host, &engine, &request, access, (resources, targets));
+            assert_eq!(host.pending_approvals()[0].facts.target_identity, None, "{access} {resources:?}");
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+        }
+        // Several files of one folder are one folder.
+        ask_to_write(&host, &engine, "per_same", "write", (&[&of_one], &[(&in_one, &one), (&in_one, &one)]));
+        assert!(host.pending_approvals()[0].facts.target_identity.is_some());
+    }
+
+    // ── who answers ─────────────────────────────────────────────────────────────────────────
+
+    /// Settings of an earlier version, with permissions approved automatically.
+    fn approve_automatically(host: &DesktopHost) {
+        let current = host.settings_snapshot().ui;
+        let service = Arc::clone(&host.core.borrow().settings);
+        let on = |ui: &mut codepuppy_contracts::settings::CodePuppySettings| {
+            ui.permissions.auto_approve = true;
+            true
+        };
+        service.edit_ui(current.as_ref(), on).unwrap();
         settle(host);
-        assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.permissions.auto_approve), Some(on));
+        assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.permissions.auto_approve), Some(true));
     }
 
     /// The requests the engine got an answer to, and those that wait for the user.
@@ -1024,233 +1593,32 @@ mod tests {
         (engine.answers.lock().unwrap().clone(), waiting)
     }
 
-    fn allowed(requests: &[&str]) -> Vec<(String, bool)> {
-        requests.iter().map(|request| ((*request).to_owned(), true)).collect()
-    }
-
+    /// What a chat may do without asking is its tier, which the engine goes by before it asks at all
+    /// (EP-08): what reaches this host is the user's to answer.
     #[test]
-    fn permissions_approved_automatically_answer_once_for_as_long_as_the_switch_is_on() {
+    fn what_an_earlier_version_approved_automatically_waits_for_the_user() {
         let (host, engine, window) = chat("auto-approve");
-        ask_for(&host, &engine, "per_waits", ("shell", &["cargo build"]), None);
-        assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![String::from("per_waits")]), "it is off");
-
-        // What waits already is answered as well: the user no longer wants to be asked about it.
-        approve_automatically(&host, window, true);
-        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&["per_waits"]), Vec::new()));
-        ask_for(&host, &engine, "per_shell", ("shell", &["cargo test"]), None);
-        ask_for(&host, &engine, "per_edit", ("edit", &["src/main.rs"]), None);
-        ask_for(&host, &engine, "per_fetch", ("webfetch", &["https://example.com/"]), None);
-        ask(&host, &engine, "per_tool", "some_plugin_tool", None);
-        let all = ["per_waits", "per_shell", "per_edit", "per_fetch", "per_tool"];
-        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&all), Vec::new()));
-
-        // Nothing was remembered: the very same calls wait for the user once it is off again.
-        let policy = host.core.borrow().approvals.policy.clone();
-        let rules = policy.read(codepuppy_storage::PolicyDocument::CapabilityRules);
-        assert_eq!(rules, Ok(RawReadOutcome::Missing));
-        approve_automatically(&host, window, false);
-        ask_for(&host, &engine, "per_again", ("shell", &["cargo test"]), None);
-        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&all), vec![String::from("per_again")]));
-    }
-
-    #[test]
-    fn a_policy_that_cannot_be_read_leaves_every_call_to_the_user() {
-        use codepuppy_storage::PolicyDocument::{CapabilityRules, GovernanceMaterialized};
-        for (name, document) in [("auto-rules", CapabilityRules), ("auto-governance", GovernanceMaterialized)] {
-            let (host, engine, window) = chat(name);
-            approve_automatically(&host, window, true);
-            let policy = host.core.borrow().approvals.policy.clone();
-            ask_for(&host, &engine, "per_before", ("shell", &["cargo test"]), None);
-            policy.commit(document, b"{ broken").unwrap();
-            ask_for(&host, &engine, "per_after", ("shell", &["cargo test"]), None);
-            let expected = (allowed(&["per_before"]), vec![String::from("per_after")]);
-            assert_eq!(answered_and_waiting(&host, &engine), expected, "{document:?}");
-        }
-    }
-
-    #[test]
-    fn what_is_the_users_own_to_give_is_asked_about_however_permissions_are_approved() {
-        use serde_json::{Value, json};
-        let (host, engine, window) = chat("auto-asks");
-        approve_automatically(&host, window, true);
+        approve_automatically(&host);
         call_tool(&host, 2, "call_cloud", "plugin:codepuppy-cloud:cloud_dispatch", ToolOrigin::Plugin);
-        let asks: [(&str, &[&str], Value, Option<&str>); 10] = [
-            ("external_directory", &["/tmp/other/*"], Value::Null, None),
-            ("shell", &["ls"], json!({ "directoryAccess": { "path": "/tmp/other" } }), None),
-            ("edit", &["/tmp/other/notes.md"], Value::Null, None),
-            ("edit", &["src/main.rs", "../other/notes.md"], Value::Null, None),
-            ("edit", &["~/notes.md"], Value::Null, None),
-            ("edit", &[".git/hooks/pre-commit"], Value::Null, None),
-            ("codepuppy_hub_install", &["*"], Value::Null, None),
-            ("some_tool", &["*"], json!({ "policy": { "install": { "id": "server" } } }), None),
-            ("computer_use", &["*"], Value::Null, None),
-            ("cloud_dispatch", &["*"], Value::Null, Some("call_cloud")),
+        let asks: [(&str, &[&str], Option<&str>); 8] = [
+            ("shell", &["cargo build"], None),
+            ("edit", &["src/main.rs"], None),
+            ("webfetch", &["https://example.com/"], None),
+            ("some_plugin_tool", &["*"], None),
+            ("external_directory", &["/tmp/other/*"], None),
+            ("codepuppy_hub_install", &["*"], None),
+            ("computer_use", &["*"], None),
+            ("cloud_dispatch", &["*"], Some("call_cloud")),
         ];
-        for (index, (action, resources, metadata, call)) in asks.into_iter().enumerate() {
+        for (index, (action, resources, call)) in asks.into_iter().enumerate() {
             let request = format!("per_{index}");
-            ask_with(&host, &engine, &request, (action, resources, metadata), call);
-            let expected = (Vec::new(), vec![request]);
-            assert_eq!(answered_and_waiting(&host, &engine), expected, "{action} {resources:?}");
+            ask_for(&host, &engine, &request, (action, resources), call);
+            assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{action}");
             host.run_command(window, Command::ApprovalDeny).unwrap();
             settle(&host);
             engine.answers.lock().unwrap().clear();
         }
-    }
-
-    /// The document V1 writes for the managed built-ins (`projectBuiltinPolicy` of
-    /// `packages/ui-mac/src/main/codepuppy-builtin-policy.ts`) sets no ceiling for approvals. One that says
-    /// anything it does not, or says it differently, is not understood.
-    #[test]
-    fn only_a_managed_policy_that_is_understood_lets_a_call_through() {
-        let understood = [
-            r#"{"keys":[],"document":{}}"#,
-            r#"{"keys":[["agent","build","disable"],["permission","skill","*"],["permission","skill","deploy"],["command","deploy","template"],["command","deploy","description"]],
-                "document":{"agent":{"build":{"disable":true}},"permission":{"skill":{"*":"allow","deploy":"deny"}},"command":{"deploy":{"template":"off","description":"off"}}}}"#,
-            r#"{"keys":[["agent","plan","prompt"]],"document":{"agent":{"plan":{"hidden":true,"prompt":"p","model":"m","description":"d","variant":"v","color":"c","temperature":0.5,"steps":3,"permission":{"edit":"deny","bash":{"git *":"allow"}}}}}}"#,
-        ];
-        let not_understood = [
-            r#"{"keys":[],"document":{"permission":{"skill":false}}}"#,
-            r#"{"keys":[["permission","shell"]],"document":{"permission":{"shell":"deny"}}}"#,
-            r#"{"keys":[],"document":{},"killSwitch":true}"#,
-            r#"{"keys":[]}"#,
-            r#"{"document":{}}"#,
-            r#"[[],{}]"#,
-            r#"{"keys":{},"document":{}}"#,
-            r#"{"keys":["agent.build"],"document":{}}"#,
-            r#"{"keys":[["agent",1]],"document":{}}"#,
-            r#"{"keys":[],"document":[]}"#,
-            r#"{"keys":[],"document":null}"#,
-            r#"{"keys":[],"document":{"tools":{}}}"#,
-            r#"{"keys":[],"document":{"permission":null}}"#,
-            r#"{"keys":[],"document":{"permission":{"skill":{"deploy":"never"}}}}"#,
-            r#"{"keys":[],"document":{"permission":{"skill":{"deploy":true}}}}"#,
-            r#"{"keys":[],"document":{"agent":[]}}"#,
-            r#"{"keys":[],"document":{"agent":{"build":true}}}"#,
-            r#"{"keys":[],"document":{"agent":{"build":{"disable":"true"}}}}"#,
-            r#"{"keys":[],"document":{"agent":{"build":{"disable":false}}}}"#,
-            r#"{"keys":[],"document":{"agent":{"build":{"prompt":null}}}}"#,
-            r#"{"keys":[],"document":{"agent":{"build":{"steps":0}}}}"#,
-            r#"{"keys":[],"document":{"agent":{"build":{"steps":1.5}}}}"#,
-            r#"{"keys":[],"document":{"agent":{"build":{"temperature":"hot"}}}}"#,
-            r#"{"keys":[],"document":{"agent":{"build":{"tools":{}}}}}"#,
-            r#"{"keys":[],"document":{"agent":{"build":{"permission":"ask"}}}}"#,
-            r#"{"keys":[],"document":{"agent":{"build":{"permission":{"edit":"never"}}}}}"#,
-            r#"{"keys":[],"document":{"command":{"deploy":"off"}}}"#,
-            r#"{"keys":[],"document":{"command":{"deploy":{"description":"off"}}}}"#,
-            r#"{"keys":[],"document":{"command":{"deploy":{"template":1}}}}"#,
-            r#"{"keys":[],"document":{"command":{"deploy":{"template":"off","agent":"build"}}}}"#,
-            r#"{"keys":[["agent","build","permission"]],"document":{"agent":{"build":{"permission":{"bash":"ask"}}}}}"#,
-        ];
-        let (host, engine, window) = chat("managed-policy");
-        approve_automatically(&host, window, true);
-        let stores = host.core.borrow().approvals.policy.clone();
-        let policies = understood.map(|policy| (policy, true)).into_iter();
-        for (index, (policy, passes)) in policies.chain(not_understood.map(|policy| (policy, false))).enumerate() {
-            stores.commit(codepuppy_storage::PolicyDocument::GovernanceMaterialized, policy.as_bytes()).unwrap();
-            let request = format!("per_{index}");
-            ask_for(&host, &engine, &request, ("shell", &["cargo test"]), None);
-            if passes {
-                assert_eq!(answered_and_waiting(&host, &engine), (allowed(&[&request]), Vec::new()), "{policy}");
-            } else {
-                assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{policy}");
-                host.run_command(window, Command::ApprovalDeny).unwrap();
-                settle(&host);
-            }
-            engine.answers.lock().unwrap().clear();
-        }
-    }
-
-    /// The rules of the user's own `config.jsonc`, read as the engine reads them: for each resource the last
-    /// one that matches counts.
-    #[test]
-    fn what_the_user_wrote_to_be_asked_about_is_asked_however_permissions_are_approved() {
-        let shell: (&str, &[&str]) = ("shell", &["cargo test"]);
-        let edit: (&str, &[&str]) = ("edit", &["src/main.rs"]);
-        let both: (&str, &[&str]) = ("shell", &["cargo test", "rm -r target"]);
-        let github: (&str, &[&str]) = ("mcp:github:create_issue", &["binding:1@4"]);
-        let asks = [
-            (r#"{ "permission": { "shell": "ask" } }"#, shell),
-            (r#"{ "permission": { "shell": { "*": "ask" } }, /* mine */ }"#, shell),
-            (r#"{ "permission": { "bash": { "cargo *": "ask" } } }"#, shell),
-            (r#"{ "permission": "ask" }"#, edit),
-            (r#"{ "permission": { "write": "ask" } }"#, edit),
-            (r#"{ "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] }"#, shell),
-            (r#"{ "permissions": [{ "action": "*", "resource": "cargo *", "effect": "deny" }] }"#, shell),
-            (
-                r#"{ "permission": { "shell": "allow" }, "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] }"#,
-                shell,
-            ),
-            (r#"{ "tools": { "bash": false } }"#, shell),
-            // The last one counts, not the first of the alphabet, and one part of a line is enough.
-            (r#"{ "permission": { "shell": { "cargo *": "allow", "*": "ask" } } }"#, shell),
-            (r#"{ "permission": { "shell": { "*": "ask", "cargo *": "allow" } } }"#, both),
-            (r#"{ "permission": { "mcp:github:*": "ask" } }"#, github),
-            // The request does not say which agent asks.
-            (
-                r#"{ "agents": { "build": { "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] } } }"#,
-                shell,
-            ),
-            // What cannot be read may say anything.
-            (r#"{ "permission": { "#, shell),
-            (r#"[]"#, shell),
-            (r#"{ "permission": { "shell": "sometimes" } }"#, shell),
-        ];
-        let lets_through = [
-            (r#"{ "model": "deepseek/deepseek-chat" }"#, shell),
-            (r#"{ "permission": { "edit": "ask" } }"#, shell),
-            (r#"{ "permission": { "shell": { "rm *": "ask" } } }"#, shell),
-            (r#"{ "permission": { "shell": { "*": "ask", "cargo *": "allow" } } }"#, shell),
-            (r#"{ "permission": { "mcp:github:*": "ask" } }"#, ("mcp:linear:create_issue", &["binding:1@4"][..])),
-        ];
-        let (host, engine, window) = chat("own-rules");
-        approve_automatically(&host, window, true);
-        let root = host.core.borrow().workspace.service.snapshot().open[0].directory.clone();
-        let config = std::path::Path::new(root.as_str()).join("config.jsonc");
-        let cases = asks.map(|case| (case, false)).into_iter().chain(lets_through.map(|case| (case, true)));
-        for (index, ((written, (action, resources)), passes)) in cases.enumerate() {
-            let ordinary = codepuppy_contracts::storage::Confidentiality::Ordinary;
-            let hardening = &crate::PlatformWriteHardening;
-            codepuppy_storage::write_durable(&config, written.as_bytes(), ordinary, hardening).unwrap();
-            let request = format!("per_{index}");
-            let said = if action.contains(':') { gate(action, "policy") } else { serde_json::Value::Null };
-            ask_with(&host, &engine, &request, (action, resources, said), None);
-            if passes {
-                assert_eq!(answered_and_waiting(&host, &engine), (allowed(&[&request]), Vec::new()), "{written}");
-            } else {
-                assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{written}");
-                host.run_command(window, Command::ApprovalDeny).unwrap();
-                settle(&host);
-            }
-            engine.answers.lock().unwrap().clear();
-        }
-    }
-
-    #[test]
-    fn an_automatic_answer_the_engine_did_not_take_brings_the_card_back() {
-        let (host, engine, window) = chat("auto-refused");
-        approve_automatically(&host, window, true);
-        *engine.refuses.lock().unwrap() = 1;
-        ask_for(&host, &engine, "per_1", ("shell", &["cargo test"]), None);
-        settle(&host);
-        let waiting = vec![String::from("per_1")];
-        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&["per_1"]), waiting), "it is tried once");
-
-        host.run_command(window, Command::ApprovalAllowOnce).unwrap();
-        settle(&host);
-        assert_eq!(answered_and_waiting(&host, &engine), (allowed(&["per_1", "per_1"]), Vec::new()));
-    }
-
-    /// The user turns it off while the answer waits for the lane.
-    #[test]
-    fn an_automatic_answer_that_has_not_been_given_yet_ends_with_the_switch() {
-        let (host, engine, window) = chat("auto-late");
-        ask_for(&host, &engine, "per_1", ("shell", &["cargo test"]), None);
-        let target = host.pending_approvals()[0].presented();
-        host.core.borrow_mut().submit_decision(None, target, ApprovalChoice::UnderAutoApproval).unwrap();
-        settle(&host);
-        assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![String::from("per_1")]));
-        host.run_command(window, Command::ApprovalDeny).unwrap();
-        settle(&host);
-        assert_eq!(answered_and_waiting(&host, &engine), (vec![(String::from("per_1"), false)], Vec::new()));
+        let kept = host.settings_snapshot().ui.map(|ui| ui.value.permissions.auto_approve);
+        assert_eq!(kept, Some(true), "the document stays as it was written");
     }
 }

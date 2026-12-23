@@ -1,11 +1,14 @@
 //! Unit tests of the session domain on deterministic id ports and a scripted engine.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod chats;
 mod dock;
+mod elicitation;
 mod media_prefetch;
 mod prompt;
 mod recovery;
 mod service;
+mod tier;
 mod timeline;
 mod tool_display;
 

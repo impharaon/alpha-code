@@ -1,0 +1,211 @@
+//! Questions of connectors and hooks: what is asked for, what is sent, and how a question ends (P1-05).
+
+use codepuppy_contracts::entities::{ElicitationRequestId, EngineGeneration};
+use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::session::{ElicitationPrompt, ElicitationResolution, ElicitationValue};
+
+use super::{ScriptedEngine, dir, key, session};
+use crate::prompt::PromptOrigin;
+use crate::service::SessionService;
+use crate::{Command, ControlFailure, Elicitation, ElicitationEdit, ElicitationState, ElicitationVerdict};
+use crate::{ElicitationReply, ReconcileOutcome};
+
+/// The form of `packages/ui-mac/src/renderer/features/session-dock/form-fields.test.ts` with the other
+/// kinds of `packages/schema/src/form.ts`.
+const FORM: &str = r#"[
+    { "key": "mode", "type": "string", "required": true,
+      "options": [{ "value": "a", "label": "A" }, { "value": "b", "label": "B" }] },
+    { "key": "path", "type": "string", "required": true, "when": [{ "key": "mode", "op": "eq", "value": "b" }],
+      "minLength": 2, "maxLength": 4 },
+    { "key": "tags", "type": "multiselect", "custom": true, "maxItems": 2,
+      "options": [{ "value": "x", "label": "X" }, { "value": "y", "label": "Y" }] },
+    { "key": "extra", "type": "boolean", "when": [{ "key": "tags", "op": "neq", "value": "x" }] },
+    { "key": "secret", "type": "string", "hidden": true, "required": true, "default": "kept" },
+    { "key": "count", "type": "integer", "minimum": 1, "maximum": 5, "default": 2 },
+    { "key": "page", "type": "external", "url": "https://example.com/authorize" }
+]"#;
+
+const MODE: usize = 0;
+const PATH: usize = 1;
+const TAGS: usize = 2;
+const EXTRA: usize = 3;
+const SECRET: usize = 4;
+const COUNT: usize = 5;
+const PAGE: usize = 6;
+
+fn prompt(id: &str, owner: &str, fields: &str) -> ElicitationPrompt {
+    let form = format!(r#"{{ "id": "{id}", "sessionID": "{owner}", "title": "部署到哪里？", "fields": {fields} }}"#);
+    serde_json::from_str(&form).unwrap()
+}
+
+fn id(value: &str) -> ElicitationRequestId {
+    ElicitationRequestId::new(value).unwrap()
+}
+
+fn ask(sessions: &mut SessionService, form: &str, owner: &str, fields: &str) {
+    let prompt = prompt(form, owner, fields);
+    sessions.apply(Command::ElicitationAsked { generation: EngineGeneration::new(1), prompt }).unwrap();
+}
+
+fn edit(sessions: &mut SessionService, field: usize, edit: ElicitationEdit) {
+    sessions.apply(Command::EditElicitation { id: id("frm_1"), field, edit }).unwrap();
+}
+
+fn typed(text: &str) -> ElicitationEdit {
+    ElicitationEdit::Type(text.to_owned())
+}
+
+fn asked<'a>(sessions: &'a SessionService, form: &str) -> Option<&'a Elicitation> {
+    sessions.snapshot().elicitations.get(&id(form))
+}
+
+/// The answer as the engine reads it; `None` while it cannot be sent.
+fn answer(sessions: &SessionService) -> Option<serde_json::Value> {
+    asked(sessions, "frm_1").unwrap().answer().map(|answer| serde_json::to_value(answer).unwrap())
+}
+
+#[test]
+fn only_what_is_asked_for_is_shown_and_answered_and_a_wrong_answer_is_not_sent() {
+    let mut sessions = SessionService::new();
+    ask(&mut sessions, "frm_1", "ses_1", FORM);
+    let shown = |sessions: &SessionService| -> Vec<usize> {
+        asked(sessions, "frm_1").unwrap().active().iter().map(|(index, _)| *index).collect()
+    };
+    assert_eq!(shown(&sessions), [MODE, TAGS, COUNT, PAGE], "a condition on what has no answer does not hold");
+    assert_eq!(answer(&sessions), None, "the mode is required");
+
+    edit(&mut sessions, MODE, ElicitationEdit::Pick(0));
+    assert_eq!(answer(&sessions), Some(serde_json::json!({ "mode": "a", "count": 2.0, "page": true })));
+    edit(&mut sessions, MODE, ElicitationEdit::Pick(1));
+    assert_eq!(shown(&sessions), [MODE, PATH, TAGS, COUNT, PAGE]);
+    for (path, fits) in
+        [("", false), ("x", false), ("/x", true), ("/目录", true), ("/目录里", true), ("/目录里面", false)]
+    {
+        edit(&mut sessions, PATH, typed(path));
+        assert_eq!(answer(&sessions).is_some(), fits, "{path}");
+    }
+    edit(&mut sessions, PATH, typed("/x"));
+    for (count, fits) in [("0", false), ("6", false), ("2.5", false), ("三", false), ("NaN", false), (" 5 ", true)] {
+        edit(&mut sessions, COUNT, typed(count));
+        assert_eq!(answer(&sessions).is_some(), fits, "{count}");
+    }
+
+    // In the order they are offered, what was typed after them; a selection of its own rules.
+    edit(&mut sessions, TAGS, ElicitationEdit::Pick(1));
+    assert_eq!(shown(&sessions), [MODE, PATH, TAGS, EXTRA, COUNT, PAGE]);
+    edit(&mut sessions, EXTRA, ElicitationEdit::Pick(0));
+    edit(&mut sessions, TAGS, typed("自己的"));
+    assert_eq!(
+        answer(&sessions),
+        Some(serde_json::json!({
+            "mode": "b", "path": "/x", "tags": ["y", "自己的"], "extra": true, "count": 5.0, "page": true
+        }))
+    );
+    edit(&mut sessions, TAGS, ElicitationEdit::Pick(0));
+    assert_eq!(answer(&sessions), None, "two at most");
+    assert_eq!(shown(&sessions), [MODE, PATH, TAGS, COUNT, PAGE]);
+
+    // Nothing is filled in where nothing is asked for.
+    edit(&mut sessions, SECRET, typed("changed"));
+    assert_eq!(asked(&sessions, "frm_1").unwrap().typed("secret"), "kept");
+}
+
+#[test]
+fn a_question_of_a_kind_this_build_does_not_know_can_only_be_cancelled() {
+    let mut sessions = SessionService::new();
+    ask(&mut sessions, "frm_1", "ses_1", r#"[{ "key": "photo", "type": "picture" }]"#);
+    assert!(!asked(&sessions, "frm_1").unwrap().is_supported());
+    assert_eq!(sessions.settle_elicitation(&id("frm_1"), ElicitationVerdict::Submit), None);
+    let reply = sessions.settle_elicitation(&id("frm_1"), ElicitationVerdict::Cancel).unwrap();
+    assert_eq!(reply.resolution, ElicitationResolution::Cancelled { message: None });
+}
+
+#[test]
+fn an_answer_goes_out_once_and_one_the_engine_refuses_can_be_changed() {
+    let fields = r#"[{ "key": "name", "type": "string", "required": true }]"#;
+    let mut sessions = SessionService::new();
+    ask(&mut sessions, "frm_1", "ses_1", fields);
+    let submit = |sessions: &mut SessionService| sessions.settle_elicitation(&id("frm_1"), ElicitationVerdict::Submit);
+    let replied = |sessions: &mut SessionService, reply: &ElicitationReply, result| {
+        sessions.apply(Command::ElicitationReplied { reply: reply.clone(), result }).unwrap();
+        asked(sessions, "frm_1").map(|asked| asked.state)
+    };
+    assert_eq!(submit(&mut sessions), None, "nothing is filled in");
+    for failure in [ControlFailure::Refused, ControlFailure::Unconfirmed, ControlFailure::EngineOffline] {
+        edit(&mut sessions, 0, typed("甲"));
+        let reply = submit(&mut sessions).unwrap();
+        assert_eq!(submit(&mut sessions), None, "it is on its way");
+        edit(&mut sessions, 0, typed("乙"));
+        assert_eq!(asked(&sessions, "frm_1").unwrap().typed("name"), "甲", "what is on its way does not change");
+        assert_eq!(replied(&mut sessions, &reply, Err(failure)), Some(ElicitationState::Refused), "{failure:?}");
+        assert_eq!(asked(&sessions, "frm_1").unwrap().typed("name"), "甲", "and is kept");
+    }
+    // The connection came back and asks again: what was filled in stays.
+    ask(&mut sessions, "frm_1", "ses_1", fields);
+    let reply = submit(&mut sessions).unwrap();
+    let ElicitationResolution::Submitted { answer } = &reply.resolution else { panic!("{reply:?}") };
+    assert_eq!(answer.get("name"), Some(&ElicitationValue::Text(String::from("甲"))));
+    assert_eq!(replied(&mut sessions, &reply, Ok(())), None);
+
+    // Nobody waits any more when a question cannot be taken back, but for one whose fate is unknown.
+    for (failure, left) in [
+        (ControlFailure::Refused, None),
+        (ControlFailure::EngineOffline, None),
+        (ControlFailure::Unconfirmed, Some(ElicitationState::Refused)),
+    ] {
+        ask(&mut sessions, "frm_1", "ses_1", fields);
+        let reply = sessions.settle_elicitation(&id("frm_1"), ElicitationVerdict::Cancel).unwrap();
+        assert_eq!(replied(&mut sessions, &reply, Err(failure)), left, "{failure:?}");
+    }
+}
+
+#[test]
+fn a_question_that_is_over_leaves_nothing_waiting() {
+    let fields = r#"[{ "key": "name", "type": "string" }]"#;
+    let over = |sessions: &mut SessionService, form: &str, resolution| {
+        sessions.apply(Command::ElicitationSettled { id: id(form), resolution }).unwrap();
+    };
+    let shown = |sessions: &SessionService, chat: Option<&str>| {
+        let chat = chat.map(session);
+        let asked = sessions.snapshot().elicitation_in(chat.as_ref());
+        asked.map(|asked| (asked.prompt.id.as_str().to_owned(), asked.state))
+    };
+    let waiting = |form: &str| Some((form.to_owned(), ElicitationState::Waiting));
+    let late = |form: &str| Some((form.to_owned(), ElicitationState::TimedOut));
+
+    let mut sessions = SessionService::new();
+    for chat in ["ses_1", "ses_2"] {
+        sessions.apply(Command::ChatOpened { session: session(chat), directory: dir() }).unwrap();
+    }
+    for (form, owner) in [("frm_1", "ses_1"), ("frm_2", "ses_1"), ("frm_3", "global"), ("frm_4", "ses_of_a_helper")] {
+        ask(&mut sessions, form, owner, fields);
+    }
+    assert_eq!(
+        (shown(&sessions, Some("ses_1")), shown(&sessions, Some("ses_2"))),
+        (waiting("frm_1"), waiting("frm_3"))
+    );
+    // Answered elsewhere, and taken back by who asked.
+    over(&mut sessions, "frm_1", ElicitationResolution::Submitted { answer: Default::default() });
+    over(&mut sessions, "frm_3", ElicitationResolution::Cancelled { message: Some(String::from("closed")) });
+    assert_eq!(shown(&sessions, Some("ses_1")), waiting("frm_2"));
+    assert_eq!(shown(&sessions, None), waiting("frm_4"), "one no chat of this host has is shown wherever the user is");
+    over(&mut sessions, "frm_4", ElicitationResolution::Cancelled { message: None });
+    assert_eq!(shown(&sessions, None), None);
+
+    // One that waited too long says so and takes no answer, until its chat goes on.
+    over(&mut sessions, "frm_2", ElicitationResolution::TimedOut);
+    assert_eq!((shown(&sessions, Some("ses_1")), shown(&sessions, Some("ses_2"))), (late("frm_2"), None));
+    assert_eq!(sessions.settle_elicitation(&id("frm_2"), ElicitationVerdict::Submit), None);
+    let (chat, engine) = (key(1, Some("ses_1")), ScriptedEngine::new([], ReconcileOutcome::Absent));
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("继续") }).unwrap();
+    sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &SequentialIdMint::default()).unwrap();
+    assert_eq!(shown(&sessions, Some("ses_1")), None);
+
+    // An engine that is gone waits for nothing.
+    ask(&mut sessions, "frm_5", "ses_1", fields);
+    for (generation, left) in [(1, 1), (2, 0)] {
+        let generation = EngineGeneration::new(generation);
+        sessions.apply(Command::StreamReconnected { generation }).unwrap();
+        assert_eq!(sessions.snapshot().elicitations.len(), left);
+    }
+}

@@ -25,7 +25,19 @@ fn downgraded_card() -> ToolCardView {
         provenance: ProvenanceView::ThirdParty,
         risk: RiskClassification::Mid,
         status: ToolStatusView::Error,
+        expanded: None,
     }
+}
+
+fn command_card(expanded: Option<bool>) -> TimelineItemView {
+    TimelineItemView::ToolCard(ToolCardView {
+        title: String::from("运行命令"),
+        summary: Some(String::from("bun test --watch")),
+        provenance: ProvenanceView::Builtin,
+        risk: RiskClassification::Mid,
+        status: ToolStatusView::Done,
+        expanded,
+    })
 }
 
 fn timeline() -> Vec<TimelineItemView> {
@@ -42,6 +54,7 @@ fn timeline() -> Vec<TimelineItemView> {
             provenance: ProvenanceView::Builtin,
             risk: RiskClassification::Low,
             status: ToolStatusView::Done,
+            expanded: None,
         }),
         TimelineItemView::ToolCard(downgraded_card()),
         TimelineItemView::AssistantText { text: String::from("会议有三个结论。") },
@@ -133,6 +146,8 @@ fn every_state_validates_and_resolves_in_both_locales() {
         },
         ViewProps { execution: ExecutionView::Stopping, ..busy_with_approval() },
         ViewProps { submission: SubmissionState::Refused, draft: String::from("hi"), ..ViewProps::new(None) },
+        ViewProps { choosing_tier: true, os_sandbox: false, ..ViewProps::new(None) },
+        ViewProps { timeline: vec![command_card(Some(true)), command_card(Some(false))], ..ViewProps::new(None) },
     ];
     for props in states {
         let tree = view(&props);
@@ -479,4 +494,191 @@ fn history_controls_show_only_when_there_is_somewhere_to_go() {
     for locale in Locale::ALL {
         assert_eq!(I18nCatalog::new(locale).missing_keys(&view(&pinned)), Vec::<&str>::new(), "{locale:?}");
     }
+}
+
+#[test]
+fn the_tier_of_the_chat_shows_by_the_composer_and_another_can_be_picked() {
+    let closed = ViewProps::new(None);
+    let mut rt = runtime(&closed, Locale::ZhCn);
+    assert_eq!(element(&rt, TIER_BADGE).label.as_deref(), Some("自动"), "a new chat is automatic");
+    assert!(rt.find(TIERS).is_none());
+    let pressed = press(&mut rt, TIER_BUTTON).unwrap();
+    assert_eq!(intent_action(&closed, pressed), Some(FeatureAction::ToggleTiers));
+
+    let open = ViewProps { choosing_tier: true, tier: Some(PermissionTier::Ask), ..closed.clone() };
+    let Some(Node::Listbox { choices, .. }) = view(&open).find(TIERS).cloned() else { panic!("no tiers") };
+    let selected: Vec<bool> = choices.iter().map(|choice| choice.selected).collect();
+    assert_eq!(selected, [false, true, false, false]);
+    let rt = runtime(&open, Locale::ZhCn);
+    for text in ["只读", "请求审批", "自动", "全部批准（无沙盒）"] {
+        assert!(shown(&rt, text), "{text}");
+    }
+    assert!(shown(&rt, "只看文件，不改文件、不运行命令。"), "each tier says what it does");
+    assert!(shown(&rt, "命令和文件修改直接执行、可能联网，不再询问。"));
+    for (index, tier) in PermissionTier::ALL.into_iter().enumerate() {
+        let pick = UiIntent::Choose { listbox: TIERS, index };
+        assert_eq!(intent_action(&open, pick), Some(FeatureAction::SelectTier(tier)));
+        assert_eq!(intent_action(&closed, pick), None, "nothing to pick from while it is closed");
+    }
+    assert_eq!(intent_action(&open, UiIntent::Choose { listbox: TIERS, index: 4 }), None);
+
+    let unknown = view(&ViewProps { tier: None, choosing_tier: true, ..closed });
+    assert!(unknown.find(TIER_BADGE).is_none(), "a tier nobody knows is not made up");
+    let Some(Node::Listbox { choices, .. }) = unknown.find(TIERS) else { panic!("no tiers") };
+    assert!(choices.iter().all(|choice| !choice.selected && choice.enabled));
+}
+
+#[test]
+fn a_system_without_a_sandbox_is_said_to_have_none_and_every_tier_stays_to_be_picked() {
+    let confined = ViewProps { choosing_tier: true, ..ViewProps::new(None) };
+    assert!(view(&confined).find(NO_OS_SANDBOX).is_none());
+    let open = ViewProps { os_sandbox: false, ..confined };
+    let tree = view(&open);
+    let said = Some(&Node::Notice { key: NO_OS_SANDBOX, message: Message::PermissionNoOsSandbox.key() });
+    assert_eq!(tree.find(NO_OS_SANDBOX), said);
+    let Some(Node::Listbox { choices, .. }) = tree.find(TIERS) else { panic!("no tiers") };
+    assert_eq!(choices.iter().filter(|choice| choice.enabled).count(), 4);
+    assert_eq!(view(&ViewProps { choosing_tier: false, ..open }).find(NO_OS_SANDBOX), said);
+}
+
+#[test]
+fn a_card_that_folds_opens_and_closes_and_the_others_always_say_what_they_did() {
+    let props = ViewProps {
+        timeline: vec![command_card(Some(false)), command_card(Some(true)), command_card(None)],
+        ..ViewProps::new(None)
+    };
+    let tree = view(&props);
+    let details: Vec<bool> = (0..3).map(|row| tree.find(slot(row).detail).is_some()).collect();
+    assert_eq!(details, [false, true, true]);
+    let mut rt = runtime(&props, Locale::ZhCn);
+    assert!(shown(&rt, "运行命令") && shown(&rt, "打开") && shown(&rt, "收起"));
+    for row in 0..2 {
+        let pressed = press(&mut rt, &action_list_key(slot(row).actions, 0, "fold")).unwrap();
+        assert_eq!(intent_action(&props, pressed), Some(FeatureAction::ToggleToolCard(row)));
+    }
+    let pick = UiIntent::Choose { listbox: slot(2).actions, index: 0 };
+    assert_eq!(intent_action(&props, pick), None);
+}
+
+// ── past chats ──────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_new_chat_and_every_past_one_is_a_press_away() {
+    let id = |id: &str| SessionId::new(id).unwrap();
+    let closed = ViewProps::new(Some(id("ses_1")));
+    let mut rt = runtime(&closed, Locale::ZhCn);
+    assert!(shown(&rt, "新建对话") && shown(&rt, "历史对话") && rt.find(CHAT_SEARCH).is_none());
+    let new = press(&mut rt, NEW_CHAT).unwrap();
+    assert_eq!(intent_action(&closed, new), Some(FeatureAction::NewChat));
+    let toggle = press(&mut rt, CHATS_BUTTON).unwrap();
+    assert_eq!(intent_action(&closed, toggle), Some(FeatureAction::ToggleChats));
+
+    let chats = vec![
+        ChatView { session: id("ses_2"), title: String::from("把定价表改成从配置读取") },
+        ChatView { session: id("ses_1"), title: String::from("整理会议纪要") },
+    ];
+    let open = ViewProps { chats: Some(chats), chat_query: String::from("表"), ..closed.clone() };
+    let mut rt = runtime(&open, Locale::ZhCn);
+    assert!(shown(&rt, "把定价表改成从配置读取") && shown(&rt, "整理会议纪要"));
+    let first = press(&mut rt, &action_list_key(CHATS, 0, "open")).unwrap();
+    assert_eq!(intent_action(&open, first), Some(FeatureAction::OpenChat(id("ses_2"))));
+    let pick = |index| UiIntent::Choose { listbox: CHATS, index };
+    assert_eq!(intent_action(&open, pick(1)), Some(FeatureAction::OpenChat(id("ses_1"))));
+    assert_eq!((intent_action(&open, pick(2)), intent_action(&closed, pick(0))), (None, None));
+    let Some(Node::TextInput { value, editable: true, .. }) = view(&open).find(CHAT_SEARCH).cloned() else {
+        panic!("nothing to search with")
+    };
+    assert_eq!(value, "表");
+
+    // In a new chat there is nothing to leave for another new one.
+    let fresh = ViewProps::new(None);
+    assert_eq!(intent_action(&fresh, new), None);
+    assert!(matches!(view(&fresh).find(NEW_CHAT), Some(Node::Button { enabled: false, .. })));
+}
+
+// ── questions of connectors and hooks ───────────────────────────────────────────────────────
+
+fn question() -> ElicitationView {
+    let field = |index, title: &str, required, control| ElicitationFieldView {
+        index,
+        title: title.to_owned(),
+        help: None,
+        required,
+        control,
+    };
+    let options = vec![(String::from("预发"), false), (String::from("正式"), true)];
+    let page = ElicitationControl::Page { url: String::from("https://example.com/authorize") };
+    let mut fields = vec![
+        field(0, "环境", true, ElicitationControl::Options { options, own: Some(String::from("自己的")) }),
+        field(2, "版本号", false, ElicitationControl::Typed { text: String::from("1.2") }),
+        field(3, "通知同事", false, ElicitationControl::Switch { on: true }),
+        field(5, "登录", false, page),
+    ];
+    fields[1].help = Some(String::from("留空用最新版"));
+    ElicitationView {
+        title: String::from("部署到哪里？"),
+        fields,
+        complete: true,
+        status: ElicitationStatus::Open { refused: false },
+    }
+}
+
+#[test]
+fn a_question_is_filled_in_and_answered_while_the_chat_stays_usable() {
+    let props = ViewProps { elicitation: Some(question()), draft: String::from("在打字"), ..busy_with_approval() };
+    let tree = view(&props);
+    tree.validate().unwrap();
+    let mut rt = runtime(&props, Locale::ZhCn);
+    for text in ["部署到哪里？", "环境 *", "预发", "版本号", "留空用最新版", "https://example.com/authorize"]
+    {
+        assert!(shown(&rt, text), "{text}");
+    }
+    for key in [COMPOSER, "conversation/send", "conversation/approval", TIER_BUTTON] {
+        assert!(tree.find(key).is_some(), "{key} goes with the question");
+    }
+    let texts: Vec<_> = [0, 1, 2, 3]
+        .into_iter()
+        .map(|field| match tree.find(elicitation_input(field)) {
+            Some(Node::TextInput { value, editable: true, .. }) => Some(value.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, [Some("自己的"), None, Some("1.2"), None]);
+    assert_eq!(elicitation_field(elicitation_input(2)), Some(2));
+    assert_eq!(elicitation_field(COMPOSER), None);
+
+    let pick = |field, index| intent_action(&props, UiIntent::Choose { listbox: elicitation_options(field), index });
+    assert_eq!(pick(0, 1), Some(FeatureAction::PickElicitation { field: 0, option: 1 }));
+    assert_eq!(pick(3, 0), Some(FeatureAction::PickElicitation { field: 3, option: 0 }));
+    assert_eq!(
+        (pick(0, 2), pick(1, 0), pick(2, 0), pick(5, 0)),
+        (None, None, None, None),
+        "nothing like it is offered"
+    );
+    let submit = press(&mut rt, ELICITATION_SUBMIT).unwrap();
+    let cancel = press(&mut rt, ELICITATION_CANCEL).unwrap();
+    assert_eq!(intent_action(&props, submit), Some(FeatureAction::SubmitElicitation));
+    assert_eq!(intent_action(&props, cancel), Some(FeatureAction::CancelElicitation));
+
+    // What each state leaves to do.
+    let with = |change: fn(&mut ElicitationView)| {
+        let mut asked = question();
+        change(&mut asked);
+        ViewProps { elicitation: Some(asked), ..ViewProps::new(None) }
+    };
+    let can = |props: &ViewProps| (intent_action(props, submit).is_some(), intent_action(props, cancel).is_some());
+    let incomplete = with(|asked| asked.complete = false);
+    // One field more than the card holds: nothing is sent that nobody saw.
+    let too_long = with(|asked| asked.fields[3].index = 24);
+    let refused = with(|asked| asked.status = ElicitationStatus::Open { refused: true });
+    let settling = with(|asked| asked.status = ElicitationStatus::Settling);
+    let late = with(|asked| asked.status = ElicitationStatus::TimedOut);
+    assert_eq!(
+        [&incomplete, &too_long, &refused, &settling, &late].map(can),
+        [(false, true), (false, true), (true, true), (false, false), (false, false)]
+    );
+    assert!(view(&refused).find(ELICITATION_REFUSED).is_some() && view(&settling).find(ELICITATION_REFUSED).is_none());
+    assert!(matches!(view(&settling).find(elicitation_input(2)), Some(Node::TextInput { editable: false, .. })));
+    let rt = runtime(&late, Locale::ZhCn);
+    assert!(shown(&rt, "提问已超时") && rt.find(ELICITATION_SUBMIT).is_none());
 }

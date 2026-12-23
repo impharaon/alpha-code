@@ -6,9 +6,9 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::CommandId;
-use rune::{KeyEvent, KeyPlatform, Keybind};
+use rune::{KeyEvent, KeyPlatform, Keybind, Label, MenuItem, Shortcut, Tx, set_labels};
 
-use crate::i18n::Message;
+use crate::i18n::{I18nCatalog, Locale, Message};
 
 /// A command the native desktop can run from a button, menu or shortcut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -38,11 +38,12 @@ pub enum Command {
     CustomizationRefresh,
     AccountSignOut,
     ModelsCustomAdd,
+    WindowNew,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 25] = [
+    pub const ALL: [Command; 26] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -68,6 +69,7 @@ impl Command {
         Command::CustomizationRefresh,
         Command::AccountSignOut,
         Command::ModelsCustomAdd,
+        Command::WindowNew,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -98,6 +100,7 @@ impl Command {
             Self::CustomizationRefresh => "customization.refresh",
             Self::AccountSignOut => "account.sign-out",
             Self::ModelsCustomAdd => "models.custom.add",
+            Self::WindowNew => "window.new",
         }
     }
 
@@ -131,6 +134,7 @@ impl Command {
             Self::SurfaceCustomization => "mod+3",
             Self::SurfaceAutomations => "mod+4",
             Self::SurfaceWorkspace => "mod+5",
+            Self::WindowNew => "mod+n",
             Self::AccountSignIn
             | Self::SurfaceAccount
             | Self::ConversationStop
@@ -173,6 +177,7 @@ impl Command {
             Self::CustomizationRefresh => Message::CustomizationRefresh,
             Self::AccountSignOut => Message::AccountSignOut,
             Self::ModelsCustomAdd => Message::ModelsCustomAdd,
+            Self::WindowNew => Message::CommandWindowNew,
         }
     }
 }
@@ -320,10 +325,127 @@ impl CommandRegistry {
     }
 }
 
+/// A menu of the native menu bar (E4). Its entries can only be closed [`Command`]s, so the menu does
+/// nothing a button or a shortcut could not. The Edit and Window menus of macOS are Rune's own
+/// (`App::standard_menus`): undo, cut and paste belong to the field that has focus, not to the desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DesktopMenu {
+    /// The menu named after the application. Only macOS has one.
+    Application,
+    File,
+    View,
+}
+
+impl DesktopMenu {
+    pub const ALL: [DesktopMenu; 3] = [Self::Application, Self::File, Self::View];
+
+    /// What the menu offers on `platform`, in order. macOS keeps the settings in the application
+    /// menu, the others list them with the pages.
+    pub const fn commands(self, platform: KeyPlatform) -> &'static [Command] {
+        match (self, platform) {
+            (Self::Application, KeyPlatform::Mac) => &[Command::SurfaceSettings],
+            (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) => &[],
+            (Self::File, _) => &[Command::WindowNew, Command::WorkspaceChoose],
+            (Self::View, KeyPlatform::Mac) => &[
+                Command::SurfaceConversation,
+                Command::SurfaceModels,
+                Command::SurfaceWorkspace,
+                Command::SurfaceCustomization,
+                Command::SurfaceAutomations,
+                Command::SurfaceAccount,
+                Command::ThemeToggle,
+            ],
+            (Self::View, KeyPlatform::Windows | KeyPlatform::Linux) => &[
+                Command::SurfaceConversation,
+                Command::SurfaceModels,
+                Command::SurfaceWorkspace,
+                Command::SurfaceCustomization,
+                Command::SurfaceAutomations,
+                Command::SurfaceAccount,
+                Command::SurfaceSettings,
+                Command::ThemeToggle,
+            ],
+        }
+    }
+
+    /// The name entries are placed under. It is the same in every language; [`name_menus`] says how it
+    /// reads. The application menu has none.
+    const fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Application => None,
+            Self::File => Some("File"),
+            Self::View => Some("View"),
+        }
+    }
+
+    /// Every entry of the menu bar on `platform`, in the language of `catalog` and with the chords
+    /// `registry` has in effect. An entry hands its command to `run`. The window sees a chord before
+    /// the menu does, so one press runs one command, and the menu runs it when no window is there.
+    pub fn items<S: 'static>(
+        registry: &CommandRegistry,
+        platform: KeyPlatform,
+        catalog: &I18nCatalog,
+        run: fn(&mut S, Command, &mut Tx),
+    ) -> Vec<MenuItem<S>> {
+        let mut items = Vec::new();
+        for menu in Self::ALL {
+            let place = |item: MenuItem<S>| match menu.name() {
+                Some(name) => item.menu(name),
+                None => item,
+            };
+            for command in menu.commands(platform) {
+                if *command == Command::ThemeToggle {
+                    items.push(place(MenuItem::separator()));
+                }
+                let entry = MenuItem::with_action(catalog.text(command.label()), move |state, tx| {
+                    run(state, *command, tx);
+                });
+                let entry = place(entry.id(command.id_str()).keys_first());
+                // A menu shows one chord; every chord of the command still runs it in a window.
+                let spec = registry.spec(*command, platform);
+                let chord = spec.split(", ").next().and_then(|chord| Shortcut::parse_on(chord, platform).ok());
+                items.push(match chord {
+                    Some(chord) => entry.key_equivalent(chord),
+                    None => entry,
+                });
+            }
+        }
+        items
+    }
+}
+
+/// How `label` reads in the menus, for what the desktop names itself.
+const fn menu_label(label: Label<'_>) -> Option<Message> {
+    match label {
+        Label::Undo => Some(Message::EditUndo),
+        Label::Redo => Some(Message::EditRedo),
+        Label::Cut => Some(Message::EditCut),
+        Label::Copy => Some(Message::EditCopy),
+        Label::Paste => Some(Message::EditPaste),
+        Label::SelectAll => Some(Message::EditSelectAll),
+        Label::Minimize => Some(Message::WindowMinimize),
+        Label::Close => Some(Message::WindowClose),
+        Label::Menu(name) => match name.as_bytes() {
+            b"File" => Some(Message::MenuFile),
+            b"Edit" => Some(Message::MenuEdit),
+            b"View" => Some(Message::MenuView),
+            b"Window" => Some(Message::MenuWindow),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Names the menus of this process, and the standard entries Rune puts in them, in `locale`.
+pub fn name_menus(locale: Locale) {
+    let catalog = I18nCatalog::new(locale);
+    set_labels(move |label| menu_label(label).map(|message| catalog.text(message).to_owned()));
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use rune::{Key, Mods};
+    use rune::{Key, MenuLocation, Mods};
 
     use super::*;
 
@@ -356,7 +478,7 @@ mod tests {
         for command in Command::ALL {
             assert!(ids.insert(command.id_str()), "{command:?} reuses an id");
         }
-        assert_eq!(ids.len(), 25);
+        assert_eq!(ids.len(), 26);
         for (id, command) in [
             ("mode.extensions", Command::SurfaceCustomization),
             ("account.open", Command::SurfaceAccount),
@@ -471,5 +593,85 @@ mod tests {
         );
         let one = press(Key::Command('1'), Mods::CMD);
         assert_eq!(registry.lookup(&one, KeyPlatform::Mac), Some(Command::SurfaceConversation));
+    }
+
+    /// What the menu ran, in the order it ran it.
+    type Ran = Vec<Command>;
+
+    fn menu(registry: &CommandRegistry, platform: KeyPlatform, locale: Locale) -> Vec<MenuItem<Ran>> {
+        DesktopMenu::items(registry, platform, &I18nCatalog::new(locale), |ran, command, _| ran.push(command))
+    }
+
+    #[test]
+    fn every_menu_entry_runs_the_one_command_it_is_named_after() {
+        for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
+            let items = menu(&CommandRegistry::default(), platform, Locale::ZhCn);
+            let mut offered = Vec::new();
+            for item in items.iter().filter(|item| !item.is_separator()) {
+                let command = Command::from_id_str(item.item_id()).expect("an entry that is no command");
+                assert_eq!(item.title(), I18nCatalog::new(Locale::ZhCn).text(command.label()));
+                let mut ran = Ran::new();
+                assert!(item.invoke(&mut ran, &mut Tx::default()), "{command:?}");
+                assert_eq!(ran, [command], "{platform:?}");
+                offered.push(command);
+            }
+            let unique: std::collections::BTreeSet<Command> = offered.iter().copied().collect();
+            assert_eq!(unique.len(), offered.len(), "{platform:?} offers a command twice");
+            for command in
+                [Command::WindowNew, Command::WorkspaceChoose, Command::SurfaceSettings, Command::ThemeToggle]
+            {
+                assert!(unique.contains(&command), "{command:?} is missing on {platform:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_menu_places_its_entries_and_shows_the_chords_in_effect() {
+        let find = |items: &[MenuItem<Ran>], command: Command| {
+            let item = items.iter().find(|item| item.item_id() == command.id_str()).unwrap();
+            (item.location().clone(), item.key_equivalent_shortcut().cloned(), item.is_keys_first())
+        };
+        let chord = |text: &str, platform| Shortcut::parse_on(text, platform).ok();
+        let named = |name: &str| MenuLocation::Named(name.to_owned());
+
+        let mac = menu(&CommandRegistry::default(), KeyPlatform::Mac, Locale::EnUs);
+        assert_eq!(
+            find(&mac, Command::WindowNew),
+            (named("File"), chord("cmd+n", KeyPlatform::Mac), true),
+            "the window sees the chord first, so it never runs twice"
+        );
+        assert_eq!(
+            find(&mac, Command::SurfaceSettings),
+            (MenuLocation::App, chord("cmd+comma", KeyPlatform::Mac), true)
+        );
+        let windows = menu(&CommandRegistry::default(), KeyPlatform::Windows, Locale::EnUs);
+        assert_eq!(
+            find(&windows, Command::SurfaceSettings),
+            (named("View"), chord("ctrl+comma", KeyPlatform::Windows), true),
+            "there is no application menu to put them in"
+        );
+
+        let keybinds = BTreeMap::from([
+            (String::from("window.new"), String::from("mod+shift+n")),
+            (String::from("theme.toggle"), String::from("none")),
+        ]);
+        let changed = menu(&CommandRegistry::from_overrides(&keybinds), KeyPlatform::Mac, Locale::EnUs);
+        assert_eq!(find(&changed, Command::WindowNew).1, chord("cmd+shift+n", KeyPlatform::Mac));
+        assert_eq!(find(&changed, Command::ThemeToggle).1, None, "an unbound command shows no chord");
+    }
+
+    #[test]
+    fn the_menus_and_their_standard_entries_are_named_in_chinese() {
+        let zh = I18nCatalog::new(Locale::ZhCn);
+        let named = |label| menu_label(label).map(|message| zh.text(message));
+        let menus = ["File", "Edit", "View", "Window"].map(|name| named(Label::Menu(name)));
+        assert_eq!(menus, [Some("文件"), Some("编辑"), Some("视图"), Some("窗口")]);
+        let edit = [Label::Undo, Label::Redo, Label::Cut, Label::Copy, Label::Paste, Label::SelectAll].map(named);
+        assert_eq!(edit, [Some("撤销"), Some("重做"), Some("剪切"), Some("复制"), Some("粘贴"), Some("全选")]);
+        assert_eq!([Label::Minimize, Label::Close].map(named), [Some("最小化"), Some("关闭窗口")]);
+        assert_eq!(named(Label::Menu("Help")), None, "a menu that is not ours keeps its name");
+        for menu in DesktopMenu::ALL {
+            assert!(menu.name().is_none_or(|name| named(Label::Menu(name)).is_some()), "{menu:?} has no name");
+        }
     }
 }

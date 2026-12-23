@@ -26,9 +26,16 @@ pub mod widgets;
 pub mod host {
     pub use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
     pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
+    // Windows, links, later launches and menus of the operating system.
+    pub use rune::{
+        AppHandle, CloseResponse, LaunchArgs, MenuItem, MenuItemAction, MenuLocation, NativeView, StandardEditAction,
+        WindowHandle, WindowSpec, open_window, run_windows, single_instance, url_schemes,
+    };
 }
 
-pub use commands::{Command, CommandRegistry, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow};
+pub use commands::{
+    Command, CommandRegistry, DesktopMenu, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow, name_menus,
+};
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
 pub use render::{
     RenderContext, UiIntent, action_list_key, approval_part_key, choice_text, list_item_key, option_key, render_node,

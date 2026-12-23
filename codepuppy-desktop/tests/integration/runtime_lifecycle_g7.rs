@@ -22,16 +22,19 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, ContentDigest, EngineGeneration, EnginePurpose, InstallScope, MessageId,
-    PackageId, RequestId, ServerOwner, SessionId, WindowId, WorkspaceId,
+    AccountEpoch, ApprovalRequestId, AutomationId, ContentDigest, EngineGeneration, EnginePurpose, InstallScope,
+    MessageId, PackageId, RequestId, ServerOwner, SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
-use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, EpochFence, LeaseOwner, RevisionToken, Sha256Digest, UtcTimestamp,
 };
@@ -56,13 +59,15 @@ use codepuppy_desktop::runtime::{
     RuntimeDiagnostics, RuntimeInvariantReport, SnapshotVersions, StartContext, StartFailure, StopReport, TaskExecutor,
     TaskSubmitError, WaiterId, WaiterPoll, ZeroPerRun,
 };
-use codepuppy_desktop::{CompositionProfile, DesktopHost, Surface};
+use codepuppy_desktop::{CompositionProfile, DesktopHost, HostError, Surface, WindowShell};
 use codepuppy_engine::EngineLiveNotification;
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, TimelineEvent};
 use codepuppy_session::{EngineControl, EngineControlPort, PromptReceipt, PromptReconcilePort, ReconcileOutcome};
 use codepuppy_storage::packages_db::PackageKey;
+use codepuppy_ui::host::{CloseResponse, Env, Key, KeyEvent, LaunchArgs, Mods, Runtime, Tx};
+use codepuppy_ui::{Command, ThemeChoice};
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
 use packages::{content, definition, install, pid};
@@ -1127,6 +1132,186 @@ fn an_engine_of_scheduled_work_is_replaced_between_its_runs() {
     assert!(next.ports().generation > earlier);
     assert_eq!((activator.start_count(), activator.stop_count()), (2, 1));
     assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
+}
+
+// ── a live application: its ticker, its links and its windows ──────────────────────────────
+
+/// RT-01, AC-11: the last window has closed and nothing draws. The ticker keeps the host going, so
+/// what is due starts; shutting down ends its thread. Without it nobody would call the host again.
+#[test]
+fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind_it() {
+    let root = TempRoot::new("g7-ticker", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let host = outside.start(&root);
+    let (window, rt) = open_drawn(&host, Surface::Automations);
+    let task = AutomationTask {
+        id: AutomationId::new("brief").unwrap(),
+        name: String::from("brief"),
+        prompt: String::from("写一份晨报"),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 60 },
+        overlap: OverlapPolicy::Skip,
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor: outside.clock.now_utc(),
+        next_due: None,
+        queued: None,
+    };
+    host.upsert_automation(task).unwrap();
+    host.flush_background();
+    drop(rt);
+    host.close_window(window);
+    assert!(host.open_windows().is_empty());
+    assert!(!host.is_ticking(), "a host on a manual clock moves only when it is told to");
+
+    let (tick, ticks) = mpsc::channel();
+    host.start_background_schedule_ticker(Duration::from_millis(2), move || {
+        tick.send(()).ok();
+    })
+    .unwrap();
+    assert!(host.is_ticking());
+    let starts = || outside.engine.starts_for(EnginePurpose::Automation);
+    ticks.recv_timeout(Duration::from_secs(10)).expect("the ticker never ticked");
+    host.run_due_work();
+    assert_eq!(starts(), 0, "nothing is due yet");
+
+    outside.clock.advance_millis(3_600_000);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while starts() == 0 {
+        assert!(Instant::now() < deadline, "the due slot never started");
+        ticks.recv_timeout(Duration::from_secs(10)).expect("the ticker stopped by itself");
+        host.run_due_work();
+    }
+
+    assert_eq!(host.shutdown(Duration::from_secs(10)).owned_children_remaining, 0);
+    assert!(!host.is_ticking());
+    while ticks.try_recv().is_ok() {}
+    // The sending end lives on that thread and nowhere else.
+    assert_eq!(ticks.try_recv(), Err(TryRecvError::Disconnected), "the thread is only silent, not gone");
+}
+
+/// What the operating system calls in a running application, and the application without a window.
+struct Live {
+    link: fn(&mut WindowShell, &str, &mut Tx),
+    launch: Box<dyn Fn(&mut WindowShell, LaunchArgs, &mut Tx)>,
+    closed: fn(&mut WindowShell, &mut Tx),
+    rt: Runtime<WindowShell>,
+}
+
+impl Live {
+    /// The first window of `host`, as `launch` runs it.
+    fn start(host: &DesktopHost, surface: Surface) -> (WindowId, Live) {
+        let shell = host.open_window(surface);
+        let window = shell.window();
+        let mut app = shell.app("Code Puppy (test)");
+        let link = app.on_open_url.expect("no link reaches the running application");
+        let closed = app.on_close.expect("the host never hears that a window has gone");
+        let launch = app.on_open_args.take().expect("a later launch is lost");
+        let mut rt = app.headless_runtime(VIEWPORT, Env::new(false, 2.0));
+        rt.frame(0.0);
+        (window, Live { link, launch, closed, rt })
+    }
+
+    fn link(&mut self, link: &str) {
+        let arrive = self.link;
+        self.rt.update(|shell, tx| arrive(shell, link, tx));
+    }
+
+    fn launch(&mut self, arguments: &[&str]) {
+        let launch = LaunchArgs::new(arguments.iter().map(Into::into).collect(), None);
+        let arrive = &self.launch;
+        self.rt.update(|shell, tx| arrive(shell, launch, tx));
+    }
+}
+
+/// ADR-017#callback: the browser hands the sign-in back to an application that runs already, and any
+/// other link lands the same way. None waits for the next start, and a refused one changes nothing.
+#[test]
+fn a_link_reaches_the_running_application_and_lands_without_a_restart() {
+    let root = TempRoot::new("g7-links", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let host = outside.start(&root);
+    let (window, mut live) = Live::start(&host, Surface::Models);
+    assert!(host.is_ticking(), "a live application keeps itself going");
+    host.flush_background();
+    live.rt.frame(0.1);
+    assert!(!host.is_stale(window));
+
+    live.link("codepuppy://settings?section=memory");
+    assert_eq!(host.window(window).unwrap().surface, Surface::Settings);
+    assert_eq!(host.settings_section(window), Some(feature_settings::SettingsSectionTab::Memory));
+    assert!(host.is_stale(window), "the window draws what the link opened");
+
+    host.account_action(window, feature_account::FeatureAction::SignIn(feature_account::AccountEditionChoice::Intl))
+        .unwrap();
+    poll_until(&host, "the authorize page", |_| !outside.browser.opened().is_empty());
+    outside.http.answer(200, &token_response("acct_hot"));
+    let callback = callback_link(&outside, "code-1");
+    live.link(&callback);
+    poll_until(&host, "the sign-in", |host| published_account(host).as_deref() == Some("acct_hot"));
+    assert_eq!(host.job_error(window), None);
+
+    // A callback nobody waits for: the window says so and the account stays.
+    live.link(&callback);
+    host.flush_background();
+    assert!(host.job_error(window).is_some(), "the refusal is not swallowed");
+    assert_eq!(account_of(&host).as_deref(), Some("acct_hot"));
+
+    // Started again with a link, as Windows and Linux hand one over.
+    live.launch(&["codepuppy://settings?section=account"]);
+    assert_eq!(host.open_windows().len(), 1, "a link opens no second window");
+    host.shutdown(Duration::from_secs(10));
+    assert!(!host.is_ticking());
+}
+
+/// AC-02, E4: a window more is one command, runs on the same host and lives and closes by itself.
+#[test]
+fn another_window_shares_the_host_and_either_may_close() {
+    let root = TempRoot::new("g7-windows", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let host = outside.start(&root);
+    let (first, mut live) = Live::start(&host, Surface::Conversation);
+    host.run_command(first, Command::ThemeToggle).unwrap();
+    live.rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD });
+    live.rt.frame(0.1);
+    let others = |host: &DesktopHost| {
+        host.open_windows().into_iter().filter(|shell| shell.window() != first).collect::<Vec<WindowShell>>()
+    };
+    assert_eq!(others(&host).len(), 1, "one press opens one window");
+    let shell = others(&host).remove(0);
+    let second = shell.window();
+    assert_ne!(host.window(first).unwrap().theme, ThemeChoice::System);
+    assert_eq!(host.window(second).unwrap().theme, host.window(first).unwrap().theme);
+    let mut rt = shell.headless(VIEWPORT, Env::new(false, 2.0));
+    rt.frame(0.0);
+    host.flush_background();
+    assert_eq!(host.chat(first).unwrap().workspace, host.chat(second).unwrap().workspace);
+    host.conversation_action(second, feature_conversation::FeatureAction::EditDraft(String::from("另一个窗口")))
+        .unwrap();
+    assert_eq!((host.draft(first).as_str(), host.draft(second).as_str()), ("", "另一个窗口"));
+
+    // Started again for another folder, the application opens it in a window of its own.
+    let folder = TempRoot::new("g7-windows-folder", BuildChannel::Dev);
+    std::fs::create_dir_all(&folder.path).unwrap();
+    let path = std::fs::canonicalize(&folder.path).unwrap();
+    live.launch(&["--workspace", path.to_str().unwrap()]);
+    let third = others(&host).last().unwrap().window();
+    assert_ne!(third, second);
+    let mut other = host.open_windows().pop().unwrap().headless(VIEWPORT, Env::new(false, 2.0));
+    other.frame(0.0);
+    host.flush_background();
+    assert_eq!(host.chat(third).unwrap().directory.as_str(), path.to_str().unwrap());
+    assert_ne!(host.chat(third).unwrap().workspace, host.chat(first).unwrap().workspace);
+
+    // The user closes the only window that could be shown: macOS keeps it for the Dock.
+    let kept = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
+    assert_eq!(live.rt.request_close() == CloseResponse::Defer, kept);
+    assert_eq!(host.window(first).is_some(), kept);
+    let closed = live.closed;
+    live.rt.update(|shell, tx| closed(shell, tx));
+    assert_eq!(host.window(first), None, "the host forgets a window that has gone");
+    assert_eq!(host.run_command(first, Command::WindowNew), Err(HostError::UnknownWindow));
+    assert_eq!(host.draft(second), "另一个窗口", "closing one takes nothing from another");
+    assert_eq!(host.shutdown(Duration::from_secs(10)).owned_children_remaining, 0);
 }
 
 #[test]

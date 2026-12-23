@@ -3,6 +3,7 @@
 //! workspace comes only from an explicit choice: `--workspace <absolute dir>`, a `codepuppy://chat`
 //! link or a later choice in a window.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_ui::Locale;
-use codepuppy_ui::host::Env;
+use codepuppy_ui::host::{Env, single_instance, url_schemes};
 use feature_settings::SettingsSectionTab;
 
 use crate::application::DesktopHost;
@@ -57,6 +58,14 @@ const ENGINE_SMOKE_DRAIN_MS: u32 = 10_000;
 
 /// The scheme of the links the operating system hands the desktop.
 const DEEP_LINK_SCHEME: &str = "codepuppy:";
+
+/// The identifier of the application of this channel, as its package carries it
+/// (`scripts/native-package/candidate.ts`).
+const APPLICATION_ID: &str = match BUILD_CHANNEL {
+    BuildChannel::Dev => "com.tide.codepuppy.native.dev",
+    BuildChannel::Beta => "com.tide.codepuppy.native.beta",
+    BuildChannel::Prod => "com.tide.codepuppy.native",
+};
 
 /// How the process runs its window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +199,45 @@ pub fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<La
     Ok(options)
 }
 
+/// What a later launch of this application asks of the process that runs already.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LaterLaunch {
+    pub(crate) workspace: Option<CanonicalDirectory>,
+    pub(crate) links: Vec<String>,
+}
+
+/// Reads the arguments a later launch hands over. That process has checked them before it did, so what
+/// cannot be read here asks for nothing and the running application only comes forward.
+pub(crate) fn later_launch(arguments: Vec<OsString>) -> LaterLaunch {
+    let arguments = arguments.into_iter().filter_map(|argument| argument.into_string().ok());
+    let Ok(options) = parse_arguments(arguments) else { return LaterLaunch::default() };
+    let workspace = options.workspace.and_then(|path| chosen_folder(&path).ok());
+    LaterLaunch { workspace, links: options.deep_links }
+}
+
+/// The folder a `--workspace` argument names.
+fn chosen_folder(path: &Path) -> Result<CanonicalDirectory, IdError> {
+    CanonicalDirectory::new(path.to_string_lossy().into_owned())
+}
+
+/// Makes this process the only one of its data root, and says whether it is. When another one runs
+/// already, this launch's links and folder are with it by now. macOS does the same for a package by
+/// itself. Copies on data roots of their own run side by side.
+fn claim_data_root(options: &LaunchOptions) -> Result<bool, LaunchError> {
+    // Every argument is read here, the ones of a later launch by `later_launch`. The window toolkit
+    // would hand on the links among them a second time, so it is told that none is one. Links the
+    // system opens in a running application do not come as arguments and are not affected.
+    url_schemes(std::iter::empty::<&str>());
+    let root = channel_layout(options.data_root.as_deref())?.root;
+    Ok(single_instance(&instance_id(root.as_path())))
+}
+
+/// The name under which the process of `data_root` is found. It names a socket, whose path is short.
+fn instance_id(data_root: &Path) -> String {
+    let digest = codepuppy_platform::crypto::sha256(data_root.as_os_str().as_encoded_bytes()).to_hex();
+    format!("{APPLICATION_ID}.{}", digest.get(..12).unwrap_or_default())
+}
+
 /// Resolves the data root of this build and composes the adapters. Nothing is written.
 pub fn run() -> Result<Composition, CompositionError> {
     run_at(None)
@@ -232,7 +280,7 @@ pub fn production_host(data_root: Option<&Path>, workspace: Option<&Path>) -> Re
 /// data root is never used as a project) and the signed-out facts of the first epoch until the
 /// account domain restores or publishes real ones.
 pub fn launch_config(workspace: Option<&Path>) -> Result<HostConfig, LaunchError> {
-    let workspace = workspace.map(|path| CanonicalDirectory::new(path.to_string_lossy().into_owned())).transpose()?;
+    let workspace = workspace.map(chosen_folder).transpose()?;
     let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
     Ok(HostConfig { workspace, account, catalog: CatalogFacts::default(), locale: Locale::ZhCn })
 }
@@ -354,6 +402,9 @@ pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchErro
 pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
     match options.mode {
         LaunchMode::Window => {
+            if !claim_data_root(options)? {
+                return Ok(());
+            }
             let host = production_host(options.data_root.as_deref(), options.workspace.as_deref())?;
             // A refused link changes nothing; the window still opens.
             hand_over_links(&host, &options.deep_links);
@@ -424,6 +475,29 @@ mod tests {
         let project = std::env::temp_dir().join("cp-launch-project");
         let chosen = launch_config(Some(&project)).unwrap().workspace.unwrap();
         assert_eq!(chosen.as_str(), project.to_string_lossy());
+    }
+
+    #[test]
+    fn a_later_launch_asks_for_its_folder_and_links_and_an_unreadable_one_for_nothing() {
+        let folder = std::env::temp_dir().join("cp-later-folder");
+        let text = folder.to_string_lossy().into_owned();
+        let asked = |arguments: &[&str]| later_launch(arguments.iter().map(Into::into).collect());
+        let links = vec![String::from("codepuppy://chat?prompt=hi")];
+        assert_eq!(
+            asked(&["--workspace", &text, &links[0]]),
+            LaterLaunch { workspace: Some(chosen_folder(&folder).unwrap()), links: links.clone() }
+        );
+        assert_eq!(asked(&[&links[0]]), LaterLaunch { workspace: None, links });
+        assert_eq!(asked(&[]), LaterLaunch::default());
+        assert_eq!(asked(&["--surprise"]), LaterLaunch::default());
+    }
+
+    #[test]
+    fn copies_on_data_roots_of_their_own_are_applications_of_their_own() {
+        let (one, other) = (instance_id(Path::new("/data/one")), instance_id(Path::new("/data/other")));
+        assert_eq!(one, instance_id(Path::new("/data/one")), "a later launch finds the one that runs");
+        assert_ne!(one, other);
+        assert!(one.starts_with(APPLICATION_ID) && one.len() < 48, "{one} names a socket");
     }
 
     #[test]

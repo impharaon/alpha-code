@@ -443,6 +443,8 @@ impl DesktopHost {
         let deadline = Instant::now() + within;
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
+        // Nothing due starts any more.
+        core.ticker = None;
         core.server.starting.clear();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.
         let left = deadline.saturating_duration_since(Instant::now());

@@ -6,6 +6,8 @@ kind: tech-design
 status: approved
 spec: SPEC-project-engine-config-takeover
 spec_version: 1
+coverage:
+  - {spec_version: 1, clauses: [BR-02], unaffected: "只把引用补成跨仓全名，要求未变"}
 review:
   rounds: 2           # R1:Codex(GPT-6)会话 01a1d3fe 审 1b6be7ffd3,BLOCK,5 条全部采纳;R2:会话 01a1d41b 审 787257e259,FIX-THEN-MERGE,3 条按编排器裁决处理(§10)。R2 是最后一轮
   reviewed_sha: "787257e259"

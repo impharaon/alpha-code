@@ -409,31 +409,90 @@ const MAX_GENERATION = 0xffffffff
 /** Kinds are printable ASCII, as `ControlEnvelopeHeader::parse` reads them. */
 const KIND = /^[!-~]{1,128}$/
 
+const HEADER = ["v", "generation", "requestId", "kind"]
+/** How `serde_json` reads an unsigned integer: `1.0`, `1e0` and `-0` are numbers of another kind. */
+const UNSIGNED = /^(?:0|[1-9][0-9]*)$/
+/** Refuses what is not UTF-8 instead of mending it, and leaves a byte order mark for the parser to refuse. */
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+
+/** Where the string that opens at `at` ends, its closing quote included. */
+function stringEnd(text, at) {
+  for (let next = at + 1; next < text.length; next += 1) {
+    if (text[next] === "\\") next += 1
+    else if (text[next] === '"') return next + 1
+  }
+  return text.length
+}
+
+function memberName(literal) {
+  try {
+    return JSON.parse(literal)
+  } catch {
+    // Neither does the whole message parse then.
+    return undefined
+  }
+}
+
 /**
- * Takes an envelope apart, or says what is wrong with its header. The values are not quoted: a
- * message this side cannot read may hold credentials anywhere.
+ * Every value the object in `text` gives each header member, as it is written there. `JSON.parse` keeps the last
+ * of two members of one name and reads `1.0` as 1, so both are looked for before it. Text that is not JSON gives
+ * something or nothing here; it is the parser's to refuse.
  */
-function openEnvelope(message) {
+function headerLexemes(text) {
+  const written = Object.fromEntries(HEADER.map((name) => [name, []]))
+  let [depth, literal, member, from] = [0, "", undefined, 0]
+  for (let at = 0; at < text.length; at += 1) {
+    const char = text[at]
+    if (char === '"') {
+      const end = stringEnd(text, at)
+      if (depth === 1) literal = text.slice(at, end)
+      at = end - 1
+    } else if (char === "{" || char === "[") {
+      depth += 1
+    } else if (char === ":" && depth === 1) {
+      ;[member, from] = [memberName(literal), at + 1]
+    } else if (char === "," || char === "}" || char === "]") {
+      if (depth === 1 && HEADER.includes(member)) written[member].push(text.slice(from, at).trim())
+      if (depth === 1) member = undefined
+      if (char !== ",") depth -= 1
+    }
+  }
+  return written
+}
+
+/**
+ * Takes an envelope apart, or says what is wrong with its header, which `written` has as it came. The values are
+ * not quoted: a message this side cannot read may hold credentials anywhere.
+ */
+function openEnvelope(message, written) {
   if (message === null || typeof message !== "object" || Array.isArray(message)) return { fault: "a control message that is not an object" }
   const { v, generation: sent, requestId, kind, ...body } = message
-  if (v !== ENVELOPE_VERSION) return { fault: `a control message that is not of envelope version ${ENVELOPE_VERSION}` }
-  if (!Number.isSafeInteger(sent) || sent < 1 || sent > MAX_GENERATION) return { fault: "a control message without a valid generation" }
+  const unsigned = (name) => written[name].length === 1 && UNSIGNED.test(written[name][0])
+  if (!unsigned("v") || v !== ENVELOPE_VERSION) return { fault: `a control message that is not of envelope version ${ENVELOPE_VERSION}` }
+  if (!unsigned("generation") || sent < 1 || sent > MAX_GENERATION) return { fault: "a control message without a valid generation" }
   // Known from here on, so that even the refusal of the first message says whose it is.
   generation ??= sent
-  if (!Number.isSafeInteger(requestId) || requestId < 0) return { fault: "a control message without a valid requestId" }
-  if (typeof kind !== "string" || !KIND.test(kind)) return { fault: "a control message without a valid kind" }
+  if (!unsigned("requestId") || !Number.isSafeInteger(requestId)) return { fault: "a control message without a valid requestId" }
+  if (written.kind.length !== 1 || typeof kind !== "string" || !KIND.test(kind)) return { fault: "a control message without a valid kind" }
   return { sent, requestId, kind, body }
 }
 
 function receiveControl(payload) {
+  let text
+  try {
+    text = utf8.decode(payload)
+  } catch {
+    return broken("a control message that is not valid UTF-8")
+  }
+  const written = headerLexemes(text)
   let message
   try {
-    message = JSON.parse(payload.toString("utf8"))
+    message = JSON.parse(text)
   } catch {
     // The parser's own message quotes the payload, which may hold credentials.
     return broken("a control message that is not JSON")
   }
-  const { fault, sent, requestId, kind, body } = openEnvelope(message)
+  const { fault, sent, requestId, kind, body } = openEnvelope(message, written)
   if (fault) return broken(fault)
   // A process serves one generation.
   if (sent !== generation) return

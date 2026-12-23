@@ -16,17 +16,18 @@
     "node": "v22.22.3"
   },
   "corpus": {
-    "definitions.json": "fb421108e7f2a9a670f9403a9fdf916a3a5f6bcb210a1aa3567c58ae16f72d00",
+    "definitions.json": "a1530fd78732611f971a7eef1d7d79b712a2d313403d53960292ff075c6cad53",
     "conversions.json": "9ea2ec2c59fd9373e273c18ce409282da725461be2c12c2c206a9ef0c6fc9b07",
     "record-conversions.ts": "7090a0dd137fa39a78e088e0f9f13559a5772e3bd8f618b458d2de8548428a2f"
   },
   "counts": {
-    "definitions": 86,
-    "acceptedByKernel": 22,
-    "refusedByKernel": 64,
-    "catalogs": 7,
+    "definitions": 89,
+    "acceptedByKernel": 23,
+    "refusedByKernel": 66,
+    "catalogs": 12,
     "conversions": 8,
-    "staging": 2
+    "staging": 2,
+    "callbackAddresses": 51
   },
   "kernelRevision": {
     "kernel": 9,
@@ -34,7 +35,7 @@
   },
   "before": {
     "revision": "6901d04a065630197b3fbd5612fdaffb2a9570f6",
-    "method": "one-time probe over the same 86 definitions; compares admission, reading and canonical bytes",
+    "method": "one-time probe over the first 86 definitions; compares admission, reading and canonical bytes",
     "casesThatDiffer": 64,
     "malformedDefinitionsAdmitted": [
       "an unknown field of a file",
@@ -97,6 +98,12 @@
         "why": "the value would be committed and published as plain configuration"
       },
       {
+        "case": "a sign-in callback at a name with a letter that Unicode maps away",
+        "kernel": "refuses",
+        "desktop": "admits",
+        "why": "telling such a letter needs the UTS #46 mapping tables this crate does not carry"
+      },
+      {
         "case": "localized text in decomposed form",
         "kernel": "refuses",
         "desktop": "admits",
@@ -129,7 +136,8 @@
         "an engine plugin file that is not in the package"
       ]
     },
-    "siblingsLost": 0
+    "siblingsLost": 0,
+    "scope": "the first 22 accepted definitions and the 6 malformed ones the desktop used to admit; not the definitions added later, and no catalog, conversion or staged file: it relies on the ledger checked at install"
   },
   "versionOrder": {
     "versions": 21,
@@ -215,5 +223,49 @@
       }
     },
     "note": "the 15 core files also ran once in one shared process, where 16 tests failed; every file passes alone and none of them changed here"
+  },
+  "consumers": {
+    "@codepuppy/kernel": "the whole corpus",
+    "codepuppy-extensions": "the whole corpus, by a decoder of its own: cross-verified, not compiled from one source and not a Wasm artifact",
+    "ext runtime snapshot reader": "see engineReader.scope"
+  },
+  "callbackAddressProbe": {
+    "kept": false,
+    "method": "generated addresses read by the desktop's rule and by new URL of Bun 1.4.4 and Node 22.22.3",
+    "addresses": 146531,
+    "differOnPlainAscii": 0,
+    "bunAndNodeDisagree": 4705,
+    "desktopAcceptsWhatBothRefuse": 393,
+    "desktopRefusedWhatBothAccept": {
+      "count": 2,
+      "cause": "Cherokee capitals",
+      "fixed": true,
+      "heldBy": "corpus address http://xn--58d:80/cb",
+      "probeRerun": false
+    }
+  },
+  "recheck": {
+    "codepuppyRevision": "739420883c8921e2dda2eddcd0fd6e4eeba16587",
+    "ranOn": "2026-12-22",
+    "why": "three definitions, five catalogs and the callback addresses were added after the independent review; every refused catalog is now compared by its exact reason",
+    "tests": [
+      {
+        "command": "bun test src/decoder.test.ts src/plugin-conversion.test.ts src/plugin-package.fast.test.ts src/plugin-catalog.fast.test.ts",
+        "cwd": "packages/codepuppy-kernel",
+        "passed": 78,
+        "failed": 0
+      },
+      {
+        "command": "cargo test --locked --offline -p codepuppy-extensions",
+        "passed": 101,
+        "failed": 0
+      },
+      {
+        "command": "bun test src/main/ext-session-grants.test.ts src/shared/extension-runtime-snapshot-read.test.ts",
+        "cwd": "packages/ui-mac",
+        "passed": 36,
+        "failed": 0
+      }
+    ]
   }
 }

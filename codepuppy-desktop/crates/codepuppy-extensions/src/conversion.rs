@@ -17,10 +17,6 @@ use crate::admission::InstallRefusal;
 use crate::definition::PackageDefinition;
 use crate::package_validator::ArchiveNode;
 
-/// Places of this app a package text can name; only this app's own packages may
-/// (`packages/codepuppy-kernel/src/package-path-bindings.ts`).
-const PRIVILEGED_BINDINGS: [&str; 4] = ["bundledNode", "bundledOfficePython", "appResources", "firstPartyCacheRoot"];
-
 /// What a converter hands over: the package definition and the content of every file it lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConvertedPlugin {
@@ -98,23 +94,7 @@ fn check_standing(definition: &Value) -> Result<(), ConversionRefusal> {
     if definition.pointer("/ownership/curated").and_then(Value::as_bool) != Some(false) {
         return Err(claims("curated"));
     }
-    if definition.get("entries").is_some_and(names_privileged_place) {
-        return Err(claims("entries"));
-    }
     Ok(())
-}
-
-/// Whether a text below `value` names one of [`PRIVILEGED_BINDINGS`]. The `value` of a language
-/// server's settings is the author's own JSON, not a text.
-fn names_privileged_place(value: &Value) -> bool {
-    match value {
-        Value::Object(fields) => {
-            fields.get("binding").and_then(Value::as_str).is_some_and(|place| PRIVILEGED_BINDINGS.contains(&place))
-                || fields.iter().any(|(field, value)| field != "value" && names_privileged_place(value))
-        }
-        Value::Array(items) => items.iter().any(names_privileged_place),
-        _ => false,
-    }
 }
 
 impl ConvertedPlugin {

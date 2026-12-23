@@ -12,9 +12,10 @@ use crate::admission::{
 };
 use crate::catalog::PluginCatalog;
 use crate::catalog_trust::version_less;
+use crate::decoder::KernelErrorCode;
 use crate::encoding::decode_base64;
 use crate::host_code::{HostCodeRefusal, prepare_runtime, source_key};
-use crate::package_validator::package_content_digest;
+use crate::package_validator::{AdmissionDiagnosticCode, package_content_digest};
 
 fn goldens() -> Value {
     serde_json::from_str(include_str!("../../testdata/converted-plugins.json")).unwrap()
@@ -171,18 +172,31 @@ fn an_import_brings_exactly_its_files_and_only_its_own_standing() {
         ("/ownership/supportTier", json!("first-party"), "supportTier"),
         ("/ownership/curated", json!(true), "curated"),
         ("/source/kind", json!("listing"), "source"),
-        ("/entries/0/instruction", json!([{ "binding": "appResources" }]), "entries"),
     ] {
         let refusal = refused(&|plugin| *plugin.definition.pointer_mut(pointer).unwrap() = claim.clone());
         assert_eq!(refusal, ConversionRefusal::ClaimsStanding(field), "{pointer}");
     }
-    assert_eq!(
-        refused(&|plugin| drop(plugin.definition["source"].as_object_mut().unwrap().remove("locator"))),
-        ConversionRefusal::SourceMissing("locator")
+    // What no third-party package may say is already the grammar's to refuse.
+    let broken = |change: &dyn Fn(&mut Value), code: KernelErrorCode, pointer: &str| {
+        let refusal = refused(&|plugin| change(&mut plugin.definition));
+        let ConversionRefusal::Definition(InstallRefusal::Rejected(rejection)) = refusal else { panic!("{refusal:?}") };
+        let found: Vec<_> = rejection.diagnostics.iter().map(|item| (&item.code, item.pointer.as_str())).collect();
+        assert_eq!(found, [(&AdmissionDiagnosticCode::Definition(code), pointer)]);
+    };
+    broken(
+        &|definition| definition["entries"][0]["instruction"] = json!([{ "binding": "appResources" }]),
+        KernelErrorCode::Schema,
+        "/entries/0/instruction/0/binding",
     );
-    assert_eq!(
-        refused(&|plugin| plugin.definition["schema"] = json!("codepuppy.plugin-package.v3")),
-        ConversionRefusal::Definition(InstallRefusal::Unreadable("schema"))
+    broken(
+        &|definition| drop(definition["source"].as_object_mut().unwrap().remove("locator")),
+        KernelErrorCode::Schema,
+        "/source",
+    );
+    broken(
+        &|definition| definition["schema"] = json!("codepuppy.plugin-package.v3"),
+        KernelErrorCode::Schema,
+        "/schema",
     );
 }
 
@@ -253,4 +267,78 @@ fn every_published_catalog_package_but_the_cloud_ones_is_admitted() {
         .map(|package| package.definition.id.as_str().to_owned())
         .collect();
     assert_eq!(refused, ["package:cloud-tasks"]);
+}
+
+fn shared_conversion(case: &Value) -> ConvertedPlugin {
+    let bytes = |value: &Value| decode_base64(value.as_str().unwrap()).unwrap();
+    ConvertedPlugin {
+        definition: serde_json::from_slice(&bytes(&case["recorded"]["definition"])).unwrap(),
+        files: case["recorded"]["files"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(path, content)| (path.clone(), bytes(content)))
+            .collect(),
+    }
+}
+
+/// T08: the conversions `packages/codepuppy-kernel/src/plugin-conversion.test.ts` holds the one
+/// converter to. This side reads the same bytes, notices, invocation policy and settings from them.
+#[test]
+fn shared_corpus_conversions_keep_their_bytes_notices_policy_and_secrets() {
+    let corpus = crate::corpus::conversions();
+    for case in corpus["cases"].as_array().unwrap() {
+        let (name, recorded, expect) = (case["name"].as_str().unwrap(), &case["recorded"], &case["expect"]);
+        let plugin = shared_conversion(case);
+        let accepted = plugin.clone().accept().unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
+        let text = decode_base64(recorded["definition"].as_str().unwrap()).unwrap();
+        assert_eq!(accepted.definition.json.as_bytes(), text, "{name}: canonical JSON");
+        assert_eq!(json!(accepted.definition.digest.to_hex()), recorded["definitionSha256"], "{name}");
+        let tree = format!("sha256:{}", package_content_digest(&accepted.definition.tree).digest().to_hex());
+        assert_eq!(json!(tree), recorded["treeDigest"], "{name}: tree");
+        let notices: Vec<Value> = accepted.notices.iter().map(|notice| json!([notice.path, notice.code])).collect();
+        assert_eq!(json!(notices), expect["diagnostics"], "{name}: diagnostics");
+
+        // What the runtime snapshot publishes is the committed definition, policy included.
+        let committed: Value = serde_json::from_str(&accepted.definition.json).unwrap();
+        let policy: serde_json::Map<String, Value> = committed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| {
+                let allowed = entry.pointer("/invocation/implicitInvocation")?;
+                Some((entry["id"].as_str()?.to_owned(), allowed.clone()))
+            })
+            .collect();
+        assert_eq!(Value::Object(policy), expect["implicitInvocation"], "{name}: invocation policy");
+        // A value the source carried is known by its label only (ADR-024#inheritance).
+        for (label, value) in expect["secrets"].as_object().unwrap() {
+            assert!(committed["secrets"].as_array().unwrap().iter().any(|need| need["label"] == *label), "{name}");
+            let value = value.as_str().unwrap().as_bytes();
+            let carries = |content: &[u8]| content.windows(value.len()).any(|part| part == value);
+            assert!(!carries(&text) && !accepted.files.values().any(|content| carries(content)), "{name}: {label}");
+        }
+        assert_eq!(install(&plugin.definition, None, InstallScope::Global), Ok(()), "{name}: install");
+    }
+}
+
+/// Files that changed between conversion and staging install nothing.
+#[test]
+fn shared_corpus_staging_that_differs_from_the_definition_is_refused() {
+    let corpus = crate::corpus::conversions();
+    for staging in corpus["staging"].as_array().unwrap() {
+        let case = corpus["cases"].as_array().unwrap().iter().find(|case| case["name"] == staging["of"]).unwrap();
+        let mut plugin = shared_conversion(case);
+        let path = staging["path"].as_str().unwrap().to_owned();
+        assert!(plugin.files.remove(&path).is_some());
+        if let Some(content) = staging["content"].as_str() {
+            plugin.files.insert(path.clone(), content.as_bytes().to_vec());
+        }
+        let expected = match staging["native"].as_str().unwrap() {
+            "FileMismatch" => ConversionRefusal::FileMismatch(path),
+            "MissingFile" => ConversionRefusal::MissingFile(path),
+            other => panic!("{other}"),
+        };
+        assert_eq!(plugin.accept(), Err(expected), "{}", staging["name"]);
+    }
 }

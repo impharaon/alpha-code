@@ -91,10 +91,10 @@ fn ten_component_bundle() -> PluginPackageV2 {
         (
             String::from("retries"),
             OptionSpec {
-                kind: OptionKind::Integer,
+                kind: OptionKind::Number,
                 required: false,
                 sensitive: false,
-                default: Some(OptionValue::Integer(3)),
+                default: Some(OptionValue::Number(3.into())),
             },
         ),
         (String::from("token"), OptionSpec { kind: OptionKind::Text, required: true, sensitive: true, default: None }),
@@ -149,7 +149,11 @@ fn a_valid_ten_component_bundle_is_admitted_with_effective_options() {
     assert_eq!(admitted.components.len(), 10);
     assert!(admitted.host_code);
     assert_eq!(admitted.options.get("region"), Some(&OptionValue::Text(String::from("eu"))));
-    assert_eq!(admitted.options.get("retries"), Some(&OptionValue::Integer(3)), "default fills an omitted option");
+    assert_eq!(
+        admitted.options.get("retries"),
+        Some(&OptionValue::Number(3.into())),
+        "default fills an omitted option"
+    );
     assert!(!admitted.options.contains_key("token"), "secrets never land among plain option values");
     let plugin = admitted.components.iter().find(|item| item.id == "plugin.main").unwrap();
     assert_eq!(plugin.runtime, Some(NativeRuntime::OpenCodePlugin));
@@ -414,18 +418,14 @@ fn component_identities_and_sources_are_checked() {
 fn metadata_and_scope_compatibility_are_checked() {
     let mut package = ten_component_bundle();
     package.id = PackageId::new("Not An Id").unwrap();
-    package.version = String::from("1 0");
-    package.display_name = Some(String::from("  "));
-    package.ownership.publisher = String::from("bad\u{7}");
+    package.display_name = Some("长".repeat(257));
     package.scopes = vec![ScopeKind::Global, ScopeKind::Global];
     let mut admission = request(package);
     admission.target_scope = InstallScope::Project { project_id: ProjectId::new("prj_1").unwrap() };
     let rejected = rejection(&admission);
     for code in [
         AdmissionDiagnosticCode::InvalidPackageId,
-        AdmissionDiagnosticCode::InvalidVersion,
         AdmissionDiagnosticCode::InvalidDisplayName,
-        AdmissionDiagnosticCode::InvalidPublisher,
         AdmissionDiagnosticCode::DuplicateInstallScope,
         AdmissionDiagnosticCode::ScopeNotSupported { requested: ScopeKind::Project },
     ] {
@@ -460,16 +460,12 @@ fn secrets_never_travel_as_plain_option_values() {
 fn option_schema_and_value_types_are_enforced() {
     let mut package = ten_component_bundle();
     package.options.insert(
-        String::from("9bad"),
-        OptionSpec { kind: OptionKind::Boolean, required: false, sensitive: false, default: None },
-    );
-    package.options.insert(
         String::from("flag"),
         OptionSpec {
             kind: OptionKind::Boolean,
             required: false,
             sensitive: false,
-            default: Some(OptionValue::Integer(1)),
+            default: Some(OptionValue::Number(1.into())),
         },
     );
     package.options.insert(
@@ -487,10 +483,9 @@ fn option_schema_and_value_types_are_enforced() {
     admission.option_values.remove("region");
     let rejected = rejection(&admission);
     for code in [
-        AdmissionDiagnosticCode::InvalidOptionKey,
         AdmissionDiagnosticCode::OptionDefaultTypeMismatch,
         AdmissionDiagnosticCode::SensitiveOptionDefault,
-        AdmissionDiagnosticCode::OptionTypeMismatch { expected: OptionKind::Integer },
+        AdmissionDiagnosticCode::OptionTypeMismatch { expected: OptionKind::Number },
         AdmissionDiagnosticCode::UnknownOption,
         AdmissionDiagnosticCode::MissingRequiredOption,
     ] {

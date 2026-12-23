@@ -2,6 +2,8 @@
 //! The fixtures follow the shape of the published preinstall seed's `package:dev-kit` definition
 //! (`packages/ui-mac/resources/catalog-v2/preinstall-seed.json`), reduced to one skill.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::ProjectId;
 
 use super::*;
@@ -62,7 +64,22 @@ fn skill_package() -> Value {
             "id": SKILL_ENTRY,
             "sourcePath": "skills/notes/SKILL.md",
             "sourceName": "notes",
-            "directory": "skills/notes"
+            "directory": "skills/notes",
+            "instruction": ["# Notes\n"],
+            "invocation": {
+                "fork": false,
+                "userInvocable": true,
+                "implicitInvocation": true,
+                "allowedTools": [],
+                "deniedTools": [],
+                "arguments": [],
+                "argumentSyntax": "claude",
+                "paths": [],
+                "preloadSkills": []
+            },
+            "display": {},
+            "dependencies": [],
+            "mcpDependencies": []
         }],
         "secrets": [],
         "diagnostics": [],
@@ -91,7 +108,12 @@ fn host_code_package() -> Value {
         "id": PLUGIN_ENTRY,
         "sourcePath": "hooks/guard.js",
         "sourceName": "guard",
-        "target": { "kind": "npm", "package": "@acme/guard" }
+        "target": {
+            "kind": "npm",
+            "package": "@acme/guard",
+            "version": "1.2.3",
+            "integrity": format!("sha512-{}==", "A".repeat(86))
+        }
     }]);
     definition["tree"] = json!([
         { "kind": "directory", "path": "hooks", "mode": 493 },
@@ -263,32 +285,16 @@ fn components_must_name_exactly_the_definitions_entries() {
 }
 
 #[test]
-fn a_definition_this_host_cannot_read_or_that_contradicts_the_install_is_refused_by_field() {
+fn a_broken_definition_or_one_that_contradicts_the_install_is_refused_by_field() {
     let definition = skill_package();
     let manifest = definition.to_string();
-    let with = |change: fn(&mut Value)| {
-        let mut changed = definition.clone();
-        change(&mut changed);
-        changed
-    };
-    let refusal = |changed: &Value| {
-        let text = changed.to_string();
-        admit(&claims(changed, &text, false))
-    };
-    assert_eq!(
-        refusal(&with(|d| d["schema"] = json!("codepuppy.plugin-package.v1"))),
-        Err(InstallRefusal::Unreadable("schema"))
-    );
-    assert_eq!(
-        refusal(&with(|d| d["materialization"] = json!("link"))),
-        Err(InstallRefusal::Unreadable("materialization"))
-    );
-    assert_eq!(refusal(&with(|d| d["platformTrees"] = json!({}))), Err(InstallRefusal::Unreadable("platformTrees")));
-    assert_eq!(
-        refusal(&with(|d| d["entries"][0]["kind"] = json!("cloud"))),
-        Err(InstallRefusal::Unreadable("entries"))
-    );
-    assert_eq!(refusal(&with(|d| d["provider"] = json!(1))), Err(InstallRefusal::Unreadable("provider")));
+    // A broken definition is refused with the kernel's findings; the shared corpus holds the rest.
+    for (field, value) in [("schema", json!("codepuppy.plugin-package.v1")), ("provider", json!(1))] {
+        let mut broken = definition.clone();
+        broken[field] = value;
+        let refusal = admit(&claims(&broken, &broken.to_string(), false)).unwrap_err();
+        assert_eq!(kernel_findings(&refusal), BTreeSet::from([("schema", format!("/{field}").as_str())]));
+    }
     let unparsable = PackageAdmissionInput { manifest_json: "{", ..claims(&definition, &manifest, false) };
     assert_eq!(admit(&unparsable), Err(InstallRefusal::Unreadable("definition")));
 
@@ -322,10 +328,119 @@ fn a_disabled_by_default_connector_is_committed_disabled() {
         "id": "mcp:skills/notes/SKILL.md",
         "sourcePath": "skills/notes/SKILL.md",
         "sourceName": "notes-mcp",
+        "transport": "http",
+        "url": ["https://notes.example.com/mcp"],
+        "headers": {},
         "defaultEnabled": false
     }]);
     let manifest = definition.to_string();
     let admitted = admit(&claims(&definition, &manifest, false)).unwrap();
     assert_eq!(admitted.components[0].kind, LedgerEntryKind::Mcp);
     assert!(!admitted.components[0].enabled);
+}
+
+/// The kernel's findings in `refusal`, code and place, whatever order they came in.
+fn kernel_findings(refusal: &InstallRefusal) -> BTreeSet<(&str, &str)> {
+    let InstallRefusal::Rejected(rejection) = refusal else { return BTreeSet::new() };
+    rejection
+        .diagnostics
+        .iter()
+        .filter_map(|item| match &item.code {
+            AdmissionDiagnosticCode::Definition(code) => Some((code.as_str(), item.pointer.as_str())),
+            AdmissionDiagnosticCode::UnsupportedKernelRevision { .. } => {
+                Some(("kernel-too-old", item.pointer.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// T08: the cases `packages/codepuppy-kernel/src/decoder.test.ts` runs, with the answers it holds
+/// the kernel to. Where this host answers otherwise the case says so and why.
+#[test]
+fn shared_corpus_definitions_get_the_kernels_answer_digest_and_findings() {
+    let corpus = crate::tests::corpus::definitions();
+    let mut wrong = Vec::new();
+    for case in corpus["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let text = crate::tests::corpus::text(&corpus, case);
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let read = crate::definition::PackageDefinition::read(&value);
+        let admitted = crate::tests::corpus::install(&text);
+        let mut check = |holds: bool, what: &str| {
+            if !holds {
+                wrong.push(format!("{name}: {what}: read {:?}, admitted {admitted:?}", read.as_ref().err()));
+            }
+        };
+        let native = case["native"].as_str();
+        if case["kernel"] == "ok" {
+            let digest = case["definitionSha256"].as_str().unwrap();
+            if native != Some("Unreadable(materialization)") {
+                check(read.as_ref().is_ok_and(|read| read.digest.to_hex() == digest), "read");
+            }
+            match native {
+                None => check(admitted.as_ref().is_ok_and(|row| row.manifest_digest.to_hex() == digest), "admission"),
+                Some(own) => check(
+                    admitted.as_ref().is_err_and(|refusal| crate::tests::corpus::own_reasons(refusal) == [own]),
+                    "this host's reason",
+                ),
+            }
+        } else if native == Some("admits") {
+            check(read.is_ok() && admitted.is_ok(), "admission");
+        } else {
+            let expected: BTreeSet<(&str, &str)> = case["kernel"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|finding| (finding[0].as_str().unwrap(), finding[1].as_str().unwrap()))
+                .collect();
+            check(read.as_ref().is_err_and(|refusal| kernel_findings(refusal) == expected), "findings on reading");
+            check(admitted.as_ref().is_err_and(|refusal| kernel_findings(refusal) == expected), "findings");
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A component is the same component alone or beside others: its entry and its own files.
+#[test]
+fn a_component_keeps_its_digest_whatever_else_the_package_carries() {
+    let corpus = crate::tests::corpus::definitions();
+    let case = |name: &str| {
+        let case = corpus["cases"].as_array().unwrap().iter().find(|case| case["name"] == name).unwrap();
+        serde_json::from_str::<Value>(&crate::tests::corpus::text(&corpus, case)).unwrap()
+    };
+    let bundle = case("every component kind");
+    let whole = crate::tests::corpus::install(&bundle.to_string()).unwrap();
+    assert_eq!(whole.components.len(), bundle["entries"].as_array().unwrap().len());
+    let mut alone = bundle.clone();
+    // The default agent and the needs belong to components that are gone.
+    alone.as_object_mut().unwrap().remove("defaults");
+    alone["secrets"] = json!([]);
+    alone["entries"].as_array_mut().unwrap().retain(|entry| entry["kind"] == "skill");
+    let alone = crate::tests::corpus::install(&alone.to_string()).unwrap();
+    let [skill] = alone.components.as_slice() else { panic!("{:?}", alone.components) };
+    assert_eq!(whole.components.iter().find(|component| component.entry_id == skill.entry_id), Some(skill));
+    assert_ne!(alone.manifest_digest, whole.manifest_digest);
+}
+
+/// The digest of a definition is over the kernel's text, so numbers and keys are written as
+/// JavaScript writes them. The expected texts are `canonicalJson`'s (`packages/codepuppy-kernel/src/canonical-json.ts`).
+#[test]
+fn canonical_json_writes_numbers_and_orders_keys_as_javascript_does() {
+    for (written, canonical) in [
+        ("1.0", "1"),
+        ("-0.0", "0"),
+        ("1e2", "100"),
+        ("0.000001", "0.000001"),
+        ("0.0000001", "1e-7"),
+        ("-12.50", "-12.5"),
+        ("1e21", "1e+21"),
+        ("100000000000000000000", "100000000000000000000"),
+        ("1.5e300", "1.5e+300"),
+        ("9007199254740993", "9007199254740992"),
+    ] {
+        assert_eq!(canonical_json(&serde_json::from_str(written).unwrap()), canonical, "{written}");
+    }
+    let keys = json!({ "\u{ff5e}": 1, "\u{1f436}": 2, "a": 3 });
+    assert_eq!(canonical_json(&keys), "{\"a\":3,\"\u{1f436}\":2,\"\u{ff5e}\":1}");
 }

@@ -5,6 +5,7 @@ use serde_json::json;
 
 use super::*;
 use crate::definition::{ConnectorEndpoint, PackageText};
+use crate::package_validator::AdmissionDiagnosticCode;
 
 fn published() -> Value {
     let bundle = include_str!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
@@ -89,4 +90,59 @@ fn a_catalog_with_one_malformed_package_is_refused_whole() {
     assert_eq!(with(&|payload| payload["packages"][0]["extra"] = json!(1)), CatalogRefusal::SchemaInvalid);
     let body = published().to_string();
     assert_eq!(PluginCatalog::read(body.as_bytes(), "1.0"), Err(CatalogRefusal::VersionMismatch));
+}
+
+/// T08: the catalogs `packages/codepuppy-kernel/src/decoder.test.ts` runs. A newer package is set
+/// aside, a malformed one refuses the catalog with the kernel's own findings about it.
+#[test]
+fn shared_corpus_catalogs_keep_or_refuse_the_same_packages() {
+    let corpus = crate::tests::corpus::definitions();
+    let cases = corpus["cases"].as_array().unwrap();
+    for item in corpus["catalogs"].as_array().unwrap() {
+        let name = item["name"].as_str().unwrap();
+        let envelopes = item["packages"].as_array().unwrap().iter().map(|envelope| {
+            let mut envelope = envelope.clone();
+            let case = envelope.as_object_mut().unwrap().remove("case").unwrap();
+            let case = cases.iter().find(|item| item["name"] == case).unwrap();
+            let manifest: Value = serde_json::from_str(&crate::tests::corpus::text(&corpus, case)).unwrap();
+            if envelope.get("id").is_none() {
+                envelope["id"] = manifest["id"].clone();
+            }
+            envelope["manifest"] = manifest;
+            envelope
+        });
+        let catalog = read(&json!({
+            "schema": CATALOG_SCHEMA,
+            "version": "2026-12-23.1",
+            "generatedAt": "2026-12-23T00:00:00Z",
+            "kernelRevision": 9,
+            "packages": envelopes.collect::<Vec<_>>(),
+        }));
+        let refusal = match (&item["kernel"], catalog) {
+            (Value::Array(_), Err(refusal)) => refusal,
+            (kept @ Value::Object(_), Ok(catalog)) => {
+                let usable: Vec<&str> = catalog.packages.iter().map(|package| package.definition.id.as_str()).collect();
+                let newer: Vec<&str> = catalog.needs_newer_app.iter().map(PackageId::as_str).collect();
+                assert_eq!(json!({ "usable": usable, "needsNewerApp": newer }), *kept, "{name}");
+                continue;
+            }
+            (_, answer) => panic!("{name}: {answer:?}"),
+        };
+        if let CatalogRefusal::Package { id, refusal: InstallRefusal::Rejected(rejection) } = &refusal {
+            let index = item["packages"].as_array().unwrap().len() - 1;
+            let found: Vec<Value> = rejection
+                .diagnostics
+                .iter()
+                .map(|found| {
+                    let code = match &found.code {
+                        AdmissionDiagnosticCode::Definition(code) => code.as_str(),
+                        AdmissionDiagnosticCode::UnsupportedKernelRevision { .. } => "kernel-too-old",
+                        other => panic!("{name}: {other:?}"),
+                    };
+                    json!([code, format!("/packages/{index}/manifest{}", found.pointer)])
+                })
+                .collect();
+            assert_eq!(json!(found), item["kernel"], "{name}: {id:?}");
+        }
+    }
 }

@@ -2,7 +2,8 @@
 //! host-code supervisor (writers `package-admission`, `packages-ledger`,
 //! `mcp-governance`, `host-code-supervisor`). Design §4.5.
 //!
-//! * [`package_validator`]: `PluginPackageV2` admission (T08).
+//! * [`decoder`]: the `PluginPackageV2` grammar, rule for rule the kernel's (T08).
+//! * [`package_validator`]: what this host requires of a package beside it (T08).
 //! * [`admission`]: the ledger row an install may commit, derived from its validated definition.
 //! * [`catalog_trust`]: TUF-lite signed catalog verification with anti-rollback.
 //! * [`definition`], [`catalog`], [`archive`]: what an installer reads of a package, of the
@@ -24,6 +25,7 @@ pub mod catalog;
 pub mod catalog_trust;
 pub mod connection;
 pub mod conversion;
+pub mod decoder;
 pub mod definition;
 pub mod encoding;
 pub mod governance;
@@ -118,6 +120,8 @@ pub fn apply_command(snapshot: &mut Snapshot, command: Command, ports: &dyn Port
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    pub(crate) mod corpus;
+
     use std::sync::Mutex;
 
     use codepuppy_contracts::entities::ProjectId;

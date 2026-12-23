@@ -1,10 +1,15 @@
 //! `PluginPackageV2` admission (writer `package-admission`, T08).
 //!
-//! Mirrors the invariants of the kernel decoder (`packages/codepuppy-kernel/src/decoder.ts` and
-//! `plugin-package.ts`): a newer grammar is never partially interpreted, every archive path is a
-//! canonical relative path inside the package, symlinks cannot leave the package, component
-//! identities are unique, executable components declare where their code comes from and every
-//! privilege they need, and sensitive options never travel as plain values.
+//! What this host requires of a package beside the kernel's grammar, which [`crate::decoder`]
+//! judges: a newer grammar is never partially interpreted, every archive path is a canonical
+//! relative path inside the package, symlinks cannot leave the package, component identities are
+//! unique, executable components declare where their code comes from and every privilege they need,
+//! and sensitive options never travel as plain values.
+//!
+//! It is stricter than the kernel where a valid definition could not be installed as it was
+//! digested: paths that collide on a case-insensitive volume or carry a control character, links in
+//! a host-code package, a plain default on a sensitive option, and an order of paths it cannot
+//! collate. The shared corpus names each (`docs/verification/2026-12-23-t08-shared-package-parity`).
 //!
 //! The validator is pure: it reads only the request it is given and reports every finding as a
 //! typed [`AdmissionDiagnostic`]. Diagnostics are sorted and deduplicated, so the same package
@@ -14,8 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{ComponentKind, ContentDigest, InstallScope, PackageId};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
+use serde_json::Number;
 
 use crate::InstalledPackage;
+use crate::decoder::KernelErrorCode;
 use crate::sha256::sha256;
 
 mod tree_order;
@@ -148,15 +155,15 @@ pub struct ComponentDecl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum OptionKind {
     Text,
-    Integer,
+    Number,
     Boolean,
 }
 
-/// A non-secret option value. Numbers are integers; there is no float form.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// A non-secret option value.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum OptionValue {
     Text(String),
-    Integer(i64),
+    Number(Number),
     Boolean(bool),
 }
 
@@ -164,7 +171,7 @@ impl OptionValue {
     pub const fn kind(&self) -> OptionKind {
         match self {
             Self::Text(_) => OptionKind::Text,
-            Self::Integer(_) => OptionKind::Integer,
+            Self::Number(_) => OptionKind::Number,
             Self::Boolean(_) => OptionKind::Boolean,
         }
     }
@@ -260,6 +267,8 @@ pub enum KernelFeature {
 /// Closed set of admission findings.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AdmissionDiagnosticCode {
+    /// The definition breaks the kernel's grammar; the pointer is the kernel's.
+    Definition(KernelErrorCode),
     UnsupportedKernelRevision {
         required: u32,
         supported: u32,
@@ -272,9 +281,7 @@ pub enum AdmissionDiagnosticCode {
     },
     InvalidPackageId,
     InvalidName,
-    InvalidVersion,
     InvalidDisplayName,
-    InvalidPublisher,
     NoInstallScopes,
     DuplicateInstallScope,
     ScopeNotSupported {
@@ -330,7 +337,6 @@ pub enum AdmissionDiagnosticCode {
         declared: bool,
         actual: bool,
     },
-    InvalidOptionKey,
     OptionDefaultTypeMismatch,
     SensitiveOptionDefault,
     UnknownOption,
@@ -455,13 +461,22 @@ fn starts_with_drive(value: &str) -> bool {
     matches!((chars.next(), chars.next()), (Some(drive), Some(':')) if drive.is_ascii_alphabetic())
 }
 
-/// Checks a package-relative path: non-empty, no control characters or backslashes, not
-/// absolute or drive-qualified, and every `/`-separated segment non-empty and not `.` or `..`.
+/// Checks a package-relative path: `pluginRelativePath` of the kernel, and no control characters,
+/// which Windows cannot store in a file name.
 pub fn check_relative_path(value: &str) -> Result<(), PathViolation> {
+    if value.chars().any(char::is_control) {
+        return Err(PathViolation::ControlCharacter);
+    }
+    check_kernel_path(value)
+}
+
+/// `pluginRelativePath` of the kernel: non-empty, no NUL or backslashes, not absolute or
+/// drive-qualified, and every `/`-separated segment non-empty and not `.` or `..`.
+pub(crate) fn check_kernel_path(value: &str) -> Result<(), PathViolation> {
     if value.is_empty() {
         return Err(PathViolation::Empty);
     }
-    if value.chars().any(char::is_control) {
+    if value.contains('\0') {
         return Err(PathViolation::ControlCharacter);
     }
     if value.contains('\\') {
@@ -486,11 +501,11 @@ fn invalid_symlink_target(target: &str) -> bool {
         || target.starts_with('/')
         || starts_with_drive(target)
         || target.contains('\\')
-        || target.chars().any(char::is_control)
+        || target.contains('\0')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SymlinkFault {
+pub(crate) enum SymlinkFault {
     Escape,
     Cycle,
     InvalidTarget,
@@ -551,8 +566,8 @@ fn resolve_package_path(
     Ok(resolved)
 }
 
-/// Whether the symlink at `path` pointing at `target` stays inside the package.
-fn symlink_fault(path: &str, target: &str, symlinks: &BTreeMap<&str, &str>) -> Option<SymlinkFault> {
+/// Why the symlink at `path` pointing at `target` does not stay inside the package.
+pub(crate) fn symlink_fault(path: &str, target: &str, symlinks: &BTreeMap<&str, &str>) -> Option<SymlinkFault> {
     if invalid_symlink_target(target) {
         return Some(SymlinkFault::InvalidTarget);
     }
@@ -568,7 +583,7 @@ fn symlink_fault(path: &str, target: &str, symlinks: &BTreeMap<&str, &str>) -> O
 
 // ── field grammars ───────────────────────────────────────────────────────────────────────
 
-fn package_id_form(value: &str) -> bool {
+pub(crate) fn package_id_form(value: &str) -> bool {
     let Some((provider, name)) = value.split_once(':') else {
         return false;
     };
@@ -592,21 +607,12 @@ fn ascii_token(value: &str, max: usize, first: fn(u8) -> bool, rest: fn(u8) -> b
         && bytes.iter().skip(1).copied().all(rest)
 }
 
-fn extension_name(value: &str) -> bool {
+pub(crate) fn extension_name(value: &str) -> bool {
     ascii_token(
         value,
         64,
         |byte| byte.is_ascii_alphanumeric(),
         |byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'),
-    )
-}
-
-fn version_form(value: &str) -> bool {
-    ascii_token(
-        value,
-        64,
-        |byte| byte.is_ascii_alphanumeric(),
-        |byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'),
     )
 }
 
@@ -616,15 +622,6 @@ fn component_id_form(value: &str) -> bool {
         128,
         |byte| byte.is_ascii_alphanumeric(),
         |byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':' | b'@'),
-    )
-}
-
-fn option_key_form(value: &str) -> bool {
-    ascii_token(
-        value,
-        64,
-        |byte| byte.is_ascii_alphabetic() || byte == b'_',
-        |byte| byte.is_ascii_alphanumeric() || byte == b'_',
     )
 }
 
@@ -692,6 +689,13 @@ impl Findings {
     fn push(&mut self, pointer: impl Into<String>, code: AdmissionDiagnosticCode) {
         self.0.insert(AdmissionDiagnostic { pointer: pointer.into(), code });
     }
+
+    fn into_result(self) -> Result<(), AdmissionRejection> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        Err(AdmissionRejection { diagnostics: self.0.into_iter().collect() })
+    }
 }
 
 fn check_metadata(pkg: &PluginPackageV2, findings: &mut Findings) {
@@ -705,14 +709,8 @@ fn check_metadata(pkg: &PluginPackageV2, findings: &mut Findings) {
     if !extension_name(&pkg.name) {
         findings.push("/name", Code::InvalidName);
     }
-    if !pkg.version.is_empty() && !version_form(&pkg.version) {
-        findings.push("/version", Code::InvalidVersion);
-    }
-    if pkg.display_name.as_deref().is_some_and(|name| !plain_line(name, 80)) {
+    if pkg.display_name.as_deref().is_some_and(|name| name.is_empty() || name.encode_utf16().count() > 256) {
         findings.push("/presentation/displayName", Code::InvalidDisplayName);
-    }
-    if !plain_line(&pkg.ownership.publisher, 256) {
-        findings.push("/ownership/publisher", Code::InvalidPublisher);
     }
 }
 
@@ -816,6 +814,7 @@ fn check_archive<'a>(
     for (path, target) in &symlinks {
         let pointer = format!("/archive/{}", segment(path));
         match symlink_fault(path, target, &symlinks) {
+            None if target.chars().any(char::is_control) => findings.push(pointer, Code::SymlinkTargetInvalid),
             Some(SymlinkFault::InvalidTarget) => findings.push(pointer, Code::SymlinkTargetInvalid),
             Some(SymlinkFault::Escape) => findings.push(pointer, Code::SymlinkEscape),
             Some(SymlinkFault::Cycle) => findings.push(pointer, Code::SymlinkCycle),
@@ -942,20 +941,21 @@ fn check_components(
     admitted
 }
 
-fn check_options(request: &AdmissionRequest, findings: &mut Findings) -> BTreeMap<String, OptionValue> {
+fn check_option_schema(pkg: &PluginPackageV2, findings: &mut Findings) {
     use AdmissionDiagnosticCode as Code;
-    let specs = &request.package.options;
-    for (key, spec) in specs {
+    for (key, spec) in &pkg.options {
         let pointer = format!("/options/{}", segment(key));
-        if !option_key_form(key) {
-            findings.push(pointer.clone(), Code::InvalidOptionKey);
-        }
         match &spec.default {
             Some(_) if spec.sensitive => findings.push(pointer, Code::SensitiveOptionDefault),
             Some(value) if value.kind() != spec.kind => findings.push(pointer, Code::OptionDefaultTypeMismatch),
             _ => {}
         }
     }
+}
+
+fn check_option_values(request: &AdmissionRequest, findings: &mut Findings) -> BTreeMap<String, OptionValue> {
+    use AdmissionDiagnosticCode as Code;
+    let specs = &request.package.options;
     let mut effective = BTreeMap::new();
     for (key, value) in &request.option_values {
         let pointer = format!("/optionValues/{}", segment(key));
@@ -1005,26 +1005,45 @@ fn check_options(request: &AdmissionRequest, findings: &mut Findings) -> BTreeMa
     effective
 }
 
-/// Validates one admission request. A package requiring a newer kernel is rejected with that
-/// single finding before any other field is interpreted.
-pub fn validate_package(request: &AdmissionRequest) -> Result<AdmittedPackage, AdmissionRejection> {
-    let pkg = &request.package;
-    if pkg.min_kernel_revision > KERNEL_REVISION {
-        return Err(AdmissionRejection {
-            diagnostics: vec![AdmissionDiagnostic {
-                pointer: String::from("/requires/kernelRevision"),
-                code: AdmissionDiagnosticCode::UnsupportedKernelRevision {
-                    required: pkg.min_kernel_revision,
-                    supported: KERNEL_REVISION,
-                },
-            }],
-        });
-    }
+/// What holds of a package whatever its options are set to.
+#[derive(Debug)]
+pub(crate) struct AdmittedContent {
+    pub content: ContentDigest,
+    pub host_code: bool,
+    components: Vec<AdmittedComponent>,
+}
+
+/// Validates a package without the user's options: installing comes first, and an option that is
+/// still unset is the user's to fill in afterwards.
+pub(crate) fn validate_definition(
+    pkg: &PluginPackageV2,
+    target: &InstallScope,
+) -> Result<AdmittedContent, AdmissionRejection> {
+    check_kernel_revision(pkg.min_kernel_revision)?;
     let mut findings = Findings::default();
-    check_metadata(pkg, &mut findings);
-    check_scopes(pkg, &request.target_scope, &mut findings);
+    let admitted = check_definition(pkg, target, &mut findings);
+    findings.into_result().map(|()| admitted)
+}
+
+/// A package requiring a newer kernel is rejected with that single finding before any other field
+/// is interpreted.
+pub(crate) fn check_kernel_revision(required: u32) -> Result<(), AdmissionRejection> {
+    if required <= KERNEL_REVISION {
+        return Ok(());
+    }
+    Err(AdmissionRejection {
+        diagnostics: vec![AdmissionDiagnostic {
+            pointer: String::from("/requires/kernelRevision"),
+            code: AdmissionDiagnosticCode::UnsupportedKernelRevision { required, supported: KERNEL_REVISION },
+        }],
+    })
+}
+
+fn check_definition(pkg: &PluginPackageV2, target: &InstallScope, findings: &mut Findings) -> AdmittedContent {
+    check_metadata(pkg, findings);
+    check_scopes(pkg, target, findings);
     let host_code = pkg.components.iter().any(|component| component.host_code.is_some());
-    let contents = check_archive(&pkg.archive, host_code, &mut findings);
+    let contents = check_archive(&pkg.archive, host_code, findings);
     let computed = package_content_digest(&pkg.archive);
     if computed != pkg.content_digest {
         let code = match unresolved_tree_order(&pkg.archive) {
@@ -1033,16 +1052,25 @@ pub fn validate_package(request: &AdmissionRequest) -> Result<AdmittedPackage, A
         };
         findings.push("/contentDigest", code);
     }
-    let components = check_components(pkg, &contents, &mut findings);
-    let options = check_options(request, &mut findings);
-    if !findings.0.is_empty() {
-        return Err(AdmissionRejection { diagnostics: findings.0.into_iter().collect() });
-    }
+    let components = check_components(pkg, &contents, findings);
+    check_option_schema(pkg, findings);
+    AdmittedContent { content: computed, host_code, components }
+}
+
+/// Validates one admission request, the user's options included.
+pub fn validate_package(request: &AdmissionRequest) -> Result<AdmittedPackage, AdmissionRejection> {
+    let pkg = &request.package;
+    check_kernel_revision(pkg.min_kernel_revision)?;
+    let mut findings = Findings::default();
+    let AdmittedContent { content, host_code, components } =
+        check_definition(pkg, &request.target_scope, &mut findings);
+    let options = check_option_values(request, &mut findings);
+    findings.into_result()?;
     Ok(AdmittedPackage {
         id: pkg.id.clone(),
         version: pkg.version.clone(),
         scope: request.target_scope.clone(),
-        content: computed,
+        content,
         host_code,
         components,
         options,

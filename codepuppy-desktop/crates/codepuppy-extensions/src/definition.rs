@@ -1,8 +1,9 @@
 //! What an installer reads from a `PluginPackageV2` definition before admission judges it: the
 //! identity and texts a page shows, the files it installs, and what each connector needs.
 //!
-//! Reading decides nothing. Whether the package may be installed is [`crate::admission::admit`]'s
-//! answer, over the same canonical JSON this module carries unchanged.
+//! A definition that breaks the kernel's grammar is refused here already, so nobody is shown, or
+//! asked to agree to, a package another consumer cannot read. Whether this host installs it is
+//! [`crate::admission::admit`]'s answer, over the same canonical JSON this module carries unchanged.
 
 use std::collections::BTreeMap;
 
@@ -56,12 +57,13 @@ fn array<'a>(value: &'a Value, field: &str) -> &'a [Value] {
 }
 
 impl PackageDefinition {
-    /// Reads `value`, a copied package's definition. Names the field that has another shape.
+    /// Reads `value`, a copied package's definition: [`InstallRefusal::Rejected`] when it breaks the
+    /// grammar, [`InstallRefusal::Unreadable`] when it is valid but of a form this host does not install.
     pub fn read(value: &Value) -> Result<Self, InstallRefusal> {
         let unreadable = InstallRefusal::Unreadable;
-        if value.get("schema").and_then(Value::as_str) != Some(admission::PACKAGE_SCHEMA) {
-            return Err(unreadable("schema"));
-        }
+        let (json, value) = admission::canonical(value)?;
+        let value = &value;
+        admission::check_grammar(value).map_err(InstallRefusal::Rejected)?;
         if value.get("materialization").and_then(Value::as_str) != Some("copy") {
             return Err(unreadable("materialization"));
         }
@@ -81,7 +83,6 @@ impl PackageDefinition {
         let digest = string(value, "treeDigest")
             .and_then(|digest| Sha256Digest::parse_prefixed(&digest).ok())
             .ok_or(unreadable("treeDigest"))?;
-        let json = admission::canonical_json(value);
         let presentation = value.get("presentation");
         let text = PackageText {
             name: presentation.and_then(|shown| string(shown, "displayName")).unwrap_or(name),

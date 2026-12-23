@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "status": "passed",
-  "checkedAt": "2026-12-23T05:52:55Z",
-  "sourceCommit": "6599a343a2350a2945d9be77afa1346d16e7a777",
+  "checkedAt": "2026-12-23T06:20:32Z",
+  "sourceCommit": "d3fc86359f79c21acd1174e173df0a8b0520d471",
   "baseCommit": "5ecc903e408ba7a0edc600ac09477f6e543f7471",
   "command": "cargo test --manifest-path codepuppy-desktop/Cargo.toml --locked --offline -p codepuppy-desktop --test foundation_proof_c5 -- --nocapture",
   "environment": {
@@ -15,9 +15,9 @@
     "window": "headless Rune"
   },
   "result": {
-    "passed": 6,
+    "passed": 8,
     "failed": 0,
-    "seconds": 11.56
+    "seconds": 13.98
   },
   "scenarios": {
     "a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next_start": {
@@ -37,9 +37,9 @@
       "historyReads": 2,
       "frameWaits": 0,
       "childrenLeft": 0,
-      "pressMs": 4.5,
-      "firstReplyMs": 1860,
-      "endMs": 173
+      "pressMs": 3.7,
+      "firstReplyMs": 1967,
+      "endMs": 156
     },
     "a_turn_holds_the_engine_of_this_repository_and_its_end_lets_it_go": {
       "result": "passed"
@@ -91,6 +91,32 @@
       ],
       "unconfirmedEntryInAnyRequest": false
     },
+    "memories_that_were_switched_off_when_the_engine_started_reach_it_once_they_are_switched_on": {
+      "result": "passed",
+      "engineStarts": 1,
+      "engineProcessChanged": false,
+      "frameWaits": 0,
+      "injectSavedBeforeTheEngineStarted": false,
+      "memoryInRequests": [
+        {
+          "turn": 1,
+          "inject": false,
+          "memory": null
+        },
+        {
+          "turn": 2,
+          "inject": true,
+          "memory": [
+            "The user reads Welsh"
+          ]
+        },
+        {
+          "turn": 3,
+          "inject": false,
+          "memory": null
+        }
+      ]
+    },
     "reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_settings_page": {
       "result": "passed",
       "engineStarts": 1,
@@ -133,6 +159,34 @@
         }
       ],
       "capabilityRulesFileWritten": false
+    },
+    "what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by": {
+      "result": "passed",
+      "engineStarts": 1,
+      "frameWaits": 0,
+      "accountPartition": "acct:<sha256(account id)>",
+      "equalsBootstrapPolicyAccount": true,
+      "rawAccountIdInFile": false,
+      "calls": [
+        {
+          "call": 1,
+          "rule": null,
+          "engineAsked": true,
+          "answeredBy": "the user, always"
+        },
+        {
+          "call": 2,
+          "rule": "the desktop's project partition",
+          "engineAsked": true,
+          "answeredBy": "the approval desk, without a card"
+        },
+        {
+          "call": 3,
+          "rule": "the user-global partition of the same account",
+          "engineAsked": false,
+          "answeredBy": "the engine's own policy"
+        }
+      ]
     }
   },
   "failsWithoutTheFix": [
@@ -145,6 +199,16 @@
       "change": "the auto-approve switch always reads off",
       "scenario": "reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_settings_page",
       "observed": "the second command waits on its card"
+    },
+    {
+      "change": "the engine is started with the user's own memory switch, as assembled at a11c894021",
+      "scenario": "memories_that_were_switched_off_when_the_engine_started_reach_it_once_they_are_switched_on",
+      "observed": "turn 2 carries no memory"
+    },
+    {
+      "change": "rules are saved under the raw account id, as assembled at a11c894021",
+      "scenario": "what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
+      "observed": "the partition is acct_user_1, the engine is told acct:<sha256>"
     }
   ],
   "redThenGreen": [
@@ -220,6 +284,7 @@
     "OpenCode 2.6.7",
     "Windows",
     "computer use, egress, install, cloud dispatch and folder grants on the real engine",
-    "a managed approval ceiling: no source or format of one exists in the native desktop"
+    "a managed approval ceiling: no source or format of one exists in the native desktop",
+    "the engine finding a rule in the desktop's own project partition: the two name projects differently"
   ]
 }

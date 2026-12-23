@@ -1,3 +1,13 @@
+---
+id: VERIFY-2026-12-22-t12-rust-ai-sdk-g9
+title: "T12：本地 Rust AI SDK 隔离验证与 G9 门禁"
+kind: verification
+status: active
+summary: "在真实本地 TCP/SSE 回环对端上验证锁定上游 opencode-ai 平台网关、BYOK、自定义端点单次发送与断流取消，并记录 ADR-037 六轴切换缺口与 G9 门禁证据。"
+owners: [owner]
+last_reviewed: 2026-12-22
+---
+
 # T12：本地 Rust AI SDK 隔离验证与 G9 门禁
 
 日期 2026-12-22，macOS arm64。产品基线 `alpha-code@8c02e4feea`，回执已在第四批的提交上重跑，具体提交见其中的 `codepuppyRevision`。规格 `alpha-work@624bdac`，固定上游 OpenCode v2.6.7 `adc701182843aa571988547015c31c3117d3b82f` 的 `opencode-ai` 0.1.1。前置探针见 [T06 / T07](../2026-12-22-t06-t07-opencode-267-probe/README.md)。机器可读回执见 [t12-evidence.json](t12-evidence.json)。

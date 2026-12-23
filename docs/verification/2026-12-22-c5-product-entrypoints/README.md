@@ -1,3 +1,13 @@
+---
+id: VERIFY-2026-12-22-c5-product-entrypoints
+title: "C5 第三批：七个产品入口与 HC-05 用户旅程"
+kind: verification
+status: active
+summary: "核实原生桌面七大产品页面在正式装配上的真实动作、中文输入法、读屏角色、跨窗隔离、故障恢复及独立 HC-05 完整流程（G8）。"
+owners: [owner]
+last_reviewed: 2026-12-22
+---
+
 # C5 第三批：七个产品入口与 HC-05 用户旅程
 
 日期 2026-12-22。首版场景在提交 `9b64f109bc`；第一轮代码审查（Codex R1，审查 `e61e531a3b`）的 20 项修复与 HC-05 拆分到 `f2ef66ca0b`（分支 `c5-batch3`）。规格 `alpha-work@624bdac`。依据 ADR-057#ui、ADR-059#runtime、ADR-060#boundaries、ADR-062#governance、ADR-063#entry。

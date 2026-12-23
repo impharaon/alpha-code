@@ -1,3 +1,13 @@
+---
+id: VERIFY-2026-12-22-c5-foundation-proof
+title: "C5 首个场景：设置与对话在正式装配上走通"
+kind: verification
+status: active
+summary: "在正式生产装配与真实无头 Rune 窗口上证明设置落盘重开（Path A）及经官方受管引擎受理对话、中途停止与断流只读对账不重发（Path B）。"
+owners: [owner]
+last_reviewed: 2026-12-22
+---
+
 # C5 首个场景：设置与对话在正式装配上走通
 
 日期 2026-12-22。基线 `alpha-code@619a3d0991`，代码与场景在分支 `foundation-proof`，到提交 `fix(desktop): 字号改为一行可步进、可输入，页面在窗口内滚动` 为止，已含 R1 审查的修复（见文末）。规格 `alpha-work@624bdac`。依据 ADR-036#generation、ADR-048#sovereignty、ADR-059#runtime、ADR-060#boundaries、ADR-062#governance、ADR-063#entry。

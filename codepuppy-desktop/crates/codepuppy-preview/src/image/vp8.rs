@@ -3,6 +3,7 @@
 //! The whole frame is predicted and corrected first, from neighbours nobody smoothed yet, and its edges
 //! are smoothed after that.
 
+use super::held;
 use super::vp8_tables::{AC_STEPS, BLOCK_MODES, COEFFICIENT_UPDATES, Coefficients, DC_STEPS, DEFAULT_COEFFICIENTS};
 use crate::office::CancellationToken;
 
@@ -604,6 +605,8 @@ pub(super) fn decode(data: &[u8], cancel: &CancellationToken) -> Option<Frame> {
     streams.push(Bools::new(rest));
 
     let (across, down) = (width.div_ceil(16), height.div_ceil(16));
+    // A block has 256 samples of luma and 64 of either chroma.
+    held([across, down, 256 + 2 * 64])?;
     let chroma = [(); 2].map(|()| Plane::new(across, down, 8));
     let mut frame = Frame { width, height, luma: Plane::new(across, down, 16), chroma };
     let mut above = vec![Beside::default(); across];

@@ -1,5 +1,6 @@
 //! Lossless WebP (RFC 9649, 3): a stream of pixels, also used for the alpha of a lossy picture.
 
+use super::held;
 use crate::convert::inflate::{Bits, Code};
 use crate::office::CancellationToken;
 
@@ -487,6 +488,7 @@ impl Transform {
 /// The pixels of a stream without its header: alpha, red, green and blue from the highest byte down.
 pub(super) fn read_stream(bits: &mut Bits<'_>, size: (usize, usize), cancel: &CancellationToken) -> Option<Vec<u32>> {
     let (mut width, height) = size;
+    held([width, height, size_of::<u32>()])?;
     let mut transforms: Vec<(u16, Transform)> = Vec::new();
     while bits.bits(1)? == 1 {
         let (kind, transform) = Transform::read(bits, (width, height), cancel)?;

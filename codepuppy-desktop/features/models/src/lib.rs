@@ -231,6 +231,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let row = rows_of(props, *source).nth(index)?;
             row.selectable.then(|| FeatureAction::Select(row.key.clone()))
         }
+        UiIntent::Placed { .. } => None,
     }
 }
 

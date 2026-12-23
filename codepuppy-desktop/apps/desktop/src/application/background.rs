@@ -543,7 +543,9 @@ impl DesktopHost {
         changed |= core.poll_workspaces();
         changed |= core.sweep_connectors();
         changed |= core.show_answered();
-        core.follow_engine() | changed
+        changed |= core.follow_engine();
+        core.follow_preview_views();
+        changed
     }
 
     /// Keeps the host going without a window: every `every`, until [`Self::shutdown`], `wake` is called

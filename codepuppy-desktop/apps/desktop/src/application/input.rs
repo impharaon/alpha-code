@@ -539,7 +539,8 @@ pub(super) mod tests {
             state.summary.picker_open = true;
             state.chat_search = Some(String::new());
         }
-        let form = r#"{ "id": "frm_1", "sessionID": "global", "title": "?", "fields": [{ "key": "a", "type": "string" }] }"#;
+        let form =
+            r#"{ "id": "frm_1", "sessionID": "global", "title": "?", "fields": [{ "key": "a", "type": "string" }] }"#;
         host.elicitation_asked(serde_json::from_str(form).unwrap());
         let name = CustomProviderField::Name.key();
         let api_key = CustomProviderField::ApiKey.key();

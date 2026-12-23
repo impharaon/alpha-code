@@ -288,6 +288,8 @@ pub(crate) struct WindowState {
     /// Why the window's last press, or the background work it queued, failed; until a later press
     /// is accepted.
     pub(crate) job_error: Option<HostError>,
+    /// Where the layout last had the region of the native preview view.
+    pub(crate) preview_region: Option<codepuppy_preview::NativeBounds>,
 }
 
 impl WindowState {
@@ -326,6 +328,7 @@ impl WindowState {
             turned_cards: BTreeSet::new(),
             approval_outcome: None,
             job_error: None,
+            preview_region: None,
         }
     }
 

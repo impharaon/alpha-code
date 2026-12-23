@@ -198,6 +198,17 @@ impl PreviewService {
         self.placement.is_drawn(window)
     }
 
+    /// Whether the entry of `window` is shown in a native view that is not at `bounds` yet.
+    pub fn wants_place(&self, window: WindowId, bounds: NativeBounds) -> bool {
+        self.panes.get(&window).is_some_and(|pane| pane.ready_web().is_some())
+            && self.placement.view(window).placement.is_none_or(|placed| placed.bounds != bounds)
+    }
+
+    /// Whether any window has a native view, shown or hidden.
+    pub fn has_native_views(&self) -> bool {
+        self.panes.keys().any(|window| self.placement.view(*window).placement.is_some())
+    }
+
     /// Number of finished Office renditions kept for reuse.
     pub fn cached_renditions(&self) -> usize {
         self.office_cache.len()

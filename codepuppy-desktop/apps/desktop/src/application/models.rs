@@ -20,6 +20,7 @@ use codepuppy_models::{PlatformCatalogV4, decode_model_catalog_v4, keyed_byok_pr
 use codepuppy_ui::Message;
 use feature_models::{CustomProviderField, CustomProviderForm, FormProblem};
 
+use super::workspace::store_app_state;
 use super::*;
 use crate::composition::PlatformWriteHardening;
 use crate::composition::engine::EngineDemand;
@@ -102,7 +103,32 @@ impl HostCore {
             state.selected_model = Some(model.clone());
         }
         // Selecting only replaces the explicit choice; it cannot fail.
-        self.models.apply(ModelsCommand::Select(model)).ok();
+        self.models.apply(ModelsCommand::Select(model.clone())).ok();
+        self.keep_selected_model(model);
+    }
+
+    /// Writes `model` down on the host lane as the one the next run begins with. A disk that refuses it
+    /// changes nothing in this run.
+    fn keep_selected_model(&mut self, model: ModelKey) {
+        let store = self.app.app_state.clone();
+        let kept = self.submit_lane_work(None, LaneName::Host, move || -> HostApply {
+            store_app_state(&store, &AppStateCommand::SetSelectedModel(Some(model)));
+            Box::new(|_, _, _| None)
+        });
+        kept.ok();
+    }
+
+    /// The windows that chose no model yet go on with the one the last run was left on, whether it can run
+    /// now or not: that is said as for any other choice.
+    fn restore_selected_model(&mut self, model: ModelKey) {
+        let mut restored = false;
+        for state in self.windows.values_mut().filter(|state| state.selected_model.is_none()) {
+            state.selected_model = Some(model.clone());
+            restored = true;
+        }
+        if restored {
+            self.models.apply(ModelsCommand::Select(model)).ok();
+        }
     }
 
     /// Sends the draft of `key` on the model `window` shows. What stops it is decided here and
@@ -718,13 +744,19 @@ impl HostCore {
     /// Reads on the host lane what an earlier run left of the models, now that it is known which providers
     /// have a key. The pages show them from then on and say what each lacks; no engine is started for it.
     pub(super) fn restore_stored_models(&mut self) {
-        let Some(engine) = self.server.engine.clone() else { return };
+        let (engine, left) = (self.server.engine.clone(), self.app.app_state.clone());
         let job = HostJob::Work { lane: LaneName::Host, on_abort: None };
         let queued = self.queue_job(None, job, move || {
-            let stored = engine.stored_models();
+            let stored = engine.map(|engine| engine.stored_models());
+            let selected = left.read().ok().and_then(|document| document.state().window.selected_model);
             HostOutcome::Apply(Box::new(move |core, _, _| {
                 // It fills in only what this run does not know yet.
-                core.models.apply(ModelsCommand::StoredModelsArrived(stored)).ok();
+                if let Some(stored) = stored {
+                    core.models.apply(ModelsCommand::StoredModelsArrived(stored)).ok();
+                }
+                if let Some(model) = selected {
+                    core.restore_selected_model(model);
+                }
                 core.generation += 1;
                 None
             }))
@@ -2021,6 +2053,34 @@ mod tests {
         assert_eq!(listed(&page, "models/byok-configured"), ["deepseek"]);
         assert_eq!(row(&page, &model_key(ModelSource::Byok, BYOK, "deepseek-v4-pro")), Some(None));
         assert_eq!(engine.starts(), earlier, "nobody asked an engine for it");
+    }
+
+    #[test]
+    fn ac07_the_model_a_window_was_left_on_is_there_after_a_restart_before_any_engine_runs() {
+        let root = Root::new();
+        let nobody = account(false, false, true);
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, nobody.clone(), StartOrder::AfterFirstFrame);
+        let page = Page::open(&host);
+        let service = host.account_service().unwrap();
+        let api_key = Redacted::new(String::from(API_KEY));
+        service
+            .apply(codepuppy_account::Command::SetByokKey { provider: ProviderId::new("deepseek").unwrap(), api_key })
+            .unwrap();
+        host.account_changed();
+        let own = model_key(ModelSource::Byok, BYOK, "deepseek-v4-pro");
+        host.models_action(page.window, ModelsAction::Select(own.clone())).unwrap();
+        host.shutdown(std::time::Duration::from_secs(5));
+        drop((page, host));
+
+        let starts = engine.starts();
+        let host = start(&root, &engine, nobody, StartOrder::AfterFirstFrame);
+        let mut page = Page::open(&host);
+        assert_eq!(page.models().selected, Some(own.clone()));
+        page.type_into(feature_models::DRAFT_KEY, "你好");
+        let waits = SendBlockReason::Preflight(PreflightBlockReason::NotReady);
+        assert_eq!((page.check(), page.models().selected), (SendCheck::Blocked(waits), Some(own)));
+        assert_eq!(engine.starts(), starts);
     }
 
     #[test]

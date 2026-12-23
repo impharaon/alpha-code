@@ -272,11 +272,6 @@ messages! {
     SettingsOpenFilesWithReset = "settings.open-files-with.reset" { zh: "改用系统默认", en: "Use the system default" }
     SettingsOpenFilesWithApply = "settings.open-files-with.apply" { zh: "应用编辑器", en: "Apply editor" }
     SettingsFontsApply = "settings.fonts.apply" { zh: "应用字体", en: "Apply fonts" }
-    SettingsAutoApprove = "settings.auto-approve" { zh: "自动批准工具请求", en: "Approve tool requests automatically" }
-    SettingsAutoApproveHint = "settings.auto-approve.hint" {
-        zh: "开启后，工具请求不再逐次询问",
-        en: "When on, tool requests aren’t asked one by one."
-    }
     SettingsMemoryInject = "settings.memory.inject" { zh: "在对话中带入记忆", en: "Bring memory into conversations" }
     SettingsMemoryMaxItems = "settings.memory.max-items" { zh: "每次最多带入条数", en: "Most memory items per conversation" }
     SettingsMemoryText = "settings.memory.text" { zh: "记忆内容", en: "Memory" }
@@ -868,6 +863,7 @@ impl I18nCatalog {
             | Node::Text { .. }
             | Node::Code { .. }
             | Node::RasterImage { .. }
+            | Node::NativeRegion { .. }
             | Node::ApprovalBanner { .. } => {}
             Node::Heading { message, .. }
             | Node::Notice { message, .. }

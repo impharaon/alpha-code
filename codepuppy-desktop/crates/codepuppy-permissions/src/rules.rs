@@ -1012,7 +1012,7 @@ pub enum TierMode {
     ReadOnly,
     /// Above low risk, a call without an allowing rule asks.
     RequestApproval,
-    /// Calls without a rule run (`auto_approve = true`). An explicit `Ask` rule still asks.
+    /// Calls without a rule run. An explicit `Ask` rule still asks.
     AutoApprove,
 }
 

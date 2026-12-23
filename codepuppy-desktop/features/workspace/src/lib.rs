@@ -1034,7 +1034,7 @@ fn preview_body(state: &PreviewPaneState) -> Node {
             PreviewBodyView::Text { text } => read_only("workspace/preview-text", text.clone()),
             PreviewBodyView::Document { pages, more } => surface(document(pages, *more)),
             PreviewBodyView::Image(shown) => surface(image(shown)),
-            PreviewBodyView::NativeSurface => surface(Vec::new()),
+            PreviewBodyView::NativeSurface => Node::NativeRegion { key: PREVIEW_SURFACE_KEY },
         },
         PreviewPaneState::NotAuthorised => {
             Node::Alert { key: "workspace/preview-blocked", message: Message::WorkspacePreviewNotAuthorised.key() }
@@ -1131,7 +1131,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: TERMINALS_KEY, index } if open => {
             props.terminals.get(index).map(|terminal| FeatureAction::SelectTerminal { lease: terminal.lease.lease_id })
         }
-        UiIntent::Choose { .. } => None,
+        UiIntent::Choose { .. } | UiIntent::Placed { .. } => None,
     }
 }
 

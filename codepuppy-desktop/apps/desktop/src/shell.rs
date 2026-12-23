@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{AccountEpoch, SessionId, WindowId};
 use codepuppy_platform::{HostTarget, host_target};
+use codepuppy_preview::NativeBounds;
 use codepuppy_session::DraftKey;
 use codepuppy_ui::host::{
     App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Tx,
@@ -578,6 +579,9 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 }
                 Surface::Workspace => {
                     render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
+                        if let UiIntent::Placed { x, y, width, height, .. } = intent {
+                            return shell.host.place_preview(shell.window, NativeBounds { x, y, width, height });
+                        }
                         let taken = shell.host.workspace_intent(shell.window, intent);
                         shell.host.record_intent_result(shell.window, taken);
                     })

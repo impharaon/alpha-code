@@ -897,6 +897,8 @@ fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_con
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     save_own_key(&host);
     host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    // The choice is kept for the next start on another disk than the one that never answers.
+    poll_until(&host, "the choice of the model", |host| host.pending_background_jobs() == 0);
     // An engine that never answers a prompt, and two edits the disk keeps.
     let prompts = outside.engine.prompts.hold();
     press_send(&host, window, "work");

@@ -947,7 +947,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 _ => None,
             }
         }
-        UiIntent::Choose { .. } => None,
+        UiIntent::Choose { .. } | UiIntent::Placed { .. } => None,
     }
 }
 
@@ -958,7 +958,7 @@ pub fn scroll_intent(props: &ViewProps, intent: UiIntent) -> Option<TimelineScro
         UiIntent::Choose { listbox, index } if listbox == HISTORY && props.shows_history() => {
             TimelineScroll::ALL.get(index).copied().filter(|scroll| props.can_scroll(*scroll))
         }
-        UiIntent::Choose { .. } | UiIntent::Command(_) => None,
+        UiIntent::Choose { .. } | UiIntent::Command(_) | UiIntent::Placed { .. } => None,
     }
 }
 

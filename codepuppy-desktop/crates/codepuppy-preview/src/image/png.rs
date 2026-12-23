@@ -1,6 +1,6 @@
 //! PNG (ISO/IEC 15948): every colour type and depth, rows in order or interlaced.
 
-use super::{Canvas, MAX_HELD_BYTES, Picture};
+use super::{Canvas, Picture, held};
 use crate::convert::inflate::inflate;
 use crate::office::CancellationToken;
 
@@ -102,7 +102,7 @@ impl Colours {
     }
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+pub(super) fn crc32(bytes: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0; 256];
         let mut at = 0;
@@ -157,10 +157,13 @@ pub(super) fn decode(bytes: &[u8], cancel: &CancellationToken) -> Option<Picture
 fn unpack(header: &Header, colours: &Colours, packed: &[u8], cancel: &CancellationToken) -> Option<Picture> {
     let mut canvas = Canvas::new(header.width, header.height, cancel)?;
     let passes = header.passes();
-    let size = passes.iter().map(|(width, height, _)| (1 + header.row_bytes(*width)) * height).sum();
+    let size = passes.iter().try_fold(0_usize, |size, (width, height, _)| {
+        let lines = held([1 + header.row_bytes(*width), *height])?;
+        held([size + lines])
+    })?;
     let ([method, flags], packed) = packed.split_first_chunk::<2>()?;
     let is_zlib = method & 15 == 8 && flags & 32 == 0 && u16::from_be_bytes([*method, *flags]) % 31 == 0;
-    if !is_zlib || size > MAX_HELD_BYTES {
+    if !is_zlib {
         return None;
     }
     let mut raw = inflate(packed, size, cancel)?.bytes;
@@ -170,7 +173,7 @@ fn unpack(header: &Header, colours: &Colours, packed: &[u8], cancel: &Cancellati
     let mut rest = raw.as_mut_slice();
     let mut row = Vec::with_capacity(header.width * 4);
     // The passes of an interlaced picture fill all of it together.
-    let mut whole = if header.interlaced { vec![0; header.width * header.height * 4] } else { Vec::new() };
+    let mut whole = if header.interlaced { vec![0; held([header.width, header.height, 4])?] } else { Vec::new() };
     for (width, height, [left, top, across, down]) in passes {
         let line_bytes = 1 + header.row_bytes(width);
         let (lines, others) = rest.split_at_mut(line_bytes * height);

@@ -628,7 +628,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let allows = index % SKILL_BUTTONS.len() == 0;
             Some(if allows { FeatureAction::AllowSkill(skill) } else { FeatureAction::PutOffSkill(skill) })
         }
-        UiIntent::Choose { .. } => None,
+        UiIntent::Choose { .. } | UiIntent::Placed { .. } => None,
         UiIntent::Command(CONFIRM_INSTALL_COMMAND) => {
             props.requested.as_ref().map(|prompt| FeatureAction::ConfirmInstall(prompt.request.clone()))
         }

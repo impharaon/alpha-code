@@ -71,12 +71,13 @@ use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
 use codepuppy_platform::web_surface::{
-    BackendOperation, EpochWipeReport, McpAppBinding, OffscreenCaptureSpec, SurfaceSpec, WalletOwner,
-    preview_document_url,
+    BackendOperation, EpochWipeReport, McpAppBinding, OffscreenCaptureSpec, SurfaceBounds, SurfacePlacement,
+    SurfaceSpec, WalletOwner, preview_document_url,
 };
 use codepuppy_platform::{
     EgressProxyHost, EgressTarget, HostTarget, ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend,
-    PreviewDocumentSource, ProxyFence, PtySessionSpec, PtySize, WebSurfaceError, directory_identity, host_target,
+    PreviewDocumentSource, ProxyFence, PtySessionSpec, PtySize, WebSurfaceError, WebSurfaceHandle, directory_identity,
+    host_target,
 };
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
@@ -90,6 +91,7 @@ use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
+use feature_workspace::FeatureAction as WorkspaceAction;
 use fixtures::endpoint;
 use packages::{PLUGIN_ENTRY, definition, host_code, install, pid, prefixed};
 use production::*;
@@ -660,6 +662,56 @@ fn every_web_surface_profile_opens_on_the_production_carrier() {
         assert_eq!(frame, shown.slot.is_none().then_some((1600, 1200)));
     }
     assert!(stored(&root), "the wallet session has its storage");
+}
+
+/// `web.surface`, EP-13: a web page of the workspace that is opened in a window is loaded by the
+/// carrier Production wires, from the bytes the host was let read, where the layout has its region. The
+/// polls the windows make bring it there, take it off another page and close it, without the thread that
+/// draws using the disk.
+#[test]
+fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_window_draws_it() {
+    const PAGE: &str = "<!doctype html><h1>季度报告</h1>";
+    let root = TempRoot::new("g6-preview", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let folder = PathBuf::from(outside.config().workspace.unwrap().as_str());
+    std::fs::write(folder.join("report.html"), PAGE).unwrap();
+    let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    host.set_surface(window, Surface::Workspace);
+    let step = |rt: &mut Runtime<WindowShell>| {
+        for _ in 0..2 {
+            host.flush_background();
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+            rt.settle_all();
+        }
+        host.poll_background();
+    };
+    step(&mut rt);
+    let used = host.runtime_diagnostics().frame().blocking_io();
+    let page = WebSurfaceHandle(1);
+    assert!(carrier.backend().surface(page).is_none(), "a start opens no web view");
+
+    host.workspace_action(window, WorkspaceAction::OpenFile { path: "report.html".to_owned() }).unwrap();
+    step(&mut rt);
+    let shown = carrier.backend().surface(page).expect("web.surface: nobody opened the view of the page");
+    assert_eq!(shown.document.unwrap().body.as_deref(), Some(PAGE.as_bytes()));
+    let key = Some(feature_workspace::PREVIEW_SURFACE_KEY);
+    let region = rt.elements().into_iter().find(|info| info.key.as_deref() == key).unwrap();
+    let [x, y, width, height] = region.rect.map(f32::round);
+    let bounds = SurfaceBounds { x: x as i32, y: y as i32, width: width as u32, height: height as u32 };
+    let placed = Some(SurfacePlacement::Attached { bounds, focused: false });
+    assert_eq!(carrier.placement(page), placed);
+
+    host.set_surface(window, Surface::Settings);
+    step(&mut rt);
+    assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached), "it covers no other page");
+    host.set_surface(window, Surface::Workspace);
+    step(&mut rt);
+    assert_eq!(carrier.placement(page), placed);
+    host.workspace_action(window, WorkspaceAction::CloseWorkspace).unwrap();
+    step(&mut rt);
+    assert!(carrier.backend().surface(page).is_none(), "closed with its folder");
+    assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "nothing of it is the UI thread's");
 }
 
 /// The directories below `Partitions/` of `root`.

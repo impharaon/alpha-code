@@ -171,16 +171,15 @@ fn write_file(key: &DraftKey, base: &[u8], bytes: &[u8], roots: &ProtectedRoots)
     written.or_else(|_| if holds().is_ok_and(|now| now == bytes) { Ok(()) } else { Err(NOT_SAVED) })
 }
 
-/// Stores `folder` as the one the next start opens. Off the frame only.
-fn store_last_folder(store: &AppStateFileStore, folder: Option<&CanonicalDirectory>) {
+/// Writes one thing down for the next start. The lanes write to the same document, so one that was
+/// changed meanwhile is read again. A document that cannot be read is kept as it is. Off the frame only.
+pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateCommand) {
     for _ in 0..STORE_ATTEMPTS {
-        // A state that cannot be read is kept as it is: the next start then opens no folder.
         let Ok(document) = store.read() else { return };
-        if document.state().last_active_workspace.as_ref() == folder {
-            return;
-        }
-        let command = AppStateCommand::SetLastActiveWorkspace(folder.cloned());
-        if store.apply(app_state_revision(&document), command) != Err(AppStateWriteError::Conflict) {
+        let state = document.state();
+        if state.apply(command.clone()) == state
+            || store.apply(app_state_revision(&document), command.clone()) != Err(AppStateWriteError::Conflict)
+        {
             return;
         }
     }
@@ -207,7 +206,8 @@ impl HostCore {
         let Some(folder) = self.workspace.service.take_unstored_folder() else { return };
         let (store, stored) = (self.app.app_state.clone(), folder.clone());
         let write = move || -> HostApply {
-            store_last_folder(&store, stored.as_ref());
+            // One that cannot be stored leaves the next start without a folder.
+            store_app_state(&store, &AppStateCommand::SetLastActiveWorkspace(stored));
             Box::new(|_, _, _| None)
         };
         if self.submit_lane_work(None, LaneName::Folder, write) == Err(TaskSubmitError::QueueFull) {
@@ -546,8 +546,8 @@ impl HostCore {
         }
     }
 
-    /// Tells the preview pane of `window` whether the window draws the region of its native view now: not
-    /// on another page, nor while the file is edited in its place.
+    /// Tells the preview pane of `window` whether the window draws the region of its native view now, not
+    /// on another page nor while the file is edited in its place, and where that is.
     fn follow_region(&mut self, window: WindowId) {
         let is_on_page = self.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Workspace);
         let file = self.shown_file(window).filter(|_| is_on_page);
@@ -557,6 +557,23 @@ impl HostCore {
         let previews = &self.previews.service;
         if previews.shows_region(window) != shown && previews.pane(window).is_some() {
             self.preview(codepuppy_preview::Command::ShowRegion { window, shown }).ok();
+        }
+        let Some(state) = self.windows.get(&window).filter(|_| shown) else { return };
+        let mode = state.summary.surface.mode();
+        // What another entry of the pane had is gone with it, and the layout may have stayed the same.
+        if let Some(bounds) = state.preview_region.filter(|bounds| self.previews.service.wants_place(window, *bounds)) {
+            self.preview(codepuppy_preview::Command::PlaceNative { window, mode, bounds }).ok();
+        }
+    }
+
+    /// Brings the native view of every window to what its preview pane says now. A view that could not be
+    /// opened is tried again at the next poll.
+    pub(super) fn follow_preview_views(&mut self) {
+        let Some(views) = self.previews.views.clone() else { return };
+        let has_views = self.previews.service.has_native_views();
+        // The one that is gone is closed too.
+        if std::mem::replace(&mut self.previews.had_views, has_views) || has_views {
+            views.follow_panes(&self.previews.service.snapshot());
         }
     }
 
@@ -1352,6 +1369,15 @@ impl DesktopHost {
         surfaces.follow_panes(&panes, binding)
     }
 
+    /// The layout of `window` has `bounds` for the native view of its preview.
+    pub fn place_preview(&self, window: WindowId, bounds: codepuppy_preview::NativeBounds) {
+        let mut core = self.core.borrow_mut();
+        if let Some(state) = core.windows.get_mut(&window) {
+            state.preview_region = Some(bounds);
+        }
+        core.follow_region(window);
+    }
+
     /// Preview effects (reads to start or cancel, native views to show or hide) since the last take.
     pub fn take_preview_effects(&self) -> Vec<codepuppy_preview::Effect> {
         std::mem::take(&mut self.core.borrow_mut().previews.effects)
@@ -2140,6 +2166,62 @@ mod tests {
         assert_eq!(state.last_active_workspace, Some(path));
     }
 
+    fn platform_model(name: &str) -> codepuppy_contracts::models::ModelKey {
+        use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
+        let (provider_id, model_id) = (ProviderId::new("codepuppy").unwrap(), ModelId::new(name).unwrap());
+        ModelKey { source: ModelSource::Platform, provider_id, model_id }
+    }
+
+    #[test]
+    fn the_folder_and_the_model_of_the_last_run_are_both_there_after_a_restart() {
+        let data = Arc::new(Folder::new("restart-both", &[]));
+        let folder = Folder::new("restart-both-folder", &[]);
+        let model = platform_model("fable");
+        let start = |folder: Option<&Folder>| {
+            let host = host_over(&data, folder, |environment| environment.start = StartOrder::AfterFirstFrame);
+            let shell = host.open_window(Surface::Workspace);
+            let window = shell.window();
+            shell.headless((1280.0, 1800.0), Env::new(false, 2.0)).frame(0.0);
+            host.schedule_l2_restore();
+            settle(&host);
+            (host, window)
+        };
+        let (host, window) = start(Some(&folder));
+        host.models_action(window, feature_models::FeatureAction::Select(model.clone())).unwrap();
+        settle(&host);
+        drop(host);
+
+        let (host, window) = start(None);
+        assert_eq!(host.chat(window).map(|chat| chat.directory), Some(folder.directory()));
+        assert_eq!(host.core.borrow().window_models(window).selected, Some(model));
+    }
+
+    #[test]
+    fn what_two_lanes_write_down_for_the_next_start_is_all_there_then() {
+        let data = Arc::new(Folder::new("two-writers", &[]));
+        let host = host_over(&data, None, |_| {});
+        let store = host.core.borrow().app.app_state.clone();
+        let together = std::sync::Barrier::new(2);
+        for round in 0..40 {
+            let folder = CanonicalDirectory::new(format!("/work/{round}")).unwrap();
+            let model = platform_model(&format!("fable-{round}"));
+            std::thread::scope(|scope| {
+                for command in [
+                    AppStateCommand::SetLastActiveWorkspace(Some(folder.clone())),
+                    AppStateCommand::SetSelectedModel(Some(model.clone())),
+                ] {
+                    let (store, together) = (store.clone(), &together);
+                    scope.spawn(move || {
+                        together.wait();
+                        store_app_state(&store, &command);
+                    });
+                }
+            });
+            let state = store.read().unwrap().state();
+            assert_eq!((state.last_active_workspace, state.window.selected_model), (Some(folder), Some(model)));
+        }
+    }
+
     #[test]
     fn a_link_or_a_folder_chosen_meanwhile_is_not_replaced_by_the_last_one() {
         let data = Arc::new(Folder::new("overtaken", &[]));
@@ -2798,7 +2880,7 @@ mod tests {
             ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, SurfaceSpec, WalletOwner, WebSurfaceCarrier,
             WebSurfaceHandle,
         };
-        use codepuppy_preview::{Command, NativeBounds, OverlayKind};
+        use codepuppy_preview::{Command, OverlayKind};
         const PAGE: &str = "<!doctype html><h1>报告</h1>";
         let folder = Folder::new("native", &[("report.html", PAGE), ("other.html", "<p>other</p>")]);
         let grants = Arc::new(Granting { root: folder.directory(), is_revoked: AtomicBool::new(false) });
@@ -2832,13 +2914,14 @@ mod tests {
             draw(rt);
             assert_eq!(host.follow_previews(&surfaces, binding), []);
         };
-        let place = || {
-            let bounds = NativeBounds { x: 640, y: 48, width: 480, height: 600 };
-            let mode = Surface::Workspace.mode();
-            host.preview_command(Command::PlaceNative { window, mode, bounds }).unwrap();
+        // Where the page has the region of the view now.
+        let region = |rt: &Runtime<WindowShell>| {
+            let key = Some(feature_workspace::PREVIEW_SURFACE_KEY);
+            let drawn = rt.elements().into_iter().find(|info| info.key.as_deref() == key).unwrap();
+            let [x, y, width, height] = drawn.rect.map(f32::round);
+            SurfaceBounds { x: x as i32, y: y as i32, width: width as u32, height: height as u32 }
         };
-        let full = SurfaceBounds { x: 640, y: 48, width: 480, height: 600 };
-        let on_screen = Some(SurfacePlacement::Attached { bounds: full, focused: true });
+        let attached = |bounds, focused| Some(SurfacePlacement::Attached { bounds, focused });
         let body = |handle| {
             let state = carrier.backend().surface(handle)?;
             Some(String::from_utf8(state.document?.body?.to_vec()).unwrap())
@@ -2846,14 +2929,22 @@ mod tests {
         let open = |rt: &mut Runtime<WindowShell>, path: &str| {
             host.workspace_action(window, WorkspaceAction::OpenFile { path: path.to_owned() }).unwrap();
             step(rt);
-            place();
-            step(rt);
         };
 
         open(&mut rt, "report.html");
         let page = WebSurfaceHandle(1);
         carrier.focus(page).unwrap();
+        let on_screen = attached(region(&rt), true);
         assert_eq!((body(page).as_deref(), carrier.placement(page)), (Some(PAGE), on_screen));
+        assert!(region(&rt).width > 400 && region(&rt).height > 200, "there is room for a page: {:?}", region(&rt));
+        // The window grows, and the view goes where the page has its region then.
+        rt.set_viewport((1500.0, 1800.0), 2.0);
+        step(&mut rt);
+        assert_ne!(attached(region(&rt), true), on_screen);
+        assert_eq!(carrier.placement(page), attached(region(&rt), true));
+        rt.set_viewport((1280.0, 1800.0), 2.0);
+        step(&mut rt);
+        assert_eq!(carrier.placement(page), on_screen);
 
         // On another page of the same window nothing of it covers what is drawn there; it comes back as it was.
         for elsewhere in [Surface::Conversation, Surface::Models, Surface::Settings] {
@@ -2875,9 +2966,8 @@ mod tests {
         press(&mut rt, "workspace/file-edit");
         step(&mut rt);
         assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached));
-        // Given up, the file is read again, and its view comes back once the layout has a place for it.
+        // Given up, the file is read again and its view comes back.
         press(&mut rt, "workspace/file-discard");
-        place();
         step(&mut rt);
         assert_eq!((carrier.placement(page), body(page).as_deref()), (on_screen, Some(PAGE)));
 
@@ -2912,7 +3002,6 @@ mod tests {
         grants.is_revoked.store(false, Ordering::SeqCst);
         let view_id = McpAppViewId::new(APP).unwrap();
         host.open_preview(window, PreviewResourceRef::McpAppView { view_id }).unwrap();
-        place();
         step(&mut rt);
         let app = WebSurfaceHandle(3);
         assert!(body(app).unwrap().contains(r#"<iframe src="codepuppy-mcp-app://app-a1/""#));

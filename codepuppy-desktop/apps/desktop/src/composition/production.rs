@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use codepuppy_account::{EnvironmentTier, GatewayError, ProcessEndpointOverrides};
 use codepuppy_automation::AutomationEnginePort;
 use codepuppy_cloud::CloudTransportPort;
-use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WebSurfaceProfile};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WebSurfaceProfile, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
@@ -20,16 +20,17 @@ use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::proxy::DirectDialer;
-use codepuppy_platform::web_surface::EpochWipeReport;
+use codepuppy_platform::web_surface::{EpochWipeReport, PreviewSurfaces};
 use codepuppy_platform::{
     BrowserError, BrowserOpener, CatalogSignatureVerifier, CloudRouteTable, Ed25519Verifier, EgressProxyHost,
     HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, ManagedWebSurfaceCarrier, MasterKey,
     MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway, PlatformCloudTransport,
-    PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs, ProxyFence,
-    PtySupervisor, SecretSource, SignInClient, SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure,
-    WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceHandle, WebSurfaceRequest,
+    PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs,
+    PreviewDocumentSource, ProxyFence, PtySupervisor, SecretSource, SignInClient, SystemBrowserOpener, SystemClock,
+    SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError, WebSurfaceHandle,
+    WebSurfaceRequest,
 };
-use codepuppy_preview::PreviewReadPort;
+use codepuppy_preview::{PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
 use codepuppy_storage::{CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, resolve_data_layout};
 use codepuppy_workspace::WorkspaceFsPorts;
@@ -46,6 +47,7 @@ use super::{
     AccountEpochSink, Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder,
     WalletPagePort, boot_id_mint, compose_with_sealer,
 };
+use crate::application::PreviewViewsPort;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
 use crate::bindings::account::{AccountGateway, process_endpoints};
@@ -327,6 +329,10 @@ impl HostEnvironment {
         let gateway = ports
             .account_gateway
             .ok_or(CompositionError::MissingProvider { capability: "account.sign-in", port: "AccountGateway" })?;
+        let previews = PaneViews {
+            carrier: Arc::clone(&ports.web_surfaces),
+            surfaces: PreviewSurfaces::new(Arc::clone(&ports.web_surfaces)),
+        };
         let wallet = Arc::new(WalletSurface::new(ports.web_surfaces, ports.wallet_page));
         Ok(HostEnvironment {
             clock: ports.clock,
@@ -360,10 +366,30 @@ impl HostEnvironment {
             pty: Some(ports.pty),
             customization: Some(ports.customization),
             preview_reader: ports.preview_reader.map(Wired::into_port),
+            preview_views: Some(Arc::new(previews)),
             account_link: Some(ports.account_link),
             diagnostics: ports.diagnostics,
             start: StartOrder::AfterFirstFrame,
         })
+    }
+}
+
+// ── the previews ─────────────────────────────────────────────────────────────────────────────
+
+/// The web views of the preview panes, on the carrier the wallet is on: a new account ends them all.
+struct PaneViews {
+    carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
+    surfaces: PreviewSurfaces<PlatformWebSurfaceBackend>,
+}
+
+impl PreviewViewsPort for PaneViews {
+    fn serve_documents(&self, source: Arc<dyn PreviewDocumentSource>) {
+        self.carrier.backend().serve_documents(source);
+    }
+
+    fn follow_panes(&self, panes: &Snapshot) -> Vec<(WindowId, WebSurfaceError)> {
+        // Nothing in this build runs the proxy of an MCP application, so none is bound and none opens.
+        self.surfaces.follow_panes(panes, |_| None)
     }
 }
 

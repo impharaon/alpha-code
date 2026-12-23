@@ -19,15 +19,16 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use codepuppy_account::Command as AccountCommand;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, EngineGeneration, EnginePurpose, InboxItemId, ServerOwner,
     SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
-use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, LeaseOwner};
+use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, LeaseOwner, Redacted};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_desktop::composition::engine::{
     EngineAnswer, EngineChild, EngineDemand, EngineHold, EngineInstanceId, EngineSite, EngineStart,
@@ -58,6 +59,17 @@ use production::*;
 use support::*;
 
 const SUBJECT: &str = "acct_user_1";
+
+/// Saves the user's own key of the provider whose models the engine of these tests registers: without one
+/// nothing is sent to it.
+fn save_own_key(host: &DesktopHost) {
+    let (provider, api_key) = (ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("sk-own")));
+    let account = host.account_service().unwrap();
+    // Off the thread that draws, as the page saves it.
+    let save = move || account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
+    std::thread::spawn(save).join().unwrap();
+    host.account_changed();
+}
 
 /// A signed-in host over `root` whose last engine run registered the platform model.
 fn signed_in_host(root: &TempRoot, outside: &Outside) -> (DesktopHost, WindowId, Runtime<WindowShell>) {
@@ -272,6 +284,7 @@ fn unknown_registrations_are_discovered_by_starting_the_engine_and_counted_as_th
     let (window, _rt) = open_drawn(&host, Surface::Models);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     assert_eq!(outside.engine.start_count(), 0, "not knowing the models is no reason to start by itself");
+    save_own_key(&host);
 
     press_send(&host, window, "which model?");
     poll_until(&host, "the registrations", |host| {
@@ -309,7 +322,7 @@ fn a_picker_that_waits_for_the_models_gets_them_although_the_account_changes_mea
 }
 
 #[test]
-fn an_automation_runs_on_its_own_engine_and_one_that_does_not_start_leaves_no_run() {
+fn an_automation_runs_on_the_one_engine_and_one_that_does_not_start_leaves_no_run() {
     let root = TempRoot::new("c4-automation", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let host = outside.start(&root);
@@ -326,8 +339,8 @@ fn an_automation_runs_on_its_own_engine_and_one_that_does_not_start_leaves_no_ru
     host.flush_background();
     let run = host.automation_snapshot().unwrap().runs[0].clone();
     assert!(matches!(run.phase, RunPhase::Running { .. }), "{:?}", run.phase);
-    assert_eq!(outside.engine.starts_for(EnginePurpose::Automation), 2);
-    assert_eq!(outside.engine.starts_for(EnginePurpose::Interactive), 0, "a run never takes the chat's engine");
+    assert_eq!(outside.engine.starts_for(EnginePurpose::Interactive), 2);
+    assert_eq!(outside.engine.starts_for(EnginePurpose::Automation), 0, "a run takes the one engine there is");
 
     outside.idle();
     host.poll_background();
@@ -526,6 +539,8 @@ fn what_a_real_engine_reports_reaches_the_timeline_and_the_end_of_a_turn_lets_th
     let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
     let host = composed.desktop_host(outside.config());
     let (window, mut rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    save_own_key(&host);
     host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
 
     // The engine reports the end of this turn before it answers the prompt.

@@ -25,7 +25,6 @@ use codepuppy_contracts::primitives::{
 };
 use codepuppy_contracts::settings::MemorySettings;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
-use codepuppy_engine::PermissionRules;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, FenceGrantFailure,
@@ -33,8 +32,7 @@ use codepuppy_permissions::directory_fence::{
 use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::{
-    AccountPartition, CapabilityRule, CapabilityRulesDocument, ExecutionContext, GovernanceMaterialized, LayerView,
-    PolicyInputs, PolicyPartition, PolicySelector, PolicyVerdict, RuleEffect, TierMode, WorkspacePartition, evaluate,
+    AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, WorkspacePartition,
 };
 use codepuppy_platform::fence::real_path;
 use codepuppy_platform::{
@@ -50,11 +48,9 @@ use codepuppy_workspace::{
     WorkspaceFsPorts, WorkspaceService, memory_context_limit, resolve_location,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::engine::{DirectoryOpened, LazyEngine};
 use super::{PlatformWriteHardening, SettingsPortsBox};
-use crate::application::approval_desk::EngineRequest;
 
 /// The directory of every open workspace, as the host attached it. The preview adapter reads it on
 /// whatever thread the preview domain asks from.
@@ -321,144 +317,6 @@ fn sha1_hex(text: &str) -> String {
 pub fn is_remembered(stores: &PolicyJsonStores, partition: &PolicyPartition, facts: &ApprovalFacts) -> bool {
     let Ok(RawReadOutcome::Bytes(bytes)) = stores.read(PolicyDocument::CapabilityRules) else { return false };
     CapabilityRulesDocument::decode(&bytes).is_ok_and(|document| document.remembers(partition, facts))
-}
-
-/// Whether the permissions domain lets the call `facts` state run without a card once the user has
-/// permissions approved automatically, under what is saved now for its `project` and for the `user` and
-/// under the rules of the user's own configuration, which are written for what the engine `asked`.
-/// A refusal, an ask rule and a document this build cannot read leave the call to the user.
-pub fn passes_unasked(
-    stores: &PolicyJsonStores,
-    project: Option<&PolicyPartition>,
-    user: Option<&PolicyPartition>,
-    facts: &ApprovalFacts,
-    asked: &EngineRequest,
-) -> bool {
-    let document = match stores.read(PolicyDocument::CapabilityRules) {
-        Ok(RawReadOutcome::Missing) => Some(CapabilityRulesDocument::default()),
-        Ok(RawReadOutcome::Bytes(bytes)) => CapabilityRulesDocument::decode(&bytes).ok(),
-        Err(_) => None,
-    };
-    let mut own = own_rules(stores);
-    let governance = governance(stores, own.as_mut());
-    let resources: Vec<_> = asked.resources.iter().map(String::as_str).collect();
-    let held_back = own.as_ref().map(|own| {
-        let effect = own.hold_back(&asked.action, &resources).or(asked.by_rule.then_some(RuleEffect::Ask));
-        let selector = PolicySelector::Tool(facts.canonical_tool_id.clone());
-        effect.map(|effect| CapabilityRule { selector, effect, binding_evidence_digest: None })
-    });
-    // They hold in every project, so what is saved for one does not lift them.
-    let rules_of = |partition: Option<&PolicyPartition>| {
-        let saved = partition.zip(document.as_ref()).map(|(partition, document)| document.rules_for(partition));
-        saved.into_iter().flatten().chain(held_back.clone().flatten()).collect::<Vec<_>>()
-    };
-    let (project, user) = (rules_of(project), rules_of(user));
-    let known = document.is_some() && held_back.is_some();
-    let layer = |rules| if known { LayerView::Rules(rules) } else { LayerView::Quarantined };
-    let inputs = PolicyInputs {
-        governance: &governance,
-        session: &[],
-        project: layer(&project),
-        user: layer(&user),
-        tier: TierMode::AutoApprove,
-        context: ExecutionContext::Interactive,
-    };
-    matches!(evaluate(facts, &inputs).verdict, PolicyVerdict::Allow(_))
-}
-
-/// The permission rules the user wrote in their `config.jsonc`; `None` when it is there and cannot be
-/// read, so nobody knows what they want to be asked about.
-fn own_rules(stores: &PolicyJsonStores) -> Option<PermissionRules> {
-    // The documents of one data root lie where its layout has them.
-    let governance = stores.path(PolicyDocument::GovernanceMaterialized);
-    let depth = Path::new(relative_path(LayoutKey::GovernanceMaterialized)).components().count();
-    let config = governance.ancestors().nth(depth)?.join(relative_path(LayoutKey::Config));
-    match read_raw(&config) {
-        Ok(RawReadOutcome::Missing) => Some(PermissionRules::default()),
-        Ok(RawReadOutcome::Bytes(bytes)) => PermissionRules::of_config(&bytes).ok(),
-        Err(_) => None,
-    }
-}
-
-/// The managed layer of this data root. The document that exists today only hides, disables and
-/// rewrites built-in agents, skills and commands, which the engine itself carries out
-/// (`projectBuiltinPolicy` in `packages/ui-mac/src/main/codepuppy-builtin-policy.ts`): it sets no
-/// ceiling for approvals, and the permission rules it gives an agent join those of the user in `rules`.
-/// One that says anything else, or says it in another form, is not understood, so it refuses.
-fn governance(stores: &PolicyJsonStores, rules: Option<&mut PermissionRules>) -> GovernanceMaterialized {
-    let bytes = match stores.read(PolicyDocument::GovernanceMaterialized) {
-        Ok(RawReadOutcome::Missing) => return GovernanceMaterialized::Unmanaged,
-        Ok(RawReadOutcome::Bytes(bytes)) => bytes,
-        Err(_) => return GovernanceMaterialized::Unreadable,
-    };
-    let mut unused = PermissionRules::default();
-    let rules = rules.unwrap_or(&mut unused);
-    let understood = serde_json::from_slice::<Value>(&bytes).is_ok_and(|document| is_builtin_policy(&document))
-        && rules.add_governed_agents(&bytes).is_ok();
-    if understood { GovernanceMaterialized::Unmanaged } else { GovernanceMaterialized::Unreadable }
-}
-
-/// A member a document may have, and whether a value is of its form.
-type Member = (&'static str, fn(&Value) -> bool);
-
-/// Whether `value` is an object with no other members than `known`, each of its form.
-fn has_only(value: &Value, known: &[Member]) -> bool {
-    value.as_object().is_some_and(|record| {
-        record.iter().all(|(key, value)| known.iter().any(|(name, valid)| name == key && valid(value)))
-    })
-}
-
-/// Whether `value` is an object whose every member has this form.
-fn each(value: &Value, valid: fn(&Value) -> bool) -> bool {
-    value.as_object().is_some_and(|record| record.values().all(valid))
-}
-
-/// Whether `value` is the document [`governance`] knows, member for member as `materializeEdits` writes it.
-fn is_builtin_policy(value: &Value) -> bool {
-    const REQUIRED: [&str; 2] = ["keys", "document"];
-    fn path(value: &Value) -> bool {
-        value.as_array().is_some_and(|path| path.iter().all(Value::is_string))
-    }
-    fn on(value: &Value) -> bool {
-        value == &Value::Bool(true)
-    }
-    fn positive(value: &Value) -> bool {
-        value.as_u64().is_some_and(|number| number > 0)
-    }
-    fn verdict(value: &Value) -> bool {
-        value == "allow" || value == "deny"
-    }
-    fn agent(value: &Value) -> bool {
-        let fields: [Member; 10] = [
-            ("hidden", on),
-            ("disable", on),
-            ("prompt", Value::is_string),
-            ("model", Value::is_string),
-            ("description", Value::is_string),
-            ("variant", Value::is_string),
-            ("color", Value::is_string),
-            ("temperature", Value::is_number),
-            ("steps", positive),
-            ("permission", Value::is_object),
-        ];
-        has_only(value, &fields)
-    }
-    fn command(value: &Value) -> bool {
-        value.get("template").is_some()
-            && has_only(value, &[("template", Value::is_string), ("description", Value::is_string)])
-    }
-    fn permission(value: &Value) -> bool {
-        has_only(value, &[("skill", |skills| each(skills, verdict))])
-    }
-    fn document(value: &Value) -> bool {
-        let agents: fn(&Value) -> bool = |agents| each(agents, agent);
-        has_only(value, &[("agent", agents), ("command", |all| each(all, command)), ("permission", permission)])
-    }
-    REQUIRED.iter().all(|name| value.get(name).is_some())
-        && has_only(
-            value,
-            &[("keys", |keys| keys.as_array().is_some_and(|keys| keys.iter().all(path))), ("document", document)],
-        )
 }
 
 /// [`persist_rules_in`] one partition.

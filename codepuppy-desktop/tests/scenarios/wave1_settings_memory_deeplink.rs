@@ -86,7 +86,12 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
             "settings/memory-max-items-option#2",
         ),
         ("settings/tab-keybinds", "settings/keybinds-reset", "settings/tab-models", "settings/new-chat-option#2"),
-        ("settings/tab-permissions", "settings/auto-approve", "settings/tab-notifications", "settings/notify-errors"),
+        (
+            "settings/tab-general",
+            "settings/show-reasoning-summaries",
+            "settings/tab-notifications",
+            "settings/notify-errors",
+        ),
     ];
     for (tab1, edit1, tab2, edit2) in rounds {
         press_only(&mut rt1, tab1);
@@ -115,7 +120,8 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
         [(String::from("plugin.custom"), String::from("mod+8"))],
         "the reset drops listed commands only"
     );
-    assert_eq!(ui.permissions.auto_approve, !before.permissions.auto_approve);
+    assert_eq!(ui.general.show_reasoning_summaries, !before.general.show_reasoning_summaries);
+    assert_eq!(ui.permissions, before.permissions, "no control of any page edits them (U-27)");
     assert_eq!(ui.memory.inject, !before.memory.inject);
     assert_eq!(ui.memory.max_items, 3);
     assert_ne!(ui.models.new_chat, before.models.new_chat);

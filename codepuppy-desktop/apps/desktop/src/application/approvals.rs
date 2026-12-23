@@ -131,9 +131,7 @@ impl HostCore {
         let (fence, clock) = (self.fence(), Arc::clone(&self.clock));
         let (changed, answered) = {
             let mut desk = self.desk();
-            // Nothing is approved automatically here: the engine asks about what the tier of a chat leaves
-            // to the user, and about nothing else (EP-08).
-            (desk.follow_held(&shown, &fence, clock.as_ref()), desk.answered_before(false, clock.as_ref()))
+            (desk.follow_held(&shown, &fence, clock.as_ref()), desk.answered_before(clock.as_ref()))
         };
         if changed {
             self.publish_approvals();

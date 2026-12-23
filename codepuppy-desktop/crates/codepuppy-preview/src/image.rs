@@ -21,13 +21,12 @@ mod vp8_tables;
 mod vp8l;
 mod webp;
 
-/// The most pixels an image may have: those of the largest cameras in phones.
-const MAX_PIXELS: usize = 50_000_000;
-/// The most a decoder holds of anything at a time.
+/// The most memory one buffer takes: what a decoder holds of an image, and the pixels of a picture. It is
+/// the only bound on the size of an image. A decoder that would hold more reads nothing. A picture has
+/// every pixel of its image, up to 67 108 864 of them (8192 by 8192); of a larger image as few pixels
+/// become one as make it fit. The renderer brings a side that is too long for the graphics card down by
+/// itself.
 const MAX_HELD_BYTES: usize = 256 * 1024 * 1024;
-/// The longest side of a picture. A larger image is scaled down: no pane shows more of it, and no more
-/// is kept.
-const MAX_SIDE: usize = 4096;
 
 /// The pixels of an image as they are drawn: sRGB red, green, blue and straight alpha, rows from the top.
 #[derive(Clone, PartialEq, Eq)]
@@ -77,6 +76,12 @@ pub fn decode_picture(job: &PictureJob, source: &[u8]) -> Option<Picture> {
     }
 }
 
+/// The bytes of a buffer of these factors; `None` when it would take more than [`MAX_HELD_BYTES`].
+fn held<const N: usize>(factors: [usize; N]) -> Option<usize> {
+    let bytes = factors.into_iter().try_fold(1_usize, usize::checked_mul)?;
+    (bytes <= MAX_HELD_BYTES).then_some(bytes)
+}
+
 /// Takes the rows of an image from the top and makes the picture of them, smaller when it has to be.
 struct Canvas<'a> {
     width: usize,
@@ -91,23 +96,25 @@ struct Canvas<'a> {
 }
 
 impl<'a> Canvas<'a> {
-    /// `None` for an image without pixels or with too many.
+    /// `None` for an image without pixels.
     fn new(width: usize, height: usize, cancel: &'a CancellationToken) -> Option<Self> {
-        let pixels = width.checked_mul(height)?;
-        if !(1..=MAX_PIXELS).contains(&pixels) {
+        if width == 0 || height == 0 {
             return None;
         }
-        let step = width.max(height).div_ceil(MAX_SIDE);
-        let across = width.div_ceil(step);
-        let sums = if step > 1 { vec![[0; 4]; across] } else { Vec::new() };
-        let rgba = Vec::with_capacity(across * height.div_ceil(step) * 4);
-        Some(Self { width, height, step, sums, taken: 0, rgba, cancel })
+        let fits = |step: &usize| held([width.div_ceil(*step), height.div_ceil(*step), 4]).is_some();
+        let step = (1..=width.max(height)).find(fits)?;
+        let sums = if step > 1 { vec![[0; 4]; width.div_ceil(step)] } else { Vec::new() };
+        Some(Self { width, height, step, sums, taken: 0, rgba: Vec::new(), cancel })
     }
 
     /// The next row; `None` when nobody waits for the picture any more.
     fn push(&mut self, row: &[u8]) -> Option<()> {
         if self.cancel.is_cancelled() {
             return None;
+        }
+        if self.taken == 0 {
+            // Only now: an image may say any size and have no pixels.
+            self.rgba.reserve_exact(self.width.div_ceil(self.step) * self.height.div_ceil(self.step) * 4);
         }
         self.taken += 1;
         if self.step == 1 {
@@ -469,33 +476,89 @@ mod tests {
         assert_eq!(decode_picture(&stopped, include_bytes!("../samples/pillow-rgb.png")), None);
     }
 
+    /// A black and white PNG with these rows, its pixels packed eight to a byte and not compressed.
+    fn stored_png(width: u32, rows: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |name: &[u8; 4], data: &[u8]| {
+            let named = [name.as_slice(), data].concat();
+            bytes.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+            bytes.extend_from_slice(&named);
+            bytes.extend_from_slice(&png::crc32(&named).to_be_bytes());
+        };
+        let height = u32::try_from(rows.len()).unwrap();
+        chunk(b"IHDR", &[&width.to_be_bytes()[..], &height.to_be_bytes(), &[1, 0, 0, 0, 0]].concat());
+        let raw: Vec<u8> = rows.iter().flat_map(|row| [&[0][..], row].concat()).collect();
+        let length = u16::try_from(raw.len()).unwrap();
+        let block = [&[0x78, 0x01, 1][..], &length.to_le_bytes(), &(!length).to_le_bytes(), &raw].concat();
+        let (low, high) = raw.iter().fold((1_u32, 0_u32), |(low, high), byte| {
+            let low = (low + u32::from(*byte)) % 65_521;
+            (low, (high + low) % 65_521)
+        });
+        chunk(b"IDAT", &[block, (high << 16 | low).to_be_bytes().to_vec()].concat());
+        chunk(b"IEND", &[]);
+        bytes
+    }
+
     #[test]
-    fn an_image_that_says_it_is_huge_takes_no_memory_and_a_large_one_is_scaled_down() {
+    fn a_large_image_keeps_every_pixel_it_has() {
+        // Wider than any screen: a plan or a long chart is read by its single pixels.
+        let width = 10_000_u32;
+        let rows: Vec<Vec<u8>> = [0b1010_1010, 0b0101_0101].map(|bits| vec![bits; width as usize / 8]).into();
+        let picture = decoded(&stored_png(width, &rows)).unwrap();
+        assert_eq!((picture.width, picture.height), (width, 2));
+        for (at, pixel) in picture.rgba.chunks(4).enumerate() {
+            let (x, y) = (at % width as usize, at / width as usize);
+            let level = if (x + y) % 2 == 0 { 255 } else { 0 };
+            assert_eq!(pixel, [level, level, level, 255], "{x}, {y}");
+        }
+    }
+
+    #[test]
+    fn an_image_that_says_it_is_huge_takes_no_memory() {
         let sized = |width: u32, height: u32| {
             let mut bytes = include_bytes!("../samples/pillow-rgb.png").to_vec();
             bytes[16..20].copy_from_slice(&width.to_be_bytes());
             bytes[20..24].copy_from_slice(&height.to_be_bytes());
+            let sum = png::crc32(&bytes[12..29]);
+            bytes[29..33].copy_from_slice(&sum.to_be_bytes());
             bytes
         };
-        for (width, height) in [(0, 24), (u32::MAX, u32::MAX), (100_000, 100_000)] {
+        assert!(decoded(&sized(40, 24)).is_some(), "the sample itself");
+        for (width, height) in [(0, 24), (u32::MAX, u32::MAX), (1, u32::MAX), (100_000, 100_000), (9_000, 9_000)] {
             assert_eq!(decoded(&sized(width, height)), None, "{width} x {height}");
         }
+        // The largest a WebP can say of itself, in either of its kinds: 16384 by 16384 pixels.
+        let mut lossless = bytes_of(LOSSLESS_WEBP);
+        lossless[21..25].copy_from_slice(&[0xff, 0xff, 0xff, 0x0f]);
+        let mut lossy = bytes_of(LOSSY_WEBP);
+        lossy[26..30].copy_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
+        for bytes in [lossless, lossy] {
+            assert!(ImageSummary::of(&bytes).size.is_some_and(|(width, _)| width >= 16_383));
+            assert_eq!(decoded(&bytes), None);
+        }
+    }
+
+    #[test]
+    fn only_a_picture_that_would_not_fit_its_buffer_is_scaled_down_and_by_as_little_as_makes_it_fit() {
+        let cancel = CancellationToken::new();
+        let most = MAX_HELD_BYTES / 4;
+        let step = |width, height| Canvas::new(width, height, &cancel).map(|canvas| canvas.step);
+        assert_eq!([step(8_192, 8_192), step(most, 1), step(1, most)], [Some(1); 3]);
+        assert_eq!([step(8_193, 8_192), step(most + 1, 1), step(16_384, 16_384)], [Some(2); 3]);
+        assert_eq!([step(0, 1), step(1, 0)], [None; 2]);
 
         // Two rows and columns become one, each colour as strong as its alpha.
-        let cancel = CancellationToken::new();
-        let (width, height) = (MAX_SIDE + 1, 3);
-        let mut canvas = Canvas::new(width, height, &cancel).unwrap();
+        let (width, height) = (5, 3);
+        let mut canvas = Canvas { step: 2, sums: vec![[0; 4]; 3], ..Canvas::new(width, height, &cancel).unwrap() };
         for row in 0..height {
             let pixel: [u8; 4] = if row == 0 { [200, 100, 0, 255] } else { [0, 0, 90, 0] };
             canvas.push(&pixel.repeat(width)).unwrap();
         }
         let picture = canvas.finish().unwrap();
-        assert_eq!((picture.width as usize, picture.height), (width.div_ceil(2), 2));
+        assert_eq!((picture.width, picture.height), (3, 2));
         let (first, second) = picture.rgba.split_at(picture.width as usize * 4);
         assert!(first.chunks(4).all(|pixel| pixel == [200, 100, 0, 128]), "{:?}", &first[..4]);
         assert!(second.iter().all(|value| *value == 0));
-
-        assert!(Canvas::new(MAX_PIXELS, 1, &cancel).is_some() && Canvas::new(MAX_PIXELS + 1, 1, &cancel).is_none());
     }
 
     #[test]

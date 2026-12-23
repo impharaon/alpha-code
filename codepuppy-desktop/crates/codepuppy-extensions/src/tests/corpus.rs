@@ -92,6 +92,6 @@ pub(crate) fn own_reasons(refusal: &InstallRefusal) -> Vec<String> {
     match refusal {
         InstallRefusal::Unreadable(field) => vec![format!("Unreadable({field})")],
         InstallRefusal::Rejected(rejection) => rejection.diagnostics.iter().map(|item| variant(&item.code)).collect(),
-        other => vec![format!("{other:?}")],
+        other => vec![format!("{other:?}").replace('"', "")],
     }
 }

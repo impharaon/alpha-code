@@ -60,13 +60,20 @@ test("shared package corpus: every definition decodes to its recorded digest or 
   }
 })
 
+test("shared package corpus: a sign-in callback is an address that URL reads", () => {
+  for (const [redirectUri, accepted] of corpus.callbackAddresses as [string, boolean][]) {
+    const result = decodePluginPackageV2(corpusDefinition({ name: redirectUri, base: "bundle", change: { "/entries/4/oauth/oauth/redirectUri": redirectUri }, kernel: "ok" }))
+    expect(result.ok ? [] : codes(result.errors), redirectUri).toEqual(accepted ? [] : ["schema /entries/4"])
+  }
+})
+
 test("shared package corpus: one package never decides for its catalog siblings unless it is malformed", () => {
   for (const item of corpus.catalogs) {
     const packages = item.packages.map(({ case: name, ...envelope }) => {
       const manifest = corpusDefinition(corpusCases.find(item => item.name === name)!)
       return { id: manifest.id, manifest, ...envelope }
     })
-    const result = decodePluginCatalogV2({ schema: "codepuppy.plugin-catalog.v2", version: "2026-12-23.1", generatedAt: "2026-12-23T00:00:00Z", kernelRevision: 9, packages })
+    const result = decodePluginCatalogV2({ schema: "codepuppy.plugin-catalog.v2", version: "2026-12-23.1", generatedAt: "2026-12-23T00:00:00Z", kernelRevision: item.kernelRevision ?? 9, packages })
     if (Array.isArray(item.kernel)) expect(result.ok ? [] : codes(result.errors), item.name).toEqual(expected(item.kernel))
     else expect(result.ok && { usable: result.usable.map(entry => entry.manifest.id), needsNewerApp: result.needsNewerApp }, item.name).toEqual(item.kernel)
   }

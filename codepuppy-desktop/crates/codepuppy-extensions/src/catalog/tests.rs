@@ -115,7 +115,7 @@ fn shared_corpus_catalogs_keep_or_refuse_the_same_packages() {
             "schema": CATALOG_SCHEMA,
             "version": "2026-12-23.1",
             "generatedAt": "2026-12-23T00:00:00Z",
-            "kernelRevision": 9,
+            "kernelRevision": item.get("kernelRevision").cloned().unwrap_or(json!(9)),
             "packages": envelopes.collect::<Vec<_>>(),
         }));
         let refusal = match (&item["kernel"], catalog) {
@@ -128,21 +128,40 @@ fn shared_corpus_catalogs_keep_or_refuse_the_same_packages() {
             }
             (_, answer) => panic!("{name}: {answer:?}"),
         };
-        if let CatalogRefusal::Package { id, refusal: InstallRefusal::Rejected(rejection) } = &refusal {
-            let index = item["packages"].as_array().unwrap().len() - 1;
-            let found: Vec<Value> = rejection
-                .diagnostics
-                .iter()
-                .map(|found| {
-                    let code = match &found.code {
-                        AdmissionDiagnosticCode::Definition(code) => code.as_str(),
-                        AdmissionDiagnosticCode::UnsupportedKernelRevision { .. } => "kernel-too-old",
-                        other => panic!("{name}: {other:?}"),
-                    };
-                    json!([code, format!("/packages/{index}/manifest{}", found.pointer)])
-                })
-                .collect();
-            assert_eq!(json!(found), item["kernel"], "{name}: {id:?}");
+        // The kernel's findings when it is the definition that is refused, and otherwise this host's own reason.
+        match &refusal {
+            CatalogRefusal::Package { id, refusal: InstallRefusal::Rejected(rejection) } => {
+                let index = item["packages"].as_array().unwrap().len() - 1;
+                let found: Vec<Value> = rejection
+                    .diagnostics
+                    .iter()
+                    .map(|found| {
+                        let code = match &found.code {
+                            AdmissionDiagnosticCode::Definition(code) => code.as_str(),
+                            AdmissionDiagnosticCode::UnsupportedKernelRevision { .. } => "kernel-too-old",
+                            other => panic!("{name}: {other:?}"),
+                        };
+                        json!([code, format!("/packages/{index}/manifest{}", found.pointer)])
+                    })
+                    .collect();
+                assert_eq!((json!(found), &item["native"]), (item["kernel"].clone(), &Value::Null), "{name}");
+                assert_eq!(*id, refused_id(&corpus, &item["packages"][index]), "{name}");
+            }
+            CatalogRefusal::Package { id, refusal } => {
+                let reasons = crate::tests::corpus::own_reasons(refusal).join(", ");
+                assert_eq!(json!(format!("Package({}, {reasons})", id.as_str())), item["native"], "{name}");
+            }
+            CatalogRefusal::DuplicatePackage(id) => {
+                assert_eq!(json!(format!("DuplicatePackage({})", id.as_str())), item["native"], "{name}");
+            }
+            other => assert_eq!(json!(format!("{other:?}")), item["native"], "{name}"),
         }
     }
+}
+
+/// The id an envelope of the corpus gives its package: its own, or the one of the definition.
+fn refused_id(corpus: &Value, envelope: &Value) -> PackageId {
+    let case = corpus["cases"].as_array().unwrap().iter().find(|case| case["name"] == envelope["case"]).unwrap();
+    let manifest: Value = serde_json::from_str(&crate::tests::corpus::text(corpus, case)).unwrap();
+    PackageId::new(envelope.get("id").unwrap_or(&manifest["id"]).as_str().unwrap()).unwrap()
 }

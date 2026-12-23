@@ -401,6 +401,27 @@ fn shared_corpus_definitions_get_the_kernels_answer_digest_and_findings() {
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// The addresses a sign-in may return to are the ones `new URL` reads: its short and hexadecimal IPv4 forms are
+/// addresses, and a name that no domain can have is none.
+#[test]
+fn shared_corpus_callback_addresses_are_read_as_the_kernels_url_reads_them() {
+    let corpus = crate::tests::corpus::definitions();
+    let mut wrong = Vec::new();
+    for item in corpus["callbackAddresses"].as_array().unwrap() {
+        let mut value = corpus["bases"]["bundle"].clone();
+        value["entries"][4]["oauth"]["oauth"]["redirectUri"] = item[0].clone();
+        let found = match crate::definition::PackageDefinition::read(&value) {
+            Ok(_) => Vec::new(),
+            Err(refusal) => kernel_findings(&refusal).into_iter().map(|(code, at)| format!("{code} {at}")).collect(),
+        };
+        let expected = if item[1] == true { Vec::new() } else { vec![String::from("schema /entries/4")] };
+        if found != expected {
+            wrong.push(format!("{}: {found:?}", item[0]));
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// A component is the same component alone or beside others: its entry and its own files.
 #[test]
 fn a_component_keeps_its_digest_whatever_else_the_package_carries() {

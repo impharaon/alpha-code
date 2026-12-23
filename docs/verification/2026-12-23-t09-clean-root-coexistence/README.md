@@ -30,7 +30,7 @@ bun scripts/native-package/verify-coexistence.ts
 
 ## 钥匙串
 
-每次运行新建一个随机名称、随机密码的钥匙串文件，用完即删，中途失败也会删。建立、读写和删除它的 `security` 命令都指明这个文件，并使用临时主目录，所以不会改机主的默认钥匙串和搜索列表，也不会弹窗。
+每次运行新建一个随机名称、随机密码的钥匙串文件，用完即删，中途失败也会删。建立、读写和删除它的 `security` 命令都指明这个文件，其中建立和删除还使用临时主目录，所以不会改机主的默认钥匙串和搜索列表，也不会弹窗。
 
 只有两条只读查询故意不指明文件：`security list-keychains` 和 `security default-keychain`。它们沿用运行测试者自己的环境（运行时换成临时主目录，查的就是临时主目录），因为要核对的正是运行者的搜索列表和默认钥匙串里没有出现测试用的钥匙串。`list-keychains` 必须成功。`default-keychain` 要么成功，要么明确回答“没有默认钥匙串”（本机实测退出码 1，`SecKeychainCopyDefault: A default keychain could not be found.`）。其他失败一律判为测试失败，不会当成“没有找到”。
 

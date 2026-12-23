@@ -17,7 +17,7 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 use crate::{
     AutomationContext, AutomationEnginePort, AutomationStoragePort, EngineRefusal, StageRequest, StagedProbe,
-    TurnOutcome,
+    TurnOutcome, UnattendedRunsPort,
 };
 
 /// Compile check: any type with both automation ports is a [`crate::Ports`], usable as `dyn Ports`.
@@ -94,6 +94,12 @@ pub(crate) struct ModelEngine {
     unreachable_probes: AtomicUsize,
     steer_ignored: AtomicBool,
     steer_receipt_lost: AtomicBool,
+    /// The runs it knows as unattended.
+    known: Mutex<Vec<StagedPromptRef>>,
+    /// Turns that started while it did not know that nobody attends them.
+    attended: AtomicUsize,
+    /// How many of the next lists it does not confirm.
+    unconfirmed_lists: AtomicUsize,
 }
 
 impl ModelEngine {
@@ -116,6 +122,21 @@ impl ModelEngine {
         self.steer_receipt_lost.store(true, Ordering::SeqCst);
     }
 
+    /// The next `count` lists of unattended runs are not confirmed, and not taken in.
+    pub fn confirm_none_of_the_next(&self, count: usize) {
+        self.unconfirmed_lists.store(count, Ordering::SeqCst);
+    }
+
+    /// Another engine takes its place: the inbox outlives it, what it was told does not.
+    pub fn restart(&self) {
+        self.known.lock().unwrap().clear();
+    }
+
+    /// The runs it knows as unattended.
+    pub fn unattended(&self) -> Vec<StagedPromptRef> {
+        self.known.lock().unwrap().clone()
+    }
+
     pub fn finish(&self, staged: &StagedPromptRef, outcome: TurnOutcome) {
         self.items.lock().unwrap().insert(staged.message_id.clone(), Item::Finished(outcome));
     }
@@ -133,8 +154,25 @@ impl ModelEngine {
         self.stages.lock().unwrap().len()
     }
 
+    /// The turns that started, none of which waits for a person.
     pub fn execution_count(&self) -> usize {
+        assert_eq!(self.attended.load(Ordering::SeqCst), 0, "a turn started that nobody was known to be absent from");
         self.executions.load(Ordering::SeqCst)
+    }
+}
+
+impl UnattendedRunsPort for ModelEngine {
+    fn confirm(&self, runs: &[StagedPromptRef]) -> bool {
+        if self.unconfirmed_lists.load(Ordering::SeqCst) > 0 {
+            self.unconfirmed_lists.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        self.tell(runs);
+        true
+    }
+
+    fn tell(&self, runs: &[StagedPromptRef]) {
+        *self.known.lock().unwrap() = runs.to_vec();
     }
 }
 
@@ -179,6 +217,9 @@ impl AutomationEnginePort for ModelEngine {
                 let turn = TurnId::new(format!("turn_{}", staged.message_id)).unwrap();
                 items.insert(staged.message_id.clone(), Item::Running(turn));
                 self.executions.fetch_add(1, Ordering::SeqCst);
+                if !self.known.lock().unwrap().contains(staged) {
+                    self.attended.fetch_add(1, Ordering::SeqCst);
+                }
             }
             Some(_) => {}
             None => return Err(MutationFailure::definite(EngineRefusal::SessionNotFound)),
@@ -238,7 +279,8 @@ impl Harness {
     }
 
     pub fn ctx(&self) -> AutomationContext<'_> {
-        AutomationContext { engine: &self.engine, storage: &self.storage, ids: &self.ids, clock: &self.clock }
+        let (engine, storage) = (&self.engine, &self.storage);
+        AutomationContext { engine, unattended: engine, storage, ids: &self.ids, clock: &self.clock }
     }
 }
 

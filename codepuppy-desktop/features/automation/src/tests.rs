@@ -12,7 +12,7 @@ fn id(value: &str) -> AutomationId {
 }
 
 fn run(value: &str, badge: RunBadge) -> RunView {
-    RunView { run_id: AutomationRunId::new(value).unwrap(), badge }
+    RunView { run_id: AutomationRunId::new(value).unwrap(), badge, note: None }
 }
 
 fn task(name: &str, enabled: bool, last_run: Option<RunView>) -> AutomationRowView {
@@ -48,6 +48,7 @@ fn props(last_run: Option<RunView>) -> ViewProps {
         history: every_state_history(),
         cloud_jobs: Vec::new(),
         new_task: Some(new_task("", "")),
+        changed_task: None,
     }
 }
 
@@ -67,6 +68,18 @@ fn empty() -> ViewProps {
         history: Vec::new(),
         cloud_jobs: Vec::new(),
         new_task: Some(new_task("", "")),
+        changed_task: None,
+    }
+}
+
+fn changed(field: TaskField) -> ChangedTaskView {
+    ChangedTaskView {
+        id: id("auto_每日简报"),
+        name: String::from("每日简报"),
+        instructions: String::from("写一份简报"),
+        field,
+        schedules: vec![String::from("每天 09:00（UTC+8）"), String::from("每小时")],
+        schedule: 0,
     }
 }
 
@@ -126,6 +139,7 @@ fn every_state_validates_and_resolves_in_both_locales() {
     let mut cases = vec![empty(), many];
     cases.extend(RunBadge::ALL.into_iter().map(|badge| props(Some(run("run_last", badge)))));
     cases.push(ViewProps { history: Vec::new(), ..props(None) });
+    cases.extend(TaskField::ALL.map(|field| ViewProps { changed_task: Some(changed(field)), ..props(None) }));
     for props in cases {
         let tree = view(&props);
         assert_eq!(tree.validate(), Ok(()), "{props:?}");
@@ -184,6 +198,93 @@ fn a_new_task_takes_what_is_typed_or_the_message_and_a_schedule_and_is_only_made
     assert!(runtime(&unread, Locale::ZhCn).find("automation/new-create").is_none());
     assert_eq!(intent_action(&unread, UiIntent::Command(CREATE_COMMAND)), None);
     assert_eq!(intent_action(&unread, UiIntent::Choose { listbox: "automation/new-schedule", index: 0 }), None);
+}
+
+#[test]
+fn the_selected_task_is_opened_for_changes_and_removed() {
+    // Also while a run of it goes on.
+    let props = props(Some(run("run_last", RunBadge::Running)));
+    let mut rt = runtime(&props, Locale::ZhCn);
+    for (key, label, action) in [
+        ("automation/edit", "编辑", FeatureAction::Change(id("auto_每日简报"))),
+        ("automation/delete", "删除", FeatureAction::Delete(id("auto_每日简报"))),
+    ] {
+        let button = element(&rt, key);
+        assert_eq!((button.role, button.label.as_deref(), button.disabled), ("button", Some(label), false));
+        let intent = press(&mut rt, key).unwrap();
+        assert_eq!(intent_action(&props, intent), Some(action));
+    }
+    for command in [EDIT_COMMAND, DELETE_COMMAND] {
+        assert_eq!(intent_action(&empty(), UiIntent::Command(command)), None, "there is no task");
+    }
+}
+
+#[test]
+fn a_changed_task_shows_one_text_at_a_time_and_is_saved_whole_or_left_as_it_was() {
+    let chooses = |listbox, index| UiIntent::Choose { listbox, index };
+    for (field, label, text) in
+        [(TaskField::Name, "显示名称", "每日简报"), (TaskField::Instructions, "输入消息", "写一份简报")]
+    {
+        let props = ViewProps { changed_task: Some(changed(field)), ..props(None) };
+        let tree = view(&props);
+        assert!(matches!(
+            tree.find(INSTRUCTIONS_INPUT_KEY),
+            Some(Node::TextInput { value, editable: true, .. }) if value == text
+        ));
+        assert!(tree.find("automation/new-create").is_none(), "the one text field is taken");
+        assert_eq!(intent_action(&props, UiIntent::Command(CREATE_COMMAND)), None);
+        assert_eq!(intent_action(&props, chooses("automation/new-schedule", 0)), None);
+
+        let mut rt = runtime(&props, Locale::ZhCn);
+        assert_eq!(element(&rt, INSTRUCTIONS_INPUT_KEY).label.as_deref(), Some(label));
+        for (key, action) in [
+            ("automation/change-field-choice#0", FeatureAction::WriteField(TaskField::Name)),
+            ("automation/change-field-choice#1", FeatureAction::WriteField(TaskField::Instructions)),
+            ("automation/change-schedule-choice#1", FeatureAction::ChooseChangedSchedule(1)),
+            ("automation/change-discard", FeatureAction::DiscardChange),
+            (
+                "automation/change-save",
+                FeatureAction::Update {
+                    id: id("auto_每日简报"),
+                    name: String::from("每日简报"),
+                    instructions: String::from("写一份简报"),
+                    schedule: 0,
+                },
+            ),
+        ] {
+            let intent = press(&mut rt, key).unwrap_or_else(|| panic!("{key} does nothing"));
+            assert_eq!(intent_action(&props, intent), Some(action));
+        }
+        assert_eq!(intent_action(&props, chooses("automation/change-schedule", 2)), None, "it is not on offer");
+        assert_eq!(intent_action(&props, chooses("automation/change-field", 2)), None);
+    }
+
+    // Without a name or anything to do it is no task.
+    let whole = changed(TaskField::Name);
+    for blank in [
+        ChangedTaskView { name: String::from(" "), ..whole.clone() },
+        ChangedTaskView { instructions: String::new(), ..whole },
+    ] {
+        let props = ViewProps { changed_task: Some(blank), ..props(None) };
+        let mut rt = runtime(&props, Locale::ZhCn);
+        assert!(element(&rt, "automation/change-save").disabled);
+        assert_eq!(press(&mut rt, "automation/change-save"), None);
+        assert_eq!(intent_action(&props, UiIntent::Command(SAVE_COMMAND)), None);
+    }
+    for command in [SAVE_COMMAND, DISCARD_COMMAND] {
+        assert_eq!(intent_action(&props(None), UiIntent::Command(command)), None, "nothing is being changed");
+    }
+}
+
+#[test]
+fn a_run_says_why_it_did_not_start() {
+    let note = String::from("自动化任务不能以无沙盒方式运行");
+    let refused = RunView { note: Some(note.clone()), ..run("run_last", RunBadge::Failed) };
+    let rt = runtime(&props(Some(refused)), Locale::ZhCn);
+    assert_eq!(element(&rt, "automation/last-run").label.as_deref(), Some("失败"));
+    assert_eq!(element(&rt, "automation/last-run-note").text, Some(note));
+    let failed = runtime(&props(Some(run("run_last", RunBadge::Failed))), Locale::ZhCn);
+    assert!(failed.find("automation/last-run-note").is_none());
 }
 
 #[test]

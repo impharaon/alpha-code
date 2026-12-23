@@ -5,6 +5,10 @@
 //! the ledger says it is staged, so a lost receipt is reconciled on the next start by a read-only
 //! probe and the slot fires exactly once. A run's report opens read-only in the preview pane.
 //!
+//! Nobody attends a run, and the desktop's extension in the engine has to know that before the turn
+//! starts: otherwise what the run asks for waits for a person until it runs out. [`UnattendedList`]
+//! hands every engine the whole list and waits until it works by it.
+//!
 //! [`ScheduleWatch`] is what the schedule's poll remembers. The poll reads the published copy of the
 //! state and never the host itself, which a worker may be holding while it talks to the engine.
 
@@ -15,17 +19,21 @@ use std::time::Duration;
 use codepuppy_automation::{
     AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask, BeginOutcome,
     DomainError, DueWork, EngineRefusal, LinkedCloudJob, RecoveredRun, RunPhase, RunRecord, ScheduleSpec, Snapshot,
-    StageRequest, StagedProbe, TurnOutcome,
+    StageRequest, StagedProbe, TaskEdit, TurnOutcome, UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
     AutomationId, AutomationRunId, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef, WindowId,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
-use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
+use codepuppy_contracts::primitives::{AmbiguousCause, LeaseGeneration, LeaseOwner, MutationFailure};
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState};
+use codepuppy_engine::UnattendedDelivery;
+use codepuppy_engine::sidecar_wire::UnattendedSession;
 use codepuppy_platform::WakeDetector;
+use feature_automation::TaskField;
 
-use crate::composition::engine::LazyEngine;
+use crate::composition::engine::{EngineDemand, EngineHold, LazyEngine};
+use crate::runtime::ResourceKey;
 
 /// How often a run that has not ended is looked up.
 pub(crate) const FOLLOW_EVERY: Duration = Duration::from_secs(5);
@@ -34,6 +42,10 @@ pub(crate) const FOLLOW_EVERY: Duration = Duration::from_secs(5);
 pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// How often the cloud is asked about the jobs a run waits for.
 pub(crate) const CLOUD_EVERY: Duration = Duration::from_secs(15);
+/// How long an engine may take to say that it knows which runs nobody attends.
+const UNATTENDED_WITHIN: Duration = Duration::from_secs(10);
+/// The agent of the automatic tier, which every run works as.
+const AUTOMATIC_AGENT: &str = "build";
 
 /// The schedules a new automation can be made with: every hour, every day and every week from the
 /// moment it is made. They need no time zone, which the host does not know.
@@ -51,6 +63,42 @@ pub struct NewAutomation {
     pub(crate) message: String,
     /// Index of its schedule in [`NEW_SCHEDULES`].
     pub(crate) schedule: usize,
+}
+
+/// A change of an automation a window writes and has not saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskDraft {
+    pub(crate) id: AutomationId,
+    pub(crate) name: String,
+    pub(crate) prompt: String,
+    /// Which of the two the page's text field holds now.
+    pub(crate) field: TaskField,
+    /// The schedules on offer: the one it has, then those of a new automation.
+    pub(crate) schedules: Vec<ScheduleSpec>,
+    /// Index of the chosen one.
+    pub(crate) schedule: usize,
+    /// What the text field held for a new automation, given back when the change is done.
+    pub(crate) set_aside: String,
+}
+
+impl TaskDraft {
+    fn of(task: &AutomationTask, set_aside: String) -> Self {
+        let mut schedules = NEW_SCHEDULES.to_vec();
+        let schedule = schedules.iter().position(|offered| *offered == task.schedule).unwrap_or_else(|| {
+            schedules.insert(0, task.schedule);
+            0
+        });
+        let (id, name, prompt) = (task.id.clone(), task.name.clone(), task.prompt.clone());
+        Self { id, name, prompt, field: TaskField::Instructions, schedules, schedule, set_aside }
+    }
+
+    /// The text the page's field stands for.
+    pub(crate) fn text(&mut self) -> &mut String {
+        match self.field {
+            TaskField::Name => &mut self.name,
+            TaskField::Instructions => &mut self.prompt,
+        }
+    }
 }
 
 /// Why an automation action did not take effect.
@@ -82,6 +130,76 @@ impl AutomationEnginePort for NoEngine {
 
     fn probe(&self, _: &StagedPromptRef) -> StagedProbe {
         StagedProbe::Unreachable { cause: AmbiguousCause::Transport }
+    }
+}
+
+/// The list of unattended runs an engine was handed last.
+struct Told {
+    engine: (ResourceKey, LeaseGeneration),
+    runs: Vec<StagedPromptRef>,
+    /// It said that it works by them.
+    confirmed: bool,
+}
+
+type ToldLast = Arc<Mutex<Option<Told>>>;
+
+/// Hands the engine of automation runs the list of those nobody attends.
+struct UnattendedList {
+    /// `None` for an engine that is always there: it has no extension that would ask anybody.
+    engine: Option<Arc<LazyEngine>>,
+    demand: EngineDemand,
+    told: ToldLast,
+}
+
+impl UnattendedList {
+    fn new(engine: Option<&Arc<LazyEngine>>, demand: EngineDemand, told: &ToldLast) -> Self {
+        Self { engine: engine.cloned(), demand, told: Arc::clone(told) }
+    }
+
+    /// Hands `engine`, the one that runs now, the list unless it was handed that one already. Whether it
+    /// works by it.
+    fn publish(&self, engine: &LazyEngine, runs: &[StagedPromptRef], limit: Duration) -> bool {
+        let purpose = self.demand.purpose;
+        let running = engine.key(purpose).ok().and_then(|key| {
+            let slot = engine.registry().view(&key).filter(|slot| slot.state() == RuntimeState::Ready)?;
+            Some((key, slot.generation))
+        });
+        let Some(running) = running else { return false };
+        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = told.as_ref().filter(|told| told.engine == running);
+        // An engine that was told nothing knows of no run.
+        let (same, confirmed) = last.map_or((runs.is_empty(), true), |told| (told.runs == runs, told.confirmed));
+        if same && (confirmed || limit.is_zero()) {
+            return confirmed;
+        }
+        let sessions = runs.iter().map(|staged| UnattendedSession {
+            session_id: staged.session_id.as_str().to_owned(),
+            agent: Some(String::from(AUTOMATIC_AGENT)),
+            prompt_id: staged.message_id.as_str().to_owned(),
+        });
+        let delivery = engine.publish_unattended(purpose, sessions.collect(), limit);
+        let confirmed = delivery == UnattendedDelivery::Acknowledged;
+        if delivery != UnattendedDelivery::NotDelivered {
+            *told = Some(Told { engine: running, runs: runs.to_vec(), confirmed });
+        }
+        confirmed
+    }
+}
+
+impl UnattendedRunsPort for UnattendedList {
+    fn confirm(&self, runs: &[StagedPromptRef]) -> bool {
+        let Some(engine) = &self.engine else { return true };
+        // The engine the run is about to be sent to, kept until it has answered.
+        let Ok(held) = engine.request_blocking(LeaseOwner::Application, self.demand) else { return false };
+        let has_extension = held.ports().live.extension_active();
+        let _held = EngineHold::new(Arc::clone(engine), held);
+        !has_extension || self.publish(engine, runs, UNATTENDED_WITHIN)
+    }
+
+    fn tell(&self, runs: &[StagedPromptRef]) {
+        if let Some(engine) = &self.engine {
+            self.publish(engine, runs, Duration::ZERO);
+        }
     }
 }
 
@@ -162,14 +280,27 @@ pub struct AutomationHost {
     engine: Option<Arc<dyn AutomationEnginePort>>,
     /// The engine behind it when it starts on demand.
     on_demand: Option<Arc<LazyEngine>>,
+    told: ToldLast,
     recovered: Vec<RecoveredRun>,
     watch: Arc<ScheduleWatch>,
-    chosen: ChosenSchedules,
+    writing: WindowsWriting,
 }
 
-/// The schedule each window chose for the automation it is about to make, as an index into
-/// [`NEW_SCHEDULES`]. Every copy of the state shares it.
-type ChosenSchedules = Arc<Mutex<BTreeMap<WindowId, usize>>>;
+/// What a scheduled run needs its engine for.
+const SCHEDULED: EngineDemand = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+/// What a run the user starts needs it for.
+const BY_HAND: EngineDemand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+
+/// What a window writes on the automations page.
+#[derive(Debug, Default)]
+struct Writing {
+    /// The schedule of the automation it is about to make, as an index into [`NEW_SCHEDULES`].
+    schedule: usize,
+    change: Option<TaskDraft>,
+}
+
+/// What each window writes. Every copy of the state shares it.
+type WindowsWriting = Arc<Mutex<BTreeMap<WindowId, Writing>>>;
 
 /// A copy of the automation state for reading: pages and snapshots read it while a change may be
 /// running on the host's background worker, so drawing never waits for the ledger.
@@ -178,7 +309,7 @@ pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
     recovered: Vec<RecoveredRun>,
     watch: Arc<ScheduleWatch>,
-    chosen: ChosenSchedules,
+    writing: WindowsWriting,
 }
 
 impl AutomationHost {
@@ -207,9 +338,10 @@ impl AutomationHost {
             storage,
             engine,
             on_demand,
+            told: ToldLast::default(),
             recovered: Vec::new(),
             watch: Arc::default(),
-            chosen: Arc::default(),
+            writing: Arc::default(),
         }
     }
 
@@ -218,7 +350,9 @@ impl AutomationHost {
     pub(crate) fn restore(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) {
         self.service = AutomationService::load(self.storage.as_ref());
         if let (Ok(service), Some(engine)) = (self.service.as_mut(), self.engine.as_ref()) {
-            let ctx = AutomationContext { engine: engine.as_ref(), storage: self.storage.as_ref(), ids, clock };
+            let unattended = UnattendedList::new(self.on_demand.as_ref(), SCHEDULED, &self.told);
+            let (engine, storage) = (engine.as_ref(), self.storage.as_ref());
+            let ctx = AutomationContext { engine, unattended: &unattended, storage, ids, clock };
             self.recovered = service.recover_on_startup(&ctx);
         }
     }
@@ -229,9 +363,10 @@ impl AutomationHost {
     }
 
     /// Reads the ledger again after the data root was emptied: whatever it holds now is the state,
-    /// and nothing is written.
+    /// and nothing is written. No change of an automation that was there before survives.
     pub fn reload(&mut self) {
         self.service = AutomationService::load(self.storage.as_ref());
+        self.writing.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.recovered.clear();
     }
 
@@ -241,7 +376,7 @@ impl AutomationHost {
             service: self.service.clone(),
             recovered: self.recovered.clone(),
             watch: Arc::clone(&self.watch),
-            chosen: Arc::clone(&self.chosen),
+            writing: Arc::clone(&self.writing),
         }
     }
 
@@ -271,7 +406,8 @@ impl AutomationHost {
             None if needs_engine => return Err(AutomationError::EngineOffline),
             None => &NoEngine,
         };
-        let ctx = AutomationContext { engine, storage: self.storage.as_ref(), ids, clock };
+        let unattended = UnattendedList::new(self.on_demand.as_ref(), SCHEDULED, &self.told);
+        let ctx = AutomationContext { engine, unattended: &unattended, storage: self.storage.as_ref(), ids, clock };
         Ok(act(service, &ctx)?)
     }
 
@@ -305,12 +441,37 @@ impl AutomationHost {
         let Some(on_demand) = self.on_demand.clone() else {
             return self.with(true, ids, clock, |service, ctx| service.run_now(id, ctx));
         };
-        let by_hand = on_demand.automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+        let by_hand = on_demand.automation(BY_HAND.policy, BY_HAND.reason);
+        let unattended = UnattendedList::new(Some(&on_demand), BY_HAND, &self.told);
         let begun = self.with(true, ids, clock, |service, ctx| {
-            service.run_now(id, &AutomationContext { engine: &by_hand, ..*ctx })
+            service.run_now(id, &AutomationContext { engine: &by_hand, unattended: &unattended, ..*ctx })
         });
-        self.release_ended();
+        self.close_ended(ids, clock);
         begun
+    }
+
+    /// Changes a task as the user asked. A run it already has goes on.
+    pub fn update(
+        &mut self,
+        id: &AutomationId,
+        edit: TaskEdit,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        self.with(false, ids, clock, |service, ctx| service.update_task(id, edit, ctx))
+    }
+
+    /// Removes a task from the ledger, which needs no engine. A run of it that has not ended is stopped
+    /// by the next turn of the schedule, which is due at once.
+    pub fn delete(
+        &mut self,
+        id: &AutomationId,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        self.with(false, ids, clock, |service, ctx| service.delete_task(id, ctx))?;
+        self.watch.watched().followed = None;
+        Ok(())
     }
 
     /// One turn of the schedule: looks up every unfinished run, so one that has ended no longer
@@ -356,7 +517,17 @@ impl AutomationHost {
         })
     }
 
-    /// The engine a run held may be reclaimed once the run is over, however it ended.
+    /// The engine a run held may be reclaimed once the run is over, however it ended. Only then does the
+    /// ledger let go of the runs of a removed task.
+    fn close_ended(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) {
+        self.release_ended();
+        self.with(false, ids, clock, |service, ctx| {
+            service.forget_deleted(ctx);
+            Ok(())
+        })
+        .ok();
+    }
+
     fn release_ended(&self) {
         let (Some(on_demand), Ok(service)) = (&self.on_demand, &self.service) else { return };
         let held = on_demand.running_turns();
@@ -372,7 +543,7 @@ impl AutomationHost {
     /// Starts every due slot.
     pub fn tick(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) -> Result<usize, AutomationError> {
         let started = self.with(true, ids, clock, |service, ctx| service.tick(ctx).map(|report| report.started.len()));
-        self.release_ended();
+        self.close_ended(ids, clock);
         started
     }
 
@@ -393,7 +564,7 @@ impl AutomationHost {
         clock: &dyn ClockPort,
     ) -> Result<RunPhase, AutomationError> {
         let phase = self.with(false, ids, clock, |service, ctx| service.settle(run, outcome, ctx));
-        self.release_ended();
+        self.close_ended(ids, clock);
         phase
     }
 
@@ -404,7 +575,7 @@ impl AutomationHost {
         clock: &dyn ClockPort,
     ) -> Result<RunPhase, AutomationError> {
         let phase = self.with(true, ids, clock, |service, ctx| service.cancel(run, ctx));
-        self.release_ended();
+        self.close_ended(ids, clock);
         phase
     }
 
@@ -437,12 +608,34 @@ impl AutomationView {
 
     /// The schedule `window` chose for the automation it is about to make; the first one until it did.
     pub(crate) fn chosen_schedule(&self, window: WindowId) -> usize {
-        self.chosen.lock().unwrap_or_else(PoisonError::into_inner).get(&window).copied().unwrap_or_default()
+        self.writing().get(&window).map(|writing| writing.schedule).unwrap_or_default()
     }
 
     /// `window` chose the schedule at `index` of [`NEW_SCHEDULES`].
     pub(crate) fn choose_schedule(&self, window: WindowId, index: usize) {
-        self.chosen.lock().unwrap_or_else(PoisonError::into_inner).insert(window, index);
+        self.writing().entry(window).or_default().schedule = index;
+    }
+
+    fn writing(&self) -> MutexGuard<'_, BTreeMap<WindowId, Writing>> {
+        self.writing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `window` starts to change `task`. `typed` is what its text field holds now.
+    pub(crate) fn start_change(&self, window: WindowId, task: &AutomationTask, typed: String) {
+        let mut writing = self.writing();
+        let change = &mut writing.entry(window).or_default().change;
+        let set_aside = change.take().map_or(typed, |earlier| earlier.set_aside);
+        *change = Some(TaskDraft::of(task, set_aside));
+    }
+
+    /// The change `window` writes, as it was left when its text field was last put away.
+    pub(crate) fn change(&self, window: WindowId) -> Option<TaskDraft> {
+        self.writing().get(&window)?.change.clone()
+    }
+
+    /// Goes on with `change`, or with none.
+    pub(crate) fn put_change(&self, window: WindowId, change: Option<TaskDraft>) {
+        self.writing().entry(window).or_default().change = change;
     }
 
     /// Why nothing can run while the ledger is unreadable.

@@ -23,7 +23,13 @@ fn signed_in(balance: Option<MoneyMinor>, reauth_required: bool) -> AccountViewS
 }
 
 fn props(state: AccountViewState) -> ViewProps {
-    ViewProps { state, cloud_runs: Vec::new(), edition: AccountEditionChoice::Intl, manual_endpoints: false }
+    ViewProps {
+        state,
+        cloud_runs: Vec::new(),
+        wallet: None,
+        edition: AccountEditionChoice::Intl,
+        manual_endpoints: false,
+    }
 }
 
 fn cny(minor: i64) -> MoneyMinor {
@@ -239,4 +245,16 @@ fn a_signed_in_account_lists_its_cloud_tasks_with_their_state() {
     assert_eq!((*total_count, items.len()), (25, 20), "the list says how many there are");
     let signed_out = ViewProps { state: AccountViewState::SignedOut, ..props };
     assert!(view(&signed_out).find("account/cloud").is_none(), "nobody's tasks are shown signed out");
+}
+
+#[test]
+fn an_open_wallet_says_where_it_is_and_only_while_its_account_is_shown() {
+    let address = "https://wallet.example.com/wallet";
+    let open = ViewProps { wallet: Some(address.to_owned()), ..props(signed_in(None, false)) };
+    let drawn = runtime(&open, Locale::ZhCn);
+    assert_eq!(element(&drawn, "account/wallet-address").text.as_deref(), Some(address));
+    assert!(drawn.find("account/wallet-not-drawn").is_some());
+    let gone = ViewProps { state: AccountViewState::SignedOut, ..open };
+    assert!(runtime(&gone, Locale::ZhCn).find("account/wallet-address").is_none());
+    assert!(runtime(&props(signed_in(None, false)), Locale::ZhCn).find("account/wallet-address").is_none());
 }

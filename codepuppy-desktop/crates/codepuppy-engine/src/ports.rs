@@ -2,6 +2,7 @@
 //! an effect: it is written at most once. A refusal the engine stated is definite, as is a request
 //! that never left; anything else is ambiguous and is only ever looked up, never sent again.
 
+use codepuppy_automation::AUTOMATIC_AGENT;
 use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalDirectory, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
@@ -169,7 +170,9 @@ impl EngineConnectionHandle {
 
     /// Creates a session under an id minted here, in a directory as the engine names it. The engine
     /// returns the existing one for an id it already has, so this can be repeated.
-    /// An automation run says so in `run`, which keeps its session off the lists of conversations.
+    /// An automation run says so in `run`, which keeps its session off the lists of conversations, and works
+    /// as [`AUTOMATIC_AGENT`]: nobody is there to pick another, and the agent a user picked for new
+    /// conversations is none of its business.
     fn create_session(
         &self,
         session: &SessionId,
@@ -182,6 +185,7 @@ impl EngineConnectionHandle {
         }
         if let Some(run) = run {
             body["metadata"] = json!({ RUN_METADATA_KEY: run });
+            body["agent"] = json!(AUTOMATIC_AGENT);
         }
         match self.effect(&EngineRequest::post(&["api", "session"], &body)) {
             Effect::Done(answer) => {

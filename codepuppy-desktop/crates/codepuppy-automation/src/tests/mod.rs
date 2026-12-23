@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use codepuppy_contracts::entities::{AutomationId, MessageId, StagedPromptRef, TurnId};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, MessageId, StagedPromptRef, TurnId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
@@ -17,7 +17,7 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 use crate::{
     AutomationContext, AutomationEnginePort, AutomationStoragePort, EngineRefusal, StageRequest, StagedProbe,
-    TurnOutcome, UnattendedRunsPort,
+    TurnOutcome, UnattendedRun, UnattendedRunsPort,
 };
 
 /// Compile check: any type with both automation ports is a [`crate::Ports`], usable as `dyn Ports`.
@@ -95,7 +95,7 @@ pub(crate) struct ModelEngine {
     steer_ignored: AtomicBool,
     steer_receipt_lost: AtomicBool,
     /// The runs it knows as unattended.
-    known: Mutex<Vec<StagedPromptRef>>,
+    known: Mutex<Vec<UnattendedRun>>,
     /// How many engines ended before this one.
     ended: AtomicUsize,
     /// Turns that started while it did not know that nobody attends them.
@@ -145,7 +145,12 @@ impl ModelEngine {
 
     /// The runs it knows as unattended.
     pub fn unattended(&self) -> Vec<StagedPromptRef> {
-        self.known.lock().unwrap().clone()
+        self.known.lock().unwrap().iter().map(|run| run.staged.clone()).collect()
+    }
+
+    /// Where it knows each of them to work.
+    pub fn projects(&self) -> Vec<Option<CanonicalDirectory>> {
+        self.known.lock().unwrap().iter().map(|run| run.workspace_directory.clone()).collect()
     }
 
     pub fn finish(&self, staged: &StagedPromptRef, outcome: TurnOutcome) {
@@ -173,19 +178,19 @@ impl ModelEngine {
 }
 
 impl UnattendedRunsPort for ModelEngine {
-    fn confirm(&self, runs: &[StagedPromptRef]) -> Option<Box<dyn AutomationEnginePort + '_>> {
+    fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>> {
         let by = self.take_in(runs)?;
         Some(Box::new(Confirmed { engine: self, runs: runs.to_vec(), by: AtomicUsize::new(by) }))
     }
 
-    fn tell(&self, runs: &[StagedPromptRef]) {
+    fn tell(&self, runs: &[UnattendedRun]) {
         *self.known.lock().unwrap() = runs.to_vec();
     }
 }
 
 impl ModelEngine {
     /// Takes `runs` in and confirms them, unless it is not to. Returns which engine did.
-    fn take_in(&self, runs: &[StagedPromptRef]) -> Option<usize> {
+    fn take_in(&self, runs: &[UnattendedRun]) -> Option<usize> {
         if self.unconfirmed_lists.load(Ordering::SeqCst) > 0 {
             self.unconfirmed_lists.fetch_sub(1, Ordering::SeqCst);
             return None;
@@ -198,7 +203,7 @@ impl ModelEngine {
 /// The engine that confirmed `runs`, or one that does before it gets anything.
 struct Confirmed<'a> {
     engine: &'a ModelEngine,
-    runs: Vec<StagedPromptRef>,
+    runs: Vec<UnattendedRun>,
     by: AtomicUsize,
 }
 
@@ -275,7 +280,7 @@ impl AutomationEnginePort for ModelEngine {
                 let turn = TurnId::new(format!("turn_{}", staged.message_id)).unwrap();
                 items.insert(staged.message_id.clone(), Item::Running(turn));
                 self.executions.fetch_add(1, Ordering::SeqCst);
-                if !self.known.lock().unwrap().contains(staged) {
+                if !self.unattended().contains(staged) {
                     self.attended.fetch_add(1, Ordering::SeqCst);
                 }
             }

@@ -128,7 +128,10 @@ impl HostCore {
                 // Questions may have come and gone while nobody listened.
                 let asked: Vec<_> = self.server.news.questions.values().cloned().collect();
                 let open: Vec<_> = self.open_folders().collect();
-                self.server.news.questions_wanted.extend(asked.into_iter().chain(open));
+                // Those of a run nobody attends are taken back, whether or not a window shows its project.
+                let runs = self.server.engine.as_ref().map(|engine| engine.unattended_folders(generation));
+                let due = asked.into_iter().chain(open).chain(runs.into_iter().flatten());
+                self.server.news.questions_wanted.extend(due);
             }
             EngineLiveNotification::Disconnected { .. }
             | EngineLiveNotification::GapDetected { .. }
@@ -1534,9 +1537,9 @@ mod tests {
     }
 
     /// EP-10: a run nobody attends has nobody to ask. What it or a session that works for it asks is on no
-    /// page, and everybody else's is.
+    /// page and is taken back once, so that its turn goes on; everybody else's waits for the user.
     #[test]
-    fn a_question_of_a_run_nobody_attends_is_on_no_page() {
+    fn a_question_of_a_run_nobody_attends_is_on_no_page_and_is_taken_back_once() {
         let engine = Arc::<Engine>::default();
         let host = application("asks-nobody", &engine);
         let window = host.open_window(Surface::Conversation).window();
@@ -1544,13 +1547,54 @@ mod tests {
         settle(&host);
         let directory = host.chat(window).unwrap().directory;
         engine.works_for.lock().unwrap().insert(session("ses_child"), session("ses_run"));
-        host.core.borrow().server.engine.as_ref().unwrap().attend_all_but(BTreeSet::from([session("ses_run")]));
+        host.core.borrow().server.engine.as_ref().unwrap().attend_all_but(BTreeMap::from([(session("ses_run"), None)]));
+        let asked =
+            |id: &str, owner: &str| EngineElicitation { prompt: question(id, owner), directory: Ok(directory.clone()) };
+        let say = |said: EngineLiveNotification| engine.says.lock().unwrap().push_back(said);
+        // Each with who asked it, in the order the engine heard.
+        let told = || -> Vec<(String, String)> {
+            let told = engine.told.lock().unwrap();
+            assert!(told.iter().all(|reply| reply.resolution == ElicitationResolution::Cancelled { message: None }));
+            told.iter().map(|reply| (reply.id.to_string(), String::from(reply.owner.clone()))).collect()
+        };
+        let of = |id: &str, owner: &str| (id.to_owned(), owner.to_owned());
         for (id, owner) in [("frm_1", "ses_run"), ("frm_2", "ses_child"), ("frm_3", "ses_else"), ("frm_4", "global")] {
-            let asked = EngineElicitation { prompt: question(id, owner), directory: Ok(directory.clone()) };
-            engine.waits.lock().unwrap().push(asked.clone());
-            engine.says.lock().unwrap().push_back(EngineLiveNotification::ElicitationAsked(asked));
+            engine.waits.lock().unwrap().push(asked(id, owner));
+            say(EngineLiveNotification::ElicitationAsked(asked(id, owner)));
         }
         settle(&host);
+        assert_eq!(waiting_questions(&host), ["frm_3", "frm_4"]);
+        let first = [of("frm_1", "ses_run"), of("frm_2", "ses_child")];
+        assert_eq!(told(), first);
+
+        // The stream broke. The engine still names what it was told of, and one that was asked meanwhile.
+        engine.waits.lock().unwrap().push(asked("frm_5", "ses_child"));
+        for said in [EngineLiveNotification::Disconnected { cursor: None }, EngineLiveNotification::Connected] {
+            say(said);
+        }
+        settle(&host);
+        assert_eq!(told(), [first.as_slice(), &[of("frm_5", "ses_child")]].concat(), "each is told of once");
+        assert_eq!(waiting_questions(&host), ["frm_3", "frm_4"]);
+
+        // One that may not have arrived is sent again only while the engine still names it. One that did not
+        // leave this side goes out with the stream that comes back.
+        engine.told.lock().unwrap().clear();
+        engine.takes.lock().unwrap().extend([
+            Err(ControlFailure::Unconfirmed),
+            Ok(()),
+            Err(ControlFailure::EngineOffline),
+        ]);
+        engine.waits.lock().unwrap().push(asked("frm_6", "ses_run"));
+        say(EngineLiveNotification::ElicitationAsked(asked("frm_6", "ses_run")));
+        settle(&host);
+        assert_eq!(told(), [of("frm_6", "ses_run"), of("frm_6", "ses_run")]);
+        engine.waits.lock().unwrap().push(asked("frm_7", "ses_run"));
+        say(EngineLiveNotification::ElicitationAsked(asked("frm_7", "ses_run")));
+        settle(&host);
+        assert_eq!(told().len(), 3);
+        say(EngineLiveNotification::Connected);
+        settle(&host);
+        assert_eq!(told()[2..], [of("frm_7", "ses_run"), of("frm_7", "ses_run")]);
         assert_eq!(waiting_questions(&host), ["frm_3", "frm_4"]);
     }
 

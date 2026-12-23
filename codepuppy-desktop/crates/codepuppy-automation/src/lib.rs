@@ -10,7 +10,9 @@
 //!
 //! Nobody is there to answer what a run asks for, so its engine has to know the run as unattended
 //! before the turn starts ([`UnattendedRunsPort`]). A run works in the fenced automatic tier and in no
-//! other: a task that asks for no sandbox is refused, on the record and before any engine call.
+//! other: a task that asks for no sandbox is refused, on the record and before any engine call. It works
+//! in the project its task was made in, whichever one a window shows when it is due, and that engine lets
+//! it write there.
 //!
 //! The domain performs no I/O: the engine, the automation state, the clock and identifiers are
 //! ports the composition root supplies; the storage adapter decides where the state lives.
@@ -26,7 +28,7 @@ pub use runner::{
 pub use schedule::{Busy, CatchUpPolicy, DueAction, DueDecision, DueSlot, OverlapPolicy, ScheduleSpec, evaluate};
 
 use codepuppy_contracts::entities::{
-    AutomationId, AutomationRunId, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
+    AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
@@ -147,11 +149,18 @@ pub enum EngineRefusal {
     InvalidRequest,
 }
 
+/// The engine's agent of the automatic tier, which every run works as. The session of a run is made with
+/// it and the engine is told of the run under it: only when both name it does the engine answer what the
+/// run asks for by the rules of that tier (`unattendedProfile` of `packages/ext/src/policy/unattended.ts`).
+pub const AUTOMATIC_AGENT: &str = "build";
+
 /// Phase 1 of a run: the prompt to stage as a queued inbox item, never resuming a turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageRequest {
     pub staged: StagedPromptRef,
     pub automation: AutomationId,
+    /// The project the run works in; `None` for the engine's own folder.
+    pub workspace_directory: Option<CanonicalDirectory>,
     pub prompt: String,
     pub delivery: PromptDelivery,
     pub resume: bool,
@@ -184,19 +193,28 @@ pub trait AutomationEnginePort: Send + Sync {
     fn probe(&self, staged: &StagedPromptRef) -> StagedProbe;
 }
 
+/// A run nobody attends, as its engine has to know it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnattendedRun {
+    pub staged: StagedPromptRef,
+    /// The project it works in; `None` for the engine's own folder.
+    pub workspace_directory: Option<CanonicalDirectory>,
+}
+
 /// Tells the engine which runs nobody attends: its list decides whether a run that asks for something
-/// is answered by policy or waits for a person. An engine that starts knows of none.
+/// is answered by policy or waits for a person. An engine that starts knows of none, and writes in none of
+/// their projects.
 pub trait UnattendedRunsPort: Send + Sync {
-    /// Puts `runs` in place of what the engine was told before and waits, for a limited time, until it
-    /// works by them. `None` when it did not say so: no turn of theirs may start then. An engine that
-    /// works by them already is not told again.
+    /// Puts `runs` in place of what the engine was told before, opens their projects in its fence and
+    /// waits, for a limited time, until it works by both. `None` when it did not say so: no turn of theirs
+    /// may start then. An engine that works by them already is not told again.
     ///
     /// A run is staged and steered through what this returns and through nothing else: that reaches
     /// only an engine that confirmed `runs`. When another one took its place meanwhile, that one
     /// confirms them first, or gets nothing.
-    fn confirm(&self, runs: &[StagedPromptRef]) -> Option<Box<dyn AutomationEnginePort + '_>>;
+    fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>>;
     /// The same without waiting, and only for an engine that runs.
-    fn tell(&self, runs: &[StagedPromptRef]);
+    fn tell(&self, runs: &[UnattendedRun]);
 }
 
 /// The automation state document. The storage adapter decides its file.

@@ -785,21 +785,34 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
     let request = StageRequest {
         staged: staged(),
         automation: AutomationId::new("daily").unwrap(),
+        workspace_directory: None,
         prompt: String::from("summarise"),
         delivery: PromptDelivery::Queue,
         resume: false,
     };
-    assert_eq!(connect(spec).stage(&request), Ok(()));
+    assert_eq!(connect(spec.clone()).stage(&request), Ok(()));
     let requests = server.requests();
     assert_eq!(server.lines(), ["POST /api/session", "POST /api/session/ses_1/prompt"]);
     let run = json!({ "codepuppyAutomationRunId": "run_1" });
     assert_eq!(
         requests[0].json(),
-        json!({ "id": "ses_1", "location": { "directory": "/automations" }, "metadata": run })
+        json!({ "id": "ses_1", "location": { "directory": "/automations" }, "metadata": run, "agent": "build" })
     );
     assert_eq!(
         requests[1].json(),
-        json!({ "id": "msg_1", "text": "summarise", "delivery": "queue", "resume": false, "metadata": run })
+        json!({
+            "id": "msg_1", "text": "summarise", "delivery": "queue", "resume": false, "metadata": run, "agent": "build"
+        })
+    );
+
+    // One that was made in a project works there, wherever the engine starts its own sessions.
+    let project = CanonicalDirectory::new("/work/project-b").unwrap();
+    let in_project = StageRequest { workspace_directory: Some(project), ..request.clone() };
+    assert_eq!(connect(spec).stage(&in_project), Ok(()));
+    let created = server.requests()[2].json();
+    assert_eq!(
+        (&created["location"], &created["agent"]),
+        (&json!({ "directory": "/work/project-b" }), &json!("build"))
     );
 
     let dropping = LoopbackServer::start(|request| match request.line().as_str() {

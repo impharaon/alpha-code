@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{CloudJobId, PreviewResourceRef, SessionId, WorkspaceId};
+use codepuppy_contracts::entities::{CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, WorkspaceId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
@@ -701,6 +701,29 @@ fn a_run_is_unattended_from_before_its_turn_until_it_ended() {
     assert_eq!(harness.engine.unattended(), [runs[1].clone()]);
     service.cancel(&runs[1].run_id, &harness.ctx()).unwrap();
     assert_eq!(harness.engine.unattended(), []);
+}
+
+/// AC-11: a run works in the project its task was made in, also after a change of the task and a restart.
+#[test]
+fn a_run_works_in_the_project_its_task_was_made_in_and_the_engine_hears_where_before_the_run_is_sent() {
+    let project = CanonicalDirectory::new("/work/project-b").unwrap();
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, AutomationTask { id: automation("auto_anywhere"), ..brief() });
+    service.upsert_task_in(brief(), Some(project.clone()), &harness.ctx()).unwrap();
+    service.upsert_task(AutomationTask { name: String::from("evening"), ..brief() }, &harness.ctx()).unwrap();
+
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    for id in ["auto_brief", "auto_anywhere"] {
+        started(&service.begin(&slot(id, START), &harness.ctx()).unwrap());
+    }
+    let staged: Vec<_> =
+        harness.engine.stages.lock().unwrap().iter().map(|request| request.workspace_directory.clone()).collect();
+    assert_eq!(staged, [Some(project.clone()), None]);
+    assert_eq!(harness.engine.projects(), [Some(project), None]);
+
+    let kept: serde_json::Value = serde_json::from_slice(&harness.storage.get().unwrap()).unwrap();
+    let named: Vec<_> = kept["tasks"].as_array().unwrap().iter().map(|task| task.get("workspaceDirectory")).collect();
+    assert_eq!(named, [None, Some(&serde_json::json!("/work/project-b"))]);
 }
 
 #[test]

@@ -1208,7 +1208,9 @@ mod tests {
         let config = std::path::Path::new(root.as_str()).join("config.jsonc");
         let cases = asks.map(|case| (case, false)).into_iter().chain(lets_through.map(|case| (case, true)));
         for (index, ((written, (action, resources)), passes)) in cases.enumerate() {
-            std::fs::write(&config, written).unwrap();
+            let ordinary = codepuppy_contracts::storage::Confidentiality::Ordinary;
+            let hardening = &crate::PlatformWriteHardening;
+            codepuppy_storage::write_durable(&config, written.as_bytes(), ordinary, hardening).unwrap();
             let request = format!("per_{index}");
             let said = if action.contains(':') { gate(action, "policy") } else { serde_json::Value::Null };
             ask_with(&host, &engine, &request, (action, resources, said), None);

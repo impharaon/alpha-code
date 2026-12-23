@@ -253,8 +253,11 @@ fn governance(stores: &PolicyJsonStores, rules: Option<&mut PermissionRules>) ->
     if understood { GovernanceMaterialized::Unmanaged } else { GovernanceMaterialized::Unreadable }
 }
 
+/// A member a document may have, and whether a value is of its form.
+type Member = (&'static str, fn(&Value) -> bool);
+
 /// Whether `value` is an object with no other members than `known`, each of its form.
-fn has_only(value: &Value, known: &[(&str, fn(&Value) -> bool)]) -> bool {
+fn has_only(value: &Value, known: &[Member]) -> bool {
     value.as_object().is_some_and(|record| {
         record.iter().all(|(key, value)| known.iter().any(|(name, valid)| name == key && valid(value)))
     })
@@ -281,7 +284,7 @@ fn is_builtin_policy(value: &Value) -> bool {
         value == "allow" || value == "deny"
     }
     fn agent(value: &Value) -> bool {
-        let fields: [(&str, fn(&Value) -> bool); 10] = [
+        let fields: [Member; 10] = [
             ("hidden", on),
             ("disable", on),
             ("prompt", Value::is_string),
@@ -596,6 +599,9 @@ struct CarriedUnder {
     open: Vec<(ProjectId, CanonicalDirectory)>,
 }
 
+/// Stored memories, each at the revision it had when it was read; one that could not be read has none.
+type ReadMemories = Vec<(MemoryScope, Option<RevisionToken>)>;
+
 /// The files a running engine reads its memories from before every model call: what is written here
 /// holds from its next one, without a restart (engine:ADR-045#injection). They are only ever a copy
 /// of what the memory domain stores, as far as the user's settings let it into a conversation.
@@ -606,9 +612,9 @@ pub struct MemoryContext {
     workspaces: Arc<DesktopWorkspaces>,
     /// What the files were last asked to follow. Held only to compare, never while the disk is used.
     followed: Mutex<Option<CarriedUnder>>,
-    /// The stored memories the files were made of, each at the revision it had; one that could not be
-    /// read has none. `None` while the files may not say what is stored. Held only to look or to replace.
-    made_of: Mutex<Option<Vec<(MemoryScope, Option<RevisionToken>)>>>,
+    /// The stored memories the files were made of. `None` while the files may not say what is stored.
+    /// Held only to look or to replace.
+    made_of: Mutex<Option<ReadMemories>>,
     /// Held for a whole refresh: the last one to run reads everything after every earlier one.
     writing: Mutex<()>,
 }
@@ -664,7 +670,7 @@ impl MemoryContext {
         // Until all of it worked the files are not known to say what is stored.
         let made_of = |of| *self.made_of.lock().unwrap_or_else(PoisonError::into_inner) = of;
         made_of(None);
-        let mut read = Vec::new();
+        let mut read = ReadMemories::new();
         let written = self.written_before()?;
         let mut scopes = BTreeMap::from([(MemoryContextKey::user_private(), Some(MemoryScope::UserPrivate))]);
         let open = now.open.into_iter();

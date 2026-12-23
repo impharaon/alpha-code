@@ -1462,9 +1462,9 @@ mod tests {
     }
 
     /// The user edits these files in other programs too. Nobody tells the application: it finds out by
-    /// itself, as long as it is polled.
+    /// itself, as long as it is polled. A file that is removed is `foundation_proof_c5`'s.
     #[test]
-    fn a_memory_file_that_is_changed_or_removed_outside_is_followed_without_being_told() {
+    fn a_memory_file_that_is_changed_outside_is_followed_without_being_told() {
         const OWN: &str = "fbe36458120d71342f60b678619dd8fc.md";
         let root = Root::new("carried-outside");
         let host = crate::desktop_host(&root.0, None).unwrap();
@@ -1487,16 +1487,19 @@ mod tests {
         };
         assert_eq!(both(), (item("of the user"), item("of the project")));
 
-        let edit = |scope: &MemoryScope, text: &str| std::fs::write(root.0.memory.path(scope), text).unwrap();
+        // Past the memory domain, as another program writes them.
+        let edit = |scope: &MemoryScope, text: &str| {
+            root.0.memory.commit_memory(scope, None, text.as_bytes()).unwrap();
+        };
         // As long as before, so only what it says is different.
         edit(&project, "- [x] of the PROJECT\n");
         follows((item("of the user"), item("of the PROJECT")));
-        // The last entry goes, by an edit in one file and with the file in the other.
+        // The last entry goes, in one file and then in the other.
         edit(&project, "");
         follows((item("of the user"), nothing()));
-        std::fs::remove_file(root.0.memory.path(&MemoryScope::UserPrivate)).unwrap();
+        edit(&MemoryScope::UserPrivate, "");
         follows((nothing(), nothing()));
-        // A file that is written anew is carried again.
+        // What is written anew is carried again.
         edit(&MemoryScope::UserPrivate, "- [x] once more\n");
         follows((item("once more"), nothing()));
 

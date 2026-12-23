@@ -5,8 +5,8 @@
 //! with [`DomainError::FingerprintMismatch`] when the canonical directory or its identity changed
 //! — before the fence, the policy or the engine is touched. Only then does it grant the fence,
 //! persist the folder rule (persistent scopes), record the decision and send one `once` reply.
-//! Protected locations (`.git` internals, the desktop data root and anything above it) are
-//! refused whatever the scope.
+//! Protected locations ([`crate::protected`]) are refused whatever the scope; a folder that only holds
+//! one may be granted, and the fence keeps what is protected in it closed.
 
 use codepuppy_contracts::entities::{
     ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, DecisionId,
@@ -15,7 +15,8 @@ use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::storage::StorageFailure;
 
-use crate::fingerprint::{ApprovalFacts, canonical_permission_fingerprint, path_within};
+use crate::fingerprint::{ApprovalFacts, canonical_permission_fingerprint};
+pub use crate::protected::{ProtectedRoots, WriteStanding};
 use crate::rules::{CapabilityGrant, CapabilityRule, EXTERNAL_DIRECTORY_ACTION, SavedAt};
 use crate::{Admission, DomainError, PermissionsService, Ports, is_persistent};
 
@@ -52,69 +53,6 @@ pub enum FenceGrantFailure {
     Refused,
     /// The engine runs without a fence; nothing can be granted.
     NoFence,
-}
-
-/// Locations no directory-write approval may reach: the desktop data root and any other root
-/// the composition root names. `.git` internals are always protected.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProtectedRoots {
-    roots: Vec<CanonicalDirectory>,
-}
-
-impl ProtectedRoots {
-    pub const fn new(roots: Vec<CanonicalDirectory>) -> Self {
-        Self { roots }
-    }
-
-    fn git_internal(path: &str) -> bool {
-        let slashed = path.replace('\\', "/");
-        let segments: Vec<&str> = slashed.split('/').collect();
-        segments.iter().enumerate().any(|(index, segment)| {
-            *segment == ".git" && segments.get(index + 1).is_none_or(|next| matches!(*next, "hooks" | "config"))
-        })
-    }
-
-    /// Where `path`, a real path, stands under a fence that opens `writable`. A root opened inside a
-    /// protected one, as the engine's own storage in the data root, is writable; `.git` internals
-    /// never are.
-    pub fn standing(&self, path: &str, writable: &[CanonicalDirectory]) -> WriteStanding {
-        let nearest = |roots: &[CanonicalDirectory]| {
-            roots.iter().map(CanonicalDirectory::as_str).filter(|root| path_within(path, root)).map(str::len).max()
-        };
-        let (open, closed) = (nearest(writable), nearest(&self.roots));
-        if Self::git_internal(path) || (closed.is_some() && closed > open) {
-            WriteStanding::Protected
-        } else if open.is_some() {
-            WriteStanding::Writable
-        } else if self.roots.iter().any(|root| path_within(root.as_str(), path)) {
-            WriteStanding::AroundProtected
-        } else {
-            WriteStanding::Outside
-        }
-    }
-
-    /// True when granting `target` would let fenced code write a protected location: the target
-    /// is flagged, lies inside `.git` (the directory itself, `hooks`, `config`), or lies inside or
-    /// above a protected root.
-    pub fn protects(&self, target: &DirectoryTargetIdentity) -> bool {
-        let dir = target.canonical_dir.as_str();
-        target.is_protected_subpath
-            || Self::git_internal(dir)
-            || Self::git_internal(&target.requested_path)
-            || self.roots.iter().any(|root| path_within(dir, root.as_str()) || path_within(root.as_str(), dir))
-    }
-}
-
-/// Where a path stands under the fence of a running engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WriteStanding {
-    Writable,
-    /// Inside a protected location; no answer opens it.
-    Protected,
-    /// It holds a protected location, as the user's home does: granting it would open that one too.
-    AroundProtected,
-    /// The fence keeps it closed until the user grants it.
-    Outside,
 }
 
 /// The fence, the folder-rule store and the file-system identity check.

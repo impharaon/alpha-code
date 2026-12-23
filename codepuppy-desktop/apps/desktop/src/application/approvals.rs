@@ -6,6 +6,7 @@ use codepuppy_ui::{ApprovalEscapeOutcome, handle_approval_escape};
 
 use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse, EgressDesk};
 use super::*;
+use crate::composition::local::{ProjectDirectoryApprovals, protected_for_user};
 
 impl HostCore {
     pub(super) fn desk(&self) -> MutexGuard<'_, ApprovalDesk> {
@@ -192,14 +193,19 @@ impl HostCore {
         let agrees = !matches!(choice, ApprovalChoice::Deny | ApprovalChoice::UnderAutoApproval);
         let agreed = self.dispatched_project(&target).filter(|_| agrees);
         let settings = Arc::clone(&self.settings);
+        let engine = self.server.engine.clone();
         self.submit_job(window, HostJob::Approval, move || {
-            let protected = protected();
+            let protected = protected_for_user(protected());
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             if choice == ApprovalChoice::UnderAutoApproval && !auto_approves(&settings) {
                 // Turned off on the way here: the card is back, as if nothing had been about to answer it.
                 return HostOutcome::Approval { result: Ok(None), view: Box::new(ApprovalsView::of(&desk)) };
             }
-            let directory = LocalDirectoryApprovals { stores: &policy, account: account.clone() };
+            let directory = ProjectDirectoryApprovals {
+                local: LocalDirectoryApprovals { stores: &policy, account: account.clone() },
+                project: target.origin.as_ref().map(|origin| origin.directory.clone()),
+                engine,
+            };
             let context = DecisionContext { account };
             let stores = DecisionStores {
                 policy: &policy,

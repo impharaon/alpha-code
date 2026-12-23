@@ -17,6 +17,8 @@ pub mod gateway;
 pub mod sealing;
 pub mod service;
 
+use std::any::Any;
+
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::ProviderId;
@@ -28,8 +30,9 @@ pub use claims::{
     TokenClaimsV1,
 };
 pub use credentials::{
-    AccessToken, AllowedEnvSecrets, ByokKeyTable, CredentialError, CredentialGeneration, CredentialTable,
-    EnvSecretName, IssuedCredentials, PkceChallengeState, PlatformPurposeScope, TokenPurpose,
+    AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialError, CredentialGeneration,
+    CredentialRevision, CredentialTable, EnvSecretName, IssuedCredentials, PkceChallengeState, PlatformPurposeScope,
+    TokenPurpose,
 };
 pub use environments::{
     DiscoveredEndpoints, Edition, EndpointError, EndpointInputs, EndpointKey, EndpointSet, EndpointSource, EndpointUrl,
@@ -44,6 +47,7 @@ pub use sealing::{CredentialSealer, SealError, UnavailableSealer};
 pub use service::{
     AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange, PlatformModels, RefreshFailure,
     RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount, SignInGrant, StoredAuth,
+    StoredKeysReader,
 };
 
 /// Authentication state of the current identity.
@@ -215,8 +219,9 @@ impl CredentialRecord<'_> {
 /// Outcome of a durable credential write.
 pub type Persisted = Result<(), MutationFailure<StorageFailure>>;
 
-/// Credential storage the account domain owns.
-pub trait Ports: Send + Sync {
+/// Credential storage the account domain owns. It only writes; `Any` lets whoever assembles the host
+/// recognise the store it handed in and read it back ([`AccountService::read_stored_keys_with`]).
+pub trait Ports: Any + Send + Sync {
     /// Atomically replaces the record's slot.
     fn store(&self, record: CredentialRecord<'_>) -> Persisted;
     /// Removes the slot; removing an absent slot succeeds.

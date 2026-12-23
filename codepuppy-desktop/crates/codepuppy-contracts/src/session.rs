@@ -3,9 +3,18 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::entities::ElicitationRequestId;
 use crate::entities::{CanonicalDirectory, MessageId, SessionId};
 use crate::models::{EngineModelRef, ReasoningVariantId};
 use crate::primitives::{AmbiguousCause, MutationFailure};
+
+mod elicitation;
+
+pub use elicitation::{
+    ElicitationAnswer, ElicitationCondition, ElicitationField, ElicitationFieldKind, ElicitationNumber,
+    ElicitationOperator, ElicitationOption, ElicitationOwner, ElicitationPrompt, ElicitationResolution,
+    ElicitationTextFormat, ElicitationTextRules, ElicitationValue, NonFiniteNumber,
+};
 
 /// How a prompt joins the session queue. Ordinary sends are always `Queue`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

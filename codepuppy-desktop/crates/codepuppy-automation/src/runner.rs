@@ -13,6 +13,11 @@
 //! again. After a restart, [`AutomationService::recover_on_startup`] does the same probes and no
 //! engine writes. Opening a report reads the ledger only.
 //!
+//! Before the run is recorded, and again before it is steered, the engine confirms that it knows the
+//! run as unattended. One that does not say so gets no turn to run: the slot stays due, or the run
+//! stays staged, until an engine does. A task that asks for no sandbox never gets that far; its run is
+//! recorded as refused.
+//!
 //! From then on [`AutomationService::follow`] looks the unfinished runs up until each has ended.
 //! A run whose turn completed while a cloud job it started has not ended is not done: that the
 //! cloud accepted a job is no result.
@@ -36,6 +41,8 @@ use crate::{
 pub const AUTOMATIONS_SCHEMA_VERSION: u32 = 1;
 /// Finished runs kept per automation; older ones are dropped.
 pub const MAX_HISTORY_PER_AUTOMATION: usize = 100;
+/// The agents of the tier without a sandbox, by the engine's name for it and by the tier's own.
+const UNSANDBOXED_AGENTS: [&str; 2] = ["codepuppy-unsandboxed", "unsandboxed"];
 
 /// The run id of `automation` at `slot`: the same slot always yields the same id.
 pub fn run_id_for(automation: &AutomationId, slot: UtcTimestamp) -> Result<AutomationRunId, IdError> {
@@ -87,12 +94,38 @@ impl AutomationTask {
     }
 }
 
+/// What the user changes of a task. Whether it is switched on, how it treats slots that were missed or
+/// overlap and the runs it had stay as they are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskEdit {
+    pub name: String,
+    pub prompt: String,
+    pub schedule: ScheduleSpec,
+}
+
+/// A task as it is stored: with the agent it asks to run as, when it names one. Every run works in the
+/// automatic tier whatever that says, except that asking for no sandbox is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEntry {
+    #[serde(flatten)]
+    pub task: AutomationTask,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+impl TaskEntry {
+    fn asks_for_no_sandbox(&self) -> bool {
+        self.agent.as_deref().is_some_and(|agent| UNSANDBOXED_AGENTS.contains(&agent))
+    }
+}
+
 /// What the next [`AutomationService::tick`] has to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DueWork {
     /// No slot has come.
     Nothing,
-    /// Slots have passed, and none of them starts a run (missed, or a run is active).
+    /// Slots have passed, and none of them needs an engine (missed, a run is active, or the task's
+    /// runs are refused).
     Passed,
     /// A run starts.
     Start,
@@ -150,6 +183,8 @@ pub enum RunFailureReason {
     TurnFailed,
     /// The staged item disappeared before its turn ended.
     Interrupted,
+    /// The task asks to run without a sandbox, which no automation may. Nothing was sent.
+    UnsandboxedRefused,
 }
 
 /// Where a run stands.
@@ -229,7 +264,7 @@ impl RunRecord {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AutomationsDocument {
     pub schema_version: u32,
-    pub tasks: Vec<AutomationTask>,
+    pub tasks: Vec<TaskEntry>,
     pub runs: Vec<RunRecord>,
 }
 
@@ -296,11 +331,21 @@ impl AutomationService {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot { tasks: self.document.tasks.clone(), runs: self.document.runs.clone(), unsaved: self.unsaved }
+        let tasks = self.document.tasks.iter().map(|entry| entry.task.clone()).collect();
+        Snapshot { tasks, runs: self.document.runs.clone(), unsaved: self.unsaved }
     }
 
     pub fn task(&self, id: &AutomationId) -> Option<&AutomationTask> {
-        self.document.tasks.iter().find(|task| &task.id == id)
+        self.entry(id).map(|entry| &entry.task)
+    }
+
+    fn entry(&self, id: &AutomationId) -> Option<&TaskEntry> {
+        self.document.tasks.iter().find(|entry| &entry.task.id == id)
+    }
+
+    /// Whether every run of the task is refused, so starting one needs no engine.
+    pub fn refuses_to_run(&self, id: &AutomationId) -> bool {
+        self.entry(id).is_some_and(TaskEntry::asks_for_no_sandbox)
     }
 
     pub fn run(&self, run_id: &AutomationRunId) -> Option<&RunRecord> {
@@ -340,20 +385,19 @@ impl AutomationService {
     /// What a tick at `now` has to do. Changes nothing.
     pub fn due_at(&self, now: UtcTimestamp) -> DueWork {
         let mut due = DueWork::Nothing;
-        for task in &self.document.tasks {
+        for entry in &self.document.tasks {
+            let task = &entry.task;
             if task.queued.is_none() && task.next_due.is_none_or(|next| next > now) {
                 continue;
             }
             let busy = self.busy(&task.id);
-            if task.queued.is_some() && busy == Busy::Idle {
+            let unqueues = task.queued.is_some() && busy == Busy::Idle;
+            let action = evaluate(&task.schedule_state(), now, busy).action;
+            if (unqueues || matches!(action, DueAction::Fire(_))) && !entry.asks_for_no_sandbox() {
                 return DueWork::Start;
             }
-            match evaluate(&task.schedule_state(), now, busy).action {
-                DueAction::Fire(_) => return DueWork::Start,
-                DueAction::Wait => {}
-                DueAction::Queue(_) | DueAction::SkipOverlap { .. } | DueAction::SkipMissed { .. } => {
-                    due = DueWork::Passed;
-                }
+            if unqueues || action != DueAction::Wait {
+                due = DueWork::Passed;
             }
         }
         due
@@ -362,6 +406,8 @@ impl AutomationService {
     pub fn apply(&mut self, command: Command, ctx: &AutomationContext<'_>) -> Result<Snapshot, DomainError> {
         match command {
             Command::SetEnabled { id, enabled } => self.set_enabled(&id, enabled, ctx)?,
+            Command::UpdateTask { id, edit } => self.update_task(&id, edit, ctx)?,
+            Command::DeleteTask { id } => self.delete_task(&id, ctx)?,
             Command::Tick => {
                 self.tick(ctx)?;
             }
@@ -372,16 +418,76 @@ impl AutomationService {
         Ok(self.snapshot())
     }
 
-    /// Adds or replaces a task. An enabled task is next due at its first slot after now.
+    /// Adds or replaces a task, which runs in the automatic tier. An enabled task is next due at its
+    /// first slot after now.
     pub fn upsert_task(&mut self, mut task: AutomationTask, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
         task.schedule.validate()?;
         task.next_due = if task.enabled { task.schedule.next_after(ctx.clock.now_utc(), task.anchor) } else { None };
         task.queued = None;
-        match self.document.tasks.iter_mut().find(|existing| existing.id == task.id) {
-            Some(existing) => *existing = task,
-            None => self.document.tasks.push(task),
+        let entry = TaskEntry { task, agent: None };
+        match self.document.tasks.iter_mut().find(|existing| existing.task.id == entry.task.id) {
+            Some(existing) => *existing = entry,
+            None => self.document.tasks.push(entry),
         }
         self.persist(ctx)
+    }
+
+    /// Changes a task. A run it already has goes on with what it was told. A new schedule counts from
+    /// now, and a slot that waited for a run to end was one of the schedule before. When the change
+    /// cannot be written the task stays as it was.
+    pub fn update_task(
+        &mut self,
+        id: &AutomationId,
+        edit: TaskEdit,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let TaskEdit { name, prompt, schedule } = edit;
+        if name.trim().is_empty() || prompt.trim().is_empty() {
+            return Err(DomainError::BlankTask);
+        }
+        schedule.validate()?;
+        let now = ctx.clock.now_utc();
+        let task = self.task_mut(id).ok_or(DomainError::UnknownAutomation)?;
+        let before = task.clone();
+        (task.name, task.prompt) = (name, prompt);
+        if task.schedule != schedule {
+            (task.schedule, task.anchor, task.queued) = (schedule, now, None);
+            task.next_due = if task.enabled { schedule.next_after(now, now) } else { None };
+        }
+        let written = self.persist(ctx);
+        if let (Err(_), Some(task)) = (&written, self.task_mut(id)) {
+            *task = before;
+        }
+        written
+    }
+
+    /// Removes a task with the runs it had. One that has not ended stays on the record until
+    /// [`Self::follow`] has stopped it and [`Self::forget_deleted`] lets it go. When the removal cannot
+    /// be written the task stays.
+    pub fn delete_task(&mut self, id: &AutomationId, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
+        if self.task(id).is_none() {
+            return Err(DomainError::UnknownAutomation);
+        }
+        let before = self.document.clone();
+        self.document.tasks.retain(|entry| &entry.task.id != id);
+        self.document.runs.retain(|run| &run.automation != id || !run.phase.is_terminal());
+        let written = self.persist(ctx);
+        if written.is_err() {
+            self.document = before;
+        }
+        written
+    }
+
+    /// Lets go of the runs of removed tasks that have ended.
+    pub fn forget_deleted(&mut self, ctx: &AutomationContext<'_>) {
+        let ended = self.document.runs.iter().filter(|run| run.phase.is_terminal());
+        let gone: BTreeSet<AutomationRunId> =
+            ended.filter(|run| self.task(&run.automation).is_none()).map(|run| run.run_id.clone()).collect();
+        if !gone.is_empty() {
+            self.document.runs.retain(|run| !gone.contains(&run.run_id));
+            // What cannot be written now is written with the next change.
+            self.persist(ctx).ok();
+        }
     }
 
     /// Turns a task on or off. Slots that passed while it was off are not caught up.
@@ -392,7 +498,7 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         let now = ctx.clock.now_utc();
-        let task = self.document.tasks.iter_mut().find(|task| &task.id == id).ok_or(DomainError::UnknownAutomation)?;
+        let task = self.task_mut(id).ok_or(DomainError::UnknownAutomation)?;
         task.enabled = enabled;
         task.next_due = if enabled { task.schedule.next_after(now, task.anchor) } else { None };
         task.queued = None;
@@ -405,7 +511,7 @@ impl AutomationService {
     pub fn tick(&mut self, ctx: &AutomationContext<'_>) -> Result<TickReport, DomainError> {
         let now = ctx.clock.now_utc();
         let mut report = TickReport::default();
-        let ids: Vec<AutomationId> = self.document.tasks.iter().map(|task| task.id.clone()).collect();
+        let ids: Vec<AutomationId> = self.document.tasks.iter().map(|entry| entry.task.id.clone()).collect();
         for id in ids {
             self.start_queued(&id, &mut report, ctx)?;
             self.apply_due(&id, now, &mut report, ctx)?;
@@ -427,34 +533,56 @@ impl AutomationService {
     }
 
     /// Starts the run of `slot` unless the slot already has one. The run is recorded before
-    /// staging; if it cannot be recorded nothing is sent.
+    /// staging; if it cannot be recorded, or the engine does not confirm that it is unattended,
+    /// nothing is sent and the slot has no run. One of a task that asks for no sandbox is recorded as
+    /// refused, and nothing else happens.
     pub fn begin(&mut self, slot: &DueSlot, ctx: &AutomationContext<'_>) -> Result<BeginOutcome, DomainError> {
         let run_id = run_id_for(&slot.automation, slot.slot)?;
         if let Some(existing) = self.run(&run_id) {
             return Ok(BeginOutcome::Duplicate { run_id, phase: existing.phase.clone() });
         }
-        let prompt = self.task(&slot.automation).ok_or(DomainError::UnknownAutomation)?.prompt.clone();
+        let entry = self.entry(&slot.automation).ok_or(DomainError::UnknownAutomation)?;
+        let (prompt, refused) = (entry.task.prompt.clone(), entry.asks_for_no_sandbox());
         let staged = StagedPromptRef {
             run_id: run_id.clone(),
             session_id: ctx.ids.mint_session_id()?,
             message_id: ctx.ids.mint_message_id()?,
         };
+        let engine = if refused {
+            None
+        } else {
+            let mut unattended = self.unattended();
+            unattended.push(staged.clone());
+            let confirmed = ctx.unattended.confirm(&unattended);
+            if confirmed.is_none() {
+                self.tell_unattended(ctx);
+                return Err(DomainError::UnattendedUnconfirmed);
+            }
+            confirmed
+        };
         let now = ctx.clock.now_utc();
+        let refusal = RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused };
         self.document.runs.push(RunRecord {
             run_id: run_id.clone(),
             automation: slot.automation.clone(),
             slot: slot.slot,
             catch_up: slot.catch_up,
             staged: staged.clone(),
-            phase: RunPhase::PendingStage,
+            phase: if engine.is_none() { refusal.clone() } else { RunPhase::PendingStage },
             started_at: now,
             updated_at: now,
             cloud_jobs: Vec::new(),
         });
         if let Err(error) = self.persist(ctx) {
             self.document.runs.pop();
+            self.tell_unattended(ctx);
             return Err(error);
         }
+        let Some(engine) = engine else {
+            // The next change writes the shorter history.
+            self.prune_history(&slot.automation);
+            return Ok(BeginOutcome::Started { run_id, phase: refusal });
+        };
         let request = StageRequest {
             staged,
             automation: slot.automation.clone(),
@@ -462,7 +590,7 @@ impl AutomationService {
             delivery: PromptDelivery::Queue,
             resume: false,
         };
-        match ctx.engine.stage(&request) {
+        match engine.stage(&request) {
             Ok(()) => self.set_phase(&run_id, RunPhase::Staged, ctx),
             Err(MutationFailure::Definite { .. }) => {
                 self.set_phase(&run_id, RunPhase::Failed { reason: RunFailureReason::EngineRefused }, ctx);
@@ -533,29 +661,54 @@ impl AutomationService {
     }
 
     /// Startup pass: probes every unfinished run read-only and records what the engine holds.
-    /// Nothing is staged, steered or cancelled here.
+    /// Nothing is staged, steered or cancelled here; the engine only hears which runs are unattended.
     pub fn recover_on_startup(&mut self, ctx: &AutomationContext<'_>) -> Vec<RecoveredRun> {
-        self.look_up_unfinished(&BTreeSet::new(), ctx).into_iter().map(|(run, _)| run).collect()
+        let looked_up = self.look_up_unfinished(&BTreeSet::new(), ctx);
+        self.tell_unattended(ctx);
+        looked_up.into_iter().map(|(run, _)| run).collect()
     }
 
     /// Looks up every unfinished run by its original ids and records where it stands. A run whose
     /// item the engine says still waits as `queue` gets the one step it lacks, the switch to `steer`;
     /// a run nobody answered for stays as recorded and gets nothing. Nothing is ever staged here. A
-    /// cloud job in `abandoned` is not waited for any more.
+    /// cloud job in `abandoned` is not waited for any more. A run whose task was removed is stopped
+    /// instead.
+    ///
+    /// An engine that took the place of another one is told here which runs are unattended, and
+    /// nothing is steered on one that does not confirm it.
     pub fn follow(&mut self, abandoned: &BTreeSet<CloudJobId>, ctx: &AutomationContext<'_>) -> Vec<RecoveredRun> {
         // A state that still cannot be written stays marked as unsaved.
         self.flush(ctx).ok();
-        let looked_up = self.look_up_unfinished(abandoned, ctx);
-        looked_up
-            .into_iter()
-            .map(|(mut run, standing)| {
-                if standing == Standing::Queued {
-                    self.steer(&run.run_id, ctx);
-                    run.phase = self.phase_of(&run.run_id);
-                }
-                run
-            })
-            .collect()
+        for run_id in self.unfinished_of_deleted() {
+            // One the engine does not answer for now is stopped the next time.
+            self.cancel(&run_id, ctx).ok();
+        }
+        let mut looked_up = self.look_up_unfinished(abandoned, ctx);
+        let deleted = self.unfinished_of_deleted();
+        looked_up.retain(|(run, _)| !deleted.contains(&run.run_id));
+        if !looked_up.iter().any(|(_, standing)| *standing == Standing::Queued) {
+            self.tell_unattended(ctx);
+        } else if ctx.unattended.confirm(&self.unattended()).is_some() {
+            for (run, _) in looked_up.iter_mut().filter(|(_, standing)| *standing == Standing::Queued) {
+                self.steer(&run.run_id, ctx);
+                run.phase = self.phase_of(&run.run_id);
+            }
+        }
+        looked_up.into_iter().map(|(run, _)| run).collect()
+    }
+
+    /// The runs that have not ended, as the engine has to know them.
+    fn unattended(&self) -> Vec<StagedPromptRef> {
+        self.document.runs.iter().filter(|run| !run.phase.is_terminal()).map(|run| run.staged.clone()).collect()
+    }
+
+    fn tell_unattended(&self, ctx: &AutomationContext<'_>) {
+        ctx.unattended.tell(&self.unattended());
+    }
+
+    fn unfinished_of_deleted(&self) -> Vec<AutomationRunId> {
+        let unfinished = self.document.runs.iter().filter(|run| !run.phase.is_terminal());
+        unfinished.filter(|run| self.task(&run.automation).is_none()).map(|run| run.run_id.clone()).collect()
     }
 
     /// Records what the cloud reported about a job the run of `session` started. A job that ended
@@ -703,7 +856,7 @@ impl AutomationService {
     }
 
     fn task_mut(&mut self, id: &AutomationId) -> Option<&mut AutomationTask> {
-        self.document.tasks.iter_mut().find(|task| &task.id == id)
+        self.document.tasks.iter_mut().map(|entry| &mut entry.task).find(|task| &task.id == id)
     }
 
     fn phase_of(&self, run_id: &AutomationRunId) -> RunPhase {
@@ -712,13 +865,16 @@ impl AutomationService {
 
     /// Switches the staged item to `steer` and reads where it stands. The switch's receipt
     /// does not count: an item still queued is switched once more and probed again, and the run
-    /// records what the latest probe shows, so a switch that took is Running at once.
+    /// records what the latest probe shows, so a switch that took is Running at once. On an engine that
+    /// does not know the run as unattended nothing is switched, and the run stays staged; that is as
+    /// true of one that took the place of the first between the two switches.
     fn steer(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) {
         let Some(staged) = self.run(run_id).map(|run| run.staged.clone()) else { return };
-        let _ = ctx.engine.steer(&staged);
+        let Some(engine) = ctx.unattended.confirm(&self.unattended()) else { return };
+        let _ = engine.steer(&staged);
         let mut probe = ctx.engine.probe(&staged);
         if probe == (StagedProbe::Pending { delivery: PromptDelivery::Queue }) {
-            let _ = ctx.engine.steer(&staged);
+            let _ = engine.steer(&staged);
             probe = ctx.engine.probe(&staged);
         }
         self.apply_probe(run_id, probe, &BTreeSet::new(), ctx);
@@ -762,12 +918,17 @@ impl AutomationService {
         let Some(run) = self.document.runs.iter_mut().find(|run| &run.run_id == run_id) else { return };
         run.phase = phase;
         run.updated_at = now;
-        if run.phase.is_terminal() {
+        let ended = run.phase.is_terminal();
+        if ended {
             let automation = run.automation.clone();
             self.prune_history(&automation);
         }
         if self.persist(ctx).is_err() {
             self.unsaved = true;
+        }
+        if ended {
+            // Whoever goes on in its session is there to be asked.
+            self.tell_unattended(ctx);
         }
     }
 

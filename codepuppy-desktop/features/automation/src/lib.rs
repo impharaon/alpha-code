@@ -1,7 +1,8 @@
 //! Automations page: the list of automation tasks and, for the one selected, its schedule, its
-//! last run, the on/off switch, the run-now, cancel and open-report intents, the cloud jobs its last
-//! run started and its run history. Below them the user makes a new task from what they type there,
-//! or from the message the window writes while they typed nothing, and one of the schedules on offer.
+//! last run, the on/off switch, the run-now, cancel, open-report, edit and remove intents, the cloud
+//! jobs its last run started and its run history. Below them the user makes a new task from what they
+//! type there, or from the message the window writes while they typed nothing, and one of the schedules
+//! on offer. While a task is edited its name, instructions and schedule take that place.
 //!
 //! Opening a report is read-only: it names a finished run whose report the automation domain
 //! already holds, and never starts the task again. The page renders what it is given and decides
@@ -17,12 +18,27 @@ const TASK_CHOICE_KEY: &str = "automation/task";
 const HISTORY_KEY: &str = "automation/history";
 const CLOUD_KEY: &str = "automation/cloud";
 const NEW_KEY: &str = "automation/new";
-/// Accessibility key of the field the instructions of a new task are typed into; the shell routes
-/// typed text to it while focused.
+/// Accessibility key of the page's one text field; the shell routes typed text to it while focused. It
+/// takes the instructions of a new task or, while a task is edited, the text of it that is chosen.
 pub const INSTRUCTIONS_INPUT_KEY: &str = "automation/new-instructions";
 const NEW_SCHEDULE_KEY: &str = "automation/new-schedule";
 /// Every schedule on offer shares this choice key; the renderer numbers the rows.
 const NEW_SCHEDULE_CHOICE_KEY: &str = "automation/new-schedule-choice";
+const CHANGE_KEY: &str = "automation/change";
+const CHANGE_FIELD_KEY: &str = "automation/change-field";
+/// Both texts of an edited task share this choice key; the renderer numbers the rows.
+const CHANGE_FIELD_CHOICE_KEY: &str = "automation/change-field-choice";
+const CHANGE_SCHEDULE_KEY: &str = "automation/change-schedule";
+/// Every schedule on offer for an edited task shares this choice key; the renderer numbers the rows.
+const CHANGE_SCHEDULE_CHOICE_KEY: &str = "automation/change-schedule-choice";
+/// Command id of the button that opens the selected task for changes.
+pub const EDIT_COMMAND: &str = "automation.edit";
+/// Command id of the button that removes the selected task.
+pub const DELETE_COMMAND: &str = "automation.delete";
+/// Command id of the button that saves what was changed of a task.
+pub const SAVE_COMMAND: &str = "automation.change.save";
+/// Command id of the button that leaves a task as it was.
+pub const DISCARD_COMMAND: &str = "automation.change.discard";
 /// Command id of the selected task's on/off switch.
 pub const ENABLED_COMMAND: &str = "automation.enabled.toggle";
 /// Command id of the button that cancels the selected task's active run.
@@ -101,6 +117,9 @@ impl RunBadge {
 pub struct RunView {
     pub run_id: AutomationRunId,
     pub badge: RunBadge,
+    /// Why it did not run and what helps, worded in the page's locale by the caller, when the badge
+    /// alone does not say.
+    pub note: Option<String>,
 }
 
 /// One automation task.
@@ -173,6 +192,52 @@ impl NewTaskView {
     }
 }
 
+/// Which text of an edited task the page's field holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskField {
+    Name,
+    Instructions,
+}
+
+impl TaskField {
+    pub const ALL: [TaskField; 2] = [TaskField::Name, TaskField::Instructions];
+
+    pub const fn message(self) -> Message {
+        match self {
+            Self::Name => Message::ModelsCustomNameLabel,
+            Self::Instructions => Message::ConversationComposerLabel,
+        }
+    }
+}
+
+/// A task the user is changing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedTaskView {
+    pub id: AutomationId,
+    pub name: String,
+    pub instructions: String,
+    pub field: TaskField,
+    /// The schedules on offer, worded in the page's locale by the caller.
+    pub schedules: Vec<String>,
+    /// Index of the chosen one.
+    pub schedule: usize,
+}
+
+impl ChangedTaskView {
+    fn text(&self) -> &str {
+        match self.field {
+            TaskField::Name => &self.name,
+            TaskField::Instructions => &self.instructions,
+        }
+    }
+
+    /// The change can be saved: the task still has a name, something to do and a schedule.
+    fn is_complete(&self) -> bool {
+        let written = !self.name.trim().is_empty() && !self.instructions.trim().is_empty();
+        written && self.schedule < self.schedules.len()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub automations: Vec<AutomationRowView>,
@@ -184,6 +249,8 @@ pub struct ViewProps {
     pub cloud_jobs: Vec<CloudJobRowView>,
     /// The task that can be made here; `None` while the tasks cannot be read.
     pub new_task: Option<NewTaskView>,
+    /// The task that is being changed, shown instead of the new one.
+    pub changed_task: Option<ChangedTaskView>,
 }
 
 impl ViewProps {
@@ -217,6 +284,23 @@ pub enum FeatureAction {
         instructions: String,
         schedule: usize,
     },
+    /// Open the task for changes.
+    Change(AutomationId),
+    /// Go on with this text of the task that is changed.
+    WriteField(TaskField),
+    /// Choose the schedule at this index of those on offer for the task that is changed.
+    ChooseChangedSchedule(usize),
+    /// Leave the task as it was.
+    DiscardChange,
+    /// Save the task as shown, on the schedule at this index of those on offer for it.
+    Update {
+        id: AutomationId,
+        name: String,
+        instructions: String,
+        schedule: usize,
+    },
+    /// Remove the task, and stop a run of it.
+    Delete(AutomationId),
 }
 
 /// The keys and command of one history row.
@@ -291,7 +375,7 @@ fn detail(row: &AutomationRowView) -> Vec<Node> {
         on: row.enabled,
         command: ENABLED_COMMAND,
     });
-    vec![
+    let mut children = vec![
         Node::Text { key: "automation/name", text: row.name.clone() },
         Node::TextInput {
             key: "automation/schedule",
@@ -301,6 +385,10 @@ fn detail(row: &AutomationRowView) -> Vec<Node> {
             editable: false,
         },
         Node::Row { key: "automation/status", children: status },
+    ];
+    let note = row.last_run.as_ref().and_then(|run| run.note.clone());
+    children.extend(note.map(|text| Node::Text { key: "automation/last-run-note", text }));
+    children.extend([
         Node::Row {
             key: "automation/actions",
             children: vec![
@@ -324,7 +412,15 @@ fn detail(row: &AutomationRowView) -> Vec<Node> {
                 ),
             ],
         },
-    ]
+        Node::Row {
+            key: "automation/manage",
+            children: vec![
+                button("automation/edit", Message::ModelsCustomEdit, EDIT_COMMAND, true),
+                button("automation/delete", Message::ModelsCustomRemove, DELETE_COMMAND, true),
+            ],
+        },
+    ]);
+    children
 }
 
 /// The cloud jobs of the last run: which they are, how far each is and how each ended.
@@ -401,6 +497,46 @@ fn new_task(new: &NewTaskView) -> Node {
     Node::Section { key: NEW_KEY, title_message: Message::AutomationListLabel.key(), children }
 }
 
+/// The task that is changed: the text being written, which of the two that is, when the task runs, and
+/// whether to keep it.
+fn changed_task(change: &ChangedTaskView) -> Node {
+    let fields = TaskField::ALL
+        .into_iter()
+        .map(|field| Choice::message(CHANGE_FIELD_CHOICE_KEY, field.message().key(), field == change.field, true));
+    let schedules = change.schedules.iter().enumerate().map(|(index, schedule)| {
+        Choice::text(CHANGE_SCHEDULE_CHOICE_KEY, schedule.clone(), index == change.schedule, true)
+    });
+    let label = change.field.message().key();
+    let children = vec![
+        Node::Listbox { key: CHANGE_FIELD_KEY, message: Message::ModelsCustomEdit.key(), choices: fields.collect() },
+        Node::TextInput {
+            key: INSTRUCTIONS_INPUT_KEY,
+            label_message: label,
+            value: change.text().to_owned(),
+            placeholder_message: label,
+            editable: true,
+        },
+        Node::Listbox {
+            key: CHANGE_SCHEDULE_KEY,
+            message: Message::AutomationScheduleLabel.key(),
+            choices: schedules.collect(),
+        },
+        Node::Row {
+            key: "automation/change-actions",
+            children: vec![
+                button(
+                    "automation/change-save",
+                    Message::SettingsMemoryCandidateConfirm,
+                    SAVE_COMMAND,
+                    change.is_complete(),
+                ),
+                button("automation/change-discard", Message::ModelsCustomCancel, DISCARD_COMMAND, true),
+            ],
+        },
+    ];
+    Node::Section { key: CHANGE_KEY, title_message: Message::ModelsCustomEdit.key(), children }
+}
+
 pub fn view(props: &ViewProps) -> Node {
     let mut children = vec![Node::Heading { key: "automation/title", message: Message::NavAutomations.key() }];
     let selected = props.selected_index();
@@ -417,30 +553,49 @@ pub fn view(props: &ViewProps) -> Node {
             }
         }
     }
-    children.extend(props.new_task.as_ref().map(new_task));
+    // The page's one text field belongs to whichever of the two is shown.
+    let written = props.changed_task.as_ref().map(changed_task).or_else(|| props.new_task.as_ref().map(new_task));
+    children.extend(written);
     Node::Column { key: "automation/root", children }
 }
 
 /// The page action a rendered control asks for, or `None` when the intent is not this page's or
 /// does not apply to the state shown (no start while a run is active, no report before success).
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
+    let change = props.changed_task.as_ref();
+    let new_shown = props.new_task.as_ref().filter(|_| change.is_none());
     match intent {
+        UiIntent::Choose { listbox: CHANGE_FIELD_KEY, index } => {
+            change.and_then(|_| TaskField::ALL.get(index)).copied().map(FeatureAction::WriteField)
+        }
+        UiIntent::Choose { listbox: CHANGE_SCHEDULE_KEY, index } => {
+            let offered = change.is_some_and(|change| index < change.schedules.len());
+            offered.then_some(FeatureAction::ChooseChangedSchedule(index))
+        }
+        UiIntent::Command(DISCARD_COMMAND) => change.map(|_| FeatureAction::DiscardChange),
+        UiIntent::Command(SAVE_COMMAND) => {
+            let change = change.filter(|change| change.is_complete())?.clone();
+            let ChangedTaskView { id, name, instructions, schedule, .. } = change;
+            Some(FeatureAction::Update { id, name, instructions, schedule })
+        }
         UiIntent::Choose { listbox: TASKS_KEY, index } => {
             props.automations.get(index).map(|row| FeatureAction::Select(row.id.clone()))
         }
         UiIntent::Choose { listbox: NEW_SCHEDULE_KEY, index } => {
-            let offered = props.new_task.as_ref().is_some_and(|new| index < new.schedules.len());
+            let offered = new_shown.is_some_and(|new| index < new.schedules.len());
             offered.then_some(FeatureAction::ChooseSchedule(index))
         }
-        UiIntent::Command(WRITE_COMMAND) => props.new_task.as_ref().map(|_| FeatureAction::WriteInstructions),
+        UiIntent::Command(WRITE_COMMAND) => new_shown.map(|_| FeatureAction::WriteInstructions),
         UiIntent::Command(CREATE_COMMAND) => {
-            let new = props.new_task.as_ref().filter(|new| new.is_complete())?;
+            let new = new_shown.filter(|new| new.is_complete())?;
             Some(FeatureAction::Create { instructions: new.instructions().to_owned(), schedule: new.schedule })
         }
         UiIntent::Command(id) => {
             let row = props.selected_row()?;
             match id {
                 ENABLED_COMMAND => Some(FeatureAction::SetEnabled { id: row.id.clone(), enabled: !row.enabled }),
+                EDIT_COMMAND => Some(FeatureAction::Change(row.id.clone())),
+                DELETE_COMMAND => Some(FeatureAction::Delete(row.id.clone())),
                 CANCEL_RUN_COMMAND => row.active_run().map(|run| FeatureAction::CancelRun(run.run_id.clone())),
                 VIEW_REPORT_COMMAND => row.report_run().map(|run| FeatureAction::OpenRunReport(run.run_id.clone())),
                 _ if Command::from_id_str(id) == Some(Command::AutomationRunNow) => {

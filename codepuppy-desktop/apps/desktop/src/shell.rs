@@ -1,35 +1,39 @@
 //! Shell: Rune events and view assembly. Every window is a [`WindowShell`] over the shared
 //! [`DesktopHost`]: its view draws the frame the application projected, its poll applies finished
 //! background work and its key and input-method hooks hand events to the application's input
-//! routing. Presses on a page go to that page's intent handler and the host keeps how each was
-//! taken; nothing here decides anything.
+//! routing, as it does pasted text and dropped files. Presses on a page go to that page's intent
+//! handler and the host keeps how each was taken; nothing here decides anything.
 //!
 //! What the operating system sends a running application arrives here too: links, later launches,
 //! menu entries and closed windows. The windows of a live application share one [`Screen`], and every
 //! window the host has is put on it, whichever way it was opened.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::WindowId;
+use codepuppy_contracts::entities::{AccountEpoch, SessionId, WindowId};
 use codepuppy_platform::{HostTarget, host_target};
+use codepuppy_session::DraftKey;
 use codepuppy_ui::host::{
     App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Tx,
     WindowSpec, open_window,
 };
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NavTab, Node, RenderContext,
-    UiIntent, app_frame, name_menus, press_scope, render_node,
+    UiIntent, app_frame, name_menus, press_scope, render_node, render_node_selecting,
 };
+use feature_models::CustomProviderField;
+use feature_settings::SettingsTextField;
 
 use crate::application::background::TICK_EVERY;
 use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
 use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
-use crate::windows::WINDOW_SIZE;
+use crate::windows::{PageTextField, WINDOW_SIZE};
 
 /// How long quitting waits for the host's background work and the engines it started.
 const QUIT_WITHIN: Duration = Duration::from_secs(10);
@@ -125,7 +129,173 @@ fn closes_by_hiding(target: HostTarget, shows_another: bool) -> bool {
     target == HostTarget::MacOs && !shows_another
 }
 
-/// Rune state of one window: the shared host and this window's id.
+/// A text a window edits. A draft is told apart by its chat, so nothing of one chat reaches another.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum EditedField {
+    Setting(SettingsTextField),
+    Search,
+    Page(PageTextField),
+    Draft(DraftKey),
+}
+
+/// Where an edit of a text comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditOrigin {
+    /// A key or an input method, whether it wrote anything or not.
+    Typed,
+    /// A key that takes text away.
+    Erased,
+    Pasted,
+}
+
+/// What the last edit of a text did, to tell what the next one continues.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastEdit {
+    Typed,
+    Erased,
+    Pasted,
+    /// The selected text went for what comes next.
+    Replaced,
+}
+
+/// The focused element, the field it edits and the text in it.
+type FocusedText = (String, EditedField, String);
+
+/// Editing of the text field that has the focus of one window: whether all its text is selected, and
+/// the steps an undo goes back. It is about that field and that text only: when another field takes
+/// the focus, or the text changes by anything but an edit here, it starts over. The application's
+/// input routing does the edits; this remembers them.
+#[derive(Clone, Default)]
+pub(crate) struct TextEditing {
+    field: Option<(String, EditedField)>,
+    /// The text as the last edit left it.
+    text: String,
+    selected: bool,
+    /// The text before each step, oldest first.
+    steps: Vec<String>,
+    last: Option<LastEdit>,
+}
+
+impl TextEditing {
+    pub(crate) const fn has_field(&self) -> bool {
+        self.field.is_some()
+    }
+
+    /// Selects all the text; there is nothing to select in an empty field.
+    pub(crate) const fn select_all(&mut self) {
+        self.selected = !self.text.is_empty();
+    }
+
+    pub(crate) const fn deselect(&mut self) {
+        self.selected = false;
+    }
+
+    /// The key of the field whose text is selected.
+    fn selected_key(&self) -> Option<&str> {
+        self.field.as_ref().filter(|_| self.selected).map(|(key, _)| key.as_str())
+    }
+
+    /// Starts over unless `now` is the field and the text of the last edit.
+    pub(crate) fn follow(&mut self, now: Option<FocusedText>) {
+        let (field, text) = now.map(|(key, field, text)| ((key, field), text)).unzip();
+        let text = text.unwrap_or_default();
+        if self.field != field || self.text != text {
+            *self = Self { field, text, ..Self::default() };
+        }
+    }
+
+    /// The field to put `text` in, which is its text from now on.
+    pub(crate) fn replaced_with(&mut self, text: &str) -> Option<EditedField> {
+        let (_, field) = self.field.as_ref()?;
+        text.clone_into(&mut self.text);
+        Some(field.clone())
+    }
+
+    /// Whether text is selected, and is now to be taken away; with `replacing`, what comes next takes
+    /// its place and is the same step of an undo.
+    pub(crate) fn erase_selected(&mut self, replacing: bool) -> bool {
+        if self.selected {
+            self.remember();
+            self.selected = false;
+            self.last = replacing.then_some(LastEdit::Replaced);
+            return true;
+        }
+        false
+    }
+
+    /// The text one step back, if there is one.
+    pub(crate) fn undo(&mut self) -> Option<String> {
+        self.selected = false;
+        self.last = None;
+        self.steps.pop()
+    }
+
+    /// Remembers the text as it is. An API key is not kept: one that was erased is gone.
+    fn remember(&mut self) {
+        let api_key = PageTextField::CustomProvider(CustomProviderField::ApiKey);
+        if self.field.as_ref().is_some_and(|(_, field)| *field == EditedField::Page(api_key)) {
+            return;
+        }
+        self.steps.push(self.text.clone());
+    }
+
+    /// Takes what an edit from `origin` left. Letters typed after one another are one step up to the
+    /// next space, and so are characters erased. Several characters an input method writes at once
+    /// start a step, and what was pasted is a step of its own, a single character too.
+    pub(crate) fn edited(&mut self, now: Option<FocusedText>, origin: EditOrigin) {
+        let text = match now {
+            Some((key, field, text)) if self.field == Some((key.clone(), field.clone())) => text,
+            other => return self.follow(other),
+        };
+        if text == self.text {
+            return;
+        }
+        let edit = match text.strip_prefix(self.text.as_str()) {
+            Some(added) => {
+                let mut typed = added.chars();
+                let letter = typed.next().is_some_and(|first| !first.is_whitespace()) && typed.next().is_none();
+                let edit = if origin == EditOrigin::Pasted { LastEdit::Pasted } else { LastEdit::Typed };
+                let goes_on = letter && edit == LastEdit::Typed && self.last == Some(LastEdit::Typed);
+                Some((edit, goes_on || self.last == Some(LastEdit::Replaced)))
+            }
+            None => (origin == EditOrigin::Erased).then_some((LastEdit::Erased, self.last == Some(LastEdit::Erased))),
+        };
+        match edit {
+            Some((edit, continued)) => {
+                if !continued {
+                    self.remember();
+                }
+                self.last = Some(edit);
+                self.text = text;
+            }
+            // Sent, applied or emptied: not an edit of the text.
+            None => *self = Self { field: self.field.take(), text, ..Self::default() },
+        }
+    }
+}
+
+/// What a window showed when paths were dropped on it. They are for that, whatever it shows once they
+/// are told apart.
+pub(crate) struct DropTarget {
+    /// The draft of its chat; `None` while it had no folder open.
+    pub(crate) draft: Option<DraftKey>,
+    pub(crate) account_epoch: AccountEpoch,
+    /// The sessions that had taken a message by then. One that has since may be what a new chat became.
+    pub(crate) sessions: BTreeSet<SessionId>,
+}
+
+/// The folders and the files among dropped paths, each in the order they were dropped.
+pub(crate) struct DroppedPaths {
+    pub(crate) target: DropTarget,
+    pub(crate) folders: Vec<PathBuf>,
+    pub(crate) files: Vec<PathBuf>,
+}
+
+/// Where the application leaves the paths dropped on a window once it told them apart; the window's
+/// next poll takes them.
+pub(crate) type DropInbox = Arc<Mutex<Vec<DroppedPaths>>>;
+
+/// Rune state of one window: the shared host, this window's id and the text it edits.
 #[derive(Clone)]
 pub struct WindowShell {
     host: DesktopHost,
@@ -136,11 +306,23 @@ pub struct WindowShell {
     menu_keybinds: BTreeMap<String, String>,
     /// Whether the window filled its display when it was last drawn.
     full_screen: Cell<bool>,
+    /// Editing of the text field that has the focus.
+    editing: TextEditing,
+    /// Files and folders dropped on the window, once they are told apart.
+    dropped: DropInbox,
 }
 
 impl WindowShell {
-    pub(crate) const fn new(host: DesktopHost, window: WindowId) -> WindowShell {
-        WindowShell { host, window, screen: None, menu_keybinds: BTreeMap::new(), full_screen: Cell::new(false) }
+    pub(crate) fn new(host: DesktopHost, window: WindowId) -> WindowShell {
+        WindowShell {
+            host,
+            window,
+            screen: None,
+            menu_keybinds: BTreeMap::new(),
+            full_screen: Cell::new(false),
+            editing: TextEditing::default(),
+            dropped: DropInbox::default(),
+        }
     }
 
     /// Waits for this host's queued settings writes; off the frame path only.
@@ -358,43 +540,60 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
         }
         Frame::Open(open) => {
             let OpenFrame { summary, theme, page, status, account_epoch } = *open;
+            let theme = match shell.host.settings_snapshot().ui {
+                Some(ui) => theme.with_fonts(&ui.value.appearance),
+                None => theme,
+            };
             let catalog = I18nCatalog::new(summary.locale);
             let context = RenderContext { catalog: &catalog, theme: &theme };
+            let selected = shell.editing.selected_key();
             // A refused press leaves the domains as they were; its window says why.
             let body = match summary.surface {
-                Surface::Models => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    let taken = shell.host.models_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
-                Surface::Settings => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    let taken = shell.host.settings_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
+                Surface::Models => {
+                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
+                        let taken = shell.host.models_intent(shell.window, intent);
+                        shell.host.record_intent_result(shell.window, taken);
+                    })
+                }
+                Surface::Settings => {
+                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
+                        let taken = shell.host.settings_intent(shell.window, intent);
+                        shell.host.record_intent_result(shell.window, taken);
+                    })
+                }
                 // The account page is drawn under its account epoch: a press on a frame of an
                 // earlier account never reaches the controls of the account that replaced it.
                 Surface::Account => press_scope(
                     format!("account-epoch-{}", account_epoch.get()),
-                    render_node(&page, context, |shell: &mut WindowShell, intent| {
+                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
                         let taken = shell.host.account_intent(shell.window, intent);
                         shell.host.record_intent_result(shell.window, taken);
                     }),
                 ),
-                Surface::Conversation => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    let taken = shell.host.conversation_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
-                Surface::Workspace => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    let taken = shell.host.workspace_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
-                Surface::Customization => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    let taken = shell.host.customization_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
-                Surface::Automations => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    let taken = shell.host.automation_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
+                Surface::Conversation => {
+                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
+                        let taken = shell.host.conversation_intent(shell.window, intent);
+                        shell.host.record_intent_result(shell.window, taken);
+                    })
+                }
+                Surface::Workspace => {
+                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
+                        let taken = shell.host.workspace_intent(shell.window, intent);
+                        shell.host.record_intent_result(shell.window, taken);
+                    })
+                }
+                Surface::Customization => {
+                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
+                        let taken = shell.host.customization_intent(shell.window, intent);
+                        shell.host.record_intent_result(shell.window, taken);
+                    })
+                }
+                Surface::Automations => {
+                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
+                        let taken = shell.host.automation_intent(shell.window, intent);
+                        shell.host.record_intent_result(shell.window, taken);
+                    })
+                }
             };
             let status = render_node(&status, context, ignore);
             let tabs: Vec<NavTab<'_>> = Surface::ALL
@@ -414,6 +613,14 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 &theme,
             )
             .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| window_key(shell, event, tx))
+            .on_paste(|shell: &mut WindowShell, text: &str, tx: &mut Tx| {
+                shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
+            })
+            .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
+                shell.host.drop_paths(shell.window, paths, &shell.dropped);
+            })
+            // Runs before what the press does: a press puts the caret back, whatever it is on.
+            .on_any_press(|shell: &mut WindowShell, _, _, _| shell.editing.deselect())
         }
     }
 }
@@ -425,6 +632,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
         shell.take_launch(launch);
     }
     shell.host.run_due_work();
+    shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();
     shell.refresh_menu();
     if let Some(screen) = &shell.screen {
@@ -435,7 +643,11 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
 
 /// Input method events for the text fields the window draws itself.
 fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
-    shell.host.handle_ime(shell.window, event, tx.focused())
+    let focused = tx.focused();
+    shell.host.edit_before_ime(shell.window, event, focused, &mut shell.editing);
+    let taken = shell.host.handle_ime(shell.window, event, focused);
+    shell.host.edit_done(shell.window, focused, EditOrigin::Typed, &mut shell.editing);
+    taken
 }
 
 /// Keys no focused control handled, or every key while nothing has focus.
@@ -455,7 +667,13 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
             None => {}
         }
     }
-    let taken = shell.host.handle_key(shell.window, event, tx.focused());
+    let focused = tx.focused();
+    if shell.host.edit_before_key(shell.window, event, focused, &mut shell.editing) {
+        return true;
+    }
+    let taken = shell.host.handle_key(shell.window, event, focused);
+    let origin = if event.key == Key::Backspace { EditOrigin::Erased } else { EditOrigin::Typed };
+    shell.host.edit_done(shell.window, focused, origin, &mut shell.editing);
     shell.show_new_windows();
     taken
 }

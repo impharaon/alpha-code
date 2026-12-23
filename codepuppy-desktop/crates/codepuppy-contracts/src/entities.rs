@@ -300,6 +300,8 @@ string_id! {
     PartId;
     TurnId;
     InboxItemId;
+    /// Id of a question a model or connector asks (the engine's `frm_…`).
+    ElicitationRequestId;
 }
 pub use crate::session::PromptDelivery;
 

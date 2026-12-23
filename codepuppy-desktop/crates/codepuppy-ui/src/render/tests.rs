@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_contracts::entities::{IdError, RiskClassification};
+use codepuppy_contracts::settings::AppearanceSettings;
 use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
 use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, col};
 
@@ -12,8 +13,8 @@ use crate::i18n::{I18nCatalog, Locale, Message};
 use crate::theme::{DesktopTheme, Palette, ThemeChoice, Tone, risk_tone};
 use crate::widgets::preview_text_key;
 use crate::{
-    ActionListButton, ApprovalEscapeOutcome, Choice, ChoiceLabel, InvalidKey, Node, TabsIntent, handle_approval_escape,
-    tabs_key,
+    ActionListButton, ApprovalEscapeOutcome, Choice, ChoiceLabel, CodeFace, InvalidKey, Node, TabsIntent,
+    handle_approval_escape, tabs_key,
 };
 
 const VIEWPORT: (f32, f32) = (960.0, 1600.0);
@@ -697,4 +698,159 @@ fn a_page_behind_another_tab_or_a_closed_list_takes_no_press_and_no_focus() {
         key(&mut rt, Key::Tab);
         assert_ne!(focused(&rt).as_deref(), Some("page/choice"));
     }
+}
+
+const RASTER: &str = "preview/page";
+const RASTER_ALT: &str = "第 1 页：季度报告";
+
+/// A bitmap of `width` by `height` pixels in two colours, half transparent below.
+fn raster(width: u32, height: u32) -> std::sync::Arc<[u8]> {
+    let pixels =
+        (0..width * height).flat_map(|at| if at < width { [0x4f, 0x46, 0xe5, 0xff] } else { [0xff, 0, 0, 0x80] });
+    pixels.collect()
+}
+
+fn raster_node(width: u32, height: u32, rgba: std::sync::Arc<[u8]>) -> Node {
+    Node::RasterImage { key: RASTER, alt: String::from(RASTER_ALT), width, height, rgba }
+}
+
+#[test]
+fn a_raster_image_is_drawn_in_its_shape_and_read_by_its_description() {
+    let node = raster_node(200, 100, raster(200, 100));
+    assert_eq!((node.validate(), node.role().aria(), node.key()), (Ok(()), "img", RASTER));
+    let rt = runtime(Page::new(Node::Column { key: "preview/root", children: vec![node] }));
+    let [_, _, width, height] = element(&rt, RASTER).rect;
+    assert_eq!((width, height), (200.0, 100.0));
+    let published = a11y(&rt, RASTER);
+    assert_eq!((published.role(), published.label()), (A11yRole::Image, Some(RASTER_ALT)));
+
+    // One wider than the page shrinks to it and keeps its shape.
+    let rt = runtime(Page::new(raster_node(1920, 480, raster(1920, 480))));
+    let [_, _, width, height] = element(&rt, RASTER).rect;
+    assert!(width <= VIEWPORT.0 && (width - height * 4.0).abs() < 1.0, "{width} x {height}");
+}
+
+#[test]
+fn a_raster_image_whose_bytes_are_not_its_pixels_is_refused_and_draws_nothing() {
+    let refused = Err(InvalidKey { key: RASTER, error: IdError::Malformed });
+    let short = raster(4, 4)[..60].into();
+    for (width, height, rgba) in
+        [(4, 4, short), (4, 5, raster(4, 4)), (0, 0, [].into()), (u32::MAX, u32::MAX, raster(4, 4))]
+    {
+        let node = raster_node(width, height, rgba);
+        assert_eq!(node.validate(), refused, "{width} x {height}");
+        // Drawn all the same, it is an empty image with its description, not a crash.
+        let rt = runtime(Page::new(node));
+        assert_eq!(a11y(&rt, RASTER).label(), Some(RASTER_ALT));
+    }
+    let bad_key = Node::RasterImage { key: "page", alt: String::new(), width: 1, height: 1, rgba: raster(1, 1) };
+    assert_eq!(bad_key.validate().unwrap_err().key, "page");
+}
+
+#[test]
+fn an_unchanged_raster_is_handed_to_rune_once_and_let_go_with_its_last_owner() {
+    let rgba = raster(8, 8);
+    let held = std::sync::Arc::downgrade(&rgba);
+    let first = raster_pixels(8, 8, &rgba);
+    let same = |again: &rune::Pixels| std::sync::Arc::ptr_eq(&first.source, &again.source);
+    assert!(same(&raster_pixels(8, 8, &rgba)));
+    assert!(!same(&raster_pixels(8, 8, &raster(8, 8))), "other bytes are another image");
+    assert!(!same(&raster_pixels(16, 4, &rgba)), "and so is another shape of the same bytes");
+    drop((first, rgba));
+    forget_unused_rasters();
+    assert_eq!(held.strong_count(), 0);
+}
+
+#[test]
+fn code_and_terminal_text_keep_their_columns_and_body_text_does_not() {
+    let wide = |face: Option<CodeFace>, text: &str| {
+        let node = match face {
+            Some(face) => Node::Code { key: "workspace/line", face, text: text.to_owned() },
+            None => Node::Text { key: "workspace/line", text: text.to_owned() },
+        };
+        assert_eq!((node.validate(), node.role().aria()), (Ok(()), "text"));
+        let rt = runtime(Page::new(Node::Row { key: "workspace/root", children: vec![node] }));
+        assert_eq!(element(&rt, "workspace/line").text.as_deref(), Some(text));
+        element(&rt, "workspace/line").rect[2]
+    };
+    for face in [CodeFace::Code, CodeFace::Terminal] {
+        assert_eq!(wide(Some(face), "iiiiiiii"), wide(Some(face), "mmmmmmmm"), "{face:?}");
+    }
+    assert!(wide(None, "iiiiiiii") < wide(None, "mmmmmmmm"));
+}
+
+#[test]
+fn the_fonts_of_the_settings_reach_body_code_and_terminal_text() {
+    let font = |sans: &str, mono: &str, terminal: &str| {
+        let [sans, mono, terminal] = [sans, mono, terminal].map(str::to_owned);
+        AppearanceSettings { font_size: 14, sans, mono, terminal }
+    };
+    // `ui-monospace` and `Inter` are there on every computer; which one is drawn shows in the columns. A
+    // name may be a list, as in CSS.
+    let columns = |node: fn(&str) -> Node, fonts: &AppearanceSettings| {
+        let theme = DesktopTheme::resolve(ThemeChoice::Light, false, 14).with_fonts(fonts);
+        let [narrow, wide] = ["iiiiiiii", "mmmmmmmm"].map(|text| {
+            let node = Node::Row { key: "workspace/root", children: vec![node(text)] };
+            let mut rt = Runtime::new((node, theme), styled_view, VIEWPORT, Env::new(false, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            elements.iter().find(|info| info.key.as_deref() == Some("workspace/line")).unwrap().rect[2]
+        });
+        narrow == wide
+    };
+    let body = |text: &str| Node::Text { key: "workspace/line", text: text.to_owned() };
+    let code = |text: &str| Node::Code { key: "workspace/line", face: CodeFace::Code, text: text.to_owned() };
+    let terminal = |text: &str| Node::Code { key: "workspace/line", face: CodeFace::Terminal, text: text.to_owned() };
+    let kept = |fonts: &AppearanceSettings| [columns(body, fonts), columns(code, fonts), columns(terminal, fonts)];
+    assert_eq!(kept(&font("", "", "")), [false, true, true]);
+    assert_eq!(kept(&font("ui-monospace, Inter", "", "")), [true, true, true]);
+    assert_eq!(kept(&font("", "Inter", "")), [false, false, true]);
+    assert_eq!(kept(&font("", "", "Inter")), [false, true, false]);
+    // Code in a font that is not installed keeps its columns all the same.
+    assert_eq!(kept(&font("没有这个字体", "没有这个字体", "没有这个字体")), [false, true, true]);
+}
+
+fn styled_view((node, theme): &(Node, DesktopTheme), _: &mut Cx<(Node, DesktopTheme)>) -> El {
+    render_node(
+        node,
+        RenderContext { catalog: &I18nCatalog::new(Locale::ZhCn), theme },
+        |_: &mut (Node, DesktopTheme), _| {},
+    )
+}
+
+#[test]
+fn selected_text_shows_and_is_read_as_selected_until_it_is_not() {
+    fn view(selected: &bool, cx: &mut Cx<bool>) -> El {
+        let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
+        let catalog = I18nCatalog::new(Locale::ZhCn);
+        let field = Node::TextInput {
+            key: COMPOSER,
+            label_message: "conversation.composer.label",
+            value: String::from("你好"),
+            placeholder_message: "conversation.composer.placeholder",
+            editable: true,
+        };
+        let context = RenderContext { catalog: &catalog, theme: &theme };
+        render_node_selecting(&field, context, selected.then_some(COMPOSER), |_: &mut bool, _| {})
+    }
+    let mut rt = Runtime::new(true, view, VIEWPORT, Env::new(false, 1.0));
+    rt.frame(0.0);
+    let input = |rt: &Runtime<bool>| {
+        let nodes = rt.accessibility_tree().nodes;
+        nodes.into_iter().map(|(_, node)| node).find(|node| node.role() == A11yRole::TextInput).unwrap()
+    };
+    let range = |node: &A11yNode| {
+        node.text_selection().map(|range| (range.anchor.character_index, range.focus.character_index))
+    };
+    assert_eq!((input(&rt).value().map(str::to_owned), range(&input(&rt))), (Some(String::from("你好")), Some((0, 2))));
+    let shown = |rt: &Runtime<bool>| {
+        let text = preview_text_key(COMPOSER);
+        rt.elements().into_iter().find(|info| info.key.as_deref() == Some(&text)).unwrap().fill
+    };
+    let highlight = Palette::LIGHT.accent_subtle.color();
+    assert_eq!(shown(&rt), highlight);
+    rt.update(|selected, _| *selected = false);
+    rt.frame(0.0);
+    assert_ne!(range(&input(&rt)), Some((0, 2)));
+    assert_ne!(shown(&rt), highlight);
 }

@@ -10,13 +10,14 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, LinkedCloudJob, OverlapPolicy};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, LinkedCloudJob, OverlapPolicy, TaskEdit};
 use codepuppy_cloud::JobStatus;
 use codepuppy_contracts::entities::{AutomationId, CloudJobId, EnginePurpose};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_session::timeline::PartPayload;
+use feature_automation::TaskField;
 
-use self::automation_host::{NEW_SCHEDULES, NewAutomation, ScheduleNeed};
+use self::automation_host::{NEW_SCHEDULES, NewAutomation, ScheduleNeed, TaskDraft};
 use self::cloud::CloudDesk;
 use self::sidecar_answers::linked;
 use super::*;
@@ -311,6 +312,93 @@ impl HostCore {
         Ok(())
     }
 
+    /// Opens the automation `id` for changes in `window`. The page has one text field, so what was typed
+    /// for a new automation is set aside meanwhile.
+    fn change_automation(&mut self, window: WindowId, id: &AutomationId) -> Result<(), HostError> {
+        self.automation.view.readable()?;
+        let task = self.automation.view.service().and_then(|service| service.task(id)).cloned();
+        let task = task.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
+        let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        let typed = std::mem::replace(&mut state.automation_prompt_input, task.prompt.clone());
+        self.automation.view.start_change(window, &task, typed);
+        Ok(())
+    }
+
+    /// The change `window` writes, with what its text field holds now.
+    fn automation_change(&self, window: WindowId) -> Option<TaskDraft> {
+        let mut change = self.automation.view.change(window)?;
+        change.text().clone_from(&self.windows.get(&window)?.automation_prompt_input);
+        Some(change)
+    }
+
+    /// The text field of `window` goes over to `field` of the change it writes.
+    fn write_automation_field(&mut self, window: WindowId, field: TaskField) {
+        let Some(mut change) = self.automation_change(window) else { return };
+        change.field = field;
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.automation_prompt_input.clone_from(change.text());
+        }
+        self.automation.view.put_change(window, Some(change));
+    }
+
+    /// Ends the change `window` writes and gives its text field back to the new automation.
+    fn close_automation_change(&mut self, window: WindowId) {
+        let Some(change) = self.automation.view.change(window) else { return };
+        self.automation.view.put_change(window, None);
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.automation_prompt_input = change.set_aside;
+        }
+    }
+
+    /// Saves the change of `id`, on the schedule at `index` of those on offer for it. The page goes on
+    /// with it until it is written, and after a failure.
+    fn update_automation(
+        &mut self,
+        window: WindowId,
+        id: AutomationId,
+        (name, prompt): (String, String),
+        index: usize,
+    ) -> Result<(), HostError> {
+        let written = self.automation_change(window).filter(|change| change.id == id);
+        let schedule = written.as_ref().and_then(|change| change.schedules.get(index)).copied();
+        let unknown = AutomationError::Domain(codepuppy_automation::DomainError::InvalidSchedule);
+        let edit = TaskEdit { name, prompt, schedule: schedule.ok_or(unknown)? };
+        let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
+            host.update(&id, edit, ids, clock)
+        };
+        let settled = move |core: &mut HostCore, result: Result<(), AutomationError>| {
+            // What was written since is not saved yet.
+            if result.is_ok() && core.automation_change(window) == written {
+                core.close_automation_change(window);
+            }
+            result.err().map(HostError::from)
+        };
+        let job = AutomationJob { window: Some(window), change: Box::new(change), settled: Box::new(settled) };
+        self.automation_job(job, None)
+    }
+
+    /// Removes the automation `id`. No window shows it or goes on changing it afterwards.
+    fn delete_automation(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
+        let gone = id.clone();
+        let change =
+            move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| host.delete(&id, ids, clock);
+        let settled = move |core: &mut HostCore, result: Result<(), AutomationError>| {
+            if result.is_ok() {
+                for window in core.windows.ids() {
+                    if core.automation.view.change(window).is_some_and(|change| change.id == gone) {
+                        core.close_automation_change(window);
+                    }
+                    if let Some(state) = core.windows.get_mut(&window) {
+                        state.automation.take_if(|shown| *shown == gone);
+                    }
+                }
+            }
+            result.err().map(HostError::from)
+        };
+        let job = AutomationJob { window: Some(window), change: Box::new(change), settled: Box::new(settled) };
+        self.automation_job(job, None)
+    }
+
     /// Takes `step` on the engine lane until the engine is there, then reads the report from it. A step
     /// without an answer needs no engine to be started.
     fn read_report_step(
@@ -445,15 +533,20 @@ impl HostCore {
     pub(super) fn automation_props(&self, state: &WindowState) -> feature_automation::ViewProps {
         let followed = |job: &CloudJobId| self.cloud_job_followed(job);
         let view = &self.automation.view;
+        let change = self.window_of(state).and_then(|window| self.automation_change(window));
         let new = self.new_automation(state);
-        automation_binding::props(view, state.automation.as_ref(), new, followed, state.summary.locale)
+        automation_binding::props(view, state.automation.as_ref(), (new, change), followed, state.summary.locale)
+    }
+
+    fn window_of(&self, state: &WindowState) -> Option<WindowId> {
+        let is_shown = |window: &WindowId| self.windows.get(window).is_some_and(|held| std::ptr::eq(held, state));
+        self.windows.ids().into_iter().find(is_shown)
     }
 
     /// The automation the window of `state` is about to make: what it typed for it or the message it
     /// writes, on the schedule it chose. A window without a chat writes no message.
     fn new_automation(&self, state: &WindowState) -> NewAutomation {
-        let is_shown = |window: &WindowId| self.windows.get(window).is_some_and(|held| std::ptr::eq(held, state));
-        let window = self.windows.ids().into_iter().find(is_shown);
+        let window = self.window_of(state);
         let draft = window.and_then(|window| self.draft_key(window));
         let message = draft.map_or("", |key| self.message_written(&key)).to_owned();
         let schedule = window.map_or(0, |window| self.automation.view.chosen_schedule(window));
@@ -501,8 +594,13 @@ impl DesktopHost {
             AutomationAction::RunNow(id) => {
                 // An unreadable ledger is no reason to start an engine.
                 core.automation.view.readable()?;
+                // Neither is a run that is refused anyway.
+                let refused = core.automation.view.service().is_some_and(|service| service.refuses_to_run(&id));
                 let job =
                     AutomationJob::pressed(window, move |host, ids, clock| host.run_now(&id, ids, clock).map(|_| ()));
+                if refused {
+                    return core.automation_job(job, None);
+                }
                 let ask = EngineAsk::Start(ActivationPolicy::OnDemand, ActivationReason::UserAction);
                 core.automation_engine_job(job, ask)
             }
@@ -524,6 +622,24 @@ impl DesktopHost {
             AutomationAction::Create { instructions, schedule } => {
                 core.create_automation(window, instructions, schedule)
             }
+            AutomationAction::Change(id) => core.change_automation(window, &id),
+            AutomationAction::WriteField(field) => {
+                core.write_automation_field(window, field);
+                Ok(())
+            }
+            AutomationAction::ChooseChangedSchedule(index) => {
+                let change = core.automation_change(window).map(|change| TaskDraft { schedule: index, ..change });
+                core.automation.view.put_change(window, change);
+                Ok(())
+            }
+            AutomationAction::DiscardChange => {
+                core.close_automation_change(window);
+                Ok(())
+            }
+            AutomationAction::Update { id, name, instructions, schedule } => {
+                core.update_automation(window, id, (name, instructions), schedule)
+            }
+            AutomationAction::Delete(id) => core.delete_automation(window, id),
         }
     }
 
@@ -596,7 +712,7 @@ impl DesktopHost {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::Instant;
 
@@ -618,7 +734,8 @@ mod tests {
     use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
     use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
     use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-    use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
+    use codepuppy_engine::sidecar_wire::UnattendedSession;
+    use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError, UnattendedDelivery};
     use codepuppy_models::{CatalogError, EngineModelsSnapshot};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
@@ -628,7 +745,8 @@ mod tests {
     use crate::HostEnvironment;
     use crate::composition::StartOrder;
     use crate::composition::engine::{
-        EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
+        EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineSite,
+        EngineStart,
     };
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
@@ -638,7 +756,7 @@ mod tests {
 
     // ── what lies outside the host ──────────────────────────────────────────────────────────
 
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     enum Item {
         Waiting,
         Running,
@@ -654,12 +772,65 @@ mod tests {
         StageReceipt,
         /// The turn starts; the answer is lost.
         SteerReceipt,
+        /// The engine ends once it has confirmed which runs nobody attends.
+        EngineOnceTold,
+        /// The engine ends before the turn starts.
+        EngineAtSteer,
+    }
+
+    /// What the desktop's extension in the automation engine was told of the runs nobody attends.
+    #[derive(Default)]
+    struct Extension {
+        /// What the engine that runs goes by; one that starts knows of nobody.
+        known: Mutex<Vec<UnattendedSession>>,
+        /// Every list it was handed, and whether it had to be confirmed.
+        told: Mutex<Vec<(Vec<UnattendedSession>, bool)>>,
+        /// What becomes of the next lists; the ones after them are confirmed.
+        answers: Mutex<VecDeque<UnattendedDelivery>>,
+    }
+
+    impl Extension {
+        fn known(&self) -> Vec<UnattendedSession> {
+            self.known.lock().unwrap().clone()
+        }
+
+        fn told(&self) -> usize {
+            self.told.lock().unwrap().len()
+        }
+
+        fn take(&self, sessions: Vec<UnattendedSession>, limit: Duration) -> UnattendedDelivery {
+            self.told.lock().unwrap().push((sessions.clone(), !limit.is_zero()));
+            let answer = self.answers.lock().unwrap().pop_front().unwrap_or(UnattendedDelivery::Acknowledged);
+            if answer == UnattendedDelivery::Acknowledged {
+                *self.known.lock().unwrap() = sessions;
+            }
+            answer
+        }
+
+        /// Whether it goes by `staged` as a prompt nobody attends.
+        fn knows(&self, staged: &StagedPromptRef) -> bool {
+            self.known().contains(&UnattendedSession {
+                session_id: staged.session_id.as_str().to_owned(),
+                agent: Some(String::from("build")),
+                prompt_id: staged.message_id.as_str().to_owned(),
+            })
+        }
     }
 
     /// The inbox of the automation engine. It outlives the desktop, as the engine's own store does.
     #[derive(Default)]
     struct Inbox {
+        extension: Extension,
+        /// The generation of the engine that runs.
+        running: AtomicU64,
+        /// Prompts that were staged on an engine that did not know them as unattended.
+        unannounced: AtomicUsize,
+        /// Turns that started while the engine took them for attended: what they ask for would wait
+        /// for a person until it runs out.
+        attended: AtomicUsize,
         items: Mutex<BTreeMap<MessageId, Item>>,
+        /// What the runs were told to do, in the order they were staged.
+        prompts: Mutex<Vec<String>>,
         loss: Mutex<Option<Loss>>,
         /// Lookups still to go unanswered.
         unreachable: AtomicUsize,
@@ -676,8 +847,13 @@ mod tests {
             *self.loss.lock().unwrap() = Some(loss);
         }
 
+        /// Whether `loss` is what goes wrong next. It is over then.
+        fn is_next(&self, loss: Loss) -> bool {
+            self.loss.lock().unwrap().take_if(|next| *next == loss).is_some()
+        }
+
         fn lost(&self, loss: Loss) -> bool {
-            let lost = self.loss.lock().unwrap().take_if(|next| *next == loss).is_some();
+            let lost = self.is_next(loss);
             if lost {
                 self.unreachable.store(1, Ordering::SeqCst);
             }
@@ -688,9 +864,15 @@ mod tests {
             self.items.lock().unwrap().insert(run.staged.message_id.clone(), Item::Finished(outcome));
         }
 
-        /// `(stages, steers, turns that started)` so far.
+        /// `(stages, steers, turns that started)` so far, none of which waits for a person.
         fn counts(&self) -> (usize, usize, usize) {
             let count = |counter: &AtomicUsize| counter.load(Ordering::SeqCst);
+            assert_eq!(count(&self.attended), 0, "a turn started before the engine knew that nobody attends it");
+            assert_eq!(
+                count(&self.unannounced),
+                0,
+                "a prompt was staged before the engine knew that nobody attends it"
+            );
             (count(&self.stages), count(&self.steers), count(&self.executions))
         }
     }
@@ -706,6 +888,10 @@ mod tests {
             if self.lost(Loss::Stage) {
                 return Err(unanswered());
             }
+            if !self.extension.knows(&request.staged) {
+                self.unannounced.fetch_add(1, Ordering::SeqCst);
+            }
+            self.prompts.lock().unwrap().push(request.prompt.clone());
             self.items.lock().unwrap().insert(request.staged.message_id.clone(), Item::Waiting);
             if self.lost(Loss::StageReceipt) { Err(unanswered()) } else { Ok(()) }
         }
@@ -717,6 +903,9 @@ mod tests {
             if matches!(item, Item::Waiting) {
                 *item = Item::Running;
                 self.executions.fetch_add(1, Ordering::SeqCst);
+                if !self.extension.knows(staged) {
+                    self.attended.fetch_add(1, Ordering::SeqCst);
+                }
             }
             if self.lost(Loss::SteerReceipt) { Err(unanswered()) } else { Ok(()) }
         }
@@ -741,8 +930,52 @@ mod tests {
         }
     }
 
-    /// The ports of an engine that no automation may touch.
-    struct Chat;
+    /// One engine. What it is asked reaches the inbox only while it is the one that runs.
+    #[derive(Clone)]
+    struct Running {
+        inbox: Arc<Inbox>,
+        generation: EngineGeneration,
+        watcher: Arc<dyn EngineLossWatcher>,
+    }
+
+    impl Running {
+        /// The inbox, unless this engine ended or ends now because of `loss`.
+        fn inbox(&self, loss: Option<Loss>) -> Result<&Inbox, MutationFailure<EngineRefusal>> {
+            if loss.is_some_and(|loss| self.inbox.is_next(loss)) {
+                self.end();
+            }
+            let runs = self.inbox.running.load(Ordering::SeqCst) == self.generation.get();
+            if runs { Ok(&self.inbox) } else { Err(unanswered()) }
+        }
+
+        /// It ends by itself.
+        fn end(&self) {
+            self.inbox.running.store(0, Ordering::SeqCst);
+            self.watcher.engine_lost(self.generation);
+        }
+    }
+
+    impl AutomationEnginePort for Running {
+        fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+            self.inbox(None)?.stage(request)
+        }
+
+        fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            self.inbox(Some(Loss::EngineAtSteer))?.steer(staged)
+        }
+
+        fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            self.inbox(None)?.cancel(staged)
+        }
+
+        fn probe(&self, staged: &StagedPromptRef) -> StagedProbe {
+            let gone = StagedProbe::Unreachable { cause: AmbiguousCause::Transport };
+            self.inbox(None).map_or(gone, |inbox| inbox.probe(staged))
+        }
+    }
+
+    /// The ports of an engine that no automation may touch, but for its extension.
+    struct Chat(Running);
 
     impl PromptTransportPort for Chat {
         fn submit(&self, _: &PromptSubmissionSnapshot) -> PromptAdmission {
@@ -798,6 +1031,19 @@ mod tests {
         fn pending_approvals(&self, _: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
             Err(EngineReadError::SessionNotFound)
         }
+
+        fn extension_active(&self) -> bool {
+            true
+        }
+
+        fn publish_unattended(&self, sessions: Vec<UnattendedSession>, limit: Duration) -> UnattendedDelivery {
+            let Ok(inbox) = self.0.inbox(None) else { return UnattendedDelivery::NotDelivered };
+            let answer = inbox.extension.take(sessions, limit);
+            if inbox.is_next(Loss::EngineOnceTold) {
+                self.0.end();
+            }
+            answer
+        }
     }
 
     /// What starts engines: every start says what it is for and waits while starts are held.
@@ -814,9 +1060,17 @@ mod tests {
         stops: usize,
         held: bool,
         fails: bool,
+        /// The engine that started last.
+        latest: Option<Running>,
+        watcher: Option<Arc<dyn EngineLossWatcher>>,
     }
 
     impl Engines {
+        /// The engine that runs ends by itself.
+        fn crash(&self) {
+            self.state.lock().unwrap().latest.as_ref().unwrap().end();
+        }
+
         fn hold(&self, held: bool) {
             self.state.lock().unwrap().held = held;
             self.changed.notify_all();
@@ -850,7 +1104,12 @@ mod tests {
             if std::mem::take(&mut state.fails) {
                 return Err(StartFailure::clean("engine-exited"));
             }
-            let chat = Arc::new(Chat);
+            let watcher = state.watcher.clone().unwrap();
+            let running = Running { inbox: self.inbox.clone(), generation: start.generation, watcher };
+            state.latest = Some(running.clone());
+            self.inbox.extension.known.lock().unwrap().clear();
+            self.inbox.running.store(start.generation.get(), Ordering::SeqCst);
+            let chat = Arc::new(Chat(running.clone()));
             Ok(EngineRuntimePorts {
                 instance,
                 generation: start.generation,
@@ -858,7 +1117,7 @@ mod tests {
                 control: chat.clone(),
                 approvals: chat.clone(),
                 registration: chat.clone(),
-                automation: self.inbox.clone(),
+                automation: Arc::new(running),
                 live: chat,
             })
         }
@@ -869,6 +1128,10 @@ mod tests {
         }
 
         fn disconnect_engine(&self, _: EngineInstanceId) {}
+
+        fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
+            self.state.lock().unwrap().watcher = Some(watcher);
+        }
     }
 
     /// The cloud: accepts every job under the next scripted name, and says how far each one is.
@@ -1361,6 +1624,180 @@ mod tests {
         assert_eq!((world.inbox().counts(), world.engines.starts().len()), ((1, 1, 1), 2));
     }
 
+    // ── nobody attends a run ────────────────────────────────────────────────────────────────
+
+    /// The sessions the extension goes by now.
+    fn unattended(world: &World) -> Vec<String> {
+        world.inbox().extension.known().into_iter().map(|listed| listed.session_id).collect()
+    }
+
+    #[test]
+    fn a_run_is_known_as_unattended_before_its_turn_starts_and_no_longer_once_it_ended() {
+        let world = World::new("unattended").with_hourly();
+        let host = world.start_for_schedule();
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        let run = only_run(&host);
+        let listed = UnattendedSession {
+            session_id: run.staged.session_id.as_str().to_owned(),
+            agent: Some(String::from("build")),
+            prompt_id: run.staged.message_id.as_str().to_owned(),
+        };
+        assert_eq!(world.inbox().extension.known(), [listed]);
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
+
+        // The same engine hears it once, however often the run is looked up.
+        rest(&host);
+        let told = world.inbox().extension.told();
+        for _ in 0..3 {
+            world.pass(FOLLOW_EVERY);
+            rest(&host);
+        }
+        assert_eq!(world.inbox().extension.told(), told);
+
+        world.inbox().finish(&run, completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        assert_eq!(unattended(&world), [""; 0], "whoever goes on in that session is asked again");
+    }
+
+    #[test]
+    fn an_engine_that_takes_the_place_of_a_lost_one_is_told_of_the_run_that_goes_on() {
+        let world = World::new("unattended-lost").with_hourly();
+        let host = world.start_for_schedule();
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        rest(&host);
+        let run = only_run(&host);
+        world.engines.crash();
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the next engine", |_| world.engines.starts().len() == 2);
+        rest(&host);
+        assert_eq!(unattended(&world), [run.staged.session_id.as_str()]);
+        assert_eq!((only_run(&host).run_id, world.inbox().counts()), (run.run_id, (1, 1, 1)));
+    }
+
+    #[test]
+    fn a_run_is_not_started_on_an_engine_that_does_not_confirm_that_nobody_attends_it() {
+        for refusal in [UnattendedDelivery::Unanswered, UnattendedDelivery::NotDelivered] {
+            let world = World::new(&format!("unattended-{refusal:?}")).with_hourly();
+            let host = world.start();
+            let (window, _rt) = open(&host);
+            world.inbox().extension.answers.lock().unwrap().push_back(refusal);
+            world.clock.advance_millis(HOUR);
+            drive(&host, "the refusal", |host| host.job_error(window).is_some());
+            rest(&host);
+            assert_eq!((runs(&host).len(), world.inbox().counts()), (0, (0, 0, 0)), "nothing waits for a person");
+
+            world.pass(RETRY_AFTER);
+            drive(&host, "the run", runs_now);
+            assert_eq!((runs(&host).len(), world.inbox().counts()), (1, (1, 1, 1)), "the slot was still due");
+        }
+    }
+
+    #[test]
+    fn a_staged_run_waits_for_the_next_engine_to_know_it_and_starts_there_once() {
+        let world = World::new("unattended-staged").with_hourly();
+        let host = world.start_for_schedule();
+        world.inbox().lose(Loss::StageReceipt);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", |host| !runs(host).is_empty());
+        rest(&host);
+        world.engines.crash();
+        world.inbox().unreachable.store(0, Ordering::SeqCst);
+        world.inbox().extension.answers.lock().unwrap().push_back(UnattendedDelivery::Unanswered);
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the next engine", |_| world.inbox().extension.answers.lock().unwrap().is_empty());
+        rest(&host);
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Staged, (1, 0, 0)));
+
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the turn", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+    }
+
+    #[test]
+    fn a_turn_lost_with_its_engine_starts_on_the_next_one_only_once_that_knows_nobody_attends_it() {
+        let world = World::new("unattended-next").with_hourly();
+        let host = world.start_for_schedule();
+        world.inbox().lose(Loss::EngineAtSteer);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+        assert_eq!(unattended(&world), [only_run(&host).staged.session_id.as_str()]);
+
+        // The next engine does not say so at first: the run waits, and nothing is lost.
+        let world = World::new("unattended-next-silent").with_hourly();
+        let host = world.start_for_schedule();
+        world.inbox().lose(Loss::EngineAtSteer);
+        let answers = [UnattendedDelivery::Acknowledged, UnattendedDelivery::Unanswered];
+        world.inbox().extension.answers.lock().unwrap().extend(answers);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", |host| !runs(host).is_empty());
+        rest(&host);
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Staged, (1, 0, 0)));
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the turn", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+    }
+
+    #[test]
+    fn a_run_whose_engine_ends_once_it_confirmed_is_staged_on_the_next_one_only_once_that_confirmed() {
+        let world = World::new("unattended-stage").with_hourly();
+        let host = world.start_for_schedule();
+        world.inbox().lose(Loss::EngineOnceTold);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+    }
+
+    /// The task on disk asks to run as `agent`.
+    fn asks_to_run_as(world: &World, agent: &str) {
+        let mut file = world.disk.automations.lock().unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(file.as_deref().unwrap()).unwrap();
+        document["tasks"][0]["agent"] = agent.into();
+        *file = Some(serde_json::to_vec(&document).unwrap());
+    }
+
+    #[test]
+    fn a_task_that_asks_for_no_sandbox_is_refused_on_the_record_and_reaches_no_engine() {
+        let world = World::new("unsandboxed").with_hourly();
+        asks_to_run_as(&world, "codepuppy-unsandboxed");
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the refusal", has_ended);
+        rest(&host);
+        let phase = only_run(&host).phase;
+        assert_eq!(phase, RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused });
+        let recorded = serde_json::to_value(phase).unwrap();
+        assert_eq!(recorded, serde_json::json!({ "kind": "failed", "reason": "unsandboxed-refused" }));
+        assert_eq!((world.inbox().counts(), world.engines.starts()), ((0, 0, 0), Vec::new()));
+        assert_eq!(host.job_error(window), None);
+        // The page has a note for this reason and for no other.
+        assert!(drawn(&mut rt, "automation/last-run-note").is_some_and(|said| !said.is_empty()));
+
+        // By hand it is no different.
+        world.pass(FOLLOW_EVERY);
+        press(&mut rt, "automation/run-now");
+        drive(&host, "the second refusal", |host| runs(host).len() == 2);
+        rest(&host);
+        assert_eq!((world.inbox().counts(), world.engines.starts()), ((0, 0, 0), Vec::new()));
+    }
+
+    #[test]
+    fn a_task_that_was_stored_with_another_tier_runs_on_the_automatic_one() {
+        for agent in ["codepuppy-readonly", "codepuppy-ask"] {
+            let world = World::new(agent).with_hourly();
+            asks_to_run_as(&world, agent);
+            let host = world.start_for_schedule();
+            world.clock.advance_millis(HOUR);
+            drive(&host, "the run", runs_now);
+            assert_eq!(world.inbox().extension.known()[0].agent.as_deref(), Some("build"));
+            assert_eq!(world.inbox().counts(), (1, 1, 1));
+        }
+    }
+
     // ── a run and the window it was started from ────────────────────────────────────────────
 
     #[test]
@@ -1615,6 +2052,108 @@ mod tests {
         press(&mut rt, "automation/new-create");
         rest(&host);
         assert_eq!(host.automation_snapshot().unwrap().tasks.len(), 1, "one press, one task");
+    }
+
+    // ── changing and removing an automation ─────────────────────────────────────────────────
+
+    #[test]
+    fn an_automation_is_changed_on_its_page_and_what_was_typed_for_a_new_one_comes_back() {
+        const FIELD: &str = "automation/new-instructions";
+        let world = World::new("changed").with_hourly();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        let task = || host.automation_snapshot().unwrap().tasks[0].clone();
+        let shown = || match host.page(window).unwrap().find(FIELD) {
+            Some(Node::TextInput { value, .. }) => value.clone(),
+            other => panic!("{other:?}"),
+        };
+        type_into(&mut rt, FIELD, "a new one");
+        let before = task();
+
+        // Left as it was, whatever was typed.
+        press(&mut rt, "automation/edit");
+        assert_eq!(shown(), "write the brief");
+        type_into(&mut rt, FIELD, " twice");
+        press(&mut rt, "automation/change-discard");
+        assert_eq!((shown(), task()), (String::from("a new one"), before));
+
+        // Both texts and the schedule are kept while the other is written.
+        press(&mut rt, "automation/edit");
+        type_into(&mut rt, FIELD, " in full");
+        press(&mut rt, "automation/change-field-choice#0");
+        assert_eq!(shown(), "brief");
+        type_into(&mut rt, FIELD, "ing");
+        press(&mut rt, "automation/change-schedule-choice#1");
+        press(&mut rt, "automation/change-save");
+        drive(&host, "the change", |host| host.automation_snapshot().unwrap().tasks[0].name == "briefing");
+        rest(&host);
+        let changed = task();
+        assert_eq!((changed.id, changed.prompt.as_str()), (hourly(), "write the brief in full"));
+        assert_eq!(changed.schedule, ScheduleSpec::Interval { every_minutes: 24 * 60 });
+        assert_eq!((host.job_error(window), shown()), (None, String::from("a new one")));
+        assert_eq!(drawn(&mut rt, "automation/name").as_deref(), Some("briefing"));
+
+        // It runs as it is now, and only when it is due now.
+        world.clock.advance_millis(HOUR);
+        rest(&host);
+        assert_eq!(runs(&host), []);
+        world.clock.advance_millis(23 * HOUR);
+        drive(&host, "its run", runs_now);
+        assert_eq!(*world.inbox().prompts.lock().unwrap(), ["write the brief in full"]);
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_saved_stays_on_the_page() {
+        let world = World::new("change-lost").with_hourly();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        press(&mut rt, "automation/edit");
+        press(&mut rt, "automation/change-schedule-choice#2");
+        host.automation_action(window, AutomationAction::Delete(AutomationId::new("other").unwrap())).unwrap();
+        rest(&host);
+        assert!(host.job_error(window).is_some(), "nothing was there to remove");
+        let update = AutomationAction::Update {
+            id: hourly(),
+            name: String::new(),
+            instructions: String::from("write"),
+            schedule: 2,
+        };
+        host.automation_action(window, update).unwrap();
+        rest(&host);
+        assert!(host.job_error(window).is_some());
+        assert!(host.page(window).unwrap().find("automation/change-save").is_some());
+        assert_eq!(host.automation_snapshot().unwrap().tasks[0].name, "brief");
+    }
+
+    #[test]
+    fn a_removed_automation_leaves_the_page_and_the_disk_and_its_run_is_stopped() {
+        let world = World::new("removed").with_hourly();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        press(&mut rt, "automation/run-now");
+        drive(&host, "the run", runs_now);
+        let run = only_run(&host);
+        press(&mut rt, "automation/edit");
+        press(&mut rt, "automation/delete");
+        drive(&host, "the removal", |host| host.automation_snapshot().unwrap().tasks.is_empty());
+        assert_eq!(drawn(&mut rt, "automation/name"), None);
+        assert_eq!((host.selected_automation(window), host.job_error(window)), (None, None));
+        assert!(host.page(window).unwrap().find("automation/change-save").is_none());
+
+        drive(&host, "the end of its run", |host| runs(host).is_empty());
+        rest(&host);
+        let ended = world.inbox().items.lock().unwrap().get(&run.staged.message_id).cloned();
+        assert!(matches!(ended, Some(Item::Finished(TurnOutcome::Cancelled))), "{ended:?}");
+        assert_eq!(unattended(&world), [""; 0]);
+        let stored: serde_json::Value =
+            serde_json::from_slice(world.disk.automations.lock().unwrap().as_deref().unwrap()).unwrap();
+        assert_eq!((&stored["tasks"], &stored["runs"]), (&serde_json::json!([]), &serde_json::json!([])));
+
+        // Nothing of it is ever due again, and its engine is not kept.
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the idle stop", |_| world.engines.stops() == 1);
+        rest(&host);
+        assert_eq!((world.inbox().counts(), world.engines.starts().len()), ((1, 1, 1), 1));
     }
 
     // ── cloud jobs and reports ──────────────────────────────────────────────────────────────

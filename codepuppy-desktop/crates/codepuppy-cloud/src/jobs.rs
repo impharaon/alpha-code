@@ -20,14 +20,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
 use codepuppy_contracts::layout::CloudStateFile;
-use codepuppy_contracts::ports::{ClockPort, IdMintPort};
+use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase};
 use crate::tools::{CloudRequestPlanner, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, IdempotencyKey};
-use crate::video_archive::{ModerationKeywordStore, VideoCloudRecovery, VideoSource, decode_video_result};
+use crate::video_archive::request::{Question, failure_code};
+use crate::video_archive::{
+    EndedVideo, ModerationKeywordStore, VideoAsk, VideoCloudRecovery, VideoSource, decode_video_result,
+};
 use crate::{AccountEpochPort, CloudStoragePorts, CloudTransportPort, Command, DomainError, Snapshot};
 
 /// Version of the pending-runs document this build writes and reads.
@@ -135,6 +138,9 @@ pub struct PendingRun {
     pub state: PendingState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<VideoSource>,
+    /// Who waits for the answer to a video question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_by: Vec<VideoAsk>,
 }
 
 impl PendingRun {
@@ -154,11 +160,16 @@ impl PendingRun {
 pub struct PendingRunsDocument {
     pub schema_version: u32,
     pub runs: Vec<PendingRun>,
+    /// The video questions of the account whose jobs ended, newest last. Their answers are not kept
+    /// here: the jobs have them. Each stays until the account changes or its job is gone, so its
+    /// request id finds it however many came after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ended: Vec<EndedVideo>,
 }
 
 impl Default for PendingRunsDocument {
     fn default() -> Self {
-        Self { schema_version: PENDING_RUNS_SCHEMA_VERSION, runs: Vec::new() }
+        Self { schema_version: PENDING_RUNS_SCHEMA_VERSION, runs: Vec::new(), ended: Vec::new() }
     }
 }
 
@@ -214,18 +225,30 @@ pub struct CloudContext<'a> {
 
 /// Finished runs of the current account kept in memory, newest last.
 const RECENT_RUNS: usize = 20;
-/// Finished video transcripts kept in memory.
+/// Finished video transcripts kept in memory. The answer to an older question is read from its job.
 const TRANSCRIPTS: usize = 64;
+
+/// What an account change closed off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fenced {
+    /// How many runs were frozen.
+    pub frozen: usize,
+    /// Whether the ledger changed, so that it is to be saved. That is also so when nothing ran any
+    /// more and only questions that had ended were taken off the record.
+    pub changed: bool,
+}
 
 /// The pending-runs file as it is in memory, and what the cloud said about its runs since.
 #[derive(Debug, Default)]
-struct Ledger {
-    document: PendingRunsDocument,
+pub(crate) struct Ledger {
+    pub(crate) document: PendingRunsDocument,
     unsaved: bool,
     /// Requests a caller is sending or looking up right now.
-    busy: BTreeSet<RequestId>,
+    pub(crate) busy: BTreeSet<RequestId>,
     /// The last phase the cloud reported for a job that still runs.
-    phases: BTreeMap<CloudJobId, JobPhase>,
+    pub(crate) phases: BTreeMap<CloudJobId, JobPhase>,
+    /// When a call that waits for a video job last asked about it.
+    pub(crate) asked: BTreeMap<CloudJobId, MonotonicInstant>,
     /// Runs of the current account that left the ledger in this process.
     recent: VecDeque<RunActivity>,
 }
@@ -235,18 +258,38 @@ impl Ledger {
         self.document.runs.iter().position(|run| &run.request_id == request_id)
     }
 
-    /// Freezes every run of an epoch other than `current`; returns how many were frozen.
-    fn freeze(&mut self, current: AccountEpoch) -> usize {
+    /// Freezes every run of an epoch other than `current` and drops what ended under one.
+    fn freeze(&mut self, current: AccountEpoch) -> Fenced {
         let mut frozen = 0;
         for run in self.document.runs.iter_mut().filter(|run| run.epoch != current && !run.is_frozen()) {
             if let Some(job) = run.job() {
                 self.phases.remove(job);
+                self.asked.remove(job);
             }
             run.state = PendingState::Frozen { job: run.job().cloned() };
             frozen += 1;
         }
         self.recent.retain(|run| run.epoch == current);
-        frozen
+        let ended = self.document.ended.len();
+        self.document.ended.retain(|ended| ended.epoch == current);
+        let changed = frozen > 0 || self.document.ended.len() != ended;
+        self.unsaved |= changed;
+        Fenced { frozen, changed }
+    }
+
+    /// Keeps `run`, whose `job` ended with an answer unless there is a `failure`, on record if it asked
+    /// about a video.
+    fn remember(&mut self, run: &PendingRun, job: &CloudJobId, failure: Option<String>) {
+        let Some(video) = run.video else { return };
+        self.document.ended.push(EndedVideo {
+            request_id: run.request_id.clone(),
+            epoch: run.epoch,
+            job: job.clone(),
+            video,
+            body_digest: run.body_digest,
+            asked_by: run.asked_by.clone(),
+            failure,
+        });
     }
 
     /// A request id no ledgered run holds, so a new call can never take over another call's run.
@@ -350,7 +393,7 @@ impl CloudJobService {
         }
     }
 
-    fn ledger(&self) -> MutexGuard<'_, Ledger> {
+    pub(crate) fn ledger(&self) -> MutexGuard<'_, Ledger> {
         held(&self.shared.ledger)
     }
 
@@ -438,18 +481,36 @@ impl CloudJobService {
     }
 
     /// Sends one tool call. Billable calls are ledgered first; if the ledger cannot be
-    /// written the call is not sent.
+    /// written the call is not sent. A video question that is on record already, on its way or
+    /// answered, is refused.
     pub fn dispatch(
         &self,
         call: &CloudToolCall,
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
+        self.send_new(None, call, planner, ctx)
+    }
+
+    /// [`Self::dispatch`] for the tool call `caller` that waits for the answer to a video question.
+    pub(crate) fn send_new(
+        &self,
+        caller: Option<Sha256Digest>,
+        call: &CloudToolCall,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<DispatchOutcome, DomainError> {
         let epoch = ctx.account.current_epoch();
         self.fence(epoch, ctx.storage);
+        let question = Question::of(epoch, call);
         let (request, _claim) = {
-            // The id, the plan and the ledger entry are one step: no other call can take the id.
+            // The id, the plan and the ledger entry are one step: no other call can take the id, and
+            // two that ask the same about the same footage do not both pay for it, also when the
+            // other one got its answer since this one looked.
             let mut ledger = self.ledger();
+            if question.is_some_and(|question| question.is_on_record(&ledger.document)) {
+                return Err(DomainError::InvalidState);
+            }
             let request_id = ledger.mint_free_request_id(ctx.ids)?;
             let request = planner.plan_tool_call(epoch, request_id.clone(), call)?;
             ledger.busy.insert(request_id.clone());
@@ -465,6 +526,7 @@ impl CloudJobService {
                     body_digest: Sha256Digest::hash_bytes(&call.body),
                     state: PendingState::PreCommitted,
                     video: call.video,
+                    asked_by: call.video.iter().map(|_| VideoAsk::of(caller)).collect(),
                 });
             }
             (request, claim)
@@ -537,7 +599,7 @@ impl CloudJobService {
     /// current epoch whose outcome is unknown. Nothing is resent.
     pub fn recover_on_startup(&self, ctx: &CloudContext<'_>) -> RecoveryReport {
         let epoch = ctx.account.current_epoch();
-        let frozen = self.fence(epoch, ctx.storage);
+        let Fenced { frozen, .. } = self.fence(epoch, ctx.storage);
         let mut report = RecoveryReport { frozen, ..RecoveryReport::default() };
         let unknown = if ctx.transport.looks_up_requests() { self.unknown(epoch) } else { Vec::new() };
         for request_id in unknown {
@@ -578,10 +640,12 @@ impl CloudJobService {
     /// Takes in what the cloud answered about a job (`CloudJobStatusV1`). A job that still runs
     /// shows its new phase. One that ended leaves the ledger; a finished video job's transcript is
     /// kept first, and an answer that does not decode leaves the run as it was. A job the ledger
-    /// does not hold changes nothing, and one of an earlier account is refused.
+    /// does not hold changes nothing, except that a video question that ended before gets its answer
+    /// back. One of an earlier account is refused.
     pub fn record_status(&self, answer: &[u8], ctx: &CloudContext<'_>) -> Result<JobStatus, DomainError> {
         let status = JobStatus::decode(answer)?;
         let Some(run) = self.runs().into_iter().find(|run| run.job() == Some(&status.job)) else {
+            self.record_ended(&status, ctx)?;
             return Ok(status);
         };
         if run.is_frozen() || run.epoch != ctx.account.current_epoch() {
@@ -600,7 +664,8 @@ impl CloudJobService {
             }
             _ => None,
         };
-        self.settle_job(&status.job, ctx)?;
+        let failed = run.video.is_some() && status.phase != JobPhase::Completed;
+        self.settle(&status.job, failed.then(|| failure_code(status.phase, status.result.as_deref())), ctx)?;
         if let Some((source, transcript)) = transcript {
             self.video().keep(run.epoch, source, run.body_digest, transcript);
         }
@@ -610,6 +675,44 @@ impl CloudJobService {
             ledger.recent.pop_front();
         }
         Ok(status)
+    }
+
+    /// Takes in what the cloud says about the job of a video question that ended before. After a
+    /// restart only the cloud has its answer.
+    fn record_ended(&self, status: &JobStatus, ctx: &CloudContext<'_>) -> Result<(), DomainError> {
+        let answered = |ended: &&mut EndedVideo| ended.job == status.job && ended.failure.is_none();
+        let ended = {
+            let mut ledger = self.ledger();
+            let Some(ended) = ledger.document.ended.iter_mut().find(answered) else { return Ok(()) };
+            if ended.epoch != ctx.account.current_epoch() {
+                return Err(DomainError::StaleEpoch);
+            }
+            if status.phase.is_terminal() && status.phase != JobPhase::Completed {
+                ended.failure = Some(failure_code(status.phase, status.result.as_deref()));
+            }
+            ended.clone()
+        };
+        if ended.failure.is_some() {
+            self.persist_best_effort(ctx.storage);
+        } else if status.phase == JobPhase::Completed {
+            let result = status.result.as_deref().ok_or(DomainError::ContractIncompatible)?;
+            let transcript = decode_video_result(result, ended.video.range)?;
+            self.video().keep(ended.epoch, ended.video, ended.body_digest, transcript);
+        }
+        Ok(())
+    }
+
+    /// The job that has the answer to `question`, if it was answered before.
+    pub(crate) fn answered(&self, question: &Question) -> Option<CloudJobId> {
+        let ledger = self.ledger();
+        let ended = ledger.document.ended.iter().rev().find(|ended| question.is_answered(ended));
+        ended.map(|ended| ended.job.clone())
+    }
+
+    /// The cloud does not have the answer of `job` any more.
+    pub(crate) fn forget_ended(&self, job: &CloudJobId, storage: &dyn CloudStoragePorts) {
+        self.ledger().document.ended.retain(|ended| ended.job != *job);
+        self.persist_best_effort(storage);
     }
 
     /// Asks for the status of `job` and takes the answer in.
@@ -629,6 +732,36 @@ impl CloudJobService {
         }
     }
 
+    /// Stops `job` and takes in what the cloud says about it. Where that does not say how the job
+    /// stands, because the answer was lost or the job had ended before, its status is read instead:
+    /// the outcome is then the status, and the cancel is not sent again.
+    pub fn stop(
+        &self,
+        job: &CloudJobId,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<DispatchOutcome, DomainError> {
+        let about = |tool| CloudToolCall { job: Some(job.clone()), ..CloudToolCall::new(tool, Vec::new()) };
+        let stopped = self.dispatch(&about(FirstPartyCloudTool::Cancel), planner, ctx)?;
+        let settled = match &stopped {
+            DispatchOutcome::Answered { body, .. } => self.record_status(body, ctx).is_ok(),
+            DispatchOutcome::Unconfirmed { .. } | DispatchOutcome::Refused { failure: CloudFailure::Conflict, .. } => {
+                false
+            }
+            _ => true,
+        };
+        if settled {
+            return Ok(stopped);
+        }
+        match self.dispatch(&about(FirstPartyCloudTool::Status), planner, ctx) {
+            Ok(DispatchOutcome::Answered { request_id, body }) => {
+                self.record_status(&body, ctx).ok();
+                Ok(DispatchOutcome::Answered { request_id, body })
+            }
+            _ => Ok(stopped),
+        }
+    }
+
     /// Allows attaching `job`'s artifacts only for an accepted run of the current epoch.
     pub fn authorize_artifacts(&self, job: &CloudJobId, ctx: &CloudContext<'_>) -> Result<RequestId, DomainError> {
         let ledger = self.ledger();
@@ -642,6 +775,16 @@ impl CloudJobService {
     /// Removes the run of a job that reached a terminal state. A run of another epoch stays
     /// frozen and is not settled into the current account.
     pub fn settle_job(&self, job: &CloudJobId, ctx: &CloudContext<'_>) -> Result<SettledRun, DomainError> {
+        self.settle(job, None, ctx)
+    }
+
+    /// [`Self::settle_job`] of a job that has no answer to its video question because of `failure`.
+    fn settle(
+        &self,
+        job: &CloudJobId,
+        failure: Option<String>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<SettledRun, DomainError> {
         self.fence(ctx.account.current_epoch(), ctx.storage);
         let run = {
             let mut ledger = self.ledger();
@@ -651,7 +794,10 @@ impl CloudJobService {
                 return Err(DomainError::StaleEpoch);
             }
             ledger.phases.remove(job);
-            ledger.document.runs.remove(index)
+            ledger.asked.remove(job);
+            let run = ledger.document.runs.remove(index);
+            ledger.remember(&run, job, failure);
+            run
         };
         self.persist_best_effort(ctx.storage);
         Ok(SettledRun { request_id: run.request_id, tool: run.tool, job: job.clone(), video: run.video })
@@ -664,27 +810,22 @@ impl CloudJobService {
     }
 
     /// The account is `current` now: runs, transcripts and keywords of every other one are closed
-    /// off, in memory only, so this waits for no disk. Returns how many runs were frozen; with any,
-    /// the ledger is to be saved ([`Self::flush`]). Until it is, the next start freezes them again.
-    pub fn account_changed(&self, current: AccountEpoch) -> usize {
-        let frozen = {
-            let mut ledger = self.ledger();
-            let frozen = ledger.freeze(current);
-            ledger.unsaved |= frozen > 0;
-            frozen
-        };
+    /// off, in memory only, so this waits for no disk. A ledger that changed is to be saved
+    /// ([`Self::flush`]).
+    pub fn account_changed(&self, current: AccountEpoch) -> Fenced {
+        let fenced = self.ledger().freeze(current);
         self.video().account_changed(current);
         self.keywords().account_changed(current);
-        frozen
+        fenced
     }
 
     /// [`Self::account_changed`], saved at once.
-    fn fence(&self, current: AccountEpoch, storage: &dyn CloudStoragePorts) -> usize {
-        let frozen = self.account_changed(current);
-        if frozen > 0 {
+    pub(crate) fn fence(&self, current: AccountEpoch, storage: &dyn CloudStoragePorts) -> Fenced {
+        let fenced = self.account_changed(current);
+        if fenced.changed {
             self.persist_best_effort(storage);
         }
-        frozen
+        fenced
     }
 
     /// Takes `request_id` for one caller. Refused while another caller sends or looks it up: that
@@ -838,7 +979,7 @@ impl CloudJobService {
         Ok(())
     }
 
-    fn persist(&self, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {
+    pub(crate) fn persist(&self, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {
         let _writer = held(&self.shared.writer);
         let bytes =
             serde_json::to_vec_pretty(&self.ledger().document).map_err(|_| DomainError::ContractIncompatible)?;
@@ -849,7 +990,7 @@ impl CloudJobService {
 
     /// Saves after the cloud has answered. A failed save leaves the ledger marked unsaved; the
     /// run on disk is still recoverable read-only, so the outcome stands.
-    fn persist_best_effort(&self, storage: &dyn CloudStoragePorts) {
+    pub(crate) fn persist_best_effort(&self, storage: &dyn CloudStoragePorts) {
         if self.persist(storage).is_err() {
             self.ledger().unsaved = true;
         }

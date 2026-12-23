@@ -121,8 +121,16 @@ impl PolicySelector {
                     return exact_command(facts).is_some_and(|line| line == grant.resource);
                 }
                 let covered = |resource: &Option<String>| resource.as_deref().is_some_and(|text| grant.covers(text));
+                let granted = |resource: &Option<String>| {
+                    // A `*` would reach across an operator into the command behind it.
+                    let whole =
+                        |line: &str| grant.action != SHELL_ACTION || line == grant.resource || names_one_command(line);
+                    covered(resource) && resource.as_deref().is_some_and(whole)
+                };
                 match purpose {
-                    MatchPurpose::Grant => resources.iter().all(covered),
+                    // Nor does it speak for a line of several commands, which come one by one.
+                    MatchPurpose::Grant if grant.action == SHELL_ACTION && resources.len() > 1 => false,
+                    MatchPurpose::Grant => resources.iter().all(granted),
                     MatchPurpose::Refuse => resources.iter().any(|resource| resource.is_none() || covered(resource)),
                 }
             }
@@ -394,6 +402,33 @@ fn glob(input: &[char], pattern: &[char]) -> bool {
         }
     }
     pattern.get(next..).is_some_and(|rest| rest.iter().all(|wanted| *wanted == '*'))
+}
+
+/// Whether `line` is one command and its arguments: no list, pipe, background job, redirection,
+/// subshell or substitution. What a shell would read as text only inside quotes is told apart; where
+/// the shells of the supported systems differ (an escaped quote or operator, `$'…'`), or a quote never
+/// ends, the answer is no.
+fn names_one_command(line: &str) -> bool {
+    const OPERATORS: &str = ";|&<>()`\n\r";
+    let mut characters = line.chars().peekable();
+    let mut quote = None;
+    while let Some(character) = characters.next() {
+        let next = characters.peek().copied();
+        let substitutes = character == '`' || (character == '$' && next == Some('('));
+        match quote {
+            Some('\'') if character == '\'' => quote = None,
+            Some('\'') => {}
+            _ if substitutes => return false,
+            _ if character == '\\' && next.is_some_and(|next| "'\"".contains(next)) => return false,
+            Some(_) if character == '"' => quote = None,
+            Some(_) => {}
+            None if OPERATORS.contains(character) => return false,
+            None if character == '$' && next == Some('\'') => return false,
+            None if "'\"".contains(character) => quote = Some(character),
+            None => {}
+        }
+    }
+    quote.is_none()
 }
 
 /// The commands of a shell call in order, one element each as the engine parsed the line, or the

@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use super::*;
 use crate::multiplexer::{MultiplexerLimits, MuxEvent};
 
+mod execution;
+mod packages;
+
 const G1: EngineGeneration = EngineGeneration::new(1);
 const G2: EngineGeneration = EngineGeneration::new(2);
 const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -264,22 +267,36 @@ fn a_launched_start_is_the_sidecar_protocol_start_command() {
     assert_eq!(sent, expected);
 }
 
-/// What the published `parseSidecarCommand` makes of each message. It parses the bootstrap with the
-/// parser of the engine. Bun is found through `BUN`, else on the `PATH`.
-fn parsed_by_the_sidecar(messages: &Value) -> Vec<Value> {
+/// What a script of `packages/ui-mac` prints as JSON; it reads `input` as `input`.
+fn in_typescript(script: &str, input: &Value) -> Vec<Value> {
     use std::io::Write;
-    let script = "import { parseSidecarCommand } from './src/main/sidecar-protocol'\n\
-                  console.log(JSON.stringify((await Bun.stdin.json()).map(parseSidecarCommand)))";
     let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
     let mut child = std::process::Command::new(bun)
-        .args(["-e", script])
+        .args(["-e", &format!("const input = await Bun.stdin.json()\n{script}")])
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ui-mac"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
-        .expect("the published parser needs Bun");
-    child.stdin.take().unwrap().write_all(messages.to_string().as_bytes()).unwrap();
-    serde_json::from_slice(&child.wait_with_output().unwrap().stdout).expect("the parser's answers")
+        .expect("the published parsers need Bun");
+    child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+    serde_json::from_slice(&child.wait_with_output().unwrap().stdout).expect("the parsers' answers")
+}
+
+/// Each of `messages` as the sidecar's own parser reads it.
+fn parsed_by_the_sidecar(messages: &Value) -> Vec<Value> {
+    let script = "import { parseSidecarCommand } from './src/main/sidecar-protocol'\n\
+                  console.log(JSON.stringify(input.map(parseSidecarCommand)))";
+    in_typescript(script, messages)
+}
+
+/// Each message as the parser of that name reads it, `null` where it refuses. The parsers are those of
+/// the extension and the sidecar.
+fn parsed_by(messages: &[(&str, Value)]) -> Vec<Value> {
+    let script = "const modules = ['./src/main/codepuppy-sidecar-messages', './src/main/sidecar-credentials',\n\
+                    './src/shared/execution-wire', './src/shared/network-egress-wire']\n\
+                  const parsers = Object.assign({}, ...(await Promise.all(modules.map((name) => import(name)))))\n\
+                  console.log(JSON.stringify(input.map(([parser, message]) => parsers[parser](message) ?? null)))";
+    in_typescript(script, &json!(messages))
 }
 
 #[test]
@@ -906,14 +923,8 @@ fn family_one_sidecar_messages_decode_and_fatal_errors_are_scrubbed() {
 }
 
 #[test]
-fn notices_carry_fence_egress_and_stop_bodies() {
+fn notices_carry_egress_and_stop_bodies() {
     let mut mux = mux();
-    let fence = HostNotice::FenceRevision(FenceRevision {
-        revision: 9,
-        writable_roots: vec![CanonicalDirectory::new("/w").unwrap()],
-    });
-    let sent = body(&fence.encode(&mut mux).unwrap());
-    assert_eq!((sent["kind"].as_str(), sent["writableRoots"][0].as_str()), (Some("fence-revision"), Some("/w")));
     let egress = EgressProxyEnv::new("http://127.0.0.1:7777", vec!["localhost".into()]).unwrap();
     let sent = body(&HostNotice::EgressProxy(egress).encode(&mut mux).unwrap());
     assert_eq!(sent["proxyUrl"], "http://127.0.0.1:7777");

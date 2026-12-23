@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_permissions::protected::ProtectedLocation;
 
 use crate::crypto::sha256;
 use crate::hardening::windows_owner_only_acl_args;
@@ -24,14 +25,37 @@ pub enum FenceTarget {
     Subtree(String),
     /// Exactly this path (`literal`).
     Entry(String),
+    /// Every path that begins with this one (`regex`): a name and whatever is appended to it.
+    NamePrefix(String),
 }
 
 impl FenceTarget {
     fn path(&self) -> &str {
         match self {
-            Self::Subtree(path) | Self::Entry(path) => path,
+            Self::Subtree(path) | Self::Entry(path) | Self::NamePrefix(path) => path,
         }
     }
+}
+
+impl From<&ProtectedLocation> for FenceTarget {
+    fn from(location: &ProtectedLocation) -> Self {
+        let path = location.path().to_owned();
+        match location {
+            ProtectedLocation::Subtree(_) => Self::Subtree(path),
+            ProtectedLocation::Entry(_) => Self::Entry(path),
+            ProtectedLocation::NamePrefix(_) => Self::NamePrefix(path),
+        }
+    }
+}
+
+/// Where `path` really is, the only name under which a fence knows it: every link of what exists is
+/// followed, the rest keeps its names. `None` for a path that is not absolute or not Unicode.
+pub fn real_path(path: &str) -> Option<String> {
+    let path = Path::new(path);
+    let (known, real) = path.ancestors().find_map(|known| Some((known, std::fs::canonicalize(known).ok()?)))?;
+    let rest = path.strip_prefix(known).ok()?;
+    let real = if rest.as_os_str().is_empty() { real } else { real.join(rest) };
+    real.to_str().map(str::to_owned)
 }
 
 /// Write carve-outs inside a writable workspace. Every flag is the policy owner's choice;
@@ -176,7 +200,21 @@ fn target_rule(target: &FenceTarget) -> String {
     match target {
         FenceTarget::Subtree(path) => format!("(subpath \"{path}\")"),
         FenceTarget::Entry(path) => format!("(literal \"{path}\")"),
+        FenceTarget::NamePrefix(path) => format!("(regex #\"^{}\")", regex_literal(path)),
     }
+}
+
+/// `path` as an expression that matches itself only. A path has no backslash of its own
+/// ([`seatbelt_path`]), so every one in the result is an escape.
+fn regex_literal(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for character in path.chars() {
+        if ".*+?^${}()|[]".contains(character) {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
 }
 
 /// Every ancestor directory of `path`, from its parent up to (excluding) `/`.
@@ -560,6 +598,21 @@ mod tests {
     }
 
     #[test]
+    fn a_name_prefix_is_denied_with_everything_appended_to_it_and_matches_only_itself() {
+        let mut input = spec();
+        input.protected = vec![FenceTarget::NamePrefix(String::from("/Users/j.doe (1)/.zcompdump"))];
+        let text = compile_seatbelt_profile(&input).unwrap().text;
+        position(&text, r#"(regex #"^/Users/j\.doe \(1\)/\.zcompdump")"#);
+        // The home it lies in keeps its name.
+        position(&text, "(literal \"/Users/j.doe (1)\")");
+        for bad in ["/Users/a/\"x", "/Users/a/\\x"] {
+            input.protected = vec![FenceTarget::NamePrefix(String::from(bad))];
+            let refused = Err(FenceCompileError::UnsafeCharacter { field: FenceField::Protected, index: 0 });
+            assert_eq!(compile_seatbelt_profile(&input), refused, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn the_network_clause_admits_only_the_loopback_proxy_and_policy_sockets() {
         let profile = compile_seatbelt_profile(&spec()).unwrap();
         let outbound: Vec<&str> = profile.text.lines().filter(|line| line.contains("network-outbound")).collect();
@@ -698,6 +751,8 @@ mod seatbelt_integration {
     use std::net::TcpListener;
     use std::process::{Command, Stdio};
 
+    use codepuppy_permissions::protected::ProtectedRoots;
+
     use super::*;
 
     struct Scratch(PathBuf);
@@ -784,6 +839,104 @@ mod seatbelt_integration {
         );
         assert!(!repo.join(".git").join("hooks").join("pre-commit").exists());
         assert!(!outside.join("o").exists());
+    }
+
+    /// The whole home is granted. What the list names stays closed in it, everything beside it opens,
+    /// and each location that is taken off the list can be written: it is the list that closes it.
+    #[test]
+    fn the_kernel_keeps_what_the_list_names_closed_in_a_home_that_is_granted() {
+        if !sandbox_exec_available() {
+            eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+            return;
+        }
+        let base = scratch("listed");
+        let home = base.0.join("home");
+        let data_root = home.join("Library/U");
+        let storage = data_root.join("opencode/data");
+        let policy = storage.join("opencode/codepuppy-tool-policy");
+        for folder in [&policy, &base.0.join("tmp")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let configuration = ["state/global", "opencode/data/opencode/codepuppy-tool-policy"];
+        let list = ProtectedRoots::new(vec![canonical(&data_root)])
+            .with_stores(&configuration, &["keys", "runtimes/tokens"])
+            .with_home(&canonical(&home));
+        let listed = || list.configuration().iter().chain(list.credentials());
+        for location in listed() {
+            let folder = match location {
+                ProtectedLocation::Subtree(path) => Path::new(path),
+                ProtectedLocation::Entry(path) | ProtectedLocation::NamePrefix(path) => {
+                    Path::new(path).parent().unwrap()
+                }
+            };
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let inside = |location: &ProtectedLocation| match location {
+            ProtectedLocation::Subtree(path) => Path::new(path).join("x"),
+            ProtectedLocation::Entry(path) => PathBuf::from(path),
+            ProtectedLocation::NamePrefix(path) => PathBuf::from(format!("{path}-x")),
+        };
+        let spec = |protected: Vec<FenceTarget>, credential_stores: Vec<FenceTarget>, data_root| FencePolicySpec {
+            writable_roots: vec![canonical(&home)],
+            engine_storage: vec![canonical(&storage)],
+            scratch: canonical(&base.0.join("tmp")),
+            protected,
+            desktop_data_root: data_root,
+            credential_stores,
+            loopback_egress_proxy_port: None,
+            unix_sockets: vec![],
+        };
+        let all = |of: &[ProtectedLocation]| of.iter().map(FenceTarget::from).collect::<Vec<_>>();
+        let (configuration, stores) = (all(list.configuration()), all(list.credentials()));
+        let fenced = spec(configuration.clone(), stores.clone(), Some(canonical(&data_root)));
+        let profile = compile_seatbelt_profile(&fenced).unwrap();
+        let touch = |path: &Path| format!("echo x > '{}'", path.display());
+
+        for open in ["notes.md", ".config/other", ".zsh_history", ".zshrc", ".zcompdum", "opencode.json5"] {
+            assert!(run(&profile, &touch(&home.join(open))), "{open}");
+        }
+        assert!(run(&profile, &touch(&storage.join("opencode/own.db"))), "the engine's own storage");
+        let closed = [
+            ".config/opencode/opencode.json",
+            ".opencode/x",
+            "opencode.json",
+            "opencode.jsonc",
+            ".zsh_sessions/x",
+            ".zcompdump",
+            ".zcompdump-mac-5.9.zwc",
+            "Library/U/anything.json",
+            "Library/U/opencode/data/opencode/codepuppy-tool-policy/x.json",
+        ];
+        for path in closed.map(|path| home.join(path)).into_iter().chain(listed().map(inside)) {
+            assert!(!run(&profile, &touch(&path)), "{path:?}");
+            assert!(!path.exists(), "{path:?}");
+        }
+        for moved in [".config", ".opencode", "Library/U", "Library/U/opencode/data/opencode"] {
+            let (from, to) = (home.join(moved), home.join("moved"));
+            assert!(!run(&profile, &format!("mv '{}' '{}'", from.display(), to.display())), "{moved}");
+        }
+
+        // The control arm: without its own entry each of them is as open as what is around it.
+        for location in list.configuration() {
+            let mut rest = configuration.clone();
+            rest.retain(|target| *target != FenceTarget::from(location));
+            assert_eq!(rest.len(), configuration.len() - 1);
+            let profile = compile_seatbelt_profile(&spec(rest, stores.clone(), None)).unwrap();
+            let inside = inside(location);
+            assert!(run(&profile, &format!("mkdir -p \"$(dirname '{0}')\"; {1}", inside.display(), touch(&inside))));
+            std::fs::remove_file(&inside).unwrap();
+        }
+        for location in list.credentials() {
+            let secret = Path::new(location.path()).join("token");
+            std::fs::write(&secret, "secret").unwrap();
+            let read = format!("cat '{}'", secret.display());
+            assert!(!run(&profile, &read), "{location:?}");
+            assert!(!run(&profile, &format!("ls '{}'", location.path())), "{location:?}");
+            let mut rest = stores.clone();
+            rest.retain(|target| *target != FenceTarget::from(location));
+            let profile = compile_seatbelt_profile(&spec(configuration.clone(), rest, None)).unwrap();
+            assert!(run(&profile, &read) && run(&profile, &touch(&secret)), "{location:?}");
+        }
     }
 
     #[test]

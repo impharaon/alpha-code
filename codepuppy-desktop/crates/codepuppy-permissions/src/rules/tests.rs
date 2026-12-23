@@ -688,15 +688,80 @@ fn a_call_allowed_for_good_allows_no_other_split_or_order_of_the_same_words() {
     }
 }
 
-/// `capabilityRulesAllow` in `packages/ext/src/policy/store.ts` asks the same of every resource.
+/// A line may reach the policy whole, or with a redirection in one of its commands. The `*` of a
+/// pattern stands for the arguments of the command it names, never for an operator and what follows.
 #[test]
-fn a_pattern_speaks_for_each_command_of_a_line_and_not_for_the_line() {
-    let decide = |effect: RuleEffect, pattern: &str, commands: &[&str]| {
+fn a_pattern_allows_no_second_command_redirection_or_substitution() {
+    let decide = |effect: RuleEffect, pattern: &str, line: &str| {
         let rules = [CapabilityRule { effect, ..grant("shell", pattern, false) }];
-        Case { project: LayerView::Rules(&rules), ..Case::new(TierMode::RequestApproval) }.verdict(&shell(commands))
+        Case { session: &rules, ..Case::new(TierMode::RequestApproval) }.verdict(&shell(&[line]))
     };
+    let allows =
+        |pattern: &str, line: &str| matches!(decide(RuleEffect::Allow, pattern, line), PolicyVerdict::Allow(_));
+    for simple in [
+        "git status",
+        "git status --short",
+        "git status 'a && b; c | d > e $(f)'",
+        "git status \"a && b; c | d > e\"",
+        "git status a\\ b",
+        "git status $HOME",
+    ] {
+        assert!(allows("git status *", simple), "{simple}");
+    }
+    for operator in ["&&", "||", "|", ";", "&", "|&", "\n", "\r\n", ">", ">>", "<", "<<<", "2>&1 |", "&>"] {
+        for spaced in [format!(" {operator} "), operator.to_owned()] {
+            let line = format!("git status{spaced}rm -rf /tmp/x");
+            assert!(!allows("git status*", &line), "{line:?}");
+            assert!(!allows("git status *", &format!("git status x{spaced}sh")), "{line:?}");
+            assert!(matches!(decide(RuleEffect::Deny, "*rm -rf*", &line), PolicyVerdict::Deny(_)), "{line:?}");
+        }
+    }
+    for hidden in [
+        "ls $(rm -rf x)",
+        "ls `rm -rf x`",
+        "ls \"$(rm -rf x)\"",
+        "ls \"`rm -rf x`\"",
+        "ls <(rm -rf x)",
+        "ls ${x:-$(rm -rf x)}",
+        "ls (rm)",
+        "ls $'\\'' ; rm -rf '$x'",
+        "ls 'a'\\'' ; rm -rf x '",
+        "ls \\& rm -rf x",
+        "ls 'never closed ; rm -rf x",
+        "ls \"never closed ; rm -rf x",
+    ] {
+        assert!(!allows("ls *", hidden), "{hidden}");
+        assert!(!allows("ls*", hidden), "{hidden}");
+    }
+    assert!(!allows("ls", "ls | sh") && !allows("ls *", "ls | sh") && !allows("git status", "git status && rm -rf x"));
+    // Named whole, a line is allowed as it stands.
+    assert!(allows("cargo test && cargo fmt", "cargo test && cargo fmt"));
+    assert!(!allows("cargo test && *", "cargo test && rm -rf x"));
+}
+
+/// The engine hands a line over as its commands, whatever joined them. What is allowed for each of them
+/// is not allowed for all of them together; a line saved as it stands still is, and a refusal of one
+/// command refuses the line. `capabilityRulesAllow` of `packages/ext/src/policy/store.ts` still allows
+/// each command by itself: "always" saves one pattern for each there.
+#[test]
+fn a_pattern_allows_one_command_and_no_line_of_several() {
+    let decide = |rule: CapabilityRule, commands: &[&str]| {
+        Case { project: LayerView::Rules(&[rule]), ..Case::new(TierMode::RequestApproval) }.verdict(&shell(commands))
+    };
+    let allow = |pattern: &str, commands: &[&str]| decide(grant("shell", pattern, false), commands);
     let asked = PolicyVerdict::Ask(AskBasis::TierDefault);
-    assert!(matches!(decide(RuleEffect::Allow, "cargo *", &["cargo test", "cargo fmt"]), PolicyVerdict::Allow(_)));
-    assert_eq!(decide(RuleEffect::Allow, "cargo *", &["cargo test", "rm -rf /"]), asked);
-    assert!(matches!(decide(RuleEffect::Deny, "rm *", &["cargo test", "rm -rf /"]), PolicyVerdict::Deny(_)));
+    assert!(matches!(allow("cargo *", &["cargo test"]), PolicyVerdict::Allow(_)));
+    for operator in [" && ", " || ", " | ", " ; "] {
+        let line = ["cargo test", "cargo fmt"].join(operator);
+        let commands: Vec<&str> = line.split(operator).collect();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(allow("cargo *", &commands), asked, "{line}");
+        assert_eq!(allow("cargo *", &[&line]), asked, "{line}");
+        for refused in ["cargo fmt", "cargo *"] {
+            let deny = CapabilityRule { effect: RuleEffect::Deny, ..grant("shell", refused, false) };
+            assert!(matches!(decide(deny, &commands), PolicyVerdict::Deny(_)), "{refused} in {line}");
+        }
+        let whole = grant("shell", r#"["cargo test","cargo fmt"]"#, true);
+        assert!(matches!(decide(whole, &commands), PolicyVerdict::Allow(_)), "{line}");
+    }
 }

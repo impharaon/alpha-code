@@ -4,7 +4,8 @@
 //! so the native window and the existing desktop show the same colours.
 
 use codepuppy_contracts::entities::RiskClassification;
-use rune::{Color, Env};
+use codepuppy_contracts::settings::AppearanceSettings;
+use rune::{Color, Env, Family};
 
 /// The colour scheme the user picked; `System` follows the operating system.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -218,10 +219,10 @@ impl Palette {
     };
 
     /// The palette of `mode`.
-    pub const fn for_mode(mode: ColorMode) -> Palette {
+    pub const fn for_mode(mode: ColorMode) -> &'static Palette {
         match mode {
-            ColorMode::Light => Self::LIGHT,
-            ColorMode::Dark => Self::DARK,
+            ColorMode::Light => &Self::LIGHT,
+            ColorMode::Dark => &Self::DARK,
         }
     }
 
@@ -259,10 +260,27 @@ pub struct Typography {
     pub display: f32,
     pub regular_weight: f32,
     pub strong_weight: f32,
+    /// The interface font.
+    pub sans: Family,
+    /// The font of code and diffs.
+    pub mono: Family,
+    /// The font of terminal output.
+    pub terminal: Family,
+}
+
+/// The fixed-width font the user named, before the system's own for what it lacks or when it is not
+/// installed: code in the interface font would lose its columns. No name is the system's own.
+fn fixed_width(name: &str) -> Family {
+    let name = name.trim();
+    if name.is_empty() {
+        Family::Mono
+    } else {
+        Family::try_intern(&format!("{name}, ui-monospace")).unwrap_or(Family::Mono)
+    }
 }
 
 impl Typography {
-    /// The scale for a user-chosen body size; out-of-range values are clamped.
+    /// The scale for a user-chosen body size, in the default fonts; out-of-range values are clamped.
     pub fn for_font_size(font_size: u32) -> Typography {
         let body_font_size = font_size.clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end());
         let step = |design: f32| -> f32 {
@@ -280,15 +298,28 @@ impl Typography {
             display: step(24.0),
             regular_weight: 400.0,
             strong_weight: 600.0,
+            sans: Family::Sans,
+            mono: Family::Mono,
+            terminal: Family::Mono,
         }
     }
 
     pub const fn regular(&self, size: f32) -> rune::TextStyle {
-        rune::TextStyle::new(size, self.regular_weight)
+        rune::TextStyle::new(size, self.regular_weight).family(self.sans)
     }
 
     pub const fn strong(&self, size: f32) -> rune::TextStyle {
-        rune::TextStyle::new(size, self.strong_weight)
+        rune::TextStyle::new(size, self.strong_weight).family(self.sans)
+    }
+
+    /// Code and diffs.
+    pub const fn code(&self, size: f32) -> rune::TextStyle {
+        rune::TextStyle::new(size, self.regular_weight).family(self.mono)
+    }
+
+    /// Terminal output.
+    pub const fn terminal(&self, size: f32) -> rune::TextStyle {
+        rune::TextStyle::new(size, self.regular_weight).family(self.terminal)
     }
 }
 
@@ -297,7 +328,7 @@ impl Typography {
 pub struct DesktopTheme {
     pub choice: ThemeChoice,
     pub mode: ColorMode,
-    pub palette: Palette,
+    pub palette: &'static Palette,
     pub typography: Typography,
     pub tokens: crate::DesignTokens,
 }
@@ -319,6 +350,15 @@ impl DesktopTheme {
     /// [`Self::resolve`] with the appearance Rune reports for the window.
     pub fn for_env(choice: ThemeChoice, env: Env, font_size: u32) -> DesktopTheme {
         Self::resolve(choice, env.system_dark, font_size)
+    }
+
+    /// This theme in the fonts the user chose. A font without a name is the default one, and so is one
+    /// that is not installed.
+    pub fn with_fonts(mut self, fonts: &AppearanceSettings) -> DesktopTheme {
+        self.typography.sans = Family::try_intern(&fonts.sans).unwrap_or_default();
+        self.typography.mono = fixed_width(&fonts.mono);
+        self.typography.terminal = fixed_width(&fonts.terminal);
+        self
     }
 
     /// Spacing in points for `steps` of the base spacing unit.
@@ -376,5 +416,34 @@ mod tests {
         let theme = DesktopTheme::resolve(ThemeChoice::Light, true, 18);
         assert_eq!(theme.tokens.body_font_size, 18);
         assert_eq!(theme.space(3), 12.0);
+    }
+
+    #[test]
+    fn the_fonts_of_the_settings_are_the_fonts_of_every_text_style() {
+        let fonts = |sans: &str, mono: &str, terminal: &str| {
+            let [sans, mono, terminal] = [sans, mono, terminal].map(str::to_owned);
+            AppearanceSettings { font_size: 18, sans, mono, terminal }
+        };
+        let families = |theme: DesktopTheme| {
+            let scale = theme.typography;
+            [scale.regular(scale.body), scale.strong(scale.title), scale.code(scale.body), scale.terminal(scale.label)]
+                .map(|style| style.family)
+        };
+        let plain = DesktopTheme::resolve(ThemeChoice::Dark, false, 18);
+        let defaults = [Family::Sans, Family::Sans, Family::Mono, Family::Mono];
+        assert_eq!(families(plain), defaults);
+        assert_eq!(plain.with_fonts(&fonts("", "  ", "")), plain, "no name is the default font");
+
+        let chosen = plain.with_fonts(&fonts("苹方-简", " Iosevka ", "Menlo"));
+        let named = Family::Named;
+        assert_eq!(
+            families(chosen),
+            [named("苹方-简"), named("苹方-简"), named("Iosevka, ui-monospace"), named("Menlo, ui-monospace")]
+        );
+        let size = chosen.typography.code(chosen.typography.body).size;
+        assert_eq!((size, chosen.palette), (18.0, plain.palette), "only the fonts change");
+        assert_eq!(families(chosen.with_fonts(&fonts("", "", ""))), defaults, "and they go back");
+        // More text than any font name has is refused by Rune and leaves the default.
+        assert_eq!(families(plain.with_fonts(&fonts(&"x".repeat(1 << 20), "", ""))), defaults);
     }
 }

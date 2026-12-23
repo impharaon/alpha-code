@@ -124,6 +124,28 @@ impl EngineConnectionHandle {
         }
     }
 
+    /// `session` and behind it the ones it works for, up to the one that works for none, as the engine has
+    /// them now. `None` unless it names every one of them, each in `directory`. Waits for the engine.
+    pub fn session_lineage(&self, session: &SessionId, directory: &str) -> Option<Vec<SessionId>> {
+        let mut lineage = vec![session.clone()];
+        loop {
+            let asked = lineage.last()?;
+            let answer = read(self, &EngineRequest::get(&["api", "session", asked.as_str()])).ok()?;
+            let info = answer.get("data").filter(|info| text(info, "id") == Some(asked.as_str()))?;
+            let works_in = text(info.get("location")?, "directory")?;
+            if !same_directory(works_in, directory) {
+                return None;
+            }
+            let Some(parent) = info.get("parentID").filter(|parent| !parent.is_null()) else { return Some(lineage) };
+            let parent = SessionId::new(parent.as_str()?).ok()?;
+            // A circle has no end that anybody could have declared.
+            if lineage.contains(&parent) {
+                return None;
+            }
+            lineage.push(parent);
+        }
+    }
+
     /// Creates a session under an id minted here, in a directory as the engine names it. The engine
     /// returns the existing one for an id it already has, so this can be repeated.
     fn create_session(&self, session: &SessionId, directory: Option<&str>) -> Result<Value, SessionRefusal> {

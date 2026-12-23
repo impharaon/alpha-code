@@ -3,19 +3,28 @@
 //! the host binds the domain once and until then every question is answered with "nothing". A
 //! managed engine asks here too, once per start, for what it calls models with.
 
+use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
 use codepuppy_account::{
-    AccountService, Edition, EndpointInputs, EndpointSet, EnvironmentTier, EnvironmentsV1, ModelAccess,
-    PlatformPurposeScope, ProcessEndpointOverrides, RouteSelection, TokenPurpose,
+    AccountService, ByokKeyStatus, ByokKeyTable, Command as AccountCommand, Edition, EndpointInputs, EndpointSet,
+    EnvironmentTier, EnvironmentsV1, ModelAccess, PlatformPurposeScope, Ports, ProcessEndpointOverrides,
+    RouteSelection, TokenPurpose,
 };
 use codepuppy_cloud::CloudRoute;
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
+use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::settings::EndpointOverridesV1;
-use codepuppy_models::byok_adapter;
+use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_models::{StoredModels, byok_adapter};
 use codepuppy_platform::{CatalogFetchError, CloudCredentialPort, EndpointSource, PlatformModelCatalog};
+use codepuppy_storage::{CredentialFileStore, CustomProvidersFileStore, read_raw};
 
+use super::PlatformWriteHardening;
+use crate::application::HostError;
+use crate::bindings::models::custom_list_of;
 use crate::bindings::settings::DesktopSettings;
 
 /// The account domain and what its endpoint resolution reads.
@@ -34,13 +43,22 @@ impl AccountFactsSource {
     }
 }
 
+/// The provider keys in the credential files the account domain writes. Files that cannot be opened hold
+/// none, as when a start restores them.
+fn stored_keys(ports: &dyn Ports) -> ByokKeyTable {
+    let files = (ports as &dyn Any).downcast_ref::<CredentialFileStore>();
+    files.map(|files| files.read_restored().restored.byok).unwrap_or_default()
+}
+
 /// The account domain of one host, bound when the host is assembled.
 #[derive(Default)]
 pub struct AccountLink(OnceLock<AccountFactsSource>);
 
 impl AccountLink {
-    /// Binds the account domain. The first one stays: a host has one account domain for its life.
+    /// Binds the account domain. The first one stays: a host has one account domain for its life. From
+    /// here on a key can be edited, which a start that restores the stored ones later has not read yet.
     pub fn bind(&self, source: AccountFactsSource) {
+        source.service.read_stored_keys_with(stored_keys);
         self.0.set(source).ok();
     }
 
@@ -70,6 +88,50 @@ impl AccountLink {
         let Some(account) = self.0.get() else { return Some(ModelAccess::default()) };
         let manual = account.manual_endpoints();
         account.service.model_access(epoch, &account.process, &manual).ok()
+    }
+
+    /// Which providers have a key, and the revision of everything models are called with. It names no
+    /// key, so a page may show it.
+    pub fn byok_status(&self) -> ByokKeyStatus {
+        self.0.get().map(|account| account.service.byok_status()).unwrap_or_default()
+    }
+
+    /// Seals `api_key` as the key of `provider` (a built-in one by display id, or a custom endpoint) and
+    /// returns what has a key then. [`Self::model_access`] gives it out from here on; when it could not
+    /// be stored, the key before stays in force. Writes a file, so it is never called from a frame.
+    pub fn save_byok_key(&self, provider: ProviderId, api_key: Redacted<String>) -> Result<ByokKeyStatus, HostError> {
+        self.edit_byok(AccountCommand::SetByokKey { provider, api_key })
+    }
+
+    /// Removes the key of `provider`, on the terms of [`Self::save_byok_key`].
+    pub fn remove_byok_key(&self, provider: ProviderId) -> Result<ByokKeyStatus, HostError> {
+        self.edit_byok(AccountCommand::RemoveByokKey { provider })
+    }
+
+    fn edit_byok(&self, edit: AccountCommand) -> Result<ByokKeyStatus, HostError> {
+        let account = self.0.get().ok_or(HostError::AccountUnavailable)?;
+        account.service.apply(edit)?;
+        Ok(account.service.byok_status())
+    }
+
+    /// What an earlier run left of the models in `layout`, with the keys there are now: enough for the
+    /// picker and the checks before a send, so neither has to start an engine. What is missing or damaged
+    /// is left out. Reads files, so it is never called from a frame, and only once the stored credentials
+    /// were restored: until then no provider has a key.
+    pub fn stored_models(&self, layout: &ResolvedDataLayout) -> StoredModels {
+        let bytes = |key| match read_raw(layout.path(key)) {
+            Ok(RawReadOutcome::Bytes(bytes)) => Some(bytes),
+            Ok(RawReadOutcome::Missing) | Err(_) => None,
+        };
+        let (platform, byok) = (bytes(LayoutKey::LiveModels), bytes(LayoutKey::ByokCatalog));
+        let configured = self.byok_status().configured;
+        let keyed: Vec<ProviderId> = configured.iter().cloned().collect();
+        let endpoints = CustomProvidersFileStore::new(layout, Arc::new(PlatformWriteHardening)).read_document();
+        StoredModels {
+            custom: endpoints.ok().flatten().and_then(|document| custom_list_of(&document, &keyed).ok()),
+            configured_byok: self.0.get().map(|_| configured),
+            ..StoredModels::of_catalogs(platform.as_deref(), byok.as_deref())
+        }
     }
 
     /// The addresses an engine of the current account is sent to: the platform's website, models and

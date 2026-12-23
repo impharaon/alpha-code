@@ -14,8 +14,10 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
 use crate::DomainError;
-use crate::jobs::{CloudContext, CloudJobService, DispatchOutcome, PendingRun, PendingState};
+use crate::jobs::{CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun, PendingState};
 use crate::tools::{CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool, IdempotencyKey};
+
+use super::request::Question;
 
 /// A half-open range of the source video in milliseconds; `start_ms < end_ms`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -80,6 +82,7 @@ pub struct VideoSource {
 /// A finished answer about a video range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoTranscript {
+    pub model: String,
     pub model_revision: String,
     pub text: String,
     pub input_tokens: u64,
@@ -127,6 +130,7 @@ pub enum VideoAnswer {
 #[derive(Deserialize)]
 struct VideoResultWire {
     schema_version: u32,
+    model: String,
     model_revision: String,
     source_range: SourceRange,
     usage: VideoUsageWire,
@@ -163,6 +167,7 @@ pub fn decode_video_result(bytes: &[u8], range: SourceRange) -> Result<VideoTran
         _ => return Err(DomainError::ContractIncompatible),
     };
     Ok(VideoTranscript {
+        model: wire.model,
         model_revision: wire.model_revision,
         text,
         input_tokens: wire.usage.input_tokens,
@@ -193,7 +198,7 @@ impl VideoCloudRecovery {
     }
 
     /// The transcript for the request whose body has the digest `asked`; for any one without it.
-    fn answer(
+    pub(crate) fn answer(
         &self,
         epoch: AccountEpoch,
         source: &VideoSource,
@@ -327,11 +332,35 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<VideoAnswer, DomainError> {
-        let source = call.video.ok_or(DomainError::InvalidCall)?;
+        self.ask(None, call, clip, planner, ctx)
+    }
+
+    /// [`Self::ask_video`] for the tool call `caller`, or for the application itself.
+    pub(crate) fn ask(
+        &self,
+        caller: Option<Sha256Digest>,
+        call: &CloudToolCall,
+        clip: &[u8],
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<VideoAnswer, DomainError> {
+        let question = Question::of(ctx.account.current_epoch(), call).ok_or(DomainError::InvalidCall)?;
+        let Question { epoch, video: source, body_digest: asked } = question;
         let upload = call.uploads.iter().find(|upload| upload.digest == source.digest);
         let verified = || upload.ok_or(DomainError::InvalidCall).and_then(|upload| upload.verify(clip));
-        let asked = Sha256Digest::hash_bytes(&call.body);
-        let plan = self.video().plan_for(self, ctx.account.current_epoch(), &source, Some(asked));
+        self.join(&question, caller, ctx)?;
+        let known = || self.video().plan_for(self, epoch, &source, Some(asked));
+        let mut plan = known();
+        if plan == VideoPlan::Dispatch
+            && let Some(job) = self.answered(&question)
+        {
+            // Answered before the application started: the job still has it, and reading it is free.
+            match self.query(&job, planner, ctx) {
+                Ok(_) => plan = known(),
+                Err(DomainError::Refused(CloudFailure::NotFound)) => self.forget_ended(&job, ctx.storage),
+                Err(error) => return Err(error),
+            }
+        }
         let outcome = match plan {
             VideoPlan::UseCached(transcript) => return Ok(VideoAnswer::Transcript(transcript)),
             VideoPlan::AttachInflight { job } => return Ok(VideoAnswer::Running { job }),
@@ -342,7 +371,19 @@ impl CloudJobService {
             }
             VideoPlan::Dispatch => {
                 verified()?;
-                self.dispatch(call, planner, ctx)?
+                match self.send_new(caller, call, planner, ctx) {
+                    // Another call has asked the same since this one looked.
+                    Err(DomainError::InvalidState) => match known() {
+                        VideoPlan::UseCached(transcript) => return Ok(VideoAnswer::Transcript(transcript)),
+                        VideoPlan::AttachInflight { job } => return Ok(VideoAnswer::Running { job }),
+                        // It has ended, but its answer is not in memory: following the job reads it.
+                        _ => {
+                            let job = self.answered(&question).ok_or(DomainError::InvalidState)?;
+                            return Ok(VideoAnswer::Running { job });
+                        }
+                    },
+                    sent => sent?,
+                }
             }
         };
         Ok(match outcome {

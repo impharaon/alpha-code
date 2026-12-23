@@ -13,6 +13,7 @@
 //! last answer is given, and an answer of before it writes nothing after it.
 
 use std::cell::Cell;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Weak};
 use std::time::Instant;
@@ -21,15 +22,23 @@ use codepuppy_automation::{CloudJobState, LinkedCloudJob};
 use codepuppy_cloud::CloudStoragePorts;
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-use codepuppy_engine::sidecar_wire::{CloudCallReply, CloudCallRequest, ProjectConfigSections};
+use codepuppy_engine::managed::write_tool_policy;
+use codepuppy_engine::sidecar_wire::{
+    CloudCallReply, CloudCallRequest, HubInstallReply, HubInstallRequest, PackageManagerControl, PackageManagerReply,
+    ProjectConfigSections, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest,
+    UnfenceReply, UnfenceRequest, VideoUnderstandReply, VideoUnderstandRequest,
+};
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
+use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
 use super::background::HostApply;
 use super::cloud::{EngineCloudCall, JobNews};
 use super::startup::ExtensionsRestore;
 use super::*;
+use crate::composition::PlatformWriteHardening;
+use crate::composition::local::protected_for_user;
 
 /// What the engine that asks was started with.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +173,39 @@ pub(super) struct AnswerNotes {
     account: AtomicBool,
 }
 
+// ── questions other domains answer ───────────────────────────────────────────────────────────
+
+/// Answers what belongs to the domains of the packages, the skills and the cloud, on the thread that
+/// asks. `None` is said for a question nobody answers here; the engine is then told so in the words of
+/// that question, and nothing of it was done. The question is `engine`'s, which may be gone by the time
+/// its answer comes.
+pub trait DelegatedAnswers: Send + Sync {
+    /// Takes on the installation the user agreed to. How it goes is told later, by its own name.
+    fn install(&self, _engine: &AskingEngine, _request: &HubInstallRequest) -> Option<HubInstallReply> {
+        None
+    }
+
+    /// What the user decided about a skill of a connector. Never a decision of its own.
+    fn skill_consent(&self, _engine: &AskingEngine, _request: &SkillConsentRequest) -> Option<SkillConsentReply> {
+        None
+    }
+
+    /// Whether the host runs the package managers of a command, or notes how that command goes.
+    fn package_manager(&self, _engine: &AskingEngine, _request: &PackageManagerControl) -> Option<PackageManagerReply> {
+        None
+    }
+
+    /// What the platform makes of a video.
+    fn video(&self, _engine: &AskingEngine, _request: &VideoUnderstandRequest) -> Option<VideoUnderstandReply> {
+        None
+    }
+}
+
+/// No domain has taken any of these questions on.
+struct Undelegated;
+
+impl DelegatedAnswers for Undelegated {}
+
 /// The host's side of every question a running engine asks. Every clone answers alike.
 #[derive(Clone)]
 pub struct SidecarAnswers {
@@ -177,9 +219,16 @@ pub struct SidecarAnswers {
     clock: Arc<dyn ClockPort>,
     notes: Arc<AnswerNotes>,
     gate: Arc<AnswerGate>,
+    delegated: Arc<dyn DelegatedAnswers>,
 }
 
 impl SidecarAnswers {
+    /// The same answers, with `delegated` for the questions of the other domains.
+    #[must_use]
+    pub fn delegating_to(self, delegated: Arc<dyn DelegatedAnswers>) -> Self {
+        Self { delegated, ..self }
+    }
+
     /// The leave to answer a question that arrives now; `None` while the data root is cleared.
     pub fn admit(&self) -> Option<AdmittedAnswer> {
         self.gate.admit()
@@ -237,13 +286,61 @@ impl SidecarAnswers {
             }
             SidecarInbound::CloudAccess => HostReply::CloudAccess(self.cloud.access(engine.account_epoch)),
             SidecarInbound::CloudCall(request) => HostReply::CloudCall(self.cloud_call(admitted, engine, request)),
+            SidecarInbound::HubInstall(request) => HostReply::HubInstall(self.delegated.install(engine, request)?),
+            SidecarInbound::SkillConsent(request) => {
+                HostReply::SkillConsent(self.delegated.skill_consent(engine, request)?)
+            }
+            SidecarInbound::PackageManager(request) => {
+                HostReply::PackageManager(self.delegated.package_manager(engine, request)?)
+            }
+            SidecarInbound::VideoUnderstand(request) => {
+                HostReply::VideoUnderstand(self.delegated.video(engine, request)?)
+            }
+            // Whoever started the engine answers these, with what it alone knows of it.
             SidecarInbound::PinnedFile(_)
-            | SidecarInbound::PackageManager
+            | SidecarInbound::Credentials
+            | SidecarInbound::Unfence(_)
+            | SidecarInbound::NetworkActivity(_)
+            | SidecarInbound::ToolPolicyWrite(_)
             | SidecarInbound::Ready(_)
             | SidecarInbound::Heartbeat(_)
             | SidecarInbound::FatalStartup(_)
-            | SidecarInbound::UnattendedAck(_) => return None,
+            | SidecarInbound::UnattendedAck(_)
+            | SidecarInbound::CredentialsUnavailable
+            | SidecarInbound::CredentialsPublished(_)
+            | SidecarInbound::FenceRevised(_) => return None,
         })
+    }
+
+    /// Whether the one call `request` asks about leaves the fence of `engine`. `lineage` is the session
+    /// that makes the call and the ones it works for, as the engine itself names them, or `None` when it
+    /// does not; `sessions` is what the host knows of them by the time they are known.
+    pub fn unfence(
+        &self,
+        admitted: &AdmittedAnswer,
+        engine: &AskingEngine,
+        request: &UnfenceRequest,
+        lineage: impl FnOnce() -> Option<Vec<SessionId>>,
+        sessions: impl FnOnce() -> EngineSessions,
+    ) -> UnfenceReply {
+        let registered = request.session.generation == engine.generation.get();
+        let lineage = if registered { lineage() } else { None };
+        let decided = sessions().may_leave_fence(&request.tool, &lineage.unwrap_or_default());
+        // The data root may have been emptied, and every choice with it.
+        UnfenceReply(decided.and(if admitted.is_current() { Ok(()) } else { Err(UnfenceRefusal::UnknownSession) }))
+    }
+
+    /// Writes the user's tool settings into `folder` ([`write_tool_policy`]).
+    pub fn write_tool_policy(
+        &self,
+        admitted: &AdmittedAnswer,
+        folder: &Path,
+        request: &ToolPolicyWriteRequest,
+    ) -> ToolPolicyWriteReply {
+        if !admitted.is_current() {
+            return ToolPolicyWriteReply::failed("the data of this application was reset meanwhile");
+        }
+        write_tool_policy(folder, request, self.clock.now_utc(), &PlatformWriteHardening)
     }
 
     /// The engine of `generation` ended without being asked to. What it had loaded of the packages
@@ -330,17 +427,19 @@ pub(super) fn linked(status: &codepuppy_cloud::JobStatus) -> LinkedCloudJob {
 
 impl HostCore {
     fn sidecar_answers(&self) -> SidecarAnswers {
+        let protected = Arc::clone(&self.approvals.protected);
         SidecarAnswers {
             extensions: Arc::downgrade(&self.extensions.host),
             restore: Arc::clone(&self.extensions.restore),
             automations: Arc::downgrade(&self.automation.host),
             cloud: Arc::clone(&self.cloud),
-            writes: SidecarWrites::new(Arc::clone(&self.approvals.protected)),
+            writes: SidecarWrites::new(Arc::new(move || protected_for_user(protected()))),
             language: customization::language(self.locale),
             ids: Arc::clone(&self.ids),
             clock: Arc::clone(&self.clock),
             notes: Arc::clone(&self.answered),
             gate: Arc::clone(&self.answering),
+            delegated: Arc::new(Undelegated),
         }
     }
 
@@ -383,7 +482,10 @@ impl DesktopHost {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::path::PathBuf;
     use std::time::Duration;
+
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 
     use super::*;
 
@@ -437,5 +539,109 @@ mod tests {
         drop(shut);
         assert_eq!(write_as(Some(&gate.admit().unwrap())), (true, 3), "the next one belongs to the new contents");
         assert_eq!(write_as(None), (true, 4), "the host's own writes are not an answer");
+    }
+
+    /// A host over a data root of its own at `root`.
+    fn host(root: &Path) -> DesktopHost {
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let config = crate::HostConfig {
+            workspace: None,
+            account: AccountFacts {
+                epoch: AccountEpoch::new(1),
+                logged_in: false,
+                account_usable: false,
+                verified: false,
+            },
+            catalog: CatalogFacts::default(),
+            locale: Locale::ZhCn,
+        };
+        composition.desktop_host(config, crate::HostEnvironment::system(|_| None))
+    }
+
+    /// A folder no other test and no earlier run uses.
+    fn place(test: &str) -> PathBuf {
+        let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
+        std::env::temp_dir().join(format!("cp-sidecar-answers-{started}-{test}"))
+    }
+
+    fn engine() -> AskingEngine {
+        AskingEngine { generation: EngineGeneration::new(3), account_epoch: AccountEpoch::new(1), fence: None }
+    }
+
+    /// The domain of the packages, which takes what it is asked and leaves the rest.
+    #[derive(Default)]
+    struct Packages(Mutex<Vec<String>>);
+
+    impl DelegatedAnswers for Packages {
+        fn install(&self, engine: &AskingEngine, request: &HubInstallRequest) -> Option<HubInstallReply> {
+            self.0.lock().unwrap().push(format!("{} for {}", request.request_id, engine.generation.get()));
+            Some(HubInstallReply::ACCEPTED)
+        }
+
+        fn package_manager(&self, _: &AskingEngine, request: &PackageManagerControl) -> Option<PackageManagerReply> {
+            matches!(request, PackageManagerControl::Finish { .. }).then_some(PackageManagerReply::NOTED)
+        }
+    }
+
+    #[test]
+    fn what_belongs_to_another_domain_is_answered_by_it_and_by_nobody_while_it_is_not_there() {
+        let host = host(&place("delegated"));
+        let install = SidecarInbound::HubInstall(
+            serde_json::from_value(serde_json::json!({
+                "requestId": "install_0001", "directory": "/work/repo", "sessionID": "ses_1", "agent": "build",
+                "ref": { "kind": "id", "id": "catalog:x" }, "scope": "this-project",
+            }))
+            .unwrap(),
+        );
+        let finish = SidecarInbound::PackageManager(PackageManagerControl::Finish { execution_id: "x".into() });
+        let bind = SidecarInbound::PackageManager(PackageManagerControl::Bind { execution_id: "x".into(), pid: 7 });
+        let consent = SidecarInbound::SkillConsent(Box::new(SkillConsentRequest { command: None }));
+
+        let answers = host.sidecar_answers();
+        for asked in [&install, &finish, &bind, &consent] {
+            assert_eq!(answers.answer(&engine(), asked), None, "{asked:?}");
+        }
+        let packages = Arc::<Packages>::default();
+        let answers = answers.delegating_to(packages.clone());
+        assert_eq!(answers.answer(&engine(), &install), Some(HostReply::HubInstall(HubInstallReply::ACCEPTED)));
+        assert_eq!(
+            answers.clone().answer(&engine(), &finish),
+            Some(HostReply::PackageManager(PackageManagerReply::NOTED))
+        );
+        assert_eq!((answers.answer(&engine(), &bind), answers.answer(&engine(), &consent)), (None, None));
+        assert_eq!(*packages.0.lock().unwrap(), ["install_0001 for 3"]);
+    }
+
+    #[test]
+    fn nothing_admitted_before_the_data_root_was_emptied_writes_settings_or_leaves_the_fence_after_it() {
+        let folder = place("emptied");
+        let host = host(&folder);
+        let (answers, chat) = (host.sidecar_answers(), SessionId::new("ses_1").unwrap());
+        let partition = codepuppy_permissions::tool_policy::ToolPolicyPartition::new("a", "w").unwrap();
+        let written = folder.join(partition.file_name());
+        let request = ToolPolicyWriteRequest::Save { partition, records: Vec::new() };
+        let save = |admitted: &AdmittedAnswer| {
+            let reply = answers.write_tool_policy(admitted, &folder, &request);
+            (reply == ToolPolicyWriteReply::written(None), written.exists())
+        };
+        let unfence = |admitted: &AdmittedAnswer, generation: u64| {
+            let mut sessions = EngineSessions::default();
+            sessions.prompted(&chat, Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT));
+            let request: UnfenceRequest = serde_json::from_value(serde_json::json!({
+                "id": "u-1", "messageID": "msg_1", "callID": "call_1", "tool": "shell",
+                "session": { "generation": generation, "sessionID": "ses_1", "directory": "/work" },
+            }))
+            .unwrap();
+            answers.unfence(admitted, &engine(), &request, || Some(vec![chat.clone()]), || sessions).0
+        };
+        let before = answers.admit().unwrap();
+        assert_eq!((unfence(&before, 3), unfence(&before, 2)), (Ok(()), Err(UnfenceRefusal::UnknownSession)));
+        let shut = answers.gate.shut();
+        shut.data_root_emptied();
+        assert_eq!(save(&before), (false, false));
+        assert_eq!(unfence(&before, 3), Err(UnfenceRefusal::UnknownSession));
+        drop(shut);
+        assert_eq!(save(&answers.admit().unwrap()), (true, true));
     }
 }

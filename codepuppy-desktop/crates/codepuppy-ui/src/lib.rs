@@ -34,12 +34,13 @@ pub mod host {
 }
 
 pub use commands::{
-    Command, CommandRegistry, DesktopMenu, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow, name_menus,
+    Command, CommandRegistry, DesktopMenu, EditChord, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow,
+    name_menus,
 };
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
 pub use render::{
     RenderContext, UiIntent, action_list_key, approval_part_key, choice_text, list_item_key, option_key, render_node,
-    section_title_key,
+    render_node_selecting, section_title_key,
 };
 pub use theme::risk_tone;
 pub use theme::{ColorMode, DesktopTheme, Palette, Swatch, ThemeChoice, Tone, ToneColors, Typography};
@@ -72,6 +73,7 @@ pub enum Role {
     TabPanel,
     List,
     ListItem,
+    Img,
 }
 
 impl Role {
@@ -94,6 +96,7 @@ impl Role {
             Self::TabPanel => "tabpanel",
             Self::List => "list",
             Self::ListItem => "listitem",
+            Self::Img => "img",
         }
     }
 }
@@ -133,6 +136,15 @@ impl Choice {
             ChoiceLabel::Text(_) => None,
         }
     }
+}
+
+/// Which of the user's fixed-width fonts a [`Node::Code`] is set in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CodeFace {
+    /// The code font: file contents and diffs.
+    Code,
+    /// The terminal font: what a terminal or a command printed.
+    Terminal,
 }
 
 /// Declarative view node. Keys are `&'static str` in `domain/control` form; message keys
@@ -251,6 +263,28 @@ pub enum Node {
         /// Whether the buttons can be pressed now.
         enabled: bool,
     },
+    /// Code, a diff or terminal output, in the user's font for it, line breaks as they are.
+    Code {
+        key: &'static str,
+        face: CodeFace,
+        text: String,
+    },
+    /// A picture (`role="img"`) read as `alt`: straight-alpha sRGB RGBA8 pixels, rows top first. It is
+    /// drawn a point per pixel, or as wide as there is room, in its own shape. Pass the same `Arc`
+    /// while the picture stays the same: its bytes then go to the graphics card once, not every frame.
+    RasterImage {
+        key: &'static str,
+        alt: String,
+        width: u32,
+        height: u32,
+        rgba: std::sync::Arc<[u8]>,
+    },
+}
+
+/// Bytes of a `width` by `height` RGBA8 picture; `None` for one without pixels or too large to hold.
+fn rgba_bytes(width: u32, height: u32) -> Option<usize> {
+    let pixels = usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)?;
+    pixels.checked_mul(4).filter(|bytes| *bytes > 0)
 }
 
 /// One button every entry of a [`Node::ActionList`] carries.
@@ -288,7 +322,9 @@ impl Node {
             | Self::TextInput { key, .. }
             | Self::ApprovalBanner { key, .. }
             | Self::VirtualList { key, .. }
-            | Self::ActionList { key, .. } => key,
+            | Self::ActionList { key, .. }
+            | Self::Code { key, .. }
+            | Self::RasterImage { key, .. } => key,
         }
     }
 
@@ -297,7 +333,7 @@ impl Node {
         match self {
             Self::Column { .. } => Role::Group,
             Self::Heading { .. } => Role::Heading,
-            Self::Text { .. } => Role::Text,
+            Self::Text { .. } | Self::Code { .. } => Role::Text,
             Self::Notice { .. } => Role::Status,
             Self::Alert { .. } => Role::Alert,
             Self::Button { .. } => Role::Button,
@@ -308,6 +344,7 @@ impl Node {
             Self::Tabs { .. } => Role::TabList,
             Self::Badge { .. } => Role::Status,
             Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
+            Self::RasterImage { .. } => Role::Img,
         }
     }
 
@@ -328,8 +365,8 @@ impl Node {
         self.children().iter().find_map(|child| child.find(key))
     }
 
-    /// Checks every accessibility key, message key and command id in the tree, and that
-    /// accessibility keys are unique.
+    /// Checks every accessibility key, message key and command id in the tree, that accessibility
+    /// keys are unique and that a picture has the bytes of its pixels.
     pub fn validate(&self) -> Result<(), InvalidKey> {
         let mut seen = std::collections::BTreeSet::new();
         self.validate_into(&mut seen)
@@ -366,7 +403,7 @@ impl Node {
             | Self::Notice { message, .. }
             | Self::Alert { message, .. }
             | Self::Textbox { message, .. } => check_message(message),
-            Self::Text { .. } => Ok(()),
+            Self::Text { .. } | Self::Code { .. } => Ok(()),
             Self::Button { message, command, .. } | Self::Switch { message, command, .. } => {
                 check_message(message)?;
                 check_command(command)
@@ -404,6 +441,10 @@ impl Node {
             Self::ActionList { label_message, buttons, .. } => {
                 check_message(label_message)?;
                 buttons.iter().try_for_each(|button| check_message(button.message))
+            }
+            Self::RasterImage { width, height, rgba, .. } => {
+                let fits = rgba_bytes(*width, *height) == Some(rgba.len());
+                if fits { Ok(()) } else { Err(InvalidKey { key, error: IdError::Malformed }) }
             }
         }
     }

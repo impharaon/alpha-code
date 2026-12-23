@@ -4,7 +4,7 @@
 //! own [`TokenPurpose`], and the archive token is a separate purpose: an archive upload can
 //! never be sent with a gateway token, nor a gateway call with the archive token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use codepuppy_contracts::entities::CloudAuthMode;
@@ -128,6 +128,22 @@ impl CredentialGeneration {
     }
 
     pub const fn next(&self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+/// Counts every committed change of what models are called with: a sign-in or its end, a renewal, a
+/// saved or removed provider key. Whoever holds what an earlier revision gave out asks again. Unlike
+/// [`CredentialGeneration`] it moves with the provider keys, which no renewal replaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CredentialRevision(u64);
+
+impl CredentialRevision {
+    pub const fn get(&self) -> u64 {
+        self.0
+    }
+
+    pub(crate) const fn next(&self) -> Self {
         Self(self.0.saturating_add(1))
     }
 }
@@ -309,6 +325,15 @@ impl ByokKeyTable {
     pub fn configured_providers(&self) -> Vec<ProviderId> {
         self.0.keys().cloned().collect()
     }
+}
+
+/// Which providers the user has a key of, and nothing of the keys themselves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ByokKeyStatus {
+    /// The revision this is true of; a status of a lower one is out of date.
+    pub revision: CredentialRevision,
+    /// Built-in providers by display id (`deepseek`) and custom endpoints by their own.
+    pub configured: BTreeSet<ProviderId>,
 }
 
 /// Names that load code into a starting process, switch TLS verification off or flip a

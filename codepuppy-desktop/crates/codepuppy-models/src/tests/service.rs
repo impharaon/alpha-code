@@ -9,10 +9,13 @@ use codepuppy_contracts::models::{
     SelectedInvalidReason, SendBlockReason,
 };
 
-use super::{PLATFORM, catalog, engine_with_ds, engine_with_proxy, mid, mref, pid};
+use super::catalog_wire::{BYOK_PRODUCER, V4_PRODUCER, fixture_text};
+use super::{PLATFORM, catalog, engine_with_ds, engine_with_proxy, mid, mref, pid, var};
+use crate::catalog_wire::{ProviderProtocol, byok_adapter, decode_model_catalog_v4};
+use crate::custom_providers::{CustomModelEntryV1, CustomProviderEntryV1, CustomProvidersV1};
 use crate::recovery::ModelRecoveryAction;
 use crate::resolve::send_verdict;
-use crate::service::{AccountFacts, CatalogFacts, ModelsService};
+use crate::service::{AccountFacts, CatalogFacts, ModelsService, StoredModels};
 use crate::{CatalogError, Command, DomainError, EngineModelsSnapshot, Ports, RegistrationSource, Snapshot};
 
 /// Registration source whose recorded answer the test can change between reads.
@@ -452,4 +455,329 @@ fn a_default_still_waiting_is_not_a_refusal_and_no_default_is_no_model() {
         ),
         Err(SendBlockReason::Selected(SelectedInvalidReason::NeedsLogin))
     );
+}
+
+// ── the keys of the built-in direct providers (EP-06, #595) ─────────────────────────────────
+
+/// What the key table holds keys of.
+fn keys(providers: &[&str]) -> Command {
+    Command::ConfiguredByokChanged(providers.iter().map(|provider| pid(provider)).collect())
+}
+
+/// A signed-in account that can pay, on an engine that registers `models`: whatever is refused below
+/// could have run on the platform's default model.
+fn paid_service(models: Vec<EngineModelRef>) -> (ModelsService, Recorded) {
+    let (mut service, source) = service(Ok(facts(1, models)));
+    service.refresh().unwrap();
+    service.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    service.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    assert_eq!(default_id(service.snapshot()), Some("deepseek-v4-flash"));
+    (service, source)
+}
+
+fn offers(snapshot: &Snapshot, key: &ModelKey) -> bool {
+    snapshot.choices.iter().any(|choice| &choice.key == key && choice.selectable)
+}
+
+#[test]
+fn ep06_a_saved_key_frees_the_selection_and_a_removed_one_blocks_it_at_once() {
+    let (mut models, source) = paid_service(engine_with_proxy());
+    let own = key(ModelSource::Byok, "zhipuai-byok", "glm-4.5-air");
+    let gone = Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone));
+    let missing = |snapshot: &Snapshot| snapshot.missing_key.as_ref().map(|provider| provider.as_str().to_owned());
+
+    models.apply(keys(&[])).unwrap();
+    let snapshot = models.apply(Command::Select(own.clone())).unwrap();
+    assert_one_verdict(snapshot);
+    assert_eq!((snapshot.selected.as_ref(), snapshot.send_block), (Some(&own), gone));
+    assert_eq!(missing(snapshot).as_deref(), Some("zhipuai"), "the reason names whose key it is");
+    assert_eq!(snapshot.executable_target, None, "never the platform's default instead");
+
+    // The key is saved. The engine does not know the provider yet, which is another reason.
+    let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
+    assert_eq!((snapshot.selected_invalid, missing(snapshot)), (None, None));
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered)));
+    source.set(Ok(facts(2, [engine_with_proxy(), vec![own.engine_ref()]].concat())));
+    let snapshot = models.refresh().unwrap();
+    assert_eq!((snapshot.executable_target.as_ref(), snapshot.send_block), (Some(&own), None));
+    assert!(offers(snapshot, &own));
+
+    // The key is removed while an engine that was started with it still runs.
+    let snapshot = models.apply(keys(&[])).unwrap();
+    assert_one_verdict(snapshot);
+    assert_eq!((snapshot.selected.as_ref(), snapshot.send_block), (Some(&own), gone));
+    assert_eq!((missing(snapshot).as_deref(), &snapshot.executable_target), (Some("zhipuai"), &None));
+    assert!(!offers(snapshot, &own), "a model without its key is not offered");
+
+    // It is saved again: the same choice runs without being made again.
+    let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
+    assert_eq!((snapshot.executable_target.as_ref(), snapshot.send_block), (Some(&own), None));
+}
+
+#[test]
+fn ep06_a_key_is_only_missing_once_the_key_table_was_read_and_the_engine_has_no_say_in_it() {
+    let unread = EngineModelsSnapshot { generation: EngineGeneration::new(1), facts: EngineModelFacts::NotReady };
+    let (mut models, _) = service(Ok(unread));
+    models.refresh().unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    let waiting = Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
+    let own = key(ModelSource::Byok, "zhipuai-byok", "glm-4.5-air");
+    let snapshot = models.apply(Command::Select(own.clone())).unwrap();
+    assert_eq!((&snapshot.missing_key, snapshot.send_block), (&None, waiting), "nobody read the keys yet");
+
+    let snapshot = models.apply(keys(&["deepseek"])).unwrap();
+    assert_eq!(snapshot.missing_key, Some(pid("zhipuai")), "no engine is needed to know that");
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
+    let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
+    assert_eq!((&snapshot.missing_key, snapshot.send_block), (&None, waiting), "#686: waiting is no refusal");
+    assert!(offers(snapshot, &own), "#595: offered before any engine registered it");
+
+    // What is no built-in provider is not judged by its keys.
+    for other in ["openrouter-byok", "my-endpoint", PLATFORM] {
+        let snapshot = models.apply(Command::Select(key(ModelSource::Custom, other, "x"))).unwrap();
+        assert_eq!(snapshot.missing_key, None, "{other}");
+    }
+}
+
+#[test]
+fn ep06_the_automatic_default_runs_only_on_a_provider_whose_key_is_there() {
+    let registered = vec![mref("deepseek-byok", "deepseek-chat"), mref("zhipuai-byok", "glm-4.5-air")];
+    let (mut models, source) = service(Ok(facts(1, registered)));
+    models.refresh().unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    let snapshot = models.apply(keys(&["deepseek", "zhipuai"])).unwrap();
+    assert_eq!((default_id(snapshot), snapshot.send_block), (Some("deepseek-chat"), None));
+    let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
+    assert_eq!((default_id(snapshot), snapshot.send_block), (Some("glm-4.5-air"), None));
+    // Not even the user's own default runs on a key that is gone.
+    let preferred = Some(mref("deepseek-byok", "deepseek-chat"));
+    let snapshot = models.apply(Command::PreferenceChanged(preferred)).unwrap();
+    assert_eq!(default_id(snapshot), Some("glm-4.5-air"));
+    let snapshot = models.apply(keys(&[])).unwrap();
+    assert_eq!(snapshot.default, DefaultResolution::Wait, "all the engine registered needs a key that is gone");
+    assert_eq!(snapshot.preflight_recovery(), Some(ModelRecoveryAction::GuideLoginOrByokSetup));
+    // With a key there is something to use, whether or not the engine heard of it.
+    source.set(Ok(facts(2, Vec::new())));
+    models.refresh().unwrap();
+    let snapshot = models.apply(keys(&["minimax"])).unwrap();
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady)));
+}
+
+// ── a start without an engine (RT-01, AC-07) ────────────────────────────────────────────────
+
+/// An engine nobody may start: whoever reads its registration fails the test.
+struct Asleep;
+
+impl RegistrationSource for Asleep {
+    fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+        panic!("the start asked an engine")
+    }
+}
+
+/// The user's own endpoints: `my-openai` with a key and `no-key` without one.
+fn endpoints() -> CustomProvidersV1 {
+    let entry = |id: &str, has_credential| CustomProviderEntryV1 {
+        provider_id: pid(id),
+        display_name: id.to_owned(),
+        protocol: ProviderProtocol::OpenAiCompatible,
+        base_url: String::from("https://api.openai.com/v1"),
+        models: vec![CustomModelEntryV1 { id: mid("gpt-5.4"), image_input: false }],
+        enabled: true,
+        has_credential,
+    };
+    CustomProvidersV1::new(vec![entry("my-openai", true), entry("no-key", false)]).unwrap()
+}
+
+/// What an earlier run left: both catalogs as their producers write them, the endpoints and one key.
+fn stored() -> StoredModels {
+    let catalogs = StoredModels::of_catalogs(
+        Some(fixture_text(V4_PRODUCER).as_bytes()),
+        Some(fixture_text(BYOK_PRODUCER).as_bytes()),
+    );
+    assert!(catalogs.platform.is_some() && catalogs.byok.is_some());
+    let configured_byok = Some([pid("deepseek"), pid("my-openai")].into());
+    StoredModels { custom: Some(endpoints()), configured_byok, ..catalogs }
+}
+
+#[test]
+fn rt01_ac07_the_stored_models_are_offered_and_judged_while_no_engine_runs() {
+    let platform = key(ModelSource::Platform, PLATFORM, "deepseek-v4-pro");
+    let direct = key(ModelSource::Byok, "deepseek-byok", "deepseek-v4-pro");
+    let custom = key(ModelSource::Custom, "my-openai", "gpt-5.4");
+    let waiting = SendBlockReason::Preflight(PreflightBlockReason::NotReady);
+    let gone = SendBlockReason::Selected(SelectedInvalidReason::ProviderGone);
+    let needs_login = SendBlockReason::Selected(SelectedInvalidReason::NeedsLogin);
+    for (logged_in, of_the_platform) in [(true, waiting), (false, needs_login)] {
+        let mut models = ModelsService::new(Box::new(Asleep), AccountEpoch::new(1));
+        models.apply(Command::AccountFactsArrived(account(1, logged_in, logged_in, true))).unwrap();
+        let snapshot = models.apply(Command::StoredModelsArrived(stored())).unwrap();
+        assert_eq!(snapshot.engine.facts, EngineModelFacts::NotReady);
+        assert_eq!(offers(snapshot, &platform), logged_in);
+        for own in [&direct, &custom] {
+            assert!(offers(snapshot, own), "{own:?}");
+        }
+        let listed: std::collections::BTreeSet<_> =
+            snapshot.choices.iter().map(|choice| choice.key.provider_id.as_str()).collect();
+        assert_eq!(listed, [PLATFORM, "deepseek-byok", "my-openai"].into(), "what has no key is not listed");
+        let shown = snapshot.choices.iter().find(|choice| choice.key == direct).unwrap();
+        assert_eq!(shown.traits.as_ref().map(|traits| traits.reasoning), Some(true), "with its picker facts");
+
+        // Each pick is kept, and a refusal says what is wrong with it.
+        let cases = [
+            (&platform, of_the_platform, None),
+            (&key(ModelSource::Platform, PLATFORM, "taken-down"), if logged_in { gone } else { needs_login }, None),
+            (&direct, waiting, None),
+            (&key(ModelSource::Byok, "zhipuai-byok", "glm-5.3"), gone, Some("zhipuai")),
+            (&custom, waiting, None),
+            (&key(ModelSource::Custom, "no-key", "gpt-5.4"), gone, None),
+        ];
+        for (pick, block, missing) in cases {
+            let snapshot = models.apply(Command::Select(pick.clone())).unwrap();
+            assert_eq!((snapshot.selected.as_ref(), snapshot.send_block), (Some(pick), Some(block)), "{pick:?}");
+            assert_eq!(snapshot.missing_key, missing.map(pid), "{pick:?}");
+            assert_eq!(snapshot.executable_target, None);
+        }
+    }
+
+    // The engine a send started registers them: the pick made before it runs as it was made.
+    let mut models = ModelsService::new(Box::new(Asleep), AccountEpoch::new(1));
+    models.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    models.apply(Command::StoredModelsArrived(stored())).unwrap();
+    let snapshot = models.apply(Command::Select(direct.clone())).unwrap();
+    assert_eq!(snapshot.variant_choices, ["低", "中", "高", "最高"].map(var), "from the stored catalog");
+    let registered = vec![platform.engine_ref(), direct.engine_ref(), custom.engine_ref()];
+    models.apply(Command::EngineFactsArrived(facts(1, registered))).unwrap();
+    for pick in [direct, custom, platform] {
+        let snapshot = models.apply(Command::Select(pick.clone())).unwrap();
+        assert_eq!((snapshot.executable_target.as_ref(), snapshot.send_block), (Some(&pick), None));
+    }
+}
+
+#[test]
+fn ac07_damaged_stored_catalogs_stay_unknown_and_never_move_a_pick_to_the_platform() {
+    let (platform, byok) = (fixture_text(V4_PRODUCER), fixture_text(BYOK_PRODUCER));
+    let other = |text: &str, from: &str, to: &str| {
+        assert!(text.contains(from), "{from}");
+        text.replacen(from, to, 1).into_bytes()
+    };
+    let mut damaged: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (Vec::new(), Vec::new()),
+        (b"{}".to_vec(), b"[]".to_vec()),
+        (vec![0xff, 0xfe, 0x00], vec![0x80; 64]),
+        // Another generation is none of this build's (ADR-039#catalog).
+        (
+            other(platform, "\"schema_version\": 4", "\"schema_version\": 3"),
+            other(byok, "\"schema_version\": 2", "\"schema_version\": 1"),
+        ),
+        (byok.as_bytes().to_vec(), platform.as_bytes().to_vec()),
+    ];
+    let cut = |text: &str, tenth: usize| text.as_bytes()[..text.len() * tenth / 10].to_vec();
+    damaged.extend((1..10).map(|tenth| (cut(platform, tenth), cut(byok, tenth))));
+
+    let pick = key(ModelSource::Byok, "deepseek-byok", "deepseek-v4-pro");
+    for (platform, byok) in &damaged {
+        let read = StoredModels::of_catalogs(Some(platform), Some(byok));
+        assert_eq!(read, StoredModels::default());
+        let (mut models, _) = service(Ok(facts(1, engine_with_proxy())));
+        models.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+        models.apply(Command::Select(pick.clone())).unwrap();
+        let read = StoredModels { configured_byok: Some([pid("deepseek")].into()), ..read };
+        let snapshot = models.apply(Command::StoredModelsArrived(read)).unwrap();
+        assert_eq!((snapshot.selected.as_ref(), snapshot.selected_invalid), (Some(&pick), None));
+        // Not even with an engine that could run the platform's models at once.
+        let snapshot = models.refresh().unwrap();
+        assert_eq!((snapshot.selected.as_ref(), &snapshot.executable_target), (Some(&pick), &None));
+        assert_eq!(snapshot.send_block, Some(SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered)));
+    }
+
+    // One changed byte: read or not, it adds no provider this build has no address for.
+    for at in (0..byok.len()).step_by(17) {
+        let mut changed = byok.as_bytes().to_vec();
+        changed[at] ^= 0x01;
+        let mut models = ModelsService::new(Box::new(Asleep), AccountEpoch::new(1));
+        let read = StoredModels::of_catalogs(None, Some(&changed));
+        let configured_byok = read.byok.iter().flat_map(|byok| &byok.providers).map(|provider| provider.id.clone());
+        let configured_byok = Some(configured_byok.collect());
+        let read = StoredModels { configured_byok, ..read };
+        let snapshot = models.apply(Command::StoredModelsArrived(read)).unwrap();
+        for choice in &snapshot.choices {
+            let display = choice.key.provider_id.as_str().strip_suffix("-byok");
+            assert!(display.and_then(byok_adapter).is_some(), "{choice:?} after a change at {at}");
+        }
+    }
+}
+
+#[test]
+fn what_this_run_learned_is_not_replaced_by_what_an_earlier_one_stored() {
+    let mut models = ModelsService::new(Box::new(Asleep), AccountEpoch::new(1));
+    let mut fetched = decode_model_catalog_v4(fixture_text(V4_PRODUCER)).unwrap();
+    fetched.models.truncate(1);
+    let only = fetched.models[0].id.clone();
+    models.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    models.apply(Command::PlatformCatalogArrived(fetched)).unwrap();
+    models.apply(keys(&["moonshot"])).unwrap();
+    let own = CustomProvidersV1::new(Vec::new()).unwrap();
+    models.apply(Command::CustomProvidersChanged(own.clone())).unwrap();
+    let snapshot = models.apply(Command::StoredModelsArrived(stored())).unwrap();
+    let of = |provider: &str| {
+        let choices = snapshot.choices.iter().filter(|choice| choice.key.provider_id.as_str() == provider);
+        choices.map(|choice| choice.key.model_id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(of(PLATFORM), [only]);
+    assert_eq!(snapshot.custom_providers, Some(own));
+    assert_eq!((of("deepseek-byok"), of("moonshot-byok")), (vec![], vec![mid("kimi-k3.1-pro")]));
+
+    // What is not stored takes nothing away either.
+    let before = models.snapshot().clone();
+    assert_eq!(models.apply(Command::StoredModelsArrived(StoredModels::default())).unwrap(), &before);
+}
+
+/// The cases of `model-default-core.test.ts` that decide what a user sees, over the inputs the product
+/// has: the key table instead of prepared provider lists. `resolve` replays every case one by one.
+#[test]
+fn ac19_the_default_model_rules_hold_over_the_key_table() {
+    let (own, engine_ref) =
+        (key(ModelSource::Byok, "zhipuai-byok", "glm-4.5-air"), mref("zhipuai-byok", "glm-4.5-air"));
+    let everything = [engine_with_proxy(), vec![engine_ref.clone()]].concat();
+    let start = |registered: Vec<EngineModelRef>, facts_of_account| {
+        let (mut models, _) = service(Ok(facts(1, registered)));
+        models.refresh().unwrap();
+        models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+        models.apply(keys(&["zhipuai"])).unwrap();
+        models.apply(Command::AccountFactsArrived(facts_of_account)).unwrap();
+        models
+    };
+    let (paid, pending, signed_out) =
+        (account(1, true, true, true), account(1, true, false, false), account(1, false, false, true));
+
+    // "设的是平台模型而账户现值还没回来 → 先等": a paid preference waits for the account.
+    let mut models = start(everything.clone(), pending);
+    let preferred = Command::PreferenceChanged(Some(mref(PLATFORM, "claude-fable-5")));
+    assert_eq!(models.apply(preferred.clone()).unwrap().default, DefaultResolution::Wait);
+    // "设了平台模型且能用 → 用它", "没设 → 与原来一样落到目录声明的平台默认".
+    models.apply(Command::AccountFactsArrived(paid.clone())).unwrap();
+    assert_eq!(default_id(models.snapshot()), Some("claude-fable-5"));
+    let snapshot = models.apply(Command::PreferenceChanged(None)).unwrap();
+    assert_eq!(default_id(snapshot), Some("deepseek-v4-flash"), "what the platform declares");
+    // "设了自带密钥的模型且引擎已注册 → 用它".
+    let snapshot = models.apply(Command::PreferenceChanged(Some(engine_ref))).unwrap();
+    assert_eq!(snapshot.executable_target.as_ref(), Some(&own));
+    // "未登录 → 绝不默认平台模型;有已配 KEY 的 BYOK → 降级第③级".
+    let mut models = start(everything, signed_out);
+    let snapshot = models.apply(preferred).unwrap();
+    assert_eq!((snapshot.executable_target.as_ref(), snapshot.send_block), (Some(&own), None));
+
+    // "#595:本地目录 BYOK(KEY 已配置)+ 引擎表非空且查无此 provider → 仍 ok", and it is said to be unregistered.
+    let mut models = start(engine_with_proxy(), paid);
+    let snapshot = models.apply(Command::Select(own.clone())).unwrap();
+    assert_eq!((snapshot.selected_invalid, snapshot.executable_target.as_ref()), (None, None));
+    assert_eq!(snapshot.preflight, Some(PreflightBlockReason::ByokNotRegistered));
+    assert!(offers(snapshot, &own));
+    // "BYOK 模型 + 引擎表已加载且查无此 provider → provider-gone": the pick stays, with its reason.
+    let unknown = key(ModelSource::Custom, "removed-endpoint", "x");
+    let snapshot = models.apply(Command::Select(unknown.clone())).unwrap();
+    assert_eq!((snapshot.selected.as_ref(), &snapshot.executable_target), (Some(&unknown), &None));
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
 }

@@ -12,14 +12,15 @@ use codepuppy_cloud::{
     ArchiveResponseClass, ArchiveTurnOutcome, ArtifactRef, ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer,
     CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort,
     DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, JobStatus,
-    ModerationRefresh, ModerationVerdict, ReconcileFinding, VideoAnswer, VideoTranscript,
+    ModerationRefresh, ModerationVerdict, ReconcileFinding, UploadIntent, VideoAction, VideoAnswer, VideoFailure,
+    VideoStanding, VideoState, VideoTranscript,
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, RiskClassification};
 use codepuppy_contracts::ports::MonotonicInstant;
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::{
-    CloudAccessReply, CloudAccessState, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext,
-    CloudToolFailure, JsonDocument,
+    CloudAccessReply, CloudAccessState, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool,
+    CloudFailureNext, CloudToolFailure, JsonDocument,
 };
 
 use codepuppy_platform::network::cloud::attachment::{attachment_bytes, attachment_path};
@@ -303,6 +304,10 @@ impl CloudTransportPort for AccountLine {
     }
 
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
+        if epoch != self.epoch {
+            // This account knows nothing about it, which would read as if it never arrived.
+            return ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport };
+        }
         self.transport.reconcile_by_request_id(epoch, request)
     }
 }
@@ -342,9 +347,13 @@ impl CloudDesk {
         work(&self.jobs, &planner, &ctx)
     }
 
-    /// Sends `call`. The answer to a status call also updates the run it is about.
+    /// Sends `call`. What the cloud says about a job also updates the run it is about, and a job that is
+    /// to be stopped is asked about where the cloud did not say what became of that.
     fn send(&self, call: &CloudToolCall) -> Result<DispatchOutcome, CloudError> {
         self.run(|jobs, planner, ctx| {
+            if let (FirstPartyCloudTool::Cancel, Some(job)) = (call.tool, &call.job) {
+                return jobs.stop(job, planner, ctx);
+            }
             let outcome = jobs.dispatch(call, planner, ctx)?;
             if let (FirstPartyCloudTool::Status, DispatchOutcome::Answered { body, .. }) = (call.tool, &outcome) {
                 // The caller gets the answer as it is; a run it cannot update is left as it was.
@@ -394,13 +403,9 @@ impl CloudDesk {
         }
     }
 
-    /// Stops `job` and takes in what the cloud says about it.
-    fn cancel(&self, job: CloudJobId) {
-        let call = CloudToolCall { job: Some(job), ..CloudToolCall::new(FirstPartyCloudTool::Cancel, Vec::new()) };
-        if let Ok(DispatchOutcome::Answered { body, .. }) = self.send(&call) {
-            // A job that has not ended yet stays among the runs, which are followed on their own.
-            self.run(|jobs, _, ctx| jobs.record_status(&body, ctx)).ok();
-        }
+    /// Stops `job`. One that has not ended yet stays among the runs, which are followed on their own.
+    fn cancel(&self, job: &CloudJobId) {
+        self.run(|jobs, planner, ctx| jobs.stop(job, planner, ctx)).ok();
     }
 
     /// Uploads the turns that wait in `cloud` for the archive, oldest first, until one is not taken:
@@ -466,7 +471,7 @@ impl CloudDesk {
     }
 
     /// Looks up every run whose outcome is unknown, as far as the cloud answers that, and asks about
-    /// every job that may still run. Nothing is sent again.
+    /// every job that may still run. No request is sent again; a job nobody waits for is stopped.
     fn follow_runs(&self) -> (Result<(), CloudError>, Vec<JobStatus>) {
         let looked_up = self.run(|jobs, _, ctx| {
             let mut looked_up = Ok(());
@@ -478,6 +483,10 @@ impl CloudDesk {
         let running = self.jobs.pollable(self.line.epoch);
         let running: Vec<CloudJobId> = running.iter().filter_map(codepuppy_cloud::PendingRun::job).cloned().collect();
         let (followed, heard) = self.follow_jobs(&running);
+        for job in self.jobs.unwanted(self.line.epoch) {
+            // The cloud did not hear that nobody waits for it any more.
+            self.cancel(&job);
+        }
         (looked_up.and(followed), heard)
     }
 }
@@ -714,6 +723,111 @@ impl CloudHost {
         };
         EngineCloudCall { reply, news, credentials_moved: desk.credentials_moved() }
     }
+
+    /// Answers one step of a video question: the tool call `call` of an engine of the account `epoch`
+    /// starts it, asks how far it is, or gives it up. A clip is named below `media`, the folder the
+    /// media service of the app keeps its cuts in.
+    ///
+    /// Whatever this sends and records happens on the calling thread, so the fence an answer writes
+    /// the cloud state behind ([`super::sidecar_answers::FencedCloudState`]) holds for all of it: after
+    /// a data clear nothing is written, and nothing that cannot be put on record is sent. Starting
+    /// waits for the upload; every other step waits for a short answer at most. A question that was
+    /// started is found again by its request id, whatever became of the one who waited.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the engine's side of the wire has no such question yet"))]
+    pub fn video_understand(
+        &self,
+        epoch: AccountEpoch,
+        media: &std::path::Path,
+        call: &CloudCallContext,
+        action: VideoAction,
+    ) -> EngineVideoAnswer {
+        let mut desk = match self.desk(epoch) {
+            Ok(desk) if self.access(epoch).state != CloudAccessState::LoggedOut => desk,
+            Ok(_) => return EngineVideoAnswer::refused(VideoFailure::Unauthorized),
+            Err(HostError::Cloud(error)) => return EngineVideoAnswer::refused(error.into()),
+            Err(_) => return EngineVideoAnswer::refused(VideoFailure::Unavailable),
+        };
+        let reply = self.work_on_video(&mut desk, media, asking(call), action);
+        EngineVideoAnswer { reply, credentials_moved: desk.credentials_moved() }
+    }
+
+    fn work_on_video(
+        &self,
+        desk: &mut CloudDesk,
+        media: &std::path::Path,
+        caller: Sha256Digest,
+        action: VideoAction,
+    ) -> Result<VideoStanding, VideoFailure> {
+        let gives_up = matches!(action, VideoAction::Cancel(_));
+        let standing = match action {
+            VideoAction::Start { question, model, clip, range } => {
+                if question.is_empty() {
+                    return Err(VideoFailure::InvalidRequest("question must not be empty"));
+                }
+                let file = UploadIntent { digest: clip.digest, byte_size: clip.byte_size };
+                let clip: Arc<[u8]> = cut_clip(media, &clip.path, file)?.into();
+                let call = CloudToolCall::video_question(&question, model.as_deref())
+                    .with_cut(&clip, range)
+                    .map_err(|refusal| VideoFailure::InvalidRequest(refusal.message))?;
+                // As in `ask_about`: the user, or a rule of theirs, let this call ask about the video,
+                // and that covers what was cut out of it, for this call.
+                desk.consents.grant(desk.line.epoch, file.digest);
+                let _uploads = Arc::clone(&self.uploads).hold([Arc::clone(&clip)]);
+                desk.run(|jobs, planner, ctx| jobs.start_video(caller, &call, &clip, planner, ctx))?
+            }
+            VideoAction::Query(request) => {
+                desk.run(|jobs, planner, ctx| jobs.follow_video(caller, &request, planner, ctx))?
+            }
+            VideoAction::Cancel(request) => {
+                desk.run(|jobs, planner, ctx| jobs.cancel_video(caller, &request, planner, ctx))?
+            }
+        };
+        match standing.state {
+            // Nobody would find out.
+            VideoState::Unconfirmed if !desk.line.looks_up_requests() => Err(VideoFailure::OutcomeUnknown),
+            VideoState::NotReceived => Err(VideoFailure::Unavailable),
+            VideoState::Failed { code } if code == VideoFailure::Cancelled.code() => Err(VideoFailure::Cancelled),
+            VideoState::Failed { code } => Err(VideoFailure::Cloud(code)),
+            VideoState::Cancelled if !gives_up => Err(VideoFailure::Cancelled),
+            _ => Ok(standing),
+        }
+    }
+}
+
+/// What came of one step of a video question ([`CloudHost::video_understand`]).
+#[cfg_attr(not(test), expect(dead_code, reason = "the engine's side of the wire has no such question yet"))]
+pub(super) struct EngineVideoAnswer {
+    pub(super) reply: Result<VideoStanding, VideoFailure>,
+    /// As in [`EngineCloudCall`].
+    pub(super) credentials_moved: bool,
+}
+
+impl EngineVideoAnswer {
+    const fn refused(failure: VideoFailure) -> Self {
+        Self { reply: Err(failure), credentials_moved: false }
+    }
+}
+
+/// Which tool call asks: the same one of the same message, in the same session and project.
+fn asking(call: &CloudCallContext) -> Sha256Digest {
+    let CloudCallContext { directory, session_id, agent, call_id, message_id } = call;
+    let named = serde_json::json!([directory, session_id, agent, call_id, message_id]);
+    Sha256Digest::hash_bytes(named.to_string().as_bytes())
+}
+
+/// The clip `path` below `media`, if it still is the `file` that was cut.
+fn cut_clip(media: &std::path::Path, path: &str, file: UploadIntent) -> Result<Vec<u8>, VideoFailure> {
+    let clip = match project_clip(media, path, MAX_CLIP_BYTES) {
+        Ok(Some(clip)) => clip,
+        Ok(None) => return Err(VideoFailure::ClipTooLarge),
+        Err(ContainmentError::Outside) => return Err(VideoFailure::ClipOutside),
+        Err(ContainmentError::Missing | ContainmentError::NotAFile) => return Err(VideoFailure::ClipChanged),
+        Err(ContainmentError::Io(kind)) => {
+            return Err(VideoFailure::Failed(format!("the clip cannot be read: {kind}")));
+        }
+    };
+    file.verify(&clip)?;
+    Ok(clip)
 }
 
 /// Where a generated image goes in the project of the session that asked for it.
@@ -772,11 +886,11 @@ impl HostCore {
         self.cloud.read().map_or(0, |service| service.runs().iter().filter(|run| run.is_frozen()).count())
     }
 
-    /// Freezes the runs of every account but the one of `epoch`, and saves that on the cloud lane:
-    /// an account change waits for no disk. Sends nothing.
+    /// Freezes the runs of every account but the one of `epoch`, drops the questions they were
+    /// answered, and saves that on the cloud lane: an account change waits for no disk. Sends nothing.
     pub(super) fn fence_cloud(&mut self, epoch: AccountEpoch) {
         let Some(service) = self.cloud.read() else { return };
-        if service.account_changed(epoch) == 0 {
+        if !service.account_changed(epoch).changed {
             return;
         }
         let cloud = Arc::clone(&self.cloud);
@@ -1133,7 +1247,7 @@ impl HostCore {
     fn cancel_transcript_job(&mut self, job: CloudJobId) {
         // Without a connection the job ends on its own, and its run is followed until then.
         let Ok(desk) = self.cloud_desk() else { return };
-        self.submit_cloud(None, desk, move |desk| desk.cancel(job), |_, ()| None).ok();
+        self.submit_cloud(None, desk, move |desk| desk.cancel(&job), |_, ()| None).ok();
     }
 
     /// The question whether a video in the draft of `window` may be uploaded for its transcript, and
@@ -1552,6 +1666,12 @@ fn sidecar_reply(
         Err(HostError::Cloud(CloudError::Envelope(refusal))) => {
             failed(refusal.code(), refusal.to_string(), CloudFailureNext::None)
         }
+        Err(HostError::Cloud(error @ CloudError::ProjectConsentMissing)) => {
+            failed("project-consent-required", error.to_string(), CloudFailureNext::None)
+        }
+        Err(HostError::Cloud(error @ CloudError::UploadConsentMissing)) => {
+            failed("upload-consent-required", error.to_string(), CloudFailureNext::None)
+        }
         Err(HostError::Cloud(error @ (CloudError::Payload(_) | CloudError::InvalidCall))) => {
             failed("invalid-input", error.to_string(), CloudFailureNext::None)
         }
@@ -1566,6 +1686,7 @@ fn sidecar_reply(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use codepuppy_account::{
         AccessToken, AccountIdentity, CredentialRecord, CredentialSlot, DiscoveredEndpoints, EndpointSet, EndpointUrl,
@@ -2144,6 +2265,86 @@ mod tests {
     }
 
     #[test]
+    fn a_job_the_model_stops_leaves_the_runs_and_a_lost_answer_to_that_is_read_back() {
+        const STOP: &str = "POST /v1/cloud/jobs/job_1/cancel";
+        const STATUS: &str = "GET /v1/cloud/jobs/job_1";
+        let job = |status: &str| {
+            let job = serde_json::json!({ "schema_version": 1, "job_id": "job_1", "status": status, "accepted": true });
+            job.to_string().into_bytes()
+        };
+        // The cloud stops it, does not answer, or had finished it before.
+        for (stopped, read, left, asked) in [
+            ((200, job("cancelled")), "cancelled", 0, vec![STOP]),
+            ((200, job("cancelling")), "cancelling", 1, vec![STOP]),
+            ((500, Vec::new()), "cancelled", 0, vec![STOP, STATUS]),
+            ((500, Vec::new()), "running", 1, vec![STOP, STATUS]),
+            ((409, Vec::new()), "completed", 0, vec![STOP, STATUS]),
+        ] {
+            let (answer, read_back) = (stopped.clone(), job(read));
+            let cloud = Cloud::start(move |line| match line {
+                DISPATCH => (202, br#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#.to_vec()),
+                STOP => answer.clone(),
+                _ => (200, read_back.clone()),
+            });
+            let (host, project) = (connected(&cloud), Folder::new("stops"));
+            called(&host, &project.0, CloudCallTool::CloudDispatch, r#"{"kind":"code-review"}"#);
+            let reply = called(&host, &project.0, CloudCallTool::CloudCancel, r#"{"job_id":"job_1"}"#);
+            let CloudCallReply::Succeeded { output, .. } = reply else { panic!("{read}: {reply:?}") };
+            assert!(output.to_json_text().contains(read), "{read}: {output:?}");
+            assert_eq!(host.0.read().unwrap().runs().len(), left, "{read}");
+            let lines: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).skip(1).collect();
+            assert_eq!(lines, asked, "{read}: the cancel is sent once");
+        }
+    }
+
+    #[test]
+    fn a_request_of_an_earlier_account_is_not_looked_up_for_this_one() {
+        struct Finds(Mutex<usize>);
+        impl CloudTransportPort for Finds {
+            fn send(&self, _: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+                Ok(CloudAnswer::Body(Vec::new()))
+            }
+
+            fn reconcile_by_request_id(&self, _: AccountEpoch, _: &RequestId) -> ReconcileFinding {
+                *self.0.lock().unwrap() += 1;
+                ReconcileFinding::NotReceived
+            }
+        }
+        let (finds, epoch) = (Arc::new(Finds(Mutex::default())), AccountEpoch::new(2));
+        let line = AccountLine { transport: finds.clone(), account: None, epoch };
+        let request = RequestId::new("req_1").unwrap();
+        let found = line.reconcile_by_request_id(AccountEpoch::new(1), &request);
+        assert!(matches!(found, ReconcileFinding::Unreachable { .. }), "{found:?}: it could be sent again");
+        assert_eq!(*finds.0.lock().unwrap(), 0);
+        assert_eq!(line.reconcile_by_request_id(epoch, &request), ReconcileFinding::NotReceived);
+    }
+
+    #[test]
+    fn a_task_that_may_not_leave_says_why_and_what_would_help() {
+        let cloud = Cloud::start(|_| (404, Vec::new()));
+        let (host, project) = (connected(&cloud), Folder::new("refused"));
+        let secret = format!("sk-{}", "a".repeat(24));
+        let whole = serde_json::json!({ "kind": "code-review", "input": { "diff": "x".repeat(1024 * 1024) } });
+        let leaks = serde_json::json!({ "kind": "code-review", "input": { "diff": secret } });
+        for (task, code, says) in
+            [(whole, "envelope-too-large", "send the changes"), (leaks, "secrets-detected", "input.diff")]
+        {
+            let refused = failure(called(&host, &project.0, CloudCallTool::CloudDispatch, &task.to_string()));
+            assert_eq!(refused.code, code);
+            assert!(refused.message.contains(says) && !refused.message.contains(&secret), "{}", refused.message);
+        }
+        for (missing, code) in [
+            (CloudError::ProjectConsentMissing, "project-consent-required"),
+            (CloudError::UploadConsentMissing, "upload-consent-required"),
+        ] {
+            let says = missing.to_string();
+            let refused = failure(sidecar_reply(FirstPartyCloudTool::Dispatch, Err(HostError::Cloud(missing)), false));
+            assert_eq!((refused.code.as_str(), refused.message), (code, says));
+        }
+        assert_eq!(cloud.asked(), Vec::new());
+    }
+
+    #[test]
     fn an_account_change_freezes_the_runs_at_once_and_saves_them_off_the_host_thread() {
         let cloud = Cloud::start(|_| (202, br#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#.to_vec()));
         let files = Arc::new(Files::default());
@@ -2162,6 +2363,34 @@ mod tests {
         let [(file, bytes, writer)] = &written[before..] else { panic!("saved {} times", written.len() - before) };
         assert_eq!(*file, CloudStateFile::PendingRuns);
         assert!(String::from_utf8_lossy(bytes).contains("\"frozen\""));
+        assert_ne!(*writer, std::thread::current().id(), "no frame waits for the disk");
+    }
+
+    #[test]
+    fn an_account_change_takes_answered_questions_off_the_disk_although_nothing_runs() {
+        let cloud = Cloud::start(|line| match line {
+            DISPATCH => (202, clip_job("queued", &serde_json::Value::Null)),
+            CLIP_JOB => (200, clip_job("completed", &part_answer())),
+            _ => (404, Vec::new()),
+        });
+        let (files, media) = (Arc::new(Files::default()), Folder::new("signs-out"));
+        write(&media.0.join("a.mp4"), CLIP);
+        let connected = connected_with(&cloud, Arc::clone(&files), clock());
+        let epoch = connected.1;
+        let id = step(&connected, &media, "call_1", start_of("a.mp4")).unwrap().request_id;
+        let answered = step(&connected, &media, "call_1", VideoAction::Query(id)).unwrap();
+        assert!(matches!(answered.state, VideoState::Answered { .. }), "{answered:?}");
+        let (host, _) = application("signs-out", connected);
+        let before = files.0.lock().unwrap().len();
+
+        // Once per account: the same one again changes nothing.
+        host.core.borrow_mut().fence_cloud(epoch.next());
+        host.core.borrow_mut().fence_cloud(epoch.next());
+        host.flush_background();
+        let written = files.0.lock().unwrap();
+        let [(file, bytes, writer)] = &written[before..] else { panic!("saved {} times", written.len() - before) };
+        assert_eq!((*file, host.core.borrow().cloud_frozen()), (CloudStateFile::PendingRuns, 0));
+        assert!(!String::from_utf8_lossy(bytes).contains("job_clip"));
         assert_ne!(*writer, std::thread::current().id(), "no frame waits for the disk");
     }
 
@@ -2250,6 +2479,177 @@ mod tests {
             assert_eq!(failure(called.reply).code, code, "{path}");
         }
         assert_eq!(cloud.asked(), Vec::new());
+    }
+
+    // ── a video question of a tool call, step by step ───────────────────────────────────────
+
+    /// The place of [`CLIP`] in the video it was cut from.
+    const PART: (u64, u64) = (60_000, 60_040);
+
+    fn part_answer() -> serde_json::Value {
+        let mut answer = clip_answer();
+        answer["source_range"] = serde_json::json!({ "start_ms": PART.0, "end_ms": PART.1 });
+        answer
+    }
+
+    /// Starts the question about the file `path` of a media folder, as the cut of [`PART`].
+    fn start_of(path: &str) -> VideoAction {
+        VideoAction::Start {
+            question: String::from("what is said?"),
+            model: None,
+            clip: codepuppy_cloud::CutClip {
+                path: path.to_owned(),
+                digest: Sha256Digest::hash_bytes(CLIP),
+                byte_size: CLIP.len() as u64,
+            },
+            range: codepuppy_cloud::SourceRange::new(PART.0, PART.1).unwrap(),
+        }
+    }
+
+    fn tool_call(id: &str) -> CloudCallContext {
+        let (directory, session_id) = (String::from("/project"), String::from("ses_1"));
+        CloudCallContext {
+            directory,
+            session_id,
+            agent: String::from("build"),
+            call_id: id.to_owned(),
+            message_id: String::from("msg_1"),
+        }
+    }
+
+    /// One step of the tool call `id`.
+    fn step(
+        (host, epoch): &(CloudHost, AccountEpoch),
+        media: &Folder,
+        id: &str,
+        action: VideoAction,
+    ) -> Result<VideoStanding, VideoFailure> {
+        host.video_understand(*epoch, &media.0, &tool_call(id), action).reply
+    }
+
+    #[test]
+    fn a_tool_call_asks_about_a_cut_clip_and_finds_its_answer_after_a_restart() {
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&done);
+        let cloud = Cloud::start(move |line| match line {
+            DISPATCH => (202, clip_job("queued", &serde_json::Value::Null)),
+            CLIP_JOB if finished.load(Ordering::SeqCst) => (200, clip_job("completed", &part_answer())),
+            CLIP_JOB => (200, clip_job("running", &serde_json::Value::Null)),
+            _ => (404, Vec::new()),
+        });
+        let (files, media) = (Arc::new(Files::default()), Folder::new("cut"));
+        write(&media.0.join("cuts/a.mp4"), CLIP);
+        let host = connected_with(&cloud, Arc::clone(&files), clock());
+        let VideoStanding { request_id, state } = step(&host, &media, "call_1", start_of("cuts/a.mp4")).unwrap();
+        assert!(matches!(&state, VideoState::Running { job, .. } if job.as_str() == "job_clip"), "{state:?}");
+        let sent = cloud.bodies(DISPATCH).remove(0);
+        assert!(sent.contains(r#""source_range":{"end_ms":60040,"start_ms":60000}"#), "{sent}");
+        assert!(sent.contains(&*String::from_utf8_lossy(CLIP)));
+        assert_eq!(host.0.held().consents, codepuppy_cloud::UploadConsentLedger::default(), "for this call only");
+
+        // The application starts again and the job goes on meanwhile.
+        done.store(true, Ordering::SeqCst);
+        let host = connected_with(&cloud, Arc::clone(&files), clock());
+        let query = || VideoAction::Query(request_id.clone());
+        assert_eq!(step(&host, &media, "call_2", query()), Err(VideoFailure::Unauthorized), "another call's");
+        let answered = step(&host, &media, "call_1", query()).unwrap();
+        let VideoState::Answered { transcript, range, cached, .. } = &answered.state else { panic!("{answered:?}") };
+        assert_eq!((transcript.text.as_str(), *cached), (part_answer()["response"]["text"].as_str().unwrap(), false));
+        assert_eq!((range.start_ms(), range.end_ms()), PART);
+        // Another call that asks the same about the same cut pays nothing.
+        let again = step(&host, &media, "call_2", start_of("cuts/a.mp4")).unwrap();
+        assert!(matches!(again.state, VideoState::Answered { cached: true, .. }), "{again:?}");
+        assert_eq!(cloud.bodies(DISPATCH).len(), 1);
+        // Another account hears nothing of it.
+        let other = host.0.video_understand(host.1.next(), &media.0, &tool_call("call_1"), query());
+        assert_eq!((other.reply, other.credentials_moved), (Err(VideoFailure::Unauthorized), false));
+
+        // A clear of the data root holds what an answer writes on its own thread.
+        let here = std::thread::current().id();
+        assert!(files.0.lock().unwrap().iter().all(|(_, _, writer)| *writer == here));
+    }
+
+    #[test]
+    fn a_tool_call_that_gives_up_stops_its_job_and_one_the_cloud_did_not_hear_of_is_stopped_later() {
+        let reached = Arc::new(AtomicBool::new(false));
+        let hears = Arc::clone(&reached);
+        let cloud = Cloud::start(move |line| match line {
+            DISPATCH => (202, clip_job("queued", &serde_json::Value::Null)),
+            CANCEL_CLIP if hears.load(Ordering::SeqCst) => (200, clip_job("cancelled", &serde_json::Value::Null)),
+            CLIP_JOB if hears.load(Ordering::SeqCst) => (200, clip_job("running", &serde_json::Value::Null)),
+            _ => (500, Vec::new()),
+        });
+        let (files, media) = (Arc::new(Files::default()), Folder::new("gives-up"));
+        write(&media.0.join("a.mp4"), CLIP);
+        let host = connected_with(&cloud, Arc::clone(&files), clock());
+        let started = step(&host, &media, "call_1", start_of("a.mp4")).unwrap();
+        let cancelled = step(&host, &media, "call_1", VideoAction::Cancel(started.request_id.clone())).unwrap();
+        assert_eq!(cancelled.state, VideoState::Cancelled);
+        let query = VideoAction::Query(started.request_id);
+        assert_eq!(step(&host, &media, "call_1", query), Err(VideoFailure::Cancelled));
+        assert_eq!(host.0.read().unwrap().runs().len(), 1, "it still runs, as far as anybody knows");
+
+        reached.store(true, Ordering::SeqCst);
+        let host = connected_with(&cloud, files, clock());
+        host.0.desk(host.1).unwrap().follow_runs().0.unwrap();
+        assert_eq!(host.0.read().unwrap().runs(), Vec::new());
+        assert_eq!((cloud.bodies(CANCEL_CLIP).len(), cloud.bodies(DISPATCH).len()), (2, 1));
+    }
+
+    #[test]
+    fn a_video_question_that_gets_no_answer_says_why_in_a_code() {
+        let media = Folder::new("codes");
+        write(&media.0.join("a.mp4"), CLIP);
+        write(&media.0.join("other.mp4"), PNG);
+        let asked = |answer: (u16, Vec<u8>), path: &str| {
+            let cloud = Cloud::start(move |_| answer.clone());
+            let host = connected(&cloud);
+            let failure = step(&host, &media, "call_1", start_of(path)).unwrap_err();
+            (failure.code().to_owned(), cloud.asked().len())
+        };
+        let away = std::env::current_exe().unwrap();
+        let refusal = |code: &str| serde_json::json!({ "error": { "code": code } }).to_string().into_bytes();
+        for (answer, path, code, sent) in [
+            ((202, Vec::new()), away.to_str().unwrap(), "upload-path-invalid", 0),
+            ((202, Vec::new()), "gone.mp4", "snapshot-changed", 0),
+            ((202, Vec::new()), "other.mp4", "snapshot-changed", 0),
+            ((402, Vec::new()), "a.mp4", "payment-required", 1),
+            ((413, refusal("video_input_exceeds_upstream")), "a.mp4", "video_input_exceeds_upstream", 1),
+            ((500, Vec::new()), "a.mp4", "outcome-unknown", 1),
+        ] {
+            assert_eq!(asked(answer, path), (code.to_owned(), sent), "{path}");
+        }
+
+        // One that may have been charged is not sent again, whoever asks and however often.
+        let cloud = Cloud::start(|_| (500, Vec::new()));
+        let mut host = connected(&cloud);
+        for call in ["call_1", "call_1", "call_2"] {
+            assert_eq!(step(&host, &media, call, start_of("a.mp4")), Err(VideoFailure::OutcomeUnknown));
+        }
+        assert_eq!(cloud.asked().len(), 1);
+        host.0.transport = None;
+        assert_eq!(step(&host, &media, "call_1", start_of("a.mp4")), Err(VideoFailure::Unavailable));
+    }
+
+    #[test]
+    fn a_video_question_an_answer_may_not_record_any_more_is_not_sent() {
+        /// The state files of a data root that was emptied after the answer was admitted.
+        struct Emptied;
+        impl codepuppy_cloud::CloudStoragePorts for Emptied {
+            fn read(&self, _: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
+                Ok(RawReadOutcome::Missing)
+            }
+
+            fn write(&self, _: CloudStateFile, _: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+                Err(MutationFailure::definite(StorageFailure::Interrupted))
+            }
+        }
+        let cloud = Cloud::start(|_| (202, clip_job("queued", &serde_json::Value::Null)));
+        let (mut host, media) = (connected(&cloud), Folder::new("emptied"));
+        write(&media.0.join("a.mp4"), CLIP);
+        host.0.storage = Arc::new(Emptied);
+        assert_eq!(step(&host, &media, "call_1", start_of("a.mp4")), Err(VideoFailure::Unavailable));
+        assert_eq!((cloud.asked(), host.0.read().unwrap().runs()), (Vec::new(), Vec::new()));
     }
 
     // ── the transcript of an attached video ─────────────────────────────────────────────────

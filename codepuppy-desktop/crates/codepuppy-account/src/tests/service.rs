@@ -597,6 +597,170 @@ fn key_and_secret_edits_commit_only_after_they_are_stored() {
 }
 
 #[test]
+fn ep06_a_saved_or_removed_provider_key_is_in_force_at_once_and_only_its_provider_is_named() {
+    let h = harness();
+    let (process, manual) = (ProcessEndpointOverrides::default(), EndpointOverridesV1::default());
+    let provider = |id: &str| ProviderId::new(id).unwrap();
+    let save = |id: &str, key: &str| Command::SetByokKey { provider: provider(id), api_key: secret(key) };
+    let given = || -> Vec<(String, String)> {
+        let access = h.service.model_access(h.service.current_epoch(), &process, &manual).unwrap();
+        let named = access.provider_keys.iter();
+        named.map(|(id, key)| (id.as_str().to_owned(), key.expose_secret().clone())).collect()
+    };
+    let pair = |id: &str, key: &str| (id.to_owned(), key.to_owned());
+    let start = h.service.byok_status();
+    assert!(start.configured.is_empty());
+
+    h.service.apply(save("zhipuai", "sk-raw-1")).unwrap();
+    h.service.apply(save("deepseek", "sk-raw-2")).unwrap();
+    let saved = h.service.byok_status();
+    assert!(saved.revision > start.revision);
+    assert_eq!(saved.configured.iter().map(ProviderId::as_str).collect::<Vec<_>>(), ["deepseek", "zhipuai"]);
+    assert!(!format!("{saved:?}").contains("sk-raw"), "a status names providers, never a key");
+
+    // Another key for the same provider: the list is the same, what models are called with is not.
+    h.service.apply(save("deepseek", "sk-raw-3")).unwrap();
+    let replaced = h.service.byok_status();
+    assert_eq!(replaced.configured, saved.configured);
+    assert!(replaced.revision > saved.revision);
+    assert_eq!(given(), [pair("deepseek", "sk-raw-3"), pair("zhipuai", "sk-raw-1")]);
+
+    h.service.apply(Command::RemoveByokKey { provider: provider("deepseek") }).unwrap();
+    let removed = h.service.byok_status();
+    assert!(removed.revision > replaced.revision);
+    assert_eq!((removed.configured.len(), given()), (1, vec![pair("zhipuai", "sk-raw-1")]));
+
+    // A key that could not be stored is not in force, and nothing changed.
+    h.store.fail_with(Some(MutationFailure::definite(StorageFailure::Other)));
+    h.service.apply(save("minimax", "sk-raw-4")).unwrap_err();
+    h.service.apply(Command::RemoveByokKey { provider: provider("zhipuai") }).unwrap_err();
+    assert_eq!(h.service.byok_status(), removed);
+}
+
+#[test]
+fn the_credential_revision_moves_with_everything_models_are_called_with_and_nothing_else() {
+    let h = harness();
+    let revision = || h.service.byok_status().revision;
+    let mut last = revision();
+    let mut moved = |what: &str, expected: bool| {
+        let now = revision();
+        assert_eq!(now > last, expected, "{what}");
+        last = now;
+    };
+    let epoch = h.sign_in("a", None);
+    moved("a sign-in", true);
+    let observed = h.service.snapshot().credential_generation;
+    let ticket = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, observed).unwrap());
+    moved("a renewal that is asked for", false);
+    h.service.settle_renewal(ticket, epoch, renewed("a2")).unwrap();
+    moved("a renewal", true);
+    let name = EnvSecretName::parse("EXA_API_KEY").unwrap();
+    h.service.apply(Command::SetEnvSecret { name, value: secret("exa-raw") }).unwrap();
+    moved("a secret no model is called with", false);
+    h.service.sign_out();
+    moved("a sign-out", true);
+
+    // What a cold start reads back is a change too; reading nothing is none.
+    h.service.restore_signed_in(RestoredAccount::default());
+    moved("a start that finds nothing", false);
+    let mut byok = ByokKeyTable::default();
+    byok.set(ProviderId::new("deepseek").unwrap(), secret("sk-raw")).unwrap();
+    h.service.restore_signed_in(RestoredAccount { byok, ..RestoredAccount::default() });
+    moved("keys that are read back", true);
+    h.service.forget_all_credentials();
+    moved("a credentials clear", true);
+    assert!(h.service.byok_status().configured.is_empty());
+}
+
+/// The start reads the stored keys on another thread, so what it read can be older than an edit.
+#[test]
+fn ep06_a_restore_that_comes_after_an_edit_brings_back_no_key_the_edit_or_a_clear_took() {
+    let provider = ProviderId::new("deepseek").unwrap();
+    let read_earlier = || {
+        let mut byok = ByokKeyTable::default();
+        byok.set(provider.clone(), secret("sk-raw-old")).unwrap();
+        RestoredAccount { byok, ..RestoredAccount::default() }
+    };
+    let remove = || Command::RemoveByokKey { provider: provider.clone() };
+
+    let h = harness();
+    h.service.apply(remove()).unwrap();
+    let removed = h.service.byok_status();
+    h.service.restore_signed_in(read_earlier());
+    assert_eq!(h.service.byok_status(), removed, "the last key was removed");
+
+    let h = harness();
+    h.service.forget_all_credentials();
+    let cleared = h.service.byok_status();
+    h.service.restore_signed_in(read_earlier());
+    assert_eq!(h.service.byok_status(), cleared, "every credential was cleared");
+
+    // An edit that could not be stored took nothing: the stored keys are still to come.
+    let h = harness();
+    h.store.fail_with(Some(MutationFailure::definite(StorageFailure::Other)));
+    h.service.apply(remove()).unwrap_err();
+    h.service.restore_signed_in(read_earlier());
+    assert_eq!(h.service.byok_key(&provider).unwrap().expose_secret(), "sk-raw-old");
+}
+
+/// The registered authority gap `l1r-telemetry-credential`: "telemetry never carries the credential".
+/// No issuer grants a purpose for telemetry (`TokenClaimsV1`), so there is no credential a telemetry
+/// request could take, and one that is announced is refused instead of being filed under another purpose.
+#[test]
+fn l1r_telemetry_credential_no_purpose_exists_that_telemetry_could_be_sent_with() {
+    let h = harness();
+    h.sign_in("a", None);
+    for wire in ["telemetry", "telemetry.write", "telemetry.read", "diagnostics.write", "otel.export"] {
+        assert_eq!(PlatformPurposeScope::parse_wire(wire), None, "{wire}");
+        assert!(serde_json::from_value::<PlatformPurposeScope>(serde_json::json!(wire)).is_err(), "{wire}");
+    }
+    // Everything the account holds is held for exactly one named use.
+    let held = h.service.snapshot().configured_purposes;
+    let named = PlatformPurposeScope::ROUTE_BUNDLE.map(TokenPurpose::platform);
+    let expected: Vec<_> = named.into_iter().chain([TokenPurpose::ArchiveAccess]).collect();
+    assert_eq!(held, expected);
+    let tokens: std::collections::BTreeSet<_> = held.into_iter().map(|purpose| token_of(&h, purpose)).collect();
+    assert_eq!(tokens.len(), expected.len(), "no token serves two uses");
+}
+
+/// However an account ends, none of its credentials is handed out from that moment on.
+#[test]
+fn l1r_telemetry_credential_no_use_outlives_the_account_it_was_granted_to() {
+    type End = fn(&super::Harness);
+    let ends: [(&str, End); 4] = [
+        ("a sign-out", |h| {
+            h.service.sign_out();
+        }),
+        ("a switch", |h| {
+            h.sign_in("b", None);
+        }),
+        ("a credentials clear", |h| {
+            h.service.forget_all_credentials();
+        }),
+        ("a revoked refresh credential", |h| {
+            let (epoch, observed) = (h.service.current_epoch(), h.service.snapshot().credential_generation);
+            let ticket = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, observed).unwrap());
+            let revoked = RenewalOutcome::Failed(MutationFailure::definite(RefreshFailure::InvalidGrant));
+            h.service.settle_renewal(ticket, epoch, revoked).unwrap();
+        }),
+    ];
+    for (how, end) in ends {
+        let h = harness();
+        let epoch_a = h.sign_in("a", None);
+        let purposes = h.service.snapshot().configured_purposes;
+        end(&h);
+        assert!(h.service.current_epoch() > epoch_a, "{how}: a receipt of the earlier account is recognised");
+        for purpose in purposes {
+            let lease = h.service.credential_for(purpose);
+            let earlier = lease.is_ok_and(|lease| {
+                lease.epoch == epoch_a || lease.token.access_token.expose_secret().starts_with("a-")
+            });
+            assert!(!earlier, "{how}: {purpose:?}");
+        }
+    }
+}
+
+#[test]
 fn account_status_is_fenced_by_the_epoch_it_was_fetched_under() {
     let h = harness();
     let status = AccountStatusV1::decode(

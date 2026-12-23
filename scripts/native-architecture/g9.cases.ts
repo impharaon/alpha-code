@@ -1,5 +1,5 @@
-// The G9 gate over this repository, and over this repository with one defect at a time. Run with
-// `bun test ./scripts/native-architecture/g9.test.ts`.
+// The G9 gate over this repository, and over this repository with one defect at a time. The one place that runs it is
+// `packages/ui-mac/src/main/native-architecture.fast.test.ts`.
 import { expect, test } from "bun:test"
 import { AC03_PENDING, checkG9, collectG9Violations, type G9Check, type G9Options, readG9Options, SWITCH_AXES } from "./g9"
 

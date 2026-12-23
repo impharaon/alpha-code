@@ -3,7 +3,7 @@
 //
 //   bun scripts/native-package/run-benchmarks.ts --bundle <…/CodePuppyNative.app> [--runs 3] [--evidence <folder>]
 //
-// Every run is a process of its own (`codepuppy-desktop/tests/scenarios/t25_runtime_benchmarks.rs`): the release build of the
+// Every run is a process of its own (`codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs`): the release build of the
 // candidate's desktop, with a window that is drawn but not shown, over the engine of the unpacked candidate. The model, the account
 // and the network answer on this computer at once. The candidate's own program is started beside it, which draws two frames and ends.
 //
@@ -18,12 +18,14 @@
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { POPULATIONS, cell, cellName, contract, reportProblems, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
+import { POPULATIONS, SPANS, cell, cellName, contract, reportProblems, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import { executable } from "./candidate"
 import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, openCandidate, place, sourceProblems, unpack } from "./detached"
 
-const DRIVER = "t25_runtime_benchmarks"
+const DRIVER = "candidate_runtime_benchmarks"
+/** The other tests of the program are about its own means of looking. */
+const RUN_TEST = "a_run_measures_every_duration_and_counts_every_invariant_as_zero"
 /** Begins the line that holds what a run measured. */
 const MEASURED = "T25-RUN "
 const PATIENCE_MS = 180_000
@@ -100,8 +102,8 @@ async function main() {
         })
         mkdirSync(join(here, "app"), { recursive: true })
         cpSync(unpacked, join(here, "app/CodePuppyNative.app"), { recursive: true })
-        const filled = await start([filler.path], here, order("fill", 0))
-        if (filled.code !== 0) throw new Error(`the data root of ${cellName(population)} was not filled:\n${filled.out}${filled.err}`)
+        const filled = await start([filler.path, "--exact", RUN_TEST], here, order("fill", 0))
+        if (filled.code !== 0 || !filled.out.includes(" 1 passed;")) throw new Error(`the data root of ${cellName(population)} was not filled:\n${filled.out}${filled.err}`)
 
         // The candidate's own program, on a copy of that data root.
         const program = [executable(join(here, "app/CodePuppyNative.app")), "--headless-smoke", "--data-root", join(here, "program-data")]
@@ -116,7 +118,7 @@ async function main() {
         const measuring = place(built, join(here, "run", "driver"))
         evicted.push(dropFromMemory(here))
         for (const [starts, begins] of (contract.startup as Start[]).entries()) {
-          const { code, out, err, timedOut } = await start([measuring.path, "--nocapture"], here, order("measure", starts + 1))
+          const { code, out, err, timedOut } = await start([measuring.path, "--exact", RUN_TEST, "--nocapture"], here, order("measure", starts + 1))
           const line = out.split("\n").find((one) => one.includes(MEASURED))
           const measured = line && (JSON.parse(line.slice(line.indexOf(MEASURED) + MEASURED.length)) as Measured)
           const left = leftIn(here)
@@ -144,6 +146,8 @@ async function main() {
     minimumRuns: contract.minimumRuns,
     runsPerCell: runs,
     timingGate: contract.timingGate,
+    /** What each duration of the contract was measured by, and what is in it besides. */
+    spans: SPANS,
     /** Suggested, not agreed on: a comparison and no verdict. */
     candidateTargetsMs: contract.candidateMs,
     /** The other builds the contract lists. Nothing here stands in for them. */
@@ -169,7 +173,7 @@ async function main() {
       cell: `${cellName(one.population)} ${one.start}`,
       n: one.runs,
       frame: median(one.durationsMs[one.start === "cold" ? "coldFrame" : "warmFrame"]),
-      ...Object.fromEntries(Object.keys(contract.durationsMs).filter((name) => !name.endsWith("Frame")).map((name) => [name, median(one.durationsMs[name])])),
+      ...Object.fromEntries(Object.entries({ ...one.durationsMs, ...one.loopbackObservedMs }).filter(([name]) => !name.endsWith("Frame")).map(([name, value]) => [name, median(value)])),
       zeroPerRun: Object.values(one.zeroPerRun).flat().every((count) => count === 0) ? "all 0" : "BROKEN",
     })),
   )

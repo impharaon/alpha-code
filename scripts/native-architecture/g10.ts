@@ -9,6 +9,8 @@
 //   its signed manifest names can be made again from the lock file of the commit it was built from.
 // - platform-evidence: a platform is called verified only by facts of a host of that platform, over artifacts its release signs for
 //   that platform, with no process left behind.
+// - benchmarks: the committed T25 report is of a committed candidate, and everything `scripts/native-package/benchmarks.ts` asks of
+//   it holds in every single run.
 // It reads the evidence of a candidate; it does not build or run one. `verify-candidate.ts` does.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
@@ -17,11 +19,12 @@ import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { RELEASE_CHANNELS, verifyReleaseManifestBytes, type ReleaseManifestV1 } from "../../packages/ui-mac/src/main/release-manifest"
 import { APP_NAME, BUNDLE_IDS, ENGINE_DIRECTORY, ENGINE_FILES, EXECUTABLE, RUNTIME_MANIFEST, SBOM_FILE, forbiddenContents, missingContents } from "../native-package/candidate"
+import { reportProblems } from "../native-package/benchmarks"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
 import { type GateTest, readGateTests } from "./gate-tests"
 
-export type G10Rule = "gate-test" | "proof" | "bundle-rule" | "package-layout" | "packaging-script" | "release" | "sbom" | "platform-evidence"
+export type G10Rule = "gate-test" | "proof" | "bundle-rule" | "package-layout" | "packaging-script" | "release" | "sbom" | "platform-evidence" | "benchmarks"
 export type G10Violation = { rule: G10Rule; subject: string; location: string; message: string }
 export type G10Inputs = {
   /** `scripts/native-package/*.ts` by file name. */
@@ -32,10 +35,13 @@ export type G10Inputs = {
   publishedTrust: unknown
   /** `codepuppy-desktop/Cargo.lock` at a commit, or nothing when this repository does not have the commit. */
   cargoLockAt: (commit: string) => string | undefined
+  /** The committed T25 report. */
+  benchmarks: string | undefined
 }
 
-export const G10_GATE = { target: "t09_t23_packaging_g10", file: "tests/integration/t09_t23_packaging_g10.rs" }
+export const G10_GATE = { target: "candidate_packaging_and_backup", file: "tests/integration/candidate_packaging_and_backup.rs" }
 export const G10_EVIDENCE = "docs/verification/2026-12-22-t09-t23-candidate-g10"
+export const G10_BENCHMARKS = "docs/verification/2026-12-22-c6-t24-t25-t26-readiness/t25-benchmarks.json"
 const SCRIPTS = "scripts/native-package"
 const APP = "apps/desktop"
 const DATA_ROOT = "crates/codepuppy-platform/src/data_root.rs"
@@ -117,7 +123,8 @@ export function readG10Inputs(root: string): G10Inputs {
     const shown = spawnSync("git", ["show", `${commit}:codepuppy-desktop/Cargo.lock`], { cwd: root, encoding: "utf8", maxBuffer: 1 << 26 })
     return shown.status === 0 ? shown.stdout : undefined
   }
-  return { scripts, folder: G10_EVIDENCE, evidence, publishedTrust: JSON.parse(readFileSync(join(root, "docs/contracts/desktop-release-manifest.trust.json"), "utf8")), cargoLockAt }
+  const benchmarks = existsSync(join(root, G10_BENCHMARKS)) ? readFileSync(join(root, G10_BENCHMARKS), "utf8") : undefined
+  return { scripts, folder: G10_EVIDENCE, evidence, publishedTrust: JSON.parse(readFileSync(join(root, "docs/contracts/desktop-release-manifest.trust.json"), "utf8")), cargoLockAt, benchmarks }
 }
 
 export function collectG10Violations(files: Map<string, string>, inputs: G10Inputs): { violations: G10Violation[]; tests: number; platforms: Record<string, string> } {
@@ -142,6 +149,7 @@ export function collectG10Violations(files: Map<string, string>, inputs: G10Inpu
   checkScripts(inputs.scripts, report)
   const manifest = checkRelease(files, inputs, report)
   const platforms = checkPlatforms(files, inputs, manifest, report)
+  checkBenchmarks(inputs.benchmarks, report)
   return { violations, tests: running.length, platforms }
 }
 type Report = (rule: G10Rule, subject: string, location: string, message: string) => void
@@ -196,7 +204,7 @@ function checkScripts(scripts: Map<string, string>, report: Report) {
     for (const call of calls) if (!text.includes(call)) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} no longer uses ${call}`)
   }
   for (const [name, text] of scripts) {
-    if (name !== "detached.ts" && !name.endsWith(".test.ts") && /"ditto",\s*\["-x"/.test(text)) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} unpacks a candidate past the check in front of it`)
+    if (name !== "detached.ts" && !name.endsWith(".cases.ts") && /"ditto",\s*\["-x"/.test(text)) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} unpacks a candidate past the check in front of it`)
     // `candidate.ts` names what it refuses.
     const electron = name === "candidate.ts" ? undefined : text.match(/electron-builder|electron-vite|@electron\/|\bout\/(main|preload|renderer)\b|node_modules\/electron\/|process\.versions\.electron/)?.[0]
     if (electron) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} takes ${electron} from an Electron build`)
@@ -337,6 +345,20 @@ function checkPlatforms(files: Map<string, string>, inputs: G10Inputs, manifest:
     if (status === "contracts-verified" && !facts.contracts?.length) say(name, "names no test of its contracts")
   }
   return Object.fromEntries(Object.keys(PLATFORMS).map(name => [name, String(evidence?.platforms?.[name]?.status)]))
+}
+
+function checkBenchmarks(text: string | undefined, report: Report) {
+  const say = (message: string) => report("benchmarks", "T25", G10_BENCHMARKS, message)
+  if (text === undefined) return say("there is no report")
+  let measured: any
+  try {
+    measured = JSON.parse(text)
+  } catch {
+    return say("the report is no JSON")
+  }
+  const { platform, sourceCommit, modified } = measured?.candidate ?? {}
+  if (!(platform in PLATFORMS) || !/^[0-9a-f]{40}$/.test(sourceCommit ?? "") || !Array.isArray(modified) || modified.length > 0) say(`it was measured on ${sourceCommit} for ${platform}, which is no committed candidate`)
+  for (const problem of reportProblems(measured ?? {})) say(problem)
 }
 
 /** Throws with every violation listed; returns what was checked otherwise. */

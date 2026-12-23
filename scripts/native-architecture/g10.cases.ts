@@ -1,12 +1,12 @@
-// The G10 gate over the real tree and the evidence committed with it, and over both with one defect at a time. Run with
-// `bun test ./scripts/native-architecture/g10.test.ts`. It needs no candidate: what a candidate showed is in the evidence.
+// The G10 gate over the real tree and the evidence committed with it, and over both with one defect at a time. The one place that runs
+// it is `packages/ui-mac/src/main/native-architecture.fast.test.ts`. It needs no candidate: what a candidate showed is in the evidence.
 import { expect, test } from "bun:test"
 import { createRequire } from "node:module"
 import { join, resolve } from "node:path"
 import { ENGINE_DIRECTORY, ENGINE_FILES, EXECUTABLE, forbiddenContents, missingContents } from "../native-package/candidate"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
-import { checkG10, collectG10Violations, G10_GATE, readG10Inputs, type G10Inputs } from "./g10"
+import { checkG10, collectG10Violations, G10_EVIDENCE, G10_GATE, readG10Inputs, type G10Inputs } from "./g10"
 import { readWorkspaceSources } from "./rules"
 
 const root = resolve(import.meta.dir, "../..")
@@ -266,4 +266,41 @@ test("a platform is verified by facts of its own only, and leaves no process beh
   ]
   for (const [name, edit] of macClaims) only(claim((all) => edit(all["macOS-arm64"])), mac, name)
   expect(found(claim((all) => (all["Linux-x64"] = { status: "unverified" })))).toEqual(["platform-evidence: Linux-x64"])
+})
+
+test("evidence that is not there is a violation", () => {
+  const tree = real()
+  tree.inputs.evidence = new Map()
+  expect(() => checkG10(tree.files, tree.inputs)).toThrow(G10_EVIDENCE)
+})
+
+test("the committed T25 report is judged by what each of its runs saw", () => {
+  const measured = (edit: (report: any) => void) => {
+    const tree = real()
+    const report = JSON.parse(inputs.benchmarks!)
+    edit(report)
+    tree.inputs.benchmarks = JSON.stringify(report)
+    return collectG10Violations(tree.files, tree.inputs).violations.map(({ rule, message }) => [rule, message] as const)
+  }
+  expect(measured(() => {})).toEqual([])
+  /** One run of the combined cell; every number the cells hold stays as it was. */
+  const run = (edit: (measured: any) => void) => measured((report) => edit(report.raw.at(-1).measured))
+  const cases: [string, ReturnType<typeof run>, string][] = [
+    ["a connection nobody used", run((one) => (one.zeroPerRunParts.unusedConnections[Object.keys(one.zeroPerRunParts.unusedConnections)[0]!] = 1)), "unusedConnections is 0, of "],
+    ["connectors the engine does not know", run((one) => (one.found.connectorsKnownToTheEngine = 0)), "the engine knew 0 connectors of 30"],
+    ["a connector that was started", run((one) => (one.found.connectorsStarted = 1)), "1 connectors were started"],
+    ["fewer providers", run((one) => (one.found.installed.providers = 0)), '"providers":0'],
+    ["a second event stream", run((one) => Object.assign(one.connections.engine, { accepted: one.connections.engine.accepted + 1, eventStreams: 2 })), "the event streams are"],
+    ["another candidate", measured((report) => report.candidate.modified.push(" M codepuppy-desktop/Cargo.toml")), "no committed candidate"],
+    ["a cell of its own", measured((report) => (report.cells[0].counters.releases.p50 += 1)), "not what its raw runs come to"],
+  ]
+  for (const [name, violations, said] of cases) {
+    expect(new Set(violations.map(([rule]) => rule)), name).toEqual(new Set(["benchmarks"]))
+    expect(violations.map(([, message]) => message).join("\n"), name).toContain(said)
+  }
+  for (const text of [undefined, "", "null", "{}"]) {
+    const tree = real()
+    tree.inputs.benchmarks = text
+    expect(found(tree), String(text)).toContain("benchmarks: T25")
+  }
 })

@@ -285,6 +285,8 @@ fn fence_and_folder_rule_failures_release_nothing_and_a_retry_starts_over() {
             "{fault:?}: {:?}",
             world.calls()
         );
+        let kept = world.calls().iter().any(|call| call.starts_with("folder-rule"));
+        assert_eq!(kept, fault == DirFault::PersistFolder, "{fault:?}: no rule for a folder that did not open");
         assert!(service.snapshot().pending.contains_key(&request("per_1")));
         world.fail(DirFault::None);
         let before = world.calls().len();

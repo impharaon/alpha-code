@@ -298,8 +298,8 @@ impl CredentialSources {
 const UNFENCE_ANSWER: Duration = Duration::from_secs(4);
 /// How long the extension of an engine may take to work by a table.
 const CREDENTIALS_RECEIPT: Duration = Duration::from_secs(10);
-/// Between two attempts to give an engine the credentials it had to load without, at first and at most
-/// (`createCredentialRecovery` of `sidecar-credentials.ts`).
+/// Between two attempts to give an engine credentials it had to load without or did not confirm, at first
+/// and at most (`createCredentialRecovery` of `sidecar-credentials.ts`).
 const RECOVERY_PAUSE: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(10)];
 
 /// One engine of this desktop as its host knows it, from before its start until it is gone.
@@ -330,9 +330,20 @@ struct KnownEngine {
 
 /// The tables an engine was handed since its start.
 struct Handed {
+    /// The last one that was sent, which says nothing yet of what the engine works by.
     last: Given,
     /// The number of the last one that was pushed.
     revision: u64,
+    /// The word of the engine that it works by that one, until it was heard, and since when it is due.
+    receipt: Option<(Arc<PushedRevision>, Instant)>,
+}
+
+impl Handed {
+    /// Whether the engine should have said by now that it works by the last table it was pushed.
+    fn is_overdue(&mut self) -> bool {
+        self.receipt.take_if(|(pushed, _)| pushed.wait(Duration::ZERO) == RevisionDelivery::Applied);
+        self.receipt.as_ref().is_some_and(|(_, since)| since.elapsed() >= RECOVERY_PAUSE[0])
+    }
 }
 
 impl KnownEngine {
@@ -355,18 +366,19 @@ impl KnownEngine {
     }
 
     /// Gives it the table that counts now, which it takes for its next call.
-    fn push(&self, sources: &CredentialSources) -> Result<PushedRevision, NoTable> {
+    fn push(&self, sources: &CredentialSources) -> Result<Arc<PushedRevision>, NoTable> {
         let mut handed = lock(&self.handed);
         let (credentials, given) = self.table(sources)?;
         self.send(&mut handed, credentials, given)
     }
 
-    /// Gives it the table that counts now when that is another than it has. `false` when it has to load
-    /// once more for it: it may have loaded without the credential of the platform.
+    /// Gives it the table that counts now when that is another than it was sent, or one it did not
+    /// confirm in time. `false` when it has to load once more for it: it may have loaded without the
+    /// credential of the platform.
     fn keep_current(&self, sources: &CredentialSources) -> Result<bool, NoTable> {
         let mut handed = lock(&self.handed);
         let (credentials, given) = self.table(sources)?;
-        if handed.last == given {
+        if handed.last == given && !handed.is_overdue() {
             return Ok(true);
         }
         let went_without = handed.last.platform != given.platform;
@@ -379,12 +391,12 @@ impl KnownEngine {
         handed: &mut Handed,
         credentials: CredentialsTable,
         given: Given,
-    ) -> Result<PushedRevision, NoTable> {
+    ) -> Result<Arc<PushedRevision>, NoTable> {
         let (process, _) = self.running.get().ok_or(NoTable::NotNow)?;
         let revision = handed.revision.saturating_add(1);
         let pushed = process.push_credentials(CredentialsSnapshot { revision, credentials });
-        let pushed = pushed.map_err(|_| NoTable::NotNow)?;
-        *handed = Handed { last: given, revision };
+        let pushed = Arc::new(pushed.map_err(|_| NoTable::NotNow)?);
+        *handed = Handed { last: given, revision, receipt: Some((Arc::clone(&pushed), Instant::now())) };
         Ok(pushed)
     }
 
@@ -1212,7 +1224,7 @@ impl ManagedEngineActivator {
             sessions: Mutex::new(sessions),
             endpoint: given.platform.clone(),
             provider_keys,
-            handed: Mutex::new(Handed { last: given, revision: 0 }),
+            handed: Mutex::new(Handed { last: given, revision: 0, receipt: None }),
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),
             gone: AtomicBool::new(false),
@@ -1339,7 +1351,7 @@ impl EngineLivePort for LiveConnection {
         opened.revision = opened.revision.saturating_add(1);
         let revision = opened.revision;
         let next = FenceRevision { revision, profile, granted: directories.clone() };
-        let Ok(pushed) = self.process.revise_fence(next) else { return DirectoryOpened::NoFence };
+        let Ok(pushed) = self.process.revise_fence(next) else { return DirectoryOpened::Unconfirmed };
         match pushed.wait(limit) {
             RevisionDelivery::Applied => {
                 opened.directories = directories;

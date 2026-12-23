@@ -256,14 +256,19 @@ fn channel_layout(data_root: Option<&Path>) -> Result<DataRootLayout, Compositio
     })
 }
 
+/// A variable of this process's environment. Only the switches of the operator are read from it.
+fn process_variable(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 /// What starts the engine of this build when something first needs it: the engine adapter's own
 /// supervisor, on the installation this channel's data root carries or this application was packaged
-/// with.
+/// with, under the switches of the operator.
 fn engine_activator(
     layout: &DataRootLayout,
     roots: &EngineStorageRoots,
 ) -> Result<Arc<dyn EngineActivatorPort>, CompositionError> {
-    Ok(Arc::new(ManagedEngineActivator::bundled(layout, roots)?))
+    Ok(Arc::new(ManagedEngineActivator::bundled(layout, roots, process_variable)?))
 }
 
 /// Builds the desktop host of a real window: the Production profile on this computer's key store,
@@ -289,7 +294,7 @@ pub fn launch_config(workspace: Option<&Path>) -> Result<HostConfig, LaunchError
 /// takes: the data root's settings, credentials, discovery, app state and memory files and its data
 /// clear, without an engine, a key store or a network, so the run touches nothing outside its data
 /// root. A send reports that nothing was sent and a sign-in is refused by name. Process endpoint
-/// pins are not read in this build: the composition root has no environment reader.
+/// pins are not read in this build.
 pub fn desktop_host(composition: &Composition, workspace: Option<&Path>) -> Result<DesktopHost, LaunchError> {
     let config = launch_config(workspace)?;
     Ok(composition.desktop_host(config, HostEnvironment::system(|_| None)))
@@ -377,7 +382,8 @@ impl std::fmt::Display for EngineSummary {
 /// the same activator, installation, bootstrap and fence, for an account that is signed out.
 pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchError> {
     let layout = channel_layout(options.data_root.as_deref())?;
-    let activator = ManagedEngineActivator::bundled(&layout, &EngineStorageRoots::IsolatedUnderDataRoot)?;
+    let activator =
+        ManagedEngineActivator::bundled(&layout, &EngineStorageRoots::IsolatedUnderDataRoot, process_variable)?;
     let start = EngineStart {
         purpose: EnginePurpose::Interactive,
         account_epoch: AccountEpoch::new(1),

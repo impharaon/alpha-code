@@ -19,7 +19,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use codepuppy_account::{EndpointUrl, ModelAccess};
 use codepuppy_contracts::entities::{
-    AccountEpoch, AccountId, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, SessionId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, SessionId,
 };
 use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
@@ -51,7 +51,6 @@ use codepuppy_platform::{
     prepare_channel_root, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
-use codepuppy_settings::decode_settings_document;
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -62,7 +61,7 @@ use super::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts,
     EngineStart,
 };
-use super::local::data_root_fence;
+use super::local::{data_root_fence, policy_account};
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening};
 use crate::application::approval_desk::WriteFence;
@@ -89,6 +88,16 @@ const CUSTOM_PROVIDER_CREDENTIAL: &str = "custom-provider--";
 /// (`computer-use-service.ts`).
 const COMPUTER_USE_PACKAGE: &str = "package:computer-use";
 const COMPUTER_USE_CONNECTOR: &str = "codepuppy-computer-use";
+
+/// What the operator of this computer sets to keep every engine from taking memories along, whatever
+/// the user's settings say (engine:ADR-045#injection).
+const MEMORY_INJECT_DISABLE: [&str; 2] = ["CODEPUPPY_MEMORY_INJECT_DISABLE", "ALPHA_MEMORY_INJECT_DISABLE"];
+
+/// Whether the variable `value` switches something on, as every switch is read (`exportedFlag` of
+/// `codepuppy-bootstrap.ts`).
+fn switched_on(value: &str) -> bool {
+    ["1", "true", "yes", "on"].contains(&value.trim().to_lowercase().as_str())
+}
 
 // ── the installation ─────────────────────────────────────────────────────────────────────────
 
@@ -162,12 +171,22 @@ pub struct ManagedEngineConfig {
     /// The user's home directory; `None` asks the operating system when an engine starts.
     pub home: Option<PathBuf>,
     pub limits: ManagedLimits,
+    /// The operator switched the memories off for every engine. What the user chose in the settings is
+    /// not said here: a running engine follows that by itself, by what its host writes for it to read.
+    pub memory_inject_disabled: bool,
 }
 
 impl ManagedEngineConfig {
     /// The installation the data root carries, for the user who runs this process.
     pub fn bundled(layout: &ResolvedDataLayout) -> Self {
-        Self { install: EngineInstall::bundled(layout), home: None, limits: ManagedLimits::DEFAULT }
+        let install = EngineInstall::bundled(layout);
+        Self { install, home: None, limits: ManagedLimits::DEFAULT, memory_inject_disabled: false }
+    }
+
+    /// The same with the switches of the operator, which `read_variable` finds in the environment.
+    pub fn switched_by(self, read_variable: impl Fn(&str) -> Option<String>) -> Self {
+        let on = |name: &str| read_variable(name).is_some_and(|value| switched_on(&value));
+        Self { memory_inject_disabled: MEMORY_INJECT_DISABLE.into_iter().any(on), ..self }
     }
 }
 
@@ -444,12 +463,6 @@ impl LivePackages {
     }
 }
 
-/// The name an engine and its extension keep the rules of `account` under. The id itself is personal and
-/// stays with the host.
-fn policy_account(account: &AccountId) -> String {
-    format!("acct:{}", Sha256Digest::hash_bytes(account.as_str().as_bytes()).to_hex())
-}
-
 /// The directories one engine works in, as they really are.
 struct Prepared {
     home: PathBuf,
@@ -493,9 +506,13 @@ const fn broken_by(cause: &StartError) -> Option<TripReason> {
 
 impl ManagedEngineActivator {
     /// The activator of the installation the data root carries, or else of the one this application was
-    /// packaged with.
-    pub fn bundled(layout: &DataRootLayout, roots: &EngineStorageRoots) -> Result<Self, CompositionError> {
-        let config = ManagedEngineConfig::bundled(&resolve_data_layout(layout)?);
+    /// packaged with. The switches of the operator come from `read_variable`.
+    pub fn bundled(
+        layout: &DataRootLayout,
+        roots: &EngineStorageRoots,
+        read_variable: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, CompositionError> {
+        let config = ManagedEngineConfig::bundled(&resolve_data_layout(layout)?).switched_by(read_variable);
         let packaged = own_executable().and_then(|program| EngineInstall::packaged(&program));
         Ok(Self { packaged, ..Self::new(layout, roots, config)? })
     }
@@ -668,16 +685,10 @@ impl ManagedEngineActivator {
         CredentialsTable::new(entries.collect::<Result<_, _>>()?).map_err(refused)
     }
 
-    /// Whether the saved settings switch the memories off. Settings that are missing or broken say nothing
-    /// against them.
-    fn memory_switched_off(&self) -> bool {
-        let saved = read_raw(self.layout.path(LayoutKey::Settings)).ok();
-        saved.and_then(|raw| decode_settings_document(&raw).authority()).is_some_and(|saved| !saved.value.memory.inject)
-    }
-
     /// Whose rules an engine of `epoch` goes by; `None` when nobody is signed in.
     fn policy_account(&self, epoch: AccountEpoch) -> Option<String> {
-        self.account.get()?.account_id(epoch).as_ref().map(policy_account)
+        let account = self.account.get()?.account_id(epoch)?;
+        Some(policy_account(&account)?.key().to_owned())
     }
 
     fn bootstrap(
@@ -725,7 +736,7 @@ impl ManagedEngineActivator {
             // The supervisor's own to fill in.
             sidecar_generation: None,
             model_timeouts: None,
-            memory_inject_disabled: self.memory_switched_off(),
+            memory_inject_disabled: self.config.memory_inject_disabled,
         })
     }
 

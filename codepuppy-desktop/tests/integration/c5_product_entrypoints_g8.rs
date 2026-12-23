@@ -1297,7 +1297,12 @@ fn an_engine_process_that_asks_for_one_kind_of_item_gets_no_other() {
         ext_plugin: Some(folder.join("ext")),
         office_manifest: folder.join("office-tools.json"),
     };
-    let config = ManagedEngineConfig { install, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+    let config = ManagedEngineConfig {
+        install,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = Arc::new(ManagedEngineActivator::new(&world.root.layout(), &roots, config).unwrap());
     let host = world.compose_with(activator.clone()).desktop_host(world.config(Some(world.directory())));

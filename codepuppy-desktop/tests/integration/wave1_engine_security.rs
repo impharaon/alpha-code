@@ -1303,7 +1303,7 @@ mod launch_inputs {
 
     use codepuppy_account::{AccountIdentity, CredentialTable, RestoredAccount, StoredAuth};
     use codepuppy_contracts::entities::{
-        AccountEpoch, AccountId, EngineGeneration, EnginePurpose, ServerOwner, SessionId,
+        AccountEpoch, AccountId, ApprovalScope, EngineGeneration, EnginePurpose, ProjectId, ServerOwner, SessionId,
     };
     use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
     use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant, SequentialIdMint};
@@ -1313,6 +1313,7 @@ mod launch_inputs {
         EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineReadiness, EngineRuntimePorts,
         EngineSite, EngineStart, LazyEngine,
     };
+    use codepuppy_desktop::composition::local::partition_of;
     use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
     use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey};
     use codepuppy_desktop::runtime::{RuntimeDiagnostics, StartFailure, StopReport};
@@ -1377,6 +1378,11 @@ mod launch_inputs {
 
         /// On an installation that has the extension or not.
         fn installed(name: &str, extension: bool) -> Self {
+            Self::operated(name, extension, |_| None)
+        }
+
+        /// The same on a computer whose operator set what `read_variable` finds.
+        fn operated(name: &str, extension: bool, read_variable: impl Fn(&str) -> Option<String>) -> Self {
             let root = TempRoot::new(name, BuildChannel::Dev);
             let app = root.path.with_file_name(format!("{}-app", root.path.file_name().unwrap().to_str().unwrap()));
             std::fs::create_dir_all(&app).unwrap();
@@ -1405,7 +1411,9 @@ mod launch_inputs {
                 entry,
             };
             let limits = ManagedLimits { drain: Duration::from_secs(2), ..ManagedLimits::DEFAULT };
-            let config = ManagedEngineConfig { install, home: Some(app.join("home")), limits };
+            let config =
+                ManagedEngineConfig { install, home: Some(app.join("home")), limits, memory_inject_disabled: false }
+                    .switched_by(read_variable);
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
             let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
             Self { root, app, activator, generation: AtomicU64::new(1) }
@@ -1531,23 +1539,43 @@ mod launch_inputs {
         bench.stop(&engine);
     }
 
+    /// The saved choice reaches an engine that runs already, so it is never what one is started with: that
+    /// would hold for as long as the engine runs (`codepuppy-bootstrap-build.test.ts` has the same switch).
     #[test]
-    fn only_a_saved_choice_against_memories_switches_them_off() {
+    fn only_the_operator_switches_the_memories_of_an_engine_off_for_as_long_as_it_runs() {
+        const NAMES: [&str; 2] = ["CODEPUPPY_MEMORY_INJECT_DISABLE", "ALPHA_MEMORY_INJECT_DISABLE"];
+        let saved = |bench: &Bench, inject: bool| {
+            let document = json!({ "v": 1, "ui": { "memory": { "inject": inject } } });
+            bench.write(LayoutKey::Settings, &document.to_string());
+        };
         let bench = Bench::new("c3-memory");
-        let disabled = || bench.told(EPOCH).memory_inject_disabled;
-        assert!(!disabled(), "nothing is saved yet");
-        for (ui, expected) in [
-            (json!({ "memory": { "inject": false } }), true),
-            (json!({ "memory": { "inject": true } }), false),
-            (json!({}), false),
-            // Not a valid choice, so none.
-            (json!({ "memory": { "inject": false }, "theme": 7 }), false),
-        ] {
-            bench.write(LayoutKey::Settings, &json!({ "v": 1, "ui": ui }).to_string());
-            assert_eq!(disabled(), expected, "{ui}");
+        assert!(!bench.told(EPOCH).memory_inject_disabled, "nothing is saved yet");
+        for inject in [false, true] {
+            saved(&bench, inject);
+            assert!(!bench.told(EPOCH).memory_inject_disabled, "the user's own choice: {inject}");
         }
-        bench.write(LayoutKey::Settings, "{ \"v\": 1, \"ui\":");
-        assert!(!disabled(), "a broken file is no choice");
+        for name in NAMES {
+            let bench = Bench::operated("c3-memory-operator", false, |asked| (asked == name).then(|| "1".to_owned()));
+            saved(&bench, true);
+            assert!(bench.told(EPOCH).memory_inject_disabled, "{name}");
+        }
+
+        let layout = bench.layout();
+        let switched = |value: &str| {
+            let read = |name: &str| (name == NAMES[0]).then(|| value.to_owned());
+            ManagedEngineConfig::bundled(&layout).switched_by(read).memory_inject_disabled
+        };
+        for value in ["1", "true", "yes", "on", " TRUE "] {
+            assert!(switched(value), "{value:?}");
+        }
+        for value in ["", "0", "false", "off", "disable"] {
+            assert!(!switched(value), "{value:?}");
+        }
+        assert!(!ManagedEngineConfig::bundled(&layout).memory_inject_disabled, "nobody was asked");
+    }
+
+    fn project() -> ApprovalScope {
+        ApprovalScope::Project { project_id: ProjectId::new("prj_1").unwrap(), workspace_key: String::from("ws") }
     }
 
     /// The name the rules of `account` go by outside the host.
@@ -1568,6 +1596,11 @@ mod launch_inputs {
         let engine = bench.run(epoch());
         let told = bench.told(epoch()).policy_account;
         assert_eq!(told, partition("user-7"), "and never by the account's own id");
+        let account = AccountId::new("user-7").unwrap();
+        for scope in [ApprovalScope::User, project()] {
+            let saved_in = partition_of(&scope, Some(&account)).unwrap().account;
+            assert_eq!(Some(saved_in.key()), told.as_deref(), "the host saves its rules under the same name");
+        }
         let identity = bench.found(IDENTITY);
         assert!(
             says(&identity, "cloud tools are ready for the signed-in account: `cloud_web_search`, "),

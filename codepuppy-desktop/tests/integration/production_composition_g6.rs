@@ -786,7 +786,12 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
             ext_plugin: None,
             office_manifest: folder.join("office-tools.json"),
         };
-        let config = ManagedEngineConfig { install, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+        let config = ManagedEngineConfig {
+            install,
+            home: Some(folder.join("home")),
+            limits: ManagedLimits::DEFAULT,
+            memory_inject_disabled: false,
+        };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
         let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
@@ -955,8 +960,12 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         ext_plugin: Some(folder.join("ext")),
         office_manifest: folder.join("office-tools.json"),
     };
-    let config =
-        ManagedEngineConfig { install: install_of, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+    let config = ManagedEngineConfig {
+        install: install_of,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
     let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
@@ -1090,7 +1099,12 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
         ext_plugin: None,
         office_manifest: folder.join("office-tools.json"),
     };
-    let config = ManagedEngineConfig { install, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+    let config = ManagedEngineConfig {
+        install,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
     let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
@@ -1260,7 +1274,12 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         ext_plugin: None,
         office_manifest: file("tools.json"),
     };
-    let config = ManagedEngineConfig { install, home: Some(app.join("home")), limits: ManagedLimits::DEFAULT };
+    let config = ManagedEngineConfig {
+        install,
+        home: Some(app.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
     let listener = Arc::new(LoopbackPorts::default());
@@ -1615,7 +1634,12 @@ fn an_engine_is_started_with_the_model_route_and_credentials_of_its_account() {
         ext_plugin: None,
         office_manifest: file("tools.json"),
     };
-    let config = ManagedEngineConfig { install, home: Some(app.join("home")), limits: ManagedLimits::DEFAULT };
+    let config = ManagedEngineConfig {
+        install,
+        home: Some(app.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
     let process_endpoints =

@@ -19,7 +19,9 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
-use codepuppy_contracts::primitives::{EpochFence, MutationFailure, ResourceLease, RevisionToken, UtcTimestamp};
+use codepuppy_contracts::primitives::{
+    EpochFence, MutationFailure, ResourceLease, RevisionToken, Sha256Digest, UtcTimestamp,
+};
 use codepuppy_contracts::settings::MemorySettings;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
@@ -144,6 +146,14 @@ pub fn workspace_file_reader() -> PlatformPreviewReader {
     PlatformPreviewReader::default().with_ceiling(MAX_PREVIEW_BYTES)
 }
 
+/// Whose rules those of the signed-in `account` are: the name the host saves them under, and the one an
+/// engine is told as it starts and looks them up by. The id itself is personal and stays with the host.
+pub fn policy_account(account: &AccountId) -> Option<AccountPartition> {
+    let name = format!("acct:{}", Sha256Digest::hash_bytes(account.as_str().as_bytes()).to_hex());
+    // A name of this form is always an id. If it were not, nothing is saved as if nobody was signed in.
+    AccountId::new(name).ok().map(|account_id| AccountPartition::Account { account_id })
+}
+
 /// The policy partition a persistent approval scope is saved in, under `account`.
 pub fn partition_of(scope: &ApprovalScope, account: Option<&AccountId>) -> Option<PolicyPartition> {
     let workspace = match scope {
@@ -152,7 +162,7 @@ pub fn partition_of(scope: &ApprovalScope, account: Option<&AccountId>) -> Optio
         ApprovalScope::Once | ApprovalScope::Session => return None,
     };
     let account = match account {
-        Some(account_id) => AccountPartition::Account { account_id: account_id.clone() },
+        Some(account) => policy_account(account)?,
         None => AccountPartition::Anonymous,
     };
     Some(PolicyPartition { account, workspace })

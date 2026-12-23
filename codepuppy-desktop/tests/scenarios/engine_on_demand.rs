@@ -470,7 +470,8 @@ fn managed(root: &TempRoot, folder: &TempRoot, script: &str) -> Arc<ManagedEngin
         entry,
     };
     let limits = ManagedLimits { drain: Duration::from_millis(300), ..ManagedLimits::DEFAULT };
-    let config = ManagedEngineConfig { install, home: Some(folder.path.join("home")), limits };
+    let config =
+        ManagedEngineConfig { install, home: Some(folder.path.join("home")), limits, memory_inject_disabled: false };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap())
 }

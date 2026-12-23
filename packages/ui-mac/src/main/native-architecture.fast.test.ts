@@ -1646,7 +1646,7 @@ test.if(hasRealWorkspace)("G6: a second assembly of the host fails wherever it i
 
 /** Production on another activator, and what that activator is made of. */
 const activatedBy = (activator: string, ...items: string[]) =>
-  chain(edit(BOOTSTRAP, "Arc::new(ManagedEngineActivator::bundled(layout, roots)?)", "Arc::new(" + activator + ")"), appendSource(BOOTSTRAP, items.join("\n")))
+  chain(edit(BOOTSTRAP, "Arc::new(ManagedEngineActivator::bundled(layout, roots, process_variable)?)", "Arc::new(" + activator + ")"), appendSource(BOOTSTRAP, items.join("\n")))
 const byCommand = (launcher: string) => "crate::composition::engine::CommandEngineActivator::command(Arc::new(" + launcher + "))"
 const launcher = (type: string, connects: string) => `impl crate::composition::engine::EngineLauncher for ${type} {
     fn engine_command(&self, _start: &EngineStart) -> Result<ProcessSpec, StartFailure> {

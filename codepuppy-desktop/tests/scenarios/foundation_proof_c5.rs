@@ -43,12 +43,15 @@ use std::time::{Duration, Instant};
 
 use codepuppy_account::{Command as AccountCommand, ProcessEndpointOverrides, RenewalAction, RenewalOutcome};
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, CanonicalDirectory, EnginePurpose, MessageId, ServerOwner, SessionId, WindowId,
+    AccountId, ApprovalRequestId, ApprovalScope, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId,
+    ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::TimestampedIdMint;
-use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Redacted, RevisionToken};
+use codepuppy_contracts::primitives::{
+    AmbiguousCause, EpochFence, MutationFailure, Redacted, RevisionToken, Sha256Digest,
+};
 use codepuppy_contracts::runtime::{RuntimeState, StartupPhase};
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
 use codepuppy_contracts::settings::CodePuppySettings;
@@ -57,7 +60,9 @@ use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
+use codepuppy_desktop::composition::local::{partition_of, persist_rules};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
+use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{ResourceKind, ShutdownReport, StartFailure, StopReport};
 use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostSeams, Surface, WINDOW_SIZE, WindowShell, compose_for_profile,
@@ -66,6 +71,7 @@ use codepuppy_engine::{
     ClientTimeouts, ConnectionPhase, EngineApproval, EngineEndpoint, EngineHttpClient, EngineLiveNotification,
     EngineReadError, HandshakeError, ManagedLimits, ManagedNodeRuntime,
 };
+use codepuppy_permissions::rules::CapabilityRulesDocument;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionsError};
 use codepuppy_session::timeline::{ExecutionStatus, HistorySnapshot, MessageRole};
 use codepuppy_session::{
@@ -526,7 +532,8 @@ impl Machine {
             office_manifest: self.app().join("office-tools.json"),
         };
         let limits = ManagedLimits { start: PATIENCE, ..ManagedLimits::DEFAULT };
-        let config = ManagedEngineConfig { install, home: Some(self.app().join("home")), limits };
+        let config =
+            ManagedEngineConfig { install, home: Some(self.app().join("home")), limits, memory_inject_disabled: false };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let activator = Arc::new(ManagedEngineActivator::new(&self.root.layout(), &roots, config).unwrap());
         let observed = Observed { activator: Arc::clone(&activator), traffic: Arc::clone(&self.traffic) };
@@ -1238,6 +1245,44 @@ fn the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_set
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
 }
 
+/// The switch decides what the engine is told with each request, never what the engine is started with.
+#[test]
+fn memories_that_were_switched_off_when_the_engine_started_reach_it_once_they_are_switched_on() {
+    const EVERYWHERE: &str = "The user reads Welsh";
+    let machine = Machine::new("c5-memory-off");
+    machine.ran_before();
+    let composition = machine.root.compose();
+    let off = json!({ "v": 1, "ui": { "memory": { "inject": false } } });
+    write(composition.layout.path(LayoutKey::Settings), off.to_string().as_bytes());
+    let kept = format!("- [x] {EVERYWHERE}\n");
+    composition.memory.commit_memory(&MemoryScope::UserPrivate, None, kept.as_bytes()).unwrap();
+    let (host, activator) = machine.start();
+    let mut desk = Desk::new(host, &machine);
+    let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
+    desk.settle();
+    assert!(!desk.host.settings_snapshot().ui.unwrap().value.memory.inject);
+    desk.begin_chat(&machine, chat);
+    let told = |desk: &mut Desk, text: &str, reply: &'static str| {
+        desk.say(&machine, chat, text, reply);
+        memory_in(machine.model.turns().last().unwrap())
+    };
+
+    assert_eq!(told(&mut desk, "one", "reply-one"), None);
+    let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
+    for (text, reply, memory) in [("two", "reply-two", Some(EVERYWHERE)), ("three", "reply-three", None)] {
+        desk.set(settings, "settings/tab-memory", "settings/memory-inject");
+        assert_eq!(told(&mut desk, text, reply).as_deref(), memory, "{text}");
+    }
+
+    let turns = machine.model.turns();
+    assert_eq!(turns[2].texts("user"), ["one", "two", "three"], "it is one conversation");
+    assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process, "on one engine");
+    assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
+    println!("path C: memory switched on after the start {:?}", turns.iter().map(memory_in).collect::<Vec<_>>());
+    let (report, _) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+}
+
 #[test]
 fn reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_settings_page() {
     const REASONING: (&str, &str) = ("settings/tab-general", "settings/show-reasoning-summaries");
@@ -1328,6 +1373,74 @@ fn reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_
     assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process, "on one engine");
     assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
     println!("path C: approvals {:?}", machine.traffic.approvals.lock().unwrap());
+    let (report, _) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+}
+
+/// The host keeps the rules of an account under the very name it tells the engine, so either finds them.
+#[test]
+fn what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by() {
+    let machine = Machine::new("c5-always");
+    machine.ran_before();
+    let composition = machine.root.compose();
+    let ask = json!({ "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] });
+    write(composition.layout.path(LayoutKey::Config), ask.to_string().as_bytes());
+    let (host, activator) = machine.start();
+    let mut desk = Desk::new(host, &machine);
+    let chat = desk.open(Surface::Models);
+    desk.settle();
+    desk.begin_chat(&machine, chat);
+    let card = |part: &str| approval_part_key("conversation/approval", part);
+    let asked = || machine.traffic.approvals.lock().unwrap().len();
+    let calls = |desk: &mut Desk, id: &'static str, reply: &'static str| {
+        let input = json!({ "command": "echo c5-always", "description": "say it" });
+        machine.model.answers_next(Answer::Calls { id, tool: "shell", input });
+        machine.model.answers_next(Answer::Whole(reply));
+        desk.send(chat, id);
+    };
+
+    // Allowed for good on the card, which nobody but the user answers.
+    calls(&mut desk, "first", "reply-first");
+    desk.until("the card", |desk| desk.drawn(chat, &card("allow-always")));
+    desk.press(chat, &card("allow-always"));
+    desk.replied(chat, "reply-first");
+
+    // The rule is the engine's own account's, and nobody else's. The id of the account is not in it.
+    let start = EngineStart {
+        purpose: EnginePurpose::Interactive,
+        account_epoch: desk.host.account_snapshot().unwrap().epoch,
+        generation: EngineGeneration::new(99),
+        cancel: CancelFlag::default(),
+    };
+    let told = activator.spec(&start).unwrap().bootstrap.policy_account.expect("somebody is signed in");
+    assert_eq!(told, format!("acct:{}", Sha256Digest::hash_bytes(SUBJECT.as_bytes()).to_hex()));
+    let saved = std::fs::read(composition.layout.path(LayoutKey::PolicyCapabilityRules)).unwrap();
+    let document: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(document["partitions"].as_object().unwrap().keys().collect::<Vec<_>>(), [&told]);
+    assert!(!String::from_utf8_lossy(&saved).contains(SUBJECT));
+
+    // The approval desk finds it: the same command shows no card and runs. The reply would not come if
+    // a card stood.
+    calls(&mut desk, "second", "reply-second");
+    desk.replied(chat, "reply-second");
+
+    // The engine finds what is kept under that name: it does not even ask. The rule is the one of the
+    // project, saved for the user by the host's own writer, as the engine names projects its own way.
+    let account = AccountId::new(SUBJECT).unwrap();
+    let project = desk.host.workspaces_snapshot().open[0].project.clone();
+    let scope = ApprovalScope::Project { project_id: project, workspace_key: String::new() };
+    let rules = CapabilityRulesDocument::decode(&saved).unwrap();
+    let rules = rules.rules_for(&partition_of(&scope, Some(&account)).unwrap());
+    assert_eq!(rules.len(), 1);
+    persist_rules(&composition.policy, &partition_of(&ApprovalScope::User, Some(&account)).unwrap(), rules).unwrap();
+    let before = asked();
+    calls(&mut desk, "third", "reply-third");
+    desk.replied(chat, "reply-third");
+    assert_eq!(asked(), before, "the engine asked nobody");
+
+    assert_eq!(machine.model.turns().last().unwrap().texts("tool"), ["c5-always\n"; 3], "each of them ran");
+    assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
+    println!("path C: the rules are kept under {told}, the engine asked {before} times for 3 calls");
     let (report, _) = desk.end(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
 }

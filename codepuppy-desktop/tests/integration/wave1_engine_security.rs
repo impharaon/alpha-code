@@ -2148,7 +2148,8 @@ mod launch_inputs {
               const { type, revision, credentials } = data
               if (type === "start") start = data
               appendFileSync(`${here}/heard`, `${JSON.stringify(type === "start" ? { type, credentials } : data)}\n`)
-              if (type === "credentials" && revision) post({ type: "credentials.published", revision })
+              const published = { type: "credentials.published", revision }
+              if (type === "credentials" && revision && !existsSync(`${here}/unpublished`)) post(published)
               if (type !== "fence-revision" || verdict() === "silence") return
               post({ type: `fence-revision-${verdict()}`, revision, detail: "as the test wants it" })
             })
@@ -2226,6 +2227,12 @@ mod launch_inputs {
                 self.hears("answered", |answer| {
                     self.heard("answered").len() > before && answer["path"] == path && answer["status"] == 200
                 });
+            }
+
+            /// Whether it says so when it works by new credentials.
+            fn confirms_credentials(&self, says: bool) {
+                let silent = self.app.join("unpublished");
+                if says { std::fs::remove_file(silent).unwrap() } else { std::fs::write(silent, "").unwrap() }
             }
 
             fn takes_fences(&self, verdict: &str) {
@@ -2420,6 +2427,59 @@ mod launch_inputs {
         }
 
         #[test]
+        fn credentials_the_engine_did_not_confirm_are_given_to_it_again() {
+            let bench = Bench::new("s3a1-unconfirmed");
+            let extension = Extension::of(&bench);
+            let connectors = Connectors::new(Some("one"));
+            bench.activator.connect_with(connectors.clone());
+            let engine = bench.run(EPOCH);
+            let refresh = || assert!(bench.activator.refresh_models(engine.instance));
+            // Everything it was told and said before is through once it has an answer over the same pipe.
+            let pushed = || {
+                assert!(extension.pull().is_some());
+                let told = extension.heard("credentials").into_iter().filter(|told| told.get("revision").is_some());
+                told.map(|told| (told["revision"].as_u64().unwrap(), values(&told["credentials"]))).collect::<Vec<_>>()
+            };
+            let two = |revisions: &[u64]| -> Vec<_> {
+                revisions.iter().map(|revision| (*revision, vec![String::from("two")])).collect()
+            };
+            refresh();
+            assert_eq!(pushed(), [], "it was started with them");
+
+            extension.confirms_credentials(false);
+            connectors.have(Some("two"));
+            refresh();
+            refresh();
+            assert_eq!(pushed(), two(&[1]), "its word may still be on the way");
+            // Longer than it may take.
+            let wait = || std::thread::sleep(Duration::from_millis(1_100));
+            wait();
+            refresh();
+            assert_eq!(pushed(), two(&[1, 2]), "it never said that it works by them");
+            // Late, and about the ones before.
+            extension.say(&json!({ "type": "credentials.published", "revision": 1 }));
+            wait();
+            assert_eq!(pushed().len(), 2);
+            refresh();
+            assert_eq!(pushed(), two(&[1, 2, 3]));
+            extension.say(&json!({ "type": "credentials.published", "revision": 3 }));
+            wait();
+            assert_eq!(pushed().len(), 3);
+            refresh();
+            assert_eq!(pushed().len(), 3, "it has them");
+
+            extension.confirms_credentials(true);
+            connectors.have(Some("three"));
+            refresh();
+            assert_eq!(pushed().last(), Some(&(4, vec![String::from("three")])));
+            wait();
+            refresh();
+            assert_eq!(pushed().len(), 4);
+            assert!(extension.heard("codepuppy.reload.request").is_empty(), "nothing is loaded again for that");
+            bench.stop(&engine);
+        }
+
+        #[test]
         fn an_engine_that_starts_while_the_connectors_cannot_tell_gets_their_credentials_later() {
             let bench = Bench::new("s3a1-late");
             let extension = Extension::of(&bench);
@@ -2597,11 +2657,43 @@ mod launch_inputs {
             let data_root = CanonicalDirectory::new(data_root.to_str().unwrap()).unwrap();
             assert_eq!(grant(&data_root), Err(MutationFailure::definite(FenceGrantFailure::Refused)));
             let gone = EngineGeneration::new(generation.get() + 7);
-            assert_eq!(engine.open_directory(gone, &data_root, SOON), DirectoryOpened::NoFence);
+            assert_eq!(engine.open_directory(gone, &data_root, SOON), DirectoryOpened::Unconfirmed);
             assert_eq!((told().len(), on_record(&bench).len()), (4, 2));
             assert_eq!(extension.heard("start").len(), 1, "nothing was started again");
             assert_eq!(engine.running_generation(), Some(generation));
             engine.give_back(held);
+        }
+
+        /// The engine that asked ended before it could be told, or its pipe takes nothing any more. Neither
+        /// says that there is no fence.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_folder_no_engine_was_told_of_is_not_kept() {
+            let bench = Bench::new("s3a1-untold");
+            let extension = Extension::of(&bench);
+            let folders = Folders::of("s3a1-untold");
+            let folder = folders.make("one");
+            let (engine, _) = lazy(bench.activator.clone(), Arc::new(SystemClock::new()));
+            let engine = Arc::new(engine);
+            let held = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
+            let gone = EngineGeneration::new(engine.running_generation().unwrap().get() + 7);
+            let stores = bench.root.compose().policy;
+            let approvals = ProjectDirectoryApprovals {
+                local: LocalDirectoryApprovals { stores: &stores, account: None },
+                project: None,
+                engine: Some(Arc::clone(&engine)),
+            };
+            let fence = EpochFence { account_epoch: EPOCH, engine_generation: gone, workspace_id: None };
+            let granted = approvals.grant_fence_directory(&folder, &fence);
+            assert!(matches!(granted, Err(MutationFailure::Ambiguous { .. })), "{granted:?}");
+            assert!(on_record(&bench).is_empty());
+            engine.give_back(held);
+            assert!(extension.heard("fence-revision").is_empty());
+
+            let bench = Bench::new("s3a1-stopped");
+            let stopped = bench.run(EPOCH);
+            bench.stop(&stopped);
+            assert_eq!(stopped.live.open_directory(&folder, SOON), DirectoryOpened::Unconfirmed);
         }
 
         /// The same through the card of a chat: the host opens the folder in the engine that asks before it

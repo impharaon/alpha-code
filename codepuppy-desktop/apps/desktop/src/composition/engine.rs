@@ -147,9 +147,9 @@ pub enum DirectoryOpened {
     Opened,
     /// The engine goes on with the fence it had.
     Refused,
-    /// It did not say which of the two in time.
+    /// It did not say which of the two in time, or ended before it could be told.
     Unconfirmed,
-    /// There is no fence to open the folder in: no such engine runs, or this system gives it none.
+    /// The engine runs without a fence, as on a system that gives it none.
     NoFence,
 }
 
@@ -1105,7 +1105,7 @@ impl LazyEngine {
     }
 
     /// Opens `directory` in the fence of the engine of `generation`. See
-    /// [`EngineLivePort::open_directory`].
+    /// [`EngineLivePort::open_directory`]. One that is gone confirms nothing.
     pub fn open_directory(
         &self,
         generation: EngineGeneration,
@@ -1113,7 +1113,7 @@ impl LazyEngine {
         limit: Duration,
     ) -> DirectoryOpened {
         self.on_live_of(generation, "permissions.directory", |live| live.open_directory(directory, limit))
-            .unwrap_or(DirectoryOpened::NoFence)
+            .unwrap_or(DirectoryOpened::Unconfirmed)
     }
 
     /// Gives the running engine of `purpose` the credentials that count now. See

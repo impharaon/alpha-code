@@ -10,7 +10,6 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -176,6 +175,8 @@ impl WindowShell {
         if let Some(summary) = self.host.window(self.window) {
             name_menus(summary.locale);
         }
+        let reached = screen.clone();
+        self.host.wake_on_launch(move || reached.wake());
         let ticked = screen.clone();
         // Without the thread the schedule still runs whenever a window draws.
         self.host.start_background_schedule_ticker(TICK_EVERY, move || ticked.wake()).ok();
@@ -276,8 +277,7 @@ impl WindowShell {
 
     /// The application was started again: the folder that launch names opens in a window of its own,
     /// its links land, and without either the application comes forward.
-    fn take_launch(&self, arguments: Vec<OsString>) {
-        let LaterLaunch { workspace, links } = later_launch(arguments);
+    fn take_launch(&self, LaterLaunch { workspace, links }: LaterLaunch) {
         let nothing_asked = workspace.is_none() && links.is_empty();
         if let Some(folder) = workspace {
             self.host.open_window_in(folder);
@@ -309,7 +309,7 @@ fn window_link(shell: &mut WindowShell, link: &str, _tx: &mut Tx) {
 }
 
 fn window_launch(shell: &mut WindowShell, launch: LaunchArgs, _tx: &mut Tx) {
-    shell.take_launch(launch.args);
+    shell.take_launch(later_launch(launch.args));
 }
 
 fn window_menu(shell: &mut WindowShell, command: Command, _tx: &mut Tx) {
@@ -426,6 +426,9 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 /// Redraws a window when another window, a background write or a memory read changed what it
 /// shows. The automations are due whatever page is open, so every window keeps them going.
 fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
+    for launch in shell.host.later_launches() {
+        shell.take_launch(launch);
+    }
     shell.host.run_due_work();
     shell.show_new_windows();
     shell.refresh_menu();

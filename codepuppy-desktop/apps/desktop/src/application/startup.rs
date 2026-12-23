@@ -20,6 +20,7 @@ use codepuppy_contracts::runtime::{
 use codepuppy_storage::CredentialFileStore;
 
 use super::*;
+use crate::bootstrap::LaterLaunch;
 use crate::runtime::{CacheCounters, DROP_GRACE, ResourceKind, ShutdownReport};
 
 /// How long the schedule without a window rests between two looks while work is on its way, and while
@@ -436,18 +437,37 @@ impl DesktopHost {
     }
 
     /// Has this host take the launches that reach `instance`, the place of this process on its data root.
+    /// It keeps that place until it has gone.
     pub fn answer_launches(&self, instance: RunningInstance) {
         self.core.borrow_mut().instance = Some(instance);
     }
 
-    /// Ends the host's background work: waiting requests are told, engines and terminals this process
-    /// started stop and other engines are only disconnected, settings and memory writes land and the
-    /// lanes finish what they hold. All of it shares the one deadline `within` from now. What is not done by then is
-    /// left behind and counted in the report, never waited for.
+    /// Has `wake` called, on any thread, when a later launch has arrived.
+    pub(crate) fn wake_on_launch(&self, wake: impl Fn() + Send + Sync + 'static) {
+        if let Some(instance) = &self.core.borrow().instance {
+            instance.on_launch(wake);
+        }
+    }
+
+    /// The later launches that arrived since the last look, in order.
+    pub(crate) fn later_launches(&self) -> Vec<LaterLaunch> {
+        let launches = self.core.borrow().instance.as_ref().map(RunningInstance::take_launches);
+        launches.unwrap_or_default().into_iter().map(LaterLaunch::from).collect()
+    }
+
+    /// Ends the host's background work: later launches are not taken any more, waiting requests are told,
+    /// engines and terminals this process started stop and other engines are only disconnected, settings
+    /// and memory writes land and the lanes finish what they hold. All of it shares the one deadline
+    /// `within` from now. What is not done by then is left behind and counted in the report, never waited
+    /// for.
     pub fn shutdown(&self, within: Duration) -> ShutdownReport {
         let deadline = Instant::now() + within;
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
+        // A launch from now on waits for the end of this process and runs after it.
+        if let Some(instance) = &core.instance {
+            instance.close();
+        }
         // Nothing due starts any more.
         core.ticker = None;
         core.server.starting.clear();

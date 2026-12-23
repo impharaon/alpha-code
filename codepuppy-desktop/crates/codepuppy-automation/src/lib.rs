@@ -188,9 +188,13 @@ pub trait AutomationEnginePort: Send + Sync {
 /// is answered by policy or waits for a person. An engine that starts knows of none.
 pub trait UnattendedRunsPort: Send + Sync {
     /// Puts `runs` in place of what the engine was told before and waits, for a limited time, until it
-    /// works by them. `false` when it did not say so: no turn of theirs may start then. An engine that
+    /// works by them. `None` when it did not say so: no turn of theirs may start then. An engine that
     /// works by them already is not told again.
-    fn confirm(&self, runs: &[StagedPromptRef]) -> bool;
+    ///
+    /// A run is staged and steered through what this returns and through nothing else: that reaches
+    /// only an engine that confirmed `runs`. When another one took its place meanwhile, that one
+    /// confirms them first, or gets nothing.
+    fn confirm(&self, runs: &[StagedPromptRef]) -> Option<Box<dyn AutomationEnginePort + '_>>;
     /// The same without waiting, and only for an engine that runs.
     fn tell(&self, runs: &[StagedPromptRef]);
 }

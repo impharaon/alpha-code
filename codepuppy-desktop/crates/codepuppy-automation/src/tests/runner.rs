@@ -734,6 +734,25 @@ fn another_engine_hears_of_the_runs_that_go_on_and_steers_none_before_it_confirm
     assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (1, 1));
 }
 
+#[test]
+fn a_switch_lost_with_its_engine_is_only_repeated_on_one_that_confirmed_the_run() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, brief());
+    harness.engine.end_before_next_steer(0);
+    let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
+    assert_eq!(harness.engine.execution_count(), 1, "the next engine knows the run before its turn starts");
+    assert!(matches!(started(&outcome).1, RunPhase::Running { .. }), "{outcome:?}");
+
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, brief());
+    harness.engine.end_before_next_steer(1);
+    let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
+    assert_eq!((started(&outcome).1, harness.engine.execution_count()), (&RunPhase::Staged, 0));
+    let followed = service.follow(&BTreeSet::new(), &harness.ctx());
+    assert!(matches!(followed[0].phase, RunPhase::Running { .. }), "{followed:?}");
+    assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (1, 1));
+}
+
 /// The stored task asks to run as `agent`.
 fn asks_to_run_as(harness: &Harness, agent: &str) -> AutomationService {
     let mut document: serde_json::Value = serde_json::from_slice(&harness.storage.get().unwrap()).unwrap();

@@ -548,14 +548,18 @@ impl AutomationService {
             session_id: ctx.ids.mint_session_id()?,
             message_id: ctx.ids.mint_message_id()?,
         };
-        if !refused {
+        let engine = if refused {
+            None
+        } else {
             let mut unattended = self.unattended();
             unattended.push(staged.clone());
-            if !ctx.unattended.confirm(&unattended) {
+            let confirmed = ctx.unattended.confirm(&unattended);
+            if confirmed.is_none() {
                 self.tell_unattended(ctx);
                 return Err(DomainError::UnattendedUnconfirmed);
             }
-        }
+            confirmed
+        };
         let now = ctx.clock.now_utc();
         let refusal = RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused };
         self.document.runs.push(RunRecord {
@@ -564,7 +568,7 @@ impl AutomationService {
             slot: slot.slot,
             catch_up: slot.catch_up,
             staged: staged.clone(),
-            phase: if refused { refusal.clone() } else { RunPhase::PendingStage },
+            phase: if engine.is_none() { refusal.clone() } else { RunPhase::PendingStage },
             started_at: now,
             updated_at: now,
             cloud_jobs: Vec::new(),
@@ -574,11 +578,11 @@ impl AutomationService {
             self.tell_unattended(ctx);
             return Err(error);
         }
-        if refused {
+        let Some(engine) = engine else {
             // The next change writes the shorter history.
             self.prune_history(&slot.automation);
             return Ok(BeginOutcome::Started { run_id, phase: refusal });
-        }
+        };
         let request = StageRequest {
             staged,
             automation: slot.automation.clone(),
@@ -586,7 +590,7 @@ impl AutomationService {
             delivery: PromptDelivery::Queue,
             resume: false,
         };
-        match ctx.engine.stage(&request) {
+        match engine.stage(&request) {
             Ok(()) => self.set_phase(&run_id, RunPhase::Staged, ctx),
             Err(MutationFailure::Definite { .. }) => {
                 self.set_phase(&run_id, RunPhase::Failed { reason: RunFailureReason::EngineRefused }, ctx);
@@ -684,7 +688,7 @@ impl AutomationService {
         looked_up.retain(|(run, _)| !deleted.contains(&run.run_id));
         if !looked_up.iter().any(|(_, standing)| *standing == Standing::Queued) {
             self.tell_unattended(ctx);
-        } else if ctx.unattended.confirm(&self.unattended()) {
+        } else if ctx.unattended.confirm(&self.unattended()).is_some() {
             for (run, _) in looked_up.iter_mut().filter(|(_, standing)| *standing == Standing::Queued) {
                 self.steer(&run.run_id, ctx);
                 run.phase = self.phase_of(&run.run_id);
@@ -862,16 +866,15 @@ impl AutomationService {
     /// Switches the staged item to `steer` and reads where it stands. The switch's receipt
     /// does not count: an item still queued is switched once more and probed again, and the run
     /// records what the latest probe shows, so a switch that took is Running at once. On an engine that
-    /// does not know the run as unattended nothing is switched, and the run stays staged.
+    /// does not know the run as unattended nothing is switched, and the run stays staged; that is as
+    /// true of one that took the place of the first between the two switches.
     fn steer(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) {
         let Some(staged) = self.run(run_id).map(|run| run.staged.clone()) else { return };
-        if !ctx.unattended.confirm(&self.unattended()) {
-            return;
-        }
-        let _ = ctx.engine.steer(&staged);
+        let Some(engine) = ctx.unattended.confirm(&self.unattended()) else { return };
+        let _ = engine.steer(&staged);
         let mut probe = ctx.engine.probe(&staged);
         if probe == (StagedProbe::Pending { delivery: PromptDelivery::Queue }) {
-            let _ = ctx.engine.steer(&staged);
+            let _ = engine.steer(&staged);
             probe = ctx.engine.probe(&staged);
         }
         self.apply_probe(run_id, probe, &BTreeSet::new(), ctx);

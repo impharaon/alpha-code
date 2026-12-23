@@ -7,7 +7,8 @@
 //!
 //! Nobody attends a run, and the desktop's extension in the engine has to know that before the turn
 //! starts: otherwise what the run asks for waits for a person until it runs out. [`UnattendedList`]
-//! hands every engine the whole list and waits until it works by it.
+//! hands every engine the whole list and waits until it works by it. What a run needs of an engine is
+//! then asked under the very lease that engine confirmed the list under, so it never reaches another.
 //!
 //! [`ScheduleWatch`] is what the schedule's poll remembers. The poll reads the published copy of the
 //! state and never the host itself, which a worker may be holding while it talks to the engine.
@@ -32,8 +33,8 @@ use codepuppy_engine::sidecar_wire::UnattendedSession;
 use codepuppy_platform::WakeDetector;
 use feature_automation::TaskField;
 
-use crate::composition::engine::{EngineDemand, EngineHold, LazyEngine};
-use crate::runtime::ResourceKey;
+use crate::composition::engine::{EngineDemand, EngineRuntimePorts, HeldEngine, LazyEngine};
+use crate::runtime::{IdleBlocker, ResourceKey};
 
 /// How often a run that has not ended is looked up.
 pub(crate) const FOLLOW_EVERY: Duration = Duration::from_secs(5);
@@ -112,20 +113,25 @@ pub enum AutomationError {
     Domain(#[from] DomainError),
 }
 
+/// Nothing is known to have arrived.
+fn unanswered() -> MutationFailure<EngineRefusal> {
+    MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Transport }
+}
+
 /// Stands in for the engine while none is connected: nothing reaches it, and a probe says so.
 struct NoEngine;
 
 impl AutomationEnginePort for NoEngine {
     fn stage(&self, _: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
-        Err(MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Transport })
+        Err(unanswered())
     }
 
     fn steer(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
-        Err(MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Transport })
+        Err(unanswered())
     }
 
     fn cancel(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
-        Err(MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Transport })
+        Err(unanswered())
     }
 
     fn probe(&self, _: &StagedPromptRef) -> StagedProbe {
@@ -133,9 +139,12 @@ impl AutomationEnginePort for NoEngine {
     }
 }
 
+/// One engine the registry runs: a later one in its place has a later generation.
+type RunningEngine = (ResourceKey, LeaseGeneration);
+
 /// The list of unattended runs an engine was handed last.
 struct Told {
-    engine: (ResourceKey, LeaseGeneration),
+    engine: RunningEngine,
     runs: Vec<StagedPromptRef>,
     /// It said that it works by them.
     confirmed: bool,
@@ -144,29 +153,27 @@ struct Told {
 type ToldLast = Arc<Mutex<Option<Told>>>;
 
 /// Hands the engine of automation runs the list of those nobody attends.
-struct UnattendedList {
-    /// `None` for an engine that is always there: it has no extension that would ask anybody.
-    engine: Option<Arc<LazyEngine>>,
+struct UnattendedList<'a> {
+    engine: &'a dyn AutomationEnginePort,
+    /// The engine behind it. `None` for one that is always there: it has no extension that would ask
+    /// anybody.
+    on_demand: Option<&'a Arc<LazyEngine>>,
     demand: EngineDemand,
-    told: ToldLast,
+    told: &'a ToldLast,
 }
 
-impl UnattendedList {
-    fn new(engine: Option<&Arc<LazyEngine>>, demand: EngineDemand, told: &ToldLast) -> Self {
-        Self { engine: engine.cloned(), demand, told: Arc::clone(told) }
-    }
-
-    /// Hands `engine`, the one that runs now, the list unless it was handed that one already. Whether it
-    /// works by it.
-    fn publish(&self, engine: &LazyEngine, runs: &[StagedPromptRef], limit: Duration) -> bool {
-        let purpose = self.demand.purpose;
-        let running = engine.key(purpose).ok().and_then(|key| {
-            let slot = engine.registry().view(&key).filter(|slot| slot.state() == RuntimeState::Ready)?;
-            Some((key, slot.generation))
-        });
-        let Some(running) = running else { return false };
+impl UnattendedList<'_> {
+    /// Hands `engine` the list through `send` unless it was handed that one already. Whether it works
+    /// by it.
+    fn publish(
+        &self,
+        engine: RunningEngine,
+        runs: &[StagedPromptRef],
+        limit: Duration,
+        send: impl FnOnce(Vec<UnattendedSession>, Duration) -> UnattendedDelivery,
+    ) -> bool {
         let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
-        let last = told.as_ref().filter(|told| told.engine == running);
+        let last = told.as_ref().filter(|told| told.engine == engine);
         // An engine that was told nothing knows of no run.
         let (same, confirmed) = last.map_or((runs.is_empty(), true), |told| (told.runs == runs, told.confirmed));
         if same && (confirmed || limit.is_zero()) {
@@ -177,29 +184,117 @@ impl UnattendedList {
             agent: Some(String::from(AUTOMATIC_AGENT)),
             prompt_id: staged.message_id.as_str().to_owned(),
         });
-        let delivery = engine.publish_unattended(purpose, sessions.collect(), limit);
+        let delivery = send(sessions.collect(), limit);
         let confirmed = delivery == UnattendedDelivery::Acknowledged;
         if delivery != UnattendedDelivery::NotDelivered {
-            *told = Some(Told { engine: running, runs: runs.to_vec(), confirmed });
+            *told = Some(Told { engine, runs: runs.to_vec(), confirmed });
         }
         confirmed
     }
+
+    /// Runs `call` on an engine that works by `runs`: the one that runs, or one started for it. It is
+    /// held from before it is told of them until `call` is done, so `call` reaches no other engine.
+    /// `None` when it did not confirm them or is gone; `call` was not run then.
+    fn on_confirmed<T>(
+        &self,
+        engine: &LazyEngine,
+        runs: &[StagedPromptRef],
+        call: impl FnOnce(&EngineRuntimePorts) -> T,
+    ) -> Option<T> {
+        let held = engine.request_blocking(LeaseOwner::Application, self.demand).ok()?;
+        let answer = self.on_held(engine, &held, runs, call);
+        engine.give_back(held);
+        answer
+    }
+
+    fn on_held<T>(
+        &self,
+        engine: &LazyEngine,
+        held: &HeldEngine,
+        runs: &[StagedPromptRef],
+        call: impl FnOnce(&EngineRuntimePorts) -> T,
+    ) -> Option<T> {
+        // The key is that of the account signed in now, so an engine of an earlier one is not in use.
+        let in_use = || {
+            let key = engine.key(self.demand.purpose).ok()?;
+            let occupied = engine.registry().occupy_under(&key, held.lease(), IdleBlocker::InFlight)?;
+            Some((key, occupied))
+        };
+        let ports = held.ports();
+        if ports.live.extension_active() {
+            let (key, _asked) = in_use()?;
+            let send = |sessions, limit| ports.live.publish_unattended(sessions, limit);
+            if !self.publish((key, held.lease().generation), runs, UNATTENDED_WITHIN, send) {
+                return None;
+            }
+        }
+        // The account may have changed while the engine took its time to answer.
+        let _called = in_use()?;
+        Some(call(ports))
+    }
 }
 
-impl UnattendedRunsPort for UnattendedList {
-    fn confirm(&self, runs: &[StagedPromptRef]) -> bool {
-        let Some(engine) = &self.engine else { return true };
-        // The engine the run is about to be sent to, kept until it has answered.
-        let Ok(held) = engine.request_blocking(LeaseOwner::Application, self.demand) else { return false };
-        let has_extension = held.ports().live.extension_active();
-        let _held = EngineHold::new(Arc::clone(engine), held);
-        !has_extension || self.publish(engine, runs, UNATTENDED_WITHIN)
+impl UnattendedRunsPort for UnattendedList<'_> {
+    fn confirm(&self, runs: &[StagedPromptRef]) -> Option<Box<dyn AutomationEnginePort + '_>> {
+        if let Some(on_demand) = self.on_demand {
+            self.on_confirmed(on_demand, runs, |_| ())?;
+        }
+        Some(Box::new(ConfirmedEngine { list: self, runs: runs.to_vec() }))
     }
 
     fn tell(&self, runs: &[StagedPromptRef]) {
-        if let Some(engine) = &self.engine {
-            self.publish(engine, runs, Duration::ZERO);
+        let Some(engine) = self.on_demand else { return };
+        let purpose = self.demand.purpose;
+        let running = engine.key(purpose).ok().and_then(|key| {
+            let slot = engine.registry().view(&key).filter(|slot| slot.state() == RuntimeState::Ready)?;
+            Some((key, slot.generation))
+        });
+        if let Some(running) = running {
+            let send = |sessions, limit| engine.publish_unattended(purpose, sessions, limit);
+            self.publish(running, runs, Duration::ZERO, send);
         }
+    }
+}
+
+/// The engine that works by `runs`. Each call holds the engine it reaches and has it confirm them
+/// first, which costs nothing while it is the one that did before.
+struct ConfirmedEngine<'a> {
+    list: &'a UnattendedList<'a>,
+    runs: Vec<StagedPromptRef>,
+}
+
+impl AutomationEnginePort for ConfirmedEngine<'_> {
+    fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+        let Some(engine) = self.list.on_demand else { return self.list.engine.stage(request) };
+        let staged = self.list.on_confirmed(engine, &self.runs, |ports| {
+            let staged = ports.automation.stage(request);
+            if !matches!(staged, Err(MutationFailure::Definite { .. })) {
+                // The run keeps the engine until it is settled.
+                engine.turn_started_in(&request.staged.session_id, ports.generation);
+            }
+            staged
+        });
+        staged.unwrap_or_else(|| Err(unanswered()))
+    }
+
+    fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+        let Some(engine) = self.list.on_demand else { return self.list.engine.steer(staged) };
+        let steered = self.list.on_confirmed(engine, &self.runs, |ports| {
+            let steered = ports.automation.steer(staged);
+            if steered.is_ok() {
+                engine.turn_started_in(&staged.session_id, ports.generation);
+            }
+            steered
+        });
+        steered.unwrap_or_else(|| Err(unanswered()))
+    }
+
+    fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+        self.list.engine.cancel(staged)
+    }
+
+    fn probe(&self, staged: &StagedPromptRef) -> StagedProbe {
+        self.list.engine.probe(staged)
     }
 }
 
@@ -350,8 +445,9 @@ impl AutomationHost {
     pub(crate) fn restore(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) {
         self.service = AutomationService::load(self.storage.as_ref());
         if let (Ok(service), Some(engine)) = (self.service.as_mut(), self.engine.as_ref()) {
-            let unattended = UnattendedList::new(self.on_demand.as_ref(), SCHEDULED, &self.told);
             let (engine, storage) = (engine.as_ref(), self.storage.as_ref());
+            let on_demand = self.on_demand.as_ref();
+            let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told: &self.told };
             let ctx = AutomationContext { engine, unattended: &unattended, storage, ids, clock };
             self.recovered = service.recover_on_startup(&ctx);
         }
@@ -406,7 +502,8 @@ impl AutomationHost {
             None if needs_engine => return Err(AutomationError::EngineOffline),
             None => &NoEngine,
         };
-        let unattended = UnattendedList::new(self.on_demand.as_ref(), SCHEDULED, &self.told);
+        let on_demand = self.on_demand.as_ref();
+        let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told: &self.told };
         let ctx = AutomationContext { engine, unattended: &unattended, storage: self.storage.as_ref(), ids, clock };
         Ok(act(service, &ctx)?)
     }
@@ -442,7 +539,8 @@ impl AutomationHost {
             return self.with(true, ids, clock, |service, ctx| service.run_now(id, ctx));
         };
         let by_hand = on_demand.automation(BY_HAND.policy, BY_HAND.reason);
-        let unattended = UnattendedList::new(Some(&on_demand), BY_HAND, &self.told);
+        let told = Arc::clone(&self.told);
+        let unattended = UnattendedList { engine: &by_hand, on_demand: Some(&on_demand), demand: BY_HAND, told: &told };
         let begun = self.with(true, ids, clock, |service, ctx| {
             service.run_now(id, &AutomationContext { engine: &by_hand, unattended: &unattended, ..*ctx })
         });

@@ -12,9 +12,11 @@
 // inside the test program of `tests/integration/candidate_packaging_and_backup.rs`, because the program itself saves nothing without
 // a window. It is ended in the middle of that work, and the older client has to go on.
 //
-// The kernel ends a native program that reads or writes the older client's data, or the keychains and the application data of whoever
-// runs this. Only the engine start goes without that, because an engine has a sandbox of its own; the files it opens are watched
-// instead. What holds is written to EVIDENCE.
+// The two directions are not held alike. The kernel ends a native program that reads or writes the older client's data, or the
+// keychains and the application data of whoever runs this. Nothing stops the older client from going to the native data, nor the
+// native engine start, which has a sandbox of its own and cannot be put into another: those are looked at. `lsof` lists their open
+// files and connections every so often, so a short access can be missed; what the older client writes is found by its marks in the
+// native files, and after the native programs ended by a digest of every byte of their data root. What holds is written to EVIDENCE.
 import { Database } from "bun:sqlite"
 import { execFileSync, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -32,6 +34,8 @@ const EVIDENCE = join(repository, "docs/verification/2026-12-23-t09-clean-root-c
 const NATIVE_TEST = "candidate_packaging_and_backup"
 const NATIVE_CASE = "an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once"
 const TRACE = "T09-TRACE "
+/** Marks the home of a run. The test program works in no home without it, so never in that of whoever runs this. */
+const SANDBOX_MARK = ".codepuppy-coexistence-sandbox"
 /** The Electron copy of a run has an identity of its own: macOS keeps preferences by it, whatever the home is. */
 const COPY_ID = "com.tide.codepuppy.coexistence-check"
 const OLDER_ID = BUNDLE_IDS.dev.replace(".native", "")
@@ -285,6 +289,7 @@ async function main() {
   }
   // Each client has its programs and temporary files in a folder of its own, by which its processes are told apart. The home is one.
   const [home, olderFolder, nativeFolder] = [at("home"), at("older"), at("native")]
+  writeFileSync(join(home, SANDBOX_MARK), "")
   const support = at("home", "Library/Application Support")
   const nativeRoot = join(support, BUNDLE_IDS.dev)
   const [log, due, stop, output] = ["changes.log", "due", "stop", "output.log"].map((name) => join(folder, name)) as [string, string, string, string]
@@ -436,6 +441,7 @@ async function main() {
     const filesOf = (seen: { opened: string[] }) => seen.opened.filter((path) => path.startsWith(`${folder}/`) && statSync(path, { throwIfNoEntry: false })?.isDirectory() !== true)
     const both = filesOf(olderSeen).filter((path) => filesOf(nativeSeen).includes(path))
     expect(both.length === 0, `both clients opened ${both.join(", ")}`)
+    // Seen in samples, not refused: this is all there is against the older client in the native data root and for the engine start.
     const inside = (path: string, folders: readonly string[]) => folders.some((one) => path === one || path.startsWith(`${one}/`))
     const nativeForeign = nativeSeen.opened.filter((path) => inside(path, [...developerFolders(), olderRoot]))
     // The older client runs from this checkout, and may open that.
@@ -498,6 +504,7 @@ async function main() {
         trap: "SIGKILL on file-read-data and file-write*, for every native program but the engine start",
         trapped: ["the older client's data root", "~/Library/Keychains", "~/Library/Application Support"],
         trapProof: caught.signal,
+        observedOnly: ["the older client in the native data root", "the files and connections of the native engine start"],
         filesOpenedByBoth: both.length,
         nativeFilesHoldingOlderData: adopted.length,
         olderFilesHoldingNativeData: leaked.length,

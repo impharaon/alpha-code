@@ -95,10 +95,11 @@ fn layout_at(channel: BuildChannel, root: &Path) -> DataRootLayout {
     DataRootLayout { channel, root: DataRoot::new(root.to_path_buf()).unwrap() }
 }
 
-/// A computer whose data root of `channel` lies where the operating system puts it, below `support`.
+/// A computer whose data root of `channel` lies where the operating system puts it, below `support`. It goes
+/// with `support`, and not with the world.
 fn world_beside(name: &str, channel: BuildChannel, support: &Path) -> World {
     let mut world = World::new(name);
-    let root = TempRoot { path: support.join(native_data_dir(channel)), channel };
+    let root = TempRoot::borrowed(support.join(native_data_dir(channel)), channel);
     world.engine = Engine::start(&root.path);
     world.root = root;
     world
@@ -176,7 +177,10 @@ fn every_channel_starts_on_a_clean_owner_only_root_of_its_own() {
         let inside = layout_at(BuildChannel::Prod, &computer.path.join(electron));
         assert_eq!(prepare_channel_root(&inside), Err(RootPreparationError::ElectronRoot(electron)));
     }
-    drop(roots);
+    for (root, world) in roots {
+        drop(world);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     assert_eq!(tree(&computer.path), before, "the older clients are as they were");
 }
 
@@ -455,8 +459,9 @@ const SANDBOX_MARK: &str = ".codepuppy-coexistence-sandbox";
 /// Begins each line that says what the desktop has done so far.
 const TRACE: &str = "T09-TRACE ";
 
-/// Where the operating system puts the data of applications in the shared `home`.
+/// Where the operating system puts the data of applications in the shared `home`, which has to carry the mark.
 fn shared_support(home: &Path) -> PathBuf {
+    assert!(home.join(SANDBOX_MARK).is_file(), "{home:?} has no {SANDBOX_MARK}: it is not a home of the script");
     home.join("Library/Application Support")
 }
 

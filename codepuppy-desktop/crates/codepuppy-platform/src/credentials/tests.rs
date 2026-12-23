@@ -404,6 +404,18 @@ mod real_keychain {
         assert_eq!(sealer.open(&sealed), Err(SealError::Unreadable), "a new key does not bring the old one back");
     }
 
+    /// What `security <question>` says of the keychains of whoever runs the tests: it names no file on purpose
+    /// and only reads. A user without a default keychain has no answer to the second; any other failure is one.
+    fn asked_of_the_user(question: &str) -> Result<String, String> {
+        let answer = Command::new(SECURITY).arg(question).output().unwrap();
+        let complaint = String::from_utf8_lossy(&answer.stderr).into_owned();
+        let nothing = question == "default-keychain" && complaint.contains("A default keychain could not be found.");
+        if answer.status.success() || nothing {
+            return Ok(String::from_utf8_lossy(&answer.stdout).into_owned());
+        }
+        Err(format!("{question}: {}: {complaint}", answer.status))
+    }
+
     /// The user's search list and default keychain never name the file, and nothing is left of it.
     #[test]
     fn a_keychain_of_its_own_is_unknown_to_the_user_and_leaves_nothing() {
@@ -411,10 +423,10 @@ mod real_keychain {
         let sealer = keychain.sealer(label().account());
         let sealed = sealer.seal(&byok_payload()).unwrap();
         for question in ["list-keychains", "default-keychain"] {
-            let answer = Command::new(SECURITY).arg(question).output().unwrap();
-            let named = String::from_utf8_lossy(&answer.stdout).into_owned();
+            let named = asked_of_the_user(question).unwrap();
             assert!(!named.contains("isolated.keychain-db"), "{question}: {named}");
         }
+        assert!(asked_of_the_user("no-such-question").is_err(), "a failed question is not an answer");
         let folder = keychain.folder.clone();
         assert!(keychain.file.is_file());
         drop(keychain);

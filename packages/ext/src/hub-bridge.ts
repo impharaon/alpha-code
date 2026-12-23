@@ -163,6 +163,8 @@ export type HubBridge = {
 }
 
 const DEFAULT_TIMEOUT_MS = 20_000
+/** `start` / `prepare` 等 main 把整段视频传完才有应答;按普通问答的时限放弃,会丢掉已经上传、已经计费的那次请求的 requestId。 */
+const VIDEO_UPLOAD_TIMEOUT_MS = 10 * 60_000
 
 /** `codepuppy.hub.status.request` → `codepuppy.hub`: a request and its reply share it (`cloud.access.get` → `cloud.access`). */
 function protocolOf(message: unknown) {
@@ -388,7 +390,12 @@ export function createHubBridge(
     bindPackageManagerShell: async (input) => { await packageManagerControl({ op: "bind", ...input }) },
     finishPackageManagerExecution: async (input) => { await packageManagerControl({ op: "finish", ...input }) },
     cancelPackageManagerExecution: async (input) => { await packageManagerControl({ op: "cancel", ...input }) },
-    video: (input) => ask((id)=>({type:"codepuppy.video.understand",id,...input}),parseVideoBridgeReply),
+    video: (input) =>
+      ask(
+        (id) => ({ type: "codepuppy.video.understand", id, ...input }),
+        parseVideoBridgeReply,
+        input.action === "start" || input.action === "prepare" ? Math.max(timeoutMs, VIDEO_UPLOAD_TIMEOUT_MS) : timeoutMs,
+      ),
     cloudCall: ({ tool, input, call, timeoutMs, signal }) =>
       ask(
         (id) => ({ type: "codepuppy.cloud.call", id, call, tool, input }),

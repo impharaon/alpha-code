@@ -65,6 +65,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::account_link::AccountLink;
+use super::connectors::PackagedCredentials;
 use super::egress::EngineEgress;
 use super::engine::{
     ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
@@ -424,11 +425,26 @@ impl KnownEngine {
             return;
         }
         let tried = aside((Arc::clone(self), Arc::clone(sources)), |(engine, sources)| {
-            engine.give_again(&sources);
-            engine.recovering.store(false, Ordering::SeqCst);
+            loop {
+                engine.give_again(&sources);
+                engine.recovering.store(false, Ordering::SeqCst);
+                // What moved while it was being told: whoever told it so left it to this thread.
+                if engine.was_told(&sources) || engine.recovering.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+            }
         });
         if tried.is_err() {
             self.recovering.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether it was sent the table that counts now, or nothing is sent to it any more.
+    fn was_told(&self, sources: &CredentialSources) -> bool {
+        let handed = lock(&self.handed);
+        match self.table(sources) {
+            Ok((_, given)) => handed.last == given || self.is_gone(),
+            Err(missing) => missing == NoTable::AccountGone || self.is_gone(),
         }
     }
 
@@ -625,6 +641,16 @@ impl EngineDesk {
         let Some((answers, admitted)) = self.admitted() else { return false };
         let access = answers.answer_admitted(&admitted, engine, &SidecarInbound::CloudAccess);
         matches!(access, Some(HostReply::CloudAccess(access)) if access.state == CloudAccessState::Ready)
+    }
+
+    /// A credential of a package was added, replaced or taken away. Every engine is given the table without
+    /// what counts no more, and loads once more for it when nothing runs in it: it reads those of a
+    /// connector as it connects it.
+    fn connectors_moved(&self) {
+        let engines: Vec<_> = lock(&self.engines).values().cloned().collect();
+        for engine in engines.iter().filter(|engine| !engine.was_told(&self.credentials)) {
+            engine.recover(&self.credentials);
+        }
     }
 
     /// Nothing asks for the engine of `generation` any more, and nothing is given to it.
@@ -1400,6 +1426,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        // The first start may come before the host needed its packages, and this one needs their credentials.
+        if let Some((answers, admitted)) = self.desk.admitted() {
+            answers.read_packages(&admitted);
+        }
         let Plan { spec, known, fence } = self.plan(start)?;
         let LivePackages { skills, computer_use } = self.live_packages();
         let factory = spec.bootstrap.factory_skill_dirs.iter().cloned();
@@ -1482,6 +1512,15 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn answer_with(&self, answers: SidecarAnswers) {
+        let packaged = Arc::new(PackagedCredentials(answers.clone()));
+        if self.desk.credentials.connectors.set(packaged).is_ok() {
+            let desk = Arc::downgrade(&self.desk);
+            answers.watch_package_credentials(move || {
+                if let Some(desk) = desk.upgrade() {
+                    aside(desk, |desk| desk.connectors_moved()).ok();
+                }
+            });
+        }
         self.desk.answers.set(answers).ok();
     }
 

@@ -8,11 +8,12 @@ use codepuppy_extensions::admission::LedgerEntryKind;
 use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::definition::PackageDefinition;
 use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_storage::packages_db::{LedgerComponentKind, LedgerPackage};
 use codepuppy_ui::Message;
 use feature_customization::{
-    CatalogItemCard, ConnectorRowView, ConnectorTransport, ConsentPrompt, CustomizationChannel, ItemRef,
-    QuarantineBannerView, QuarantinedEntry, RuntimeStatus, ViewProps,
+    CatalogItemCard, ConnectorRowView, ConnectorTransport, ConsentPrompt, CustomizationChannel, InstallPrompt, ItemRef,
+    QuarantineBannerView, QuarantinedEntry, RuntimeStatus, SkillPrompt, SkillRef, ViewProps,
 };
 
 use crate::application::extensions_host::{ConsentView, ExtensionsView, PackageView};
@@ -34,6 +35,17 @@ const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> Runti
 fn note(notice: &ConversionNotice) -> String {
     let about = if notice.message.trim().is_empty() { &notice.code } else { &notice.message };
     if notice.path.trim().is_empty() { about.clone() } else { format!("{}: {about}", notice.path) }
+}
+
+/// The content of a skill the user can agree to; `None` while nothing of it was read.
+pub fn skill_ref(asked: &AskedSkill) -> Option<SkillRef> {
+    let AskedSkill { key: SkillKey { scope, server, uri }, content, revision, .. } = asked;
+    let project = match scope {
+        SkillScope::Global => None,
+        SkillScope::Project(project) => Some(project.clone()),
+    };
+    let (server, uri) = (server.clone(), uri.clone());
+    Some(SkillRef { project, server, uri, content: (*content)?, revision: *revision })
 }
 
 /// The Customization Center of `window`, for the project open in its chat and what the window was
@@ -115,6 +127,23 @@ pub fn props(
             notes: asked.notices.iter().map(note).collect(),
         }
     });
+    props.requested = view.requested.first().map(|asked| {
+        let text = asked.definition.text(language);
+        InstallPrompt {
+            request: asked.request.clone(),
+            name: text.name.clone(),
+            description: text.description.clone(),
+            package: asked.definition.id.clone(),
+            directory: asked.directory.as_ref().map(|directory| directory.as_str().to_owned()),
+            runs_code: asked.definition.host_code,
+        }
+    });
+    let prompt = |asked: &AskedSkill| {
+        let AskedSkill { name, server_name, description, .. } = asked.clone();
+        Some(SkillPrompt { skill: skill_ref(asked)?, name, server_name, description })
+    };
+    props.skills = view.skills.iter().filter_map(prompt).collect();
+    props.unserved_shell.clone_from(&view.unserved_shell);
     props.quarantine = QuarantineBannerView {
         entries: view
             .packages

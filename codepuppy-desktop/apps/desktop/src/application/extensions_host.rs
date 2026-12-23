@@ -19,13 +19,17 @@
 //! - What takes the network or another process is split in three: this host says what is needed
 //!   ([`CatalogFetch`], [`PackageFetch`], [`PendingAuthorization`], [`ConnectionTest`]), that part
 //!   runs without holding this host, and its outcome is checked here again before it is committed.
+//! - What an engine asks for in a chat waits here for the user: an install ([`RequestedInstall`]) and the
+//!   consent to a skill of a connector ([`SkillConsents`]). Neither is written before they agree.
+//! - The credentials of the installed packages are read here and nowhere else, each only as its own
+//!   package names it and where that package keeps them ([`PackageCredentials`]).
 //! - A connector's authorization is a committed ledger row. Whether an instance of it runs is the
 //!   resource registry's business: reclaiming an idle one never touches the row (ADR-059#runtime).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ContentDigest, EngineGeneration, EnginePurpose, HostCodeAttemptId, InstallScope, PackageId,
@@ -42,10 +46,13 @@ use codepuppy_contracts::runtime::{
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_engine::sidecar_wire::{
     HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeLoadFailure, HostCodeOutcome,
-    HostCodeSettleReply, HostCodeSettleRequest, HubInstallSubjectReply, HubInstallSubjectRequest, HubReasonCode,
-    HubRowScope, HubStateReason, HubStateWord, HubStatusItem, HubStatusReply, HubStatusRequest, HubView, HubViewReply,
-    HubViewRequest, HubViewRow, InstallSubjectFailure, InstallSubjectRef, NativeFileSyncFailure, NativeFileSyncReply,
-    ProjectConfigSections, ProjectConfigViewReply, StatusObservation,
+    HostCodeSettleReply, HostCodeSettleRequest, HubInstallRef, HubInstallRefusal, HubInstallRequest,
+    HubInstallSubjectReply, HubInstallSubjectRequest, HubReasonCode, HubRowScope, HubStateReason, HubStateWord,
+    HubStatusItem, HubStatusReply, HubStatusRequest, HubView, HubViewReply, HubViewRequest, HubViewRow,
+    InstallSubjectFailure, InstallSubjectRef, InstallSubjectScope, JsonDocument, NativeFileSyncFailure,
+    NativeFileSyncReply, PackageManagerControl, PackageManagerReply, ProjectConfigSections, ProjectConfigViewReply,
+    RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand, SkillConsentFailure,
+    SkillConsentReply, SkillResources, StatusObservation, WireBytes,
 };
 pub use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::admission::{
@@ -72,18 +79,25 @@ use codepuppy_extensions::governance::{
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, LOAD_SHIM};
 use codepuppy_extensions::probe::{INITIALIZE_HEADERS, ProbeAnswer, initialize_request, read_initialize_answer};
+pub use codepuppy_extensions::skill_consent::AskedSkill;
+use codepuppy_extensions::skill_consent::{
+    AnswerRefused, SeenSkill, SkillConsent, SkillConsentLedger, SkillConsents, SkillContent, SkillFile, SkillKey,
+    SkillScope,
+};
 use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
     TripReason,
 };
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, InstalledPackage, apply_command};
+use codepuppy_platform::network::cloud::clip::project_clip;
 use codepuppy_platform::{
     HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, TransportFailure,
+    resolve_contained_file,
 };
 use codepuppy_storage::packages_db::{
-    ChannelStateRecord, ChannelTarget, ComponentRecord, ConnectionRecord, DesiredState, GrantRecord,
+    ChannelStateRecord, ChannelTarget, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState, GrantRecord,
     HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind, LedgerPackage,
-    LedgerScope, Materialization, PackageInstall, PackageKey, ProjectTrustRecord, TrustDecision,
+    LedgerScope, Materialization, PackageInstall, PackageKey, ProjectTrustRecord, SkillConsentKey, TrustDecision,
 };
 use codepuppy_storage::{
     CommittedTx, EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding,
@@ -118,6 +132,13 @@ const CATALOG_CAP: usize = 2 * 1024 * 1024;
 /// How long a connector may take to answer a test, and an instance of it to start first.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const START_WAIT_MS: u32 = 30_000;
+
+/// Where the media service of the app keeps the parts it cuts out of videos, below the folder the
+/// connectors run from (`packages/ui-mac/src/main/connector-launchers.ts`).
+const VIDEO_CUTS: &str = "first-party-cache/video";
+
+/// The largest file read as the credential of a package.
+const CREDENTIAL_CAP: u64 = 64 * 1024;
 
 /// Why a Customization Center action did not take effect. Every case leaves the ledger as it was.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -157,6 +178,8 @@ pub enum CustomizationError {
     Withdrawn,
     #[error("what the user agreed to is not what is waiting")]
     ConsentChanged,
+    #[error("the engine no longer waits for this install")]
+    RequestGone,
     #[error("the package archive was refused")]
     Archive(ArchiveRefusal),
     #[error("the converted plugin was refused")]
@@ -220,6 +243,16 @@ pub struct ConsentView {
     pub notices: Vec<ConversionNotice>,
 }
 
+/// An install an engine asked for in a chat, which waits for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestedView {
+    /// The engine's own name for it.
+    pub request: String,
+    pub definition: Arc<PackageDefinition>,
+    /// The project it is for; `None` for all of them.
+    pub directory: Option<CanonicalDirectory>,
+}
+
 /// A copy of the extensions state for reading: pages read it while a change may be running on the
 /// host's background worker. A ledger that cannot be read shows the rows last read, or none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -230,6 +263,12 @@ pub struct ExtensionsView {
     pub catalog: Vec<Arc<CatalogPackage>>,
     /// The windows that were asked to agree to an install.
     pub consents: BTreeMap<WindowId, ConsentView>,
+    /// What engines asked to install, the oldest first.
+    pub requested: Vec<RequestedView>,
+    /// The skills of connectors that wait for the user's consent.
+    pub skills: Vec<AskedSkill>,
+    /// The last command the user approved for running outside the fence that this app cannot run there.
+    pub unserved_shell: Option<String>,
 }
 
 impl ExtensionsView {
@@ -512,6 +551,7 @@ pub struct PackageFetch {
     package: Arc<CatalogPackage>,
     scope: LedgerScope,
     consented: bool,
+    answer: Option<InstallAnswer>,
 }
 
 /// A package whose files are here and which nothing of is installed yet.
@@ -521,6 +561,7 @@ pub struct PackageFiles {
     scope: LedgerScope,
     consented: bool,
     from_catalog: bool,
+    answer: Option<InstallAnswer>,
 }
 
 impl PackageFetch {
@@ -543,7 +584,8 @@ impl PackageFetch {
                 read_package_archive(&zip, &definition.tree).map_err(CustomizationError::Archive)?
             }
         };
-        Ok(PackageFiles { definition, files, scope: self.scope, consented: self.consented, from_catalog: true })
+        let Self { scope, consented, answer, .. } = self;
+        Ok(PackageFiles { definition, files, scope, consented, from_catalog: true, answer })
     }
 }
 
@@ -553,6 +595,144 @@ pub enum InstallStep {
     AwaitsConsent,
     Fetch(PackageFetch),
     Ready(Box<PackageFiles>),
+}
+
+// ── what an engine asks to install ───────────────────────────────────────────────────────────
+
+/// How an asked-for install ended; `None` until it did.
+#[derive(Debug, Default)]
+struct Settlement {
+    installed: Mutex<Option<bool>>,
+    settled: Condvar,
+}
+
+impl Settlement {
+    fn settle(&self, installed: bool) {
+        lock(&self.installed).get_or_insert(installed);
+        self.settled.notify_all();
+    }
+}
+
+/// The one answer to the engine that asked for an install. It goes with the install through every step
+/// of it: whoever drops it on the way, for whatever reason, has answered that nothing was installed.
+#[derive(Debug)]
+struct InstallAnswer(Arc<Settlement>);
+
+impl InstallAnswer {
+    fn installed(self) {
+        self.0.settle(true);
+    }
+}
+
+impl Drop for InstallAnswer {
+    fn drop(&mut self) {
+        self.0.settle(false);
+    }
+}
+
+/// The engine's side of an asked-for install.
+#[derive(Clone, Debug)]
+pub struct AwaitedInstall(Arc<Settlement>);
+
+impl AwaitedInstall {
+    /// Whether it was installed, as soon as that is decided. `None` when it is not by the end of `within`,
+    /// or by the time `worth_it` says no.
+    pub fn wait(&self, within: Duration, worth_it: impl Fn() -> bool) -> Option<bool> {
+        const LOOK: Duration = Duration::from_millis(50);
+        let since = Instant::now();
+        let mut installed = lock(&self.0.installed);
+        while installed.is_none() && since.elapsed() < within && worth_it() {
+            let left = within.saturating_sub(since.elapsed()).min(LOOK);
+            installed = self.0.settled.wait_timeout(installed, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        *installed
+    }
+}
+
+/// An install an engine asked for in a chat. It is pinned to what the catalog offered then.
+struct RequestedInstall {
+    request: String,
+    package: Arc<CatalogPackage>,
+    directory: Option<CanonicalDirectory>,
+    answer: InstallAnswer,
+}
+
+// ── the credentials of the packages ──────────────────────────────────────────────────────────
+
+/// One credential of an installed package, under the path that package names it by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageCredential {
+    pub path: String,
+    /// The package that is given it, by the name of the folder its credentials are in.
+    pub package: String,
+    pub value: Redacted<String>,
+}
+
+type Moved = Box<dyn Fn() + Send + Sync>;
+
+/// The credentials of the installed packages as they were last read. Whoever starts engines reads them
+/// from here, on any thread and without waiting for the ledger.
+#[derive(Default)]
+pub struct PackageCredentials {
+    held: Mutex<Vec<PackageCredential>>,
+    moved: OnceLock<Moved>,
+}
+
+impl PackageCredentials {
+    pub fn held(&self) -> Vec<PackageCredential> {
+        lock(&self.held).clone()
+    }
+
+    /// Calls `moved` whenever there is one more, one less or another one. It must not wait: whoever
+    /// changed the packages does.
+    pub fn watch(&self, moved: impl Fn() + Send + Sync + 'static) {
+        self.moved.set(Box::new(moved)).ok();
+    }
+
+    fn keep(&self, now: Vec<PackageCredential>) {
+        let changed = std::mem::replace(&mut *lock(&self.held), now.clone()) != now;
+        if let Some(moved) = self.moved.get().filter(|_| changed) {
+            moved();
+        }
+    }
+}
+
+/// `packageKey` of `packages/ui-mac/src/shared/package-key.ts`: the folder a package's own data is in.
+fn package_folder(key: &PackageKey) -> String {
+    let scope = match key.scope {
+        InstallScope::Global => "global",
+        InstallScope::Project { .. } => "project",
+    };
+    let named = format!("{scope}\n{}\n{}", scope_key(&key.scope), key.id.as_str());
+    let mut folder = Sha256Digest::hash_bytes(named.as_bytes()).to_hex();
+    folder.truncate(32);
+    folder
+}
+
+/// Reads the credential `reference` names for the package of `key`, whose credentials are below `store`.
+///
+/// Only the package's own file counts, spelled as it is there: a path that leaves the folder and comes
+/// back, one that is relative or has something to expand, one through a link and one in other letters
+/// name nothing here, and what they lead to is not opened.
+fn own_credential(store: &Path, key: &PackageKey, reference: &str) -> Option<PackageCredential> {
+    let path = reference.strip_prefix("{file:")?.strip_suffix('}')?;
+    let package = package_folder(key);
+    let own = store.join(&package);
+    let below = Path::new(path).strip_prefix(&own).ok()?;
+    let plain = |part: Component<'_>| matches!(part, Component::Normal(_));
+    let spelled: PathBuf = own.components().chain(below.components()).collect();
+    if !below.components().all(plain) || spelled.to_str() != Some(path) {
+        return None;
+    }
+    let inside = Path::new(&package).join(below);
+    // The store itself may be reached through a link of the system; nothing in it may.
+    let found = resolve_contained_file(store, &inside).ok()?;
+    if found.file != found.root.join(&inside) {
+        return None;
+    }
+    let bytes = project_clip(store, inside.to_str()?, CREDENTIAL_CAP).ok()??;
+    let value = Redacted::new(String::from_utf8(bytes).ok()?);
+    Some(PackageCredential { path: path.to_owned(), package, value })
 }
 
 /// A connector's sign-in, ready to be asked of the user.
@@ -711,6 +891,9 @@ struct PackageRoots {
     plugin_data: PathBuf,
     packages: PathBuf,
     runtime: PathBuf,
+    /// What the packages keep of the user's keys.
+    credentials: PathBuf,
+    video_cuts: PathBuf,
     data_root: PathBuf,
 }
 
@@ -748,6 +931,13 @@ pub struct ExtensionsHost {
     runtime: Option<ConnectorRuntime>,
     shelf: CatalogShelf,
     consents: BTreeMap<WindowId, PendingConsent>,
+    /// What engines asked to install, the oldest first.
+    requested: Vec<RequestedInstall>,
+    skills: SkillConsents,
+    /// The skills that wait for the user, as the ledger had it when that last changed.
+    asked_skills: Vec<AskedSkill>,
+    unserved_shell: Option<String>,
+    credentials: Arc<PackageCredentials>,
     /// Host-code attempts the engine asked for, as the ledger last recorded them.
     attempts: HashMap<HostCodeAttemptId, HostCodeAttemptRecord>,
     /// The committed rows and their runtime snapshot as last read after a recovery or a commit.
@@ -864,6 +1054,8 @@ fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PackageRoot
         plugin_data: paths.data_home,
         packages: layout.path(LayoutKey::Packages).to_path_buf(),
         runtime: layout.path(LayoutKey::Runtime).to_path_buf(),
+        credentials: layout.path(LayoutKey::PackageSecrets).to_path_buf(),
+        video_cuts: layout.path(LayoutKey::ConnectorRuntime).join(VIDEO_CUTS),
         data_root: root.to_path_buf(),
     })
 }
@@ -929,6 +1121,11 @@ impl ExtensionsHost {
             runtime: None,
             shelf: CatalogShelf::default(),
             consents: BTreeMap::new(),
+            requested: Vec::new(),
+            skills: SkillConsents::default(),
+            asked_skills: Vec::new(),
+            unserved_shell: None,
+            credentials: Arc::default(),
             attempts: HashMap::new(),
             committed: Committed::default(),
             recovery: LedgerRecovery::default(),
@@ -984,7 +1181,28 @@ impl ExtensionsHost {
     fn reload(&mut self) -> Result<(), CustomizationError> {
         let Ledger::Open(db) = &self.ledger else { return Ok(()) };
         self.committed = self.read_committed(db)?;
+        self.keep_credentials();
         Ok(())
+    }
+
+    /// Hands out the credentials of the packages the user has switched on, as they are now.
+    fn keep_credentials(&self) {
+        let Some(roots) = &self.roots else { return };
+        let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
+        let live = packages.filter(|package| package.entries.iter().any(RuntimeEntry::live));
+        let held = live.filter_map(|package| Some((key_of(package)?, package))).flat_map(|(key, package)| {
+            let own = package.secret_refs.values();
+            own.filter_map(|reference| own_credential(&roots.credentials, &key, reference)).collect::<Vec<_>>()
+        });
+        // One file may serve two needs of its package; the table an engine gets names it once.
+        let by_path: BTreeMap<String, PackageCredential> = held.map(|held| (held.path.clone(), held)).collect();
+        self.credentials.keep(by_path.into_values().collect());
+    }
+
+    /// The credentials of the packages, for whoever starts engines. They stay the same ones when the
+    /// ledger is opened again.
+    pub fn package_credentials(&self) -> Arc<PackageCredentials> {
+        Arc::clone(&self.credentials)
     }
 
     /// Rolls back interrupted transactions and republishes-then-finishes committed ones. The
@@ -1019,6 +1237,7 @@ impl ExtensionsHost {
             }
         };
         self.committed = committed;
+        self.keep_credentials();
         if startup {
             let restored = quarantined.into_iter().map(|quarantined| {
                 let state = QuarantineState::Tripped {
@@ -1155,7 +1374,19 @@ impl ExtensionsHost {
             let definition = Arc::clone(&waiting.definition);
             (*window, ConsentView { key, definition, notices: waiting.notices.clone() })
         });
-        ExtensionsView { packages: packages.collect(), catalog: self.offered(), consents: consents.collect() }
+        let requested = self.requested.iter().map(|asked| RequestedView {
+            request: asked.request.clone(),
+            definition: Arc::new(asked.package.definition.clone()),
+            directory: asked.directory.clone(),
+        });
+        ExtensionsView {
+            packages: packages.collect(),
+            catalog: self.offered(),
+            consents: consents.collect(),
+            requested: requested.collect(),
+            skills: self.asked_skills.clone(),
+            unserved_shell: self.unserved_shell.clone(),
+        }
     }
 
     /// Writes the runtime snapshot the ledger derived from the rows last read, which `proof` shows
@@ -1396,6 +1627,11 @@ impl ExtensionsHost {
         if let Some(runtime) = &self.runtime {
             runtime.retire(|_| true);
         }
+        // Whoever was told of a skill counts on what changes about it after that.
+        self.skills = std::mem::take(&mut previous.skills);
+        self.note_asked_skills(self.last_seen);
+        self.credentials = Arc::clone(&previous.credentials);
+        self.keep_credentials();
     }
 
     /// What a refresh asks the published catalog for.
@@ -1472,7 +1708,7 @@ impl ExtensionsHost {
             return Err(CustomizationError::Withdrawn);
         }
         if !package.definition.host_code {
-            return Ok(self.fetch(package, scope, false));
+            return Ok(self.fetch(package, scope, false, None));
         }
         let definition = Arc::new(package.definition.clone());
         let subject = ConsentSubject::Catalog(package);
@@ -1501,8 +1737,70 @@ impl ExtensionsHost {
         self.consents.insert(window, waiting);
     }
 
-    fn fetch(&self, package: Arc<CatalogPackage>, scope: LedgerScope, consented: bool) -> InstallStep {
-        InstallStep::Fetch(PackageFetch { http: Arc::clone(&self.services.http), package, scope, consented })
+    fn fetch(
+        &self,
+        package: Arc<CatalogPackage>,
+        scope: LedgerScope,
+        consented: bool,
+        answer: Option<InstallAnswer>,
+    ) -> InstallStep {
+        InstallStep::Fetch(PackageFetch { http: Arc::clone(&self.services.http), package, scope, consented, answer })
+    }
+
+    /// Takes on the install an engine asks for in a chat. The card the engine showed is no agreement this
+    /// app knows of: nothing is fetched or written before the user confirms it on the page. One that waits
+    /// already is not asked about twice.
+    pub fn request_from_chat(&mut self, request: &HubInstallRequest) -> Result<AwaitedInstall, HubInstallRefusal> {
+        // A plugin made in a chat has to be packaged first, which only the kernel can.
+        let HubInstallRef::Id { id } = &request.subject else { return Err(HubInstallRefusal::Unavailable) };
+        if request.connector.is_some() || self.shelf.packages.is_empty() {
+            return Err(HubInstallRefusal::Unavailable);
+        }
+        let offer = self.shelf.packages.iter().find(|offer| offer.definition.id.as_str() == id);
+        let package = offer.cloned().ok_or(HubInstallRefusal::Invalid)?;
+        if self.is_withdrawn(&package.definition) {
+            return Err(HubInstallRefusal::Unavailable);
+        }
+        let digest = package.definition.digest;
+        if request.shown.as_ref().is_some_and(|shown| *shown != digest.to_hex() && *shown != digest.to_prefixed()) {
+            return Err(HubInstallRefusal::Invalid);
+        }
+        let directory = match request.scope {
+            InstallSubjectScope::AllProjects => None,
+            InstallSubjectScope::ThisProject => {
+                let directory = CanonicalDirectory::new(request.directory.clone());
+                Some(directory.map_err(|_| HubInstallRefusal::Invalid)?)
+            }
+        };
+        let same = |asked: &&RequestedInstall| {
+            asked.package.definition.id == package.definition.id
+                && asked.package.definition.digest == digest
+                && asked.directory == directory
+        };
+        if let Some(asked) = self.requested.iter().find(same) {
+            return Ok(AwaitedInstall(Arc::clone(&asked.answer.0)));
+        }
+        let settlement = Arc::<Settlement>::default();
+        let answer = InstallAnswer(Arc::clone(&settlement));
+        self.requested.push(RequestedInstall { request: request.request_id.clone(), package, directory, answer });
+        Ok(AwaitedInstall(settlement))
+    }
+
+    /// The user confirmed what the engine asked for under `request`: for all projects or for the one that
+    /// is open as `scope`. That covers the very definition they were shown, with the code it runs.
+    pub fn confirm_request(&mut self, request: &str, scope: LedgerScope) -> Result<InstallStep, CustomizationError> {
+        let at = self.requested.iter().position(|asked| asked.request == request);
+        let asked = self.requested.remove(at.ok_or(CustomizationError::RequestGone)?);
+        if self.is_withdrawn(&asked.package.definition) {
+            return Err(CustomizationError::Withdrawn);
+        }
+        Ok(self.fetch(asked.package, scope, true, Some(asked.answer)))
+    }
+
+    /// Nothing comes of what the engine asked for under `request`: the user declined it, or nobody can
+    /// be asked any more.
+    pub fn decline_request(&mut self, request: &str) {
+        self.requested.retain(|asked| asked.request != request);
     }
 
     /// The user of `window` agreed to the definition `digest` names. Anything else that waits there
@@ -1519,12 +1817,15 @@ impl ExtensionsHost {
             return Err(CustomizationError::ConsentChanged);
         };
         Ok(match subject {
-            ConsentSubject::Catalog(package) => self.fetch(package, scope, true),
-            ConsentSubject::Import(files) => {
-                let definition = Arc::unwrap_or_clone(definition);
-                let from_catalog = false;
-                InstallStep::Ready(Box::new(PackageFiles { definition, files, scope, consented: true, from_catalog }))
-            }
+            ConsentSubject::Catalog(package) => self.fetch(package, scope, true, None),
+            ConsentSubject::Import(files) => InstallStep::Ready(Box::new(PackageFiles {
+                definition: Arc::unwrap_or_clone(definition),
+                files,
+                scope,
+                consented: true,
+                from_catalog: false,
+                answer: None,
+            })),
         })
     }
 
@@ -1533,9 +1834,19 @@ impl ExtensionsHost {
     }
 
     /// Installs a package whose files are here: they are checked against its definition, the
-    /// definition is admitted, and files and rows land in one ledger transaction.
-    pub fn install_files(&mut self, package: PackageFiles, at: UtcTimestamp) -> Result<(), CustomizationError> {
-        let PackageFiles { definition, files, scope, consented, from_catalog } = package;
+    /// definition is admitted, and files and rows land in one ledger transaction. The engine that asked
+    /// for it hears of it once that is committed and published.
+    pub fn install_files(&mut self, mut package: PackageFiles, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        let answer = package.answer.take();
+        self.commit_files(package, at)?;
+        if let Some(answer) = answer {
+            answer.installed();
+        }
+        Ok(())
+    }
+
+    fn commit_files(&mut self, package: PackageFiles, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        let PackageFiles { definition, files, scope, consented, from_catalog, .. } = package;
         // A deny-list may have arrived while the files were on their way.
         if self.is_withdrawn(&definition) {
             return Err(CustomizationError::Withdrawn);
@@ -2186,11 +2497,178 @@ impl ExtensionsHost {
         })
     }
 
+    /// Answers what an engine asks about the consent to a skill of a connector (ADR-054#mcp). Only the
+    /// user gives one, and only for exactly the content the ledger then names.
+    pub fn skill_consent(&mut self, command: &SkillConsentCommand, at: UtcTimestamp) -> SkillConsentReply {
+        self.observe(at);
+        let (skill, action) = match command {
+            SkillConsentCommand::Observe { skill, .. } => (skill, SkillConsentAction::Observe),
+            SkillConsentCommand::Read { skill, .. } => (skill, SkillConsentAction::Read),
+            SkillConsentCommand::Invalidate { skill, .. } => (skill, SkillConsentAction::Invalidate),
+        };
+        let Some(key) = skill_key(skill) else { return SkillConsentReply::failed(SkillConsentFailure::IntegrityError) };
+        let told = self.with_skills(at, |skills, ledger| match command {
+            SkillConsentCommand::Observe { server_name, observation, .. } => {
+                let root = observation.skill_md_bytes.as_ref();
+                skills.observe(seen_skill(&key, server_name, &observation.entry, root), ledger)
+            }
+            SkillConsentCommand::Read { server_name, entry, .. } => {
+                let listed = entry.as_ref().map(|entry| seen_skill(&key, server_name, entry, None));
+                skills.read(&key, listed, ledger)
+            }
+            SkillConsentCommand::Invalidate { .. } => skills.invalidate(&key, ledger),
+        });
+        self.note_asked_skills(at);
+        let Ok(Ok(SkillConsent { state, revision })) = told else {
+            return SkillConsentReply::failed(SkillConsentFailure::StoreUnavailable);
+        };
+        match JsonDocument::from_json_text(&state.to_json().to_string()) {
+            Ok(consent) => SkillConsentReply::known(action, consent, revision),
+            Err(_) => SkillConsentReply::failed(SkillConsentFailure::IntegrityError),
+        }
+    }
+
+    /// The user agrees to `asked`, a skill as the page showed it, and to nothing it became since.
+    pub fn allow_skill(&mut self, asked: &AskedSkill, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        self.observe(at);
+        let content = asked.content.ok_or(CustomizationError::ConsentChanged)?;
+        self.db(at)?;
+        let allowed =
+            self.with_skills(at, |skills, ledger| skills.allow(&asked.key, &content, asked.revision, ledger))?;
+        self.note_asked_skills(at);
+        match allowed {
+            Ok(_) => Ok(()),
+            Err(AnswerRefused::Changed) => Err(CustomizationError::ConsentChanged),
+            Err(AnswerRefused::Ledger(error)) => Err(error.into()),
+        }
+    }
+
+    /// The user does not want to be asked about `asked` until something changes about it.
+    pub fn put_off_skill(&mut self, asked: &AskedSkill) {
+        self.skills.put_off(&asked.key, asked.revision);
+        self.note_asked_skills(self.last_seen);
+    }
+
+    /// Reads once for every change of a skill which of them wait for the user.
+    fn note_asked_skills(&mut self, at: UtcTimestamp) {
+        // A ledger that cannot be read says nothing of what was decided, so nobody is asked again.
+        self.asked_skills = self.with_skills(at, |skills, ledger| skills.asked(ledger)).unwrap_or_default();
+    }
+
+    fn with_skills<T>(
+        &mut self,
+        at: UtcTimestamp,
+        work: impl FnOnce(&mut SkillConsents, &LedgerConsents<'_>) -> T,
+    ) -> Result<T, CustomizationError> {
+        let mut skills = std::mem::take(&mut self.skills);
+        let done = self.existing().map(|db| work(&mut skills, &LedgerConsents { db, at }));
+        self.skills = skills;
+        done
+    }
+
+    /// Answers what an engine asks about the package managers of a shell command. This app has no service
+    /// yet that runs one outside the fence, so none is taken on: the command runs as it is, in its fence.
+    /// A command the user had approved for running outside is shown on the page, as it was not done.
+    pub fn package_manager(&mut self, request: &PackageManagerControl) -> PackageManagerReply {
+        match request {
+            PackageManagerControl::Authorize { input } => {
+                let approved: Vec<String> = input.approved_commands.iter().map(|words| words.join(" ")).collect();
+                if !approved.is_empty() {
+                    self.unserved_shell = Some(approved.join("\n"));
+                }
+                PackageManagerReply::UNAVAILABLE
+            }
+            // Nothing was handed out that a process could belong to.
+            PackageManagerControl::Bind { .. } => PackageManagerReply::UNAVAILABLE,
+            PackageManagerControl::Finish { .. } | PackageManagerControl::Cancel { .. } => PackageManagerReply::NOTED,
+        }
+    }
+
+    /// The user read which command was not run as they approved it.
+    pub fn dismiss_unserved(&mut self) {
+        self.unserved_shell = None;
+    }
+
+    /// Where the parts are that the media service of the app cut out of videos.
+    pub fn video_cuts(&self) -> Option<PathBuf> {
+        self.roots.as_ref().map(|roots| roots.video_cuts.clone())
+    }
+
     /// Native file bindings have no place in this ledger yet; the engine is told so.
     pub fn package_source(&self) -> NativeFileSyncReply {
         NativeFileSyncReply::Failed {
             code: NativeFileSyncFailure::Unavailable,
             message: String::from("this host keeps no native file bindings"),
+        }
+    }
+}
+
+/// The skill an engine names; `None` for a project that cannot be one.
+fn skill_key(skill: &RemoteSkillRef) -> Option<SkillKey> {
+    let scope = match &skill.scope {
+        RemoteSkillScope::Global => SkillScope::Global,
+        RemoteSkillScope::Project { project_key } => SkillScope::Project(ProjectId::new(project_key.as_str()).ok()?),
+    };
+    Some(SkillKey { scope, server: skill.server_key.clone(), uri: skill.uri.clone() })
+}
+
+fn seen_skill(key: &SkillKey, server_name: &str, entry: &RemoteSkill, root: Option<&WireBytes>) -> SeenSkill {
+    let content = match &entry.resources {
+        SkillResources::Listed(files) => {
+            let files = files.iter();
+            let files = files.map(|file| SkillFile { uri: file.uri.clone(), digest: file.digest, size: file.size });
+            SkillContent::Listed(files.collect())
+        }
+        SkillResources::Dynamic(_) => SkillContent::Dynamic(root.map(|root| root.0.clone())),
+    };
+    SeenSkill {
+        key: key.clone(),
+        server_name: server_name.to_owned(),
+        name: entry.frontmatter.name.clone(),
+        description: entry.frontmatter.description.clone(),
+        content,
+    }
+}
+
+/// The consents to skills in the ledger; `None` while there is no ledger, and then nothing was agreed to.
+struct LedgerConsents<'a> {
+    db: Option<&'a PackagesDb>,
+    at: UtcTimestamp,
+}
+
+impl LedgerConsents<'_> {
+    /// Stands for a consent that was withdrawn: the ledger only replaces a consent, and no skill has this
+    /// for its digest, which is always one of a JSON array.
+    fn withdrawn() -> Sha256Digest {
+        Sha256Digest::hash_bytes(b"codepuppy.skill-consent.withdrawn")
+    }
+
+    fn row(key: &SkillKey) -> SkillConsentKey {
+        let scope = match &key.scope {
+            SkillScope::Global => ConsentScope::Global,
+            SkillScope::Project(project) => ConsentScope::Project(project.clone()),
+        };
+        SkillConsentKey { scope, server_key: key.server.clone(), skill_id: key.uri.clone() }
+    }
+}
+
+impl SkillConsentLedger for LedgerConsents<'_> {
+    type Error = PackagesDbError;
+
+    fn consented(&self, key: &SkillKey) -> Result<Option<Sha256Digest>, PackagesDbError> {
+        let held = self.db.map(|db| db.mcp_skill_consent(&Self::row(key))).transpose()?.flatten();
+        Ok(held.filter(|content| *content != Self::withdrawn()))
+    }
+
+    fn record(&self, key: &SkillKey, content: &Sha256Digest) -> Result<(), PackagesDbError> {
+        let db = self.db.ok_or(PackagesDbError::InvalidInput)?;
+        db.record_mcp_skill_consent_tx(&Self::row(key), content, self.at)
+    }
+
+    fn withdraw(&self, key: &SkillKey) -> Result<(), PackagesDbError> {
+        match (self.db, self.consented(key)?) {
+            (Some(db), Some(_)) => db.record_mcp_skill_consent_tx(&Self::row(key), &Self::withdrawn(), self.at),
+            _ => Ok(()),
         }
     }
 }

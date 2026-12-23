@@ -14,9 +14,9 @@ use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_storage::PackagesDbError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
-use feature_customization::ItemRef;
+use feature_customization::{ItemRef, SkillRef};
 
-use super::extensions_host::{ConnectorRuntime, CustomizationServices, InstallStep, Verdict};
+use super::extensions_host::{AskedSkill, ConnectorRuntime, CustomizationServices, InstallStep, Verdict};
 use super::*;
 
 /// How far one step of a press got it.
@@ -42,6 +42,7 @@ fn refused(error: CustomizationError) -> HostError {
         | E::NotOffered
         | E::Withdrawn
         | E::ConsentChanged
+        | E::RequestGone
         | E::Refused(_)
         | E::Archive(_)
         | E::Import(_)
@@ -347,6 +348,25 @@ impl HostCore {
         }
     }
 
+    /// Where the install an engine asked for under `request` goes: the project it named has to be open in
+    /// some window, as only then the user has let this app into it.
+    fn requested_scope(&self, request: &str) -> Result<LedgerScope, HostError> {
+        let asked = self.extensions.view.requested.iter().find(|asked| asked.request == request);
+        let Some(directory) = &asked.ok_or_else(|| refused(CustomizationError::RequestGone))?.directory else {
+            return Ok(LedgerScope::Global);
+        };
+        let open = self.workspace.service.snapshot().open.into_iter().find(|open| open.directory == *directory);
+        let project = open.ok_or(HostError::NoWorkspace)?.project;
+        Ok(LedgerScope::Project { project, path: directory.clone() })
+    }
+
+    /// The skill the page showed as `shown`, as long as it is that one.
+    fn asked_skill(&self, shown: &SkillRef) -> Result<AskedSkill, HostError> {
+        let mut asked = self.extensions.view.skills.iter();
+        let asked = asked.find(|asked| customization_binding::skill_ref(asked).as_ref() == Some(shown));
+        asked.cloned().ok_or_else(|| refused(CustomizationError::ConsentChanged))
+    }
+
     /// Runs `press` and shows that it is on its way.
     fn begin_press(
         &mut self,
@@ -441,6 +461,35 @@ impl DesktopHost {
             CustomizationAction::DismissConsent => {
                 core.extensions_job(window, None, move |host, _| {
                     host.dismiss_consent(window);
+                    Ok(())
+                })?;
+            }
+            CustomizationAction::ConfirmInstall(request) => {
+                let scope = core.requested_scope(&request)?;
+                core.begin_press(window, |core| {
+                    core.install(window, move |host| host.confirm_request(&request, scope))
+                })?;
+            }
+            CustomizationAction::DeclineInstall(request) => {
+                core.extensions_job(window, None, move |host, _| {
+                    host.decline_request(&request);
+                    Ok(())
+                })?;
+            }
+            CustomizationAction::AllowSkill(shown) => {
+                let asked = core.asked_skill(&shown)?;
+                core.extensions_job(window, None, move |host, now| host.allow_skill(&asked, now))?;
+            }
+            CustomizationAction::PutOffSkill(shown) => {
+                let asked = core.asked_skill(&shown)?;
+                core.extensions_job(window, None, move |host, _| {
+                    host.put_off_skill(&asked);
+                    Ok(())
+                })?;
+            }
+            CustomizationAction::DismissUnserved => {
+                core.extensions_job(window, None, |host, _| {
+                    host.dismiss_unserved();
                     Ok(())
                 })?;
             }
@@ -595,8 +644,8 @@ mod tests {
     use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
     use codepuppy_engine::sidecar_wire::{
         HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeOutcome, HostCodeRequestId,
-        HostCodeSettleReply, HostCodeSettleRequest, HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest,
-        ProjectConfigViewRequest,
+        HostCodeSettleReply, HostCodeSettleRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest,
+        HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, ProjectConfigViewRequest, SkillConsentRequest,
     };
     use codepuppy_engine::{HostReply, SidecarInbound};
     use codepuppy_extensions::archive::read_package_archive;
@@ -1500,5 +1549,203 @@ mod tests {
         host.schedule_l2_restore();
         settle(&mut rt);
         assert_eq!(known(), shown);
+    }
+
+    // ── what engines ask the user for ───────────────────────────────────────────────────────────
+
+    /// `HubInstallRequest` as `requestHubInstall` of `packages/ext/src/hub-bridge.ts` sends it.
+    fn install_request(id: &str, scope: &str, directory: &str) -> Box<HubInstallRequest> {
+        let request = json!({
+            "requestId": "install_0001", "directory": directory, "sessionID": "ses_1", "agent": "build",
+            "ref": { "kind": "id", "id": id }, "scope": scope,
+        });
+        serde_json::from_value(request).unwrap()
+    }
+
+    /// The engine asks for `request` on a thread of its own, as it is answered in the app. Comes back once
+    /// the page shows what it asked for.
+    fn ask_to_install(
+        rt: &mut Runtime<WindowShell>,
+        request: Box<HubInstallRequest>,
+    ) -> std::thread::JoinHandle<Option<HostReply>> {
+        let answers = host(rt).sidecar_answers();
+        let asking = std::thread::spawn(move || answers.answer(&engine(), &SidecarInbound::HubInstall(request)));
+        let waited = std::time::Instant::now();
+        while page(rt).find("customization/request").is_none() {
+            assert!(waited.elapsed() < PATIENCE && !asking.is_finished(), "nobody asks the user");
+            std::thread::sleep(Duration::from_millis(5));
+            settle(rt);
+        }
+        asking
+    }
+
+    fn installed_from_chat(asking: std::thread::JoinHandle<Option<HostReply>>) -> HubInstallReply {
+        match asking.join().unwrap() {
+            Some(HostReply::HubInstall(reply)) => reply,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Whether anything at all was put on record for `key`.
+    fn on_record(desk: &Desk, key: &PackageKey) -> bool {
+        let ledger = PackagesDb::open_existing(&desk.compose().layout, Arc::new(PlatformWriteHardening)).unwrap();
+        ledger.is_some_and(|ledger| ledger.installed_packages().unwrap().iter().any(|package| &package.key == key))
+    }
+
+    /// `chat-install-main-owned`: the card in the chat installs nothing; the user of this app does.
+    #[test]
+    fn an_install_asked_for_in_a_chat_is_on_record_only_after_the_user_confirmed_it_here() {
+        let desk = Desk::new("chat-install");
+        let offer = Offer::connector(false);
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        let refused = HubInstallReply::refused;
+        let ask_now = |rt: &Runtime<WindowShell>, request| match ask(rt, SidecarInbound::HubInstall(request)) {
+            HostReply::HubInstall(reply) => reply,
+            other => panic!("{other:?}"),
+        };
+        let everywhere = || install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        assert_eq!(ask_now(&rt, everywhere()), refused(HubInstallRefusal::Unavailable), "no catalog was read");
+        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "customization/refresh");
+        let unknown = install_request("package:unknown", "all-projects", "/tmp/cp-hub-project");
+        assert_eq!(ask_now(&rt, unknown), refused(HubInstallRefusal::Invalid));
+
+        // Declined: nothing was written, and the engine is told.
+        let asking = ask_to_install(&mut rt, everywhere());
+        assert!(!on_record(&desk, &key) && !desk.tree(&offer.definition).exists());
+        press(&mut rt, "customization/request-decline");
+        assert_eq!(installed_from_chat(asking), refused(HubInstallRefusal::Unavailable));
+        assert_eq!((error(&rt), state(&rt, &key)), (None, None));
+        assert!(page(&rt).find("customization/request").is_none() && !on_record(&desk, &key));
+
+        // Confirmed: files, rows and snapshot are there before the engine hears of it.
+        let asking = ask_to_install(&mut rt, everywhere());
+        assert!(!on_record(&desk, &key));
+        press(&mut rt, "customization/request-confirm");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+        assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::NeedsAuth)));
+        assert!(on_record(&desk, &key) && desk.published_package(&key).is_some());
+        assert!(page(&rt).find("customization/request").is_none());
+    }
+
+    #[test]
+    fn an_install_for_one_project_needs_that_project_open_and_one_that_fails_is_answered_so() {
+        let desk = Desk::new("chat-install-project");
+        let offer = Offer::connector(false);
+        let id = offer.definition["id"].as_str().unwrap().to_owned();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "customization/refresh");
+
+        let elsewhere = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-elsewhere"));
+        press(&mut rt, "customization/request-confirm");
+        assert_eq!(error(&rt), Some(HostError::NoWorkspace));
+        assert!(page(&rt).find("customization/request").is_some(), "it still can be answered");
+        press(&mut rt, "customization/request-decline");
+        assert_eq!(installed_from_chat(elsewhere), HubInstallReply::refused(HubInstallRefusal::Unavailable));
+
+        let here = install_request(&id, "this-project", "/tmp/cp-hub-project");
+        desk.web.put(&offer.address(), vec![0; offer.zip.len()]);
+        let broken = ask_to_install(&mut rt, here.clone());
+        press(&mut rt, "customization/request-confirm");
+        assert_eq!(installed_from_chat(broken), HubInstallReply::refused(HubInstallRefusal::Unavailable));
+        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+
+        desk.web.put(&offer.address(), offer.zip.clone());
+        let asking = ask_to_install(&mut rt, here);
+        press(&mut rt, "customization/request-confirm");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+        let (project_id, ..) = host(&rt).core.borrow().chat_project(rt.state.window()).unwrap();
+        let key = PackageKey { scope: InstallScope::Project { project_id }, ..offer.key() };
+        assert!(state(&rt, &key).is_some() && state(&rt, &offer.key()).is_none(), "only this project");
+    }
+
+    /// The engine gives up on an answer long before a user has to have decided.
+    #[test]
+    fn an_install_nobody_answered_in_time_still_can_be_and_one_a_clear_overtakes_is_gone() {
+        let desk = Desk::new("chat-install-late");
+        let offer = Offer::connector(false);
+        let id = offer.definition["id"].as_str().unwrap().to_owned();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "customization/refresh");
+        let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        let first = host(&rt).core.borrow().extensions_host().request_from_chat(&request).unwrap();
+        assert_eq!(first.wait(Duration::ZERO, || true), None, "not decided is not declined");
+        // Asked again meanwhile: it is the same question.
+        let again = host(&rt).core.borrow().extensions_host().request_from_chat(&request).unwrap();
+        host(&rt).core.borrow().extensions_host().decline_request("install_0001");
+        assert_eq!((first.wait(PATIENCE, || true), again.wait(PATIENCE, || true)), (Some(false), Some(false)));
+
+        let asking = ask_to_install(&mut rt, request);
+        let shut = Arc::clone(&host(&rt).core.borrow().answering).shut();
+        assert!(shut.drained(std::time::Instant::now() + PATIENCE), "the clear does not wait for the user");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::refused(HubInstallRefusal::Unavailable));
+        drop(shut);
+        settle(&mut rt);
+        assert!(page(&rt).find("customization/request").is_none());
+        assert!(!on_record(&desk, &offer.key()));
+    }
+
+    /// `mcp-2026-skills-and-tasks`, ADR-054#mcp: consent is for one content, given by the user, and kept.
+    #[test]
+    fn a_connectors_skill_is_used_only_as_the_user_agreed_to_it() {
+        let desk = Desk::new("skill-consent");
+        let mut rt = desk.start();
+        // As `skillConsentHost` of `packages/core/src/skill` asks: the list of a server names every file.
+        let skill = json!({ "scope": { "kind": "global" }, "serverKey": "docs", "uri": "skill://a" });
+        let file = |body: &[u8]| json!([{ "uri": "skill://a/SKILL.md", "digest": Sha256Digest::hash_bytes(body).to_prefixed(), "size": body.len() }]);
+        let entry = |body: &[u8]| json!({ "uri": "skill://a", "frontmatter": { "name": "写作", "description": "怎样写" }, "resources": file(body) });
+        let command = |command: Value| {
+            SidecarInbound::SkillConsent(Box::new(SkillConsentRequest {
+                command: Some(serde_json::from_value(command).unwrap()),
+            }))
+        };
+        let observe = |body: &[u8]| {
+            command(
+                json!({ "action": "observe", "ref": skill, "serverName": "Docs", "observation": { "entry": entry(body) } }),
+            )
+        };
+        let read = || command(json!({ "action": "read", "ref": skill, "serverName": "Docs" }));
+        let consent = |rt: &Runtime<WindowShell>, asked| match ask(rt, asked) {
+            HostReply::SkillConsent(told) => {
+                let told = serde_json::to_value(told).unwrap();
+                told["reply"]["consent"]["state"].as_str().unwrap_or_else(|| panic!("{told}")).to_owned()
+            }
+            other => panic!("{other:?}"),
+        };
+        let prompt = |rt: &Runtime<WindowShell>| match page(rt).find("customization/skill-consents") {
+            Some(Node::ActionList { entries, .. }) => entries.clone(),
+            None => Vec::new(),
+            Some(other) => panic!("{other:?}"),
+        };
+
+        assert_eq!(consent(&rt, observe(b"one")), "unapproved");
+        settle(&mut rt);
+        assert_eq!(prompt(&rt), ["写作 · Docs · 怎样写"]);
+        // Put off: it stays unapproved, and the user is not asked again about the same content.
+        press(&mut rt, &action_list_key("customization/skill-consents", 0, "later"));
+        assert_eq!(consent(&rt, observe(b"one")), "unapproved");
+        settle(&mut rt);
+        assert_eq!(prompt(&rt), Vec::<String>::new());
+
+        assert_eq!(consent(&rt, observe(b"two")), "unapproved");
+        settle(&mut rt);
+        press(&mut rt, &action_list_key("customization/skill-consents", 0, "allow"));
+        assert_eq!((error(&rt), prompt(&rt)), (None, Vec::new()));
+        assert_eq!(consent(&rt, read()), "approved");
+        drop(rt);
+
+        // It is kept, for that content and no other.
+        let mut rt = desk.start();
+        assert_eq!(consent(&rt, observe(b"two")), "approved");
+        assert_eq!(consent(&rt, observe(b"three")), "changed");
+        settle(&mut rt);
+        assert_eq!(prompt(&rt).len(), 1, "the user is asked about what it became");
+        assert_eq!(consent(&rt, read()), "changed");
     }
 }

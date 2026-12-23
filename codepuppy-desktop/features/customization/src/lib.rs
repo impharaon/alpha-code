@@ -5,12 +5,14 @@
 #![forbid(unsafe_code)]
 
 use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
 const CHANNELS_KEY: &str = "customization/channels";
 const INSTALLED_KEY: &str = "customization/installed-list";
 const CATALOG_KEY: &str = "customization/catalog";
 const QUARANTINE_KEY: &str = "customization/quarantine";
+const SKILLS_KEY: &str = "customization/skill-consents";
 /// Command id of the enable switch of the selected entry.
 pub const TOGGLE_COMMAND: &str = "customization.toggle";
 /// Command id of the uninstall button of the selected entry.
@@ -28,10 +30,23 @@ pub const ALLOW_CONSENT_COMMAND: &str = "customization.consent.allow";
 /// Command id of the button that closes the consent prompt and installs nothing.
 pub const DISMISS_CONSENT_COMMAND: &str = "customization.consent.dismiss";
 
+/// Command id of the button that installs what an engine asked for in a chat.
+pub const CONFIRM_INSTALL_COMMAND: &str = "customization.install.confirm";
+/// Command id of the button that declines what an engine asked for in a chat.
+pub const DECLINE_INSTALL_COMMAND: &str = "customization.install.decline";
+/// Command id of the button that puts away the word about a command that was not run as approved.
+pub const DISMISS_UNSERVED_COMMAND: &str = "customization.unserved.dismiss";
+
 const INSTALL_BUTTONS: [ActionListButton; 1] =
     [ActionListButton { part: "install", message: Message::CustomizationInstall.key() }];
 const RESET_BUTTONS: [ActionListButton; 1] =
     [ActionListButton { part: "reset", message: Message::CustomizationQuarantineReset.key() }];
+
+/// The buttons of a skill that waits for the user, in this order.
+const SKILL_BUTTONS: [ActionListButton; 2] = [
+    ActionListButton { part: "allow", message: Message::ApprovalAllowAlways.key() },
+    ActionListButton { part: "later", message: Message::ModelsCustomCancel.key() },
+];
 
 /// The four Customization Center channels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -173,6 +188,40 @@ pub struct ConsentPrompt {
     pub notes: Vec<String>,
 }
 
+/// An install an engine asked for in a chat. Nothing of it is there before the user confirms it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallPrompt {
+    /// The engine's own name for it.
+    pub request: String,
+    pub name: String,
+    /// One-line description; may be empty.
+    pub description: String,
+    /// Which package it is, and for a single project the folder of that one.
+    pub package: PackageId,
+    pub directory: Option<String>,
+    /// It runs its own code (ADR-040#host-code), which confirming covers.
+    pub runs_code: bool,
+}
+
+/// Which content of a connector's skill the user is asked about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillRef {
+    pub project: Option<ProjectId>,
+    pub server: String,
+    pub uri: String,
+    pub content: Sha256Digest,
+    pub revision: u64,
+}
+
+/// A skill of a connector that waits for the user's consent (ADR-054#mcp).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillPrompt {
+    pub skill: SkillRef,
+    pub name: String,
+    pub server_name: String,
+    pub description: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewProps {
     pub channel: CustomizationChannel,
@@ -191,6 +240,11 @@ pub struct ViewProps {
     pub notice: Option<Message>,
     /// The install this window was asked to agree to.
     pub consent: Option<ConsentPrompt>,
+    /// The first of the installs engines asked for.
+    pub requested: Option<InstallPrompt>,
+    pub skills: Vec<SkillPrompt>,
+    /// A command the user approved that this app could not run as approved, one line for each.
+    pub unserved_shell: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,6 +265,14 @@ pub enum FeatureAction {
     /// Agrees to install exactly what the prompt for this entry shows.
     AllowConsent(ItemRef),
     DismissConsent,
+    /// Installs what the engine asked for under this name.
+    ConfirmInstall(String),
+    DeclineInstall(String),
+    /// Agrees to exactly this content of a skill.
+    AllowSkill(SkillRef),
+    /// Not now: asked again when something changes about the skill.
+    PutOffSkill(SkillRef),
+    DismissUnserved,
 }
 
 /// What the detail pane needs of an installed entry, whichever channel it comes from.
@@ -321,6 +383,64 @@ fn consent_prompt(prompt: &ConsentPrompt) -> Node {
         ],
     });
     Node::Section { key: "customization/consent", title_message: Message::CustomizationNeedsConsent.key(), children }
+}
+
+fn install_prompt(prompt: &InstallPrompt) -> Node {
+    let mut children = vec![Node::Text { key: "customization/request-name", text: prompt.name.clone() }];
+    if !prompt.description.trim().is_empty() {
+        children.push(Node::Text { key: "customization/request-description", text: prompt.description.clone() });
+    }
+    children.push(Node::Text { key: "customization/request-package", text: prompt.package.as_str().to_owned() });
+    let scope =
+        if prompt.directory.is_some() { Message::CustomizationScopeProject } else { Message::CustomizationScopeGlobal };
+    let label = ChoiceLabel::Message(scope.key());
+    children.push(Node::Badge { key: "customization/request-scope", tone: Tone::Neutral, label });
+    if let Some(directory) = &prompt.directory {
+        children.push(Node::Text { key: "customization/request-directory", text: directory.clone() });
+    }
+    if prompt.runs_code {
+        let message = Message::CustomizationNeedsConsent.key();
+        children.push(Node::Notice { key: "customization/request-code", message });
+    }
+    children.push(Node::Row {
+        key: "customization/request-actions",
+        children: vec![
+            button("customization/request-confirm", Message::CustomizationInstallConfirm, CONFIRM_INSTALL_COMMAND),
+            button("customization/request-decline", Message::CustomizationInstallDecline, DECLINE_INSTALL_COMMAND),
+        ],
+    });
+    Node::Section { key: "customization/request", title_message: Message::CustomizationInstallConfirm.key(), children }
+}
+
+fn skill_prompts(skills: &[SkillPrompt]) -> Option<Node> {
+    let line = |prompt: &SkillPrompt| {
+        let of = [&prompt.name, &prompt.server_name, &prompt.description];
+        of.into_iter().filter(|text| !text.trim().is_empty()).map(String::as_str).collect::<Vec<_>>().join(" · ")
+    };
+    (!skills.is_empty()).then(|| Node::Section {
+        key: "customization/skill-consent",
+        title_message: Message::CustomizationNeedsConsent.key(),
+        children: vec![Node::ActionList {
+            key: SKILLS_KEY,
+            label_message: Message::CustomizationNeedsConsent.key(),
+            buttons: SKILL_BUTTONS.to_vec(),
+            entries: skills.iter().map(line).collect(),
+            enabled: true,
+        }],
+    })
+}
+
+/// What the user approved and this app did not do, by name.
+fn unserved(command: &str) -> Node {
+    Node::Section {
+        key: "customization/unserved",
+        title_message: Message::ApprovalDeny.key(),
+        children: vec![
+            Node::Alert { key: "customization/unserved-notice", message: Message::AutomationRunFailed.key() },
+            Node::Text { key: "customization/unserved-command", text: command.to_owned() },
+            button("customization/unserved-dismiss", Message::ApprovalDismiss, DISMISS_UNSERVED_COMMAND),
+        ],
+    }
 }
 
 fn installed_section(props: &ViewProps) -> Node {
@@ -436,6 +556,9 @@ pub fn view(props: &ViewProps) -> Node {
     });
     children.extend(props.notice.map(notice));
     children.extend(props.consent.as_ref().map(consent_prompt));
+    children.extend(props.requested.as_ref().map(install_prompt));
+    children.extend(skill_prompts(&props.skills));
+    children.extend(props.unserved_shell.as_deref().map(unserved));
     children.push(installed_section(props));
     if let Some(entry) = selected(props) {
         children.push(detail(props.channel, &entry));
@@ -460,12 +583,26 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: QUARANTINE_KEY, index } => {
             props.quarantine.entries.get(index).map(|entry| FeatureAction::ResetQuarantine(entry.item.clone()))
         }
+        UiIntent::Choose { listbox: SKILLS_KEY, index } => {
+            let skill = props.skills.get(index / SKILL_BUTTONS.len())?.skill.clone();
+            let allows = index % SKILL_BUTTONS.len() == 0;
+            Some(if allows { FeatureAction::AllowSkill(skill) } else { FeatureAction::PutOffSkill(skill) })
+        }
         UiIntent::Choose { .. } => None,
+        UiIntent::Command(CONFIRM_INSTALL_COMMAND) => {
+            props.requested.as_ref().map(|prompt| FeatureAction::ConfirmInstall(prompt.request.clone()))
+        }
+        UiIntent::Command(DECLINE_INSTALL_COMMAND) => {
+            props.requested.as_ref().map(|prompt| FeatureAction::DeclineInstall(prompt.request.clone()))
+        }
         UiIntent::Command(GRANT_PROJECT_TRUST_COMMAND) => {
             props.project_trust.clone().map(FeatureAction::GrantProjectTrust)
         }
         UiIntent::Command(ALLOW_CONSENT_COMMAND) => {
             props.consent.as_ref().map(|prompt| FeatureAction::AllowConsent(prompt.item.clone()))
+        }
+        UiIntent::Command(DISMISS_UNSERVED_COMMAND) => {
+            props.unserved_shell.as_ref().map(|_| FeatureAction::DismissUnserved)
         }
         UiIntent::Command(DISMISS_CONSENT_COMMAND) => props.consent.as_ref().map(|_| FeatureAction::DismissConsent),
         UiIntent::Command(id) if Command::from_id_str(id) == Some(Command::CustomizationRefresh) => {

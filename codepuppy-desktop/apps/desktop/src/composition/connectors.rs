@@ -13,10 +13,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration};
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_engine::sidecar_wire::{CredentialRefEntry, CredentialUse};
 use codepuppy_engine::{
     ConnectorSignIn, ConnectorState, EngineConnectionHandle, EngineConnector, EngineReadError, SignInState,
 };
@@ -28,12 +29,31 @@ use codepuppy_storage::ExtensionRuntimeSnapshotStore;
 use codepuppy_storage::runtime_snapshot::RuntimeScope;
 use serde_json::Value;
 
-use super::engine::{EngineDemand, LazyEngine};
+use super::engine::{ConnectorCredentials, ConnectorCredentialsUnavailable, EngineDemand, LazyEngine};
+use crate::application::SidecarAnswers;
 use crate::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
     ConnectorSignIns,
 };
 use crate::runtime::{StartContext, StartFailure, StopReport};
+
+/// The credentials of the installed packages and their connectors, for the one table an engine gets
+/// (`execution-permissions.md` §3). The extensions host keeps them and knows of no engine; the account,
+/// whose credentials are in the same table, knows of neither.
+pub(super) struct PackagedCredentials(pub(super) SidecarAnswers);
+
+impl ConnectorCredentials for PackagedCredentials {
+    /// Whoever is signed in: a package is installed for everybody who uses this data root. One that the
+    /// table cannot name is left out, and its connector says that it is missing.
+    fn entries(&self, _epoch: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
+        let held = self.0.package_credentials().ok_or(ConnectorCredentialsUnavailable)?;
+        let named = held.into_iter().filter_map(|credential| {
+            let given_to = CredentialUse::Package { key: credential.package };
+            CredentialRefEntry::new(credential.path, credential.value, given_to).ok()
+        });
+        Ok(named.collect())
+    }
+}
 
 /// The authorizer the ledger's connection records name for the engine's own sign-ins.
 const HANDLER: &str = "mcp-oauth";

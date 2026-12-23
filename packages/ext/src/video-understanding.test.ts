@@ -154,3 +154,35 @@ test("video bridge uses the original correlated request channel and rejects malf
   })
   expect(await pending).toMatchObject({ ok: false, reason: "error" })
 })
+test("a clip that takes longer to upload than an ordinary question keeps its request id", async () => {
+  let listener: ((event: { data: unknown }) => void) | undefined
+  const sent: VideoBridgeRequest[] = []
+  const bridge = createHubBridge(
+    {
+      on: (_event, callback) => {
+        listener = callback
+      },
+      postMessage: (message) => {
+        sent.push(message as VideoBridgeRequest)
+      },
+    },
+    { timeoutMs: 20, log: () => {} },
+  )
+  const call = { directory: "/work", sessionID: "session", agent: "build", callID: "call", messageID: "message" }
+  const request = {
+    sourceId: "a".repeat(64),
+    input: { schema_version: 1 as const, question: "What is said?", source_range: { start_ms: 0, end_ms: 1000 } },
+    clip: { relativePath: "clips/one.mp4", sha256: "b".repeat(64), bytes: 1019, mime: "video/mp4" as const },
+    sensitivity: { originalName: "speech.mp4" },
+  }
+  const uploads = [bridge.video({ action: "start", call, request }), bridge.video({ action: "prepare", call, requestId: "request-id", request })]
+  const query = await bridge.video({ action: "query", call, requestId: "request-id" })
+  expect(query).toMatchObject({ ok: false, reason: "timeout" })
+  await Bun.sleep(40)
+  for (const upload of sent.slice(0, 2))
+    listener!({ data: { type: "codepuppy.video.understand.reply", id: upload.id, ok: true, requestId: "request-id", state: {} } })
+  expect(await Promise.all(uploads)).toEqual([
+    expect.objectContaining({ ok: true, requestId: "request-id" }),
+    expect.objectContaining({ ok: true, requestId: "request-id" }),
+  ])
+})

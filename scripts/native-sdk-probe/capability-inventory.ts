@@ -13,9 +13,11 @@ type Axis = {
   today: readonly Anchor[]
   /** Where the pinned upstream, its Rust SDK included, answers it. */
   target: readonly Anchor[]
-  /** Scenarios of the receipt that showed it over the wire. */
+  /** Sections of the receipt that showed it over the wire. */
   shownBy: readonly string[]
-  /** What is still missing. A switch is allowed only when this is empty for every axis. */
+  /** What they showed, with the engine's modules in the process of the probe and never in the managed engine. */
+  isolated: string
+  /** What production still lacks. A switch is allowed only when this is empty for every axis. */
   open: string
 }
 
@@ -34,8 +36,9 @@ export const AXES: Record<(typeof SWITCH_AXES)[number], Axis> = {
       [RUST + "transport/mod.rs", "pub trait HttpMiddleware: Send + Sync + 'static {"],
       [RUST + "provider.rs", ".find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))"],
     ],
-    shownBy: ["platformGateway", "byok", "customEndpoint"],
-    open: "No bridge carries the http.request hook into an HttpMiddleware. from_env() reads the keys of the environment, so a bridge has to pass an explicit key or AuthSource::None on every call.",
+    shownBy: ["scenarios.platformGateway", "scenarios.byok", "scenarios.customEndpoint", "switchAxes.credentials"],
+    isolated: "The http.request hook rewrites address and headers of all four routes. A route without its key sends none, gets its 401 and never reaches the paid gateway. No key of the environment is sent.",
+    open: "The managed engine has no bridge. from_env() reads the keys of the environment, so the one it gets has to pass an explicit key or AuthSource::None on every call. No real gateway or provider took a credential that came this way.",
   },
   toolRuntime: {
     question: "Do tools still run in the one tool runtime of the engine?",
@@ -45,8 +48,9 @@ export const AXES: Record<(typeof SWITCH_AXES)[number], Axis> = {
       [RUST + "schema/events.rs", "ToolCall(ToolCallEvent),"],
       [RUST + "client.rs", "pub fn agent_loop(&self, request: Request) -> LoopCall<'_> {"],
     ],
-    shownBy: ["platformGateway"],
-    open: "The tool call arrives whole, but the request that carries a tool result back was not sent through the SDK. agent_loop would run tools in Rust and must stay unused.",
+    shownBy: ["scenarios.platformGateway", "switchAxes.toolRuntime"],
+    isolated: "A turn of two steps: the host runs the tool, once, and the second of exactly two requests carries call and result as the TypeScript SDK had sent them to the real provider, but for one extra field of that provider.",
+    open: "The tool was one of the probe. executeTool of the managed engine, with its registry, output limits and MCP, did not run behind the SDK. agent_loop would run tools in Rust and must stay unused.",
   },
   pluginHooks: {
     question: "Do model.request, http.request and http.response still run once for every request?",
@@ -59,8 +63,9 @@ export const AXES: Record<(typeof SWITCH_AXES)[number], Axis> = {
       [RUNNER + "step.ts", "const providerStream = llm.stream(input.prepared.request, input.prepared.options).pipe("],
       ["packages/server/src/process.ts", 'export const start = Effect.fn("ServerProcess.start")(function* <E, R>('],
     ],
-    shownBy: [],
-    open: "start(), the entry of the managed engine, takes no layer replacement, so there is no seam at which the hooks could meet the SDK. Nothing of this axis ran with the SDK.",
+    shownBy: ["switchAxes.pluginHooks"],
+    isolated: "Through a process and JSON lines, the hook registry of the engine refuses, answers and rewrites requests and sees status and headers of each response, once per request. The abort signal drops the Rust stream and closes its socket.",
+    open: "start(), the entry of the managed engine, takes no layer replacement, so there is no seam at which its hooks could meet the SDK. The bridge keeps the body of a response in Rust, so a hook that reads or replaces it is not served; the engine's plugins for Snowflake Cortex and OpenCode do that today. The form of the seam, Node-API or a process, is undecided and its cost unmeasured.",
   },
   events: {
     question: "Does the engine read the stream events of the SDK?",
@@ -69,8 +74,9 @@ export const AXES: Record<(typeof SWITCH_AXES)[number], Axis> = {
       [RUNNER + "publish-stream-event.ts", 'export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, input: Input) => {'],
       [RUST + "schema/events.rs", "pub enum StreamEvent {"],
     ],
-    shownBy: ["platformGateway", "byok", "customEndpoint"],
-    open: "Text, tool input, tool call and usage events were seen in Rust. That their JSON equals the events the TypeScript publisher reads was not compared.",
+    shownBy: ["scenarios.platformGateway", "scenarios.byok", "scenarios.customEndpoint", "switchAxes.events"],
+    isolated: "On the same recordings the SDK sends the same requests as AI.Service and gives the same events, but for the differences the receipt names, none of which changes the stored message. 429 and 503 are classified alike.",
+    open: "Today's engine is at an older contract, LLMClient.stream, and needs the translation of engine-shapes.ts or an upgrade to the pinned version first. Live updates to a client, content filters and the other protocols were not compared.",
   },
   persistence: {
     question: "Does one writer keep the messages, and can the next request replay them?",
@@ -79,15 +85,17 @@ export const AXES: Record<(typeof SWITCH_AXES)[number], Axis> = {
       ["packages/core/src/session/projector.ts", "(batch) => db.insert(SessionMessageTable).values(batch).run().pipe(Effect.orDie),"],
       [RUNNER + "to-llm-message.ts", "const nativeMetadata = (provider: string, state: Record<string, unknown> | undefined): NativeMetadata | undefined =>"],
     ],
-    shownBy: [],
-    open: "The engine stays the only writer. That provider metadata, such as the signature of a thinking block, survives the way through Rust and back was not shown.",
+    shownBy: ["switchAxes.persistence"],
+    isolated: "The signature of a Claude thinking block and of a Gemini tool call go from Rust into the message shape of the engine, through its JSON, and come back unchanged in the next request.",
+    open: "The engine stays the only writer. Its database, a restart, a fork and a compaction did not take part, and no session that began with TypeScript was continued with Rust.",
   },
   approvals: {
     question: "Is a tool still approved before it runs?",
     today: [["packages/core/src/session/model-request.ts", "// Permission.assert and the question tool throw declines as defects so tools cannot"]],
     target: [["packages/core/src/session/model-request.ts", "// Permission and question tools raise interaction errors as defects. Promise plugins"]],
-    shownBy: [],
-    open: "Approval sits before executeTool, outside the SDK. A turn with an approval was not run with the SDK behind it.",
+    shownBy: ["switchAxes.approvals"],
+    isolated: "No tool runs and no second request leaves while the approval is open. No, no with feedback and no answer give the model an error and never run the tool. With the bridge switched off the same turn goes through TypeScript and the check for Rust fails.",
+    open: "The host of the probe decided, with the errors of the engine. Permission.assert, its saved rules and the approval card of the desktop did not run with the SDK behind them. Production has no switch, so no gate at the user's entry turns red when it is undone.",
   },
 }
 

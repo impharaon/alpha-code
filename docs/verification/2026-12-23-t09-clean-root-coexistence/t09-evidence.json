@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "status": "passed",
-  "checkedAt": "2026-12-23T03:39:14.897Z",
-  "sourceCommit": "b623350d7a3b43d7350edbc41d1f2d8367d99215",
+  "checkedAt": "2026-12-23T03:50:16.374Z",
+  "sourceCommit": "7f4589b98cb16aa749f6e72add9e23fc254e41f4",
   "modified": [],
   "seconds": {
     "build": 11,
-    "run": 19
+    "run": 20
   },
   "machine": {
     "platform": "macOS-arm64",
@@ -18,9 +18,9 @@
     "kernel": "25.3.0",
     "power": "AC Power",
     "loadAverage": [
-      6.22,
-      7.55,
-      9.52
+      4.78,
+      6.6,
+      8.14
     ]
   },
   "olderClient": {
@@ -63,13 +63,13 @@
       "/older/packages/ui-mac/out/generated-resources/connector-launchers/node/bin/node"
     ],
     "dataRoot": "/older/tmp/opencode-onboarding-<uuid>/desktop",
-    "changes": 58,
+    "changes": 56,
     "task": {
       "id": "brief",
       "prompt": "旧端的晨报",
       "runs": [
         {
-          "runId": "auto-brief-20261222-223908-b0d4",
+          "runId": "auto-brief-20261222-225010-9393",
           "status": "failed"
         }
       ]
@@ -92,8 +92,8 @@
     "firstStart": "headless-smoke surface=Models section=General refused-links=0 elements=45",
     "engineStart": "engine-smoke version=2.2.5 pid=<pid> stopped=true entry=/native/Applications/CodePuppyNative.app/Contents/Resources/runtimes/engine/sidecar.js",
     "restart": "headless-smoke surface=Models section=General refused-links=0 elements=45",
-    "changes": 54,
-    "packages": 54,
+    "changes": 46,
+    "packages": 46,
     "taskRuns": 1,
     "ledgerIntegrity": "ok",
     "endedBy": "SIGKILL"
@@ -102,7 +102,7 @@
     "olderAlive": true,
     "nativeAlive": true,
     "olderChanges": 20,
-    "nativeChanges": 54
+    "nativeChanges": 46
   },
   "afterNativeWasKilled": {
     "olderChanges": 29,
@@ -120,8 +120,8 @@
     "nativeFilesHoldingOlderData": 0,
     "olderFilesHoldingNativeData": 0,
     "samples": {
-      "older": 94,
-      "native": 66
+      "older": 92,
+      "native": 67
     },
     "openedInTheOwnersHome": {
       "older": 0,

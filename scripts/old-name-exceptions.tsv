@@ -927,6 +927,9 @@ scripts/native-architecture/baseline/contracts.json	alpha-web/contracts/catalog-
 scripts/native-architecture/baseline/verify_contracts.mjs	alpha-code	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
 scripts/native-architecture/baseline/source.lock.json	impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
 scripts/native-architecture/snapshot.ts	impharaon/alpha-work/	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
+scripts/native-architecture/wire/golden-vectors.json	packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+scripts/native-architecture/wire/golden-vectors.json	packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+scripts/native-architecture/wire/golden-vectors.json	packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-status.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 scripts/adr.py	alpha-work:ADR-001 https://github.com/impharaon/alpha-work/blob/main/governance/ADR-001-github-delivery-sot.md	1	external-anchor	ADR-062 的转移到协调仓的决策编号及其原始 GitHub 地址。
 scripts/adr.py	alpha-work:ADR-003 https://github.com/impharaon/alpha-work/blob/main/governance/ADR-003-cross-repository-decision-ownership.md	1	external-anchor	ADR-062 所依赖的外仓决策归属依据。
 scripts/adr.py	alpha-platform:	1	external-anchor	ADR-062 的已迁移决策的仓库限定前缀。

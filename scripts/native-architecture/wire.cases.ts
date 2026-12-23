@@ -118,7 +118,7 @@ test("golden vectors: a selection of the user's own key is kept, and held back u
   const model = (text: string) => preferredModelRef(text)!
   for (const one of vectors.byokRetention) {
     const engineModels = (one.engine ?? []).map(model)
-    const facts = { loggedIn: false, platformProviderId: "alpha-cloud", engineModels }
+    const facts = { loggedIn: false, platformProviderId: "codepuppy", engineModels }
     const verdict = checkSelectedModel(model(one.selected), {
       ...facts, accountUsable: false, configuredProviders: [], localKeyedByokProviders: one.localKeyed, catalog: null,
     })

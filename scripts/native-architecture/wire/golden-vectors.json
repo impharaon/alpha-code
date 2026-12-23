@@ -118,12 +118,12 @@
     { "case": "nonce-of-another-list", "steps": [{ "publish": true }, { "ack": { "seq": 2, "nonceOf": 2 }, "taken": true }, { "publish": true }, { "ack": { "seq": 3, "nonceOf": 2 }, "taken": false }, { "ack": { "seq": 3, "nonceOf": 3 }, "taken": true }] }
   ],
   "byokRetention": [
-    { "case": "registered", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["alpha-cloud/deepseek-v4-flash", "deepseek-byok/deepseek-v4-flash"], "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "allowed" },
-    { "case": "missing-from-the-engine-list", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["alpha-cloud/deepseek-v4-flash"], "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "byok-not-registered" },
+    { "case": "registered", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["codepuppy/deepseek-v4-flash", "deepseek-byok/deepseek-v4-flash"], "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "allowed" },
+    { "case": "missing-from-the-engine-list", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["codepuppy/deepseek-v4-flash"], "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "byok-not-registered" },
     { "case": "nothing-registered", "selected": "deepseek-byok/deepseek-v4-flash", "engine": [], "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "byok-not-registered" },
-    { "case": "another-model-registered", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["alpha-cloud/deepseek-v4-flash", "deepseek-byok/deepseek-v4-pro"], "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "byok-not-registered" },
+    { "case": "another-model-registered", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["codepuppy/deepseek-v4-flash", "deepseek-byok/deepseek-v4-pro"], "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "byok-not-registered" },
     { "case": "engine-not-ready", "selected": "deepseek-byok/deepseek-v4-flash", "engine": null, "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "not-ready" },
-    { "case": "key-removed", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["alpha-cloud/deepseek-v4-flash"], "localKeyed": [], "selection": "provider-gone", "send": "byok-not-registered" }
+    { "case": "key-removed", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["codepuppy/deepseek-v4-flash"], "localKeyed": [], "selection": "provider-gone", "send": "byok-not-registered" }
   ],
   "ambiguousSend": [
     { "case": "admitted", "answer": "admitted", "found": false, "probed": false, "result": "admitted" },

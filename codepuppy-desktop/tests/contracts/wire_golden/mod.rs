@@ -19,6 +19,7 @@ use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_engine::sidecar_wire::{UnattendedAck, UnattendedLedger};
 use codepuppy_engine::{MultiplexerLimits, MuxEvent, PipeMultiplexer};
+use codepuppy_models::custom_providers::PLATFORM_PROVIDER_ID;
 use codepuppy_models::{
     ModelResolveCtx, PreflightCtx, check_selected_model, decode_byok_catalog_v2, decode_model_catalog_v4,
     preferred_model_ref, preflight_block_reason,
@@ -201,7 +202,7 @@ fn retention(case: &Value) -> Retention {
         Value::Null => EngineModelFacts::NotReady,
         listed => EngineModelFacts::Ready(texts(listed).into_iter().map(model).collect()),
     };
-    let platform_provider_id = Some(ProviderId::new("alpha-cloud").unwrap());
+    let platform_provider_id = Some(ProviderId::new(PLATFORM_PROVIDER_ID).unwrap());
     let keyed: Vec<ProviderId> =
         texts(&case["localKeyed"]).into_iter().map(|id| ProviderId::new(id).unwrap()).collect();
     Retention {

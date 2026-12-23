@@ -13,6 +13,8 @@ use codepuppy_contracts::inventory::BundledService;
 use codepuppy_contracts::layout::LayoutKey;
 use serde_json::Value;
 
+mod wire_golden;
+
 /// The 23 workspace packages by layer (design §6.1).
 const LAYERS: [(&str, &[&str]); 6] = [
     ("application", &["codepuppy-desktop"]),

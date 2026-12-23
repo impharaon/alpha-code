@@ -1,0 +1,139 @@
+{
+  "documents": [
+    {
+      "contract": "CapabilityRulesDocument",
+      "tier": "strict-closed",
+      "document": {
+        "version": 1,
+        "partitions": {
+          "anonymous": {
+            "user-global": [
+              {
+                "action": "shell",
+                "resource": "git status",
+                "effect": "allow",
+                "match": "exact",
+                "at": "2026-12-01T08:00:00.000Z"
+              }
+            ]
+          },
+          "acct_1": {
+            "prj_1": [
+              {
+                "action": "external_directory",
+                "resource": "/Users/a/shared/*",
+                "effect": "allow",
+                "at": "2026-12-02T08:00:00.000Z"
+              }
+            ]
+          }
+        }
+      },
+      "cases": [
+        { "case": "as written", "kind": "valid", "accepted": true },
+        { "case": "no grants", "kind": "valid", "accepted": true, "at": "/partitions", "set": {} },
+        { "case": "a member next to the partitions", "kind": "unknown-field", "accepted": false, "at": "/deny", "set": [] },
+        { "case": "a member of an entry", "kind": "unknown-field", "accepted": false, "at": "/partitions/anonymous/user-global/0/comment", "set": "added later" },
+        { "case": "a later version", "kind": "unknown-value", "accepted": false, "at": "/version", "set": 2 },
+        { "case": "a deny effect", "kind": "unknown-value", "accepted": false, "at": "/partitions/anonymous/user-global/0/effect", "set": "deny" },
+        { "case": "another way to match", "kind": "unknown-value", "accepted": false, "at": "/partitions/anonymous/user-global/0/match", "set": "prefix" },
+        { "case": "null for a member that may be left out", "kind": "unknown-value", "accepted": false, "at": "/partitions/anonymous/user-global/0/match", "set": null },
+        { "case": "no version", "kind": "missing-field", "accepted": false, "at": "/version" },
+        { "case": "no partitions", "kind": "missing-field", "accepted": false, "at": "/partitions" },
+        { "case": "no action", "kind": "missing-field", "accepted": false, "at": "/partitions/anonymous/user-global/0/action" },
+        { "case": "no resource", "kind": "missing-field", "accepted": false, "at": "/partitions/anonymous/user-global/0/resource" },
+        { "case": "no effect", "kind": "missing-field", "accepted": false, "at": "/partitions/anonymous/user-global/0/effect" },
+        { "case": "no date", "kind": "missing-field", "accepted": false, "at": "/partitions/anonymous/user-global/0/at" },
+        { "case": "a list of partitions", "kind": "wrong-type", "accepted": false, "at": "/partitions", "set": [] },
+        { "case": "a number for the action", "kind": "wrong-type", "accepted": false, "at": "/partitions/anonymous/user-global/0/action", "set": 1 },
+        { "case": "an empty action", "kind": "constraint", "accepted": false, "at": "/partitions/anonymous/user-global/0/action", "set": "" },
+        { "case": "a date nobody can read", "kind": "constraint", "accepted": false, "at": "/partitions/anonymous/user-global/0/at", "set": "yesterday" }
+      ]
+    },
+    {
+      "contract": "ByokCatalogV2",
+      "tier": "strict-closed",
+      "sample": "packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json",
+      "cases": [
+        { "case": "as the producer writes it", "kind": "valid", "accepted": true },
+        { "case": "a member of the catalog", "kind": "unknown-field", "accepted": false, "at": "/issuer", "set": "platform" },
+        { "case": "an endpoint of a provider", "kind": "unknown-field", "accepted": false, "at": "/providers/0/base_url", "set": "https://example.invalid/v1" },
+        { "case": "a key in a variant", "kind": "unknown-field", "accepted": false, "at": "/providers/0/models/1/variants/高/apiKey", "set": "none" },
+        { "case": "a later generation", "kind": "unknown-value", "accepted": false, "at": "/schema_version", "set": 3 },
+        { "case": "no date", "kind": "missing-field", "accepted": false, "at": "/published_at" },
+        { "case": "no context window", "kind": "missing-field", "accepted": false, "at": "/providers/0/models/0/context_window" }
+      ]
+    },
+    {
+      "contract": "ModelCatalogV4",
+      "tier": "postel-read",
+      "sample": "packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json",
+      "cases": [
+        { "case": "as the producer writes it", "kind": "valid", "accepted": true },
+        { "case": "a member of the catalog", "kind": "unknown-field", "accepted": true, "at": "/region", "set": "eu" },
+        { "case": "a capability of a model", "kind": "unknown-field", "accepted": true, "at": "/data/0/capabilities/audio_input", "set": true },
+        { "case": "a vendor nobody knew", "kind": "new-classification", "accepted": true, "at": "/data/0/provider", "set": "new-vendor" },
+        { "case": "another plan", "kind": "unknown-value", "accepted": false, "at": "/data/0/min_plan", "set": "enterprise" },
+        { "case": "another generation", "kind": "unknown-value", "accepted": false, "at": "/schema_version", "set": 3 },
+        { "case": "no limits", "kind": "missing-field", "accepted": false, "at": "/data/0/limits" },
+        { "case": "no pricing basis", "kind": "missing-field", "accepted": false, "at": "/pricing_basis_model_id" }
+      ]
+    },
+    {
+      "contract": "CloudJobStatusV1",
+      "tier": "postel-read",
+      "sample": "packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-status.json",
+      "cases": [
+        { "case": "as the producer writes it", "kind": "valid", "accepted": true },
+        { "case": "a member of the status", "kind": "unknown-field", "accepted": true, "at": "/region", "set": "eu" },
+        { "case": "a kind of job nobody knew", "kind": "new-classification", "accepted": true, "at": "/kind", "set": "storyboard" },
+        { "case": "another status", "kind": "unknown-value", "accepted": false, "at": "/status", "set": "paused" },
+        { "case": "a later version", "kind": "unknown-value", "accepted": false, "at": "/schema_version", "set": 2 },
+        { "case": "no job", "kind": "missing-field", "accepted": false, "at": "/job_id" },
+        { "case": "no status", "kind": "missing-field", "accepted": false, "at": "/status" }
+      ]
+    }
+  ],
+  "frames": [
+    { "case": "control-message", "outcome": "delivered", "frames": [{ "kind": 1, "text": "{\"v\":1,\"generation\":2,\"requestId\":7,\"kind\":\"codepuppy.golden\",\"note\":\"frame\"}" }] },
+    { "case": "stream-open", "outcome": "opened", "frames": [{ "kind": 2, "hex": "000000020000000100040000" }] },
+    { "case": "duplicate-stream-open", "outcome": "closed", "frames": [{ "kind": 2, "hex": "000000020000000100040000" }, { "kind": 2, "hex": "000000020000000100040000" }] },
+    { "case": "older-generation-message", "outcome": "ignored", "frames": [{ "kind": 1, "text": "{\"v\":1,\"generation\":1,\"requestId\":7,\"kind\":\"codepuppy.golden\",\"note\":\"frame\"}" }] },
+    { "case": "older-generation-stream", "outcome": "ignored", "frames": [{ "kind": 2, "hex": "000000010000000100040000" }] },
+    { "case": "truncated-header", "outcome": "incomplete", "frames": [{ "raw": "010000" }] },
+    { "case": "truncated-payload", "outcome": "incomplete", "frames": [{ "raw": "01000000107b2276" }] },
+    { "case": "unknown-kind", "outcome": "refused", "frames": [{ "kind": 9, "hex": "" }] },
+    { "case": "oversized", "outcome": "refused", "frames": [{ "raw": "0100800001" }] },
+    { "case": "not-json", "outcome": "refused", "frames": [{ "kind": 1, "text": "{" }] },
+    { "case": "unknown-envelope-version", "outcome": "refused", "frames": [{ "kind": 1, "text": "{\"v\":2,\"generation\":2,\"requestId\":7,\"kind\":\"codepuppy.golden\",\"note\":\"frame\"}" }] },
+    { "case": "short-stream-address", "outcome": "refused", "frames": [{ "kind": 3, "hex": "00000002" }] },
+    { "case": "reserved-channel", "outcome": "refused", "frames": [{ "kind": 2, "hex": "000000020000000000040000" }] },
+    { "case": "unknown-close-reason", "outcome": "refused", "frames": [{ "kind": 5, "hex": "000000020000000109" }] }
+  ],
+  "revisions": [
+    { "case": "current-list", "steps": [{ "publish": true }, { "ack": { "seq": 2, "nonceOf": 2 }, "taken": true }] },
+    { "case": "duplicate", "steps": [{ "publish": true }, { "ack": { "seq": 2, "nonceOf": 2 }, "taken": true }, { "ack": { "seq": 2, "nonceOf": 2 }, "taken": false }] },
+    { "case": "out-of-order", "steps": [{ "publish": true }, { "ack": { "seq": 2, "nonceOf": 2 }, "taken": true }, { "publish": true }, { "ack": { "seq": 2, "nonceOf": 2 }, "taken": false }, { "ack": { "seq": 3, "nonceOf": 3 }, "taken": true }] },
+    { "case": "never-published", "steps": [{ "publish": true }, { "ack": { "seq": 9, "nonceOf": 2 }, "taken": false }, { "ack": { "seq": 2, "nonceOf": 2 }, "taken": true }] },
+    { "case": "nonce-of-another-list", "steps": [{ "publish": true }, { "ack": { "seq": 2, "nonceOf": 2 }, "taken": true }, { "publish": true }, { "ack": { "seq": 3, "nonceOf": 2 }, "taken": false }, { "ack": { "seq": 3, "nonceOf": 3 }, "taken": true }] }
+  ],
+  "byokRetention": [
+    { "case": "registered", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["alpha-cloud/deepseek-v4-flash", "deepseek-byok/deepseek-v4-flash"], "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "allowed" },
+    { "case": "missing-from-the-engine-list", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["alpha-cloud/deepseek-v4-flash"], "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "byok-not-registered" },
+    { "case": "nothing-registered", "selected": "deepseek-byok/deepseek-v4-flash", "engine": [], "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "byok-not-registered" },
+    { "case": "another-model-registered", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["alpha-cloud/deepseek-v4-flash", "deepseek-byok/deepseek-v4-pro"], "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "byok-not-registered" },
+    { "case": "engine-not-ready", "selected": "deepseek-byok/deepseek-v4-flash", "engine": null, "localKeyed": ["deepseek-byok"], "selection": "kept", "send": "not-ready" },
+    { "case": "key-removed", "selected": "deepseek-byok/deepseek-v4-flash", "engine": ["alpha-cloud/deepseek-v4-flash"], "localKeyed": [], "selection": "provider-gone", "send": "byok-not-registered" }
+  ],
+  "ambiguousSend": [
+    { "case": "admitted", "answer": "admitted", "found": false, "probed": false, "result": "admitted" },
+    { "case": "transport-found", "answer": "transport", "found": true, "probed": true, "result": "admitted" },
+    { "case": "timeout-found", "answer": "timeout", "found": true, "probed": true, "result": "admitted" },
+    { "case": "server-error-found", "answer": "server-error", "found": true, "probed": true, "result": "admitted" },
+    { "case": "transport-not-found", "answer": "transport", "found": false, "probed": true, "result": "unconfirmed" },
+    { "case": "timeout-not-found", "answer": "timeout", "found": false, "probed": true, "result": "unconfirmed" },
+    { "case": "server-error-not-found", "answer": "server-error", "found": false, "probed": true, "result": "unconfirmed" },
+    { "case": "conflict", "answer": "conflict", "found": false, "probed": false, "result": "refused" },
+    { "case": "session-not-found", "answer": "session-not-found", "found": false, "probed": false, "result": "refused" }
+  ]
+}

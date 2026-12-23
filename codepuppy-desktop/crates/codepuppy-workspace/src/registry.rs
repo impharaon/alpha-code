@@ -1,10 +1,12 @@
 //! Multi-window workspace registry (writer `terminal-lease`, AC-06).
 //!
 //! Opening a directory that is already open on the same server reuses its workspace and attaches
-//! the window to it. Leases belong either to one attached window or to the workspace itself:
-//! a window's leases are released when that window detaches, the workspace's own leases only
-//! when the last window detaches or the workspace is explicitly released. The registry is pure
-//! state; it returns the leases to release and never performs the release itself.
+//! the window to it. A window shows one of the workspaces it is attached to; the others are parked:
+//! it goes on holding what it has there and finds it again when it comes back. Leases belong either
+//! to one attached window or to the workspace itself: a window's leases are released when that window
+//! detaches, the workspace's own leases only when the last window detaches or the workspace is
+//! explicitly released. The registry is pure state; it returns the leases to release and never
+//! performs the release itself.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -22,7 +24,7 @@ pub struct Attached {
     pub reused: bool,
 }
 
-/// Leases a transition gave up and whether the workspace closed with it.
+/// Leases a transition gave up and the workspaces that are not open any more after it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Released {
     pub leases: Vec<ResourceLease>,
@@ -85,7 +87,7 @@ impl FolderNews {
     }
 }
 
-/// What the registry follows of an open folder. It goes with the folder's last window.
+/// What the registry follows of an open folder. It goes with the last window that shows the folder.
 #[derive(Clone, Debug, Default)]
 struct Watch {
     known: VecDeque<String>,
@@ -100,10 +102,43 @@ struct Watch {
 #[derive(Clone, Debug)]
 struct Entry {
     open: OpenWorkspace,
+    /// Attached windows that show another workspace now, in the order they left.
+    parked: Vec<WindowId>,
     watch: Watch,
     /// The normalized server and directory: `Ubuntu` and `ubuntu` are one workspace, two
     /// external servers serving the same path are two.
     key: (ServerTarget, DirectoryKey),
+}
+
+impl Entry {
+    /// Whether some window shows it or something runs in it. One that is only parked keeps its identity
+    /// for the windows that come back, and is nobody's open workspace until then.
+    fn is_open(&self) -> bool {
+        !self.open.windows.is_empty() || !self.open.terminals.is_empty()
+    }
+
+    fn is_attached(&self, window: WindowId) -> bool {
+        self.open.windows.contains(&window) || self.parked.contains(&window)
+    }
+
+    fn show(&mut self, window: WindowId) {
+        self.parked.retain(|parked| *parked != window);
+        if !self.open.windows.contains(&window) {
+            self.open.windows.push(window);
+        }
+    }
+
+    /// Takes `window` out of those that show it; `false` when it is none of them.
+    fn leave(&mut self, window: WindowId) -> bool {
+        let Some(slot) = self.open.windows.iter().position(|shown| *shown == window) else { return false };
+        self.open.windows.remove(slot);
+        if self.open.windows.is_empty() {
+            // Whoever shows it next looks at all of it, and its engine has to be told anew.
+            self.watch.news = None;
+            self.watch.viewed_ms = None;
+        }
+        true
+    }
 }
 
 /// All open workspaces of one application instance.
@@ -115,7 +150,8 @@ pub struct WorkspaceRegistry {
 
 impl WorkspaceRegistry {
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot { open: self.entries.iter().map(|entry| entry.open.clone()).collect() }
+        let open = self.entries.iter().filter(|entry| entry.is_open());
+        Snapshot { open: open.map(|entry| entry.open.clone()).collect() }
     }
 
     /// Whether an open workspace holds `lease`.
@@ -132,14 +168,13 @@ impl WorkspaceRegistry {
         WorkspaceId::new(format!("wsp_{:012}", self.minted)).map_err(|_| DomainError::NotOpen)
     }
 
-    /// Attaches `window` to the workspace of `location`, opening it when needed. A fresh open
+    /// Attaches `window` to the workspace of `location`, opening it when needed, and shows it there. A
+    /// window that parked it comes back to the very same one, with all it holds in it. A fresh open
     /// gets a new identity, so receipts fenced on a closed workspace never match a reopened one.
     pub fn attach(&mut self, location: WorkspaceLocation, window: WindowId) -> Result<Attached, DomainError> {
         let key = (location.server.clone(), location.key.clone());
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) {
-            if !entry.open.windows.contains(&window) {
-                entry.open.windows.push(window);
-            }
+            entry.show(window);
             return Ok(Attached { workspace: entry.open.id.clone(), reused: true });
         }
         let project = location.project_id().map_err(DomainError::Identity)?;
@@ -153,15 +188,37 @@ impl WorkspaceRegistry {
                 windows: vec![window],
                 terminals: Vec::new(),
             },
+            parked: Vec::new(),
             watch: Watch::default(),
             key,
         });
         Ok(Attached { workspace: id, reused: false })
     }
 
+    /// `window` shows `workspace`, which it is attached to, and none of its others: those are parked
+    /// with everything it holds in them.
+    pub fn switch_active(&mut self, workspace: &WorkspaceId, window: WindowId) -> Result<Released, DomainError> {
+        if !self.entry_mut(workspace)?.is_attached(window) {
+            return Err(DomainError::NotAttached);
+        }
+        let mut released = Released::default();
+        for entry in &mut self.entries {
+            if entry.open.id == *workspace {
+                entry.show(window);
+            } else if entry.leave(window) {
+                entry.parked.push(window);
+                if !entry.is_open() {
+                    released.closed.push(entry.open.id.clone());
+                }
+            }
+        }
+        Ok(released)
+    }
+
     /// Notes `change` in the folder it is of; `false` when it is no news.
     pub fn changed(&mut self, change: &FolderChange) -> bool {
-        let watched = self.entries.iter_mut().find(|entry| entry.open.directory == change.directory);
+        let is_watched = |open: &OpenWorkspace| open.directory == change.directory && !open.windows.is_empty();
+        let watched = self.entries.iter_mut().find(|entry| is_watched(&entry.open));
         let Some(Entry { watch, .. }) = watched else { return false };
         if watch.known.contains(&change.event) {
             return false;
@@ -206,7 +263,7 @@ impl WorkspaceRegistry {
     /// The open folders whose engine was last told [`VIEW_RENEW_MS`] or longer before `now_ms`, or never.
     pub fn views_due(&mut self, now_ms: u64) -> Vec<CanonicalDirectory> {
         let mut due = Vec::new();
-        for Entry { open, watch, .. } in &mut self.entries {
+        for Entry { open, watch, .. } in self.entries.iter_mut().filter(|entry| !entry.open.windows.is_empty()) {
             if watch.viewed_ms.is_none_or(|told| now_ms.saturating_sub(told) >= VIEW_RENEW_MS) {
                 watch.viewed_ms = Some(now_ms);
                 due.push(open.directory.clone());
@@ -227,7 +284,7 @@ impl WorkspaceRegistry {
         let entry = self.entry_mut(workspace)?;
         let owned = match &lease.owner {
             LeaseOwner::Workspace { id } => id == workspace,
-            LeaseOwner::Window { id } => entry.open.windows.contains(id),
+            LeaseOwner::Window { id } => entry.is_attached(*id),
             LeaseOwner::Application | LeaseOwner::Session { .. } => false,
         };
         if !owned {
@@ -261,32 +318,34 @@ impl WorkspaceRegistry {
         Released { leases: entry.open.terminals, closed: vec![entry.open.id] }
     }
 
-    /// Detaches `window`: its own leases go; the last window takes the workspace with it.
+    /// Detaches `window`, whether it shows the workspace or parked it: its own leases go; the last
+    /// attached window takes the workspace with it.
     pub fn detach(&mut self, workspace: &WorkspaceId, window: WindowId) -> Result<Released, DomainError> {
         let at = self.entries.iter().position(|entry| entry.open.id == *workspace).ok_or(DomainError::NotOpen)?;
-        let open = &mut self.entries[at].open;
-        let Some(slot) = open.windows.iter().position(|attached| *attached == window) else {
+        let entry = &mut self.entries[at];
+        if !entry.is_attached(window) {
             return Err(DomainError::NotAttached);
-        };
-        open.windows.remove(slot);
-        if open.windows.is_empty() {
-            return Ok(self.close(at));
         }
-        let (mine, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut open.terminals)
+        let was_open = entry.is_open();
+        entry.leave(window);
+        entry.parked.retain(|parked| *parked != window);
+        if entry.open.windows.is_empty() && entry.parked.is_empty() {
+            let mut last = self.close(at);
+            last.closed.retain(|_| was_open);
+            return Ok(last);
+        }
+        let (mine, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut entry.open.terminals)
             .into_iter()
             .partition(|lease| lease.owner == LeaseOwner::Window { id: window });
-        open.terminals = kept;
-        Ok(Released { leases: mine, closed: Vec::new() })
+        entry.open.terminals = kept;
+        let closed = was_open && !entry.is_open();
+        Ok(Released { leases: mine, closed: closed.then(|| entry.open.id.clone()).into_iter().collect() })
     }
 
-    /// A window closed: it detaches from every workspace it was attached to.
+    /// A window closed: it detaches from every workspace it was attached to, parked ones included.
     pub fn close_window(&mut self, window: WindowId) -> Released {
-        let attached: Vec<WorkspaceId> = self
-            .entries
-            .iter()
-            .filter(|entry| entry.open.windows.contains(&window))
-            .map(|entry| entry.open.id.clone())
-            .collect();
+        let attached: Vec<WorkspaceId> =
+            self.entries.iter().filter(|entry| entry.is_attached(window)).map(|entry| entry.open.id.clone()).collect();
         let mut released = Released::default();
         for workspace in attached {
             if let Ok(step) = self.detach(&workspace, window) {
@@ -426,6 +485,62 @@ mod tests {
         assert_eq!(last.closed, std::slice::from_ref(&id));
         assert!(registry.snapshot().open.is_empty());
         assert_eq!(registry.detach(&id, W2), Err(DomainError::NotOpen));
+    }
+
+    #[test]
+    fn a_window_that_shows_another_workspace_keeps_what_it_holds_in_the_one_it_left() {
+        let mut registry = WorkspaceRegistry::default();
+        let attach = |registry: &mut WorkspaceRegistry, directory, window| {
+            registry.attach(location(ServerOwner::Managed, directory), window).unwrap().workspace
+        };
+        let open = |registry: &WorkspaceRegistry| -> Vec<_> {
+            registry.snapshot().open.into_iter().map(|open| (open.id, open.windows, open.terminals)).collect()
+        };
+        let left = attach(&mut registry, "/left", W1);
+        let terminal = lease(1, LeaseOwner::Window { id: W1 });
+        registry.add_lease(&left, terminal.clone()).unwrap();
+        let next = attach(&mut registry, "/next", W1);
+        assert_eq!(registry.switch_active(&next, W1), Ok(Released::default()));
+        let running = (left.clone(), Vec::new(), vec![terminal.clone()]);
+        assert_eq!(open(&registry), [running, (next.clone(), vec![W1], Vec::new())]);
+        assert!(registry.holds(LeaseId::new(1)));
+
+        // Back again it is the same one, and the one left without anything in it is not open meanwhile.
+        assert_eq!(attach(&mut registry, "/left", W1), left);
+        let parked = Released { leases: Vec::new(), closed: vec![next.clone()] };
+        assert_eq!(registry.switch_active(&left, W1), Ok(parked));
+        assert_eq!(open(&registry), [(left.clone(), vec![W1], vec![terminal.clone()])]);
+
+        // Only leaving it for good gives the lease up, from wherever the window is.
+        assert_eq!(registry.switch_active(&next, W1).unwrap().closed, []);
+        let detached = registry.detach(&left, W1).unwrap();
+        assert_eq!((detached.leases, detached.closed), (vec![terminal], vec![left.clone()]));
+        assert_eq!(registry.switch_active(&left, W1), Err(DomainError::NotOpen));
+        assert_eq!(registry.switch_active(&next, W2), Err(DomainError::NotAttached));
+    }
+
+    #[test]
+    fn a_parked_workspace_ends_with_the_last_window_that_is_still_attached() {
+        let mut registry = WorkspaceRegistry::default();
+        let mut attach =
+            |directory, window| registry.attach(location(ServerOwner::Managed, directory), window).unwrap().workspace;
+        let shared = attach("/shared", W1);
+        attach("/shared", W2);
+        let next = attach("/next", W1);
+        let own = lease(1, LeaseOwner::Workspace { id: shared.clone() });
+        let [one, two] = [(2, W1), (3, W2)].map(|(id, window)| lease(id, LeaseOwner::Window { id: window }));
+        for held in [&own, &one, &two] {
+            registry.add_lease(&shared, held.clone()).unwrap();
+        }
+        registry.switch_active(&next, W1).unwrap();
+
+        // The window that shows it leaves; the one that parked it still has it.
+        let shown = registry.detach(&shared, W2).unwrap();
+        assert_eq!((shown.leases, shown.closed), (vec![two], Vec::new()));
+        let closed = registry.close_window(W1);
+        assert_eq!(closed.leases, [own, one]);
+        assert_eq!(closed.closed, [shared, next]);
+        assert!(registry.snapshot().open.is_empty() && registry.entries.is_empty());
     }
 
     #[test]

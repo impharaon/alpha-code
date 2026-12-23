@@ -16,7 +16,7 @@ mod terminal;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-pub use work::{DRAFT_ROWS, DraftKey, FileDraft, SaveState, TypedLine, WindowWork};
+pub use work::{DRAFT_ROWS, DraftKey, FileDraft, ParkedPage, SaveState, TypedLine, WindowWork};
 
 pub use app_state::{
     AppStateCommand, AppStateDocument, AppStateV1, AppStateVersion, ClearAbortReason, ClearError, ClearGeneration,
@@ -54,9 +54,11 @@ pub struct OpenWorkspace {
     pub directory: CanonicalDirectory,
     /// The server the workspace is open on.
     pub owner: ServerOwner,
-    /// Attached windows, in attach order.
+    /// The windows that show it, in the order they came. None while only what windows left running in
+    /// it keeps it open.
     pub windows: Vec<WindowId>,
-    /// Terminal and other resource leases, owned by an attached window or by the workspace.
+    /// Terminal and other resource leases, owned by the workspace or by a window that is attached to
+    /// it, whether that shows it or parked it.
     pub terminals: Vec<ResourceLease>,
 }
 
@@ -75,6 +77,13 @@ pub enum Command {
         directory: String,
         window: WindowId,
     },
+    /// `window` shows `workspace` now, which it is attached to, and parks every other one: what it holds
+    /// in those stays, for when it comes back.
+    SwitchActive {
+        workspace: WorkspaceId,
+        window: WindowId,
+    },
+    /// `window` leaves `workspace` for good, and what it holds there is released.
     Detach {
         workspace: WorkspaceId,
         window: WindowId,
@@ -133,6 +142,7 @@ pub struct CommandOutcome {
     pub released: Vec<ResourceLease>,
     /// Leases the adapter failed to release; they are no longer tracked by the registry.
     pub release_failures: Vec<LeaseId>,
+    /// Workspaces that are not open any more: no window shows them and nothing runs in them.
     pub closed: Vec<WorkspaceId>,
 }
 
@@ -226,14 +236,17 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         !std::mem::replace(&mut self.last().settled, true)
     }
 
+    fn work(&self) -> MutexGuard<'_, BTreeMap<WindowId, WindowWork>> {
+        self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Lets `act` read or change what `window` is in the middle of.
     pub fn with_work<R>(&self, window: WindowId, act: impl FnOnce(&mut WindowWork) -> R) -> R {
-        let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
-        act(work.entry(window).or_default())
+        act(self.work().entry(window).or_default())
     }
 
     /// Takes what the engine that watches an open folder reported. `false` when it is no news: no
-    /// window has the folder open any more, or the same report came before.
+    /// window shows the folder any more, or the same report came before.
     pub fn folder_changed(&self, change: &FolderChange) -> bool {
         self.registry().changed(change)
     }
@@ -255,7 +268,7 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.registry().looked_at(workspace);
     }
 
-    /// The folders some window has open whose engine is to be told so at `now_ms`: a folder that is
+    /// The folders some window shows whose engine is to be told so at `now_ms`: a folder that is
     /// looked at is never idle. Each is named at once and then every [`VIEW_RENEW_MS`], until its last
     /// window leaves it.
     pub fn viewed_folders_due(&self, now_ms: u64) -> Vec<CanonicalDirectory> {
@@ -276,9 +289,14 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
                 let location = resolve_location(&self.ports, &request, self.options).map_err(DomainError::Identity)?;
                 (Some(self.registry().attach(location, window)?), Released::default())
             }
-            Command::Detach { workspace, window } => (None, self.registry().detach(&workspace, window)?),
+            Command::SwitchActive { workspace, window } => (None, self.registry().switch_active(&workspace, window)?),
+            Command::Detach { workspace, window } => {
+                let released = self.registry().detach(&workspace, window)?;
+                self.work().get_mut(&window).and_then(|work| work.parked.remove(&workspace));
+                (None, released)
+            }
             Command::CloseWindow { window } => {
-                self.work.lock().unwrap_or_else(PoisonError::into_inner).remove(&window);
+                self.work().remove(&window);
                 (None, self.registry().close_window(window))
             }
             Command::AcquireLease { workspace, lease } => {
@@ -289,7 +307,11 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
                 let lease = self.registry().release_lease(&workspace, lease, generation)?;
                 (None, Released { leases: vec![lease], closed: Vec::new() })
             }
-            Command::Release { workspace } => (None, self.registry().release(&workspace)?),
+            Command::Release { workspace } => {
+                let released = self.registry().release(&workspace)?;
+                self.work().values_mut().for_each(|work| drop(work.parked.remove(&workspace)));
+                (None, released)
+            }
         };
         {
             let mut terminals = self.terminals();
@@ -311,12 +333,13 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
     }
 }
 
-/// What a window is in the middle of on its workspace page: what its one typed line is for, and the
-/// files it changed and has not saved.
+/// What a window is in the middle of on its workspace page: what its one typed line is for, the files
+/// it changed and has not saved, and the pages of the workspaces it left and may come back to.
 mod work {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    use codepuppy_contracts::entities::CanonicalDirectory;
+    use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
+    use codepuppy_contracts::primitives::LeaseId;
 
     /// Lines of a draft a page lists at a time.
     pub const DRAFT_ROWS: usize = 400;
@@ -352,6 +375,21 @@ mod work {
         Failed,
     }
 
+    /// The page of a workspace as the window left it for another one.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ParkedPage {
+        pub expanded_folders: BTreeSet<String>,
+        pub folder_limits: BTreeMap<String, usize>,
+        pub tree_row_limit: usize,
+        pub selected_file: Option<String>,
+        pub selected_change: Option<String>,
+        pub selected_terminal: Option<LeaseId>,
+        /// The file its preview was on.
+        pub previewed: Option<String>,
+        /// What was typed for the page and not sent.
+        pub typed: String,
+    }
+
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct WindowWork {
         pub line: TypedLine,
@@ -359,6 +397,8 @@ mod work {
         pub left: String,
         pub drafts: BTreeMap<DraftKey, FileDraft>,
         pub save: SaveState,
+        /// It goes with the window's attachment to the workspace.
+        pub parked: BTreeMap<WorkspaceId, ParkedPage>,
     }
 
     impl WindowWork {
@@ -738,6 +778,32 @@ mod tests {
         assert_eq!((changed(one), changed(two)), (true, false));
         service.handle(Command::CloseWindow { window: one }).unwrap();
         assert!(!changed(one));
+    }
+
+    #[test]
+    fn what_a_window_left_running_is_heard_until_it_leaves_the_folder_for_good() {
+        let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+        let (window, lease_id) = (WindowId::new(1), LeaseId::new(5));
+        let left = attach(&service, "/repo", 1);
+        let lease =
+            ResourceLease { lease_id, owner: LeaseOwner::Window { id: window }, generation: LeaseGeneration::new(1) };
+        service.handle(Command::AcquireLease { workspace: left.clone(), lease }).unwrap();
+        assert!(service.terminal_wrote(lease_id, b"before "));
+        let next = attach(&service, "/next", 1);
+        service.handle(Command::SwitchActive { workspace: next.clone(), window }).unwrap();
+        service.with_work(window, |work| work.parked.insert(left.clone(), ParkedPage::default()));
+
+        assert!(service.terminal_wrote(lease_id, b"and after"));
+        assert_eq!(service.terminal_text(lease_id).as_deref(), Some("before and after"));
+        assert_eq!(service.viewed_folders_due(0).len(), 1, "the engine of a folder nobody shows may rest");
+        assert_eq!(attach(&service, "/repo", 1), left);
+        service.handle(Command::SwitchActive { workspace: left.clone(), window }).unwrap();
+        assert!(service.ports.released.lock().unwrap().is_empty());
+
+        service.handle(Command::Detach { workspace: left.clone(), window }).unwrap();
+        assert_eq!(*service.ports.released.lock().unwrap(), [lease_id]);
+        assert!(!service.terminal_wrote(lease_id, b"late") && service.terminal_text(lease_id).is_none());
+        assert!(service.with_work(window, |work| work.parked.is_empty()));
     }
 
     #[test]

@@ -6,16 +6,18 @@
 use std::sync::{Arc, OnceLock};
 
 use codepuppy_account::{
-    AccountService, Edition, EndpointInputs, EndpointSet, EnvironmentTier, EnvironmentsV1, ModelAccess,
-    PlatformPurposeScope, ProcessEndpointOverrides, RouteSelection, TokenPurpose,
+    AccountService, ByokKeyStatus, Command as AccountCommand, Edition, EndpointInputs, EndpointSet, EnvironmentTier,
+    EnvironmentsV1, ModelAccess, PlatformPurposeScope, ProcessEndpointOverrides, RouteSelection, TokenPurpose,
 };
 use codepuppy_cloud::CloudRoute;
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
+use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_models::byok_adapter;
 use codepuppy_platform::{CatalogFetchError, CloudCredentialPort, EndpointSource, PlatformModelCatalog};
 
+use crate::application::HostError;
 use crate::bindings::settings::DesktopSettings;
 
 /// The account domain and what its endpoint resolution reads.
@@ -70,6 +72,30 @@ impl AccountLink {
         let Some(account) = self.0.get() else { return Some(ModelAccess::default()) };
         let manual = account.manual_endpoints();
         account.service.model_access(epoch, &account.process, &manual).ok()
+    }
+
+    /// Which providers have a key, and the revision of everything models are called with. It names no
+    /// key, so a page may show it.
+    pub fn byok_status(&self) -> ByokKeyStatus {
+        self.0.get().map(|account| account.service.byok_status()).unwrap_or_default()
+    }
+
+    /// Seals `api_key` as the key of `provider` (a built-in one by display id, or a custom endpoint) and
+    /// returns what has a key then. [`Self::model_access`] gives it out from here on; when it could not
+    /// be stored, the key before stays in force. Writes a file, so it is never called from a frame.
+    pub fn save_byok_key(&self, provider: ProviderId, api_key: Redacted<String>) -> Result<ByokKeyStatus, HostError> {
+        self.edit_byok(AccountCommand::SetByokKey { provider, api_key })
+    }
+
+    /// Removes the key of `provider`, on the terms of [`Self::save_byok_key`].
+    pub fn remove_byok_key(&self, provider: ProviderId) -> Result<ByokKeyStatus, HostError> {
+        self.edit_byok(AccountCommand::RemoveByokKey { provider })
+    }
+
+    fn edit_byok(&self, edit: AccountCommand) -> Result<ByokKeyStatus, HostError> {
+        let account = self.0.get().ok_or(HostError::AccountUnavailable)?;
+        account.service.apply(edit)?;
+        Ok(account.service.byok_status())
     }
 
     /// The addresses an engine of the current account is sent to: the platform's website, models and

@@ -453,3 +453,111 @@ fn a_default_still_waiting_is_not_a_refusal_and_no_default_is_no_model() {
         Err(SendBlockReason::Selected(SelectedInvalidReason::NeedsLogin))
     );
 }
+
+// ── the keys of the built-in direct providers (EP-06, #595) ─────────────────────────────────
+
+/// What the key table holds keys of.
+fn keys(providers: &[&str]) -> Command {
+    Command::ConfiguredByokChanged(providers.iter().map(|provider| pid(provider)).collect())
+}
+
+/// A signed-in account that can pay, on an engine that registers `models`: whatever is refused below
+/// could have run on the platform's default model.
+fn paid_service(models: Vec<EngineModelRef>) -> (ModelsService, Recorded) {
+    let (mut service, source) = service(Ok(facts(1, models)));
+    service.refresh().unwrap();
+    service.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    service.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    assert_eq!(default_id(service.snapshot()), Some("deepseek-v4-flash"));
+    (service, source)
+}
+
+fn offers(snapshot: &Snapshot, key: &ModelKey) -> bool {
+    snapshot.choices.iter().any(|choice| &choice.key == key && choice.selectable)
+}
+
+#[test]
+fn ep06_a_saved_key_frees_the_selection_and_a_removed_one_blocks_it_at_once() {
+    let (mut models, source) = paid_service(engine_with_proxy());
+    let own = key(ModelSource::Byok, "zhipuai-byok", "glm-4.5-air");
+    let gone = Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone));
+    let missing = |snapshot: &Snapshot| snapshot.missing_key.as_ref().map(|provider| provider.as_str().to_owned());
+
+    models.apply(keys(&[])).unwrap();
+    let snapshot = models.apply(Command::Select(own.clone())).unwrap();
+    assert_one_verdict(snapshot);
+    assert_eq!((snapshot.selected.as_ref(), snapshot.send_block), (Some(&own), gone));
+    assert_eq!(missing(snapshot).as_deref(), Some("zhipuai"), "the reason names whose key it is");
+    assert_eq!(snapshot.executable_target, None, "never the platform's default instead");
+
+    // The key is saved. The engine does not know the provider yet, which is another reason.
+    let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
+    assert_eq!((snapshot.selected_invalid, missing(snapshot)), (None, None));
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered)));
+    source.set(Ok(facts(2, [engine_with_proxy(), vec![own.engine_ref()]].concat())));
+    let snapshot = models.refresh().unwrap();
+    assert_eq!((snapshot.executable_target.as_ref(), snapshot.send_block), (Some(&own), None));
+    assert!(offers(snapshot, &own));
+
+    // The key is removed while an engine that was started with it still runs.
+    let snapshot = models.apply(keys(&[])).unwrap();
+    assert_one_verdict(snapshot);
+    assert_eq!((snapshot.selected.as_ref(), snapshot.send_block), (Some(&own), gone));
+    assert_eq!((missing(snapshot).as_deref(), &snapshot.executable_target), (Some("zhipuai"), &None));
+    assert!(!offers(snapshot, &own), "a model without its key is not offered");
+
+    // It is saved again: the same choice runs without being made again.
+    let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
+    assert_eq!((snapshot.executable_target.as_ref(), snapshot.send_block), (Some(&own), None));
+}
+
+#[test]
+fn ep06_a_key_is_only_missing_once_the_key_table_was_read_and_the_engine_has_no_say_in_it() {
+    let unread = EngineModelsSnapshot { generation: EngineGeneration::new(1), facts: EngineModelFacts::NotReady };
+    let (mut models, _) = service(Ok(unread));
+    models.refresh().unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    let waiting = Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
+    let own = key(ModelSource::Byok, "zhipuai-byok", "glm-4.5-air");
+    let snapshot = models.apply(Command::Select(own.clone())).unwrap();
+    assert_eq!((&snapshot.missing_key, snapshot.send_block), (&None, waiting), "nobody read the keys yet");
+
+    let snapshot = models.apply(keys(&["deepseek"])).unwrap();
+    assert_eq!(snapshot.missing_key, Some(pid("zhipuai")), "no engine is needed to know that");
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
+    let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
+    assert_eq!((&snapshot.missing_key, snapshot.send_block), (&None, waiting), "#686: waiting is no refusal");
+    assert!(offers(snapshot, &own), "#595: offered before any engine registered it");
+
+    // What is no built-in provider is not judged by its keys.
+    for other in ["openrouter-byok", "my-endpoint", PLATFORM] {
+        let snapshot = models.apply(Command::Select(key(ModelSource::Custom, other, "x"))).unwrap();
+        assert_eq!(snapshot.missing_key, None, "{other}");
+    }
+}
+
+#[test]
+fn ep06_the_automatic_default_runs_only_on_a_provider_whose_key_is_there() {
+    let registered = vec![mref("deepseek-byok", "deepseek-chat"), mref("zhipuai-byok", "glm-4.5-air")];
+    let (mut models, source) = service(Ok(facts(1, registered)));
+    models.refresh().unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    let snapshot = models.apply(keys(&["deepseek", "zhipuai"])).unwrap();
+    assert_eq!((default_id(snapshot), snapshot.send_block), (Some("deepseek-chat"), None));
+    let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
+    assert_eq!((default_id(snapshot), snapshot.send_block), (Some("glm-4.5-air"), None));
+    // Not even the user's own default runs on a key that is gone.
+    let preferred = Some(mref("deepseek-byok", "deepseek-chat"));
+    let snapshot = models.apply(Command::PreferenceChanged(preferred)).unwrap();
+    assert_eq!(default_id(snapshot), Some("glm-4.5-air"));
+    let snapshot = models.apply(keys(&[])).unwrap();
+    assert_eq!(snapshot.default, DefaultResolution::Wait, "all the engine registered needs a key that is gone");
+    assert_eq!(snapshot.preflight_recovery(), Some(ModelRecoveryAction::GuideLoginOrByokSetup));
+    // With a key there is something to use, whether or not the engine heard of it.
+    source.set(Ok(facts(2, Vec::new())));
+    models.refresh().unwrap();
+    let snapshot = models.apply(keys(&["minimax"])).unwrap();
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady)));
+}

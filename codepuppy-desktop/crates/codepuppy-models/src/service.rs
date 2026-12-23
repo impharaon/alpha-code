@@ -10,17 +10,20 @@
 //! [`CustomProvidersV1::apply`] and refused until the stored list has been read, so an edit can
 //! never overwrite endpoints it did not see.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::{
-    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, ProviderId, ReasoningVariantId,
+    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, ProviderId,
+    ReasoningVariantId, SelectedInvalidReason,
 };
 use codepuppy_contracts::primitives::LeaseGeneration;
 
 use crate::catalog_wire::{ModelTraitsIndex, PlatformCatalogV4, assemble_model_catalog, model_traits_index};
 use crate::custom_providers::{CustomProviderError, CustomProvidersV1, PLATFORM_PROVIDER_ID};
 use crate::resolve::{
-    ModelCatalog, ModelResolveCtx, PreflightCtx, model_choices, model_variants, preflight_block_reason,
-    resolve_default_model, selection_verdict, send_verdict,
+    ModelCatalog, ModelResolveCtx, PreflightCtx, keyed_byok_providers, missing_byok_key, model_choices, model_variants,
+    preflight_block_reason, resolve_default_model, selection_verdict, send_verdict,
 };
 use crate::variants::resolve_active_variant;
 use crate::{Command, DomainError, EngineModelsSnapshot, RegistrationSource, Snapshot};
@@ -78,6 +81,8 @@ pub struct ModelsService {
     source: Box<dyn RegistrationSource>,
     account: Option<AccountFacts>,
     catalog: CatalogFacts,
+    /// The providers the key table holds a key of; `None` until somebody read it.
+    configured_byok: Option<BTreeSet<ProviderId>>,
     preferred: Option<EngineModelRef>,
     traits: ModelTraitsIndex,
     custom: Option<CustomProvidersV1>,
@@ -93,6 +98,7 @@ impl ModelsService {
             source,
             account: None,
             catalog: CatalogFacts::default(),
+            configured_byok: None,
             preferred: None,
             traits: ModelTraitsIndex::default(),
             custom: None,
@@ -129,7 +135,11 @@ impl ModelsService {
         let reference = selected.map(ModelKey::engine_ref);
         let platform = self.catalog.platform_provider_id.as_ref();
         let custom = self.custom.as_ref();
-        let selected_invalid = reference.as_ref().and_then(|reference| selection_verdict(reference, &ctx).err());
+        let missing_key = reference.as_ref().and_then(|reference| self.missing_key(&reference.provider_id));
+        let selected_invalid = match &missing_key {
+            Some(_) => Some(SelectedInvalidReason::ProviderGone),
+            None => reference.as_ref().and_then(|reference| selection_verdict(reference, &ctx).err()),
+        };
         let (default, preflight) = match account {
             // Nothing account-dependent is decided before the facts of this epoch arrive.
             None => (DefaultResolution::Wait, Some(PreflightBlockReason::NotReady)),
@@ -162,6 +172,7 @@ impl ModelsService {
             choices: model_choices(&ctx, &self.traits),
             selected: selected.cloned(),
             selected_invalid,
+            missing_key,
             default,
             preflight,
             executable_target,
@@ -211,6 +222,7 @@ impl ModelsService {
                 self.account = Some(facts);
             }
             Command::CatalogChanged(catalog) => self.catalog = catalog,
+            Command::ConfiguredByokChanged(configured) => self.configured_byok = Some(configured),
             Command::PlatformCatalogArrived(platform) => {
                 self.catalog = self.catalog.with_platform(&platform);
                 self.traits.platform = model_traits_index(Some(&platform), None).platform;
@@ -254,6 +266,47 @@ impl ModelsService {
         Ok(())
     }
 
+    fn missing_key(&self, engine_provider: &ProviderId) -> Option<ProviderId> {
+        missing_byok_key(engine_provider, self.configured_byok.as_ref()?)
+    }
+
+    /// What the engine registered, without the models of a provider whose key is gone: an engine that was
+    /// started before still has it, and nothing may be sent with it any more.
+    fn engine_models(&self) -> EngineModelFacts {
+        match &self.snapshot.engine.facts {
+            EngineModelFacts::NotReady => EngineModelFacts::NotReady,
+            EngineModelFacts::Ready(models) => {
+                let keyed = models.iter().filter(|model| self.missing_key(&model.provider_id).is_none());
+                EngineModelFacts::Ready(keyed.cloned().collect())
+            }
+        }
+    }
+
+    /// Engine-side ids of the direct providers with a key, whether or not an engine registered them.
+    fn keyed_providers(&self) -> Vec<ProviderId> {
+        self.configured_byok.as_ref().map_or_else(
+            || self.catalog.local_keyed_byok_providers.clone(),
+            |configured| keyed_byok_providers(configured, self.catalog.catalog.as_ref()),
+        )
+    }
+
+    /// Engine-side ids of the direct providers with a key that the engine registered, listed in a catalog
+    /// or not: what the automatic default can run on.
+    fn registered_keyed_providers(&self) -> Vec<ProviderId> {
+        let Some(configured) = &self.configured_byok else { return self.catalog.configured_providers.clone() };
+        let EngineModelFacts::Ready(models) = &self.snapshot.engine.facts else { return Vec::new() };
+        let registered = |provider: &ProviderId| models.iter().any(|model| &model.provider_id == provider);
+        keyed_byok_providers(configured, None).into_iter().filter(registered).collect()
+    }
+
+    /// Whether the user brought a key of a direct provider at all, whatever a catalog or an engine lists.
+    fn has_byok_key(&self, platform: Option<&ProviderId>) -> bool {
+        match &self.configured_byok {
+            Some(configured) => !keyed_byok_providers(configured, None).is_empty(),
+            None => self.catalog.configured_providers.iter().any(|provider| Some(provider) != platform),
+        }
+    }
+
     /// Resolution inputs. Without account facts of the current epoch the account is treated
     /// as unverified and signed out; only account-independent verdicts are read from it.
     fn resolve_ctx(&self, account: Option<&AccountFacts>) -> ModelResolveCtx {
@@ -262,9 +315,9 @@ impl ModelsService {
             account_usable: account.is_some_and(|account| account.account_usable),
             account_verified: Some(account.is_some_and(|account| account.verified)),
             platform_provider_id: self.catalog.platform_provider_id.clone(),
-            engine_models: self.snapshot.engine.facts.clone(),
-            configured_providers: self.catalog.configured_providers.clone(),
-            local_keyed_byok_providers: self.catalog.local_keyed_byok_providers.clone(),
+            engine_models: self.engine_models(),
+            configured_providers: self.registered_keyed_providers(),
+            local_keyed_byok_providers: self.keyed_providers(),
             preferred: self.preferred.clone(),
             catalog: self.catalog.catalog.clone(),
             custom_providers: self.custom.clone(),
@@ -274,10 +327,10 @@ impl ModelsService {
     fn preflight_ctx(&self, account: &AccountFacts) -> PreflightCtx {
         let platform = self.catalog.platform_provider_id.as_ref();
         PreflightCtx {
-            engine_models: self.snapshot.engine.facts.clone(),
+            engine_models: self.engine_models(),
             logged_in: account.logged_in,
             platform_provider_id: platform.cloned(),
-            has_configured_byok: self.catalog.configured_providers.iter().any(|provider| Some(provider) != platform)
+            has_configured_byok: self.has_byok_key(platform)
                 || self.custom.as_ref().is_some_and(|custom| custom.usable().next().is_some()),
             local_custom_models: self
                 .custom

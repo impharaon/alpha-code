@@ -25,8 +25,8 @@ use codepuppy_contracts::settings::EndpointOverridesV1;
 
 use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
 use crate::credentials::{
-    AccessToken, AllowedEnvSecrets, ByokKeyTable, CredentialGeneration, CredentialTable, EnvSecretName,
-    IssuedCredentials, PkceChallengeState, PlatformPurposeScope, TokenPurpose,
+    AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialGeneration, CredentialRevision,
+    CredentialTable, EnvSecretName, IssuedCredentials, PkceChallengeState, PlatformPurposeScope, TokenPurpose,
 };
 use crate::environments::{
     DiscoveredEndpoints, Edition, EndpointInputs, EndpointUrl, EnvironmentTier, EnvironmentsV1,
@@ -190,6 +190,7 @@ struct State {
     edition: Option<Edition>,
     credentials: CredentialTable,
     generation: CredentialGeneration,
+    revision: CredentialRevision,
     discovery: Option<DiscoveredEndpoints>,
     pkce: Option<PkceChallengeState>,
     byok: ByokKeyTable,
@@ -208,6 +209,7 @@ impl State {
     /// kept (the desktop baseline keeps discovery until a later token response replaces it).
     fn next_epoch(&mut self) {
         self.epoch = self.epoch.next();
+        self.revision = self.revision.next();
         self.credentials = CredentialTable::default();
         self.status = None;
         self.renewals.clear();
@@ -303,6 +305,7 @@ impl AccountService {
                 edition: None,
                 credentials: CredentialTable::default(),
                 generation: CredentialGeneration::default(),
+                revision: CredentialRevision::default(),
                 discovery: None,
                 pkce: None,
                 byok: ByokKeyTable::default(),
@@ -358,13 +361,15 @@ impl AccountService {
             state.edition = stored.edition;
             state.credentials = stored.table;
             state.generation = state.generation.next();
+            state.revision = state.revision.next();
             state.auth = AuthState::SignedIn;
         }
         if state.pkce.is_none() {
             state.pkce = pending_sign_in;
         }
-        if state.byok.configured_providers().is_empty() {
+        if state.byok.configured_providers().is_empty() && !byok.configured_providers().is_empty() {
             state.byok = byok;
+            state.revision = state.revision.next();
         }
         if state.env_secrets.names().is_empty() {
             state.env_secrets = env_secrets;
@@ -583,6 +588,7 @@ impl AccountService {
                 let table = CredentialTable::from_issued(credentials)?;
                 state.credentials = table;
                 state.generation = state.generation.next();
+                state.revision = state.revision.next();
                 self.accept_discovery(&mut state, discovery);
                 let persisted = self.store_auth(&state);
                 Ok(RenewalSettlement::Committed { generation: state.generation, persisted })
@@ -703,6 +709,7 @@ impl AccountService {
         edit(&mut next)?;
         self.ports.store(CredentialRecord::ByokKeys(&next)).map_err(DomainError::CredentialStore)?;
         state.byok = next;
+        state.revision = state.revision.next();
         Ok(self.applied(&state, Ok(())))
     }
 
@@ -713,6 +720,12 @@ impl AccountService {
         self.ports.store(CredentialRecord::EnvAllowlist(&next)).map_err(DomainError::CredentialStore)?;
         state.env_secrets = next;
         Ok(self.applied(&state, Ok(())))
+    }
+
+    /// Which providers have a key now, for whoever shows or judges that without the keys.
+    pub fn byok_status(&self) -> ByokKeyStatus {
+        let state = self.state();
+        ByokKeyStatus { revision: state.revision, configured: state.byok.configured_providers().into_iter().collect() }
     }
 
     /// The configured key of a BYOK provider, for the adapter that sends it.

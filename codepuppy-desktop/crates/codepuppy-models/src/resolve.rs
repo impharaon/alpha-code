@@ -11,7 +11,7 @@
 //! send until it does; a disabled, keyless or removed endpoint is a definite negative fact. While
 //! the list is unknown, only the engine list judges custom models.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, PreflightBlockReason,
@@ -19,7 +19,7 @@ use codepuppy_contracts::models::{
 };
 
 use crate::ModelChoice;
-use crate::catalog_wire::{ModelTraits, ModelTraitsIndex};
+use crate::catalog_wire::{BYOK_ADAPTERS, ModelTraits, ModelTraitsIndex, byok_adapter};
 use crate::custom_providers::CustomProvidersV1;
 
 /// Suffix of the engine-side provider id of an injected BYOK direct node (`<id>-byok`).
@@ -29,6 +29,27 @@ const BYOK_ENGINE_SUFFIX: &str = "-byok";
 /// `isByokEngineId` in `codepuppy-model-types.ts`.
 pub fn is_byok_engine_id(provider_id: &str) -> bool {
     provider_id.ends_with(BYOK_ENGINE_SUFFIX)
+}
+
+/// The built-in direct provider, by display id, whose key `engine_provider` needs and `configured` (the
+/// providers the key table holds a key of) does not have. The key table alone decides: an engine that was
+/// started with a key goes on registering the provider after the key is gone.
+pub fn missing_byok_key(engine_provider: &ProviderId, configured: &BTreeSet<ProviderId>) -> Option<ProviderId> {
+    let adapter = byok_adapter(engine_provider.as_str().strip_suffix(BYOK_ENGINE_SUFFIX)?)?;
+    let display = ProviderId::new(adapter.id).ok()?;
+    (!configured.contains(&display)).then_some(display)
+}
+
+/// Engine-side ids of the built-in direct providers `configured` has a key of, in the order of the adapter
+/// table. A catalog that lists direct providers has to list the provider too (#595).
+pub fn keyed_byok_providers(configured: &BTreeSet<ProviderId>, catalog: Option<&ModelCatalog>) -> Vec<ProviderId> {
+    let listed = catalog.map(|catalog| catalog.byok_providers.as_slice()).unwrap_or_default();
+    BYOK_ADAPTERS
+        .iter()
+        .filter(|adapter| configured.iter().any(|provider| provider.as_str() == adapter.id))
+        .filter(|adapter| listed.is_empty() || listed.iter().any(|provider| provider.id.as_str() == adapter.id))
+        .filter_map(|adapter| ProviderId::new(format!("{}{BYOK_ENGINE_SUFFIX}", adapter.id)).ok())
+        .collect()
 }
 
 /// One platform model of the effective catalog. There is deliberately no pricing field:

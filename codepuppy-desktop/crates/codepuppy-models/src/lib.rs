@@ -18,10 +18,12 @@ pub mod resolve;
 pub mod service;
 pub mod variants;
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
 use codepuppy_contracts::models::{
-    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, ReasoningVariantId,
-    SelectedInvalidReason, SendBlockReason,
+    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, ProviderId,
+    ReasoningVariantId, SelectedInvalidReason, SendBlockReason,
 };
 
 pub use catalog_wire::{
@@ -37,8 +39,9 @@ pub use custom_providers::{
 pub use recovery::{ModelRecoveryAction, RecoveryPage, preflight_recovery, selected_recovery, send_recovery};
 pub use resolve::{
     ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,
-    check_selected_model, is_byok_engine_id, model_choices, model_source, model_traits, model_variants,
-    preferred_model_ref, preflight_block_reason, resolve_default_model, selection_verdict, send_verdict,
+    check_selected_model, is_byok_engine_id, keyed_byok_providers, missing_byok_key, model_choices, model_source,
+    model_traits, model_variants, preferred_model_ref, preflight_block_reason, resolve_default_model,
+    selection_verdict, send_verdict,
 };
 pub use service::{AccountFacts, CatalogFacts, ModelsService};
 pub use variants::{
@@ -95,6 +98,9 @@ pub struct Snapshot {
     /// The user's explicit selection; kept even when it is not currently usable.
     pub selected: Option<ModelKey>,
     pub selected_invalid: Option<SelectedInvalidReason>,
+    /// The built-in direct provider, by display id, whose key the selection needs and the user has not
+    /// given. The selection is then invalid as well; this says what puts it right.
+    pub missing_key: Option<ProviderId>,
     /// Automatic default used when there is no explicit selection.
     pub default: DefaultResolution,
     /// Preflight of the explicit selection, or of the default when there is none.
@@ -122,6 +128,7 @@ impl Snapshot {
             choices: Vec::new(),
             selected: None,
             selected_invalid: None,
+            missing_key: None,
             default: DefaultResolution::Wait,
             preflight: Some(PreflightBlockReason::NotReady),
             executable_target: None,
@@ -165,6 +172,9 @@ pub enum Command {
     AccountChanged(AccountEpoch),
     AccountFactsArrived(AccountFacts),
     CatalogChanged(CatalogFacts),
+    /// The providers the key table holds a key of, by display id, as it was read or changed. From then on
+    /// it decides over the built-in direct providers instead of the lists in [`CatalogFacts`].
+    ConfiguredByokChanged(BTreeSet<ProviderId>),
     /// A platform catalog was fetched or read back: its models and their picker facts replace the
     /// ones before, and nothing else changes ([`CatalogFacts::with_platform`]).
     PlatformCatalogArrived(PlatformCatalogV4),

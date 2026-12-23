@@ -8,7 +8,9 @@
 //! to the new epoch. With a cloud connection the page shows the account's own status and tasks: a
 //! refused credential is renewed once for everyone, an ambiguous dispatch is looked up and never
 //! sent again, a video job outlives the application, and nothing an earlier account asked for
-//! reaches the next one.
+//! reaches the next one. The last tests run over real sockets: a provider key is sealed and in force
+//! at once (EP-06), and every managed request says its own purpose and account and stops with them
+//! (`l1r-telemetry-credential`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/desktop.rs"]
@@ -20,14 +22,22 @@ mod fixtures;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+#[path = "../support/entrypoints.rs"]
+mod entrypoints;
+#[path = "../support/packages.rs"]
+mod packages;
+#[path = "../support/production.rs"]
+mod production;
+
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 
 use codepuppy_account::{
-    AuthState, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier, EnvironmentsV1, PkceExchange,
-    ProcessEndpointOverrides, RenewalAction, RenewalOutcome, RenewalSettlement, RouteMode, SignInGrant, WalletSession,
+    AuthState, ByokKeyStatus, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier, EnvironmentsV1,
+    PkceExchange, PlatformPurposeScope, ProcessEndpointOverrides, RenewalAction, RenewalOutcome, RenewalSettlement,
+    RouteMode, SignInGrant, WalletSession,
 };
 use codepuppy_automation::{
     AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome,
@@ -41,11 +51,13 @@ use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, AutomationId, CloudJobId, EngineGeneration, PreviewResourceRef, RequestId, WorkspaceId,
 };
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, ProviderId, SendBlockReason};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, CurrencyCode, MoneyMinor, MutationFailure, Redacted, Sha256Digest, UtcTimestamp,
 };
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_desktop::application::AskingEngine;
+use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::{
     AccountGateway, CatalogFeedPort, Composition, DesktopHost, GatewayError, HostEnvironment, LinkOutcome, StartOrder,
     Surface, WalletPagePort, WindowShell,
@@ -55,6 +67,7 @@ use codepuppy_engine::sidecar_wire::{
     CloudAccessState, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext, JsonDocument,
 };
 use codepuppy_engine::{HostReply, SidecarInbound, decode_inbound};
+use codepuppy_models::{Command as ModelsCommand, ModelsService, byok_adapter};
 use codepuppy_platform::proxy::parse_authority;
 use codepuppy_platform::web_surface::PartitionSpec;
 use codepuppy_platform::{
@@ -62,6 +75,7 @@ use codepuppy_platform::{
 };
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{ChoiceLabel, Message, Node, format_money};
+use entrypoints::{Platform, Reply, World, access_token};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
 use fixtures::*;
@@ -992,6 +1006,9 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     let mut rt = signed_in(&composition, &website, false);
     assert_eq!(offered(host_of(&rt)), [flash]);
     assert_eq!(*website.renewed.lock().unwrap(), Vec::<String>::new());
+    // It is kept as the platform sent it: one catalog of this generation, and nothing beside it.
+    let kept = || fs::read(composition.layout.path(LayoutKey::LiveModels)).unwrap();
+    assert_eq!(kept(), platform_catalog(&[flash]));
 
     // The next read is refused for its credential: it is renewed once and the read repeated.
     website
@@ -1004,6 +1021,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     press(&mut rt, "account/refresh");
     assert_eq!(offered(host_of(&rt)), [flash, pro]);
     assert_eq!(*website.renewed.lock().unwrap(), vec![String::from("a-refresh")]);
+    assert_eq!(kept(), platform_catalog(&[flash, pro]));
 
     // No answer, and one this build does not read, keep the catalog in use.
     for answer in [Err(CatalogFetchError::Unavailable), Ok(b"{}".to_vec())] {
@@ -1012,6 +1030,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
         press(&mut rt, "account/refresh");
         assert_eq!(offered(host_of(&rt)), [flash, pro]);
         assert_eq!(notice(&rt), None);
+        assert_eq!(kept(), platform_catalog(&[flash, pro]), "only a catalog this build reads replaces the kept one");
     }
 
     // The answer for account a that arrives after a switch to account b is dropped.
@@ -1036,6 +1055,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     gate.open();
     refresh(&mut rt);
     assert_eq!(offered(host_of(&rt)), [flash, pro]);
+    assert_eq!(kept(), platform_catalog(&[flash, pro]), "nor is it kept");
     assert_eq!(website.catalogs_for.lock().unwrap().last(), Some(&epoch_a), "a dead network is not asked again");
 }
 
@@ -1056,4 +1076,284 @@ fn a_sign_in_that_could_not_be_stored_says_so() {
     refresh(&mut rt);
     assert_eq!(notice(&rt), Some(HostNotice::Says(Message::SettingsErrorWriteFailed)));
     assert!(!composition.layout.path(LayoutKey::Auth).exists());
+}
+
+// ── the user's own provider keys (EP-06) ────────────────────────────────────────────────────
+
+fn provider(id: &str) -> ProviderId {
+    ProviderId::new(id).unwrap()
+}
+
+fn secret(key: &str) -> Redacted<String> {
+    Redacted::new(key.to_owned())
+}
+
+/// A host over `composition` whose account domain `link` reaches, as Production binds it.
+fn linked(composition: &Composition, link: &Arc<AccountLink>) -> DesktopHost {
+    let mut environment = outside(&Arc::new(Website::default()), StartOrder::BeforeFirstFrame, false);
+    environment.account_link = Some(Arc::clone(link));
+    composition.desktop_host(signed_out_config(), environment)
+}
+
+#[test]
+fn ep06_a_key_saved_through_the_link_is_sealed_and_in_force_at_once_and_a_removed_one_is_not() {
+    const FIRST: &str = "sk-w1-first-key";
+    const SECOND: &str = "sk-w1-second-key";
+    let deepseek = provider("deepseek");
+    let root = TempRoot::new("w1-byok", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let link = Arc::new(AccountLink::default());
+    assert_eq!(link.byok_status(), ByokKeyStatus::default());
+    let unbound = Err(codepuppy_desktop::HostError::AccountUnavailable);
+    assert_eq!(link.save_byok_key(deepseek.clone(), secret(FIRST)), unbound, "nobody would hold the key");
+    let host = linked(&composition, &link);
+    let epoch = host.account_snapshot().unwrap().epoch;
+    let sealed = composition.layout.path(LayoutKey::ByokKeys);
+    let direct = byok_adapter("deepseek").unwrap().base_url.to_owned();
+
+    // The direct model is picked before its key is there, by an account that could pay for the platform's.
+    let mut models = ModelsService::new(Box::new(SwitchableRegistration::ready(&[(PLATFORM, "fable")])), epoch);
+    models.refresh().unwrap();
+    models
+        .apply(ModelsCommand::AccountFactsArrived(codepuppy_models::AccountFacts { epoch, ..support::signed_in() }))
+        .unwrap();
+    models.apply(ModelsCommand::CatalogChanged(catalog())).unwrap();
+    let picked = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+    models.apply(ModelsCommand::Select(picked.clone())).unwrap();
+    let mut judged = |status: &ByokKeyStatus, engine: &[(&str, &str)]| {
+        models.apply(ModelsCommand::ConfiguredByokChanged(status.configured.clone())).unwrap();
+        models.apply(ModelsCommand::EngineFactsArrived(ready(engine))).unwrap().clone()
+    };
+    let without = link.byok_status();
+    assert!(without.configured.is_empty());
+    let blocked = judged(&without, &[(PLATFORM, "fable")]);
+    assert_eq!(blocked.missing_key, Some(deepseek.clone()));
+    assert_eq!(blocked.executable_target, None, "never the platform's instead");
+
+    // Saved: the next model request carries it, the engine is let out to the provider, and the pick runs.
+    let saved = link.save_byok_key(deepseek.clone(), secret(FIRST)).unwrap();
+    assert!(saved.revision > without.revision);
+    assert_eq!(saved.configured.iter().collect::<Vec<_>>(), [&deepseek]);
+    assert_eq!(link.byok_status(), saved);
+    let access = link.model_access(epoch).unwrap();
+    assert_eq!(access.provider_keys, [(deepseek.clone(), secret(FIRST))]);
+    assert!(link.engine_addresses().contains(&direct));
+    let waiting = judged(&saved, &[(PLATFORM, "fable")]);
+    assert_eq!((waiting.missing_key, waiting.selected_invalid), (None, None));
+    let unregistered = SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered);
+    assert_eq!(waiting.send_block, Some(unregistered), "which starts an engine that has the key");
+    let registered = [(PLATFORM, "fable"), (BYOK, "deepseek-chat")];
+    let runs = judged(&saved, &registered);
+    assert_eq!((runs.send_block, runs.executable_target.is_some()), (None, true));
+
+    // Nothing a page, a log or the disk gets to see says the key.
+    let written = fs::read(sealed).unwrap();
+    let told = format!("{saved:?} {access:?} {:?} {runs:?}", host.account_snapshot().unwrap());
+    for shown in [String::from_utf8_lossy(&written).into_owned(), told] {
+        assert!(!shown.contains(FIRST), "{shown}");
+    }
+
+    // Replaced: the same provider, another revision, only the new key.
+    let replaced = link.save_byok_key(deepseek.clone(), secret(SECOND)).unwrap();
+    assert!(replaced.revision > saved.revision);
+    assert_eq!(replaced.configured, saved.configured);
+    assert_eq!(link.model_access(epoch).unwrap().provider_keys, [(deepseek.clone(), secret(SECOND))]);
+
+    // The next start reads it back; removed there, it is gone everywhere at once, although the engine that
+    // runs still has it.
+    drop(host);
+    let link = Arc::new(AccountLink::default());
+    let restarted = linked(&composition, &link);
+    let restored = link.byok_status();
+    assert_eq!(restored.configured, saved.configured);
+    let epoch = restarted.account_snapshot().unwrap().epoch;
+    let removed = link.remove_byok_key(deepseek.clone()).unwrap();
+    assert!(removed.revision > restored.revision && removed.configured.is_empty());
+    assert_eq!(link.model_access(epoch).unwrap().provider_keys, []);
+    assert!(!link.engine_addresses().contains(&direct));
+    let gone = judged(&removed, &registered);
+    assert_eq!((gone.missing_key, gone.executable_target), (Some(deepseek), None));
+    assert_eq!(gone.selected, Some(picked), "the pick stays the user's");
+    drop(restarted);
+    let link = Arc::new(AccountLink::default());
+    let _again = linked(&composition, &link);
+    assert!(link.byok_status().configured.is_empty(), "no later start brings it back");
+}
+
+#[test]
+fn ep06_a_key_that_cannot_be_sealed_is_not_kept_and_not_used() {
+    let root = TempRoot::new("w1-byok-unsealed", BuildChannel::Dev);
+    // Composed without a key store.
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let link = Arc::new(AccountLink::default());
+    let host = linked(&composition, &link);
+    let before = link.byok_status();
+    let refused = link.save_byok_key(provider("deepseek"), secret("sk-w1-unsealed"));
+    let of_the_store = |error: &codepuppy_desktop::HostError| {
+        matches!(error, codepuppy_desktop::HostError::Account(DomainError::CredentialStore(_)))
+    };
+    assert!(refused.as_ref().is_err_and(of_the_store), "{refused:?}");
+    assert_eq!(link.byok_status(), before);
+    let epoch = host.account_snapshot().unwrap().epoch;
+    assert_eq!(link.model_access(epoch).unwrap().provider_keys, []);
+    assert!(!composition.layout.path(LayoutKey::ByokKeys).exists(), "nor written in clear");
+}
+
+// ── what a managed request carries (l1r-telemetry-credential) ───────────────────────────────
+
+/// Every request the platform received: its line and the credential it carried.
+#[derive(Default)]
+struct Carried {
+    requests: Mutex<Vec<(String, Option<String>)>>,
+    /// Whose sign-in the platform ended: none of their credentials is taken or renewed any more.
+    revoked: Mutex<Option<String>>,
+}
+
+impl Carried {
+    /// A world whose platform writes down whole credentials instead of only whose they are.
+    fn world(name: &str) -> (World, Arc<Carried>) {
+        let carried = Arc::new(Carried::default());
+        let (mut world, seen) = (World::new(name), Arc::clone(&carried));
+        let state = Arc::clone(&world.platform.state);
+        world.platform.url = entrypoints::serve(move |asked| {
+            seen.requests.lock().unwrap().push((asked.line.clone(), asked.bearer.clone()));
+            let revoked = seen.revoked.lock().unwrap().clone();
+            let spent = asked.bearer.clone().or_else(|| asked.body["refresh_token"].as_str().map(str::to_owned));
+            match (revoked, spent) {
+                (Some(revoked), Some(spent)) if entrypoints::subject_of(&spent) == revoked => {
+                    Reply::Json(401, json!({ "error": "invalid_grant" }))
+                }
+                _ => Platform::answer(&state, asked),
+            }
+        });
+        (world, carried)
+    }
+
+    fn taken(&self) -> Vec<(String, Option<String>)> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+/// The one credential of `subject` the request `line` may carry, as the platform issued it with `serial`.
+/// `None` for a request that carries none.
+fn credential_of(line: &str, subject: &str, serial: usize) -> Option<String> {
+    let purpose = match line {
+        "GET /v1/models" | "POST /v1/tools/web_search" => PlatformPurposeScope::ModelInvoke,
+        "POST /v1/cloud/jobs" => PlatformPurposeScope::CloudDispatch,
+        "GET /v1/cloud/account-status" => PlatformPurposeScope::AccountRead,
+        line if line.starts_with("GET /v1/cloud/jobs/") => PlatformPurposeScope::CloudRead,
+        "GET /api/chat-archive/keywords" => return Some(format!("archive.sig:{subject}:{serial}")),
+        // The code or the refresh credential is what these are about.
+        "POST /auth/token" | "POST /api/auth/desktop-session" => return None,
+        other => panic!("{other} is no managed request this test knows"),
+    };
+    Some(access_token(subject, purpose.wire(), serial))
+}
+
+/// No environment variable takes part: the process this runs in has none, so what a request carries can
+/// only come from the account.
+#[test]
+fn l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_and_stops_with_them() {
+    if std::env::var_os("PATH").is_some() {
+        let name = "l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_and_stops_with_them";
+        let mut cleared = std::process::Command::new(std::env::current_exe().unwrap());
+        cleared.args(["--exact", name, "--nocapture"]).env_clear();
+        // Windows opens no socket without it.
+        cleared.envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)));
+        let ran = cleared.output().unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    let ambient: Vec<_> = std::env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("OTEL")).collect();
+    assert_eq!(ambient, []);
+
+    let (world, carried) = Carried::world("w1-l1r");
+    let mut rt = entrypoints::opened(runtime(world.start().open_window(Surface::Account), false));
+    assert!(carried.taken().iter().all(|(_, credential)| credential.is_none()), "nobody is signed in");
+    let every_request_is_of = |subject: &str, serial: usize| {
+        let taken = carried.taken();
+        for (line, credential) in &taken {
+            assert_eq!(*credential, credential_of(line, subject, serial), "{line}");
+        }
+        taken.into_iter().map(|(line, _)| line).collect::<std::collections::BTreeSet<_>>()
+    };
+    let settled = |rt: &Runtime<WindowShell>| host_of(rt).pending_background_jobs() == 0;
+    let search = || CloudToolCall::new(FirstPartyCloudTool::WebSearch, br#"{"query":"q"}"#.to_vec());
+    let without_account = |host: &DesktopHost| {
+        let refused = host.cloud_dispatch(&search());
+        let unauthorized = CloudFailure::Unauthorized;
+        assert!(
+            matches!(&refused, Ok(DispatchOutcome::Refused { failure, .. }) if *failure == unauthorized),
+            "{refused:?}"
+        );
+        host.on_system_wake();
+        host.flush_background();
+        assert_eq!(carried.taken(), [], "nothing leaves without an account");
+    };
+
+    // Every kind of request the host makes for account a carries the credential of its own purpose.
+    entrypoints::sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    let searched = host_of(&rt).cloud_dispatch(&search());
+    assert!(matches!(searched, Ok(DispatchOutcome::Answered { .. })), "{searched:?}");
+    let dispatched = submit(host_of(&rt), dispatch_call());
+    entrypoints::until(&mut rt, "the dispatch", |rt| settled(rt));
+    let Ok(DispatchOutcome::Accepted { .. }) = dispatched.recv().unwrap() else { panic!("the cloud takes it") };
+    press(&mut rt, "account/refresh");
+    entrypoints::until(&mut rt, "the look at the task", |rt| settled(rt));
+    let asked = every_request_is_of("acct_a", 1);
+    for line in [
+        "GET /v1/models",
+        "GET /v1/cloud/account-status",
+        "GET /v1/cloud/jobs/job_acct_a_1",
+        "GET /api/chat-archive/keywords",
+        "POST /v1/cloud/jobs",
+        "POST /v1/tools/web_search",
+    ] {
+        assert!(asked.contains(line), "{line} was not asked for: {asked:?}");
+    }
+
+    // A dispatch of account a is with the cloud while the user switches. Its receipt comes late: it is
+    // nobody's any more, and from the switch on only account b's credentials leave.
+    let gate = Arc::new(StepGate::default());
+    world.platform.state().dispatches = Some(Arc::clone(&gate));
+    let late = submit(host_of(&rt), dispatch_call());
+    gate.wait_entered(1);
+    assert_eq!(every_request_is_of("acct_a", 1), [String::from("POST /v1/cloud/jobs")].into());
+    world.platform.state().signing_in = String::from("acct_b");
+    press_only(&mut rt, "account/switch");
+    let link = format!("codepuppy://auth/callback?state={}&code=code-b", world.browser.last_state());
+    assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SigningIn);
+    entrypoints::until(&mut rt, "the switch", |rt| production::account_of(host_of(rt)).as_deref() == Some("acct_b"));
+    gate.open();
+    world.platform.state().dispatches = None;
+    entrypoints::until(&mut rt, "account b's own facts", |rt| settled(rt));
+    assert!(matches!(late.recv().unwrap(), Ok(DispatchOutcome::DiscardedStaleEpoch { .. })));
+    refresh(&mut rt);
+    assert!(element(&rt, "account/cloud-empty").is_some(), "the task of account a is not account b's");
+    assert!(host_of(&rt).cloud_dispatch(&search()).is_ok());
+    let asked = every_request_is_of("acct_b", 2);
+    assert!(asked.contains("GET /v1/cloud/account-status") && asked.contains("POST /v1/tools/web_search"), "{asked:?}");
+
+    // The platform ends account b's sign-in: the renewal it refuses is the last thing sent for it.
+    *carried.revoked.lock().unwrap() = Some(String::from("acct_b"));
+    press(&mut rt, "account/refresh");
+    entrypoints::until(&mut rt, "the end of the sign-in", |rt| {
+        settled(rt) && host_of(rt).account_snapshot().unwrap().auth_state != AuthState::SignedIn
+    });
+    let renewals =
+        |taken: &[(String, Option<String>)]| taken.iter().filter(|(line, _)| line == "POST /auth/token").count();
+    assert_eq!(renewals(&carried.taken()), 1, "one refused renewal for every refused request");
+    without_account(host_of(&rt));
+
+    // The same when the user signs out: nothing goes out without an account.
+    let button = if element(&rt, "account/sign-in").is_some() { "account/sign-in" } else { "account/switch" };
+    entrypoints::sign_in(&world, &mut rt, button, "acct_c");
+    every_request_is_of("acct_c", 3);
+    press(&mut rt, "account/sign-out");
+    entrypoints::until(&mut rt, "the sign-out", |rt| settled(rt));
+    carried.taken();
+    without_account(host_of(&rt));
+    world.nothing_left_this_computer();
 }

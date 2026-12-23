@@ -1607,7 +1607,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
@@ -1641,8 +1641,7 @@ mod tests {
     #[test]
     fn the_folders_of_one_request_go_to_the_engine_in_one_revision_or_not_at_all() {
         // Beside this test program: the temporary folders are open in every fence.
-        let program = own_executable().unwrap();
-        let root = program.with_file_name(format!("cp-live-fence-{}", std::process::id()));
+        let root = own_executable().unwrap().with_extension("live-fence");
         let fence = fence_below(&root);
         let [one, two, three] = ["work/one", "work/two", "work/three"].map(|name| folder(&root, name));
         let in_force = Mutex::new(Some(WriteFence { revision: 0, writable: Vec::new() }));

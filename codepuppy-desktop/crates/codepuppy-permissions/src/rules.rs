@@ -128,6 +128,8 @@ impl PolicySelector {
                     covered(resource) && resource.as_deref().is_some_and(whole)
                 };
                 match purpose {
+                    // Nor does it speak for a line of several commands, which come one by one.
+                    MatchPurpose::Grant if grant.action == SHELL_ACTION && resources.len() > 1 => false,
                     MatchPurpose::Grant => resources.iter().all(granted),
                     MatchPurpose::Refuse => resources.iter().any(|resource| resource.is_none() || covered(resource)),
                 }

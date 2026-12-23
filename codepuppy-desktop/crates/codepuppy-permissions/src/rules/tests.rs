@@ -739,15 +739,29 @@ fn a_pattern_allows_no_second_command_redirection_or_substitution() {
     assert!(!allows("cargo test && *", "cargo test && rm -rf x"));
 }
 
-/// `capabilityRulesAllow` in `packages/ext/src/policy/store.ts` asks the same of every resource.
+/// The engine hands a line over as its commands, whatever joined them. What is allowed for each of them
+/// is not allowed for all of them together; a line saved as it stands still is, and a refusal of one
+/// command refuses the line. `capabilityRulesAllow` of `packages/ext/src/policy/store.ts` still allows
+/// each command by itself: "always" saves one pattern for each there.
 #[test]
-fn a_pattern_speaks_for_each_command_of_a_line_and_not_for_the_line() {
-    let decide = |effect: RuleEffect, pattern: &str, commands: &[&str]| {
-        let rules = [CapabilityRule { effect, ..grant("shell", pattern, false) }];
-        Case { project: LayerView::Rules(&rules), ..Case::new(TierMode::RequestApproval) }.verdict(&shell(commands))
+fn a_pattern_allows_one_command_and_no_line_of_several() {
+    let decide = |rule: CapabilityRule, commands: &[&str]| {
+        Case { project: LayerView::Rules(&[rule]), ..Case::new(TierMode::RequestApproval) }.verdict(&shell(commands))
     };
+    let allow = |pattern: &str, commands: &[&str]| decide(grant("shell", pattern, false), commands);
     let asked = PolicyVerdict::Ask(AskBasis::TierDefault);
-    assert!(matches!(decide(RuleEffect::Allow, "cargo *", &["cargo test", "cargo fmt"]), PolicyVerdict::Allow(_)));
-    assert_eq!(decide(RuleEffect::Allow, "cargo *", &["cargo test", "rm -rf /"]), asked);
-    assert!(matches!(decide(RuleEffect::Deny, "rm *", &["cargo test", "rm -rf /"]), PolicyVerdict::Deny(_)));
+    assert!(matches!(allow("cargo *", &["cargo test"]), PolicyVerdict::Allow(_)));
+    for operator in [" && ", " || ", " | ", " ; "] {
+        let line = ["cargo test", "cargo fmt"].join(operator);
+        let commands: Vec<&str> = line.split(operator).collect();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(allow("cargo *", &commands), asked, "{line}");
+        assert_eq!(allow("cargo *", &[&line]), asked, "{line}");
+        for refused in ["cargo fmt", "cargo *"] {
+            let deny = CapabilityRule { effect: RuleEffect::Deny, ..grant("shell", refused, false) };
+            assert!(matches!(decide(deny, &commands), PolicyVerdict::Deny(_)), "{refused} in {line}");
+        }
+        let whole = grant("shell", r#"["cargo test","cargo fmt"]"#, true);
+        assert!(matches!(decide(whole, &commands), PolicyVerdict::Allow(_)), "{line}");
+    }
 }

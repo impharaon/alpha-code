@@ -211,6 +211,14 @@ fn a_token_response_breaking_its_contract_is_refused_whole() {
     let mut extra = token_body("acct_1");
     extra["platform_access_tokens"]["account.keys.manage"] = Value::String(jwt("acct_1", "account.keys.manage", 9_000));
     cases.push(("a purpose outside the bundle", extra));
+    // `l1r-telemetry-credential`: no purpose stands for telemetry, so nothing filed as one is taken, and
+    // none of the known ones may say that it is for telemetry as well.
+    let mut telemetry = token_body("acct_1");
+    telemetry["platform_access_tokens"]["telemetry.write"] = Value::String(jwt("acct_1", "telemetry.write", 9_000));
+    cases.push(("a credential for telemetry", telemetry));
+    let mut lent = token_body("acct_1");
+    lent["platform_access_tokens"]["model.invoke"] = Value::String(jwt("acct_1", "telemetry.write", 9_000));
+    cases.push(("a telemetry credential filed as one for models", lent));
     let mut mixed = token_body("acct_1");
     mixed["platform_access_tokens"]["cloud.read"] = Value::String(jwt("acct_2", "cloud.read", 9_000));
     cases.push(("two subjects", mixed));

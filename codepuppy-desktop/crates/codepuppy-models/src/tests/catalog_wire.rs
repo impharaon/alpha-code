@@ -16,13 +16,13 @@ use crate::service::{AccountFacts, CatalogFacts, ModelsService};
 use crate::variants::{ReasoningScalar, VariantError};
 use crate::{CatalogError, Command, EngineModelsSnapshot, RegistrationSource};
 
-const V4_PRODUCER: &str = include_str!(
+pub(super) const V4_PRODUCER: &str = include_str!(
     "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
 );
 const V4_V3_SHAPED: &str = include_str!(
     "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/invalid/v3-shaped-catalog.json"
 );
-const BYOK_PRODUCER: &str = include_str!(
+pub(super) const BYOK_PRODUCER: &str = include_str!(
     "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json"
 );
 
@@ -35,7 +35,7 @@ fn fixture(text: &str) -> Value {
 
 /// The `value` of a producer fixture as its original text, with document order intact (`value` is
 /// the wrapper's last member).
-fn fixture_text(text: &str) -> &str {
+pub(super) fn fixture_text(text: &str) -> &str {
     let start = text.find("\"value\":").unwrap() + "\"value\":".len();
     let end = text.rfind('}').unwrap();
     text[start..end].trim()

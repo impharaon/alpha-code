@@ -1338,6 +1338,72 @@ mod tests {
         assert_eq!(root.config_text(), "{}");
     }
 
+    /// The files a running engine reads its memories from before every model call, by name.
+    fn carried(root: &Root) -> BTreeMap<String, String> {
+        let folder = root.0.layout.root().join("memory-context");
+        let Ok(found) = codepuppy_platform::directory_identity(&folder) else { return BTreeMap::new() };
+        let real = CanonicalDirectory::new(found.canonical.to_string_lossy()).unwrap();
+        let files = codepuppy_platform::filesystem::list_tree(&real, &BTreeSet::new()).unwrap();
+        let text = |name: &str| match codepuppy_storage::read_raw(&folder.join(name)).unwrap() {
+            RawReadOutcome::Bytes(bytes) => String::from_utf8(bytes).unwrap(),
+            RawReadOutcome::Missing => panic!("{name} was just listed"),
+        };
+        files.into_iter().map(|file| (file.name.clone(), text(&file.name))).collect()
+    }
+
+    #[test]
+    fn a_running_engine_is_given_the_memory_as_it_is_now_and_as_the_settings_allow() {
+        const ITEM: &str = "<!-- codepuppy-memory item -->\n";
+        const OWN: &str = "fbe36458120d71342f60b678619dd8fc.md";
+        let own_header = "<!-- codepuppy-memory projectKey:user-private -->\n";
+        let root = Root::new("carried");
+        let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-settings-workspace"))).unwrap();
+        let host = root.0.desktop_host(config, HostEnvironment::system(|_| None));
+        let window = host.open_window(Surface::Conversation).window();
+        let act = |action| {
+            host.settings_action(window, action).unwrap();
+            host.flush_background();
+        };
+        act(SettingsAction::SelectSection(SettingsSectionTab::Memory));
+        assert_eq!(carried(&root), BTreeMap::new(), "a data root with nothing to carry gets no files");
+
+        // The project's own memory is the user's file; the page edits what goes along everywhere.
+        let open = host.workspaces_snapshot().open;
+        let project = MemoryScope::Project(open[0].project.clone());
+        root.0.memory.commit_memory(&project, None, b"- [x] of the project\n- [ ] only proposed\n").unwrap();
+        act(SettingsAction::SaveMemory(String::from("- of the user\n")));
+        let theirs = format!("<!-- codepuppy-memory projectKey:{} -->\n", open[0].directory.as_str());
+        let files = carried(&root);
+        assert_eq!(files.len(), 3, "{files:?}");
+        assert_eq!(files["limit.json"], "{\"maxItems\":5}\n");
+        assert_eq!(files[OWN], format!("{own_header}{ITEM}of the user\n"));
+        assert!(files.values().any(|text| *text == format!("{theirs}{ITEM}of the project\n")), "{files:?}");
+
+        // Each setting holds once it is saved: nothing but the settings writer has run since.
+        let set = |action| {
+            host.settings_action(window, action).unwrap();
+            host.flush_settings();
+        };
+        set(SettingsAction::SetMemoryMaxItems(1));
+        assert_eq!(carried(&root)["limit.json"], "{\"maxItems\":1}\n");
+        set(SettingsAction::SetMemoryInject(false));
+        let mut silent: Vec<String> = carried(&root).into_values().collect();
+        silent.sort();
+        let mut headers = vec![own_header.to_owned(), theirs, String::from("{\"maxItems\":1}\n")];
+        headers.sort();
+        assert_eq!(silent, headers, "no memory is left for the engine to read");
+        let kept = root.0.memory.read_memory(&project).unwrap();
+        assert!(matches!(kept, RawReadOutcome::Bytes(kept) if kept.starts_with(b"- [x] of the project")));
+
+        // An edit made while it is off is not carried either, and is there once it is on again.
+        act(SettingsAction::SaveMemory(String::from("- changed\n")));
+        assert_eq!(carried(&root)[OWN], own_header);
+        set(SettingsAction::SetMemoryInject(true));
+        assert_eq!(carried(&root)[OWN], format!("{own_header}{ITEM}changed\n"));
+        act(SettingsAction::SaveMemory(String::new()));
+        assert_eq!(carried(&root)[OWN], own_header, "what the user removed is gone from the next call on");
+    }
+
     #[test]
     fn a_missing_balance_leads_to_the_account_page_of_that_window_only() {
         let root = Root::new("credit");

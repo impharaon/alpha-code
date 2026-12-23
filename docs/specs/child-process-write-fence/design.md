@@ -5,7 +5,7 @@ summary: 保留既有围栏、Homebrew 与 Cargo 裁决；v4.2 将 Go 的 GOPATH
 kind: tech-design
 status: frozen
 spec: SPEC-child-process-write-fence
-spec_version: 9
+spec_version: 10
 review:
   rounds: 1
   reviewed_sha: "33a2ec3a08b936b9171ed9f757f097d0705e630d"
@@ -15,6 +15,10 @@ last_reviewed: 2026-11-30
 ---
 
 # DESIGN-child-process-write-fence｜用户亲手打开的项目当场可写 技术设计
+
+> **规格 v9 → v10 差量（2026-12-23 登记）**　差量：四档命名、执行单元边界，以及已有终端或连接器需新开或重连、不静默终止。承接：[四档设计](../../design/safety-4tier-scheme-b.md) §4.6、§4.7、§10。实现：`4ea3f8e21b`（#1872）。旧端场景：`project-writable.engine.cases.ts`。运行期放行改为推送围栏修订，其余不变。本次只登记对应关系，没有重跑场景。
+>
+> **原生端**　共用边界、哪些条款仍有约束、还缺什么，见[原生执行与权限](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md)。下文 Electron 路径和行号是旧端实现证据。
 
 只放决定:契约、落点、失败处理、裁决。文件清单、提交顺序与测试归实施方的 `plan.md`。§3、§7 已退役,编号不复用。
 

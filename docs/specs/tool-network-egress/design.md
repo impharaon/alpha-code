@@ -5,7 +5,7 @@ summary: 共享策略代理按运行工具集合投递对话卡片，由 main �
 kind: tech-design
 status: frozen
 spec: SPEC-tool-network-egress
-spec_version: 3
+spec_version: 4
 review:
   rounds: 1
   reviewed_sha: "18cd91b67f"
@@ -15,6 +15,10 @@ last_reviewed: 2026-11-27
 ---
 
 # DESIGN-tool-network-egress｜对话内联网批准与站点记忆技术设计
+
+> **规格 v3 → v4 差量（2026-12-23 登记）**　差量：四档命名与执行单元边界。承接：[四档设计](../../design/safety-4tier-scheme-b.md) §4.7、§4.12。实现：`4ea3f8e21b`（#1872）。旧端场景：`network-egress.engine.cases.ts`。代理规则不变。本次只登记对应关系，没有重跑场景。
+>
+> **原生端**　共用边界、哪些条款仍有约束、还缺什么，见[原生执行与权限](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md)。下文 Electron 路径和行号是旧端实现证据。
 
 ## 1. 基线
 

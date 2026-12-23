@@ -46,7 +46,7 @@ last_reviewed: 2026-11-30
 
 ## 四档权限适用边界
 
-依据 [DESIGN-safety-4tier-scheme-b](../../design/safety-4tier-scheme-b.md) §1、§4.7 与 [四档权限规格草稿](../safety-4tier-scheme-b/spec.md)。本版现行条款中的旧「全部批准」改称「自动（项目内沙盒）」；来源与批准记录中的原话保留。macOS 的内核边界改为受围栏执行单元，不再声称引擎进程自身受围栏。
+依据 [DESIGN-safety-4tier-scheme-b](../../design/safety-4tier-scheme-b.md) §1、§4.7 与 [四档权限规格](../safety-4tier-scheme-b/spec.md)。本版现行条款中的旧「全部批准」改称「自动（项目内沙盒）」；来源与批准记录中的原话保留。macOS 的内核边界改为受围栏执行单元，不再声称引擎进程自身受围栏。
 
 凭据保管与工具输出遮盖适用于四档，包括「全部批准（无沙盒）」；该档不解除遮盖。已有采集范围和明确记录的遮盖缺口不因新增档位扩大承诺。
 

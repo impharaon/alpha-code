@@ -38,6 +38,7 @@ last_reviewed: 2026-12-23
 7. 需要容器、宿主授权或随包 Node 的连接器不会启动。
 8. 没有首页、项目列表、命令面板、斜杠命令和 @ 提及，回答不排版 Markdown，模型只能在模型页更换。
 9. 没有命令行工具安装器、反馈报告、日志导出、应用内更新、系统通知和登录时启动。
+10. 只能经上游代理上网时，「全部批准（无沙盒）」档位下围栏外的命令连不出去：旧端随启动命令交出用户或系统的代理（`originalProxyEnvironment`），原生总是交空表。这是核对代码得出的，没有实测。
 
 第 3 项在 T22 旅程里实际出现，第 5 项由 T25 的第一次运行撞上（见 T25）。其余来自逐项对照。完整清单见 `t24-parity-manifest.json` 各条目的 `gap`。
 
@@ -45,15 +46,15 @@ last_reviewed: 2026-12-23
 
 | 上一版的缺口 | 现在 | 级别 |
 | --- | --- | --- |
-| 模型或连接器提问时窗口没有显示 | 对话里显示卡片，只作答一次，引擎没收下可改了再交，隐藏字段的默认值随答案提交。无人值守的运行由应用自动收回一次 | 显示与作答⑥，重试与收回④，隐藏默认值③ |
+| 模型或连接器提问时窗口没有显示 | 对话里显示卡片，只作答一次，引擎没收下可改了再交，隐藏字段的默认值随答案提交。无人值守的运行由应用自动收回一次 | 显示与作答⑥，重试与收回③，隐藏默认值② |
 | 没有权限档位 | 输入框旁四档可选，设置页的「自动批准」开关已按 U-27 移除。重启后按对话恢复档位。批准项目外的文件夹后，运行中的引擎立即可写，`FullUnsandboxed` 不受围栏限制 | ⑥，一次批准多个文件夹③ |
-| 内置供应商的密钥没有页面，自定义与 BYOK 没有得到过回答 | 密钥在模型页录入、更换和删除。三条路由在带围栏的候选包引擎上都得到完整的流式回答 | ⑥，更换与删除④ |
-| 不能在对话里安装扩展，不能就视频提问 | 对话里的安装请求由用户在扩展页确认后写入账本。`codepuppy.video.understand` 接到云域 | 安装⑥，视频④ |
-| 图片预览不画出图像 | PNG、JPEG、WebP 解码成像素画出，Office 文档分页显示，网页文档只经载体提供，失去授权即撤回 | PNG 与 Word ⑥，其余④ |
+| 内置供应商的密钥没有页面，自定义与 BYOK 没有得到过回答 | 密钥在模型页录入、更换和删除。三条路由在带围栏的候选包引擎上都得到完整的流式回答 | ⑥，更换与删除③ |
+| 不能在对话里安装扩展，不能就视频提问 | 对话里的安装请求由用户在扩展页确认后写入账本。`codepuppy.video.understand` 接到云域 | 安装⑥，视频③ |
+| 图片预览不画出图像 | PNG、JPEG、WebP 解码成像素画出，Office 文档分页显示，网页文档只经载体提供，失去授权即撤回 | PNG 与 Word ⑥，摘要不符即拒绝④，JPEG、WebP 与网页文档③ |
 | 重启后不记得模型和目录，模型表要先启动引擎 | 新的系统进程恢复字号、账户、所选模型、上次的文件夹和模型列表，都不启动引擎。对话从历史列表搜到并重开 | ⑥ |
 | 引擎拿不到身份与行为说明 | 每次启动引擎前写到 `state/engine/`，`engine-global` 只放投影后的配置。候选程序自己写出的两份文件与源码一致。出厂命令层和随包技能仍缺 | ⑦（只到文件写出） |
 | 自动化另起一个引擎 | 按 U-28 只有一个主引擎，配置、数据库和出网代理也只有一份。自动化用明确的 `build` 代理，在创建时的工作区运行 | ⑤ |
-| 钱包打开系统浏览器 | 会话写进自己的 `Partitions/` 分区，Cookie 为 `HttpOnly`，换账号即清除。网页本身仍不显示 | ④ |
+| 钱包打开系统浏览器 | 会话写进自己的 `Partitions/` 分区，Cookie 为 `HttpOnly`，换账号即清除。网页本身仍不显示 | ④，`HttpOnly` ③ |
 
 ## 证据级别
 
@@ -161,13 +162,21 @@ Apple M4 Pro（Mac16,11，48 GB），macOS 26.3.1，接电源，开始时负载 
 
 ## T24：能力与决定权对照
 
-[`verify-t24-parity.ts`](../../../scripts/native-architecture/verify-t24-parity.ts) 从旧端源码取出全部入口，再逐项核对清单里的原生文件、符号和用例。级别不能超过所引用例达到的级别，⑥和⑦必须引用在本报告这份候选包上通过的运行。它随 `check.ts` 和 `native-architecture.fast.test.ts` 一起运行，退出 0，错误 0 项；93 条删项或改坏的反例全部被查出。
+[`verify-t24-parity.ts`](../../../scripts/native-architecture/verify-t24-parity.ts) 从旧端源码取出全部入口，再逐项核对清单里的原生文件、符号和用例。它随 `check.ts` 和 `native-architecture.fast.test.ts` 一起运行，退出 0，错误 0 项；95 条删项或改坏的反例全部被查出。
+
+级别不能超过所引用例能证明的级别，上限由校验器沿着用例真正调用的测试代码判定，不看用例放在哪个目录：
+
+- 既用正式装配（`CompositionProfile::Production` 或 `production_host`）又打开窗口，才到④；引擎再由仓库源码启动，才到⑤。
+- 只有替身装配、文件、进程、线程或本机连接的到③，只在内存里核对规则的到②。
+- ⑥和⑦必须引用在本报告这份候选包上通过的那一条用例，同一文件里的其他用例不算。
+
+一个条目的级别是最强那条用例的级别，只到更低级别的部分写在 `gap` 里。校验器还要和旧提交比较：浅克隆没有历史，只按文件核对；完整克隆取不到基线、候选包提交或 #2058 时报错，并给出取回提交的命令。PR 是压缩合并，合并后新的完整克隆要先执行 `git fetch origin a0cf8108e1d1896d9e807f34909636d17e817032`。
 
 | 旧端清单 | 条目 | 已核对 | 有缺口 | 说明了不需要 | 其中到⑥或⑦ |
 | --- | --- | --- | --- | --- | --- |
 | 界面 | 19 | 3 | 14 | 2 | 7 |
 | IPC 能力 | 36 | 2 | 34 | 0 | 18 |
-| 菜单与快捷键 | 28 | 9 | 17 | 2 | 1 |
+| 菜单与快捷键 | 28 | 8 | 18 | 2 | 1 |
 | 系统回调 | 12 | 3 | 8 | 1 | 1 |
 | 上游组件 | 11 | 3 | 8 | 0 | 8 |
 
@@ -175,7 +184,7 @@ Apple M4 Pro（Mac16,11，48 GB），macOS 26.3.1，接电源，开始时负载 
 
 ### 22 项 AC
 
-「满足」只指 macOS。Windows 全部没有验证，所以没有一项 AC 完整通过。每项的用例见 JSON。
+「满足」只指 macOS：满足 6 项（AC-04、07、15、16、17、20），部分 14 项，未通过 2 项（AC-01、AC-03）。Windows 全部没有验证，所以没有一项 AC 完整通过。每项的用例见 JSON。
 
 | AC | macOS | 级别 | 缺口 |
 | --- | --- | --- | --- |
@@ -186,7 +195,7 @@ Apple M4 Pro（Mac16,11，48 GB），macOS 26.3.1，接电源，开始时负载 
 | AC-05 | 部分 | ④ | 没有用真实的 `NSWindow`、VoiceOver 和系统缩放验证；没有对照批准的样张 |
 | AC-06 | 部分 | ⑥ | 阅读位置只有领域层用例，没有从窗口验证；窗口只恢复所选模型和上次的文件夹，不恢复页面、草稿和窗口位置。两窗场景没有在候选包上走过 |
 | AC-07 | 满足 | ⑥ | — |
-| AC-08 | 满足 | ⑥ | — |
+| AC-08 | 部分 | ⑥ | 排队（queue）、插入（steer）及已受理回合断流期间新输入未受理草稿的保留尚未从窗口经真实或候选包引擎验证（现有证据为组件级②与宿主替身级③） |
 | AC-09 | 部分 | ⑥ | 一行里有几条命令时，「始终允许」分不清它们之间是 `&&` 还是 `;`：引擎不交出原文；引擎扩展一侧的前缀规则仍会放行复合命令，如 `cargo *` 放行 `cargo test && cargo fmt`（U-51，搁置）；收回规则、两窗相反作答和一次批准多个文件夹没有在候选包上走过 |
 | AC-10 | 部分 | ⑥ | HTML 预览和 MCP App 不画出内容：`PlatformWebSurfaceBackend` 只有策略、分区、Cookie、CSP 和文档服务，`#![forbid(unsafe_code)]` 下没有挂接 `WKWebView`/`WebView2`；Office 文档只显示提取出的内容，不还原版式。候选包没有随带 Office 与文档运行时；云端运行的产物没有打开入口 |
 | AC-11 | 部分 | ⑤ | 退出应用后到期任务不会运行：没有向 `launchd` 或任务计划程序登记；没有在候选包的引擎上跑过自动化 |
@@ -208,13 +217,13 @@ Apple M4 Pro（Mac16,11，48 GB），macOS 26.3.1，接电源，开始时负载 
 | --- | --- | --- |
 | `account.sign-in`（AC-13） | ⑥ | 登录在 T22 里连到测试的账户服务。续期与换账号只到④；钱包只显示地址，不画出网页 |
 | `models.custom`（AC-07） | ⑥ | 回答来自测试服务器，没有连过真实供应商，页面上也不能测试连接；没有缓存目录时，内置供应商的模型要等引擎登记后才出现 |
-| `conversation.send`（AC-01、AC-08） | ⑥ | 首次发送若赶上引擎还没登记模型，会被拦在输入框里，草稿保留，需再按一次；排队与插入只到④。没有斜杠命令、@ 提及和粘贴图片 |
+| `conversation.send`（AC-01、AC-08） | ⑥ | 首次发送若赶上引擎还没登记模型，会被拦在输入框里，草稿保留，需再按一次；排队与插入只有组件级（②）和宿主替身级（③）的证据。没有斜杠命令、@ 提及和粘贴图片 |
 | `conversation.approval`（AC-09） | ⑥ | 一行里有几条命令时，「始终允许」分不清 `&&` 与 `;`；一次批准多个文件夹只到③ |
-| `workspace.files`（AC-06、AC-10） | ④ | 编辑、差异与终端没有在候选包上走过；终端按行输入、按纯文本显示，全屏程序用不了 |
+| `workspace.files`（AC-06、AC-10） | ④ | 差异与终端只到④，编辑与保存只到③，都没有在候选包上走过；终端按行输入、按纯文本显示，全屏程序用不了 |
 | `workspace.preview`（AC-10） | ⑥ | 网页与 MCP App 不画出内容；Office 文档不还原版式 |
 | `customization.install`（AC-14） | ⑥ | 对话里装完后，模型 20 秒后只得到「已提交」；从目录页安装、停用与卸载只到④；语言服务没有返回过真实诊断 |
 | `automation.run`（AC-11） | ⑤ | 退出应用后不会到期运行；没有在随包引擎上跑过；不能定时刻或写 cron |
-| `automation.cloud`（AC-11、AC-13） | ④ | 没有真实云端，没有产生过真实扣费；视频提问已接到云域，只在测试服务上走过。超长片段不会自动减半 |
+| `automation.cloud`（AC-11、AC-13） | ④ | 没有真实云端，没有产生过真实扣费；视频提问已接到云域，只在宿主替身上走过（③）。超长片段不会自动减半 |
 | `settings.save`（AC-04、AC-05） | ⑥ | 能力配置的改动在下一次启动引擎时才生效；通知、声音和「用什么打开文件」只保存，没有功能读取 |
 
 ### 88 项决定
@@ -223,7 +232,7 @@ Apple M4 Pro（Mac16,11，48 GB），macOS 26.3.1，接电源，开始时负载 
 
 88 项里，76 项由随包引擎执行，10 项的原有代码属于旧端、不在候选包里，2 项是构建与测试脚本。上一版把 `execution-fence-scope` 的 `execution-host.ts` 算作旧端代码，不对：它打包在 `sidecar.js` 里，随候选包运行。
 
-36 项有原生用例，其中⑦ 1 项、⑥ 16 项、⑤ 4 项、④ 10 项、③ 5 项。其余 52 项在②：证明用例运行在 TypeScript 一侧，说明引擎仍守着这些决定，没有原生用例断言它。有原生用例但仍有缺口的 24 项：
+36 项有原生用例，其中⑦ 1 项、⑥ 16 项、⑤ 4 项、④ 2 项、③ 10 项、② 3 项（只在内存里核对规则）。其余 52 项也在②：证明用例运行在 TypeScript 一侧，说明引擎仍守着这些决定，没有原生用例断言它。有原生用例但仍有缺口的 24 项：
 
 | 决定 | 属主 | 级别 | 缺口 |
 | --- | --- | --- | --- |
@@ -232,25 +241,25 @@ Apple M4 Pro（Mac16,11，48 GB），macOS 26.3.1，接电源，开始时负载 
 | `tool-policy-settings-api` | `codepuppy-permissions` | ③ | 没有按工具改策略的页面，用户只能在卡片上选「始终允许」、收回规则或改配置原文。 |
 | `adr033-decision-receipt` | `codepuppy-permissions` | ⑥ | 结果未知时重放原决定只在测试引擎上走过。 |
 | `provider-allowlist` | `codepuppy-models` | ⑥ | 候选包上三类允许的来源都能选、能回答。不在名单里的供应商会被挡下，只有引擎侧用例。 |
-| `runtime-plugin-admission` | `codepuppy-extensions` | ④ | 用户授权绑定到来源，崩溃后隔离。求值前的检查点和保留身份保护只有引擎侧用例。 |
+| `runtime-plugin-admission` | `codepuppy-extensions` | ③ | 用户授权绑定到来源，崩溃后隔离。求值前的检查点和保留身份保护只有引擎侧用例。 |
 | `chat-install-main-owned` | `codepuppy-extensions` | ⑥ | 候选包上由模型发起，用户在扩展页确认后才写入账本。桌面不应答 `codepuppy.hub.request.request`，所以模型只得到「已提交」。 |
-| `package-disable-pending-mcp-requests` | `codepuppy-extensions` | ④ | 引擎由测试提供，没有在真实引擎上走过。 |
+| `package-disable-pending-mcp-requests` | `codepuppy-extensions` | ③ | 引擎由测试提供，没有在真实引擎上走过。 |
 | `mcp-elicitation-reaches-user` | `codepuppy-extensions` | ⑥ | 候选包上由本机连接器提问，用户在对话里作答。远程连接器和插件钩子的提问没有走过。 |
-| `adr041-history-display-conversion` | `codepuppy-session` | ③ | 原生没有这项转换。以后如果决定迁移旧版历史，要另行实现。 |
-| `l1r-review-turn-supply` | `codepuppy-session` | ④ | 引擎由测试提供，没有在真实引擎上审查过。 |
+| `adr041-history-display-conversion` | `codepuppy-session` | ② | 原生没有这项转换。以后如果决定迁移旧版历史，要另行实现。 |
+| `l1r-review-turn-supply` | `codepuppy-session` | ③ | 引擎由测试提供，没有在真实引擎上审查过。 |
 | `execution-fence-scope` | `codepuppy-platform` | ⑥ | 候选包上走过批准单个项目外文件夹和 `FullUnsandboxed`。一次批准多个文件夹时全部放行或全部拒绝，只有模块用例。Windows 和 Linux 没有系统级围栏。 |
 | `tool-policy-three-state-ask` | `codepuppy-permissions` | ⑥ | 询问会等用户，批准前不运行。「别的插件不能把询问改成允许」只有引擎侧用例。 |
 | `tool-policy-document` | `codepuppy-permissions` | ③ | 桌面按同一格式写整份文档，拒绝重复和坏记录。没有让真实引擎读过桌面写的文档。 |
-| `adr041-display-snapshot` | `codepuppy-permissions` | ③ | 桌面读取快照并核对来源。快照由引擎侧生成，只有引擎侧用例证明它不可变。 |
-| `project-agent-permissions` | `codepuppy-permissions` | ③ | 未信任项目的定义不会交给引擎。已信任项目的只读代理不能改文件，只有引擎侧用例。 |
+| `adr041-display-snapshot` | `codepuppy-permissions` | ② | 桌面读取快照并核对来源。快照由引擎侧生成，只有引擎侧用例证明它不可变。 |
+| `project-agent-permissions` | `codepuppy-permissions` | ② | 未信任项目的定义不会交给引擎。已信任项目的只读代理不能改文件，只有引擎侧用例。 |
 | `adr033-receipt-premises` | `codepuppy-permissions` | ⑥ | 候选包上核对过：换一条命令要重新询问，写进引擎库的批准不算数。指纹过期后拒绝执行只有领域用例。 |
 | `engine-db-records-not-honoured` | `codepuppy-permissions` | ⑥ | 库里的其他记录只有引擎侧用例。 |
-| `plugin-hook-elicitation` | `codepuppy-extensions` | ④ | 没有由插件钩子发起提问的原生用例。 |
-| `mcp-2026-skills-and-tasks` | `codepuppy-extensions` | ④ | MCP 任务没有原生界面，不能查看或取消。 |
+| `plugin-hook-elicitation` | `codepuppy-extensions` | ③ | 没有由插件钩子发起提问的原生用例。 |
+| `mcp-2026-skills-and-tasks` | `codepuppy-extensions` | ③ | MCP 任务没有原生界面，不能查看或取消。 |
 | `plugin-language-services` | `codepuppy-extensions` | ④ | 用例核对发出的消息，没有让真实语言服务返回过诊断。 |
 | `plan-directory-in-engine-data` | `codepuppy-session` | ⑥ | 计划由自动档的对话写出。桌面没有页面能选引擎自带的 plan 代理。 |
-| `project-file-change-events` | `codepuppy-engine` | ④ | 事件由测试引擎发出，没有在真实引擎上走过。 |
-| `location-viewed-not-idle` | `codepuppy-engine` | ④ | 引擎由测试提供。没有核对真实引擎因此不回收该目录。 |
+| `project-file-change-events` | `codepuppy-engine` | ③ | 事件由测试引擎发出，没有在真实引擎上走过。 |
+| `location-viewed-not-idle` | `codepuppy-engine` | ③ | 引擎由测试提供。没有核对真实引擎因此不回收该目录。 |
 
 ## AC-22：开发效率
 
@@ -278,7 +287,7 @@ Apple M4 Pro（Mac16,11，48 GB），macOS 26.3.1，接电源，开始时负载 
 | 第二批 A #2060 | `99eceadb52` | 2 小时 27 分 | AC-FAIL 10 项、OBS 3 项。修复没有再做独立审查 |
 | 第二批 B / 第三批 A #2062 | `d21c440a31` | 2 小时 48 分 | AC-FAIL 12 项、OBS 4 项。AC-FAIL #1 撤销，#2 只修 Rust 一半（U-51），OBS #3 未改；修复没有再做独立审查 |
 | 第三批 B #2063 | `939bd1ecc0` | 4 小时 35 分 | AC-FAIL 13 项、OBS 5 项。13 项 AC-FAIL 全部已改；修复没有再做独立审查 |
-| 第四批（本批） | 没有合入 | — | 还没有审查 |
+| 第四批（本批） | 没有合入 | — | AC-FAIL 2 项、OBS 3 项。2 项 AC-FAIL 全部已改，OBS #1 记为缺口，#2 已改，#3 留作后续；修复没有再做独立审查 |
 
 「间隔」是与上一次交付合并之间的日历时间，含等待、审查和并行的治理改动，不是工时。宿主、契约和门禁由各批共用，没有分摊给试点。
 
@@ -294,7 +303,7 @@ Apple M4 Pro（Mac16,11，48 GB），macOS 26.3.1，接电源，开始时负载 
 4. 候选包没有在真实窗口、VoiceOver、真实钥匙串弹窗和真实账号上走过旅程。旅程的桌面一侧是测试程序里的同一份发布库。
 5. 没有验证从旧版本升级。版本 0.1.0 低于已发布的 0.3.10，应用标识也不同。
 6. 没有 Apple Developer ID 签名、公证和负责人的发布授权，发布清单用的是一次性测试密钥。
-7. #2056、#2058、#2060、#2062、#2063 各做了一轮独立审查，审查后的修复没有再审。本批还没有做独立审查。
+7. #2056、#2058、#2060、#2062、#2063 和本批各做了一轮独立审查，审查后的修复没有再审。
 
 ### Windows x64
 

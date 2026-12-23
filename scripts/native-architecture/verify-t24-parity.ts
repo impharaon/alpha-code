@@ -3,8 +3,8 @@
 // `t24-parity-manifest.json` holds the claims. This file proves them on the files of this checkout: every
 // denominator (surfaces, IPC names, menus, shortcuts, operating-system callbacks, authorities) is read from
 // its live source, every native symbol from Rust code without its comments and tests, and a claim never
-// ranks above what its tests can show. `check.ts` runs it in the gate. A clone without history has nothing to
-// compare an old commit with: there the manifest is held to the files alone.
+// ranks above what its tests can show. `check.ts` runs it in the gate. A shallow clone has nothing to compare an
+// old commit with: there the manifest is held to the files alone. A full one that lacks such a commit fails.
 //
 //   bun scripts/native-architecture/verify-t24-parity.ts [--json]
 import { execFileSync } from "node:child_process"
@@ -31,22 +31,28 @@ const STATUSES = ["verified", "partial-with-gap", "justified-not-applicable"] as
 /** What a test that drives an engine started from this checkout names (`tests/support/candidate.rs`). */
 const REPOSITORY_ENGINE = "Machine::new"
 /**
- * What runs against a built candidate, by its source: the level that shows (`evidenceLevels` of the report), and the evidence it
- * leaves. A claim of ⑥ or ⑦ has to cite one of them.
+ * What runs against a built candidate, by the very test (`file::name`): the level that shows (`evidenceLevels` of the report), and the
+ * evidence it leaves. A claim of ⑥ or ⑦ has to cite one of them. Another test beside it runs on no candidate.
  */
-const CANDIDATE_RUNS: Record<string, { level: Level; evidence: string; of: (facts: any) => { passed: boolean; commit: unknown } }> = {
-  [`${NATIVE}/tests/scenarios/candidate_core_journey.rs`]: {
-    level: "⑥",
-    evidence: `${READINESS_FOLDER}/t22-evidence.json`,
-    of: (facts) => ({ passed: facts.status === "passed", commit: facts.candidate?.sourceCommit }),
-  },
+const CANDIDATE_RUNS: Record<
+  string,
+  { level: Level; evidence: string; of: (facts: any) => { passed: boolean; commit: unknown } }
+> = {
+  [`${NATIVE}/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one`]:
+    {
+      level: "⑥",
+      evidence: `${READINESS_FOLDER}/t22-evidence.json`,
+      of: (facts) => ({ passed: facts.status === "passed", commit: facts.candidate?.sourceCommit }),
+    },
   // G10 judges every run of the report.
-  [`${NATIVE}/tests/scenarios/candidate_runtime_benchmarks.rs`]: {
-    level: "⑥",
-    evidence: `${READINESS_FOLDER}/t25-benchmarks.json`,
-    of: (facts) => ({ passed: facts.raw?.length > 0, commit: facts.candidate?.sourceCommit }),
-  },
-  "scripts/native-package/verify-candidate.ts": {
+  [`${NATIVE}/tests/scenarios/candidate_runtime_benchmarks.rs::a_run_measures_every_duration_and_counts_every_invariant_as_zero`]:
+    {
+      level: "⑥",
+      evidence: `${READINESS_FOLDER}/t25-benchmarks.json`,
+      of: (facts) => ({ passed: facts.raw?.length > 0, commit: facts.candidate?.sourceCommit }),
+    },
+  // The program asks the detached candidate for this file and is one run as a whole.
+  "scripts/native-package/verify-candidate.ts::codepuppy-identity.md": {
     level: "⑦",
     evidence: "docs/verification/2026-12-22-t09-t23-candidate-g10/g10-evidence.json",
     of: ({ platforms }) => ({
@@ -317,6 +323,149 @@ const crates = once(
 
 type TestProof = { ceiling: Level } | { error: string }
 
+/** `ofTrait`: a method somebody else calls, such as the host on a port or the compiler on a guard that is dropped. */
+type TestFn = { name: string; owner: string; ofTrait: boolean; module: string; code: string }
+
+/** What a `use` brings in, one name at a time: `a::{b, c::*}` is `a::b` and `a::c::*`. */
+function imported(tree: string): string[] {
+  const parts: string[] = []
+  let depth = 0
+  let part = ""
+  for (const char of tree + ",") {
+    if (char === "," && depth === 0) {
+      const open = part.indexOf("{")
+      const inner = open < 0 ? [part] : imported(part.slice(open + 1, part.lastIndexOf("}")))
+      parts.push(
+        ...inner.map((name) => (open < 0 ? name : part.slice(0, open) + name).replace(/\s+as\s.*/s, "").trim()),
+      )
+      part = ""
+      continue
+    }
+    if (char === "{") depth++
+    if (char === "}") depth--
+    part += char
+  }
+  return parts.filter(Boolean)
+}
+
+/** The functions of a Rust file that only tests run, each with its type and module, and what every module imports. */
+const testCode = once((file: string) => {
+  const code = withoutComments(text(file), "rust", true)
+  const product = isTestSource(file) ? "" : productCode(file)
+  const items = [...code.matchAll(/\b(mod|impl|fn)\b([^;{}]*)\{/g)].map((found) => {
+    let end = found.index + found[0].length
+    for (let depth = 1; end < code.length && depth > 0; end++)
+      depth += code[end] === "{" ? 1 : code[end] === "}" ? -1 : 0
+    return { kind: found[1]!, head: found[2]!, start: found.index, end }
+  })
+  const around = (at: number, kind: string) =>
+    items.filter((item) => item.kind === kind && item.start < at && at < item.end)
+  const moduleAt = (at: number) =>
+    around(at, "mod")
+      .map((item) => item.head.trim())
+      .join("::")
+  const typeOf = (head: string) => {
+    let plain = head
+    while (/<[^<>]*>/.test(plain)) plain = plain.replace(/(?<!-)<[^<>]*>/g, "")
+    return /(\w+)\s*(?:where\b.*)?$/s.exec(plain.split(/\bfor\b/).at(-1)!)?.[1] ?? ""
+  }
+  const functions = items.flatMap((item): TestFn[] => {
+    if (item.kind !== "fn" || product.slice(item.start, item.start + 2) === "fn") return []
+    const owner = around(item.start, "impl").at(-1)
+    const name = /\w+/.exec(item.head)?.[0] ?? ""
+    return [
+      {
+        name,
+        owner: owner ? typeOf(owner.head) : "",
+        ofTrait: / for /.test(owner?.head ?? ""),
+        module: moduleAt(item.start),
+        code: code.slice(item.start, item.end),
+      },
+    ]
+  })
+  const imports = [...code.matchAll(/\buse\s+([^;]+);/g)].flatMap((found) =>
+    imported(found[1]!).map((path) => ({ module: moduleAt(found.index), path })),
+  )
+  // The modules of `tests/support`, by the name a test binary gives them.
+  const support = new Map(
+    [...text(file).matchAll(/#\[path = "\.\.\/support\/(\w+\.rs)"\]\s*mod (\w+);/g)].map((found) => [
+      found[2]!,
+      `${NATIVE}/tests/support/${found[1]}`,
+    ]),
+  )
+  return { functions, imports, support }
+})
+
+/**
+ * Everything the test `name` of `file` runs that is test code: its own body and, name by name as Rust finds them, the helpers it
+ * calls there and in `tests/support`. Two helpers of one name are told apart by what the module of the caller imports, for `World` of
+ * one support file starts the Production host and that of another does not. A name nobody finds is left out, which can only lower a level.
+ */
+function reachedBy(file: string, name: string): string {
+  const { support } = testCode(file)
+  const seen = new Set<TestFn>()
+  const types = new Map<string, { file: string; module: string }>()
+  const methods = new Set<string>()
+  const lookUp = (at: { file: string; module: string }, wanted: string): { file: string; module: string } | null => {
+    const { functions, imports } = testCode(at.file)
+    if (functions.some((fn) => fn.module === at.module && (fn.owner || fn.name) === wanted)) return at
+    for (const { path } of imports.filter((entry) => entry.module === at.module)) {
+      const parts = path.replace(/^crate::/, "").split("::")
+      const last = parts.pop()!
+      if (last !== wanted && last !== "*") continue
+      if (parts[0] === "super") {
+        // `tests/chats.rs` is a module of `tests.rs`.
+        const above = at.module ? at.file : at.file.replace(/\/tests\/\w+\.rs$/, "/tests.rs")
+        const found =
+          (at.module || (above !== at.file && isFile(above))) &&
+          lookUp({ file: above, module: at.module.split("::").slice(0, -1).join("::") }, wanted)
+        if (found) return found
+      }
+      const target = parts.length === 1 ? support.get(parts[0]!) : undefined
+      if (target && testCode(target).functions.some((fn) => !fn.module && (fn.owner || fn.name) === wanted))
+        return { file: target, module: "" }
+    }
+    return null
+  }
+  const visit = (at: { file: string; module: string }, wanted: (fn: TestFn) => boolean) => {
+    for (const fn of testCode(at.file).functions) {
+      if (fn.module !== at.module || !wanted(fn) || seen.has(fn)) continue
+      seen.add(fn)
+      const here = fn.owner ? fn.code.replace(/\bSelf\b/g, fn.owner) : fn.code
+      for (const [, called] of here.matchAll(/\.(\w+)\s*\(/g)) methods.add(called!)
+      for (const [, type, called] of here.matchAll(/\b([A-Z]\w*)(?:::(\w+))?/g)) {
+        const home = lookUp(at, type!)
+        if (!home) continue
+        types.set(`${home.file} ${home.module} ${type}`, home)
+        if (called) visit(home, (other) => other.owner === type && other.name === called)
+      }
+      for (const [, path, called] of here.matchAll(/(?<![.\w])((?:\w+::)*)([a-z_]\w*)\s*\(/g)) {
+        const from = support.get(path!.replace(/^crate::/, "").replace(/::$/, ""))
+        const home = from ? { file: from, module: "" } : lookUp(at, called!)
+        if (home) visit(home, (other) => !other.owner && other.name === called)
+      }
+    }
+  }
+  visit(
+    { file, module: testCode(file).functions.find((fn) => fn.name === name)?.module ?? "" },
+    (fn) => fn.name === name,
+  )
+  // A method belongs to a type that was met on the way; a method can lead to another type.
+  for (let before = -1; before !== seen.size; ) {
+    before = seen.size
+    for (const [key, home] of [...types])
+      visit(home, (fn) => fn.owner === key.split(" ")[2] && (fn.ofTrait || methods.has(fn.name)))
+  }
+  return [...seen].map((fn) => fn.code).join("\n")
+}
+
+/** The host as the application starts it. `compose` alone, or another profile, is a host over a test's own environment. */
+const PRODUCTION = /\bCompositionProfile::Production\b|\bproduction_host\(/
+const WINDOW = /\bWindowShell\b|\.open_window\(/
+/** A host, a file, a process, a thread or a connection. A test that touches none of them proves rules in memory. */
+const REAL_PART =
+  /\bDesktopHost\b|\bcompose\w*\(|\bfs::|\b(?:Temp)?(?:Root|Dir)::|\bCommand::new\(|\bProcessSpec::|\bManagedChild::|\bthread::|\b(?:Tcp|Unix)(?:Listener|Stream)\b/
+
 /** The highest level a test can show, by where it stands and what it drives (`evidenceLevels` of the report). */
 const testProof = once((test: string): TestProof => {
   const split = test.indexOf("::")
@@ -333,10 +482,10 @@ const testProof = once((test: string): TestProof => {
   if (!found || !/#\[test\]/.test(found[1]!)) return { error: `test ${name} is not in ${file}` }
   if (/#\[ignore/.test(found[1]!)) return { error: `test ${name} in ${file} is ignored` }
   if (file.startsWith(`${NATIVE}/tests/contracts/`) || file.startsWith(`${NATIVE}/features/`)) return { ceiling: "②" }
-  if (file.startsWith(`${NATIVE}/crates/`)) return { ceiling: "③" }
-  const body = code.slice(found.index + found[0].length)
-  const next = body.search(/#\[test\]/)
-  return { ceiling: (next < 0 ? body : body.slice(0, next)).includes(REPOSITORY_ENGINE) ? "⑤" : "④" }
+  const reached = reachedBy(file, name)
+  if (PRODUCTION.test(reached) && WINDOW.test(reached))
+    return { ceiling: reached.includes(REPOSITORY_ENGINE) ? "⑤" : "④" }
+  return { ceiling: WINDOW.test(reached) || REAL_PART.test(reached) ? "③" : "②" }
 })
 
 const rank = (level: string) => LEVELS.indexOf(level as Level)
@@ -347,7 +496,7 @@ const hasCommit = once((revision: string) => commitIn(ROOT, revision))
 const isShallow = once((_: "clone") => git("rev-parse", "--is-shallow-repository").trim() === "true")
 
 /**
- * The candidate the readiness report measured, and whether its product sources are still those of this commit; null where this
+ * The candidate the readiness report measured, and whether its product sources are still those of this commit; null where a shallow
  * clone does not have the commit. The product goes on after a candidate, which is no error: the claims stay those of that
  * candidate, and whoever reads the summary sees that it is not the product of today.
  */
@@ -360,9 +509,35 @@ const candidate = once((_: "report") => {
   return { sourceCommit, current }
 })
 
+type History = { shallow: boolean; has: (commit: string) => boolean; landed: (change: string) => boolean }
+
+/**
+ * What this verifier compares with the history and cannot find there. A shallow clone has no history, and the manifest is then held to
+ * the files alone. A full one has it, and without one of these the comparison would be left out and nobody would know.
+ */
+export function missingHistory(
+  history: History = { shallow: isShallow("clone"), has: hasCommit, landed: (change) => batch(change) !== null },
+): string[] {
+  if (history.shallow) return []
+  const { sourceCommit } = candidate("report")
+  // A pull request is squashed, so its own commits come with no clone. The remote still hands them out by their name.
+  const fetch = (commit: string) => `is not in this full repository: \`git fetch origin ${commit}\` brings it`
+  return [
+    ...(history.has(REPORTED_AT)
+      ? []
+      : [`commit ${REPORTED_AT}, whose readiness report classes the authorities, ${fetch(REPORTED_AT)}`]),
+    ...(history.has(sourceCommit)
+      ? []
+      : [`commit ${sourceCommit}, which the candidate was built from, ${fetch(sourceCommit)}`]),
+    ...(history.landed("#2058")
+      ? []
+      : ["the commit of #2058, which the credits of a batch are checked on, is not in this full repository"]),
+  ]
+}
+
 /** The level `test` showed on the candidate built from `commit`, or null: it runs on none, it failed, or it ran on another one. */
 export function shownOnCandidate(test: string, commit: string, read: (file: string) => any = json): Level | null {
-  const run = CANDIDATE_RUNS[test.split("::")[0]!]
+  const run = CANDIDATE_RUNS[test]
   if (!run || !isFile(run.evidence)) return null
   const ran = run.of(read(run.evidence))
   return ran.passed && ran.commit === commit ? run.level : null
@@ -469,7 +644,7 @@ const activeAuthorities = once((_: "live"): any[] => json(REGISTRY).entries.filt
 
 /**
  * The groups the readiness report left: 20 with a gap, 59 with a static proof only, 9 with a native one. Null in a clone without
- * the commit of that report.
+ * the commit of that report, which only a shallow one may be (`missingHistory`).
  */
 export const authorityClasses = once((_: "report") =>
   hasCommit(REPORTED_AT)
@@ -749,6 +924,7 @@ export function verifyT24Parity(manifestOverride?: T24Manifest) {
   const manifest = manifestOverride ?? T24_MANIFEST
   const errors: string[] = []
   if (manifest.schemaVersion !== 1) errors.push(`manifest has schema version ${manifest.schemaVersion}`)
+  errors.push(...missingHistory())
 
   checkCover(
     "surface",
@@ -970,6 +1146,29 @@ export const T24_MUTATIONS: Mutation[] = [
       entryOf(manifest.surfaces, "overlay.settings").evidenceLevel = "⑦"
     },
     expects: "surface overlay.settings claims ⑦, and its tests show no more than",
+  },
+  // `commands.rs` holds a table of the desktop's own commands: it lives beside the host and starts none.
+  {
+    name: "a test of the desktop that opens no window is claimed at ④",
+    change: (manifest) => {
+      const entry = entryOf(manifest.surfaces, "dev.surface-map")
+      entry.evidenceLevel = "④"
+      entry.verificationTests = [
+        `${NATIVE}/apps/desktop/src/commands.rs::every_surface_has_exactly_one_navigation_command`,
+      ]
+    },
+    expects: "surface dev.surface-map claims ④, and its tests show no more than ②",
+  },
+  {
+    name: "a helper's test beside a run on the candidate is claimed at its level",
+    change: (manifest) => {
+      const entry = entryOf(manifest.surfaces, "overlay.settings")
+      entry.evidenceLevel = "⑥"
+      entry.verificationTests = [
+        `${NATIVE}/tests/scenarios/candidate_runtime_benchmarks.rs::a_failed_look_at_the_sockets_is_an_error_and_not_zero`,
+      ]
+    },
+    expects: "surface overlay.settings claims ⑥, and its tests show no more than",
   },
   {
     name: "a partial entry loses its gap",

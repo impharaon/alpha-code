@@ -13,6 +13,7 @@ import {
   legacyCommands,
   legacyEvents,
   missedMutations,
+  missingHistory,
   nativeCommands,
   shownOnCandidate,
   verifyT24Parity,
@@ -66,6 +67,7 @@ describe("the manifest on this checkout", () => {
     expect(gap(T24_MANIFEST.ipc, "ipc.wallet")).toContain("WalletSession")
     expect(gap(T24_MANIFEST.ipc, "ipc.web-surface")).toMatch(/HtmlPreviewSandbox.*McpAppSandbox.*forbid\(unsafe_code\)/)
     expect(gap(T24_MANIFEST.ipc, "ipc.runner")).toContain("launchd")
+    expect(gap(T24_MANIFEST.ipc, "ipc.egress")).toContain("originalProxyEnvironment")
     expect(gap(T24_MANIFEST.ipc, "ipc.extensions")).toContain("unserved_shell")
     // Compared by value: `toMatchObject` of Bun writes a matcher into the object it is given, which is everybody's manifest.
     const onboarding = T24_MANIFEST.surfaces.find((entry) => entry.id === "overlay.onboarding")
@@ -92,8 +94,9 @@ describe("the negative checks", () => {
   })
 
   test("a run counts for the candidate it passed on and for no other", () => {
-    const journey = "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::any"
-    const program = "scripts/native-package/verify-candidate.ts::any"
+    const scenarios = "codepuppy-desktop/tests/scenarios"
+    const journey = `${scenarios}/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one`
+    const program = "scripts/native-package/verify-candidate.ts::codepuppy-identity.md"
     const ran = (status: string) => () => ({
       status,
       candidate: { sourceCommit: "a" },
@@ -104,7 +107,27 @@ describe("the negative checks", () => {
     expect(shownOnCandidate(journey, "b", ran("passed"))).toBeNull()
     expect(shownOnCandidate(program, "a", ran("verified-detached-candidate"))).toBe("⑦")
     expect(shownOnCandidate(program, "a", ran("unverified"))).toBeNull()
-    expect(shownOnCandidate("codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::any", "a", ran("passed"))).toBeNull()
+    // Nor does it count for what stands beside it in the same file.
+    for (const other of [
+      `${scenarios}/candidate_core_journey.rs`,
+      `${scenarios}/candidate_core_journey.rs::another_test`,
+      `${scenarios}/candidate_runtime_benchmarks.rs::a_failed_look_at_the_sockets_is_an_error_and_not_zero`,
+      `${scenarios}/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run`,
+      "scripts/native-package/verify-candidate.ts::another",
+    ])
+      expect(shownOnCandidate(other, "a", () => ({ ...ran("passed")(), raw: [{}] }))).toBeNull()
+  })
+
+  test("a full clone without a commit the comparison needs is an error, and a shallow one is held to the files", () => {
+    const nothing = { has: () => false, landed: () => false }
+    const missing = missingHistory({ shallow: false, ...nothing })
+    expect(missing).toHaveLength(3)
+    const { sourceCommit } = verifyT24Parity().summary.candidate
+    expect(missing[1]).toContain(`git fetch origin ${sourceCommit}`)
+    expect(missingHistory({ shallow: false, has: (commit) => commit !== sourceCommit, landed: () => true })).toEqual([missing[1]!])
+    expect(missingHistory({ shallow: false, has: () => true, landed: () => false })).toEqual([missing[2]!])
+    expect(missingHistory({ shallow: false, has: () => true, landed: () => true })).toEqual([])
+    expect(missingHistory({ shallow: true, ...nothing })).toEqual([])
   })
 
   test("a mutation the verifier lets through is reported", () => {

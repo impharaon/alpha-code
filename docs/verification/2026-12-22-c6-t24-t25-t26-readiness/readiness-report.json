@@ -66,7 +66,7 @@
     },
     {
      "by": "codepuppy-desktop/tests/integration/wave1_engine_security.rs an_untrusted_project_receives_no_executable_definition_…",
-     "shows": "未信任项目拿不到可执行配置（③）"
+     "shows": "未信任项目拿不到可执行配置（②）"
     }
    ],
    "gaps": [
@@ -128,7 +128,7 @@
     },
     {
      "by": "codepuppy-desktop/tests/integration/port_swap.rs",
-     "shows": "换掉存储与目录实现，业务结果和页面不变（④）"
+     "shows": "换掉存储与目录实现，业务结果和页面不变（③）"
     },
     {
      "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_models_entry_…、the_settings_entry_…",
@@ -153,7 +153,7 @@
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/vertical_slice_journey.rs chinese_light_journey、english_dark_journey",
-     "shows": "明暗与中英文"
+     "shows": "明暗与中英文（③）"
     }
    ],
    "gaps": [
@@ -173,11 +173,11 @@
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/host_convergence.rs two_windows_keep_their_own_page_draft_…、closing_a_window_…",
-     "shows": "两窗各自保留页面、草稿和租约（④）"
+     "shows": "两窗各自保留页面、草稿和租约（③）"
     },
     {
-     "by": "codepuppy-desktop/apps/desktop/src/application/workspace.rs each_window_keeps_its_own_terminal_…",
-     "shows": "切换项目、关一窗都不影响别的窗口的终端（④）"
+     "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs two_windows_share_the_account_…、the_workspace_entry_…",
+     "shows": "两窗的页面、草稿、所选模型和对话互不影响；关一窗只结束它自己的终端（④）"
     }
    ],
    "gaps": [
@@ -201,43 +201,49 @@
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/vertical_slice_journey.rs a_directory_refresh_that_removes_the_provider_…",
-     "shows": "目录刷新后保留选择并说明原因（④）"
+     "shows": "目录刷新后保留选择并说明原因（③）"
     },
     {
      "by": "codepuppy-desktop/apps/desktop/src/application/models.rs ac07_…",
-     "shows": "有密钥但引擎没有登记的模型照样列出，并说明不能发送的原因（④）"
+     "shows": "有密钥但引擎没有登记的模型照样列出，并说明不能发送的原因（③）"
     }
    ],
    "gaps": []
   },
   {
    "id": "AC-08",
-   "macOS-arm64": "met",
+   "macOS-arm64": "partial",
    "windows-x64": "unverified-on-windows-device",
    "level": "⑥",
    "evidence": [
     {
      "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
-     "shows": "带附件首发、停止、断流补读，每条提示只发一次；连接器的提问在对话里显示并作答；第二个系统进程重开同一对话后续聊"
+     "shows": "带附件首发、回合进行中停止、断流后自动重连补读且每条提示只发一次；连接器的提问在对话里显示并作答；退出后第二个系统进程从历史列表搜到并重开同一对话，再续聊（⑥）"
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs",
-     "shows": "回执丢失后只读核对，不重发，草稿保留（⑤）"
+     "shows": "回执丢失后只读核对，不重发，核对期间草稿保留（⑤）"
     },
     {
-     "by": "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs",
-     "shows": "插入与重开（④）"
+     "by": "codepuppy-desktop/apps/desktop/src/application/engine_events.rs each_review_turn_brings_its_own_files_…",
+     "shows": "回合进行中排队和插入的后续提示各带自己的发送方式交给引擎（③，引擎是测试替身，由宿主动作发出）"
+    },
+    {
+     "by": "codepuppy-desktop/features/conversation/src/tests.rs the_dock_queues_steers_and_stops_while_a_turn_runs",
+     "shows": "输入框旁的排队、插入、停止按钮，以及排队项的插入与撤回各自产生对应的动作（②）"
     },
     {
      "by": "codepuppy-desktop/apps/desktop/src/application/engine_events.rs a_question_…",
-     "shows": "提问只作答一次，引擎没收下可改了再交，无人值守的运行自动收回一次（④）"
+     "shows": "提问只作答一次，引擎没收下可改了再交，无人值守的运行自动收回一次（③）"
     },
     {
      "by": "codepuppy-desktop/crates/codepuppy-session/src/tests/elicitation.rs a_hidden_default_…",
-     "shows": "隐藏字段的默认值随答案提交，不显示（③）"
+     "shows": "隐藏字段的默认值随答案提交，不显示（②）"
     }
    ],
-   "gaps": []
+   "gaps": [
+    "排队（queue）、插入（steer）及已受理回合断流期间新输入未受理草稿的保留尚未从窗口经真实或候选包引擎验证（现有证据为组件级②与宿主替身级③）"
+   ]
   },
   {
    "id": "AC-09",
@@ -255,7 +261,7 @@
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs an_unconfirmed_approval_replays_…",
-     "shows": "重启后重放原决定（④）"
+     "shows": "重启后重放原决定（③）"
     },
     {
      "by": "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs the_folders_of_one_request_…",
@@ -280,7 +286,11 @@
     },
     {
      "by": "codepuppy-desktop/apps/desktop/src/application/workspace.rs an_image_is_drawn_…、a_file_is_edited_saved_…",
-     "shows": "JPEG、WebP、差异、编辑与保存，磁盘内容被改过时拒绝覆盖（④）"
+     "shows": "JPEG、WebP、编辑与保存，磁盘内容被改过时拒绝覆盖（③）"
+    },
+    {
+     "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_workspace_entry_…",
+     "shows": "从窗口逐行看差异、暂存和还原，换文件夹后预览撤下（④）"
     },
     {
      "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_preview_refuses_…",
@@ -305,11 +315,11 @@
     },
     {
      "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_automation_entry_…",
-     "shows": "重复唤醒只运行一次，没有窗口也能到期运行（④）"
+     "shows": "重复唤醒只运行一次，没有窗口也能到期运行，应答丢失并重启后按原编号找回同一次运行（④）"
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs an_automation_whose_steer_receipt_was_lost_…",
-     "shows": "回执丢失并重启后按原编号跟进（④）"
+     "shows": "回执丢失并重启后按原编号跟进（③）"
     }
    ],
    "gaps": [
@@ -348,15 +358,15 @@
    "evidence": [
     {
      "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_account_entry_…",
-     "shows": "4 个请求同时被拒只续期 1 次，换账号后旧结果被丢弃"
+     "shows": "4 个请求同时被拒只续期 1 次，换账号后旧结果被丢弃；钱包会话写进自己的 `Partitions/` 分区，不打开系统浏览器，换账号即清除（④）"
     },
     {
-     "by": "codepuppy-desktop/tests/integration/production_composition_g6.rs、codepuppy-desktop/apps/desktop/src/application/account.rs the_wallet_…",
-     "shows": "钱包会话写进自己的 `Partitions/` 分区，Cookie 为 `HttpOnly`，不打开系统浏览器，换账号即清除"
+     "by": "codepuppy-desktop/tests/integration/production_composition_g6.rs signing_out_uses_no_disk_…、a_wipe_the_disk_refuses_…、codepuppy-desktop/apps/desktop/src/application/account.rs the_wallet_…",
+     "shows": "钱包会话的 Cookie 为 `HttpOnly`，磁盘拒绝清除时会再试，不占用界面线程（③）"
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs an_ambiguous_billable_cloud_dispatch_…",
-     "shows": "结果未知时按原编号核对，不重发"
+     "shows": "结果未知时按原编号核对，不重发（③）"
     }
    ],
    "gaps": [
@@ -380,11 +390,11 @@
     },
     {
      "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_customization_entry_…",
-     "shows": "验签、安装、登录、测试、停用、卸载、隔离与解除（④）"
+     "shows": "验签、安装、登录、测试、停用、卸载、隔离与解除，连接器闲置断开、再用重连（④）"
     },
     {
      "by": "codepuppy-desktop/tests/integration/engine_connectors.rs",
-     "shows": "闲置断开、再用重连，停用后进程与工具都消失（④）"
+     "shows": "停用后进程与工具都消失（③）"
     }
    ],
    "gaps": [
@@ -599,7 +609,7 @@
    ],
    "gaps": [
     "首次发送若赶上引擎还没登记模型，会被拦在输入框里，草稿保留，需再按一次",
-    "排队与插入只到④。没有斜杠命令、@ 提及和粘贴图片"
+    "排队与插入只有组件级（②）和宿主替身级（③）的证据。没有斜杠命令、@ 提及和粘贴图片"
    ]
   },
   {
@@ -628,11 +638,11 @@
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
     "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_workspace_entry_…",
-    "codepuppy-desktop/apps/desktop/src/application/workspace.rs",
+    "codepuppy-desktop/apps/desktop/src/application/workspace.rs（③）",
     "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs（⑥，只到选择文件夹和重启后恢复）"
    ],
    "gaps": [
-    "编辑、差异与终端没有在候选包上走过",
+    "差异与终端只到④，编辑与保存只到③，都没有在候选包上走过",
     "终端按行输入、按纯文本显示，全屏程序用不了"
    ]
   },
@@ -697,11 +707,11 @@
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
     "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_account_entry_…、the_automation_entry_…",
-    "codepuppy-desktop/apps/desktop/src/application/cloud.rs"
+    "codepuppy-desktop/apps/desktop/src/application/cloud.rs（③）"
    ],
    "gaps": [
     "没有真实云端，没有产生过真实扣费",
-    "视频提问已接到云域，只在测试服务上走过。超长片段不会自动减半"
+    "视频提问已接到云域，只在宿主替身上走过（③）。超长片段不会自动减半"
    ]
   },
   {
@@ -722,7 +732,7 @@
    ]
   }
  ],
- "authorityLevelsNote": "级别、原生证据与缺口取自 `scripts/native-architecture/t24-parity-manifest.json`，由 `verify-t24-parity.ts` 核对。② 指只有 `proofs` 里引擎一侧的用例。107 个证明文件里，能到达已改动产品代码（`packages/ext/src/hub-bridge.ts`）的 21 个在候选包提交上重跑通过，其余 86 个的输入没有变化，沿用在 `6692a3b5fa` 上的通过结果",
+ "authorityLevelsNote": "级别、原生证据与缺口取自 `scripts/native-architecture/t24-parity-manifest.json`，由 `verify-t24-parity.ts` 核对。没有 `nativeEvidence` 的②指只有 `proofs` 里引擎一侧的用例，有 `nativeEvidence` 的②指原生用例只核对内存里的规则。107 个证明文件里，能到达已改动产品代码（`packages/ext/src/hub-bridge.ts`）的 21 个在候选包提交上重跑通过，其余 86 个的输入没有变化，沿用在 `6692a3b5fa` 上的通过结果",
  "authorities": [
   {
    "id": "engine-data-config-sovereignty",
@@ -816,7 +826,7 @@
     ],
     "result": "passed"
    },
-   "level": "④",
+   "level": "③",
    "nativeEvidence": [
     "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust",
     "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
@@ -1063,7 +1073,7 @@
     ],
     "result": "passed"
    },
-   "level": "④",
+   "level": "③",
    "nativeEvidence": [
     "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_imported_plugin_waits_for_consent_and_one_that_keeps_crashing_stays_out_until_let_back_in",
     "codepuppy-desktop/crates/codepuppy-extensions/src/admission/tests.rs::host_code_runs_only_with_the_users_grant_bound_to_its_source"
@@ -1133,7 +1143,7 @@
     ],
     "result": "passed"
    },
-   "level": "④",
+   "level": "③",
    "nativeEvidence": [
     "codepuppy-desktop/apps/desktop/src/application/customization.rs::what_waits_in_a_connector_is_denied_once_when_its_package_is_switched_off_or_removed",
     "codepuppy-desktop/apps/desktop/src/application/customization.rs::what_waits_in_a_connector_is_denied_once_when_the_code_of_its_package_breaks"
@@ -1179,7 +1189,7 @@
     ],
     "result": "passed"
    },
-   "level": "③",
+   "level": "②",
    "nativeEvidence": [
     "codepuppy-desktop/crates/codepuppy-session/src/tests/tool_display.rs::the_timeline_stores_only_host_checked_cards_and_keeps_the_first_provenance",
     "codepuppy-desktop/crates/codepuppy-engine/src/sse/tests.rs::a_turn_reads_the_same_from_the_live_stream_and_from_the_history"
@@ -1201,7 +1211,7 @@
     ],
     "result": "passed"
    },
-   "level": "④",
+   "level": "③",
    "nativeEvidence": [
     "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::each_review_turn_brings_its_own_files_and_the_tier_of_its_chat"
    ],
@@ -1566,7 +1576,7 @@
     ],
     "result": "passed"
    },
-   "level": "③",
+   "level": "②",
    "nativeEvidence": [
     "codepuppy-desktop/crates/codepuppy-engine/src/sse/tests.rs::a_tool_call_is_shown_once_its_provenance_is_known",
     "codepuppy-desktop/crates/codepuppy-session/src/tests/tool_display.rs::the_timeline_stores_only_host_checked_cards_and_keeps_the_first_provenance"
@@ -1723,7 +1733,7 @@
     ],
     "result": "passed"
    },
-   "level": "③",
+   "level": "②",
    "nativeEvidence": [
     "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
    ],
@@ -2072,7 +2082,7 @@
     ],
     "result": "passed"
    },
-   "level": "④",
+   "level": "③",
    "nativeEvidence": [
     "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_of_the_engine_that_runs_is_answered_there_and_a_broken_stream_hides_none"
    ],
@@ -2131,7 +2141,7 @@
     ],
     "result": "passed"
    },
-   "level": "④",
+   "level": "③",
    "nativeEvidence": [
     "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connectors_skill_is_used_only_as_the_user_agreed_to_it"
    ],
@@ -2471,7 +2481,7 @@
     ],
     "result": "passed"
    },
-   "level": "④",
+   "level": "③",
    "nativeEvidence": [
     "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_folder_that_is_open_is_named_to_the_engine_and_what_changes_in_it_is_heard",
     "codepuppy-desktop/crates/codepuppy-engine/src/sse/tests.rs::a_changed_file_is_reported_as_this_host_names_it"
@@ -2493,7 +2503,7 @@
     ],
     "result": "passed"
    },
-   "level": "④",
+   "level": "③",
    "nativeEvidence": [
     "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_folder_that_is_open_is_named_to_the_engine_and_what_changes_in_it_is_heard",
     "codepuppy-desktop/crates/codepuppy-engine/src/ports/tests.rs::a_folder_somebody_looks_at_is_named_to_the_engine"
@@ -2746,7 +2756,13 @@
     "candidateCommit": "a0cf8108e1",
     "status": "没有合入",
     "independentReview": {
-     "rounds": 0
+     "rounds": 1,
+     "reviewer": "agy gemini-4-carbon / high（Codex gpt-6.3-astra 用量已满，按 delivery-dispatch 换到非作者的另一系）",
+     "acFail": 2,
+     "obs": 3,
+     "fixed": 2,
+     "note": "2 项 AC-FAIL 全部已改（AC-08 改为部分，级别上限按用例实际走过的代码判定）。OBS #1 记为缺口，#2 已改，#3 留作后续；修复没有再做独立审查",
+     "fixesReviewed": false
     },
     "defectsFoundByT25": "测试驱动的 2 个缺陷：在引擎登记模型之前就按下发送；把上一个引擎残留的连接算到新引擎上"
    }
@@ -3105,7 +3121,7 @@
     "候选包没有在真实窗口、VoiceOver、真实钥匙串弹窗和真实账号上走过旅程。旅程的桌面一侧是测试程序里的同一份发布库",
     "没有验证从旧版本升级。版本 0.1.0 低于已发布的 0.3.10，应用标识也不同",
     "没有 Apple Developer ID 签名、公证和负责人的发布授权，发布清单用的是一次性测试密钥",
-    "#2056、#2058、#2060、#2062、#2063 各做了一轮独立审查，审查后的修复没有再审。本批还没有做独立审查"
+    "#2056、#2058、#2060、#2062、#2063 和本批各做了一轮独立审查，审查后的修复没有再审"
    ],
    "openForUsers": [
     "退出应用后，到期任务不会运行",
@@ -3116,7 +3132,8 @@
     "没有 `/init`、`/review`，候选包也没有随带技能、Office、视频和电脑操作组件",
     "需要容器、宿主授权或随包 Node 的连接器不会启动",
     "没有首页、项目列表、命令面板、斜杠命令和 @ 提及，回答不排版 Markdown，模型只能在模型页更换",
-    "没有命令行工具安装器、反馈报告、日志导出、应用内更新、系统通知和登录时启动"
+    "没有命令行工具安装器、反馈报告、日志导出、应用内更新、系统通知和登录时启动",
+    "只能经上游代理上网时，「全部批准（无沙盒）」档位下围栏外的命令连不出去：原生没有把用户或系统的代理交给它们（由代码核对得出，没有实测）"
    ]
   },
   "Windows-x64": {

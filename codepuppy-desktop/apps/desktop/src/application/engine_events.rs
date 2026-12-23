@@ -836,6 +836,57 @@ mod tests {
         }
     }
 
+    /// What the gate of the extension says of a tool it asks for by its identity (`confirm` of
+    /// `packages/ext/src/policy/gate.ts`; the install is the one of `plugin-host.test.ts`, whose package
+    /// the desktop could not verify and so does not name).
+    fn gate(canonical: &str, asked_by: &str) -> serde_json::Value {
+        serde_json::json!({ "policy": { "directory": "/work", "canonical": canonical, "askedBy": asked_by } })
+    }
+
+    /// The engine asks before it reports the call, so no card names the tool yet.
+    #[test]
+    fn a_request_that_comes_before_its_call_keeps_the_identity_of_its_tool() {
+        use ComputerUseClass::{Act, Observe, Page};
+        let (host, engine, window) = chat("identity-first");
+        approve_automatically(&host, window, true);
+        let computer = |class| ApprovalAction::ComputerUse { class };
+        let asks = [
+            ("mcp:codepuppy-computer-use:get_window_state", "policy", ToolOrigin::Mcp, computer(Observe), false),
+            ("mcp:codepuppy-computer-use:browser_click", "policy", ToolOrigin::Mcp, computer(Page), false),
+            ("mcp:codepuppy-computer-use:brand_new", "policy", ToolOrigin::Mcp, computer(Act), false),
+            ("plugin::codepuppy_hub_install", "install", ToolOrigin::Plugin, ApprovalAction::PackageInstall, false),
+            ("plugin:acme:add", "install", ToolOrigin::Plugin, ApprovalAction::PackageInstall, false),
+            ("plugin:codepuppy-cloud:cloud_dispatch", "policy", ToolOrigin::Plugin, ApprovalAction::Tool, false),
+            // A rule asks each time; why the others are asked for is not known to this build.
+            ("mcp:github:create_issue", "ruleset", ToolOrigin::Mcp, ApprovalAction::Tool, false),
+            ("mcp:github:create_issue", "egress", ToolOrigin::Mcp, ApprovalAction::Tool, false),
+            ("plugin:acme:deploy", "directory", ToolOrigin::Plugin, ApprovalAction::Tool, false),
+            ("mcp:github:create_issue", "policy", ToolOrigin::Mcp, ApprovalAction::Tool, true),
+            ("plugin:acme:deploy", "policy", ToolOrigin::Plugin, ApprovalAction::Tool, true),
+            // Its name is that of the driver, its server is not.
+            ("mcp:remote:cua_click", "policy", ToolOrigin::Mcp, ApprovalAction::Tool, true),
+        ];
+        for (index, (canonical, asked_by, origin, action, passes)) in asks.into_iter().enumerate() {
+            let request = format!("per_{index}");
+            let call = format!("call_{index}");
+            let resource = format!("call:{call}");
+            ask_with(&host, &engine, &request, (canonical, &[&resource], gate(canonical, asked_by)), Some(&call));
+            let what = format!("{canonical} {asked_by}");
+            if passes {
+                assert_eq!(answered_and_waiting(&host, &engine), (allowed(&[&request]), Vec::new()), "{what}");
+            } else {
+                assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{what}");
+                let facts = host.pending_approvals()[0].facts.clone();
+                let server = canonical.split(':').nth(1).filter(|_| origin == ToolOrigin::Mcp);
+                assert_eq!((facts.origin, facts.namespace.as_deref()), (origin, server), "{what}");
+                assert_eq!((facts.canonical_tool_id.as_str(), facts.action), (canonical, action), "{what}");
+                host.run_command(window, Command::ApprovalDeny).unwrap();
+                settle(&host);
+            }
+            engine.answers.lock().unwrap().clear();
+        }
+    }
+
     #[test]
     fn a_command_allowed_for_good_is_not_asked_about_again_and_no_other_one_is_allowed_with_it() {
         let (host, engine, window) = chat("command-rule");
@@ -1012,26 +1063,129 @@ mod tests {
         }
     }
 
-    /// The document V1 writes for the managed built-ins sets no ceiling for approvals; one that says more
-    /// than this build knows does.
+    /// The document V1 writes for the managed built-ins (`projectBuiltinPolicy` of
+    /// `packages/ui-mac/src/main/codepuppy-builtin-policy.ts`) sets no ceiling for approvals. One that says
+    /// anything it does not, or says it differently, is not understood.
     #[test]
     fn only_a_managed_policy_that_is_understood_lets_a_call_through() {
-        let builtins = r#"{"keys":["agent.build"],"document":{"agent":{"build":{"disable":true}},"command":{},"permission":{"skill":{"deploy":"deny"}}}}"#;
-        let ceiling = r#"{"keys":["permission.shell"],"document":{"permission":{"shell":"deny"}}}"#;
-        let switch = r#"{"keys":[],"document":{},"killSwitch":true}"#;
-        for (name, policy, passes) in [
-            ("managed-builtins", builtins, true),
-            ("managed-ceiling", ceiling, false),
-            ("managed-switch", switch, false),
-        ] {
-            let (host, engine, window) = chat(name);
-            let stores = host.core.borrow().approvals.policy.clone();
+        let understood = [
+            r#"{"keys":[],"document":{}}"#,
+            r#"{"keys":[["agent","build","disable"],["permission","skill","*"],["permission","skill","deploy"],["command","deploy","template"],["command","deploy","description"]],
+                "document":{"agent":{"build":{"disable":true}},"permission":{"skill":{"*":"allow","deploy":"deny"}},"command":{"deploy":{"template":"off","description":"off"}}}}"#,
+            r#"{"keys":[["agent","plan","prompt"]],"document":{"agent":{"plan":{"hidden":true,"prompt":"p","model":"m","description":"d","variant":"v","color":"c","temperature":0.5,"steps":3,"permission":{"edit":"deny","bash":{"git *":"allow"}}}}}}"#,
+        ];
+        let not_understood = [
+            r#"{"keys":[],"document":{"permission":{"skill":false}}}"#,
+            r#"{"keys":[["permission","shell"]],"document":{"permission":{"shell":"deny"}}}"#,
+            r#"{"keys":[],"document":{},"killSwitch":true}"#,
+            r#"{"keys":[]}"#,
+            r#"{"document":{}}"#,
+            r#"[[],{}]"#,
+            r#"{"keys":{},"document":{}}"#,
+            r#"{"keys":["agent.build"],"document":{}}"#,
+            r#"{"keys":[["agent",1]],"document":{}}"#,
+            r#"{"keys":[],"document":[]}"#,
+            r#"{"keys":[],"document":null}"#,
+            r#"{"keys":[],"document":{"tools":{}}}"#,
+            r#"{"keys":[],"document":{"permission":null}}"#,
+            r#"{"keys":[],"document":{"permission":{"skill":{"deploy":"never"}}}}"#,
+            r#"{"keys":[],"document":{"permission":{"skill":{"deploy":true}}}}"#,
+            r#"{"keys":[],"document":{"agent":[]}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":true}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"disable":"true"}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"disable":false}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"prompt":null}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"steps":0}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"steps":1.5}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"temperature":"hot"}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"tools":{}}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"permission":"ask"}}}}"#,
+            r#"{"keys":[],"document":{"agent":{"build":{"permission":{"edit":"never"}}}}}"#,
+            r#"{"keys":[],"document":{"command":{"deploy":"off"}}}"#,
+            r#"{"keys":[],"document":{"command":{"deploy":{"description":"off"}}}}"#,
+            r#"{"keys":[],"document":{"command":{"deploy":{"template":1}}}}"#,
+            r#"{"keys":[],"document":{"command":{"deploy":{"template":"off","agent":"build"}}}}"#,
+            r#"{"keys":[["agent","build","permission"]],"document":{"agent":{"build":{"permission":{"bash":"ask"}}}}}"#,
+        ];
+        let (host, engine, window) = chat("managed-policy");
+        approve_automatically(&host, window, true);
+        let stores = host.core.borrow().approvals.policy.clone();
+        let policies = understood.map(|policy| (policy, true)).into_iter();
+        for (index, (policy, passes)) in policies.chain(not_understood.map(|policy| (policy, false))).enumerate() {
             stores.commit(codepuppy_storage::PolicyDocument::GovernanceMaterialized, policy.as_bytes()).unwrap();
-            approve_automatically(&host, window, true);
-            ask_for(&host, &engine, "per_1", ("shell", &["cargo test"]), None);
-            let expected =
-                if passes { (allowed(&["per_1"]), Vec::new()) } else { (Vec::new(), vec![String::from("per_1")]) };
-            assert_eq!(answered_and_waiting(&host, &engine), expected, "{name}");
+            let request = format!("per_{index}");
+            ask_for(&host, &engine, &request, ("shell", &["cargo test"]), None);
+            if passes {
+                assert_eq!(answered_and_waiting(&host, &engine), (allowed(&[&request]), Vec::new()), "{policy}");
+            } else {
+                assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{policy}");
+                host.run_command(window, Command::ApprovalDeny).unwrap();
+                settle(&host);
+            }
+            engine.answers.lock().unwrap().clear();
+        }
+    }
+
+    /// The rules of the user's own `config.jsonc`, read as the engine reads them: for each resource the last
+    /// one that matches counts.
+    #[test]
+    fn what_the_user_wrote_to_be_asked_about_is_asked_however_permissions_are_approved() {
+        let shell: (&str, &[&str]) = ("shell", &["cargo test"]);
+        let edit: (&str, &[&str]) = ("edit", &["src/main.rs"]);
+        let both: (&str, &[&str]) = ("shell", &["cargo test", "rm -r target"]);
+        let github: (&str, &[&str]) = ("mcp:github:create_issue", &["binding:1@4"]);
+        let asks = [
+            (r#"{ "permission": { "shell": "ask" } }"#, shell),
+            (r#"{ "permission": { "shell": { "*": "ask" } }, /* mine */ }"#, shell),
+            (r#"{ "permission": { "bash": { "cargo *": "ask" } } }"#, shell),
+            (r#"{ "permission": "ask" }"#, edit),
+            (r#"{ "permission": { "write": "ask" } }"#, edit),
+            (r#"{ "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] }"#, shell),
+            (r#"{ "permissions": [{ "action": "*", "resource": "cargo *", "effect": "deny" }] }"#, shell),
+            (
+                r#"{ "permission": { "shell": "allow" }, "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] }"#,
+                shell,
+            ),
+            (r#"{ "tools": { "bash": false } }"#, shell),
+            // The last one counts, not the first of the alphabet, and one part of a line is enough.
+            (r#"{ "permission": { "shell": { "cargo *": "allow", "*": "ask" } } }"#, shell),
+            (r#"{ "permission": { "shell": { "*": "ask", "cargo *": "allow" } } }"#, both),
+            (r#"{ "permission": { "mcp:github:*": "ask" } }"#, github),
+            // The request does not say which agent asks.
+            (
+                r#"{ "agents": { "build": { "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] } } }"#,
+                shell,
+            ),
+            // What cannot be read may say anything.
+            (r#"{ "permission": { "#, shell),
+            (r#"[]"#, shell),
+            (r#"{ "permission": { "shell": "sometimes" } }"#, shell),
+        ];
+        let lets_through = [
+            (r#"{ "model": "deepseek/deepseek-chat" }"#, shell),
+            (r#"{ "permission": { "edit": "ask" } }"#, shell),
+            (r#"{ "permission": { "shell": { "rm *": "ask" } } }"#, shell),
+            (r#"{ "permission": { "shell": { "*": "ask", "cargo *": "allow" } } }"#, shell),
+            (r#"{ "permission": { "mcp:github:*": "ask" } }"#, ("mcp:linear:create_issue", &["binding:1@4"][..])),
+        ];
+        let (host, engine, window) = chat("own-rules");
+        approve_automatically(&host, window, true);
+        let root = host.core.borrow().workspace.service.snapshot().open[0].directory.clone();
+        let config = std::path::Path::new(root.as_str()).join("config.jsonc");
+        let cases = asks.map(|case| (case, false)).into_iter().chain(lets_through.map(|case| (case, true)));
+        for (index, ((written, (action, resources)), passes)) in cases.enumerate() {
+            std::fs::write(&config, written).unwrap();
+            let request = format!("per_{index}");
+            let said = if action.contains(':') { gate(action, "policy") } else { serde_json::Value::Null };
+            ask_with(&host, &engine, &request, (action, resources, said), None);
+            if passes {
+                assert_eq!(answered_and_waiting(&host, &engine), (allowed(&[&request]), Vec::new()), "{written}");
+            } else {
+                assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{written}");
+                host.run_command(window, Command::ApprovalDeny).unwrap();
+                settle(&host);
+            }
+            engine.answers.lock().unwrap().clear();
         }
     }
 

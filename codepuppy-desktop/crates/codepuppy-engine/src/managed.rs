@@ -244,11 +244,13 @@ pub struct StartedEngine {
     pub connection: EngineConnectionHandle,
     pub info: EngineInfo,
     pub events: EngineEventStream,
-    /// When it first answered an authenticated request, on the supervisor's clock.
+    /// When it was known to answer authenticated requests, on the supervisor's clock. The bridge in
+    /// front of it asks it one before it passes the report of ready on, so this is never after that.
     pub http_ready_at: MonotonicInstant,
-    /// When it was seen to work with the desktop's own extension: it said so (its sidecar reports
-    /// ready with the extension active or not at all) and what it does arrives here. `None` for an
-    /// engine that was given no extension. Never before `http_ready_at`.
+    /// When it was known to work with the desktop's own extension: its sidecar reports ready with the
+    /// extension active or not at all. What the host does after that report, like opening the event
+    /// stream, is no part of it. `None` for an engine that was given no extension. Never before
+    /// `http_ready_at`.
     pub extension_ready_at: Option<MonotonicInstant>,
 }
 
@@ -257,10 +259,8 @@ struct Up {
     connection: EngineConnectionHandle,
     info: EngineInfo,
     events: EngineEventStream,
-    /// It answered an authenticated request.
-    answered_at: MonotonicInstant,
-    /// Its events arrive too, and nothing is left to wait for.
-    usable_at: MonotonicInstant,
+    /// Its report of ready arrived: it answers authenticated requests, with its extension active.
+    ready_at: MonotonicInstant,
 }
 
 impl Running {
@@ -312,6 +312,7 @@ impl Running {
     fn bring_up(&self, spec: ConnectionSpec) -> Result<Up, StartError> {
         let deadline = self.after(self.limits.start);
         let listening = self.wait_ready(deadline)?;
+        let ready_at = self.clock.monotonic();
         // The password goes to the address this launch chose and to no other.
         if EngineEndpoint::parse(&listening) != EngineEndpoint::parse(&spec.identity.key.endpoint) {
             return Err(StartError::OtherAddress);
@@ -319,7 +320,6 @@ impl Running {
         let connection = self.connections.open(spec)?;
         let _ = self.connection.set(connection.clone());
         let info = connection.handshake()?;
-        let answered_at = self.clock.monotonic();
         let events = connection.subscribe();
         if !connection.subscription().wait_connected(self.left(deadline)) {
             return Err(StartError::NoEvents);
@@ -332,7 +332,7 @@ impl Running {
         if !self.step(RuntimeEvent::Started { generation_matches_and_demand: true }) {
             return Err(StartError::Cancelled);
         }
-        Ok(Up { connection, info, events, answered_at, usable_at: self.clock.monotonic() })
+        Ok(Up { connection, info, events, ready_at })
     }
 
     fn stop(&self) -> StopReport {
@@ -577,13 +577,13 @@ impl ManagedEngineSupervisor {
             process
         };
         match process.running.bring_up(launch.connection) {
-            Ok(Up { connection, info, events, answered_at, usable_at }) => Ok(StartedEngine {
+            Ok(Up { connection, info, events, ready_at }) => Ok(StartedEngine {
                 process,
                 connection,
                 info,
                 events,
-                http_ready_at: answered_at,
-                extension_ready_at: spec.bootstrap.paths.ext.is_some().then_some(usable_at),
+                http_ready_at: ready_at,
+                extension_ready_at: spec.bootstrap.paths.ext.is_some().then_some(ready_at),
             }),
             Err(cause) => {
                 process.running.step(RuntimeEvent::StartFailed);

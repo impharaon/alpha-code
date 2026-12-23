@@ -283,7 +283,7 @@ impl ClockPort for SteppingClock {
 }
 
 #[test]
-fn the_extension_is_ready_at_an_instant_of_its_own_and_only_in_an_engine_that_has_one() {
+fn the_extension_is_ready_no_sooner_than_the_engine_answers_and_only_in_an_engine_that_has_one() {
     let bench = Bench::new("readiness");
     let supervisor = ManagedEngineSupervisor::new(
         Arc::clone(&bench.connections),
@@ -294,13 +294,38 @@ fn the_extension_is_ready_at_an_instant_of_its_own_and_only_in_an_engine_that_ha
     assert!(with.bootstrap.paths.ext.is_some());
     let started = supervisor.start(&with).unwrap();
     let extension_ready_at = started.extension_ready_at.expect("it was given the extension");
-    assert!(started.http_ready_at < extension_ready_at, "{:?} {extension_ready_at:?}", started.http_ready_at);
+    assert!(started.http_ready_at <= extension_ready_at, "{:?} {extension_ready_at:?}", started.http_ready_at);
 
     let mut without = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
     without.bootstrap.paths.ext = None;
     let started = supervisor.start(&without).unwrap();
     assert!(started.http_ready_at > extension_ready_at, "observed anew for every engine");
     assert_eq!(started.extension_ready_at, None);
+}
+
+/// The sidecar reports ready with the extension at work, whenever its events begin to arrive.
+#[test]
+fn an_event_stream_that_opens_late_does_not_make_the_extension_late() {
+    // The fixture waits a little longer.
+    const SLOW_EVENTS: Duration = Duration::from_millis(300);
+    let bench = Bench::new("slow-events");
+    let clock = Arc::new(SystemClock::new());
+    let supervisor = ManagedEngineSupervisor::new(
+        Arc::clone(&bench.connections),
+        Arc::clone(&bench.host) as Arc<dyn SidecarHost>,
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+    );
+    let mut spec = bench.spec();
+    let folder = bench.root.join("slow-events");
+    std::fs::create_dir_all(&folder).unwrap();
+    spec.bootstrap.paths.initial_directory = folder.to_str().unwrap().to_owned();
+    let started = supervisor.start(&spec).unwrap();
+    let usable_at = clock.monotonic();
+    assert_eq!(next(&started.events), EngineLiveNotification::Connected);
+    let extension_ready_at = started.extension_ready_at.expect("it was given the extension");
+    let waited = Duration::from_nanos(usable_at.saturating_elapsed_since(extension_ready_at));
+    assert!(waited >= SLOW_EVENTS, "the extension was at work {waited:?} before the events arrived");
+    assert!(started.http_ready_at <= extension_ready_at, "{started:?}");
 }
 
 #[test]
@@ -1183,7 +1208,7 @@ fn the_engine_of_this_repository_works_through_every_port() {
 
     let directory = spec.default_directory.clone().unwrap();
     let started = bench.supervisor.start(&spec).unwrap_or_else(|failure| panic!("{failure:?}"));
-    assert!(started.extension_ready_at.is_some_and(|at| at > started.http_ready_at), "{started:?}");
+    assert!(started.extension_ready_at.is_some_and(|at| at >= started.http_ready_at), "{started:?}");
     let StartedEngine { process, connection: engine, events, .. } = started;
     // The real extension takes the lists and confirms each, also when the next one is under way already.
     let running = |id: &str| UnattendedSession { session_id: id.into(), agent: None, prompt_id: "msg_1".into() };

@@ -5,7 +5,9 @@
 //! pre-minted message id and is never resent automatically (S2).
 #![forbid(unsafe_code)]
 
+pub mod chats;
 pub mod dock;
+pub mod elicitation;
 pub mod engine_control;
 pub mod media_prefetch;
 pub mod prompt;
@@ -17,16 +19,20 @@ pub mod tool_display;
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
-    EngineGeneration, IdError, InboxItemId, MessageId, SessionId, WindowId, WorkspaceId,
+    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, SessionId, WindowId,
+    WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
-    AmbiguousSendCause, DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot,
+    AmbiguousSendCause, DefiniteSendError, ElicitationPrompt, ElicitationResolution, PromptAdmission,
+    PromptPartSnapshotV1, PromptSubmissionSnapshot,
 };
 
+pub use chats::{ChatEntry, KnownChat};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
+pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use media_prefetch::{
     AttachmentClass, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey, TranscriptBinding,
@@ -143,6 +149,10 @@ pub struct Snapshot {
     pub viewports: BTreeMap<ViewportKey, ScrollAnchor>,
     /// Audio and video transcripts, by content address (#233).
     pub media: MediaPrefetchCoordinator,
+    /// The chats this host sent to or opened, whichever window did.
+    pub chats: BTreeMap<SessionId, KnownChat>,
+    /// The questions that wait for the user, oldest first, and those that waited too long.
+    pub elicitations: BTreeMap<ElicitationRequestId, Elicitation>,
 }
 
 impl Snapshot {
@@ -283,6 +293,32 @@ pub enum Command {
     /// Stops the running turn; a second request while stopping sends nothing.
     RequestStop {
         session: SessionId,
+    },
+    /// A window opened the chat `session` in `directory`.
+    ChatOpened {
+        session: SessionId,
+        directory: CanonicalDirectory,
+    },
+    /// The engine of `generation` asks the user something.
+    ElicitationAsked {
+        generation: EngineGeneration,
+        prompt: ElicitationPrompt,
+    },
+    /// The asker no longer waits: it was answered here or elsewhere, taken back, or waited too long.
+    ElicitationSettled {
+        id: ElicitationRequestId,
+        resolution: ElicitationResolution,
+    },
+    /// The user filled in the field at this index of the question `id`.
+    EditElicitation {
+        id: ElicitationRequestId,
+        field: usize,
+        edit: ElicitationEdit,
+    },
+    /// What became of a reply of [`SessionService::settle_elicitation`].
+    ElicitationReplied {
+        reply: ElicitationReply,
+        result: Result<(), ControlFailure>,
     },
 }
 

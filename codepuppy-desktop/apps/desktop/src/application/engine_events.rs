@@ -506,6 +506,7 @@ mod tests {
     use codepuppy_workspace::DeepLinkRoute;
 
     use super::*;
+    use crate::application::input::tests::run_tool;
     use crate::composition::engine::{
         DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
         EngineStart, LazyRegistration,
@@ -878,6 +879,302 @@ mod tests {
         assert_eq!(shown_tier(&host, other), None, "a chat from before this start is not said to be automatic");
     }
 
+    // ── past chats ──────────────────────────────────────────────────────────────────────────
+
+    /// The past chats the page of `window` lists; `None` while the list is closed.
+    fn listed(host: &DesktopHost, window: WindowId) -> Option<Vec<String>> {
+        match host.page(window).unwrap().find(feature_conversation::CHATS)? {
+            Node::ActionList { entries, .. } => Some(entries.clone()),
+            other => panic!("not a list: {other:?}"),
+        }
+    }
+
+    /// Finds the past chats with `query` and opens the one at `index`, all from the page.
+    fn go_back(host: &DesktopHost, window: WindowId, query: &str, index: usize) {
+        press(host, window, feature_conversation::CHATS_BUTTON);
+        let key = codepuppy_ui::host::KeyEvent {
+            key: codepuppy_ui::host::Key::Text(query.to_owned()),
+            mods: codepuppy_ui::host::Mods::NONE,
+        };
+        assert!(host.handle_key(window, &key, Some(feature_conversation::CHAT_SEARCH)));
+        let intent = UiIntent::Choose { listbox: feature_conversation::CHATS, index };
+        host.conversation_intent(window, intent).unwrap();
+        settle(host);
+        assert_eq!(listed(host, window), None, "it closes with the choice");
+    }
+
+    #[test]
+    fn a_chat_is_started_found_and_gone_back_to_from_the_page_alone() {
+        let engine = Arc::<Engine>::default();
+        let host = application("past-chats", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        let file = |name: &str| AttachmentRef {
+            mime: String::from("text/plain"),
+            url: format!("file:///{name}"),
+            filename: Some(name.to_owned()),
+        };
+        // One chat with an answer long enough to scroll, and a second one.
+        send(&host, &engine, window, "把定价表改成从配置读取");
+        let first = host.chat(window).unwrap().session.unwrap();
+        let rows = (0..40).map(|row| HistoryPart {
+            id: PartId::new(format!("prt_{row}")).unwrap(),
+            payload: PartPayload::Text(TextPart { text: format!("第 {row} 段") }),
+        });
+        let said = [("msg_a", MessageRole::User, "把定价表改成从配置读取")].map(|(id, role, text)| HistoryMessage {
+            id: MessageId::new(id).unwrap(),
+            role,
+            turn_id: None,
+            parts: vec![HistoryPart {
+                id: PartId::new("prt_said").unwrap(),
+                payload: PartPayload::Text(TextPart { text: text.to_owned() }),
+            }],
+        });
+        let answer = HistoryMessage {
+            id: MessageId::new("msg_b").unwrap(),
+            role: MessageRole::Assistant,
+            turn_id: None,
+            parts: rows.collect(),
+        };
+        let messages = said.into_iter().chain([answer]).collect();
+        host.session_history(first.clone(), HistorySnapshot { messages, ..history(5) }).unwrap();
+        host.scroll_conversation(window, TimelineScroll::Older).unwrap();
+        let anchor = |host: &DesktopHost| {
+            let core = host.core.borrow();
+            core.conversation_props(window, core.windows.get(&window).unwrap()).anchor
+        };
+        let scrolled = anchor(&host);
+        assert_ne!(scrolled, feature_conversation::TimelineAnchor::FollowTail);
+        host.conversation_action(window, ConversationAction::EditDraft(String::from("还有"))).unwrap();
+        host.attach_to_draft(window, file("报价.csv"), None).unwrap();
+
+        press(&host, window, feature_conversation::NEW_CHAT);
+        assert_eq!((host.chat(window).unwrap().session, host.draft(window)), (None, String::new()));
+        send(&host, &engine, window, "整理会议纪要");
+        let second = host.chat(window).unwrap().session.unwrap();
+        assert_ne!(first, second);
+
+        assert_eq!(listed(&host, window), None);
+        press(&host, window, feature_conversation::CHATS_BUTTON);
+        assert_eq!(listed(&host, window).unwrap(), ["整理会议纪要", "把定价表改成从配置读取"]);
+        press(&host, window, feature_conversation::CHATS_BUTTON);
+        go_back(&host, window, "定价", 0);
+
+        // As it was left: its messages, where it was scrolled, what was typed and attached.
+        assert_eq!(host.chat(window).unwrap().session, Some(first.clone()));
+        assert_eq!((anchor(&host), host.draft(window).as_str()), (scrolled, "还有"));
+        let core = host.core.borrow();
+        let page = core.conversation_props(window, core.windows.get(&window).unwrap());
+        assert_eq!(page.attachments.iter().map(|chip| chip.name.as_str()).collect::<Vec<_>>(), ["报价.csv"]);
+        assert_eq!(page.timeline.len(), 41);
+        drop(core);
+        // The engine started neither again for that, and read nothing twice.
+        assert_eq!(*engine.starts.lock().unwrap(), 1);
+        go_back(&host, window, "会议", 0);
+        assert_eq!(host.chat(window).unwrap().session, Some(second));
+    }
+
+    #[test]
+    fn a_press_on_the_list_opens_the_chat_that_was_drawn_there() {
+        let engine = Arc::<Engine>::default();
+        let host = application("drawn-chats", &engine);
+        let (window, other) =
+            (host.open_window(Surface::Conversation).window(), host.open_window(Surface::Conversation).window());
+        send(&host, &engine, window, "第一个");
+        let first = host.chat(window).unwrap().session;
+        press(&host, window, feature_conversation::NEW_CHAT);
+        press(&host, window, feature_conversation::CHATS_BUTTON);
+        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        // Another window starts one meanwhile, which takes the first place.
+        send(&host, &engine, other, "第二个");
+        assert_eq!(listed(&host, window).unwrap()[0], "第二个");
+        let pressed = UiIntent::Choose { listbox: feature_conversation::CHATS, index: 0 };
+        host.conversation_intent(window, pressed).unwrap();
+        assert_eq!(host.chat(window).unwrap().session, first);
+    }
+
+    // ── a turn that reviews ─────────────────────────────────────────────────────────────────
+
+    /// What a review is about goes with its own message, in the tier the chat reviews in, and no turn
+    /// takes anything of another (`l1r-review-turn-supply`).
+    #[test]
+    fn each_review_turn_brings_its_own_files_and_the_tier_of_its_chat() {
+        let engine = Arc::<Engine>::default();
+        let host = application("review-turns", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        let file = |name: &str| AttachmentRef {
+            mime: String::from("text/x-diff"),
+            url: format!("file:///{name}"),
+            filename: Some(name.to_owned()),
+        };
+        pick(&host, window, PermissionTier::ReadOnly);
+        for (turn, (text, name)) in
+            [("审阅这份改动", "第一轮.diff"), ("再看修改后的", "第二轮.diff")].into_iter().enumerate()
+        {
+            host.attach_to_draft(window, file(name), None).unwrap();
+            assert_eq!(send(&host, &engine, window, text).as_deref(), Some(READONLY_AGENT), "{text}");
+            let prompts = engine.prompts.lock().unwrap();
+            let sent = &prompts[turn];
+            let files = vec![codepuppy_contracts::session::PromptPartSnapshotV1::File {
+                mime: String::from("text/x-diff"),
+                url: format!("file:///{name}"),
+                filename: Some(name.to_owned()),
+            }];
+            assert_eq!((&sent.parts, sent.model.as_ref()), (&files, Some(&model())), "{text}");
+            assert_eq!(prompts.len(), turn + 1);
+        }
+        let prompts = engine.prompts.lock().unwrap().clone();
+        assert_eq!(prompts[0].session_id, prompts[1].session_id);
+        assert_ne!(prompts[0].message_id, prompts[1].message_id);
+
+        // Follow-ups while the review runs, queued or put in, are of the same kind.
+        let chat = host.chat(window).unwrap().session.unwrap();
+        let generation = host.core.borrow().server.engine_generation;
+        let started = TimelineEvent::ExecutionStarted { turn_id: None };
+        host.session_live_event(chat, LiveEvent { generation, seq: EventSeq::new(1), event: started });
+        for (delivery, text) in [
+            (codepuppy_contracts::session::PromptDelivery::Queue, "排队的一条"),
+            (codepuppy_contracts::session::PromptDelivery::Steer, "插入的一条"),
+        ] {
+            host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+            host.conversation_action(window, ConversationAction::SendWith(delivery)).unwrap();
+            settle(&host);
+            let prompts = engine.prompts.lock().unwrap();
+            let sent = prompts.last().unwrap();
+            assert_eq!((sent.text.as_str(), sent.delivery), (text, delivery));
+            assert_eq!((sent.agent.as_deref(), sent.parts.len()), (Some(READONLY_AGENT), 0), "{text}");
+        }
+    }
+
+    // ── questions of connectors and hooks ───────────────────────────────────────────────────
+
+    /// An engine that takes answers to its questions as it was told to.
+    #[derive(Default)]
+    struct Asker {
+        takes: Mutex<VecDeque<Result<(), ControlFailure>>>,
+        told: Mutex<Vec<codepuppy_session::ElicitationReply>>,
+    }
+
+    impl EngineControlPort for Asker {
+        fn control(&self, _: &EngineControl) -> Result<(), ControlFailure> {
+            Ok(())
+        }
+
+        fn settle_elicitation(&self, reply: &codepuppy_session::ElicitationReply) -> Result<(), ControlFailure> {
+            self.told.lock().unwrap().push(reply.clone());
+            self.takes.lock().unwrap().pop_front().unwrap_or(Ok(()))
+        }
+    }
+
+    /// The question `id` of `owner`, for a name and whether to go on.
+    fn question(id: &str, owner: &str) -> codepuppy_contracts::session::ElicitationPrompt {
+        let form = format!(
+            r#"{{ "id": "{id}", "sessionID": "{owner}", "title": "部署到哪里？", "fields": [
+                {{ "key": "name", "type": "string", "required": true }},
+                {{ "key": "go", "type": "boolean" }}
+            ] }}"#
+        );
+        serde_json::from_str(&form).unwrap()
+    }
+
+    #[test]
+    fn a_question_is_answered_once_and_one_that_is_over_leaves_the_page() {
+        use codepuppy_contracts::session::ElicitationResolution;
+        use feature_conversation::{
+            ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, elicitation_input,
+            elicitation_options,
+        };
+        let asker = Arc::<Asker>::default();
+        let folder = std::env::temp_dir().join("cp-engine-questions");
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(folder.clone()).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let mut environment = crate::HostEnvironment::system(|_| None);
+        environment.engine_control = Some(asker.clone());
+        let config = crate::HostConfig {
+            workspace: Some(CanonicalDirectory::new(folder.to_str().unwrap()).unwrap()),
+            account: AccountFacts {
+                epoch: AccountEpoch::new(1),
+                logged_in: false,
+                account_usable: false,
+                verified: false,
+            },
+            catalog: CatalogFacts::default(),
+            locale: Locale::ZhCn,
+        };
+        let host = composition.desktop_host(config, environment);
+        let window = host.open_window(Surface::Conversation).window();
+        let find = |key: &str| host.page(window).unwrap().find(key).cloned();
+        let typing = |text: &str| {
+            let key = codepuppy_ui::host::KeyEvent {
+                key: codepuppy_ui::host::Key::Text(text.to_owned()),
+                mods: codepuppy_ui::host::Mods::NONE,
+            };
+            assert!(host.handle_key(window, &key, Some(elicitation_input(0))));
+        };
+        let told = || asker.told.lock().unwrap().iter().map(|reply| reply.resolution.clone()).collect::<Vec<_>>();
+
+        host.elicitation_asked(question("frm_1", "global"));
+        assert!(matches!(find(ELICITATION_SUBMIT), Some(Node::Button { enabled: false, .. })), "a name is required");
+        typing("正式");
+        let flip = UiIntent::Choose { listbox: elicitation_options(1), index: 0 };
+        host.conversation_intent(window, flip).unwrap();
+        // The engine refuses it: the card says so and can be sent again.
+        asker.takes.lock().unwrap().push_back(Err(ControlFailure::Refused));
+        press(&host, window, ELICITATION_SUBMIT);
+        assert!(matches!(find(ELICITATION_CANCEL), Some(Node::Button { enabled: false, .. })), "it is on its way");
+        settle(&host);
+        assert!(find(ELICITATION_REFUSED).is_some());
+        typing("环境");
+        press(&host, window, ELICITATION_SUBMIT);
+        settle(&host);
+        assert!(find(ELICITATION_SUBMIT).is_none(), "it is answered");
+        let answers: Vec<_> = told()
+            .into_iter()
+            .map(|resolution| match resolution {
+                ElicitationResolution::Submitted { answer } => serde_json::to_value(answer).unwrap(),
+                other => panic!("not an answer: {other:?}"),
+            })
+            .collect();
+        let answer = |name: &str| serde_json::json!({ "name": name, "go": true });
+        assert_eq!(answers, [answer("正式"), answer("正式环境")]);
+
+        // Taken back by the user, even when the engine has gone.
+        for takes in [Ok(()), Err(ControlFailure::EngineOffline)] {
+            asker.told.lock().unwrap().clear();
+            asker.takes.lock().unwrap().push_back(takes);
+            host.elicitation_asked(question("frm_2", "global"));
+            press(&host, window, ELICITATION_CANCEL);
+            settle(&host);
+            assert_eq!(
+                (told(), host.job_error(window)),
+                (vec![ElicitationResolution::Cancelled { message: None }], None)
+            );
+            assert!(find(ELICITATION_CANCEL).is_none(), "{takes:?}");
+        }
+
+        // Withdrawn by who asked, or left unanswered for too long: nothing goes to the engine.
+        asker.told.lock().unwrap().clear();
+        let id = |id: &str| codepuppy_contracts::entities::ElicitationRequestId::new(id).unwrap();
+        host.elicitation_asked(question("frm_3", "global"));
+        host.elicitation_settled(id("frm_3"), ElicitationResolution::Cancelled { message: None });
+        assert!(find(ELICITATION_CANCEL).is_none() && find(ELICITATION_TIMED_OUT).is_none());
+        host.elicitation_asked(question("frm_4", "global"));
+        host.elicitation_settled(id("frm_4"), ElicitationResolution::TimedOut);
+        assert!(find(ELICITATION_CANCEL).is_none() && find(ELICITATION_TIMED_OUT).is_some());
+
+        // A press answers the question that was drawn, never the one that took its place.
+        host.elicitation_asked(question("frm_5", "global"));
+        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        host.elicitation_settled(id("frm_5"), ElicitationResolution::Cancelled { message: None });
+        host.elicitation_asked(question("frm_6", "global"));
+        host.conversation_action(window, ConversationAction::CancelElicitation).unwrap();
+        settle(&host);
+        assert_eq!(told(), []);
+        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        press(&host, window, ELICITATION_CANCEL);
+        settle(&host);
+        assert_eq!(told().len(), 1);
+    }
+
     // ── tool cards ──────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1179,12 +1476,17 @@ mod tests {
         ask_with(host, engine, request, ("external_directory", resources, metadata), None);
     }
 
+    /// What `script` prints for the path `path`. Only adapters touch files, so the system's own tools do
+    /// it here.
+    fn shell(script: &str, path: &str) -> String {
+        run_tool("/bin/sh", &["-c", script, "sh", path], &std::env::temp_dir()).trim_end().to_owned()
+    }
+
     /// A folder beside the project, by its real path.
     fn folder_beside(host: &DesktopHost, name: &str) -> String {
         let project = host.core.borrow().workspace.service.snapshot().open[0].directory.clone();
-        let folder = std::path::PathBuf::from(format!("{}-{name}", project.as_str()));
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::canonicalize(folder).unwrap().to_str().unwrap().to_owned()
+        let make = r#"mkdir -p "$1" && cd "$1" && pwd -P"#;
+        shell(make, &format!("{}-{name}", project.as_str()))
     }
 
     /// The request as `approveRefusedWrites` of `packages/ext/src/policy/index.ts` makes it.
@@ -1221,18 +1523,15 @@ mod tests {
         let (host, engine, window) = chat("folder-refused");
         let (moved, kept) = (folder_beside(&host, "moved"), folder_beside(&host, "kept"));
         let internals = format!("{kept}/.git");
-        std::fs::create_dir_all(&internals).unwrap();
+        shell(r#"mkdir -p "$1""#, &internals);
         for (request, folder) in [("per_1", &moved), ("per_2", &internals)] {
             let (file, whole) = (format!("{folder}/a"), format!("{folder}/*"));
             ask_to_write(&host, &engine, request, "write", (&[&whole], &[(&file, folder)]));
             let shown = host.pending_approvals()[0].facts.target_identity.clone().unwrap();
             assert_eq!(shown.is_protected_subpath, *folder == internals);
             if *folder == moved {
-                std::fs::remove_dir_all(folder).unwrap();
-                std::fs::create_dir_all(format!("{folder}/new")).unwrap();
-                std::fs::rename(format!("{folder}/new"), format!("{folder}-new")).unwrap();
-                std::fs::remove_dir_all(folder).unwrap();
-                std::fs::rename(format!("{folder}-new"), folder).unwrap();
+                // One made beside it first is certainly another folder.
+                shell(r#"mkdir "$1-new" && rm -r "$1" && mv "$1-new" "$1""#, folder);
             }
             host.run_command(window, Command::ApprovalAllowOnce).unwrap();
             settle(&host);

@@ -10,6 +10,8 @@ use feature_models::CustomProviderField;
 use self::background::HostApply;
 use super::*;
 use crate::shell::{DropInbox, DroppedPaths, EditOrigin, EditedField, TextEditing};
+use codepuppy_session::ElicitationEdit;
+
 use crate::windows::PageTextField;
 
 /// Shown for each character composed into an API key.
@@ -224,6 +226,9 @@ impl DesktopHost {
     /// The page text field `focused` names in `window`, with its current text.
     fn focused_page_text(&self, window: WindowId, focused: Option<&str>) -> Option<(PageTextField, String)> {
         let core = self.core.borrow();
+        if let Some(asked) = core.elicitation_text(window, focused?) {
+            return Some(asked);
+        }
         let (field, text) = core.windows.get(&window)?.page_text(focused?)?;
         Some((field, text.to_owned()))
     }
@@ -231,7 +236,9 @@ impl DesktopHost {
     /// Replaces the text of a page text field with what the user typed.
     fn edit_page_text(&self, window: WindowId, field: PageTextField, text: String) {
         let mut core = self.core.borrow_mut();
-        if let Some(state) = core.windows.get_mut(&window) {
+        if let PageTextField::Elicitation(asked) = field {
+            core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
+        } else if let Some(state) = core.windows.get_mut(&window) {
             state.set_page_text(field, text);
         }
         core.generation += 1;
@@ -456,7 +463,7 @@ impl DesktopHost {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(super) mod tests {
     use std::io::Read;
     use std::path::Path;
 
@@ -466,7 +473,7 @@ mod tests {
     use codepuppy_session::{PromptOrigin, PromptReceipt};
     use codepuppy_ui::host::{A11yRole, Mods, Runtime};
     use feature_automation::INSTRUCTIONS_INPUT_KEY;
-    use feature_conversation::{ATTACHMENT_INPUT, COMPOSER};
+    use feature_conversation::{ATTACHMENT_INPUT, CHAT_SEARCH, COMPOSER, elicitation_input};
     use feature_models::CustomProviderForm;
     use feature_workspace::FOLDER_INPUT_KEY;
 
@@ -530,12 +537,17 @@ mod tests {
             let state = core.windows.get_mut(&window).unwrap();
             state.custom_provider_form = Some(CustomProviderForm::default());
             state.summary.picker_open = true;
+            state.chat_search = Some(String::new());
         }
+        let form = r#"{ "id": "frm_1", "sessionID": "global", "title": "?", "fields": [{ "key": "a", "type": "string" }] }"#;
+        host.elicitation_asked(serde_json::from_str(form).unwrap());
         let name = CustomProviderField::Name.key();
         let api_key = CustomProviderField::ApiKey.key();
         let fields = [
             (Surface::Workspace, FOLDER_INPUT_KEY, "yan"),
             (Surface::Conversation, ATTACHMENT_INPUT, "yan"),
+            (Surface::Conversation, CHAT_SEARCH, "yan"),
+            (Surface::Conversation, elicitation_input(0), "yan"),
             (Surface::Automations, INSTRUCTIONS_INPUT_KEY, "yan"),
             (Surface::Models, feature_models::SEARCH_KEY, "yan"),
             (Surface::Models, name, "yan"),
@@ -553,6 +565,18 @@ mod tests {
             }
         }
         assert_eq!(read(&host, window, |state| state.workspace_folder_input.clone()), "演", "only the commit is kept");
+        assert_eq!(read(&host, window, |state| state.chat_search.clone()).as_deref(), Some("演"));
+        host.set_surface(window, Surface::Workspace);
+        assert!(!press(&host, window, elicitation_input(0), Key::Text(String::from("示"))), "it is on another page");
+        host.set_surface(window, Surface::Conversation);
+        assert!(press(&host, window, elicitation_input(0), Key::Text(String::from("示x"))));
+        assert!(press(&host, window, elicitation_input(0), Key::Backspace));
+        let typed = |host: &DesktopHost| match host.page(window).unwrap().find(elicitation_input(0)) {
+            Some(Node::TextInput { value, .. }) => value.clone(),
+            other => panic!("no field: {other:?}"),
+        };
+        assert_eq!(typed(&host), "演示", "a question is filled in like any other field");
+        assert!(!press(&host, window, elicitation_input(1), Key::Text(String::from("x"))), "it asks for one thing");
     }
 
     #[test]
@@ -598,7 +622,7 @@ mod tests {
     }
 
     /// What a system tool printed once it ended.
-    fn run_tool(program: &str, args: &[&str], folder: &Path) -> String {
+    pub(in crate::application) fn run_tool(program: &str, args: &[&str], folder: &Path) -> String {
         let spec = args.iter().fold(ProcessSpec::new(program, folder), |spec, arg| spec.arg(*arg));
         let mut child = ManagedChild::spawn(&spec.inherit_env(&["PATH"])).unwrap();
         let mut printed = String::new();

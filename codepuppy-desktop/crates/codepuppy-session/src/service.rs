@@ -16,15 +16,17 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, InboxItemId, MessageId, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, ElicitationRequestId, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::IdMintPort;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
-    AmbiguousSendCause, DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot, SendFailure,
+    AmbiguousSendCause, DefiniteSendError, ElicitationOwner, PromptAdmission, PromptPartSnapshotV1,
+    PromptSubmissionSnapshot, SendFailure,
 };
 
 use crate::dock::{CancelQueuedRequest, request_stop};
+use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::media_prefetch::classify_attachment;
 use crate::prompt::{PromptInput, PromptOrigin, prepare_submission};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
@@ -175,6 +177,7 @@ impl SessionService {
             Command::StreamDisconnected => self.snapshot.timelines.values_mut().for_each(SessionTimeline::disconnect),
             Command::StreamReconnected { generation } => {
                 self.snapshot.timelines.values_mut().for_each(|timeline| timeline.reconnect(generation));
+                self.snapshot.elicitations_of(generation);
             }
             Command::LiveEvent { session, event } => {
                 self.apply_live_event(session, event);
@@ -198,8 +201,27 @@ impl SessionService {
                     self.effects.push(SessionEffect::Dock(effect));
                 }
             }
+            Command::ChatOpened { session, directory } => self.snapshot.chat_used(session, directory, None),
+            Command::ElicitationAsked { generation, prompt } => self.snapshot.elicitation_asked(generation, prompt),
+            Command::ElicitationSettled { id, resolution } => self.snapshot.elicitation_settled(&id, &resolution),
+            Command::EditElicitation { id, field, edit } => {
+                if let Some(asked) = self.snapshot.elicitations.get_mut(&id).filter(|asked| asked.is_open()) {
+                    asked.edit(field, edit);
+                }
+            }
+            Command::ElicitationReplied { reply, result } => self.snapshot.elicitation_replied(&reply, result),
         }
         Ok(&self.snapshot)
+    }
+
+    /// What the engine is to be told about the question `id`, once. `None` when there is nothing to tell: it
+    /// is over, already being settled, or not filled in. [`Command::ElicitationReplied`] says how it went.
+    pub fn settle_elicitation(
+        &mut self,
+        id: &ElicitationRequestId,
+        verdict: ElicitationVerdict,
+    ) -> Option<ElicitationReply> {
+        self.snapshot.settle_elicitation(id, verdict)
     }
 
     /// The request that withdraws a queued follow-up of `session`. Nothing changes here: the item
@@ -296,6 +318,12 @@ impl SessionService {
         let PreparedPrompt { key, submission, confirmed } = prepared;
         let message_id = submission.message_id.clone();
         self.supersede_latest(&key, &message_id);
+        self.snapshot.forget_timed_out(&ElicitationOwner::Global);
+        if let Some(session) = &submission.session_id {
+            self.snapshot.forget_timed_out(&ElicitationOwner::Session(session.clone()));
+            let (directory, text) = (submission.directory.clone(), Some(submission.text.as_str()));
+            self.snapshot.chat_used(session.clone(), directory, text);
+        }
         if key.session.is_none()
             && let Some(session) = &submission.session_id
         {

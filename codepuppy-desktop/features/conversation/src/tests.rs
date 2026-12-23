@@ -559,3 +559,126 @@ fn a_card_that_folds_opens_and_closes_and_the_others_always_say_what_they_did() 
     let pick = UiIntent::Choose { listbox: slot(2).actions, index: 0 };
     assert_eq!(intent_action(&props, pick), None);
 }
+
+// ── past chats ──────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_new_chat_and_every_past_one_is_a_press_away() {
+    let id = |id: &str| SessionId::new(id).unwrap();
+    let closed = ViewProps::new(Some(id("ses_1")));
+    let mut rt = runtime(&closed, Locale::ZhCn);
+    assert!(shown(&rt, "新建对话") && shown(&rt, "历史对话") && rt.find(CHAT_SEARCH).is_none());
+    let new = press(&mut rt, NEW_CHAT).unwrap();
+    assert_eq!(intent_action(&closed, new), Some(FeatureAction::NewChat));
+    let toggle = press(&mut rt, CHATS_BUTTON).unwrap();
+    assert_eq!(intent_action(&closed, toggle), Some(FeatureAction::ToggleChats));
+
+    let chats = vec![
+        ChatView { session: id("ses_2"), title: String::from("把定价表改成从配置读取") },
+        ChatView { session: id("ses_1"), title: String::from("整理会议纪要") },
+    ];
+    let open = ViewProps { chats: Some(chats), chat_query: String::from("表"), ..closed.clone() };
+    let mut rt = runtime(&open, Locale::ZhCn);
+    assert!(shown(&rt, "把定价表改成从配置读取") && shown(&rt, "整理会议纪要"));
+    let first = press(&mut rt, &action_list_key(CHATS, 0, "open")).unwrap();
+    assert_eq!(intent_action(&open, first), Some(FeatureAction::OpenChat(id("ses_2"))));
+    let pick = |index| UiIntent::Choose { listbox: CHATS, index };
+    assert_eq!(intent_action(&open, pick(1)), Some(FeatureAction::OpenChat(id("ses_1"))));
+    assert_eq!((intent_action(&open, pick(2)), intent_action(&closed, pick(0))), (None, None));
+    let Some(Node::TextInput { value, editable: true, .. }) = view(&open).find(CHAT_SEARCH).cloned() else {
+        panic!("nothing to search with")
+    };
+    assert_eq!(value, "表");
+
+    // In a new chat there is nothing to leave for another new one.
+    let fresh = ViewProps::new(None);
+    assert_eq!(intent_action(&fresh, new), None);
+    assert!(matches!(view(&fresh).find(NEW_CHAT), Some(Node::Button { enabled: false, .. })));
+}
+
+// ── questions of connectors and hooks ───────────────────────────────────────────────────────
+
+fn question() -> ElicitationView {
+    let field = |index, title: &str, required, control| ElicitationFieldView {
+        index,
+        title: title.to_owned(),
+        help: None,
+        required,
+        control,
+    };
+    let options = vec![(String::from("预发"), false), (String::from("正式"), true)];
+    let page = ElicitationControl::Page { url: String::from("https://example.com/authorize") };
+    let mut fields = vec![
+        field(0, "环境", true, ElicitationControl::Options { options, own: Some(String::from("自己的")) }),
+        field(2, "版本号", false, ElicitationControl::Typed { text: String::from("1.2") }),
+        field(3, "通知同事", false, ElicitationControl::Switch { on: true }),
+        field(5, "登录", false, page),
+    ];
+    fields[1].help = Some(String::from("留空用最新版"));
+    ElicitationView {
+        title: String::from("部署到哪里？"),
+        fields,
+        complete: true,
+        status: ElicitationStatus::Open { refused: false },
+    }
+}
+
+#[test]
+fn a_question_is_filled_in_and_answered_while_the_chat_stays_usable() {
+    let props = ViewProps { elicitation: Some(question()), draft: String::from("在打字"), ..busy_with_approval() };
+    let tree = view(&props);
+    tree.validate().unwrap();
+    let mut rt = runtime(&props, Locale::ZhCn);
+    for text in ["部署到哪里？", "环境 *", "预发", "版本号", "留空用最新版", "https://example.com/authorize"]
+    {
+        assert!(shown(&rt, text), "{text}");
+    }
+    for key in [COMPOSER, "conversation/send", "conversation/approval", TIER_BUTTON] {
+        assert!(tree.find(key).is_some(), "{key} goes with the question");
+    }
+    let texts: Vec<_> = [0, 1, 2, 3]
+        .into_iter()
+        .map(|field| match tree.find(elicitation_input(field)) {
+            Some(Node::TextInput { value, editable: true, .. }) => Some(value.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, [Some("自己的"), None, Some("1.2"), None]);
+    assert_eq!(elicitation_field(elicitation_input(2)), Some(2));
+    assert_eq!(elicitation_field(COMPOSER), None);
+
+    let pick = |field, index| intent_action(&props, UiIntent::Choose { listbox: elicitation_options(field), index });
+    assert_eq!(pick(0, 1), Some(FeatureAction::PickElicitation { field: 0, option: 1 }));
+    assert_eq!(pick(3, 0), Some(FeatureAction::PickElicitation { field: 3, option: 0 }));
+    assert_eq!(
+        (pick(0, 2), pick(1, 0), pick(2, 0), pick(5, 0)),
+        (None, None, None, None),
+        "nothing like it is offered"
+    );
+    let submit = press(&mut rt, ELICITATION_SUBMIT).unwrap();
+    let cancel = press(&mut rt, ELICITATION_CANCEL).unwrap();
+    assert_eq!(intent_action(&props, submit), Some(FeatureAction::SubmitElicitation));
+    assert_eq!(intent_action(&props, cancel), Some(FeatureAction::CancelElicitation));
+
+    // What each state leaves to do.
+    let with = |change: fn(&mut ElicitationView)| {
+        let mut asked = question();
+        change(&mut asked);
+        ViewProps { elicitation: Some(asked), ..ViewProps::new(None) }
+    };
+    let can = |props: &ViewProps| (intent_action(props, submit).is_some(), intent_action(props, cancel).is_some());
+    let incomplete = with(|asked| asked.complete = false);
+    // One field more than the card holds: nothing is sent that nobody saw.
+    let too_long = with(|asked| asked.fields[3].index = 24);
+    let refused = with(|asked| asked.status = ElicitationStatus::Open { refused: true });
+    let settling = with(|asked| asked.status = ElicitationStatus::Settling);
+    let late = with(|asked| asked.status = ElicitationStatus::TimedOut);
+    assert_eq!(
+        [&incomplete, &too_long, &refused, &settling, &late].map(can),
+        [(false, true), (false, true), (true, true), (false, false), (false, false)]
+    );
+    assert!(view(&refused).find(ELICITATION_REFUSED).is_some() && view(&settling).find(ELICITATION_REFUSED).is_none());
+    assert!(matches!(view(&settling).find(elicitation_input(2)), Some(Node::TextInput { editable: false, .. })));
+    let rt = runtime(&late, Locale::ZhCn);
+    assert!(shown(&rt, "提问已超时") && rt.find(ELICITATION_SUBMIT).is_none());
+}

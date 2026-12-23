@@ -127,6 +127,8 @@ impl DesktopHost {
             .get(&window)
             .and_then(|state| core.approvals.view.shown_in(state))
             .map(PendingApproval::presented);
+        let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
+        let chats = core.windows.get(&window).and_then(|state| core.past_chats(state));
         let Some(state) = core.windows.get_mut(&window) else {
             let theme =
                 DesktopTheme::for_env(ThemeChoice::System, env, ui.appearance.font_size).with_fonts(&ui.appearance);
@@ -147,6 +149,8 @@ impl DesktopHost {
             page: page.clone(),
             status: status.clone(),
             approval,
+            elicitation,
+            chats,
             workspace: workspace.flatten().map(Arc::new),
         });
         state.rendered_generation = generation;

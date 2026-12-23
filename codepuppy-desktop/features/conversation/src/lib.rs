@@ -9,10 +9,18 @@
 //! focus (#1478): the timeline, tabs and composer stay usable.
 #![forbid(unsafe_code)]
 
+mod elicitation;
+
 use codepuppy_contracts::entities::{InboxItemId, PreviewResourceRef, RiskClassification, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
+
+pub use elicitation::{
+    ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
+    ElicitationFieldView, ElicitationStatus, ElicitationView, elicitation_field, elicitation_input,
+    elicitation_options,
+};
 
 /// Rows of the timeline mounted at once.
 pub const VIEWPORT_ROWS: usize = 24;
@@ -53,6 +61,18 @@ pub const TIER_BADGE: &str = "conversation/tier-current";
 pub const TIERS: &str = "conversation/tiers";
 /// Says that this system has no sandbox, whatever the tier.
 pub const NO_OS_SANDBOX: &str = "conversation/no-os-sandbox";
+
+const CHATS_BAR: &str = "conversation/sessions-bar";
+/// The button that starts a new chat.
+pub const NEW_CHAT: &str = "conversation/new";
+const NEW_CHAT_COMMAND: &str = "conversation.new";
+/// The button that opens and closes the list of past chats.
+pub const CHATS_BUTTON: &str = "conversation/sessions-toggle";
+const CHATS_COMMAND: &str = "conversation.sessions.toggle";
+/// The search field of the open list; the shell routes typed text to it while focused.
+pub const CHAT_SEARCH: &str = "conversation/sessions-search";
+/// The past chats of the folder, each with a button that goes back to it.
+pub const CHATS: &str = "conversation/sessions";
 
 /// Submission state as projected by the session domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +253,13 @@ pub struct InlineApprovalView {
     pub allow_always: bool,
 }
 
+/// A past chat to go back to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatView {
+    pub session: SessionId,
+    pub title: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub session: Option<SessionId>,
@@ -255,6 +282,12 @@ pub struct ViewProps {
     pub choosing_tier: bool,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
+    /// The past chats the search left, the one used last first; `None` while their list is closed.
+    pub chats: Option<Vec<ChatView>>,
+    /// What was typed into the search field of the list.
+    pub chat_query: String,
+    /// The question that waits for the user, or waited too long.
+    pub elicitation: Option<ElicitationView>,
 }
 
 impl ViewProps {
@@ -276,6 +309,9 @@ impl ViewProps {
             tier: Some(PermissionTier::default()),
             choosing_tier: false,
             os_sandbox: true,
+            chats: None,
+            chat_query: String::new(),
+            elicitation: None,
         }
     }
 
@@ -402,6 +438,21 @@ pub enum FeatureAction {
     SelectTier(PermissionTier),
     /// Open or fold the tool card at this index of [`ViewProps::timeline`].
     ToggleToolCard(usize),
+    /// Go to a chat nothing was said in yet.
+    NewChat,
+    /// Open the list of past chats, or close it again.
+    ToggleChats,
+    /// Go back to a past chat.
+    OpenChat(SessionId),
+    /// Press the option of a field of the question, each by its index.
+    PickElicitation {
+        field: usize,
+        option: usize,
+    },
+    /// Send what was filled in as the answer of the question.
+    SubmitElicitation,
+    /// Take the question back unanswered.
+    CancelElicitation,
 }
 
 /// The keys one mounted timeline row uses.
@@ -464,6 +515,8 @@ const QUEUE_BUTTONS: [ActionListButton; 2] = [STEER_BUTTON, CANCEL_BUTTON];
 
 const REMOVE_BUTTON: ActionListButton =
     ActionListButton { part: "remove", message: Message::ConversationRemoveAttachment.key() };
+
+const OPEN_CHAT_BUTTON: ActionListButton = ActionListButton { part: "open", message: Message::WorkspaceDiffOpen.key() };
 
 /// The button of a tool card that folds, by whether it is open now.
 const fn fold_button(open: bool) -> ActionListButton {
@@ -732,8 +785,43 @@ fn tier_nodes(props: &ViewProps) -> Vec<Node> {
     nodes
 }
 
+/// The way to a new chat and, while it is open, the list of the past ones with its search.
+fn chats_nodes(props: &ViewProps) -> Vec<Node> {
+    let new = Node::Button {
+        key: NEW_CHAT,
+        message: Message::ConversationNew.key(),
+        command: NEW_CHAT_COMMAND,
+        enabled: props.session.is_some(),
+    };
+    let past = Node::Button {
+        key: CHATS_BUTTON,
+        message: Message::ConversationSessionsLabel.key(),
+        command: CHATS_COMMAND,
+        enabled: true,
+    };
+    let mut nodes = vec![Node::Row { key: CHATS_BAR, children: vec![new, past] }];
+    if let Some(chats) = &props.chats {
+        nodes.push(Node::TextInput {
+            key: CHAT_SEARCH,
+            label_message: Message::ConversationSessionsSearch.key(),
+            value: props.chat_query.clone(),
+            placeholder_message: Message::ConversationSessionsSearch.key(),
+            editable: true,
+        });
+        nodes.push(Node::ActionList {
+            key: CHATS,
+            label_message: Message::ConversationSessionsLabel.key(),
+            buttons: vec![OPEN_CHAT_BUTTON],
+            entries: chats.iter().map(|chat| chat.title.clone()).collect(),
+            enabled: true,
+        });
+    }
+    nodes
+}
+
 pub fn view(props: &ViewProps) -> Node {
-    let mut children = vec![timeline_node(props)];
+    let mut children = chats_nodes(props);
+    children.push(timeline_node(props));
     children.extend(history_node(props));
     match props.execution {
         ExecutionView::Running => {
@@ -765,6 +853,7 @@ pub fn view(props: &ViewProps) -> Node {
             deny_cmd: Command::ApprovalDeny.id_str(),
         });
     }
+    children.extend(props.elicitation.as_ref().map(elicitation::node));
     match props.submission {
         SubmissionState::Reconciling => children
             .push(Node::Notice { key: "conversation/reconciling", message: Message::ConversationReconciling.key() }),
@@ -790,9 +879,14 @@ pub fn view(props: &ViewProps) -> Node {
 /// The page action a press asks for, judged against the props it was drawn from. A press the
 /// page would not offer now (a disabled control, a gone row) asks for nothing.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
+    if let Some(action) = props.elicitation.as_ref().and_then(|asked| elicitation::intent_action(asked, intent)) {
+        return Some(action);
+    }
     match intent {
         UiIntent::Command(ATTACH_COMMAND) => props.can_attach().then_some(FeatureAction::Attach),
         UiIntent::Command(TIER_COMMAND) => Some(FeatureAction::ToggleTiers),
+        UiIntent::Command(NEW_CHAT_COMMAND) => props.session.as_ref().map(|_| FeatureAction::NewChat),
+        UiIntent::Command(CHATS_COMMAND) => Some(FeatureAction::ToggleChats),
         UiIntent::Command(_) => match intent.command()? {
             Command::ConversationSend => props.can_send().then_some(FeatureAction::Send),
             Command::ConversationSendQueue => {
@@ -833,6 +927,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: TIERS, index } => {
             let tier = PermissionTier::ALL.get(index).copied();
             tier.filter(|_| props.choosing_tier).map(FeatureAction::SelectTier)
+        }
+        UiIntent::Choose { listbox: CHATS, index } => {
+            props.chats.as_ref()?.get(index).map(|chat| FeatureAction::OpenChat(chat.session.clone()))
         }
         // History controls move the window, which is not a page action (see `scroll_intent`).
         UiIntent::Choose { listbox, .. } if listbox == HISTORY => None,

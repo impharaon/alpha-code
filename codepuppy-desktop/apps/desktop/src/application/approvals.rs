@@ -590,6 +590,7 @@ mod tests {
     use codepuppy_ui::host::{Mods, Runtime};
 
     use super::*;
+    use crate::application::input::tests::run_tool;
     use crate::composition::local::persist_rules_in;
     use crate::shell::WindowShell;
     use crate::windows::ChatSlot;
@@ -680,9 +681,10 @@ mod tests {
     fn repository(name: &str) -> CanonicalDirectory {
         let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
         let folder = std::env::temp_dir().join(format!("cp-saved-rules-{started}-{name}"));
-        std::fs::create_dir_all(folder.join(".hg")).unwrap();
-        std::fs::write(folder.join(".hg/opencode"), format!("project-{name}")).unwrap();
-        CanonicalDirectory::new(std::fs::canonicalize(folder).unwrap().to_str().unwrap()).unwrap()
+        let make = r#"mkdir -p "$1/.hg" && printf %s "$2" > "$1/.hg/opencode" && cd "$1" && pwd -P"#;
+        let (path, id) = (folder.to_str().unwrap(), format!("project-{name}"));
+        let made = run_tool("/bin/sh", &["-c", make, "sh", path, &id], &std::env::temp_dir());
+        CanonicalDirectory::new(made.trim_end()).unwrap()
     }
 
     fn grant(action: &str, resource: &str) -> CapabilityRule {

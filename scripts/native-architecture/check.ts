@@ -12,6 +12,7 @@ import { checkG11Native, readDecisionRegistry, readG11Files } from "./g11"
 import { checkG5, checkManifests, checkPolicy, checkRepoManifestLocations, readWorkspaceSources } from "./rules"
 import { directory, verifySnapshot } from "./snapshot"
 import { readInventory, verifyUpstreamInventory } from "./upstream-inventory"
+import { T24_MUTATIONS, missedMutations, verifyT24Parity } from "./verify-t24-parity"
 import { checkWire, readWireInputs } from "./wire"
 
 const root = resolve(import.meta.dir, "../..")
@@ -61,6 +62,10 @@ const g8 = files.size ? checkG8(files, rules) : undefined
 const g9 = files.size ? checkG9(readG9Options(root)) : undefined
 const g10 = files.size ? checkG10(files, readG10Inputs(root)) : undefined
 const g11 = checkG11Native(readG11Files(root), readDecisionRegistry(root))
+const t24 = verifyT24Parity()
+assert(t24.ok, "T24/EP-14 parity failed:\n" + t24.errors.join("\n"))
+const missed = missedMutations()
+assert.equal(missed.length, 0, "T24 negative mutations missed: " + missed.join(", "))
 console.log("G1–G4 policy", commit, files.size
   ? "checked declarations in " + files.size + " Rust inputs across all " + rules.layers.size + " crates"
   : "no native sources or manifests yet. Native acceptance is unverified.")
@@ -88,3 +93,7 @@ if (g10) {
     Object.entries(g10.platforms).map(([name, status]) => name + " " + status).join(", "))
 }
 console.log("G11 native decision citations in force:", g11.cited, "in", g11.files, "files")
+const { surfaces, entrypoints, upstreamGroups, activeAuthorities, candidate } = t24.summary
+console.log("T24 parity:", surfaces, "surfaces,", entrypoints, "entry points,", upstreamGroups, "upstream groups and", activeAuthorities,
+  "authorities,", T24_MUTATIONS.length, "deletions caught. ⑥ and ⑦ are of candidate", candidate.sourceCommit.slice(0, 10) + ",",
+  candidate.current === null ? "whose commit this clone does not have" : candidate.current ? "built from these sources" : "built from other sources than these")

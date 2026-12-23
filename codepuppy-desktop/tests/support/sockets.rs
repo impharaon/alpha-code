@@ -135,12 +135,33 @@ pub struct Accepted {
     port: u16,
     kept: Duration,
     looked: Instant,
+    earlier: BTreeSet<[u16; 2]>,
     clients: BTreeSet<u16>,
 }
 
-/// The client ports of the connections to `port` in `listed`, which is what `netstat -an -p tcp` said.
-/// Both ends are on this computer, and either of them may be the one that is listed.
-pub fn clients_in(succeeded: bool, listed: &str, port: u16) -> Result<BTreeSet<u16>, String> {
+/// What was listed before a server was there. None of it is a connection to that server, although the system
+/// may have given the server a port that the client of one of them had.
+#[derive(Debug)]
+pub struct Earlier {
+    pub at: Instant,
+    connections: BTreeSet<[u16; 2]>,
+}
+
+impl Earlier {
+    pub fn look() -> Result<Self, String> {
+        Ok(Self { at: Instant::now(), connections: listed_now()? })
+    }
+}
+
+fn listed_now() -> Result<BTreeSet<[u16; 2]>, String> {
+    let listed = Command::new("/usr/sbin/netstat").args(["-an", "-p", "tcp"]).output();
+    let listed = listed.map_err(|error| format!("netstat did not start: {error}"))?;
+    port_pairs_in(listed.status.success(), &String::from_utf8_lossy(&listed.stdout))
+}
+
+/// The ports of both ends of each connection in `listed`, which is what `netstat -an -p tcp` said, the lower
+/// one first. Both ends are on this computer, and either of them may be the one that is listed.
+pub fn port_pairs_in(succeeded: bool, listed: &str) -> Result<BTreeSet<[u16; 2]>, String> {
     let mut lines = listed.lines().skip_while(|line| !line.starts_with("Proto "));
     if !succeeded || lines.next().is_none() {
         return Err(String::from("netstat listed nothing"));
@@ -155,8 +176,7 @@ pub fn clients_in(succeeded: bool, listed: &str, port: u16) -> Result<BTreeSet<u
         match (local(own), local(peer), state) {
             // Asked for and not accepted yet, or by nobody.
             (_, _, "SYN_SENT" | "LISTEN") => {}
-            (Some(own), Some(peer), _) if own == port => drop(found.insert(peer)),
-            (Some(own), Some(peer), _) if peer == port => drop(found.insert(own)),
+            (Some(own), Some(peer), _) => drop(found.insert([own.min(peer), own.max(peer)])),
             _ => {}
         }
     }
@@ -164,25 +184,28 @@ pub fn clients_in(succeeded: bool, listed: &str, port: u16) -> Result<BTreeSet<u
 }
 
 impl Accepted {
-    /// Begins to follow `port`, whose server was not there before `since`.
-    pub fn by(port: u16, since: Instant) -> Self {
+    /// Begins to follow `port`, whose server was not there yet at the `earlier` look.
+    pub fn by(port: u16, earlier: Earlier) -> Self {
         let lifetime = Command::new("/usr/sbin/sysctl").args(["-n", "net.inet.tcp.msl"]).output().unwrap();
         let millis = String::from_utf8_lossy(&lifetime.stdout).trim().parse::<u64>().unwrap();
-        Self { port, kept: Duration::from_millis(2 * millis), looked: since, clients: BTreeSet::new() }
+        let Earlier { at, connections } = earlier;
+        let kept = Duration::from_millis(2 * millis);
+        Self { port, kept, looked: at, earlier: connections, clients: BTreeSet::new() }
     }
 
     /// Adds what is there now and what ended since the last look.
     pub fn look(&mut self) -> Result<u64, String> {
         let begun = Instant::now();
-        let listed = Command::new("/usr/sbin/netstat").args(["-an", "-p", "tcp"]).output();
-        let listed = listed.map_err(|error| format!("netstat did not start: {error}"))?;
-        let clients = clients_in(listed.status.success(), &String::from_utf8_lossy(&listed.stdout), self.port)?;
+        let listed = listed_now()?;
         let since = self.looked.elapsed();
         if since >= self.kept {
             return Err(format!("nobody looked for {since:?}, and a connection is listed for {:?}", self.kept));
         }
         self.looked = begun;
-        self.clients.extend(clients);
+        self.clients.extend(listed.difference(&self.earlier).filter_map(|ends| match ends {
+            [client, port] | [port, client] if *port == self.port => Some(*client),
+            _ => None,
+        }));
         Ok(u64::try_from(self.clients.len()).unwrap())
     }
 }

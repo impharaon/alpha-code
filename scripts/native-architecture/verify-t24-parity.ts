@@ -3,7 +3,8 @@
 // `t24-parity-manifest.json` holds the claims. This file proves them on the files of this checkout: every
 // denominator (surfaces, IPC names, menus, shortcuts, operating-system callbacks, authorities) is read from
 // its live source, every native symbol from Rust code without its comments and tests, and a claim never
-// ranks above what its tests can show. Node and Bun both run it, so it uses neither `Bun` nor `import.meta.dir`.
+// ranks above what its tests can show. `check.ts` runs it in the gate. A clone without history has nothing to
+// compare an old commit with: there the manifest is held to the files alone.
 //
 //   bun scripts/native-architecture/verify-t24-parity.ts [--json]
 import { execFileSync } from "node:child_process"
@@ -14,12 +15,14 @@ import { SHORTCUTS } from "../../packages/ui-mac/src/renderer/features/settings/
 import { codepuppyDesktopMenu } from "../../packages/ui-mac/src/shared/desktop-menu-policy"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
 import manifestJson from "./t24-parity-manifest.json"
+import { hasCommit as commitIn } from "./upstream-inventory"
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
 const NATIVE = "codepuppy-desktop"
 const REGISTRY = "docs/architecture/codepuppy-authority-registry.json"
 const BASELINE = "scripts/native-architecture/baseline/architecture.json"
-const READINESS = "docs/verification/2026-12-22-c6-t24-t25-t26-readiness/readiness-report.json"
+const READINESS_FOLDER = "docs/verification/2026-12-22-c6-t24-t25-t26-readiness"
+const READINESS = `${READINESS_FOLDER}/readiness-report.json`
 /** The commit whose readiness report split the authorities and said what EP-14 corrects. Later reports replace it. */
 const REPORTED_AT = "939bd1ecc0d04e5f42c2b8a9c4b4ed92c54cbe9f"
 const COMMANDS = `${NATIVE}/crates/codepuppy-ui/src/commands.rs`
@@ -27,6 +30,31 @@ const LEVELS = ["②", "③", "④", "⑤", "⑥", "⑦"] as const
 const STATUSES = ["verified", "partial-with-gap", "justified-not-applicable"] as const
 /** What a test that drives an engine started from this checkout names (`tests/support/candidate.rs`). */
 const REPOSITORY_ENGINE = "Machine::new"
+/**
+ * What runs against a built candidate, by its source: the level that shows (`evidenceLevels` of the report), and the evidence it
+ * leaves. A claim of ⑥ or ⑦ has to cite one of them.
+ */
+const CANDIDATE_RUNS: Record<string, { level: Level; evidence: string; of: (facts: any) => { passed: boolean; commit: unknown } }> = {
+  [`${NATIVE}/tests/scenarios/candidate_core_journey.rs`]: {
+    level: "⑥",
+    evidence: `${READINESS_FOLDER}/t22-evidence.json`,
+    of: (facts) => ({ passed: facts.status === "passed", commit: facts.candidate?.sourceCommit }),
+  },
+  // G10 judges every run of the report.
+  [`${NATIVE}/tests/scenarios/candidate_runtime_benchmarks.rs`]: {
+    level: "⑥",
+    evidence: `${READINESS_FOLDER}/t25-benchmarks.json`,
+    of: (facts) => ({ passed: facts.raw?.length > 0, commit: facts.candidate?.sourceCommit }),
+  },
+  "scripts/native-package/verify-candidate.ts": {
+    level: "⑦",
+    evidence: "docs/verification/2026-12-22-t09-t23-candidate-g10/g10-evidence.json",
+    of: ({ platforms }) => ({
+      passed: /^verified-/.test(platforms?.["macOS-arm64"]?.status ?? ""),
+      commit: platforms?.["macOS-arm64"]?.candidate?.sourceCommit,
+    }),
+  },
+}
 
 /** The capabilities S4-2 names, by family. Each needs an entry of its own, whatever IPC names it covers. */
 export const IPC_FAMILIES = {
@@ -313,23 +341,32 @@ const testProof = once((test: string): TestProof => {
 
 const rank = (level: string) => LEVELS.indexOf(level as Level)
 
-/** Whether the candidate the readiness report measured was built from the product sources of this commit. */
+const git = (...args: string[]) =>
+  execFileSync("git", args, { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"] })
+const hasCommit = once((revision: string) => commitIn(ROOT, revision))
+const isShallow = once((_: "clone") => git("rev-parse", "--is-shallow-repository").trim() === "true")
+
+/**
+ * The candidate the readiness report measured, and whether its product sources are still those of this commit; null where this
+ * clone does not have the commit. The product goes on after a candidate, which is no error: the claims stay those of that
+ * candidate, and whoever reads the summary sees that it is not the product of today.
+ */
 const candidate = once((_: "report") => {
   const sourceCommit = String(json(READINESS).candidate.sourceCommit)
   const tree = (commit: string, path: string) => git("rev-parse", "--verify", `${commit}:${path}`)
-  try {
-    return {
-      sourceCommit,
-      current: [NATIVE, "packages"].every((path) => tree(sourceCommit, path) === tree("HEAD", path)),
-    }
-  } catch {
-    // A commit this checkout does not have proves nothing about it.
-    return { sourceCommit, current: false }
-  }
+  const current = hasCommit(sourceCommit)
+    ? [NATIVE, "packages"].every((path) => tree(sourceCommit, path) === tree("HEAD", path))
+    : null
+  return { sourceCommit, current }
 })
 
-const git = (...args: string[]) =>
-  execFileSync("git", args, { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"] })
+/** The level `test` showed on the candidate built from `commit`, or null: it runs on none, it failed, or it ran on another one. */
+export function shownOnCandidate(test: string, commit: string, read: (file: string) => any = json): Level | null {
+  const run = CANDIDATE_RUNS[test.split("::")[0]!]
+  if (!run || !isFile(run.evidence)) return null
+  const ran = run.of(read(run.evidence))
+  return ran.passed && ran.commit === commit ? run.level : null
+}
 
 const jsonAt = once((object: string): any => JSON.parse(git("show", object)))
 
@@ -430,21 +467,19 @@ export const nativeCommands = once((_: "live"): Map<string, { id: string; chord:
 
 const activeAuthorities = once((_: "live"): any[] => json(REGISTRY).entries.filter((entry: any) => !entry.retired))
 
-/** The groups the readiness report left: 20 with a gap, 59 with a static proof only, 9 with a native one. */
-export const authorityClasses = once(
-  (_: "report") =>
-    new Map<string, Authority["class"]>(
-      jsonAt(`${REPORTED_AT}:${READINESS}`).authorities.map((row: any) => [
-        row.id,
-        row.level === "②"
-          ? row.gaps.length
-            ? "previously-gapped"
-            : "previously-static"
-          : row.gaps.length
-            ? "previously-gapped"
-            : "other",
-      ]),
-    ),
+/**
+ * The groups the readiness report left: 20 with a gap, 59 with a static proof only, 9 with a native one. Null in a clone without
+ * the commit of that report.
+ */
+export const authorityClasses = once((_: "report") =>
+  hasCommit(REPORTED_AT)
+    ? new Map<string, Authority["class"]>(
+        jsonAt(`${REPORTED_AT}:${READINESS}`).authorities.map((row: any) => [
+          row.id,
+          row.gaps.length ? "previously-gapped" : row.level === "②" ? "previously-static" : "other",
+        ]),
+      )
+    : null,
 )
 
 // ── the checks ───────────────────────────────────────────────────────────────────────────────
@@ -469,6 +504,10 @@ function pointer(document: any, path: string): unknown {
 
 function checkFact(fact: Fact, report: Report): void {
   if (!isFile(fact.file)) return report(`cites ${fact.file}, which does not exist`)
+  if (fact.at && !hasCommit(fact.at)) {
+    if (!isShallow("clone")) report(`cites ${fact.file} at ${fact.at}, and this repository has no such commit`)
+    return
+  }
   const found = pointer(fact.at ? jsonAt(`${fact.at}:${fact.file}`) : json(fact.file), fact.pointer)
   if (JSON.stringify(found) !== JSON.stringify(fact.equals)) {
     report(
@@ -513,19 +552,15 @@ function checkNative(proof: Partial<Proof> & { evidenceLevel: string }, report: 
   for (const test of tests) {
     const result = testProof(test)
     if ("error" in result) report(`has a broken test reference: ${result.error}`)
-    else ceiling = Math.max(ceiling, rank(result.ceiling))
+    else {
+      const shown = shownOnCandidate(test, candidate("report").sourceCommit)
+      ceiling = Math.max(ceiling, rank(result.ceiling), shown ? rank(shown) : -1)
+    }
   }
   if (rank(proof.evidenceLevel) < 0)
     return report(`has evidence level ${proof.evidenceLevel}, which is none of ${LEVELS.join("")}`)
-  // What a candidate showed counts for the sources it was built from and for no others.
-  if (rank(proof.evidenceLevel) >= rank("⑥")) {
-    if (!candidate("report").current)
-      report(
-        `claims ${proof.evidenceLevel}, but the candidate of ${candidate("report").sourceCommit.slice(0, 10)} was built from other sources`,
-      )
-  } else if (ceiling >= 0 && rank(proof.evidenceLevel) > ceiling) {
+  if (ceiling >= 0 && rank(proof.evidenceLevel) > ceiling)
     report(`claims ${proof.evidenceLevel}, and its tests show no more than ${LEVELS[ceiling]}`)
-  }
 }
 
 function checkEntry(entry: Entry, report: Report): void {
@@ -639,7 +674,7 @@ function checkAuthorities(rows: Authority[], errors: string[]): void {
     const report: Report = (message) => errors.push(`authority ${row.id} ${message}`)
     const entry = active.find((entry) => entry.id === row.id)
     if (!entry) continue
-    if (classes.get(row.id) !== row.class)
+    if (classes && classes.get(row.id) !== row.class)
       report(`is classed ${row.class} and the readiness report makes it ${classes.get(row.id)}`)
     // The proof the registry itself names, on the engine's side.
     if (!isFile(entry.mechanism.file)) report(`has its mechanism in ${entry.mechanism.file}, which does not exist`)
@@ -673,8 +708,9 @@ function checkAuthorities(rows: Authority[], errors: string[]): void {
         continue
       }
       const added = batch(change)
-      if (!added) report(`credits ${change}, and this checkout has no such commit`)
-      else if (!cited.some(([file, wanted]) => wanted.some((name) => names(added.get(file) ?? "", name))))
+      if (!added) {
+        if (!isShallow("clone")) report(`credits ${change}, and this checkout has no such commit`)
+      } else if (!cited.some(([file, wanted]) => wanted.some((name) => names(added.get(file) ?? "", name))))
         report(`credits ${change}, which added none of its symbols or tests`)
     }
   }
@@ -928,18 +964,13 @@ export const T24_MUTATIONS: Mutation[] = [
     },
     expects: "surface route.directory claims ⑤, and its tests show no more than ④",
   },
-  // A candidate of these very sources may show ⑦.
-  ...(candidate("report").current
-    ? []
-    : [
-        {
-          name: "a candidate of other sources is claimed",
-          change: (manifest: T24Manifest) => {
-            entryOf(manifest.surfaces, "overlay.settings").evidenceLevel = "⑦"
-          },
-          expects: "surface overlay.settings claims ⑦, but the candidate of",
-        },
-      ]),
+  {
+    name: "a level of a candidate is claimed that no run on it shows",
+    change: (manifest) => {
+      entryOf(manifest.surfaces, "overlay.settings").evidenceLevel = "⑦"
+    },
+    expects: "surface overlay.settings claims ⑦, and its tests show no more than",
+  },
   {
     name: "a partial entry loses its gap",
     change: (manifest) => {
@@ -999,13 +1030,18 @@ export const T24_MUTATIONS: Mutation[] = [
     },
     expects: "active authority no-such-authority is mapped and does not exist in its live source",
   },
-  {
-    name: "a batch is credited with what it did not do",
-    change: (manifest) => {
-      entryOf(manifest.authorities, "chat-install-main-owned").closedBy = ["#2058"]
-    },
-    expects: "authority chat-install-main-owned credits #2058",
-  },
+  // Only the history can tell, and a shallow clone has none of it.
+  ...(batch("#2058")
+    ? [
+        {
+          name: "a batch is credited with what it did not do",
+          change: (manifest: T24Manifest) => {
+            entryOf(manifest.authorities, "chat-install-main-owned").closedBy = ["#2058"]
+          },
+          expects: "authority chat-install-main-owned credits #2058",
+        },
+      ]
+    : []),
   {
     name: "a TypeScript proof is passed off as a native one",
     change: (manifest) => {

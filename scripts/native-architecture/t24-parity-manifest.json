@@ -2909,7 +2909,7 @@
       "requiredSymbols": ["opencode.db", "read_messages"],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_chat_opened_again_reads_its_history_once_and_starts_the_engine_that_holds_it",
-        "codepuppy-desktop/crates/codepuppy-storage/src/engine_paths.rs::purposes_never_share_a_database",
+        "codepuppy-desktop/crates/codepuppy-storage/src/engine_paths.rs::isolated_mode_keeps_engine_storage_and_database_inside_the_data_root",
         "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::the_chats_of_earlier_runs_are_listed_and_go_on_in_the_tier_they_were_left_in"
       ],
       "evidenceLevel": "④",
@@ -2957,14 +2957,14 @@
         "state/engine/engine-global",
         "CapabilityEditService",
         "CapabilityRulesDocument",
-        "EnginePurpose",
+        "EngineConfigFiles",
         "plan_instructions",
         "project_user_engine_config"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_ask_and_deny_rules_of_the_user_hold_in_the_automatic_tier",
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_first_start_finds_its_instructions_and_a_valid_configuration_already_written",
-        "codepuppy-desktop/crates/codepuppy-engine/src/projection/tests.rs::file_store_projects_both_purposes_without_touching_the_user_config"
+        "codepuppy-desktop/crates/codepuppy-engine/src/projection/tests.rs::file_store_projects_without_touching_the_user_config"
       ],
       "evidenceLevel": "⑤",
       "status": "verified"
@@ -4022,7 +4022,7 @@
       "verificationTests": [
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_running_engine_learns_what_its_fence_makes_of_the_real_path",
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_call_leaves_the_fence_only_in_a_watched_chat_the_user_took_out_of_it",
-        "codepuppy-desktop/tests/integration/wave1_engine_security.rs::no_automation_and_no_engine_without_its_host_leaves_the_fence",
+        "codepuppy-desktop/tests/integration/wave1_engine_security.rs::no_engine_without_its_host_leaves_the_fence",
         "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire/tests/execution.rs::a_new_fence_arrives_whole_and_is_confirmed_or_refused_by_its_revision",
         "codepuppy-desktop/crates/codepuppy-platform/src/fence.rs::the_kernel_enforces_the_allow_block_carve_outs_data_root_and_credentials"
       ]

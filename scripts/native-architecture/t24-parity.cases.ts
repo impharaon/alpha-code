@@ -1,7 +1,7 @@
 // S4-2 T24 + EP-14: the parity manifest holds on this checkout, and the verifier fails and names what is missing
 // when one thing is taken from it (AC-17, AC-18). The mutations are the verifier's own, so the command and this
 // suite prove the same ones.
-import { describe, expect, test } from "vitest"
+import { describe, expect, test } from "bun:test"
 import {
   IPC_FAMILIES,
   SYSTEM_CALLBACKS,
@@ -14,9 +14,10 @@ import {
   legacyEvents,
   missedMutations,
   nativeCommands,
+  shownOnCandidate,
   verifyT24Parity,
-} from "../scripts/native-architecture/verify-t24-parity"
-import { FRONTEND_SURFACE_MANIFEST } from "../packages/ui-mac/src/shared/frontend-surface-manifest"
+} from "./verify-t24-parity"
+import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
 
 const names = T24_MUTATIONS.map((mutation) => mutation.name)
 
@@ -54,7 +55,9 @@ describe("the manifest on this checkout", () => {
       expect.arrayContaining(["app:open-url", "app:second-instance", "power:resume", "app:before-quit"]),
     )
     expect(nativeCommands("live").get("SurfaceConversation")).toEqual({ id: "mode.chat", chord: "mod+1" })
-    expect([...authorityClasses("report").values()].filter((name) => name === "previously-gapped")).toHaveLength(20)
+    // A shallow clone does not have the commit of that report.
+    const classes = authorityClasses("report")
+    if (classes) expect([...classes.values()].filter((name) => name === "previously-gapped")).toHaveLength(20)
   })
 
   test("states the boundaries the plan names", () => {
@@ -64,10 +67,10 @@ describe("the manifest on this checkout", () => {
     expect(gap(T24_MANIFEST.ipc, "ipc.web-surface")).toMatch(/HtmlPreviewSandbox.*McpAppSandbox.*forbid\(unsafe_code\)/)
     expect(gap(T24_MANIFEST.ipc, "ipc.runner")).toContain("launchd")
     expect(gap(T24_MANIFEST.ipc, "ipc.extensions")).toContain("unserved_shell")
-    expect(T24_MANIFEST.surfaces.find((entry) => entry.id === "overlay.onboarding")).toMatchObject({
-      status: "justified-not-applicable",
-      justification: expect.stringContaining("U-15"),
-    })
+    // Compared by value: `toMatchObject` of Bun writes a matcher into the object it is given, which is everybody's manifest.
+    const onboarding = T24_MANIFEST.surfaces.find((entry) => entry.id === "overlay.onboarding")
+    expect(onboarding?.status).toBe("justified-not-applicable")
+    expect(onboarding?.justification).toContain("U-15")
   })
 })
 
@@ -86,6 +89,22 @@ describe("the negative checks", () => {
     const { ok, errors } = verifyT24Parity(manifest)
     expect(ok).toBe(false)
     expect(errors.filter((error) => error.includes(mutation.expects))).not.toEqual([])
+  })
+
+  test("a run counts for the candidate it passed on and for no other", () => {
+    const journey = "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::any"
+    const program = "scripts/native-package/verify-candidate.ts::any"
+    const ran = (status: string) => () => ({
+      status,
+      candidate: { sourceCommit: "a" },
+      platforms: { "macOS-arm64": { status, candidate: { sourceCommit: "a" } } },
+    })
+    expect(shownOnCandidate(journey, "a", ran("passed"))).toBe("⑥")
+    expect(shownOnCandidate(journey, "a", ran("failed"))).toBeNull()
+    expect(shownOnCandidate(journey, "b", ran("passed"))).toBeNull()
+    expect(shownOnCandidate(program, "a", ran("verified-detached-candidate"))).toBe("⑦")
+    expect(shownOnCandidate(program, "a", ran("unverified"))).toBeNull()
+    expect(shownOnCandidate("codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::any", "a", ran("passed"))).toBeNull()
   })
 
   test("a mutation the verifier lets through is reported", () => {

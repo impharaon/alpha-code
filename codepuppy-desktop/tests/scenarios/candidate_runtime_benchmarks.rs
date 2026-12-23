@@ -239,6 +239,15 @@ fn in_the_folder(machine: &Machine, rt: &mut Runtime<WindowShell>) {
     go(rt, Surface::Conversation);
 }
 
+/// Picks the platform's model, and waits until a prompt can run on it. The list has the model as soon as the
+/// platform's catalog does; until an engine registered it, a prompt stays in the composer.
+fn choose_the_model(rt: &mut Runtime<WindowShell>) {
+    choose(rt, "models/picker-option-platform", FLASH);
+    until_within(rt, ENGINE_PATIENCE, "a model a prompt can run on", |rt| {
+        host_of(rt).models_snapshot().send_block.is_none()
+    });
+}
+
 /// How many programs of installed connectors run now.
 fn connector_programs() -> usize {
     tree().iter().filter(|process| process.command.contains("server.mjs")).count()
@@ -286,7 +295,7 @@ fn fill_data_root(order: &Order) {
     until_within(&mut rt, ENGINE_PATIENCE, "the platform's models", |rt| {
         offers(rt, "models/picker-option-platform", FLASH).is_some()
     });
-    choose(&mut rt, "models/picker-option-platform", FLASH);
+    choose_the_model(&mut rt);
     in_the_folder(&machine, &mut rt);
     machine.gateway.says_next("noted");
     Sent::press(&mut rt, MESSAGE);
@@ -481,6 +490,7 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     // the next one started to say which models there are now.
     assert_eq!(host.resource_states(ResourceKind::Engine), [], "nothing so far needed an engine");
     go(&mut rt, Surface::Models);
+    let earlier = Earlier::look().unwrap();
     let picker = Instant::now();
     press_only(&mut rt, "models/picker");
     until_within(&mut rt, ENGINE_PATIENCE, "the platform's models", |rt| {
@@ -493,9 +503,9 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let process = activator.process(EnginePurpose::Interactive).unwrap();
     assert!(tree().iter().any(|one| one.pid == process.pid()), "the engine is a child of the application");
     let port = port_of(&process);
-    let mut engine_accepted = Accepted::by(port, picker);
+    let mut engine_accepted = Accepted::by(port, earlier);
     engine_accepted.look().unwrap();
-    choose(&mut rt, "models/picker-option-platform", FLASH);
+    choose_the_model(&mut rt);
     in_the_folder(&machine, &mut rt);
 
     // The first message of this start. The model answers at once.
@@ -720,19 +730,19 @@ fn a_failed_look_at_the_sockets_is_an_error_and_not_zero() {
     let head = "Active Internet connections (including servers)\nProto Recv-Q Send-Q  Local Address  Foreign Address  (state)\n";
     let listed =
         format!("{head}tcp4 0 0 127.0.0.1.50000 127.0.0.1.50001 TIME_WAIT\ntcp4 0 0 127.0.0.1.50000 *.* LISTEN\n");
-    assert_eq!(clients_in(true, &listed, 50000), Ok(BTreeSet::from([50001])));
+    assert_eq!(port_pairs_in(true, &listed), Ok(BTreeSet::from([[50000, 50001]])));
     for (succeeded, listed) in [(false, &listed[..]), (true, ""), (true, "tcp4\n"), (true, &format!("{head}tcp4\n"))] {
-        clients_in(succeeded, listed, 50000).unwrap_err();
+        port_pairs_in(succeeded, listed).unwrap_err();
     }
 }
 
 #[test]
 fn a_connection_that_came_and_went_between_two_looks_is_counted() {
-    let began = Instant::now();
+    let earlier = Earlier::look().unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = server.local_addr().unwrap();
     let connect = || (TcpStream::connect(address).unwrap(), server.accept().unwrap());
-    let mut accepted = Accepted::by(address.port(), began);
+    let mut accepted = Accepted::by(address.port(), earlier);
     assert_eq!(accepted.look(), Ok(0));
     let _stream = connect();
     let request = connect();
@@ -748,7 +758,27 @@ fn a_connection_that_came_and_went_between_two_looks_is_counted() {
     assert_eq!(seen(accepted.look().unwrap()).unexplained(), Ok(1));
     // Fewer than were opened: the looks missed some, so nothing is known.
     seen(1).unexplained().unwrap_err();
-    Accepted::by(address.port(), began.checked_sub(Duration::from_secs(600)).unwrap()).look().unwrap_err();
+    let mut long_ago = Earlier::look().unwrap();
+    long_ago.at = long_ago.at.checked_sub(Duration::from_secs(600)).unwrap();
+    Accepted::by(address.port(), long_ago).look().unwrap_err();
+}
+
+/// The system goes on listing a connection that ended, and gives the port of its client to the next server.
+#[test]
+fn an_old_connection_whose_client_had_the_port_of_the_server_is_not_one_to_it() {
+    let earlier = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(earlier.local_addr().unwrap()).unwrap();
+    let address = client.local_addr().unwrap();
+    // The server ends it first, so its end is the one that stays listed, and the port of the client is free.
+    drop(earlier.accept().unwrap());
+    drop(client);
+
+    let before = Earlier::look().unwrap();
+    let server = TcpListener::bind(address).unwrap();
+    let mut accepted = Accepted::by(address.port(), before);
+    assert_eq!(accepted.look(), Ok(0));
+    let _stream = (TcpStream::connect(address).unwrap(), server.accept().unwrap());
+    assert_eq!(accepted.look(), Ok(1));
 }
 
 #[test]

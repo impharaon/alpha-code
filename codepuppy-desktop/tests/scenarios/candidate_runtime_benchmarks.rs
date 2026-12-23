@@ -256,8 +256,12 @@ fn fill_data_root(order: &Order) {
         host.install_package(&skill_package(&layout, &format!("plugin-{index}"))).unwrap();
     }
     for index in 0..order.connectors {
-        let package =
-            connector_package(&layout, &machine.install.runtime, &format!("connector-{index}"), &started_file(order));
+        let package = connector_package(
+            &layout,
+            runtime_of(&machine.install),
+            &format!("connector-{index}"),
+            &started_file(order),
+        );
         host.install_package(&package).unwrap();
     }
     go(&mut rt, Surface::Models);

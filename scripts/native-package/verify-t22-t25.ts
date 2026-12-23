@@ -4,9 +4,9 @@
 //   bun scripts/native-package/verify-t22-t25.ts --bundle <…/CodePuppyNative.app> [--benchmarks <t25-benchmarks.json>] [--evidence <folder>]
 //
 // The journey is `codepuppy-desktop/tests/scenarios/candidate_core_journey.rs`, built here as the candidate's desktop was and run from
-// a folder of its own. The engine is the one inside the unpacked application, as its own processes in their own sandbox. The desktop
-// is the same library linked into the test program, because the application itself would use this computer's key store, browser and
-// network. With `--benchmarks` a kept T25 report is checked again: that it is whole, that its numbers are what its runs come to, that
+// a folder of its own. It starts the desktop twice, each time as a new process of the operating system over the same data root. The
+// engine is the one inside the unpacked application, as its own processes in their own sandbox. The desktop is the same library linked
+// into the test program, because the application itself would use this computer's key store, browser and network. With `--benchmarks` a kept T25 report is checked again: that it is whole, that its numbers are what its runs come to, that
 // every invariant is zero in every run, and that it was measured on the code of this candidate.
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
@@ -20,39 +20,67 @@ const JOURNEY = "candidate_core_journey"
 const TRACE = "T22-TRACE "
 const EVIDENCE_FILE = "t22-evidence.json"
 
-/** What the journey goes through, in order. */
-const STEPS = [
-  "engine",
+/** What the first start of the application goes through, in order, and what the next one does. */
+const FIRST_START = [
+  "first frame",
+  "font size",
   "sign-in",
+  "a key of a built-in provider",
+  "a custom provider",
+  "preview",
+  "read only",
   "first prompt, allowed once",
   "second prompt, allowed for good",
   "third prompt, allowed by the rule",
-  "fourth prompt, stopped",
-  "fifth prompt, over a broken stream",
-  "a custom model",
+  "planted approvals",
+  "an extension from the chat",
+  "a connector of another tool",
+  "a question of a connector",
+  "a folder outside the project",
+  "without a sandbox",
+  "a prompt that is stopped",
+  "a prompt over a broken stream",
+  "a plan",
   "a byok model",
-  "shutdown",
-  "a prompt after the next start",
+  "a custom model",
   "shutdown",
 ]
+const NEXT_START = [
+  "restored without an engine",
+  "a chat of the last start",
+  "a prompt after the restart",
+  "a new command after the restart",
+  "planted source",
+  "shutdown",
+]
+const STEPS = ["engine", ...FIRST_START, ...NEXT_START]
 
 interface Step {
   step: string
   ids: any
 }
 
-/** Checks that each prompt is one and the same thing from the press to the model. Returns what was started, by the ids of its processes. */
+/**
+ * Checks that each prompt is one and the same thing from the press to the model, and that the chat goes on in the next start where the
+ * first one left it. Returns what was started, by the ids of its processes.
+ */
 function followed(trace: Step[]) {
   expect(Bun.deepEquals(trace.map((one) => one.step), STEPS), `the journey went through ${trace.map((one) => one.step).join(", ")}`)
-  const prompts = trace.filter((one) => one.ids.submission)
+  const prompts = trace.filter((one) => one.ids.model?.request)
   const messages = new Set(prompts.map((one) => one.ids.submission.messageId))
-  expect(messages.size === prompts.length && prompts.length === 6, `${prompts.length} prompts have ${messages.size} ids`)
+  expect(messages.size === prompts.length && prompts.length === 16, `${prompts.length} prompts have ${messages.size} ids`)
   expect(new Set(prompts.map((one) => one.ids.submission.sessionId)).size === 1, "the prompts are of more than one session")
   for (const { step, ids } of prompts) {
     expect(ids.engine.historyMessageId === ids.submission.messageId, `${step}: the engine keeps it under another id`)
     expect(ids.model["x-opencode-session-id"] === ids.submission.sessionId, `${step}: the model was asked for another session`)
     expect(!ids.approval || ids.approval.toolCall === ids.model.toolCall, `${step}: another call was allowed`)
   }
+  const at = (step: string) => trace.find((one) => one.step === step)?.ids
+  expect(at("first frame")?.engineProcesses === 0 && at("first frame")?.keyStoreReads === 0 && at("first frame")?.requests === 0, "the first frame needed something")
+  expect(at("restored without an engine")?.engineProcesses === 0, "what is restored needed an engine")
+  const [left, found] = [at("a custom model"), at("a chat of the last start")]
+  const same = !!left && Bun.deepEquals(found?.submission, left.submission) && found?.engine.prompts === left.engine.prompts
+  expect(same, "the next start found another chat than the first one left")
   const ends = trace.filter((one) => one.step === "shutdown").map((one) => one.ids)
   for (const ids of ends) expect(ids.ownedChildrenAfterExit === 0, `${ids.ownedChildrenAfterExit} processes were left`)
   const processes = (name: string) => new Set(ends.map((ids) => ids[name]).filter(Number.isInteger)).size
@@ -83,7 +111,8 @@ async function main() {
     expect(code === 0 && /test result: ok\. 1 passed; 0 failed/.test(out), `the journey ended with ${code}:\n${out.slice(-2_000)}${err.slice(-4_000)}`)
     const trace = out.split("\n").flatMap((line) => (line.includes(TRACE) ? [JSON.parse(line.slice(line.indexOf(TRACE) + TRACE.length)) as Step] : []))
     const started = followed(trace)
-    expect(Bun.deepEquals(started, { desktopHosts: 2, desktopProcesses: 1, engineProcesses: 2 }), `the journey started ${JSON.stringify(started)}`)
+    const twice = started.desktopHosts === 2 && started.desktopProcesses === 2 && started.engineProcesses >= 2
+    expect(twice && trace.every((one) => one.ids.desktopPid !== child.pid), `the journey started ${JSON.stringify(started)}`)
     const engine = trace[0]?.ids
     const inside = typeof engine?.entry === "string" && existsSync(engine.entry) && realpathSync(engine.entry).startsWith(`${realpathSync(app)}/`)
     expect(engine?.source === "candidate" && inside, `the engine is ${JSON.stringify(engine)}, and not the unpacked candidate's`)
@@ -106,15 +135,17 @@ async function main() {
       /** What "the next start" of the journey is, and what it is not. */
       reopen: {
         ...started,
-        how: "the second DesktopHost is assembled in the same test process and the same Machine, over the data root the first one left; the engine of the unpacked candidate is started again as a new process",
-        acrossDesktopProcesses: "the packaged program is started again on its own data root by --headless-smoke and --engine-smoke only (verify-candidate.ts), which open no window and go through no step of this journey",
+        how: "each start is a new process of the operating system. The second begins when the first has ended and nothing it started is left; the two share the data root, the file that stands for the key store, and the servers of the test. Font size, account, models, chosen model and folder are there before the second start has an engine; the chat is found in the list of past ones and read from a new process of the candidate's engine",
+        packagedProgram: "the program of the application itself is started again on its own data root by --headless-smoke and --engine-smoke only (verify-candidate.ts), which open no window and go through no step of this journey",
       },
       trace,
       notShown: [
-        "a second process of the desktop in this journey: closing the packaged application and opening it again with a window is open",
-        "a window on a screen: every frame was drawn without one",
-        "the program of the application as the desktop: its library ran inside the test program, over a key store, a browser and an account service of the test",
-        "an answer of a custom or a BYOK model: only that the request leaves for the right server through the application's proxy",
+        "a window on a screen: every frame was drawn without an NSWindow, and every press went to that drawing",
+        "the program of the application as the desktop: its library ran inside the test program",
+        "the Keychain of macOS: a file of the test keeps the key that seals the credentials",
+        "live services: account, catalog and models are servers on this computer. The BYOK and the custom model answer in full over the application's proxy and TLS, under a certificate made for the run; nothing was billed",
+        "a chat with the engine's own plan agent, which no page of the desktop offers: that its plan folder can be written and that no .opencode appears is shown, by a chat in the automatic tier",
+        "what the model hears of an install it asked for: the package is on record as soon as the user agrees, but the desktop does not answer the engine's question how it went (codepuppy.hub.request.request), so after twenty seconds the tool says that it was submitted",
       ],
     }
     console.log(JSON.stringify(facts, null, 2))

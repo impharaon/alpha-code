@@ -54,7 +54,7 @@ test("the real tree and its evidence hold", () => {
   expect(collectG10Violations(files, inputs).violations.map((item) => item.message)).toEqual([])
   expect(checkG10(files, inputs)).toEqual({
     proofs: 6,
-    tests: 6,
+    tests: 7,
     refused: 15,
     platforms: { "macOS-arm64": "verified-detached-candidate", "Windows-x64": "contracts-verified" },
   })

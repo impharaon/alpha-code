@@ -7,7 +7,7 @@
     "AC-17"
   ],
   "ac03Status": "isolated-verified-pending-adr037-production-switch",
-  "codepuppyRevision": "396b7b632f54afab14c19e1d5e02f5edba84fbeb",
+  "codepuppyRevision": "739420883c8921e2dda2eddcd0fd6e4eeba16587",
   "upstream": {
     "source": "anomalyco/opencode",
     "revision": "adc701182843aa571988547015c31c3117d3b82f",
@@ -29,10 +29,17 @@
     "sendsToOtherHosts": 0
   },
   "harness": {
-    "scripts/native-sdk-probe/capability-inventory.ts": "e04007752d4eb35e4c4824d3d279ad9ff4176293d50389b5409d01a5406b0b26",
-    "scripts/native-sdk-probe/loopback-endpoint.ts": "357cbf591fa7299d3bde32c722c89a108db497d117821b1299bd12ba630999d8",
-    "scripts/native-sdk-probe/t12-client.rs": "8dcb7c2187e82d6320f52d1d53404b3b043b7df54e6ae3ecf9a753012b37631f",
-    "scripts/native-sdk-probe/verify-t12.ts": "d1f062b46c29604baadcfbd8a961867663e72ef2d353160c256a633a483f8aeb"
+    "scripts/native-sdk-probe/capability-inventory.ts": "18be91f336f8d85b22b54daaa2712ccaa84148d61b834ec086ba6f9b169eaee3",
+    "scripts/native-sdk-probe/effect.ts": "7539610e2a74fbeb219e9223a8131b47062de1e1da6bab06376b4e7c5962e2a5",
+    "scripts/native-sdk-probe/engine-session.ts": "87a833de880a56adec0e78a1234b72e8387614ab72f0498aeb19eaad18152605",
+    "scripts/native-sdk-probe/engine-shapes.ts": "a93f28c661222fb864038584b60927c82a946e217452762e3ac604713c85c4d6",
+    "scripts/native-sdk-probe/host-turn.ts": "961a3d0ed7f7197381632179ed9298caa6f2d1ca61ef7e138da6af03cba0c3b6",
+    "scripts/native-sdk-probe/loopback-endpoint.ts": "ddefb91817931094dac119b44732bf8aa2f4924ab2e1e1de08302ab1c43b71b8",
+    "scripts/native-sdk-probe/rust-bridge.ts": "ae7ed3afdd7e3fad0e997bdb6d1ff560715a6e43b2793ad35cdbc0727697ad4c",
+    "scripts/native-sdk-probe/switch-axes.ts": "fb92d39718d282a4b9de443a67a92b92e5e5757c42ea61ae7a0d8acdb4330114",
+    "scripts/native-sdk-probe/t12-client.rs": "d12a4521bdd6d1e176aa3afcc31a20a104623cbaa97b95448a2bd1b7d77d26ac",
+    "scripts/native-sdk-probe/typescript-sdk.ts": "6df848c81d61ed4e608d2037ecbe59bd7339f33724704f66691c56713742e8fc",
+    "scripts/native-sdk-probe/verify-t12.ts": "4be12c5984337d71945f98919124da41d4b76ae1cbe3b80fa50d78145636e0fd"
   },
   "scenarios": {
     "platformGateway": {
@@ -263,7 +270,7 @@
       "titleRequests": 1,
       "outboundRequestsPerTurn": 1,
       "duplicateTurnRequests": 0,
-      "undoingAnActiveNativeLayer": "not testable: there is no native layer to undo. The gate for that belongs to the switch (ADR-037#switch)."
+      "undoingAnActiveNativeLayer": "not testable in the product: there is no native layer to undo. switchAxes.approvals.inversion undoes the bridge of the probe. The gate at the user's entry belongs to the switch (ADR-037#switch)."
     }
   },
   "controls": {
@@ -308,9 +315,507 @@
       "finish": "tool-calls"
     }
   },
+  "switchAxes": {
+    "credentials": {
+      "isolatedProof": "passed",
+      "bound": {
+        "platform": {
+          "configuredAddress": "http://gateway.invalid/v1",
+          "outboundRequests": 1,
+          "request": "POST /v1/chat/completions",
+          "credentialHeader": "authorization",
+          "credentialFromHook": true,
+          "ambientKeyOnTheWire": false,
+          "hook": "platformRequestCredentialHeader and routePlatformUrl of the product"
+        },
+        "anthropic": {
+          "configuredAddress": "http://anthropic.invalid/v1",
+          "outboundRequests": 1,
+          "request": "POST /v1/messages?beta=true",
+          "credentialHeader": "x-api-key",
+          "credentialFromHook": true,
+          "ambientKeyOnTheWire": false
+        },
+        "google": {
+          "configuredAddress": "http://google.invalid/v1beta",
+          "outboundRequests": 1,
+          "request": "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+          "credentialHeader": "x-goog-api-key",
+          "credentialFromHook": true,
+          "ambientKeyOnTheWire": false
+        },
+        "custom": {
+          "configuredAddress": "http://my-lab.invalid/lab/v1",
+          "outboundRequests": 1,
+          "request": "POST /lab/v1/chat/completions",
+          "credentialHeader": "authorization",
+          "credentialFromHook": true,
+          "ambientKeyOnTheWire": false
+        }
+      },
+      "withoutKey": {
+        "anthropic": {
+          "outboundRequests": 1,
+          "answeredWith": 401,
+          "headersNamingACredential": [],
+          "error": "Authentication",
+          "retryable": false,
+          "platformRequests": 0
+        },
+        "google": {
+          "outboundRequests": 1,
+          "answeredWith": 401,
+          "headersNamingACredential": [],
+          "error": "Authentication",
+          "retryable": false,
+          "platformRequests": 0
+        },
+        "custom": {
+          "outboundRequests": 1,
+          "answeredWith": 401,
+          "headersNamingACredential": [],
+          "error": "Authentication",
+          "retryable": false,
+          "platformRequests": 0
+        }
+      },
+      "paidGateway": {
+        "requestsOfAllRoutes": 1,
+        "ofPlatformRoute": 1
+      },
+      "control": {
+        "shows": "a call of the custom route that is sent to the paid gateway is counted there",
+        "paidGatewayRequests": 2
+      }
+    },
+    "toolRuntime": {
+      "isolatedProof": "passed",
+      "outboundRequests": {
+        "turn1": 1,
+        "turn2": 1,
+        "total": 2
+      },
+      "toolCall": {
+        "name": "get_weather",
+        "input": {
+          "city": "Paris"
+        }
+      },
+      "toolRuns": {
+        "host": 1,
+        "rust": 0
+      },
+      "requestsWhileToolRan": 1,
+      "agentLoopCalls": 0,
+      "turn2MessagesAsRecorded": "yes, but for reasoning, an extra of that provider",
+      "finalText": "Paris is sunny.",
+      "answers": [
+        "packages/ai/test/fixtures/recordings/vercel-native/continues-chat-muse-reasoning-and-tools.json#0",
+        "packages/ai/test/fixtures/recordings/vercel-native/continues-chat-muse-reasoning-and-tools.json#1"
+      ]
+    },
+    "pluginHooks": {
+      "isolatedProof": "passed",
+      "seam": "a process and JSON lines in place of Node-API",
+      "modelRequest": {
+        "refusedProvider": {
+          "outboundRequests": 0,
+          "error": "provider \"outsider\" is not in Code Puppy's allow list; the request was not sent"
+        },
+        "control": {
+          "shows": "a provider on the list is let through by the same hook",
+          "outboundRequests": 1
+        }
+      },
+      "httpRequest": {
+        "shortCircuit": {
+          "outboundRequests": 0,
+          "sdkSends": 0,
+          "textFromTheHost": "Hello!"
+        },
+        "rewrite": {
+          "configuredAddress": "http://my-lab.invalid/lab/v1",
+          "outboundRequests": 1,
+          "headerOfTheHookOnTheWire": true
+        }
+      },
+      "changedByHooks": {
+        "paths": [
+          "Rust SDK",
+          "TypeScript SDK"
+        ],
+        "headerOfModelRequestOnTheWire": true,
+        "bodyOfHttpRequestOnTheWire": true,
+        "sameBodyOnBothPaths": true,
+        "control": {
+          "shows": "a request that lacks either change fails the same claim",
+          "failedWith": {
+            "rust-without-the-header": "the header of model.request is not on the wire",
+            "rust-without-the-body": "the body of http.request is not on the wire",
+            "typescript-without-the-header": "the header of model.request is not on the wire",
+            "typescript-without-the-body": "the body of http.request is not on the wire"
+          }
+        }
+      },
+      "httpResponse": {
+        "ok": {
+          "observed": [
+            {
+              "status": 200,
+              "requestId": "req-t12-1",
+              "type": "text/event-stream; charset=utf-8"
+            }
+          ],
+          "timesCalled": 1
+        },
+        "refusedByTheProvider": {
+          "observed": [
+            {
+              "status": 429,
+              "retryAfter": "1"
+            }
+          ],
+          "outboundRequests": 1
+        },
+        "hookThrows": {
+          "outboundRequests": 1,
+          "eventsOfTheSdk": 0,
+          "error": "the hook refuses this response"
+        }
+      },
+      "abortSignal": {
+        "midStream": {
+          "outboundRequests": 1,
+          "endpointSawHangUpBeforeTheRest": true,
+          "restSent": false,
+          "rustStreamDropped": true,
+          "rustProcessAlive": true,
+          "tasksLeft": 0,
+          "socketsLeft": 0,
+          "hangUpWithinMs": 1000,
+          "answer": "packages/ai/test/fixtures/recordings/vercel-native/continues-chat-muse-reasoning-and-tools.json#0"
+        },
+        "whileAHookWaits": {
+          "outboundRequests": 0
+        },
+        "nextCallInTheSameProcess": "Hello!",
+        "control": {
+          "shows": "without the signal the stream stays connected and is read to its end",
+          "endpointSawHangUp": false
+        }
+      }
+    },
+    "events": {
+      "isolatedProof": "passed",
+      "contract": {
+        "service": "AI.Service.stream",
+        "version": "2.6.7",
+        "dependencies": "installed for this repository; none downloaded",
+        "otherVersions": [
+          "google-auth-library 10.5.0, pinned 10.9.1"
+        ]
+      },
+      "todaysEngine": {
+        "service": "LLMClient.stream",
+        "version": "2.2.5",
+        "translation": "native to providerMetadata, finish to step-finish and finish, a price of the provider to usage.cost, step-start added"
+      },
+      "streams": {
+        "chat: text and a tool call": {
+          "recording": "packages/ai/test/fixtures/recordings/vercel-native/continues-chat-muse-reasoning-and-tools.json#0",
+          "events": 8,
+          "deltas": {
+            "text": 1,
+            "reasoning": 0,
+            "toolInput": 1
+          },
+          "toolCalls": 1,
+          "finish": {
+            "reason": "tool-calls",
+            "raw": "tool_calls"
+          },
+          "usage": {
+            "input": 566,
+            "output": 156,
+            "reasoning": 87,
+            "total": 722
+          },
+          "sameRequestBody": true,
+          "sameEventsButFor": [
+            "finish.message: only Rust repeats the whole message",
+            "order: Rust closes the text before the tool call, TypeScript after it",
+            "tool-input-delta.input: only TypeScript parses the input so far"
+          ],
+          "sameStoredMessage": true
+        },
+        "chat: reasoning and a tool call": {
+          "recording": "packages/ai/test/fixtures/recordings/venice-chat/deepseek-v4-flash-preserves-reasoning-through-a-tool-loop-and-follow-up.json#0",
+          "events": 17,
+          "deltas": {
+            "text": 0,
+            "reasoning": 10,
+            "toolInput": 1
+          },
+          "toolCalls": 1,
+          "finish": {
+            "reason": "tool-calls",
+            "raw": "tool_calls"
+          },
+          "usage": {
+            "input": 357,
+            "output": 83,
+            "reasoning": null,
+            "total": 440
+          },
+          "sameRequestBody": true,
+          "sameEventsButFor": [
+            "finish.message: only Rust repeats the whole message",
+            "tool-input-delta.input: only TypeScript parses the input so far"
+          ],
+          "sameStoredMessage": true
+        },
+        "chat: text": {
+          "recording": "packages/ai/test/fixtures/recordings/deepinfra-chat/deepinfra-llama-3-3-70b-text.json#0",
+          "events": 5,
+          "deltas": {
+            "text": 2,
+            "reasoning": 0,
+            "toolInput": 0
+          },
+          "toolCalls": 0,
+          "finish": {
+            "reason": "stop",
+            "raw": "stop"
+          },
+          "usage": {
+            "input": 25,
+            "output": 3,
+            "reasoning": null,
+            "total": 28
+          },
+          "sameRequestBody": true,
+          "sameEventsButFor": [
+            "finish.message: only Rust repeats the whole message"
+          ],
+          "sameStoredMessage": true
+        },
+        "anthropic: signed thinking, text and a tool call": {
+          "recording": "packages/ai/test/fixtures/recordings/bedrock-mantle-messages/replays-signed-thinking-through-a-tool-loop-and-native-system-update.json#0",
+          "events": 24,
+          "deltas": {
+            "text": 2,
+            "reasoning": 12,
+            "toolInput": 2
+          },
+          "toolCalls": 1,
+          "finish": {
+            "reason": "tool-calls",
+            "raw": "tool_use"
+          },
+          "usage": {
+            "input": 439,
+            "output": 135,
+            "reasoning": 73,
+            "total": 574
+          },
+          "sameRequestBody": true,
+          "sameEventsButFor": [
+            "finish.message: only Rust repeats the whole message",
+            "finish.usage.cost: only TypeScript estimates a price from its catalog"
+          ],
+          "sameStoredMessage": true
+        },
+        "google: a signed tool call": {
+          "recording": "packages/ai/test/fixtures/recordings/google-vertex/calls-a-tool.json#0",
+          "events": 2,
+          "deltas": {
+            "text": 0,
+            "reasoning": 0,
+            "toolInput": 0
+          },
+          "toolCalls": 1,
+          "finish": {
+            "reason": "tool-calls",
+            "raw": "STOP"
+          },
+          "usage": {
+            "input": 39,
+            "output": 117,
+            "reasoning": 101,
+            "total": 156
+          },
+          "sameRequestBody": true,
+          "sameEventsButFor": [
+            "finish.message: only Rust repeats the whole message",
+            "finish.usage.native.candidatesTokensDetails: only Rust keeps it",
+            "finish.usage.native.promptTokensDetails: only Rust keeps it",
+            "finish.usage.native.trafficType: only Rust keeps it"
+          ],
+          "sameStoredMessage": true
+        },
+        "google: text with a signature": {
+          "recording": "packages/ai/test/fixtures/recordings/google-vertex/continues-after-a-tool-result.json#0",
+          "events": 5,
+          "deltas": {
+            "text": 2,
+            "reasoning": 0,
+            "toolInput": 0
+          },
+          "toolCalls": 0,
+          "finish": {
+            "reason": "stop",
+            "raw": "STOP"
+          },
+          "usage": {
+            "input": 59,
+            "output": 15,
+            "reasoning": null,
+            "total": 74
+          },
+          "sameRequestBody": true,
+          "sameEventsButFor": [
+            "finish.message: only Rust repeats the whole message",
+            "finish.usage.native.candidatesTokensDetails: only Rust keeps it",
+            "finish.usage.native.promptTokensDetails: only Rust keeps it",
+            "finish.usage.native.trafficType: only Rust keeps it"
+          ],
+          "sameStoredMessage": true
+        }
+      },
+      "errors": {
+        "anthropic 429": {
+          "reason": "RateLimit",
+          "retryable": true,
+          "retryAfterMs": 1000,
+          "reasonInTodaysEngine": "RateLimit"
+        },
+        "anthropic 503": {
+          "reason": "Provider",
+          "retryable": true,
+          "retryAfterMs": null,
+          "reasonInTodaysEngine": "ProviderInternal"
+        },
+        "google 429": {
+          "reason": "RateLimit",
+          "retryable": true,
+          "retryAfterMs": 1000,
+          "reasonInTodaysEngine": "RateLimit"
+        },
+        "google 503": {
+          "reason": "Provider",
+          "retryable": true,
+          "retryAfterMs": null,
+          "reasonInTodaysEngine": "ProviderInternal"
+        }
+      },
+      "control": {
+        "shows": "one changed text delta fails the comparison",
+        "failed": true
+      }
+    },
+    "persistence": {
+      "isolatedProof": "passed",
+      "storedBy": "createLLMEventPublisher, SessionMessageUpdater, SessionMessage.Info as JSON text, toLLMMessages",
+      "anthropic": {
+        "part": "reasoning",
+        "metadata": "native.signature",
+        "length": 576,
+        "sha256": "c4e1196474c1f410",
+        "inTheRow": true,
+        "inTheNextRequest": true,
+        "assistantAndResultAsRecorded": "yes, but for cache_control",
+        "answers": [
+          "packages/ai/test/fixtures/recordings/bedrock-mantle-messages/replays-signed-thinking-through-a-tool-loop-and-native-system-update.json#0",
+          "packages/ai/test/fixtures/recordings/bedrock-mantle-messages/replays-signed-thinking-through-a-tool-loop-and-native-system-update.json#1"
+        ]
+      },
+      "google": {
+        "part": "tool",
+        "metadata": "native.thoughtSignature",
+        "length": 688,
+        "sha256": "e82c8fb69f1a7b08",
+        "inTheRow": true,
+        "inTheNextRequest": true,
+        "answers": [
+          "packages/ai/test/fixtures/recordings/google-vertex/calls-a-tool.json#0",
+          "packages/ai/test/fixtures/recordings/google-vertex/continues-after-a-tool-result.json#0"
+        ]
+      },
+      "control": {
+        "shows": "a row that lost its native part sends no signature",
+        "anthropicSignatureInTheNextRequest": false,
+        "googleSignatureInTheNextRequest": false
+      }
+    },
+    "approvals": {
+      "isolatedProof": "passed",
+      "allow": {
+        "toolRuns": 1,
+        "outboundRequests": 2,
+        "tool": "completed",
+        "error": null,
+        "whileAsked": {
+          "requests": 1,
+          "toolRuns": 0
+        },
+        "modelReads": "the output"
+      },
+      "deny": {
+        "toolRuns": 0,
+        "outboundRequests": 1,
+        "tool": "error",
+        "error": "The user declined this tool call",
+        "whileAsked": {
+          "requests": 1,
+          "toolRuns": 0
+        },
+        "modelReads": "the error"
+      },
+      "denyWithFeedback": {
+        "toolRuns": 0,
+        "outboundRequests": 2,
+        "tool": "error",
+        "error": "Ask me for the city first.",
+        "whileAsked": {
+          "requests": 1,
+          "toolRuns": 0
+        },
+        "modelReads": "the error"
+      },
+      "timeout": {
+        "toolRuns": 0,
+        "outboundRequests": 1,
+        "tool": "error",
+        "error": "审批请求等待 1 秒无人应答,已按 fail-closed 结束:本次操作**没有**被放行。",
+        "whileAsked": {
+          "requests": 1,
+          "toolRuns": 0
+        },
+        "modelReads": "the error",
+        "afterMs": 1000
+      },
+      "inversion": {
+        "switch": "Host.rustSdk of the probe; production has no such switch",
+        "rustSdkOn": {
+          "runs": 3,
+          "outboundRequests": 2,
+          "sentByRust": "passed"
+        },
+        "rustSdkOff": {
+          "runs": 3,
+          "outboundRequests": 2,
+          "client": "LLMClient.stream of packages/ai",
+          "sentByRust": "failed: requests without a call of the Rust SDK: 2 of 2"
+        },
+        "sameRequestBodies": true,
+        "sameStoredMessages": true,
+        "sameHooks": true
+      }
+    }
+  },
   "capabilityInventory": {
     "rule": "ADR-037#switch",
-    "todayAt": "396b7b632f54afab14c19e1d5e02f5edba84fbeb",
+    "todayAt": "739420883c8921e2dda2eddcd0fd6e4eeba16587",
     "targetAt": "adc701182843aa571988547015c31c3117d3b82f",
     "switchAllowed": false,
     "axes": {
@@ -325,11 +830,13 @@
           "packages/ai-rs/crates/opencode-ai/src/provider.rs:236"
         ],
         "shownBy": [
-          "platformGateway",
-          "byok",
-          "customEndpoint"
+          "scenarios.platformGateway",
+          "scenarios.byok",
+          "scenarios.customEndpoint",
+          "switchAxes.credentials"
         ],
-        "open": "No bridge carries the http.request hook into an HttpMiddleware. from_env() reads the keys of the environment, so a bridge has to pass an explicit key or AuthSource::None on every call."
+        "isolated": "The http.request hook rewrites address and headers of all four routes. A route without its key sends none, gets its 401 and never reaches the paid gateway. No key of the environment is sent.",
+        "open": "The managed engine has no bridge. from_env() reads the keys of the environment, so the one it gets has to pass an explicit key or AuthSource::None on every call. No real gateway or provider took a credential that came this way."
       },
       "toolRuntime": {
         "question": "Do tools still run in the one tool runtime of the engine?",
@@ -342,9 +849,11 @@
           "packages/ai-rs/crates/opencode-ai/src/client.rs:418"
         ],
         "shownBy": [
-          "platformGateway"
+          "scenarios.platformGateway",
+          "switchAxes.toolRuntime"
         ],
-        "open": "The tool call arrives whole, but the request that carries a tool result back was not sent through the SDK. agent_loop would run tools in Rust and must stay unused."
+        "isolated": "A turn of two steps: the host runs the tool, once, and the second of exactly two requests carries call and result as the TypeScript SDK had sent them to the real provider, but for one extra field of that provider.",
+        "open": "The tool was one of the probe. executeTool of the managed engine, with its registry, output limits and MCP, did not run behind the SDK. agent_loop would run tools in Rust and must stay unused."
       },
       "pluginHooks": {
         "question": "Do model.request, http.request and http.response still run once for every request?",
@@ -357,8 +866,11 @@
           "packages/core/src/session/runner/step.ts:146",
           "packages/server/src/process.ts:118"
         ],
-        "shownBy": [],
-        "open": "start(), the entry of the managed engine, takes no layer replacement, so there is no seam at which the hooks could meet the SDK. Nothing of this axis ran with the SDK."
+        "shownBy": [
+          "switchAxes.pluginHooks"
+        ],
+        "isolated": "Through a process and JSON lines, the hook registry of the engine refuses, answers and rewrites requests and sees status and headers of each response, once per request. A header set in model.request and a body replaced in http.request reach the endpoint through both SDKs. The abort signal drops the Rust stream and closes its socket.",
+        "open": "start(), the entry of the managed engine, takes no layer replacement, so there is no seam at which its hooks could meet the SDK. The bridge keeps the body of a response in Rust, so a hook that reads or replaces it is not served; the engine's plugins for Snowflake Cortex and OpenCode do that today. The form of the seam, Node-API or a process, is undecided and its cost unmeasured."
       },
       "events": {
         "question": "Does the engine read the stream events of the SDK?",
@@ -370,11 +882,13 @@
           "packages/ai-rs/crates/opencode-ai/src/schema/events.rs:503"
         ],
         "shownBy": [
-          "platformGateway",
-          "byok",
-          "customEndpoint"
+          "scenarios.platformGateway",
+          "scenarios.byok",
+          "scenarios.customEndpoint",
+          "switchAxes.events"
         ],
-        "open": "Text, tool input, tool call and usage events were seen in Rust. That their JSON equals the events the TypeScript publisher reads was not compared."
+        "isolated": "On the same recordings the SDK sends the same requests as AI.Service and gives the same events, but for the differences the receipt names, none of which changes the stored message. 429 and 503 are classified alike.",
+        "open": "Today's engine is at an older contract, LLMClient.stream, and needs the translation of engine-shapes.ts or an upgrade to the pinned version first. Live updates to a client, content filters and the other protocols were not compared."
       },
       "persistence": {
         "question": "Does one writer keep the messages, and can the next request replay them?",
@@ -385,8 +899,11 @@
           "packages/core/src/session/projector.ts:282",
           "packages/core/src/session/runner/to-llm-message.ts:189"
         ],
-        "shownBy": [],
-        "open": "The engine stays the only writer. That provider metadata, such as the signature of a thinking block, survives the way through Rust and back was not shown."
+        "shownBy": [
+          "switchAxes.persistence"
+        ],
+        "isolated": "The signature of a Claude thinking block and of a Gemini tool call go from Rust into the message shape of the engine, through its JSON, and come back unchanged in the next request.",
+        "open": "The engine stays the only writer. Its database, a restart, a fork and a compaction did not take part, and no session that began with TypeScript was continued with Rust."
       },
       "approvals": {
         "question": "Is a tool still approved before it runs?",
@@ -396,8 +913,11 @@
         "target": [
           "packages/core/src/session/model-request.ts:615"
         ],
-        "shownBy": [],
-        "open": "Approval sits before executeTool, outside the SDK. A turn with an approval was not run with the SDK behind it."
+        "shownBy": [
+          "switchAxes.approvals"
+        ],
+        "isolated": "No tool runs and no second request leaves while the approval is open. No, no with feedback and no answer give the model an error and never run the tool. With the bridge switched off the same turn goes through TypeScript and the check for Rust fails.",
+        "open": "The host of the probe decided, with the errors of the engine. Permission.assert, its saved rules and the approval card of the desktop did not run with the SDK behind them. Production has no switch, so no gate at the user's entry turns red when it is undone."
       }
     },
     "prerequisites": [
@@ -422,9 +942,11 @@
   },
   "notVerified": [
     "Production does not use the Rust SDK. No route of this receipt went through the managed engine, a Node-API module or the user's Send.",
+    "switchAxes ran the engine's own modules in the process of the probe. The managed engine has no seam for the bridge, and its database, Permission.assert and plugin host did not take part.",
+    "A hook that reads or replaces the body of a response: the bridge gives the host its status and headers, and the body stays in Rust",
     "Windows, the packaged application and a real provider or gateway on the network",
     "ReqwestTransport, TLS, proxies and redirects",
-    "The request that returns a tool result, OpenAI Responses, WebSocket, Bedrock and Vertex",
-    "Equality of the Rust and TypeScript request and event JSON"
+    "OpenAI Responses, WebSocket, Bedrock and Vertex",
+    "Equality of the Rust and TypeScript request and event JSON beyond the recordings of switchAxes.events"
   ]
 }

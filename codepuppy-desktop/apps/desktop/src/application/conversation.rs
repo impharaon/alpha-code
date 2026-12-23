@@ -318,7 +318,10 @@ impl HostCore {
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
         let approval = self.approvals.view.shown_in(state);
         let snapshot = self.session.snapshot();
-        let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, state.preedit.clone(), false);
+        // The committed preference, which every frame reads again: an edit applies once it landed.
+        let show_reasoning = ui_value(&self.settings.shared_snapshot()).general.show_reasoning_summaries;
+        let mut props =
+            conversation_binding::props(snapshot, key.as_ref(), approval, state.preedit.clone(), show_reasoning);
         if let Some(card) = props.approval.as_mut()
             && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
         {

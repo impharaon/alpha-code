@@ -306,33 +306,132 @@ mod first_writer_wins {
     }
 }
 
-/// Exercises the real `/usr/bin/security` against a throwaway keychain file, never the login
-/// keychain. Ignored by default: run with `cargo test -p codepuppy-platform -- --ignored`.
+/// The real `/usr/bin/security` on a keychain file of the test's own, never the login keychain.
 #[cfg(target_os = "macos")]
-#[test]
-#[ignore = "touches the macOS keychain subsystem with an isolated keychain file"]
-fn the_real_keychain_round_trips_with_an_isolated_keychain_file() {
-    let dir = std::env::temp_dir().join(format!("cp-real-keychain-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let keychain = dir.join("isolated.keychain-db");
-    let created = std::process::Command::new("/usr/bin/security")
-        .args(["create-keychain", "-p", "codepuppy-test-only"])
-        .arg(&keychain)
-        .status()
-        .unwrap();
-    assert!(created.success());
-    let store = OsMasterKeyStore::macos_keychain(Some(keychain.clone()));
-    assert_eq!(store.load_key(&label()).unwrap(), None);
-    let sealer = PlatformCredentialSealer::new(Arc::new(store.clone()), label(), Arc::new(crate::OsSecretSource));
-    let sealed = sealer.seal(&auth_payload()).unwrap();
-    assert_eq!(sealer.open(&sealed).unwrap(), auth_payload());
-    // A second instance that files its own key late is refused, and the first key stays.
-    let filed = store.load_key(&label()).unwrap().expect("sealing filed a key");
-    let late = Redacted::new([0x33; MASTER_KEY_BYTES]);
-    let tool = Path::new("/usr/bin/security");
-    assert_eq!(keychain_add(tool, Some(&keychain), &label(), &late), Err(SealError::Unavailable));
-    assert_eq!(store.load_key(&label()).unwrap(), Some(filed));
-    let _ = std::process::Command::new("/usr/bin/security").arg("delete-keychain").arg(&keychain).status();
-    std::fs::remove_dir_all(&dir).unwrap();
+mod real_keychain {
+    use std::process::{Command, Output};
+
+    use super::*;
+
+    const SECURITY: &str = "/usr/bin/security";
+
+    /// A keychain file with a random password, gone when dropped. It never locks by itself, so nothing
+    /// asks for the password. The commands that make and delete it run in a home of their own, where
+    /// `security` would record a search list or a default keychain.
+    struct ThrowawayKeychain {
+        folder: PathBuf,
+        file: PathBuf,
+    }
+
+    impl ThrowawayKeychain {
+        fn create() -> Self {
+            let mut random = [0u8; 32];
+            crate::OsSecretSource.fill(&mut random).unwrap();
+            let (name, password) = (encode_hex(&random[..8]), encode_hex(&random[8..]));
+            let folder = std::env::temp_dir().join(format!("cp-real-keychain-{name}"));
+            std::fs::create_dir(&folder).unwrap();
+            let keychain = Self { file: folder.join("isolated.keychain-db"), folder };
+            keychain.succeed(&["create-keychain", "-p", &password]);
+            keychain.succeed(&["set-keychain-settings"]);
+            keychain
+        }
+
+        /// Runs `security <arguments> <this keychain>`.
+        fn security(&self, arguments: &[&str]) -> Output {
+            let mut command = Command::new(SECURITY);
+            command.env_clear().env("HOME", &self.folder).env("CFFIXED_USER_HOME", &self.folder);
+            command.args(arguments).arg(&self.file).output().unwrap()
+        }
+
+        fn succeed(&self, arguments: &[&str]) {
+            let output = self.security(arguments);
+            assert!(output.status.success(), "{}: {}", arguments[0], String::from_utf8_lossy(&output.stderr));
+        }
+
+        fn store(&self) -> OsMasterKeyStore {
+            OsMasterKeyStore::macos_keychain(Some(self.file.clone()))
+        }
+
+        fn sealer(&self, account: &str) -> PlatformCredentialSealer {
+            let label = KeyStoreLabel::new(label().service(), account).unwrap();
+            PlatformCredentialSealer::new(Arc::new(self.store()), label, Arc::new(crate::OsSecretSource))
+        }
+    }
+
+    impl Drop for ThrowawayKeychain {
+        fn drop(&mut self) {
+            let _ = self.security(&["delete-keychain"]);
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    /// AC-13: a sign-in and a key of the user's own come back from the keychain as they were sealed.
+    /// Another account's key, a changed byte and a revoked key open nothing, and reading files no key.
+    #[test]
+    fn a_credential_opens_only_with_its_own_filed_key() {
+        let keychain = ThrowawayKeychain::create();
+        let store = keychain.store();
+        assert_eq!(store.load_key(&label()).unwrap(), None);
+
+        let sealer = keychain.sealer(label().account());
+        let sealed = sealer.seal(&auth_payload()).unwrap();
+        let filed = store.load_key(&label()).unwrap().expect("sealing filed a key");
+        // As after a restart: another sealer on the same keychain.
+        assert_eq!(keychain.sealer(label().account()).open(&sealed).unwrap(), auth_payload());
+        assert_eq!(sealer.open(&sealer.seal(&byok_payload()).unwrap()).unwrap(), byok_payload());
+
+        // An instance that files its own key late is refused, and the first key stays.
+        let late = Redacted::new([0x33; MASTER_KEY_BYTES]);
+        let filing = keychain_add(Path::new(SECURITY), Some(&keychain.file), &label(), &late);
+        assert_eq!(filing, Err(SealError::Unavailable));
+        assert_eq!(store.load_key(&label()).unwrap(), Some(filed));
+
+        let other = keychain.sealer("other-account");
+        assert_eq!(other.open(&sealed), Err(SealError::Unreadable), "this account has no key");
+        let of_other = other.seal(&byok_payload()).unwrap();
+        assert_eq!(other.open(&sealed), Err(SealError::Unreadable), "nor does its own key open it");
+        assert_eq!(sealer.open(&of_other), Err(SealError::Unreadable));
+        let mut tampered = sealed.clone();
+        tampered[ENVELOPE_HEADER.len() + NONCE_BYTES] ^= 0x01;
+        assert_eq!(sealer.open(&tampered), Err(SealError::Unreadable));
+
+        keychain.succeed(&["delete-generic-password", "-s", label().service(), "-a", label().account()]);
+        assert_eq!(sealer.open(&sealed), Err(SealError::Unreadable), "the key is revoked");
+        assert_eq!(store.load_key(&label()).unwrap(), None, "reading files no key");
+        assert_eq!(other.open(&of_other).unwrap(), byok_payload(), "the other account keeps its key");
+        let renewed = sealer.seal(&auth_payload()).unwrap();
+        assert_eq!(sealer.open(&renewed).unwrap(), auth_payload());
+        assert_eq!(sealer.open(&sealed), Err(SealError::Unreadable), "a new key does not bring the old one back");
+    }
+
+    /// What `security <question>` says of the keychains of whoever runs the tests: it names no file on purpose
+    /// and only reads. A user without a default keychain has no answer to the second; any other failure is one.
+    fn asked_of_the_user(question: &str) -> Result<String, String> {
+        let answer = Command::new(SECURITY).arg(question).output().unwrap();
+        let complaint = String::from_utf8_lossy(&answer.stderr).into_owned();
+        let nothing = question == "default-keychain" && complaint.contains("A default keychain could not be found.");
+        if answer.status.success() || nothing {
+            return Ok(String::from_utf8_lossy(&answer.stdout).into_owned());
+        }
+        Err(format!("{question}: {}: {complaint}", answer.status))
+    }
+
+    /// The user's search list and default keychain never name the file, and nothing is left of it.
+    #[test]
+    fn a_keychain_of_its_own_is_unknown_to_the_user_and_leaves_nothing() {
+        let keychain = ThrowawayKeychain::create();
+        let sealer = keychain.sealer(label().account());
+        let sealed = sealer.seal(&byok_payload()).unwrap();
+        for question in ["list-keychains", "default-keychain"] {
+            let named = asked_of_the_user(question).unwrap();
+            assert!(!named.contains("isolated.keychain-db"), "{question}: {named}");
+        }
+        assert!(asked_of_the_user("no-such-question").is_err(), "a failed question is not an answer");
+        let folder = keychain.folder.clone();
+        assert!(keychain.file.is_file());
+        drop(keychain);
+        assert!(!folder.exists());
+        assert_eq!(sealer.open(&sealed), Err(SealError::Unreadable), "its key went with it");
+        assert!(!folder.exists(), "and reading brings no keychain back");
+    }
 }

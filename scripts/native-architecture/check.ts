@@ -12,6 +12,7 @@ import { checkG11Native, readDecisionRegistry, readG11Files } from "./g11"
 import { checkG5, checkManifests, checkPolicy, checkRepoManifestLocations, readWorkspaceSources } from "./rules"
 import { directory, verifySnapshot } from "./snapshot"
 import { readInventory, verifyUpstreamInventory } from "./upstream-inventory"
+import { checkWire, readWireInputs } from "./wire"
 
 const root = resolve(import.meta.dir, "../..")
 const commit = verifySnapshot()
@@ -52,6 +53,7 @@ if (files.size) {
   // Once the native tree exists, every registered crate must be present; a partial workspace fails closed.
   checkManifests(files, rules, { requireCompleteWorkspace: true })
 }
+const wire = files.size ? checkWire(files, readWireInputs(root)) : undefined
 const g5 = files.size ? checkG5(files, rules, moduleStandards) : undefined
 const g6 = files.size ? checkG6(files, rules, capabilityWiring, moduleStandards) : undefined
 const g7 = files.size ? checkG7(files, rules, runtime) : undefined
@@ -64,6 +66,10 @@ console.log("G1–G4 policy", commit, files.size
   : "no native sources or manifests yet. Native acceptance is unverified.")
 console.log("G4 upstream", inventory.source + "@" + inventory.revision, inventory.manifests.length, "manifests,",
   upstream.crossVerified ? "re-derived from the pinned git tree" : "committed inventory (pinned commit not fetched)")
+if (wire) {
+  console.log("G3 cross-language wire:", wire.contracts, "contracts by", wire.documents, "document vectors and", wire.behaviour,
+    "behaviour vectors, Rust types derived again from TypeScript")
+}
 if (g5) console.log("G5 public module APIs checked across " + g5.crates + " crates")
 if (g6) console.log("G6 production composition:", g6.capabilities, "capabilities on real adapters across", g6.ports, "ports")
 if (g7) {

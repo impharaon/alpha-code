@@ -32,18 +32,25 @@ pub const BYOK: &str = "deepseek-byok";
 
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh data root under the system temporary directory, removed on drop.
+/// A data root for one test. Dropping it removes only a folder that it made itself.
 pub struct TempRoot {
     pub path: PathBuf,
     pub channel: BuildChannel,
+    owned: bool,
 }
 
 impl TempRoot {
+    /// A fresh one under the system temporary directory.
     pub fn new(name: &str, channel: BuildChannel) -> TempRoot {
         let unique = NEXT_ROOT.fetch_add(1, Ordering::SeqCst);
         let path = std::env::temp_dir().join(format!("cp-t05-{}-{unique}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
-        TempRoot { path, channel }
+        TempRoot { path, channel, owned: true }
+    }
+
+    /// One in a folder that belongs to somebody else, who also removes it.
+    pub fn borrowed(path: PathBuf, channel: BuildChannel) -> TempRoot {
+        TempRoot { path, channel, owned: false }
     }
 
     pub fn layout(&self) -> DataRootLayout {
@@ -61,7 +68,9 @@ impl TempRoot {
 
 impl Drop for TempRoot {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if self.owned {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 

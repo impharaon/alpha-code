@@ -13,8 +13,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::admission::InstallRefusal;
+use crate::decoder::integer;
 use crate::definition::PackageDefinition;
-use crate::package_validator::KERNEL_REVISION;
+use crate::package_validator::{KERNEL_REVISION, package_id_form};
 
 const CATALOG_SCHEMA: &str = "codepuppy.plugin-catalog.v2";
 
@@ -62,7 +63,7 @@ struct CatalogWire {
     schema: String,
     version: String,
     generated_at: String,
-    kernel_revision: u32,
+    kernel_revision: Value,
     packages: Vec<EnvelopeWire>,
 }
 
@@ -70,21 +71,26 @@ struct CatalogWire {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct EnvelopeWire {
     id: PackageId,
-    min_kernel_revision: u32,
+    min_kernel_revision: Value,
     manifest: Value,
     #[serde(default)]
     payload_url: Option<String>,
     #[serde(default)]
     payload_sha256: Option<String>,
     #[serde(default)]
-    payload_bytes: Option<u64>,
+    payload_bytes: Option<Value>,
+}
+
+/// A kernel revision: a whole number from 1 that JavaScript holds exactly.
+fn revision(value: &Value) -> Option<u64> {
+    integer(Some(value)).and_then(|number| u64::try_from(number).ok()).filter(|number| *number > 0)
 }
 
 impl PluginCatalog {
     /// Reads the payload of a verified set, which must be the catalog `version` its channel names.
     pub fn read(payload: &[u8], version: &str) -> Result<Self, CatalogRefusal> {
         let wire: CatalogWire = serde_json::from_slice(payload).map_err(|_| CatalogRefusal::SchemaInvalid)?;
-        if wire.schema != CATALOG_SCHEMA || wire.generated_at.is_empty() || wire.kernel_revision == 0 {
+        if wire.schema != CATALOG_SCHEMA || wire.generated_at.is_empty() || revision(&wire.kernel_revision).is_none() {
             return Err(CatalogRefusal::SchemaInvalid);
         }
         if wire.version != version {
@@ -93,36 +99,46 @@ impl PluginCatalog {
         let mut catalog = Self { version: wire.version, ..Self::default() };
         let mut seen = BTreeSet::new();
         for envelope in wire.packages {
+            let Some(needed) = revision(&envelope.min_kernel_revision) else {
+                return Err(CatalogRefusal::SchemaInvalid);
+            };
+            if !package_id_form(envelope.id.as_str()) {
+                return Err(CatalogRefusal::SchemaInvalid);
+            }
             if !seen.insert(envelope.id.clone()) {
                 return Err(CatalogRefusal::DuplicatePackage(envelope.id));
             }
-            if envelope.min_kernel_revision > KERNEL_REVISION {
+            if needed > u64::from(KERNEL_REVISION) {
                 catalog.needs_newer_app.push(envelope.id);
                 continue;
             }
             let id = envelope.id.clone();
-            catalog.packages.push(package(envelope).map_err(|refusal| CatalogRefusal::Package { id, refusal })?);
+            catalog
+                .packages
+                .push(package(envelope, needed).map_err(|refusal| CatalogRefusal::Package { id, refusal })?);
         }
         Ok(catalog)
     }
 }
 
-fn package(envelope: EnvelopeWire) -> Result<CatalogPackage, InstallRefusal> {
+fn package(envelope: EnvelopeWire, needed: u64) -> Result<CatalogPackage, InstallRefusal> {
     let unreadable = InstallRefusal::Unreadable;
     let definition = PackageDefinition::read(&envelope.manifest)?;
     if definition.id != envelope.id {
         return Err(InstallRefusal::Contradicts("packageId"));
     }
-    let revision = envelope.manifest.pointer("/requires/kernelRevision").and_then(Value::as_u64);
-    if revision.is_none_or(|revision| revision > u64::from(envelope.min_kernel_revision)) {
+    let required = envelope.manifest.pointer("/requires/kernelRevision").and_then(revision);
+    if required.is_none_or(|required| required > needed) {
         return Err(InstallRefusal::Contradicts("minKernelRevision"));
     }
     let payload = match (envelope.payload_url, envelope.payload_sha256, envelope.payload_bytes) {
         (None, None, None) => None,
-        (Some(url), Some(sha256), Some(bytes)) => Some(PayloadRef {
+        (Some(url), Some(sha256), Some(bytes)) if !url.is_empty() => Some(PayloadRef {
             url,
             sha256: Sha256Digest::parse_prefixed(&sha256).map_err(|_| unreadable("payloadSha256"))?,
-            bytes,
+            bytes: integer(Some(&bytes))
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or_else(|| unreadable("payloadBytes"))?,
         }),
         _ => return Err(unreadable("payload")),
     };

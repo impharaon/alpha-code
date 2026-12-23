@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "checkedAt": "2026-12-23T04:57:12.013Z",
+  "sourceCommit": "80905deb90e0434788ff9df73cca1ac8fc4620c8",
+  "modified": [],
+  "seconds": {
+    "build": 61,
+    "run": 21
+  },
+  "machine": {
+    "platform": "macOS-arm64",
+    "model": "Mac16,11",
+    "chip": "Apple M4 Pro",
+    "cores": 14,
+    "memoryBytes": 51539607552,
+    "macOS": "26.3.1",
+    "kernel": "25.3.0",
+    "power": "AC Power",
+    "loadAverage": [
+      8.32,
+      5.83,
+      5.02
+    ]
+  },
+  "olderClient": {
+    "version": "0.3.10",
+    "channel": "dev",
+    "environment": [
+      "CFFIXED_USER_HOME",
+      "CODEPUPPY_ACCOUNT_URL",
+      "CODEPUPPY_CLOUD_URL",
+      "CODEPUPPY_MCP_URL",
+      "CODEPUPPY_PLATFORM_URL",
+      "CODEPUPPY_WEB_URL",
+      "HOME",
+      "HTTPS_PROXY",
+      "HTTP_PROXY",
+      "LANG",
+      "LOGNAME",
+      "OPENCODE_TEST_ONBOARDING",
+      "PATH",
+      "SHELL",
+      "TMPDIR",
+      "USER",
+      "XDG_CACHE_HOME",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "XDG_STATE_HOME"
+    ],
+    "sourceCommit": "80905de",
+    "entrySha256": "637cbe7597d168eaab59c4ed489d66b721201d893ee8607a51fb691feb4ca597",
+    "electron": "42.3.3",
+    "flags": [
+      "--use-mock-keychain",
+      "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost"
+    ],
+    "programs": [
+      "/older/Electron.app/Contents/Frameworks/Electron Framework.framework/Helpers/chrome_crashpad_handler",
+      "/older/Electron.app/Contents/Frameworks/Electron Helper (Renderer).app/Contents/MacOS/Electron Helper (Renderer)",
+      "/older/Electron.app/Contents/Frameworks/Electron Helper.app/Contents/MacOS/Electron Helper",
+      "/older/Electron.app/Contents/MacOS/Electron",
+      "/older/packages/ui-mac/out/generated-resources/connector-launchers/node/bin/node"
+    ],
+    "dataRoot": "/older/tmp/opencode-onboarding-<uuid>/desktop",
+    "changes": 60,
+    "task": {
+      "id": "brief",
+      "prompt": "旧端的晨报",
+      "runs": [
+        {
+          "runId": "auto-brief-20261222-235702-afe5",
+          "status": "failed"
+        }
+      ]
+    },
+    "ledgerIntegrity": "ok",
+    "exit": "0"
+  },
+  "native": {
+    "desktopSha256": "adb647c6355a2e1b0b6a217427062baeadd1e372475f425c93d301e36e6082b8",
+    "engine": {
+      "nodeVersion": "22.22.3",
+      "engineVersion": "2.2.5"
+    },
+    "programs": [
+      "/native/Applications/CodePuppyNative.app/Contents/MacOS/codepuppy-desktop",
+      "/native/Applications/CodePuppyNative.app/Contents/Resources/runtimes/engine/node/bin/node",
+      "/native/runner/candidate_packaging_and_backup"
+    ],
+    "dataRoot": "/home/Library/Application Support/com.tide.codepuppy.native.dev",
+    "firstStart": "headless-smoke surface=Models section=General refused-links=0 elements=45",
+    "engineStart": "engine-smoke version=2.2.5 pid=<pid> stopped=true entry=/native/Applications/CodePuppyNative.app/Contents/Resources/runtimes/engine/sidecar.js",
+    "restart": "headless-smoke surface=Models section=General refused-links=0 elements=45",
+    "changes": 55,
+    "packages": 55,
+    "taskRuns": 1,
+    "ledgerIntegrity": "ok",
+    "endedBy": "SIGKILL"
+  },
+  "together": {
+    "olderAlive": true,
+    "nativeAlive": true,
+    "olderChanges": 20,
+    "nativeChanges": 55
+  },
+  "afterNativeWasKilled": {
+    "olderChanges": 29,
+    "nativeRootUnchanged": true
+  },
+  "isolation": {
+    "trap": "SIGKILL on file-read-data and file-write*, for every native program but the engine start",
+    "trapped": [
+      "the older client's data root",
+      "~/Library/Keychains",
+      "~/Library/Application Support"
+    ],
+    "trapProof": "SIGKILL",
+    "observedOnly": [
+      "the older client in the native data root",
+      "the files and connections of the native engine start"
+    ],
+    "filesOpenedByBoth": 0,
+    "nativeFilesHoldingOlderData": 0,
+    "olderFilesHoldingNativeData": 0,
+    "samples": {
+      "older": 96,
+      "native": 66
+    },
+    "openedInTheOwnersHome": {
+      "older": 0,
+      "native": 0
+    },
+    "visibleWindows": 0,
+    "broughtToFront": 0,
+    "connections": {
+      "samples": 32,
+      "remote": 0,
+      "refused": [
+        "~/.docker/run/docker.sock"
+      ]
+    },
+    "keptBack": [
+      "show"
+    ],
+    "ownersLibrary": {
+      "newNames": 0,
+      "installedState": {
+        "present": false,
+        "configs": 0,
+        "sha256": [],
+        "linesOnWorktrees": 0
+      }
+    }
+  },
+  "ownedChildrenAfterExit": 0
+}

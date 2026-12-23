@@ -1,0 +1,271 @@
+{
+  "schema": 1,
+  "task": "T08",
+  "criteria": [
+    "AC-14",
+    "AC-17"
+  ],
+  "openItem": "U-22 #3",
+  "codepuppyRevision": "6681bd1b004d18960ca412db425293e44c9c302b",
+  "baseRevision": "6901d04a065630197b3fbd5612fdaffb2a9570f6",
+  "ranOn": "2026-12-22",
+  "host": "darwin-arm64",
+  "tools": {
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "bun": "1.4.4",
+    "node": "v22.22.3"
+  },
+  "corpus": {
+    "definitions.json": "a1530fd78732611f971a7eef1d7d79b712a2d313403d53960292ff075c6cad53",
+    "conversions.json": "9ea2ec2c59fd9373e273c18ce409282da725461be2c12c2c206a9ef0c6fc9b07",
+    "record-conversions.ts": "7090a0dd137fa39a78e088e0f9f13559a5772e3bd8f618b458d2de8548428a2f"
+  },
+  "counts": {
+    "definitions": 89,
+    "acceptedByKernel": 23,
+    "refusedByKernel": 66,
+    "catalogs": 12,
+    "conversions": 8,
+    "staging": 2,
+    "callbackAddresses": 51
+  },
+  "kernelRevision": {
+    "kernel": 9,
+    "desktop": 9
+  },
+  "before": {
+    "revision": "6901d04a065630197b3fbd5612fdaffb2a9570f6",
+    "method": "one-time probe over the first 86 definitions; compares admission, reading and canonical bytes",
+    "casesThatDiffer": 64,
+    "malformedDefinitionsAdmitted": [
+      "an unknown field of a file",
+      "a session grant written into the definition",
+      "implicit invocation as text",
+      "a skill without its instruction",
+      "an engine plugin file that is not in the package",
+      "an engine plugin on a floating npm version"
+    ]
+  },
+  "after": {
+    "undeclaredDifferences": 0,
+    "declaredDifferences": [
+      {
+        "case": "per-platform executables",
+        "kernel": "accepts",
+        "desktop": "Unreadable(platformTrees)",
+        "why": "the desktop admission has no model for per-platform trees"
+      },
+      {
+        "case": "linked folder",
+        "kernel": "accepts",
+        "desktop": "Unreadable(materialization)",
+        "why": "a linked folder has no captured tree to judge"
+      },
+      {
+        "case": "cloud task",
+        "kernel": "accepts",
+        "desktop": "Unreadable(entries)",
+        "why": "the shared contracts model no cloud component"
+      },
+      {
+        "case": "Hangul beside Han",
+        "kernel": "accepts",
+        "desktop": "PathCollationUnsupported",
+        "why": "the order needs collation tables this crate does not carry"
+      },
+      {
+        "case": "two paths that differ in case",
+        "kernel": "accepts",
+        "desktop": "CaseCollision",
+        "why": "one of them would overwrite the other on a case-insensitive volume"
+      },
+      {
+        "case": "a control character in a path",
+        "kernel": "accepts",
+        "desktop": "InvalidArchivePath",
+        "why": "Windows cannot create the file"
+      },
+      {
+        "case": "a link in a host-code package",
+        "kernel": "accepts",
+        "desktop": "SymlinkInHostCodePackage",
+        "why": "a link could point the engine at code the digest does not cover"
+      },
+      {
+        "case": "a plain default on a sensitive setting",
+        "kernel": "accepts",
+        "desktop": "SensitiveOptionDefault",
+        "why": "the value would be committed and published as plain configuration"
+      },
+      {
+        "case": "a sign-in callback at a name with a letter that Unicode maps away",
+        "kernel": "refuses",
+        "desktop": "admits",
+        "why": "telling such a letter needs the UTS #46 mapping tables this crate does not carry"
+      },
+      {
+        "case": "localized text in decomposed form",
+        "kernel": "refuses",
+        "desktop": "admits",
+        "why": "telling the forms apart needs Unicode normalization tables this crate does not carry"
+      }
+    ]
+  },
+  "mutationProbe": {
+    "kept": false,
+    "method": "every JSON position of the 6 bases and 22 accepted definitions removed, replaced by 19 values, extended or duplicated; the kernel's code and path set against the desktop decoder's",
+    "variants": 69408,
+    "refusedByKernel": 60934,
+    "differ": 180,
+    "differenceClass": "tree digest whose node order needs Unicode collation; refused on install as PathCollationUnsupported",
+    "differOtherThanTreeDigest": 0
+  },
+  "engineReader": {
+    "kept": false,
+    "entry": "packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts",
+    "acceptedDefinitionsLoaded": 22,
+    "formerlyAdmittedMalformed": {
+      "leftOutAsPackageInvalid": [
+        "implicit invocation as text",
+        "a skill without its instruction",
+        "an engine plugin on a floating npm version"
+      ],
+      "loaded": [
+        "an unknown field of a file",
+        "a session grant written into the definition",
+        "an engine plugin file that is not in the package"
+      ]
+    },
+    "siblingsLost": 0,
+    "scope": "the first 22 accepted definitions and the 6 malformed ones the desktop used to admit; not the definitions added later, and no catalog, conversion or staged file: it relies on the ledger checked at install"
+  },
+  "versionOrder": {
+    "versions": 21,
+    "pairs": 441,
+    "differ": 0,
+    "source": "codepuppy-desktop/crates/codepuppy-extensions/testdata/converted-plugins.json"
+  },
+  "callbacks": {
+    "synchronous": [
+      "decodePluginPackageV2",
+      "decodePluginCatalogV2",
+      "convertMcpServerDefinition",
+      "every codepuppy-extensions check"
+    ],
+    "asynchronous": {
+      "convertPluginTree, convertLinkedPlugin, convertBundledPlugin": "Capture.readFile and Capture.readDirectory belong to the caller"
+    }
+  },
+  "wasm": {
+    "built": false,
+    "reason": "wasm32-unknown-unknown is not installed and the run is offline",
+    "conclusion": "keep-native-rust-and-typescript-kernel-under-one-corpus"
+  },
+  "tests": [
+    {
+      "command": "bun test src/decoder.test.ts src/plugin-conversion.test.ts src/plugin-package.fast.test.ts src/plugin-catalog.fast.test.ts",
+      "cwd": "packages/codepuppy-kernel",
+      "passed": 77,
+      "failed": 0
+    },
+    {
+      "command": "cargo test --locked --offline -p codepuppy-extensions",
+      "passed": 100,
+      "failed": 0
+    },
+    {
+      "command": "bun test src/main/ext-session-grants.test.ts src/shared/extension-runtime-snapshot-read.test.ts",
+      "cwd": "packages/ui-mac",
+      "passed": 36,
+      "failed": 0
+    },
+    {
+      "command": "cargo test -p codepuppy-desktop --test <the 11 selected targets> --test wave2_extensions_automation_cloud",
+      "targets": 12,
+      "passed": 125,
+      "failed": 0
+    },
+    {
+      "command": "cargo test -p codepuppy-desktop --lib -- customization extensions_host connectors egress",
+      "passed": 13,
+      "failed": 0
+    },
+    {
+      "command": "cargo test -p codepuppy-storage --lib -- packages_db",
+      "passed": 22,
+      "failed": 0
+    }
+  ],
+  "notRun": [
+    "Windows",
+    "an installed desktop app",
+    "a Wasm build",
+    "the whole packages/codepuppy-kernel suite (the lane hook allows named files only)"
+  ],
+  "affectedTests": {
+    "selected": 96,
+    "of": 752,
+    "failed": 0,
+    "results": {
+      "codepuppy-desktop (11 targets)": "counted in tests",
+      "packages/codepuppy-kernel (5 files)": {
+        "passed": 70
+      },
+      "packages/core (15 files, one process each)": {
+        "passed": 348
+      },
+      "packages/ext (14 files)": {
+        "passed": 598
+      },
+      "packages/ui-mac (51 files)": {
+        "passed": 913,
+        "skipped": 1
+      }
+    },
+    "note": "the 15 core files also ran once in one shared process, where 16 tests failed; every file passes alone and none of them changed here"
+  },
+  "consumers": {
+    "@codepuppy/kernel": "the whole corpus",
+    "codepuppy-extensions": "the whole corpus, by a decoder of its own: cross-verified, not compiled from one source and not a Wasm artifact",
+    "ext runtime snapshot reader": "see engineReader.scope"
+  },
+  "callbackAddressProbe": {
+    "kept": false,
+    "method": "generated addresses read by the desktop's rule and by new URL of Bun 1.4.4 and Node 22.22.3",
+    "addresses": 146531,
+    "differOnPlainAscii": 0,
+    "bunAndNodeDisagree": 4705,
+    "desktopAcceptsWhatBothRefuse": 393,
+    "desktopRefusedWhatBothAccept": {
+      "count": 2,
+      "cause": "Cherokee capitals",
+      "fixed": true,
+      "heldBy": "corpus address http://xn--58d:80/cb",
+      "probeRerun": false
+    }
+  },
+  "recheck": {
+    "codepuppyRevision": "739420883c8921e2dda2eddcd0fd6e4eeba16587",
+    "ranOn": "2026-12-22",
+    "why": "three definitions, five catalogs and the callback addresses were added after the independent review; every refused catalog is now compared by its exact reason",
+    "tests": [
+      {
+        "command": "bun test src/decoder.test.ts src/plugin-conversion.test.ts src/plugin-package.fast.test.ts src/plugin-catalog.fast.test.ts",
+        "cwd": "packages/codepuppy-kernel",
+        "passed": 78,
+        "failed": 0
+      },
+      {
+        "command": "cargo test --locked --offline -p codepuppy-extensions",
+        "passed": 101,
+        "failed": 0
+      },
+      {
+        "command": "bun test src/main/ext-session-grants.test.ts src/shared/extension-runtime-snapshot-read.test.ts",
+        "cwd": "packages/ui-mac",
+        "passed": 36,
+        "failed": 0
+      }
+    ]
+  }
+}

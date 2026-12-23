@@ -927,6 +927,9 @@ scripts/native-architecture/baseline/contracts.json	alpha-web/contracts/catalog-
 scripts/native-architecture/baseline/verify_contracts.mjs	alpha-code	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
 scripts/native-architecture/baseline/source.lock.json	impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
 scripts/native-architecture/snapshot.ts	impharaon/alpha-work/	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
+scripts/native-architecture/wire/golden-vectors.json	packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+scripts/native-architecture/wire/golden-vectors.json	packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+scripts/native-architecture/wire/golden-vectors.json	packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-status.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 scripts/adr.py	alpha-work:ADR-001 https://github.com/impharaon/alpha-work/blob/main/governance/ADR-001-github-delivery-sot.md	1	external-anchor	ADR-062 的转移到协调仓的决策编号及其原始 GitHub 地址。
 scripts/adr.py	alpha-work:ADR-003 https://github.com/impharaon/alpha-work/blob/main/governance/ADR-003-cross-repository-decision-ownership.md	1	external-anchor	ADR-062 所依赖的外仓决策归属依据。
 scripts/adr.py	alpha-platform:	1	external-anchor	ADR-062 的已迁移决策的仓库限定前缀。
@@ -945,3 +948,6 @@ docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blo
 docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/ARCHITECTURE.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
 docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/GLOSSARY.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
 docs/runbooks/upstream-development.md	alpha-code	1	external-anchor	GitHub 仓库属主或跨仓决定的限定名
+scripts/native-package/verify-coexistence.ts	ALPHA_ENV:	1	external-anchor	旧端自己的构建入口(packages/ui-mac/scripts/main-build-contract.ts)只认这个变量名,并存验证按它的原名传入。
+scripts/native-package/verify-coexistence.ts	Support/alpha-code-state/env	1	historical	机主电脑上已装旧端写下的状态目录;并存验证只读它,用来证明没有被改动。
+scripts/native-package/verify-coexistence.ts	alpha.jsonc	1	historical	机主电脑上已装旧端写下的配置文件名;并存验证只读它,用来证明没有被改动。

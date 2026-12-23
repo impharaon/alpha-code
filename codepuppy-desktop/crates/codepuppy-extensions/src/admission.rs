@@ -2,25 +2,26 @@
 //! what its materializer claims, the ledger row the extensions ledger may commit.
 //!
 //! The ledger stores a package's definition as the kernel writes it
-//! (`packages/codepuppy-kernel/src/plugin-package.ts`). Admission reads the fields the validator
-//! judges into its model, runs [`validate_package`], and derives the row from the validated
-//! definition rather than taking it from the caller. Fields the runtime snapshot reads verbatim are
-//! only checked to have the shape it needs, so a committed row can always be published. The caller
+//! (`packages/codepuppy-kernel/src/plugin-package.ts`). Admission holds it to the kernel's own
+//! grammar ([`crate::decoder`]), so what is committed is what every consumer of the runtime snapshot
+//! can read, then to what this host requires of a package ([`validate_definition`]), and derives the
+//! row from the validated definition rather than taking it from the caller. The caller
 //! supplies only what admission cannot know: where the content was materialized, the isolated
 //! runtime of each host plugin and the user's host-code consent; each is checked against the
 //! definition. `codepuppy-storage` commits the result; it decides nothing about it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use codepuppy_contracts::entities::{ComponentKind, ContentDigest, InstallScope, PackageId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Number, Value, json};
 
+use crate::decoder::{decode_package, newer_revision};
 use crate::package_validator::{
-    AdmissionRejection, AdmissionRequest, AdmittedPackage, ArchiveEntry, ArchiveNode, ComponentDecl, Distribution,
-    HostCodeDecl, NativeRuntime, OptionKind, OptionSpec, OptionValue, Ownership, PluginPackageV2, ScopeKind,
-    SupportTier, validate_package,
+    AdmissionDiagnostic, AdmissionDiagnosticCode, AdmissionRejection, AdmittedContent, ArchiveEntry, ArchiveNode,
+    ComponentDecl, Distribution, HostCodeDecl, NativeRuntime, OptionKind, OptionSpec, OptionValue, Ownership,
+    PluginPackageV2, ScopeKind, SupportTier, check_kernel_revision, validate_definition,
 };
 
 /// The package grammar the validator interprets.
@@ -48,10 +49,10 @@ pub enum LedgerEntryKind {
 /// Why an install was refused. Nothing of it may reach the ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallRefusal {
-    /// The definition is not a copy-materialized `PluginPackageV2` this host can read; names the
+    /// The definition is not JSON, or a valid one of a form this host cannot install; names the
     /// field.
     Unreadable(&'static str),
-    /// The definition failed `PluginPackageV2` admission.
+    /// The definition breaks the `PluginPackageV2` grammar or a rule of this host.
     Rejected(AdmissionRejection),
     /// The install disagrees with its validated definition; names the field.
     Contradicts(&'static str),
@@ -136,7 +137,6 @@ pub struct AdmittedLedgerPackage {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DefinitionWire {
-    schema: String,
     id: String,
     name: String,
     #[serde(default)]
@@ -150,7 +150,6 @@ struct DefinitionWire {
     ownership: OwnershipWire,
     requires: RequiresWire,
     risk: RiskWire,
-    materialization: String,
     #[serde(default)]
     tree: Option<Vec<NodeWire>>,
     #[serde(default)]
@@ -231,11 +230,12 @@ enum NodeWire {
 }
 
 /// Canonical JSON: object keys sorted, no whitespace, as `canonicalJson` of the kernel writes it.
+/// JavaScript orders keys by UTF-16 unit and writes every number as the double it is.
 pub fn canonical_json(value: &Value) -> String {
     match value {
         Value::Object(map) => {
             let mut fields: Vec<(&String, &Value)> = map.iter().collect();
-            fields.sort_by_key(|(key, _)| *key);
+            fields.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
             let fields: Vec<String> = fields
                 .into_iter()
                 .map(|(key, value)| format!("{}:{}", Value::String(key.clone()), canonical_json(value)))
@@ -243,8 +243,57 @@ pub fn canonical_json(value: &Value) -> String {
             format!("{{{}}}", fields.join(","))
         }
         Value::Array(items) => format!("[{}]", items.iter().map(canonical_json).collect::<Vec<_>>().join(",")),
+        Value::Number(number) => canonical_number(number),
         other => other.to_string(),
     }
+}
+
+/// `Number::toString` of ECMAScript: the shortest digits that read back as the same double, written
+/// out up to 21 places before the point and 6 zeros after it.
+fn canonical_number(number: &Number) -> String {
+    let value = number.as_f64().unwrap_or_default();
+    let shortest = format!("{:e}", value.abs());
+    let (mantissa, exponent) = shortest.split_once('e').unwrap_or((&shortest, "0"));
+    let digits = mantissa.replace('.', "");
+    let point = exponent.parse::<i32>().unwrap_or_default().saturating_add(1);
+    let places = usize::try_from(point).unwrap_or_default();
+    let written = match point {
+        _ if value == 0.0 => return String::from("0"),
+        1..=21 if places >= digits.len() => format!("{digits:0<places$}"),
+        1..=21 => format!("{}.{}", &digits[..places], &digits[places..]),
+        -5..=0 => format!("0.{}{digits}", "0".repeat(usize::try_from(-point).unwrap_or_default())),
+        _ => {
+            let (first, rest) = digits.split_at(1);
+            let fraction = if rest.is_empty() { String::new() } else { format!(".{rest}") };
+            format!("{first}{fraction}e{:+}", point - 1)
+        }
+    };
+    if value < 0.0 { format!("-{written}") } else { written }
+}
+
+/// `value` with every number spelled as the kernel spells it, beside its canonical JSON.
+pub(crate) fn canonical(value: &Value) -> Result<(String, Value), InstallRefusal> {
+    let text = canonical_json(value);
+    let value = serde_json::from_str(&text).map_err(|_| InstallRefusal::Unreadable("definition"))?;
+    Ok((text, value))
+}
+
+/// The kernel's findings about `value`; a definition for a newer app has only that one.
+pub(crate) fn check_grammar(value: &Value) -> Result<(), AdmissionRejection> {
+    if let Some(required) = newer_revision(value) {
+        return check_kernel_revision(u32::try_from(required).unwrap_or(u32::MAX));
+    }
+    decode_package(value).map_err(|errors| AdmissionRejection {
+        diagnostics: errors
+            .into_iter()
+            .map(|error| AdmissionDiagnostic {
+                pointer: error.path,
+                code: AdmissionDiagnosticCode::Definition(error.code),
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+    })
 }
 
 fn sha256_text(text: &str) -> Option<Sha256Digest> {
@@ -284,37 +333,18 @@ pub(crate) fn archive_tree(nodes: &[Value]) -> Result<Vec<ArchiveEntry>, Install
         .collect()
 }
 
-/// Fields the runtime snapshot carries verbatim must have the shape it reads.
-fn check_snapshot_fields(value: &Value) -> Result<(), InstallRefusal> {
-    if !value.get("provider").is_some_and(Value::is_string) {
-        return Err(InstallRefusal::Unreadable("provider"));
-    }
-    let secrets = value.get("secrets").and_then(Value::as_array);
-    if !secrets.is_some_and(|needs| needs.iter().all(|need| need.get("id").is_some_and(Value::is_string))) {
-        return Err(InstallRefusal::Unreadable("secrets"));
-    }
-    if value.get("defaults").is_some_and(|defaults| !defaults.is_object()) {
-        return Err(InstallRefusal::Unreadable("defaults"));
-    }
-    // Per-platform trees are not part of the validator's model, so they cannot be admitted.
-    if value.get("platformTrees").is_some() {
-        return Err(InstallRefusal::Unreadable("platformTrees"));
-    }
-    Ok(())
-}
-
 fn option_spec(option: &OptionWire) -> Result<OptionSpec, InstallRefusal> {
     let unreadable = InstallRefusal::Unreadable("options");
     let kind = match option.kind.as_str() {
         "string" => OptionKind::Text,
-        "number" => OptionKind::Integer,
+        "number" => OptionKind::Number,
         "boolean" => OptionKind::Boolean,
         _ => return Err(unreadable),
     };
     let default = match &option.default {
         None => None,
         Some(Value::String(text)) => Some(OptionValue::Text(text.clone())),
-        Some(Value::Number(number)) => Some(OptionValue::Integer(number.as_i64().ok_or(unreadable.clone())?)),
+        Some(Value::Number(number)) => Some(OptionValue::Number(number.clone())),
         Some(Value::Bool(flag)) => Some(OptionValue::Boolean(*flag)),
         // A sensitive option's default names a credential; it is not a value.
         Some(Value::Object(reference)) if option.sensitive && reference.contains_key("secret") => None,
@@ -412,46 +442,60 @@ fn package_model(
     })
 }
 
-/// Admits `input`: its definition passes `PluginPackageV2` admission, and the ledger row is built
-/// from the validated definition. Every claim the caller makes is checked against it.
-pub fn admit(input: &PackageAdmissionInput<'_>) -> Result<AdmittedLedgerPackage, InstallRefusal> {
+/// The validator's model of a definition of a form this host installs.
+fn read_model(value: &Value, source_key: Option<&str>) -> Result<(DefinitionWire, PluginPackageV2), InstallRefusal> {
     let unreadable = InstallRefusal::Unreadable;
-    let value: Value = serde_json::from_str(input.manifest_json).map_err(|_| unreadable("definition"))?;
-    let wire: DefinitionWire = serde_json::from_value(value.clone()).map_err(|_| unreadable("definition"))?;
-    if wire.schema != PACKAGE_SCHEMA {
-        return Err(unreadable("schema"));
-    }
-    if wire.materialization != "copy" {
+    if value.get("materialization").and_then(Value::as_str) != Some("copy") {
         // A linked folder has no captured tree for the validator to judge.
         return Err(unreadable("materialization"));
     }
-    check_snapshot_fields(&value)?;
+    // Per-platform trees are not part of the validator's model, so they cannot be admitted.
+    if value.get("platformTrees").is_some() {
+        return Err(unreadable("platformTrees"));
+    }
+    let wire = DefinitionWire::deserialize(value).map_err(|_| unreadable("definition"))?;
     let id = PackageId::new(wire.id.clone()).map_err(|_| unreadable("id"))?;
-    if id != input.package_id {
+    let package = package_model(&wire, id, source_key)?;
+    Ok((wire, package))
+}
+
+/// Admits `input`: its definition passes `PluginPackageV2` admission, and the ledger row is built
+/// from the validated definition. Every claim the caller makes is checked against it.
+pub fn admit(input: &PackageAdmissionInput<'_>) -> Result<AdmittedLedgerPackage, InstallRefusal> {
+    let value: Value =
+        serde_json::from_str(input.manifest_json).map_err(|_| InstallRefusal::Unreadable("definition"))?;
+    let (manifest_json, value) = canonical(&value)?;
+    check_grammar(&value).map_err(|mut rejection| {
+        // What this host finds beside it says more precisely which path or digest is wrong.
+        if newer_revision(&value).is_none()
+            && let Ok((_, package)) = read_model(&value, input.source_key)
+            && let Err(own) = validate_definition(&package, &input.target_scope)
+        {
+            rejection.diagnostics.extend(own.diagnostics);
+            rejection.diagnostics.sort();
+        }
+        InstallRefusal::Rejected(rejection)
+    })?;
+    let (wire, package) = read_model(&value, input.source_key)?;
+    if package.id != input.package_id {
         return Err(InstallRefusal::Contradicts("packageId"));
     }
-    let request = AdmissionRequest {
-        package: package_model(&wire, id, input.source_key)?,
-        target_scope: input.target_scope.clone(),
-        option_values: BTreeMap::new(),
-        credential_bindings: BTreeMap::new(),
-    };
-    let admitted = validate_package(&request).map_err(InstallRefusal::Rejected)?;
-    ledger_record(input, &value, &wire, &admitted)
+    let admitted = validate_definition(&package, &input.target_scope).map_err(InstallRefusal::Rejected)?;
+    ledger_record(input, manifest_json, &value, &wire, &admitted)
 }
 
 /// The ledger row of an admitted package.
 fn ledger_record(
     input: &PackageAdmissionInput<'_>,
+    manifest_json: String,
     value: &Value,
     wire: &DefinitionWire,
-    admitted: &AdmittedPackage,
+    admitted: &AdmittedContent,
 ) -> Result<AdmittedLedgerPackage, InstallRefusal> {
     let contradicts = InstallRefusal::Contradicts;
     if input.materialization != (ClaimedMaterialization::Copy { content: admitted.content }) {
         return Err(contradicts("materialization"));
     }
-    let manifest_json = canonical_json(value);
     let manifest_digest = Sha256Digest::hash_bytes(manifest_json.as_bytes());
     if input.manifest_digest != manifest_digest {
         return Err(contradicts("manifestDigest"));

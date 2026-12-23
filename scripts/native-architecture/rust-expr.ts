@@ -15,7 +15,8 @@ export type Expr = { offset: number } & (
   | { kind: "if"; condition: Expr; then: Expr; otherwise?: Expr }
   /** `let P = value` inside a condition, or `matches!(value, P)`. */
   | { kind: "test"; pattern: Pattern; value: Expr }
-  | { kind: "loop"; parts: Expr[]; body: Expr }
+  /** `pattern` is what a `for` binds. */
+  | { kind: "loop"; parts: Expr[]; body: Expr; pattern?: Pattern }
   | { kind: "tuple"; items: Expr[] }
   | { kind: "try"; value: Expr }
   | { kind: "lend"; value: Expr }
@@ -23,7 +24,8 @@ export type Expr = { offset: number } & (
   | { kind: "assign"; target: Expr; value: Expr }
   | { kind: "array"; items: Expr[] }
   | { kind: "text"; value: string }
-  | { kind: "opaque"; parts: Expr[]; text: string }
+  /** `operators` stand between the parts, as written: precedence is not read. */
+  | { kind: "opaque"; parts: Expr[]; text: string; operators?: string[] }
 )
 export type Pattern =
   | { kind: "bind"; name: string; inner?: Pattern }
@@ -296,6 +298,7 @@ export class RustReader {
   }
   private binary(first: Expr, noStruct: boolean): Expr {
     const parts = [first]
+    const operators: string[] = []
     let text = ""
     for (;;) {
       if (this.word("as")) {
@@ -313,10 +316,11 @@ export class RustReader {
         return { kind: "assign", offset: first.offset, target: first, value: written }
       }
       text = operator
+      operators.push(operator)
       if (operator.startsWith("..") && (this.done() || [")", "]", "}", ",", ";"].some(end => this.is(end)) || (noStruct && this.is("{")))) break
       parts.push(this.unary(noStruct))
     }
-    return text ? { kind: "opaque", offset: first.offset, parts, text } : first
+    return text ? { kind: "opaque", offset: first.offset, parts, text, operators } : first
   }
   private unary(noStruct: boolean): Expr {
     const offset = this.offset
@@ -495,12 +499,10 @@ export class RustReader {
     if (this.word("while") || this.word("for")) {
       const loops = this.word("while")
       this.idx += 1
-      if (!loops) {
-        this.pattern()
-        if (this.ident() !== "in") this.fail("expected in")
-      }
+      const pattern = loops ? undefined : this.pattern()
+      if (!loops && this.ident() !== "in") this.fail("expected in")
       const over = this.expr(true)
-      return { kind: "loop", offset, parts: [over], body: this.block() }
+      return { kind: "loop", offset, parts: [over], body: this.block(), pattern }
     }
     const segments = this.pathSegments()
     if (this.is("!") && (this.is("(", 1) || this.is("[", 1) || this.is("{", 1))) {

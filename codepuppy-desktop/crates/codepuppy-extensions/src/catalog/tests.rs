@@ -5,6 +5,7 @@ use serde_json::json;
 
 use super::*;
 use crate::definition::{ConnectorEndpoint, PackageText};
+use crate::package_validator::AdmissionDiagnosticCode;
 
 fn published() -> Value {
     let bundle = include_str!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
@@ -89,4 +90,78 @@ fn a_catalog_with_one_malformed_package_is_refused_whole() {
     assert_eq!(with(&|payload| payload["packages"][0]["extra"] = json!(1)), CatalogRefusal::SchemaInvalid);
     let body = published().to_string();
     assert_eq!(PluginCatalog::read(body.as_bytes(), "1.0"), Err(CatalogRefusal::VersionMismatch));
+}
+
+/// T08: the catalogs `packages/codepuppy-kernel/src/decoder.test.ts` runs. A newer package is set
+/// aside, a malformed one refuses the catalog with the kernel's own findings about it.
+#[test]
+fn shared_corpus_catalogs_keep_or_refuse_the_same_packages() {
+    let corpus = crate::tests::corpus::definitions();
+    let cases = corpus["cases"].as_array().unwrap();
+    for item in corpus["catalogs"].as_array().unwrap() {
+        let name = item["name"].as_str().unwrap();
+        let envelopes = item["packages"].as_array().unwrap().iter().map(|envelope| {
+            let mut envelope = envelope.clone();
+            let case = envelope.as_object_mut().unwrap().remove("case").unwrap();
+            let case = cases.iter().find(|item| item["name"] == case).unwrap();
+            let manifest: Value = serde_json::from_str(&crate::tests::corpus::text(&corpus, case)).unwrap();
+            if envelope.get("id").is_none() {
+                envelope["id"] = manifest["id"].clone();
+            }
+            envelope["manifest"] = manifest;
+            envelope
+        });
+        let catalog = read(&json!({
+            "schema": CATALOG_SCHEMA,
+            "version": "2026-12-23.1",
+            "generatedAt": "2026-12-23T00:00:00Z",
+            "kernelRevision": item.get("kernelRevision").cloned().unwrap_or(json!(9)),
+            "packages": envelopes.collect::<Vec<_>>(),
+        }));
+        let refusal = match (&item["kernel"], catalog) {
+            (Value::Array(_), Err(refusal)) => refusal,
+            (kept @ Value::Object(_), Ok(catalog)) => {
+                let usable: Vec<&str> = catalog.packages.iter().map(|package| package.definition.id.as_str()).collect();
+                let newer: Vec<&str> = catalog.needs_newer_app.iter().map(PackageId::as_str).collect();
+                assert_eq!(json!({ "usable": usable, "needsNewerApp": newer }), *kept, "{name}");
+                continue;
+            }
+            (_, answer) => panic!("{name}: {answer:?}"),
+        };
+        // The kernel's findings when it is the definition that is refused, and otherwise this host's own reason.
+        match &refusal {
+            CatalogRefusal::Package { id, refusal: InstallRefusal::Rejected(rejection) } => {
+                let index = item["packages"].as_array().unwrap().len() - 1;
+                let found: Vec<Value> = rejection
+                    .diagnostics
+                    .iter()
+                    .map(|found| {
+                        let code = match &found.code {
+                            AdmissionDiagnosticCode::Definition(code) => code.as_str(),
+                            AdmissionDiagnosticCode::UnsupportedKernelRevision { .. } => "kernel-too-old",
+                            other => panic!("{name}: {other:?}"),
+                        };
+                        json!([code, format!("/packages/{index}/manifest{}", found.pointer)])
+                    })
+                    .collect();
+                assert_eq!((json!(found), &item["native"]), (item["kernel"].clone(), &Value::Null), "{name}");
+                assert_eq!(*id, refused_id(&corpus, &item["packages"][index]), "{name}");
+            }
+            CatalogRefusal::Package { id, refusal } => {
+                let reasons = crate::tests::corpus::own_reasons(refusal).join(", ");
+                assert_eq!(json!(format!("Package({}, {reasons})", id.as_str())), item["native"], "{name}");
+            }
+            CatalogRefusal::DuplicatePackage(id) => {
+                assert_eq!(json!(format!("DuplicatePackage({})", id.as_str())), item["native"], "{name}");
+            }
+            other => assert_eq!(json!(format!("{other:?}")), item["native"], "{name}"),
+        }
+    }
+}
+
+/// The id an envelope of the corpus gives its package: its own, or the one of the definition.
+fn refused_id(corpus: &Value, envelope: &Value) -> PackageId {
+    let case = corpus["cases"].as_array().unwrap().iter().find(|case| case["name"] == envelope["case"]).unwrap();
+    let manifest: Value = serde_json::from_str(&crate::tests::corpus::text(corpus, case)).unwrap();
+    PackageId::new(envelope.get("id").unwrap_or(&manifest["id"]).as_str().unwrap()).unwrap()
 }

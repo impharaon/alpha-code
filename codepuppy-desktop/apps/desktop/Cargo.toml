@@ -114,8 +114,8 @@ name = "c5_product_entrypoints_g8"
 path = "../../tests/integration/c5_product_entrypoints_g8.rs"
 
 [[test]]
-name = "t09_t23_packaging_g10"
-path = "../../tests/integration/t09_t23_packaging_g10.rs"
+name = "candidate_packaging_and_backup"
+path = "../../tests/integration/candidate_packaging_and_backup.rs"
 
 [[test]]
 name = "engine_connectors"
@@ -129,9 +129,9 @@ path = "../../tests/scenarios/hc05_full_journey.rs"
 workspace = true
 
 [[test]]
-name = "t22_candidate_journey"
-path = "../../tests/scenarios/t22_candidate_journey.rs"
+name = "candidate_core_journey"
+path = "../../tests/scenarios/candidate_core_journey.rs"
 
 [[test]]
-name = "t25_runtime_benchmarks"
-path = "../../tests/scenarios/t25_runtime_benchmarks.rs"
+name = "candidate_runtime_benchmarks"
+path = "../../tests/scenarios/candidate_runtime_benchmarks.rs"

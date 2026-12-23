@@ -36,7 +36,7 @@
         },
         {
           "claim": "The same contracts together",
-          "file": "tests/integration/t09_t23_packaging_g10.rs",
+          "file": "tests/integration/candidate_packaging_and_backup.rs",
           "test": "the_windows_side_of_a_root_an_engine_and_a_launcher_is_the_owners_alone"
         }
       ],

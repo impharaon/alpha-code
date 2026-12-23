@@ -124,6 +124,24 @@ pub struct Gateway {
     /// Where the application's proxy of the engine started last listens.
     proxy: Mutex<Option<u16>>,
     platform: Arc<Mutex<PlatformState>>,
+    accepted: AtomicU64,
+    requests: AtomicU64,
+    tunnels: AtomicU64,
+}
+
+/// The connections the port accepted so far, and what they were for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatewayTraffic {
+    pub accepted: u64,
+    pub requests: u64,
+    pub tunnels: u64,
+}
+
+impl GatewayTraffic {
+    /// How many asked for nothing.
+    pub fn unexplained(&self) -> u64 {
+        self.accepted - self.requests - self.tunnels
+    }
 }
 
 impl Gateway {
@@ -135,10 +153,14 @@ impl Gateway {
             answers: Mutex::default(),
             proxy: Mutex::default(),
             platform: Arc::clone(&world.platform.state),
+            accepted: AtomicU64::default(),
+            requests: AtomicU64::default(),
+            tunnels: AtomicU64::default(),
         });
         let serving = Arc::clone(&gateway);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                serving.accepted.fetch_add(1, Ordering::SeqCst);
                 let serving = Arc::clone(&serving);
                 // A client that is gone ends its own connection only.
                 thread::spawn(move || serving.serve(&stream).ok());
@@ -161,6 +183,7 @@ impl Gateway {
         if verb[..known] != *b"CONNECT" {
             return exchange(stream, &|asked| self.answer(asked));
         }
+        self.tunnels.fetch_add(1, Ordering::SeqCst);
         let proxy = *self.proxy.lock().unwrap();
         let Some(proxy) = proxy else {
             let mut stream = stream;
@@ -179,6 +202,7 @@ impl Gateway {
     }
 
     fn answer(&self, asked: &Asked) -> Reply {
+        self.requests.fetch_add(1, Ordering::SeqCst);
         if asked.line != "POST /v1/chat/completions" {
             return Platform::answer(&self.platform, asked);
         }
@@ -233,7 +257,14 @@ impl Gateway {
         self.calls.lock().unwrap().iter().filter(|call| !call.names_the_session()).cloned().collect()
     }
 
-    /// Every request, the ones that name a session included.
+    pub fn traffic(&self) -> GatewayTraffic {
+        let now = |count: &AtomicU64| count.load(Ordering::SeqCst);
+        // What explains a connection is read first, so one that is just accepted is never missed.
+        let (requests, tunnels) = (now(&self.requests), now(&self.tunnels));
+        GatewayTraffic { accepted: now(&self.accepted), requests, tunnels }
+    }
+
+    /// Every request to the model, the ones that name a session included.
     pub fn calls(&self) -> usize {
         self.calls.lock().unwrap().len()
     }

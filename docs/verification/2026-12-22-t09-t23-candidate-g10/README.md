@@ -22,7 +22,7 @@ macOS 的结果不能代替 Windows。G10 会拒绝没有本平台主机事实�
 
 ```sh
 export CARGO_TARGET_DIR=<工作树以外的目录>   # node 22.22.3 与 bun 须在 PATH
-cargo test --manifest-path codepuppy-desktop/Cargo.toml -p codepuppy-desktop --test t09_t23_packaging_g10
+cargo test --manifest-path codepuppy-desktop/Cargo.toml -p codepuppy-desktop --test candidate_packaging_and_backup
 bun scripts/native-package/build-candidate.ts --out <工作树以外的目录>
 bun scripts/native-package/verify-candidate.ts --bundle <该目录>/CodePuppyNative.app --evidence docs/verification/2026-12-22-t09-t23-candidate-g10
 bun test ./scripts/native-architecture/g10.test.ts
@@ -65,7 +65,7 @@ bun test ./scripts/native-architecture/g10.test.ts
 
 ## T09 数据根、备份与共存
 
-用例都在 [`t09_t23_packaging_g10.rs`](../../../codepuppy-desktop/tests/integration/t09_t23_packaging_g10.rs)。
+用例都在 [`candidate_packaging_and_backup.rs`](../../../codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs)。
 
 | 用例 | 观察到的结果 |
 | --- | --- |

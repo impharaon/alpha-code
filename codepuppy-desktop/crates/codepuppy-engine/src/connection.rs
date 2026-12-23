@@ -107,6 +107,15 @@ pub struct DisconnectReport {
     pub unconfirmed: usize,
 }
 
+/// The sockets a connection opened to its engine. Each request and each event stream has one of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineTraffic {
+    /// Answered or not.
+    pub requests: u64,
+    /// The attempts that failed included.
+    pub event_streams: u64,
+}
+
 struct Connection {
     identity: ConnectionIdentity,
     client: EngineHttpClient,
@@ -229,6 +238,14 @@ impl EngineConnectionHandle {
 
     pub fn subscription(&self) -> &EngineSubscription {
         &self.inner.subscription
+    }
+
+    /// What this connection has opened to its engine since it was made, whatever has ended by now.
+    pub fn traffic(&self) -> EngineTraffic {
+        EngineTraffic {
+            requests: self.inner.client.requests_begun(),
+            event_streams: self.inner.subscription.streams_begun(),
+        }
     }
 
     /// The engine's stored history of a session, its queued prompts and whether it runs, to

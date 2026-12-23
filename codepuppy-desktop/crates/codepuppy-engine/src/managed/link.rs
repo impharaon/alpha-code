@@ -128,6 +128,7 @@ struct State {
     /// Requests of the host that ended without their answer.
     unconfirmed: usize,
     heartbeat: Option<EngineHeartbeat>,
+    heartbeats: u64,
     /// Streams someone holds or is about to be given, by channel.
     streams: HashMap<u32, Inbox>,
     next_stream: u32,
@@ -230,6 +231,7 @@ impl Shared {
             }
             SidecarInbound::Heartbeat(beat) => {
                 state.heartbeat = Some(*beat);
+                state.heartbeats += 1;
                 return;
             }
             message if message.method().is_some() => match state.ledger.admit(&inbound) {
@@ -358,6 +360,7 @@ impl Link {
                 outcomes: HashMap::new(),
                 unconfirmed: 0,
                 heartbeat: None,
+                heartbeats: 0,
                 streams: HashMap::new(),
                 next_stream: stream::FIRST_CHANNEL,
                 ended: false,
@@ -498,6 +501,10 @@ impl Link {
 
     pub fn heartbeat(&self) -> Option<EngineHeartbeat> {
         self.shared.state().heartbeat
+    }
+
+    pub fn heartbeats(&self) -> u64 {
+        self.shared.state().heartbeats
     }
 
     /// The last lines the engine printed, without credentials.

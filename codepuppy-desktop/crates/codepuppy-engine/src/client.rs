@@ -502,6 +502,11 @@ impl EngineHttpClient {
         }
     }
 
+    /// How many requests were sent so far, answered or not. Each has a socket of its own.
+    pub(crate) fn requests_begun(&self) -> u64 {
+        self.inner.exchanges.begun()
+    }
+
     /// Refuses new requests from now on.
     pub(crate) fn close(&self) {
         self.inner.exchanges.close();

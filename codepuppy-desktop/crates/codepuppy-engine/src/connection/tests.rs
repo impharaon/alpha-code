@@ -283,6 +283,12 @@ fn a_prompt_delivered_while_disconnected_appears_once_after_reconnecting() {
     let ids: Vec<_> = timeline.messages().iter().map(|message| message.id.as_str()).collect();
     assert_eq!((ids.as_slice(), timeline.dock().queue().len()), (["msg_1"].as_slice(), 0));
     assert!(matches!(timeline.status(), ExecutionStatus::Running { .. } | ExecutionStatus::Idle));
+
+    // What it opened stays counted after it ended, each socket for what it was opened for.
+    let received = server.lines();
+    let streams = received.iter().filter(|line| line.contains("/api/event")).count();
+    let requests = u64::try_from(received.len() - streams).unwrap();
+    assert_eq!((handle.traffic(), streams), (EngineTraffic { requests, event_streams: 2 }, 2));
 }
 
 #[test]

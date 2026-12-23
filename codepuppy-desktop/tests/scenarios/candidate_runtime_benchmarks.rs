@@ -30,6 +30,7 @@ mod support;
 mod wave2;
 
 use std::collections::BTreeSet;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -37,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use candidate::*;
-use codepuppy_contracts::entities::EnginePurpose;
+use codepuppy_contracts::entities::{EnginePurpose, InstallScope};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -45,10 +46,12 @@ use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeInvariantReport, ZeroPerRun};
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_engine::{EngineTraffic, ManagedEngineProcess};
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
+use packages::pid;
 use production::{CountingKeys, account_of};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -150,6 +153,7 @@ fn cpu_ms(text: &str) -> f64 {
 /// This process and everything that descends from it.
 fn tree() -> Vec<Process> {
     let listing = Command::new("/bin/ps").args(["-axwwo", "pid=,ppid=,rss=,time=,command="]).output().unwrap();
+    assert!(listing.status.success(), "{listing:?}");
     let listed: Vec<(u32, Process)> = String::from_utf8_lossy(&listing.stdout)
         .lines()
         .map(|line| {
@@ -175,31 +179,28 @@ fn tree() -> Vec<Process> {
     listed.into_iter().map(|(_, process)| process).filter(ours).collect()
 }
 
-/// The connections `processes` hold, each once although both of its ends may be theirs.
-fn connections_of(processes: &[Process]) -> BTreeSet<[String; 2]> {
-    let pids = processes.iter().map(|process| process.pid.to_string()).collect::<Vec<_>>().join(",");
-    let listed = Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-a", "-p", &pids, "-iTCP", "-sTCP:ESTABLISHED", "-Fn"])
-        .output()
-        .unwrap();
-    let mut found = BTreeSet::new();
-    for line in String::from_utf8_lossy(&listed.stdout).lines() {
-        if let Some((from, to)) = line.strip_prefix('n').and_then(|name| name.split_once("->")) {
-            let mut ends = [from.to_owned(), to.to_owned()];
-            ends.sort();
-            found.insert(ends);
-        }
-    }
-    found
+/// The connections in `sockets`, each once although both of its ends may be there.
+fn connections_in(sockets: Vec<Socket>) -> usize {
+    let ends = sockets.into_iter().filter(Socket::is_established).map(|mut socket| {
+        socket.ends.sort();
+        socket.ends
+    });
+    ends.collect::<BTreeSet<_>>().len()
 }
 
 fn resources() -> Value {
-    let processes = tree();
+    // A process may end between the two looks; then both are taken again.
+    let look = || {
+        let processes = tree();
+        let pids: Vec<u32> = processes.iter().map(|process| process.pid).collect();
+        sockets_of(&pids).map(|sockets| (processes, connections_in(sockets)))
+    };
+    let (processes, connections) = look().or_else(|_| look()).unwrap();
     json!({
         "treeMemoryBytes": processes.iter().map(|process| process.resident_bytes).sum::<u64>(),
         "cpuTimeMs": processes.iter().map(|process| process.cpu_ms).sum::<f64>(),
         "processCount": processes.len(),
-        "connectionCount": connections_of(&processes).len(),
+        "connectionCount": connections,
     })
 }
 
@@ -363,6 +364,44 @@ fn mark_of(host: &DesktopHost, milestone: StartupMilestone) -> Option<u64> {
     Some(made + timeline.elapsed_nanos(milestone)?)
 }
 
+/// The connections one engine accepted since it was started, whether or not they are gone, and what opened them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EngineConnectionsSeen {
+    accepted: u64,
+    opened: EngineTraffic,
+    bridge_checks: u64,
+}
+
+impl EngineConnectionsSeen {
+    fn look(accepted: &mut Accepted, process: &ManagedEngineProcess) -> Self {
+        let accepted = accepted.look().unwrap();
+        Self { accepted, opened: process.connection().unwrap().traffic(), bridge_checks: process.bridge_checks() }
+    }
+
+    /// How many of them nothing explains. An error when the system saw fewer than were opened: then the looks
+    /// missed some, and one more could have been among them.
+    fn unexplained(&self) -> Result<u64, String> {
+        let explained = self.opened.requests + self.opened.event_streams + self.bridge_checks;
+        self.accepted.checked_sub(explained).ok_or_else(|| format!("fewer were seen than opened: {self:?}"))
+    }
+
+    /// Looks until everything is explained, for as long as a check of the bridge may still be on its way.
+    fn settled(accepted: &mut Accepted, process: &ManagedEngineProcess) -> Self {
+        let began = Instant::now();
+        loop {
+            let seen = Self::look(accepted, process);
+            if seen.unexplained() == Ok(0) || began.elapsed() > WATCHED {
+                return seen;
+            }
+        }
+    }
+}
+
+/// How many of `there`, which are numbered from zero, there are.
+fn numbered(there: impl Fn(usize) -> bool) -> usize {
+    (0..).take_while(|index| there(*index)).count()
+}
+
 /// Starts on what is there, uses it, leaves it idle and ends it. Returns what was measured.
 fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let clock = RunningClock::start();
@@ -403,6 +442,11 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
         offers(rt, "models/picker-option-platform", FLASH).is_some()
     });
     let offered = Instant::now();
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+    assert!(tree().iter().any(|one| one.pid == process.pid()), "the engine is a child of the application");
+    let port = port_of(&process);
+    let mut engine_accepted = Accepted::by(port, picker);
+    engine_accepted.look().unwrap();
     choose(&mut rt, "models/picker-option-platform", FLASH);
     go(&mut rt, Surface::Workspace);
     fill(&mut rt, "workspace/folder-input", machine.world.directory().as_str());
@@ -416,6 +460,7 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     until_within(&mut rt, ENGINE_PATIENCE, "the first answer", |rt| shows(rt, "answer one"));
     let answered = Instant::now();
     idle(&mut rt, &host);
+    engine_accepted.look().unwrap();
     let after = |from: Instant, milestone| {
         let from = u64::try_from(from.duration_since(clock.origin).as_nanos()).unwrap();
         mark_of(&host, milestone).map(|at| Duration::from_nanos(at.checked_sub(from).unwrap()).as_secs_f64() * 1_000.0)
@@ -431,26 +476,29 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
         Sent::press(&mut rt, "what time is it");
         until_within(&mut rt, ENGINE_PATIENCE, &end, |rt| shows(rt, &end));
         idle(&mut rt, &host);
+        engine_accepted.look().unwrap();
         let turns = machine.gateway.turns();
         let [requested, completed] = turns.last_chunk().unwrap();
         let said = completed.texts("tool").pop().unwrap();
         let began: f64 = said.trim().parse().unwrap_or_else(|_| panic!("the tool said {said:?}"));
-        let requested_ms = clock.origin_ms + requested.at.duration_since(clock.origin).as_secs_f64() * 1_000.0;
-        let completed_ms = completed.at.duration_since(requested.at).as_secs_f64() * 1_000.0;
+        let at = |call: &ModelCall| clock.origin_ms + call.at.duration_since(clock.origin).as_secs_f64() * 1_000.0;
         assert_eq!(turns.len(), 3 + 2 * index);
-        tools.push((began * 1_000.0 - requested_ms, completed_ms));
+        tools.push((began * 1_000.0 - at(requested), at(completed) - began * 1_000.0));
     }
 
     let working = resources();
-    let process = activator.process(EnginePurpose::Interactive).unwrap();
-    assert!(tree().iter().any(|one| one.pid == process.pid()), "the engine is a child of the application");
-    let port = port_of(&process);
-    let handle = process.connection().unwrap().clone();
-    let known = (0..order.connectors)
-        .filter(|index| matches!(handle.connector(&format!("connector-{index}"), None), Ok(Some(_))))
-        .count();
-    drop((handle, process));
+    let package = |name: String| host.package_state(&pid(&format!("acme:{name}")), &InstallScope::Global).is_some();
+    let installed = json!({
+        "plugins": numbered(|index| package(format!("plugin-{index}"))),
+        "connectors": numbered(|index| package(format!("connector-{index}"))),
+        "providers": host.models_snapshot().custom_providers.map_or(0, |list| list.entries().len()),
+    });
+    let handle = process.connection().unwrap();
+    let known = numbered(|index| matches!(handle.connector(&format!("connector-{index}"), None), Ok(Some(_))));
     count_unused(&mut counted, "working", &host, &machine);
+    let live = count(connections_to(port).len());
+    let engine_seen = EngineConnectionsSeen::settled(&mut engine_accepted, &process);
+    drop(process);
     let started = std::fs::read_to_string(started_file(order)).unwrap_or_default().lines().count();
     let diagnostics = host.runtime_diagnostics();
     let engines = diagnostics.activations().iter().filter(|entry| entry.kind == Some(ResourceKind::Engine)).count();
@@ -465,8 +513,11 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
         let refused = machine.world.network.refused.lock().unwrap().len();
         counted.add(Z::UnusedConnections, "requests to anywhere else", count(refused));
         counted.add(Z::DuplicateSharedStarts, "engines beyond the first", count(engines).saturating_sub(1));
-        let streams = count(connections_to(port).len());
-        counted.add(Z::DuplicateSharedConnections, "event streams beyond the first", streams.saturating_sub(1));
+        let unexplained = engine_seen.unexplained().unwrap();
+        counted.add(Z::UnusedConnections, "to the engine, for no request, stream or check", unexplained);
+        counted.add(Z::DuplicateSharedConnections, "streams open at once beyond the first", live.saturating_sub(1));
+        let streams = engine_seen.opened.event_streams;
+        counted.add(Z::DuplicateSharedConnections, "streams ever opened beyond the first", streams.saturating_sub(1));
         counted.add(Z::FullManifestScansPerSend, "full scans in sends", counters.full_scans_in_sends);
         let read_by_sends = counters.manifest_scans - count(order.plugins + order.connectors);
         counted.add(Z::FullManifestScansPerSend, "manifests read more than once", read_by_sends);
@@ -487,6 +538,9 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
         host_of(rt).resource_states(ResourceKind::Engine).iter().all(|state| *state == RuntimeState::Dormant)
     });
     let reclaimed = resources();
+    // Nothing asks the model any more.
+    let gateway = machine.gateway.traffic();
+    counted.add(ZeroPerRun::UnusedConnections, "to the gateway, for no request and no tunnel", gateway.unexplained());
     let kept = account(&host) == signed_in && host.models_snapshot().send_block.is_none();
     counted.add(ZeroPerRun::IdleAuthorizationLoss, "sign-ins lost", u64::from(!kept));
     let keys_again = count(machine.world.keys.asked() - asked_keys);
@@ -514,6 +568,12 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let measured = json!({
         "engine": { "source": machine.source, "entry": machine.install.entry },
         "population": { "plugins": order.plugins, "connectors": order.connectors, "providers": order.providers },
+        // What the application had, and what the engine and the packages themselves say of it.
+        "found": {
+            "installed": installed,
+            "connectorsKnownToTheEngine": known,
+            "connectorsStarted": started,
+        },
         // Milliseconds after `ProcessEntry`.
         "milestones": {
             "ProcessEntry": 0,
@@ -527,9 +587,10 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
             "EngineHttpReady": http.0,
             "ExtensionActivated": extension.0,
             "FirstMessageAdmitted": admitted.0,
-            "BeforeModelDispatch": since(model[0].at),
+            "ModelServerAsked": since(model[0].at),
             "FirstAnswerShown": since(answered),
         },
+        // Between what the application itself noted, or what this program did to it.
         "durationsMs": {
             "frame": since(first_frame),
             "interactive": since(input_ready),
@@ -537,13 +598,17 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
             "extensionActivated": extension.1,
             "modelsOffered": offered.duration_since(picker).as_secs_f64() * 1_000.0,
             "admission": admitted.1,
-            "localBeforeModel": first.after(model[0].at),
             "permissionContext": contexts[0],
-            "firstToolAcquire": tools[0].0,
-            "firstTool": tools[0].1,
-            "repeatToolAcquire": tools[1].0,
-            "repeatTool": tools[1].1,
             "shutdown": ended,
+        },
+        // Begins or ends where the engine is: seen by the model server when it had read a request, or said by
+        // the command itself. `SPANS` in `scripts/native-package/benchmarks.ts` says what each stands for.
+        "loopbackObservedMs": {
+            "sendToModelServerObservedMs": first.after(model[0].at),
+            "firstModelRequestToToolProcessObservedMs": tools[0].0,
+            "firstToolProcessToNextModelObservedMs": tools[0].1,
+            "repeatModelRequestToToolProcessObservedMs": tools[1].0,
+            "repeatToolProcessToNextModelObservedMs": tools[1].1,
         },
         "permissionContextsMs": contexts,
         "resources": { "settled": settled, "working": working, "idle": reclaimed },
@@ -559,7 +624,21 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
             .iter()
             .map(|(reason, times)| (format!("{reason:?}"), json!(times)))
             .collect::<Map<_, _>>(),
-        "connectorsKnownToTheEngine": known,
+        // From the start of each server until the work was done, whatever had ended by then.
+        "connections": {
+            "engine": {
+                "accepted": engine_seen.accepted,
+                "requests": engine_seen.opened.requests,
+                "eventStreams": engine_seen.opened.event_streams,
+                "bridgeChecks": engine_seen.bridge_checks,
+                "openWhileWorking": live,
+            },
+            "gateway": {
+                "accepted": gateway.accepted,
+                "requests": gateway.requests,
+                "tunnels": gateway.tunnels,
+            },
+        },
         "zeroPerRun": ZeroPerRun::ALL
             .map(|invariant| (invariant.name(), json!(counted.report.observed(invariant))))
             .into_iter()
@@ -569,6 +648,63 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     drop(activator);
     std::mem::forget(machine);
     (counted.report, measured)
+}
+
+#[test]
+fn a_failed_look_at_the_sockets_is_an_error_and_not_zero() {
+    // What `lsof -nP -p 71,72 -FpftPnT` said on macOS 26, cut to one file of each kind.
+    let listed = "p71\nfcwd\ntDIR\nn/private/tmp\nf5\ntunix\nn->0x37c6\nf9\ntIPv4\nPTCP\nn127.0.0.1:50001->127.0.0.1:50000\nTST=ESTABLISHED\nTQR=0\nTQS=0\nf11\ntIPv4\nPTCP\nn127.0.0.1:50000\nTST=LISTEN\np72\nfcwd\ntDIR\nn/\n";
+    let found = sockets_in(true, listed, &[71, 72]).unwrap();
+    let ends = ["127.0.0.1:50001", "127.0.0.1:50000"].map(String::from);
+    assert_eq!((found.len(), found[0].process, found[0].is_established()), (1, 71, true));
+    assert_eq!((&found[0].descriptor[..], &found[0].ends), ("9", &ends));
+    // It ends with 1 for a process that is gone, and says nothing about one it may not look into.
+    for (succeeded, listed, asked) in [
+        (false, "", vec![71]),
+        (false, listed, vec![71, 72]),
+        (true, "", vec![71]),
+        (true, listed, vec![71, 72, 73]),
+        (true, "p71\nf9\ntIPv4\nPTCP\nn127.0.0.1:1->127.0.0.1:2\n", vec![71]),
+        (true, "pnobody\n", vec![71]),
+    ] {
+        sockets_in(succeeded, listed, &asked).unwrap_err();
+    }
+    let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
+    gone.wait().unwrap();
+    sockets_of(&[std::process::id(), gone.id()]).unwrap_err();
+
+    let head = "Active Internet connections (including servers)\nProto Recv-Q Send-Q  Local Address  Foreign Address  (state)\n";
+    let listed =
+        format!("{head}tcp4 0 0 127.0.0.1.50000 127.0.0.1.50001 TIME_WAIT\ntcp4 0 0 127.0.0.1.50000 *.* LISTEN\n");
+    assert_eq!(clients_in(true, &listed, 50000), Ok(BTreeSet::from([50001])));
+    for (succeeded, listed) in [(false, &listed[..]), (true, ""), (true, "tcp4\n"), (true, &format!("{head}tcp4\n"))] {
+        clients_in(succeeded, listed, 50000).unwrap_err();
+    }
+}
+
+#[test]
+fn a_connection_that_came_and_went_between_two_looks_is_counted() {
+    let began = Instant::now();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = server.local_addr().unwrap();
+    let connect = || (TcpStream::connect(address).unwrap(), server.accept().unwrap());
+    let mut accepted = Accepted::by(address.port(), began);
+    assert_eq!(accepted.look(), Ok(0));
+    let _stream = connect();
+    let request = connect();
+    drop(request);
+    assert_eq!(accepted.look(), Ok(2));
+    let opened = EngineTraffic { requests: 1, event_streams: 1 };
+    let seen = |accepted| EngineConnectionsSeen { accepted, opened, bridge_checks: 0 };
+    assert_eq!(seen(2).unexplained(), Ok(0));
+
+    // One more that is gone before anybody looks, and that a look at what is open does not show.
+    drop(connect());
+    assert_eq!(connections_to(address.port()).len(), 1);
+    assert_eq!(seen(accepted.look().unwrap()).unexplained(), Ok(1));
+    // Fewer than were opened: the looks missed some, so nothing is known.
+    seen(1).unexplained().unwrap_err();
+    Accepted::by(address.port(), began.checked_sub(Duration::from_secs(600)).unwrap()).look().unwrap_err();
 }
 
 #[test]
@@ -594,8 +730,14 @@ fn a_run_measures_every_duration_and_counts_every_invariant_as_zero() {
     fill_data_root(&order);
     let (report, measured) = measure(&Order { starts: 1, spawned_at_ms: epoch_ms(), ..order });
     assert_eq!(report.verify(), Ok(()), "{:#}", measured["zeroPerRunParts"]);
-    for (name, value) in measured["durationsMs"].as_object().unwrap() {
-        assert!(value.as_f64().is_some_and(|value| value >= 0.0), "{name}: {value}");
+    for spans in ["durationsMs", "loopbackObservedMs"] {
+        for (name, value) in measured[spans].as_object().unwrap() {
+            assert!(value.as_f64().is_some_and(|value| value >= 0.0), "{name}: {value}");
+        }
     }
+    let installed = json!({ "plugins": 3, "connectors": 2, "providers": 2 });
+    let found = json!({ "installed": installed, "connectorsKnownToTheEngine": 2, "connectorsStarted": 0 });
+    assert_eq!(measured["found"], found);
+    assert_eq!(measured["connections"]["engine"]["eventStreams"], json!(1));
     assert_eq!(measured["counters"]["manifestScans"], json!(5), "each package is read once");
 }

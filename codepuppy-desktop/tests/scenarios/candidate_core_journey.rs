@@ -6,6 +6,10 @@
 //!
 //! `scripts/native-package/verify-t22-t25.ts` runs it against a candidate, away from the repository, and
 //! keeps the lines that begin with [`TRACE`]: the ids one action has at every layer it goes through.
+//!
+//! The next start assembles the desktop again over the data root the first one left, in this same process;
+//! its engine is a new process. The packaged program itself is started again by `--headless-smoke` and
+//! `--engine-smoke` only, which go through none of these steps.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -357,11 +361,15 @@ fn the_application_ends(run: Run) {
     assert!(!group.status.success(), "a process of the engine's group is left");
     trace(
         "shutdown",
-        &json!({ "enginePid": process.pid(), "ownedChildrenAfterExit": report.owned_children_remaining }),
+        &json!({
+            "desktopPid": std::process::id(),
+            "enginePid": process.pid(),
+            "ownedChildrenAfterExit": report.owned_children_remaining,
+        }),
     );
 }
 
-/// The next start shows what the first one left, asks the model nothing for it, and goes on with the
+/// The next start, of another host in this process, shows what the first one left, asks the model nothing for it, and goes on with the
 /// same chat, which a link with its folder opens: a start does not open the last folder by itself. The
 /// command allowed for good is still allowed.
 fn the_next_start_goes_on(machine: &Machine, session: &SessionId, said: &[&str]) {

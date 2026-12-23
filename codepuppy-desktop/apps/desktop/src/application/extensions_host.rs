@@ -104,7 +104,7 @@ use codepuppy_storage::{
     LedgerCommit, PackagesDb, PackagesDbError, RuntimeEntry, RuntimePackage, RuntimeScope, RuntimeSnapshotInputs, TxOp,
     read_raw, relative_path, resolve_data_layout, resolve_engine_storage_paths, write_durable,
 };
-use feature_customization::ConnectorTransport;
+use feature_customization::{ConnectorTransport, OptionRow, OptionValue};
 use serde_json::{Value, json};
 
 use crate::composition::PlatformWriteHardening;
@@ -232,6 +232,8 @@ pub struct PackageView {
     pub quarantined: bool,
     /// Whether the project of a project-scoped package has not answered the trust prompt yet.
     pub awaits_project_trust: bool,
+    /// The options its definition declares, with what they are set to.
+    pub options: Vec<OptionRow>,
 }
 
 /// An install a window was asked to agree to. Agreeing covers exactly `definition`.
@@ -269,6 +271,8 @@ pub struct ExtensionsView {
     pub skills: Vec<AskedSkill>,
     /// The last command the user approved for running outside the fence that this app cannot run there.
     pub unserved_shell: Option<String>,
+    /// The connectors that went on or off since the engine that runs was told.
+    pub turned: Vec<ConnectorTurn>,
 }
 
 impl ExtensionsView {
@@ -315,6 +319,28 @@ pub struct ConnectorLaunch {
     pub directory: Option<CanonicalDirectory>,
 }
 
+/// A connector whose package was switched on or off, removed, or taken out of use because its code broke.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectorTurn {
+    /// What the engine calls it.
+    pub name: String,
+    /// The project its package is installed for; `None` for one that applies everywhere.
+    pub project: Option<CanonicalDirectory>,
+    /// Where a remote one is, when nothing has to be filled in there.
+    pub address: Option<String>,
+    pub is_on: bool,
+}
+
+/// A file of a project that a window shows, as it was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownFile {
+    pub window: WindowId,
+    pub project: CanonicalDirectory,
+    /// Its path below `project`.
+    pub path: String,
+    pub content: Sha256Digest,
+}
+
 /// One running instance of a connector.
 pub trait ConnectorInstance: Send + Sync {
     /// Whether it answers the MCP handshake now. Runs off the frame.
@@ -332,6 +358,10 @@ pub trait ConnectorLauncher: Send + Sync {
         launch: &ConnectorLaunch,
         context: &StartContext,
     ) -> Result<Arc<dyn ConnectorInstance>, StartFailure>;
+
+    /// Has whatever runs connectors by itself follow `turned`: a call or a question to the user that is
+    /// under way in one that went off ends there, once. Runs off the frame and starts nothing for it.
+    fn follow(&self, _turned: &[ConnectorTurn]) {}
 }
 
 /// A start failed because the connector's service wants the user to sign in.
@@ -937,6 +967,11 @@ pub struct ExtensionsHost {
     /// The skills that wait for the user, as the ledger had it when that last changed.
     asked_skills: Vec<AskedSkill>,
     unserved_shell: Option<String>,
+    turned: Vec<ConnectorTurn>,
+    /// The package the user was last asked to sign in for.
+    signing_in: Option<PackageKey>,
+    /// The files the windows showed when they were last looked at.
+    shown: Vec<ShownFile>,
     credentials: Arc<PackageCredentials>,
     /// Host-code attempts the engine asked for, as the ledger last recorded them.
     attempts: HashMap<HostCodeAttemptId, HostCodeAttemptRecord>,
@@ -984,6 +1019,66 @@ fn connectors_of(package: &RuntimePackage) -> Vec<ConnectorDefinition> {
     let entries: Vec<Value> =
         package.entries.iter().filter(|entry| entry.enabled).map(|entry| entry.entry.clone()).collect();
     connector_definitions(&entries, &package.secrets)
+}
+
+/// The connectors of the packages in `snapshot` that may run. A package whose code broke is out of use as a
+/// whole until the user lets it back in.
+fn connectors_on(snapshot: Option<&ExtensionRuntimeSnapshotV1>) -> Vec<ConnectorTurn> {
+    let packages = snapshot.into_iter().flat_map(|snapshot| &snapshot.packages);
+    let usable = packages.filter(|package| !package.entries.iter().any(|entry| entry.tripped));
+    let on = usable.flat_map(|package| {
+        let project = match &package.scope {
+            RuntimeScope::Global => None,
+            RuntimeScope::Project { project_path, .. } => CanonicalDirectory::new(project_path.as_str()).ok(),
+        };
+        connectors_of(package).into_iter().filter_map(move |connector| {
+            let is_it = |entry: &&RuntimeEntry| {
+                entry.entry.get("id").and_then(Value::as_str) == Some(connector.entry_id.as_str())
+            };
+            let entry = package.entries.iter().find(is_it)?;
+            let address = match connector.endpoint {
+                ConnectorEndpoint::Http { url, .. } => url,
+                ConnectorEndpoint::Stdio { .. }
+                | ConnectorEndpoint::LocalApp { .. }
+                | ConnectorEndpoint::Container { .. } => None,
+            };
+            Some(ConnectorTurn { name: entry.host_name.clone()?, project: project.clone(), address, is_on: true })
+        })
+    });
+    on.collect()
+}
+
+/// The options of `package`, each as the engine reads it: what the user set, or else the package's default.
+/// The value of a sensitive one stays where it is.
+fn options_of(package: &RuntimePackage) -> Vec<OptionRow> {
+    let is_set = |secret: &Value| secret.as_str().is_some_and(|id| package.secret_refs.contains_key(id));
+    let row = |(key, definition): (&String, &Value)| OptionRow {
+        title: definition["title"].as_str().unwrap_or(key).to_owned(),
+        value: match package.options.get(key).or_else(|| definition.get("default")) {
+            None => OptionValue::Unset,
+            Some(value) if value.is_object() && !value.get("secret").is_some_and(is_set) => OptionValue::Unset,
+            Some(_) if definition["sensitive"] != json!(false) => OptionValue::Hidden,
+            Some(Value::String(text)) => OptionValue::Shown(text.clone()),
+            Some(value) => OptionValue::Shown(value.to_string()),
+        },
+        required: definition["required"] == json!(true),
+    };
+    package.option_defs.iter().flatten().map(row).collect()
+}
+
+/// Whether `package` has a language service for `file`. It goes by the ending of the name, as the engine's
+/// own choice of a service does.
+fn speaks(package: &RuntimePackage, file: &ShownFile) -> bool {
+    let applies = match &package.scope {
+        RuntimeScope::Global => true,
+        RuntimeScope::Project { project_path, .. } => Path::new(file.project.as_str()).starts_with(project_path),
+    };
+    let ending = Path::new(&file.path).extension().map(|ending| format!(".{}", ending.to_string_lossy()));
+    applies
+        && ending.is_some_and(|ending| {
+            let mut services = package.entries.iter().filter(|entry| entry.live() && entry.entry["kind"] == "lsp");
+            services.any(|entry| entry.entry["server"]["extensionToLanguage"].get(&ending).is_some())
+        })
 }
 
 const fn transport_of(endpoint: &ConnectorEndpoint) -> ConnectorTransport {
@@ -1125,6 +1220,9 @@ impl ExtensionsHost {
             skills: SkillConsents::default(),
             asked_skills: Vec::new(),
             unserved_shell: None,
+            turned: Vec::new(),
+            signing_in: None,
+            shown: Vec::new(),
             credentials: Arc::default(),
             attempts: HashMap::new(),
             committed: Committed::default(),
@@ -1180,9 +1278,50 @@ impl ExtensionsHost {
     /// before stay: a read failure is never shown, or published, as an empty ledger.
     fn reload(&mut self) -> Result<(), CustomizationError> {
         let Ledger::Open(db) = &self.ledger else { return Ok(()) };
-        self.committed = self.read_committed(db)?;
+        let committed = self.read_committed(db)?;
+        let before = std::mem::replace(&mut self.committed, committed);
+        self.note_turned(&connectors_on(before.snapshot.as_ref()));
         self.keep_credentials();
         Ok(())
+    }
+
+    /// Notes which connectors are on now that were not `before`, and the other way round. Of one that
+    /// turned more than once only the last counts.
+    fn note_turned(&mut self, before: &[ConnectorTurn]) {
+        let now = connectors_on(self.committed.snapshot.as_ref());
+        // Another package may have taken the name over: what runs under it is that one's now.
+        let off = before.iter().filter(|was| !now.iter().any(|is| is.name == was.name));
+        let off: Vec<_> = off.map(|was| ConnectorTurn { is_on: false, ..was.clone() }).collect();
+        let on: Vec<_> = now.into_iter().filter(|is| !before.contains(is)).collect();
+        for turn in off.into_iter().chain(on) {
+            self.turned.retain(|earlier| (&earlier.name, &earlier.project) != (&turn.name, &turn.project));
+            self.turned.push(turn);
+        }
+    }
+
+    /// What tells the engine which connectors turned, if there is anything to tell. They count as told
+    /// once [`Self::told_turned`] says so.
+    pub fn turned(&self) -> Option<impl FnOnce() + Send + 'static> {
+        let launcher = self.services.launcher.clone();
+        let turned = self.turned.clone();
+        (!turned.is_empty()).then_some(move || launcher.iter().for_each(|launcher| launcher.follow(&turned)))
+    }
+
+    pub fn told_turned(&mut self) {
+        self.turned.clear();
+    }
+
+    /// Of the files the windows show `now`, those opened since the last look that a language service the user
+    /// has switched on is for. Switching one on opens nothing: it waits for the next file.
+    pub fn opened(&self, now: &[ShownFile]) -> Vec<ShownFile> {
+        let packages = self.committed.snapshot.as_ref().map_or(&[][..], |snapshot| &snapshot.packages);
+        let opened = now.iter().filter(|file| !self.shown.contains(file));
+        opened.filter(|file| packages.iter().any(|package| speaks(package, file))).cloned().collect()
+    }
+
+    /// The windows were looked at, and whoever has to know was told.
+    pub fn saw(&mut self, shown: Vec<ShownFile>) {
+        self.shown = shown;
     }
 
     /// Hands out the credentials of the packages the user has switched on, as they are now.
@@ -1367,6 +1506,7 @@ impl ExtensionsHost {
                 .and_then(|package| connectors_of(package).first().map(|connector| transport_of(&connector.endpoint))),
             quarantined: matches!(self.supervisor.quarantine_state(&package.key.id), QuarantineState::Tripped { .. }),
             awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
+            options: self.runtime_package(&package.key).map(options_of).unwrap_or_default(),
             package: package.clone(),
         });
         let consents = self.consents.iter().map(|(window, waiting)| {
@@ -1386,6 +1526,7 @@ impl ExtensionsHost {
             requested: requested.collect(),
             skills: self.asked_skills.clone(),
             unserved_shell: self.unserved_shell.clone(),
+            turned: self.turned.clone(),
         }
     }
 
@@ -1474,7 +1615,7 @@ impl ExtensionsHost {
             self.settle(owed, at)?;
         }
         if !enabled {
-            self.forget_connector(&key.id);
+            self.end_connector(&key.id);
         }
         Ok(())
     }
@@ -1485,7 +1626,7 @@ impl ExtensionsHost {
         self.observe(at);
         self.save_quarantines(at).ok();
         let committed = self.db(at)?.uninstall_package_tx(key, at)?;
-        self.forget_connector(&key.id);
+        self.end_connector(&key.id);
         self.settle(committed, at)
     }
 
@@ -1566,6 +1707,7 @@ impl ExtensionsHost {
                     _ => None,
                 })
                 .collect();
+            self.end_connector(package);
             for key in self.host_code_keys(package) {
                 self.unsaved.push(HostCodeQuarantine {
                     package: key,
@@ -1967,8 +2109,19 @@ impl ExtensionsHost {
         }
     }
 
+    /// [`Self::forget_connector`] of a package that is taken out of use. A sign-in for it that still waits
+    /// for the user ends as cancelled.
+    fn end_connector(&mut self, id: &PackageId) {
+        self.forget_connector(id);
+        if self.signing_in.take_if(|asked| &asked.id == id).is_some()
+            && let Some(authorizer) = &self.services.authorizer
+        {
+            authorizer.take_turn();
+        }
+    }
+
     /// The sign-in the package's connector waits for, ready to be asked of the user.
-    pub fn authorization(&self, key: &PackageKey) -> Result<PendingAuthorization, CustomizationError> {
+    pub fn authorization(&mut self, key: &PackageKey) -> Result<PendingAuthorization, CustomizationError> {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let request = |connector: &ConnectorDefinition, login: LoginNeed| AuthorizationRequest {
             package: key.id.clone(),
@@ -1997,6 +2150,7 @@ impl ExtensionsHost {
         };
         let authorizer =
             self.services.authorizer.clone().ok_or(CustomizationError::NotConnected("connector sign-in"))?;
+        self.signing_in = Some(key.clone());
         Ok(PendingAuthorization { turn: authorizer.take_turn(), authorizer, key: key.clone(), request })
     }
 

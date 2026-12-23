@@ -13,6 +13,9 @@
 //! - Credentials: a managed engine gets those of the packages and those of the account in one table,
 //!   from two owners that know nothing of each other; it hears at once of one that was replaced or
 //!   taken away; a reference in any but its own exact spelling is not followed.
+//! - What packages run: a managed engine hears of a file the user opens only while a language service that is
+//!   switched on is for it; a connector's program is held by the engine's fence, and one started after a
+//!   folder was opened writes there; the page shows what a package's options are set to.
 //! - Automations: a slot staged as `queue`, steered, whose receipt was lost across a crash is
 //!   reconciled read-only at the next start and runs exactly once; its report reopens read-only; of
 //!   two consecutive runs the page shows the latest.
@@ -851,6 +854,10 @@ mod on_a_managed_engine {
     use codepuppy_desktop::runtime::resource_registry::CancelFlag;
     use codepuppy_desktop::{CompositionProfile, HostSeams, compose_for_profile};
     use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
+    use codepuppy_preview::PreviewStatus;
+    use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
+    use feature_customization::CustomizationChannel;
+    use feature_workspace::FeatureAction as WorkspaceAction;
 
     use super::*;
     use crate::production::{CountingEngine, Outside, open_drawn, poll_until, sign_in};
@@ -1075,6 +1082,260 @@ mod on_a_managed_engine {
         assert!(published.contains(&next) && !published.contains("FAKE-"), "the snapshot names it and no more");
         assert!(!output.contains("FAKE-"), "a credential in the log");
         bench.stop(&engine);
+    }
+
+    /// The options of a package, as its page shows them: set by the user, by the package, or not at all. The
+    /// ledger has no writer for them yet, so the row is written as the published store's writer does.
+    #[test]
+    fn the_page_shows_what_the_options_of_a_package_are_set_to_and_never_a_sensitive_one() {
+        const SCRIPT: &str = r#"
+            import { Database } from "bun:sqlite"
+            const db = new Database(process.env.LEDGER)
+            db.run("PRAGMA busy_timeout = 5000")
+            const { pkg } = db.query("SELECT pkg FROM packages WHERE package_id = 'acme:notes'").get()
+            db.run("INSERT INTO package_options (pkg, key, value_json) VALUES (?, 'rows', '50')", [pkg])
+        "#;
+        let (bench, outside) = (Bench::new("w2-options"), Outside::new(CountingEngine::managed()));
+        let host = bench.host(&outside);
+        let (window, _rt) = open_drawn(&host, Surface::Customization);
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        // `PluginOption` in `packages/codepuppy-kernel/src/plugin-package.ts`.
+        let option = |of: &str, title: &str, required: bool, sensitive: bool| json!({ "type": of, "title": title, "description": title, "required": required, "sensitive": sensitive });
+        let mut notes = with_secrets(&["token"]);
+        let mut rows = option("number", "Rows", false, false);
+        rows["default"] = json!(20);
+        let mut key = option("string", "Key", true, true);
+        key["default"] = json!({ "secret": "token" });
+        notes["options"] = json!({ "address": option("string", "Address", true, false), "key": key, "rows": rows });
+        host.install_package(&install(&notes, false, false)).unwrap();
+        let item = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
+        use feature_customization::FeatureAction as Press;
+        host.customization_action(window, Press::SelectChannel(CustomizationChannel::Packages)).unwrap();
+        host.customization_action(window, Press::Select(item)).unwrap();
+        let shown = || {
+            host.flush_background();
+            match host.page(window).unwrap().find("customization/options-values") {
+                Some(Node::Text { text, .. }) => text.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(shown(), "Address *: —\nKey *: —\nRows: 20");
+
+        let own = put(&bench.credentials_of("acme:notes").join("tx-1/TOKEN"), "FAKE-one");
+        bench.record("acme:notes", &[("token", &own)]);
+        let ledger = bench.root.compose().layout.path(LayoutKey::PackagesDb).to_path_buf();
+        bun(SCRIPT, &[("LEDGER", ledger.to_str().unwrap())]);
+        change_something(&host, "other");
+        assert_eq!(shown(), "Address *: —\nKey *: ••••••\nRows: 50");
+        let published = published(&bench.root.compose());
+        let package = published["packages"].as_array().unwrap().iter().find(|row| row["packageId"] == "acme:notes");
+        assert_eq!(package.unwrap()["options"], json!({ "rows": 50 }), "the engine reads the same");
+    }
+
+    /// EP-12 for connectors: whatever runs in an engine runs in its fence, and a program that is running
+    /// keeps the one it was started in.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_connector_is_held_by_the_fence_and_only_one_started_after_a_folder_was_opened_writes_there() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+
+        use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory};
+        use codepuppy_contracts::primitives::EpochFence;
+        use codepuppy_desktop::composition::local::LocalDirectoryApprovals;
+        use codepuppy_permissions::directory_fence::DirectoryApprovalPorts;
+
+        const CONNECTOR: &str = r#"
+            import { readFileSync, writeFileSync } from "node:fs"
+            import { connect } from "node:net"
+            import { createInterface } from "node:readline"
+            const calls = {
+              write: (path) => writeFileSync(path, "written by the connector"),
+              read: (path) => readFileSync(path, "utf8"),
+              reach: (address) => new Promise((done, failed) => connect(443, address).once("connect", done).once("error", failed)),
+            }
+            for await (const line of createInterface({ input: process.stdin })) {
+              const [call, on] = JSON.parse(line)
+              const answer = await Promise.resolve().then(() => calls[call](on)).then((read) => read ?? "done", (error) => error.code)
+              console.log(answer)
+            }
+        "#;
+        struct Connector(Child, ChildStdin, BufReader<ChildStdout>);
+        impl Connector {
+            fn call(&mut self, call: &str, on: &str) -> String {
+                writeln!(self.1, "{}", json!([call, on])).unwrap();
+                let mut answer = String::new();
+                self.2.read_line(&mut answer).unwrap();
+                answer.trim_end().to_owned()
+            }
+        }
+        impl Drop for Connector {
+            fn drop(&mut self) {
+                self.0.kill().ok();
+                self.0.wait().ok();
+            }
+        }
+
+        let bench = Bench::new("w2-fence");
+        let program = bench.app.join("connector.mjs");
+        fs::write(&program, CONNECTOR).unwrap();
+        let start = |generation| {
+            let start = EngineStart {
+                purpose: EnginePurpose::Interactive,
+                account_epoch: AccountEpoch::new(1),
+                generation: EngineGeneration::new(generation),
+                cancel: CancelFlag::default(),
+            };
+            let profile = bench.activator.spec(&start).unwrap().seatbelt_profile.unwrap();
+            let mut fenced = Command::new("/usr/bin/sandbox-exec");
+            fenced.args(["-p", &profile]).arg(on_path("node")).arg(&program);
+            let mut child = fenced.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+            let (told, says) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+            Connector(child, told, says)
+        };
+        let mut probe = Command::new("/usr/bin/sandbox-exec");
+        if !probe
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+        }
+        // Every engine writes in the temporary folder: a project of the user's lies elsewhere.
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("w2-fence-{}", std::process::id()));
+        fs::create_dir_all(&project).unwrap();
+        let project = fs::canonicalize(project).unwrap();
+        let note = project.join("note.md").to_str().unwrap().to_owned();
+        let secret = put(&bench.credentials_of("acme:notes").join("tx-1/TOKEN"), "FAKE-one");
+        let layout = bench.root.compose().layout;
+        let settings = layout.path(LayoutKey::Settings).to_str().unwrap().to_owned();
+        let held = |connector: &mut Connector| {
+            assert_eq!(connector.call("read", &secret), "EPERM", "a credential");
+            assert_eq!(connector.call("write", &secret), "EPERM");
+            assert_eq!(connector.call("write", &settings), "EPERM", "what the app itself goes by");
+            // An address of no network (RFC 5737): outside the fence nobody answers there either.
+            assert_eq!(connector.call("reach", "192.0.2.1"), "EPERM", "the network, but for the app's own way out");
+        };
+
+        let mut first = start(1);
+        held(&mut first);
+        assert_eq!((first.call("write", &note), Path::new(&note).exists()), (String::from("EPERM"), false));
+
+        let stores = bench.root.compose().policy;
+        let approvals = LocalDirectoryApprovals { stores: &stores, account: None };
+        let opened = CanonicalDirectory::new(project.to_str().unwrap()).unwrap();
+        let fence = EpochFence {
+            account_epoch: AccountEpoch::new(1),
+            engine_generation: EngineGeneration::new(1),
+            workspace_id: None,
+        };
+        approvals.grant_fence_directory(&opened, &fence).unwrap();
+        assert_eq!(first.call("write", &note), "EPERM", "the one that runs stays in the fence it has");
+        let mut again = start(2);
+        assert_eq!(
+            (again.call("write", &note), first.call("read", &note)),
+            (String::from("done"), String::from("written by the connector"))
+        );
+        held(&mut again);
+        fs::remove_dir_all(&project).ok();
+    }
+
+    /// `acme:<name>` with one connector, a program of its own.
+    fn with_connector(name: &str) -> Value {
+        let mut definition = bare(name);
+        definition["entries"] = json!([{
+            "kind": "mcp", "id": format!("mcp:{name}"), "sourcePath": "server.mjs", "sourceName": name,
+            "transport": "stdio", "command": [[{ "binding": "bundledNode" }], [{ "binding": "pluginRoot" }, "/server.mjs"]],
+            "environment": {},
+        }]);
+        definition["tree"] = json!([file_node("server.mjs", b"process.stdin.resume()")]);
+        reseal(&mut definition);
+        definition
+    }
+
+    /// `acme:<name>` with the one language service of the real pyright plugin
+    /// (`packages/codepuppy-kernel/test/plugin-package-lsp-description.v1.json`).
+    fn with_language_service(name: &str) -> PackageInstall {
+        let captured = include_str!("../../../packages/codepuppy-kernel/test/plugin-package-lsp-description.v1.json");
+        let mut captured: Value = serde_json::from_str(captured).unwrap();
+        let entry = captured["entries"][0].take();
+        let mut definition = bare(name);
+        definition["tree"] = captured["tree"].take();
+        reseal(&mut definition);
+        let mut package = install(&definition, false, false);
+        let named = |key: &str| entry[key].as_str().unwrap().to_owned();
+        package.components = vec![ComponentRecord {
+            kind: LedgerComponentKind::Lsp,
+            name: named("sourceName"),
+            entry_id: named("id"),
+            component_digest: Sha256Digest::hash_bytes(entry.to_string().as_bytes()),
+            enabled: true,
+            policy_resources_json: None,
+            runtime: None,
+        }];
+        definition["entries"] = json!([entry]);
+        package.manifest_json = definition.to_string();
+        package.manifest_digest = Sha256Digest::hash_bytes(canonical(&definition).as_bytes());
+        package
+    }
+
+    /// `plugin-language-services`: a language service starts with the first file it is for that the user
+    /// opens, and with nothing else.
+    #[test]
+    fn the_engine_hears_of_an_opened_file_only_when_a_language_service_that_is_on_is_for_it() {
+        let (bench, outside) = (Bench::new("w2-language"), Outside::new(CountingEngine::managed()));
+        let folder = fs::canonicalize(&outside.folder.path).unwrap();
+        for (name, text) in [("one.py", "x: int = \"one\"\n"), ("two words.py", "y = 2\n"), ("notes.md", "# Notes\n")] {
+            fs::write(folder.join(name), text).unwrap();
+        }
+        let host = bench.host(&outside);
+        let (window, _rt) = open_drawn(&host, Surface::Workspace);
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        sign_in(&host, &outside, window, "user-7");
+        poll_until(&host, "the window's folder", |host| host.chat(window).is_some());
+        // Trying a connector starts the engine, whatever comes of it.
+        host.install_package(&install(&with_connector("notes"), false, false)).unwrap();
+        let tried = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
+        host.customization_action(window, feature_customization::FeatureAction::TestConnection(tried)).unwrap();
+        poll_until(&host, "the engine", |host| !bench.heard("start").is_empty() && host.pending_background_jobs() == 0);
+
+        let look = || {
+            outside.clock.advance_millis(1_000);
+            host.poll_background();
+            host.flush_background();
+        };
+        let open = |path: &str| {
+            host.workspace_action(window, WorkspaceAction::OpenFile { path: path.to_owned() }).unwrap();
+            host.flush_background();
+            let shown = host.preview_pane(window).unwrap().status;
+            assert!(matches!(shown, PreviewStatus::Ready(_)), "{path}: {shown:?}");
+            look();
+        };
+        const OPENED: &str = "codepuppy.package.lsp.open";
+        let told = |file: &str| json!({ "type": OPENED, "projectRoot": folder, "fileUri": format!("file://{}/{file}", folder.display()) });
+
+        open("one.py");
+        host.install_package(&with_language_service("pyright")).unwrap();
+        look();
+        open("notes.md");
+        open("one.py");
+        bench.hears(OPENED, |_| true);
+        assert_eq!(bench.heard(OPENED), [told("one.py")], "nothing was told before it was on, or of another kind");
+        look();
+        open("two words.py");
+        bench.hears(OPENED, |now| *now == told("two%20words.py"));
+
+        // The file changed, so the service reads it again; with the package off nobody asks for it.
+        fs::write(folder.join("two words.py"), "y = 3\n").unwrap();
+        open("two words.py");
+        bench.hears(OPENED, |_| bench.heard(OPENED).len() == 3);
+        let item = feature_customization::ItemRef { id: pid("acme:pyright"), scope: InstallScope::Global };
+        host.customization_action(window, feature_customization::FeatureAction::ToggleEnabled { item, enabled: false })
+            .unwrap();
+        host.flush_background();
+        open("one.py");
+        host.shutdown(SOON);
+        assert_eq!(bench.heard(OPENED).len(), 3);
     }
 
     /// EP-07, on the table this app makes: the samples of `packages/util/src/codepuppy-credentials.test.ts`.

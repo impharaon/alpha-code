@@ -6,17 +6,18 @@
 //! without holding the extensions host, and the host lane checks and commits what came back. The
 //! window says it is loading until the last step, and every step's failure is named there.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use codepuppy_contracts::entities::InstallScope;
+use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
 use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_storage::PackagesDbError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
 use feature_customization::{ItemRef, SkillRef};
 
-use super::extensions_host::{AskedSkill, ConnectorRuntime, CustomizationServices, InstallStep, Verdict};
+use super::extensions_host::{AskedSkill, ConnectorRuntime, CustomizationServices, InstallStep, ShownFile, Verdict};
 use super::*;
 
 /// How far one step of a press got it.
@@ -103,14 +104,96 @@ impl HostCore {
         changed
     }
 
-    /// Reclaims idle connectors as the host's loop turns, once in a while: their limit is minutes.
+    /// Keeps up with the connectors as the host's loop turns: settles what their packages left behind,
+    /// and reclaims idle ones once in a while, as their limit is minutes.
     pub(super) fn sweep_connectors(&mut self) -> bool {
+        let settled = self.settle_turned_connectors();
         let now = self.clock.monotonic();
         if self.extensions.swept.is_some_and(|last| now.saturating_elapsed_since(last) < SWEEP_NANOS) {
-            return false;
+            return settled;
         }
         self.extensions.swept = Some(now);
-        self.reclaim_idle_connectors()
+        self.tell_opened_files();
+        self.reclaim_idle_connectors() | settled
+    }
+
+    /// Tells the engine that runs of the files the windows opened that an extension has a language service
+    /// for, which starts with the first of them. The engine keeps it, restarts it a few times when it
+    /// breaks, and ends it with its extension.
+    fn tell_opened_files(&mut self) {
+        let Some(engine) = self.server.engine.clone() else { return };
+        let projects = &self.workspace.service.snapshot().open;
+        let shown = |window| {
+            let pane = self.previews.service.pane(window)?;
+            let codepuppy_preview::PreviewStatus::Ready(ready) = &pane.status else { return None };
+            let Some(PreviewResourceRef::WorkspaceFile { workspace_id, relative_path }) =
+                pane.current().map(|shown| &shown.resource)
+            else {
+                return None;
+            };
+            let project = projects.iter().find(|open| &open.id == workspace_id)?.directory.clone();
+            Some(ShownFile { window, project, path: relative_path.clone(), content: ready.content.as_ref()?.digest })
+        };
+        let shown: Vec<_> = self.windows.ids().into_iter().filter_map(shown).collect();
+        let host = Arc::clone(&self.extensions.host);
+        let Ok(mut host) = host.try_lock() else { return };
+        let opened = host.opened(&shown);
+        if !opened.is_empty() {
+            let work = move || -> HostApply {
+                for ShownFile { project, path, .. } in opened {
+                    let file = conversation_binding::file_attachment(&Path::new(project.as_str()).join(path)).url;
+                    if let Ok(open) = PackageLanguageOpen::new(project.as_str(), file) {
+                        engine.package_file_opened(open);
+                    }
+                }
+                Box::new(|_, _, _| None)
+            };
+            if self.submit_lane_work(None, LaneName::Engine, work).is_err() {
+                // The next look finds them again.
+                return;
+            }
+        }
+        host.saw(shown);
+    }
+
+    /// Settles what is under way in the connectors whose package the user switched off or removed, or
+    /// whose code broke: a request of theirs that waits for the user is denied, and the engine ends the
+    /// rest. It can grant nothing (`package-disable-pending-mcp-requests`).
+    fn settle_turned_connectors(&mut self) -> bool {
+        // While a change or a decision is on its way the cards are not what they will be.
+        if self.extensions.view.turned.is_empty() || self.tasks.pending() > 0 {
+            return false;
+        }
+        let off: Vec<_> = self.extensions.view.turned.iter().filter(|turn| !turn.is_on).collect();
+        let of_one = |asked: &&PendingApproval| {
+            asked.facts.origin == ToolOrigin::Mcp
+                && off.iter().any(|turn| asked.facts.namespace.as_ref() == Some(&turn.name))
+        };
+        // A denial releases its whole chat in the engine, so a chat gets one.
+        let mut chats = BTreeSet::new();
+        let asked = self.approvals.view.pending.iter().filter(of_one);
+        let denied: Vec<_> =
+            asked.filter(|asked| chats.insert(asked.session.clone())).map(PendingApproval::presented).collect();
+        for request in denied {
+            if self.submit_decision(None, request, ApprovalChoice::Deny).is_err() {
+                // The lane takes the rest later.
+                return true;
+            }
+        }
+        let host = Arc::clone(&self.extensions.host);
+        let Ok(mut held) = host.try_lock() else { return true };
+        let told = held.turned().is_none_or(|tell| {
+            let work = move || -> HostApply {
+                tell();
+                Box::new(|_, _, _| None)
+            };
+            self.submit_lane_work(None, LaneName::Engine, work).is_ok()
+        });
+        if told {
+            held.told_turned();
+            self.extensions.view.turned.clear();
+        }
+        true
     }
 
     /// Runs an extensions change on the UI thread after the worker finished, and publishes it.
@@ -638,6 +721,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use codepuppy_contracts::entities::{CanonicalToolId, HostCodeAttemptId};
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
     use codepuppy_contracts::ports::ManualClock;
     use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
@@ -657,7 +741,8 @@ mod tests {
     use codepuppy_extensions::definition::PackageDefinition;
     use codepuppy_extensions::encoding::{decode_base64, format_iso_utc};
     use codepuppy_extensions::governance::{ConnectorHealth, PackageRuntimeState};
-    use codepuppy_extensions::supervisor::TripReason;
+    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, TripReason};
+    use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_platform::release_manifest::ManifestSignatureVerifier;
     use codepuppy_platform::{
         CatalogSignatureVerifier, HttpExchangePort, HttpRequest, HttpResponse, HttpVerb, SystemClock, TransportFailure,
@@ -670,7 +755,7 @@ mod tests {
 
     use super::*;
     use crate::application::extensions_host::{
-        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns,
+        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, ConnectorTurn,
     };
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
@@ -882,6 +967,9 @@ mod tests {
     #[derive(Default)]
     struct SignIn {
         closes: std::sync::atomic::AtomicBool,
+        /// The page stays open until its turn is over.
+        stays: std::sync::atomic::AtomicBool,
+        turn: std::sync::atomic::AtomicU64,
         asked: AtomicUsize,
     }
 
@@ -905,13 +993,53 @@ mod tests {
         }
     }
 
-    impl ConnectorSignIns for SignIn {}
+    impl ConnectorSignIns for SignIn {
+        fn take_turn(&self) -> u64 {
+            self.turn.fetch_add(1, Ordering::SeqCst) + 1
+        }
+
+        fn authorize_in_turn(
+            &self,
+            turn: u64,
+            request: &AuthorizationRequest,
+        ) -> Result<AuthorizedAccount, AuthorizationFailure> {
+            if !self.stays.load(Ordering::SeqCst) {
+                return self.authorize(request);
+            }
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let asked = std::time::Instant::now();
+            while self.turn.load(Ordering::SeqCst) == turn && asked.elapsed() < PATIENCE {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let is_over = self.turn.load(Ordering::SeqCst) != turn;
+            Err(if is_over { AuthorizationFailure::Cancelled } else { AuthorizationFailure::Unreachable })
+        }
+    }
+
+    /// The denials the engine was told, in order.
+    #[derive(Default)]
+    struct Replies(Mutex<Vec<String>>);
+
+    impl ApprovalReplyPort for Replies {
+        fn reply_once(&self, request: &ApprovalRequestId, _: &EpochFence) -> ReplyResult {
+            panic!("{} was allowed", request.as_str());
+        }
+
+        fn reply_reject(&self, request: &ApprovalRequestId, _: &EpochFence) -> ReplyResult {
+            self.0.lock().unwrap().push(request.as_str().to_owned());
+            Ok(())
+        }
+    }
+
+    type ReplyResult = Result<(), codepuppy_contracts::primitives::MutationFailure<codepuppy_permissions::DomainError>>;
 
     /// Runs local connectors that need a moment to start, and counts them.
     #[derive(Default)]
     struct Launcher {
         started: AtomicUsize,
         stopped: Arc<AtomicUsize>,
+        /// The connectors that went on or off, as it was told.
+        turned: Mutex<Vec<(String, bool)>>,
     }
 
     struct Instance(Arc<AtomicUsize>);
@@ -934,6 +1062,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(80));
             Ok(Arc::new(Instance(Arc::clone(&self.stopped))))
         }
+
+        fn follow(&self, turned: &[ConnectorTurn]) {
+            self.turned.lock().unwrap().extend(turned.iter().map(|turn| (turn.name.clone(), turn.is_on)));
+        }
     }
 
     // ── one data root and its windows ───────────────────────────────────────────────────────────
@@ -944,6 +1076,7 @@ mod tests {
         web: Arc<Web>,
         user: Arc<SignIn>,
         launcher: Arc<Launcher>,
+        replies: Arc<Replies>,
     }
 
     impl Drop for Desk {
@@ -970,6 +1103,7 @@ mod tests {
                 web: Arc::default(),
                 user: Arc::default(),
                 launcher: Arc::default(),
+                replies: Arc::default(),
             }
         }
 
@@ -984,6 +1118,7 @@ mod tests {
             let mut environment = HostEnvironment::system(|_| None);
             environment.clock = Arc::<ManualClock>::clone(&self.clock);
             environment.engine_generation = GENERATION;
+            environment.approvals = Some(Arc::<Replies>::clone(&self.replies));
             let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-hub-project"))).unwrap();
             let host = self.compose().desktop_host(config, environment);
             let window = host.open_window(Surface::Customization);
@@ -1278,6 +1413,130 @@ mod tests {
         install_connector(&mut rt);
         assert_eq!(state(&rt, &offer.key()), Some(PackageRuntimeState::NeedsAuth));
         assert_eq!(read(&tree.join("README.md")).len(), 570);
+    }
+
+    /// A call of `tool`, a connector's, that waits for the user in `session`.
+    fn waits(host: &DesktopHost, request: &str, session: &str, tool: &str) {
+        let facts = ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new(format!("mcp:{tool}")).unwrap(),
+            origin: ToolOrigin::Mcp,
+            namespace: tool.split(':').next().map(str::to_owned),
+            action: ApprovalAction::Tool,
+            normalized_resources: Vec::new(),
+            binding_evidence_digest: None,
+            workspace_directory: None,
+            target_identity: None,
+        };
+        let request = ApprovalRequestId::new(request).unwrap();
+        host.approval_asked(request, SessionId::new(session).unwrap(), facts, tool).unwrap();
+    }
+
+    /// `package-disable-pending-mcp-requests`, RT-05: whatever waits in a connector ends with its package,
+    /// once, and nothing else does.
+    #[test]
+    fn what_waits_in_a_connector_is_denied_once_when_its_package_is_switched_off_or_removed() {
+        let desk = Desk::new("settled");
+        let offer = Offer::connector(true);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        press(&mut rt, "customization/detail-authorize");
+        let host = host(&rt);
+        let turn = || {
+            host.poll_background();
+            host.flush_background();
+            std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
+        };
+        let own = |is_on| vec![(String::from("supabase"), is_on), (String::from("codepuppy-video"), is_on)];
+        assert_eq!(turn(), own(true), "a newly installed package's connectors went on");
+
+        let left =
+            || host.pending_approvals().into_iter().map(|asked| asked.request.as_str().to_owned()).collect::<Vec<_>>();
+        let denied = || desk.replies.0.lock().unwrap().clone();
+        waits(&host, "apr_1", "ses_1", "supabase:list_tables");
+        waits(&host, "apr_2", "ses_2", "codepuppy-video:cut");
+        waits(&host, "apr_3", "ses_2", "github:create_issue");
+        waits(&host, "apr_4", "ses_3", "supabase-other:list_tables");
+        press(&mut rt, "customization/detail-enabled");
+        assert_eq!(turn(), own(false));
+        assert_eq!(left(), ["apr_3", "apr_4"], "another connector's calls go on waiting");
+        assert_eq!(denied(), ["apr_1", "apr_2"]);
+        assert_eq!((turn(), denied().len()), (Vec::new(), 2), "each is settled once");
+
+        press(&mut rt, "customization/detail-enabled");
+        assert_eq!(turn(), own(true));
+        // A denial releases the whole chat in the engine: the second one is the engine's to settle.
+        waits(&host, "apr_5", "ses_1", "supabase:list_tables");
+        waits(&host, "apr_6", "ses_1", "supabase:run_sql");
+        press(&mut rt, "customization/detail-uninstall");
+        assert_eq!(turn(), own(false));
+        assert_eq!(denied(), ["apr_1", "apr_2", "apr_5"]);
+        assert_eq!(error(&rt), None);
+    }
+
+    #[test]
+    fn what_waits_in_a_connector_is_denied_once_when_the_code_of_its_package_breaks() {
+        let desk = Desk::new("settled-broken");
+        let mut rt = desk.start();
+        // The converted plugin, which runs code, with the connector of another real package.
+        let mut plugin = superpowers();
+        let mut connector = Offer::connector(false).definition["entries"][0].take();
+        connector["sourcePath"] = plugin.definition["entries"][0]["sourcePath"].clone();
+        plugin.definition["entries"].as_array_mut().unwrap().push(connector);
+        let id = PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap();
+        let host = host(&rt);
+        host.import_plugin(rt.state.window(), plugin, InstallScope::Global).unwrap();
+        settle(&mut rt);
+        press(&mut rt, "customization/consent-allow");
+        assert_eq!(error(&rt), None);
+        let turn = || {
+            host.poll_background();
+            host.flush_background();
+            std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
+        };
+        assert_eq!(turn(), [(String::from("supabase"), true)]);
+
+        waits(&host, "apr_1", "ses_1", "supabase:list_tables");
+        let attempt_id = HostCodeAttemptId::new("hca_1").unwrap();
+        let started_at = desk.clock.now_utc();
+        host.begin_host_code(BeginAttempt {
+            attempt_id: attempt_id.clone(),
+            package_id: id,
+            generation: GENERATION,
+            started_at,
+        })
+        .unwrap();
+        let reason = TripReason::UncaughtException;
+        let broke = CrashReport { generation: GENERATION, attempt: Some(attempt_id), reason };
+        assert!(!host.report_host_code_crash(&broke).is_empty());
+        assert_eq!(turn(), [(String::from("supabase"), false)]);
+        assert_eq!((host.pending_approvals().len(), turn()), (0, Vec::new()));
+        assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_1"]);
+    }
+
+    /// The sign-in a package waits for ends with it, instead of holding the page up for a quarter of an hour.
+    #[test]
+    fn a_sign_in_that_waits_ends_with_its_package() {
+        let desk = Desk::new("sign-in-ends");
+        let offer = Offer::connector(false);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        desk.user.stays.store(true, Ordering::SeqCst);
+        press_only(&mut rt, "customization/detail-authorize");
+        let asked = std::time::Instant::now();
+        while desk.user.asked.load(Ordering::SeqCst) == 0 {
+            assert!(asked.elapsed() < PATIENCE, "nobody was asked");
+            host(&rt).poll_background();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let item = ItemRef { id: offer.key().id, scope: InstallScope::Global };
+        let off = CustomizationAction::ToggleEnabled { item, enabled: false };
+        host(&rt).customization_action(rt.state.window(), off).unwrap();
+        settle(&mut rt);
+        assert!(asked.elapsed() < PATIENCE, "the sign-in was waited for");
+        assert_eq!((desk.connections(), notice(&rt)), (Vec::new(), None));
+        assert_eq!(state(&rt, &offer.key()), Some(PackageRuntimeState::Disabled));
     }
 
     #[test]

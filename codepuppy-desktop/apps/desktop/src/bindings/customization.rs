@@ -71,9 +71,12 @@ pub fn props(
         package.components.iter().map(|component| component.name.as_str()).collect::<Vec<_>>().join(" · ")
     };
     let mut props = ViewProps { channel: window.channel, selected: window.selected.clone(), ..ViewProps::default() };
-    for PackageView { package, state, connector, transport, awaits_project_trust, .. } in
+    for PackageView { package, state, connector, transport, awaits_project_trust, options, .. } in
         view.packages.iter().filter(|row| wanted(&row.package))
     {
+        if window.selected == Some(item(package)) {
+            props.options.clone_from(options);
+        }
         if window.channel == CustomizationChannel::Connectors {
             let reported = connector.map(|facts| facts.transport);
             let transport = transport.or(reported).unwrap_or(ConnectorTransport::Stdio);

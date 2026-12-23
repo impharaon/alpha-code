@@ -29,7 +29,7 @@ use serde_json::json;
 
 use codepuppy_desktop::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorSignIns,
+    ConnectorSignIns, ConnectorTurn,
 };
 use codepuppy_desktop::composition::connectors::{EngineConnectorLauncher, EngineConnectors};
 use codepuppy_desktop::composition::engine::{
@@ -48,6 +48,9 @@ use serde_json::Value;
 
 const PACKAGE: &str = "package:notes";
 const ADDRESS: &str = "https://notes.example/mcp";
+/// `NEUTRALIZED_MCP_SERVER` of `packages/ui-mac/src/main/mcp-default-deny.ts`: the extension switches off
+/// whatever points there.
+const NOWHERE: &str = "http://127.0.0.1:1/codepuppy-mcp-disabled";
 
 /// What the engine says of its one connector, and what it was asked to do.
 #[derive(Default)]
@@ -62,6 +65,10 @@ struct Said {
     local: bool,
     /// A request to disconnect is refused.
     keeps: bool,
+    /// The user signed in with its service, which the engine keeps until it is disconnected.
+    signed_in: bool,
+    /// Where it was last said to be.
+    address: String,
     done: Vec<String>,
 }
 
@@ -85,10 +92,17 @@ impl Said {
                 json!({ "data": [listed] })
             }
             "PUT /api/experimental/mcp/notes" => {
-                if *body != json!({ "config": { "type": "remote", "url": ADDRESS } }) {
+                let address = body.pointer("/config/url").and_then(Value::as_str).unwrap_or_default();
+                if *body != json!({ "config": { "type": "remote", "url": address } }) {
                     return None;
                 }
-                self.state = "needs_auth";
+                self.state = match address {
+                    ADDRESS if self.signed_in => "connected",
+                    ADDRESS => "needs_auth",
+                    NOWHERE => "disabled",
+                    _ => return None,
+                };
+                self.address = address.to_owned();
                 Value::Null
             }
             "POST /api/experimental/mcp/notes/connect" => {
@@ -98,6 +112,7 @@ impl Said {
             "POST /api/experimental/mcp/notes/disconnect" if self.keeps => return None,
             "POST /api/experimental/mcp/notes/disconnect" => {
                 self.state = "disabled";
+                self.signed_in = false;
                 Value::Null
             }
             "GET /api/integration/mcp_1" => {
@@ -434,6 +449,40 @@ fn a_connector_the_engine_runs_by_itself_or_is_signed_in_to_stays_connected() {
         assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
         assert!(instance.answers(), "{state}");
         assert_eq!(engine.done(), asked, "{state}");
+    }
+}
+
+const ADD: &str = "PUT /api/experimental/mcp/notes";
+
+/// `package-disable-pending-mcp-requests`: the engine ends the calls and the forms of a connector with its
+/// transport, so that is what goes when the package does; the sign-in stays with the user.
+#[test]
+fn a_connector_ends_with_its_package_and_comes_back_with_it_without_a_new_sign_in() {
+    let engine = Engine::start(Said::default());
+    let desk = desk("package-off", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let turn = |is_on| [ConnectorTurn { name: "notes".into(), project: None, address: Some(ADDRESS.into()), is_on }];
+    launcher.follow(&turn(false));
+    assert_eq!(engine.done(), Vec::<String>::new(), "no engine is started for it");
+
+    // The engine runs: a page asked it something.
+    let (launch, context) = launch_of(&desk);
+    launcher.launch(&launch, &context).err().unwrap();
+    for (local, ends, comes_back) in [(true, DISCONNECT, CONNECT), (false, ADD, ADD)] {
+        let connected =
+            Said { state: "connected", connects_to: "connected", local, signed_in: true, ..Said::default() };
+        *engine.said.lock().unwrap() = connected;
+        launcher.follow(&turn(false));
+        assert_eq!((engine.done(), engine.said.lock().unwrap().state), (vec![ends.to_owned()], "disabled"));
+        launcher.follow(&turn(false));
+        assert_eq!(engine.done(), Vec::<String>::new(), "it ends once");
+
+        launcher.follow(&turn(true));
+        assert_eq!((engine.done(), engine.said.lock().unwrap().state), (vec![comes_back.to_owned()], "connected"));
+        launcher.follow(&turn(true));
+        assert_eq!(engine.done(), Vec::<String>::new(), "only what was ended comes back");
+        let said = engine.said.lock().unwrap();
+        assert_eq!((said.signed_in, said.address.as_str()), (!local, if local { "" } else { ADDRESS }));
     }
 }
 

@@ -33,7 +33,7 @@ use super::engine::{ConnectorCredentials, ConnectorCredentialsUnavailable, Engin
 use crate::application::SidecarAnswers;
 use crate::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorSignIns,
+    ConnectorSignIns, ConnectorTurn,
 };
 use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -65,6 +65,10 @@ const SIGN_IN_LIMIT: Duration = Duration::from_secs(15 * 60);
 const CONNECT_POLL: Duration = Duration::from_millis(200);
 /// How long the engine may take to connect one (`packages/core/src/mcp/client.ts`).
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+/// Where a connector with a sign-in points while its package is out of use. Nothing answers there, and the
+/// extension takes the address for a connector that is switched off (`NEUTRALIZED_MCP_SERVER` of
+/// `packages/ui-mac/src/main/mcp-default-deny.ts`). To disconnect it would sign the user out.
+const NOWHERE: &str = "http://127.0.0.1:1/codepuppy-mcp-disabled";
 
 /// The connectors of the user's engine. Every call waits, so never on the UI thread.
 pub struct EngineConnectors {
@@ -76,6 +80,8 @@ pub struct EngineConnectors {
     turn: AtomicU64,
     /// The connectors this process switched on, each once for every instance that uses it.
     switched_on: Mutex<Vec<SwitchedOn>>,
+    /// The connectors that were ended with their package, for when it is in use again.
+    ended: Mutex<Vec<(Listing, SwitchedOn)>>,
 }
 
 /// A connector that was off in the engine of `generation` until this process switched it on.
@@ -114,7 +120,14 @@ impl EngineConnectors {
         browser: Arc<dyn BrowserOpener>,
         packages: ExtensionRuntimeSnapshotStore,
     ) -> Self {
-        Self { engine, browser, packages, turn: AtomicU64::new(0), switched_on: Mutex::default() }
+        Self {
+            engine,
+            browser,
+            packages,
+            turn: AtomicU64::new(0),
+            switched_on: Mutex::default(),
+            ended: Mutex::default(),
+        }
     }
 
     /// Runs `call` on the user's engine, which is not reclaimed meanwhile. `None` when there is none
@@ -167,6 +180,47 @@ impl EngineConnectors {
             }
         });
         if is_off.unwrap_or(true) { StopReport::Released } else { StopReport::Unconfirmed }
+    }
+
+    /// Ends the connector of `turn` wherever `engine` runs it. With its transport the engine ends every call
+    /// that is under way in it, and every form it asked the user to fill in (`packages/core/src/mcp`).
+    fn end(&self, engine: &EngineConnectionHandle, turn: &ConnectorTurn) -> Result<(), EngineReadError> {
+        let listing = Listing { name: turn.name.clone(), project: turn.project.clone() };
+        let mut last = None;
+        while let Some(connector) = engine.connector(&turn.name, turn.project.as_ref())? {
+            if connector.state == ConnectorState::Disabled || last.as_ref() == Some(&connector) {
+                break;
+            }
+            if connector.signs_in() {
+                engine.add_remote_connector(&turn.name, NOWHERE, turn.project.as_ref())?;
+            } else {
+                engine.disconnect_connector(&connector)?;
+            }
+            let ended = SwitchedOn { generation: engine.generation(), connector: connector.clone() };
+            self.ended.lock().unwrap_or_else(PoisonError::into_inner).push((listing.clone(), ended));
+            // Another folder may have it as well.
+            last = Some(connector);
+        }
+        Ok(())
+    }
+
+    /// Brings back what [`Self::end`] took out of `engine` of the connector of `turn`. The sign-in is still
+    /// there: the engine keeps it by the name and address of the connector.
+    fn bring_back(&self, engine: &EngineConnectionHandle, turn: &ConnectorTurn) -> Result<(), EngineReadError> {
+        let ended: Vec<_> = {
+            let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+            ended.retain(|(_, held)| held.generation == engine.generation());
+            ended.extract_if(.., |(of, _)| of.name == turn.name && of.project == turn.project).collect()
+        };
+        for (_, SwitchedOn { connector, .. }) in ended {
+            match &turn.address {
+                Some(address) if connector.signs_in() => {
+                    engine.add_remote_connector(&turn.name, address, turn.project.as_ref())?;
+                }
+                _ => engine.connect_connector(&connector)?,
+            }
+        }
+        Ok(())
     }
 
     fn is_turn(&self, turn: u64) -> bool {
@@ -323,6 +377,23 @@ impl ConnectorLauncher for EngineConnectorLauncher {
                 Err(StartFailure::clean("connector-not-connected"))
             }
         }
+    }
+
+    /// An engine that starts later reads the packages itself.
+    fn follow(&self, turned: &[ConnectorTurn]) {
+        let connectors = &self.0;
+        let Some(generation) = connectors.engine.running_generation() else { return };
+        let demand = EngineDemand {
+            policy: ActivationPolicy::OnEvent,
+            reason: ActivationReason::Recovery,
+            ..EngineDemand::user("customization.connector")
+        };
+        connectors.engine.on_connection_of(generation, demand, |engine| {
+            for turn in turned {
+                // One the engine cannot be asked about says nothing about the others.
+                if turn.is_on { connectors.bring_back(engine, turn) } else { connectors.end(engine, turn) }.ok();
+            }
+        });
     }
 }
 

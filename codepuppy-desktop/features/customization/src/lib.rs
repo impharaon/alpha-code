@@ -163,6 +163,22 @@ pub struct ConnectorRowView {
     pub status: RuntimeStatus,
 }
 
+/// One option of the selected entry, as it applies now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionRow {
+    pub title: String,
+    /// What it is set to, or the package's own default. A sensitive one only says that it has a value.
+    pub value: OptionValue,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionValue {
+    Unset,
+    Shown(String),
+    Hidden,
+}
+
 /// One quarantined entry the user may turn back on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuarantinedEntry {
@@ -232,6 +248,8 @@ pub struct ViewProps {
     /// Installable entries of the chosen channel.
     pub catalog: Vec<CatalogItemCard>,
     pub selected: Option<ItemRef>,
+    /// The options of the selected entry's package.
+    pub options: Vec<OptionRow>,
     pub quarantine: QuarantineBannerView,
     /// The open project whose own extensions wait for the user's trust.
     pub project_trust: Option<ProjectId>,
@@ -523,6 +541,27 @@ fn detail(channel: CustomizationChannel, entry: &InstalledEntry<'_>) -> Node {
     Node::Section { key: "customization/detail", title_message: channel.message().key(), children }
 }
 
+/// What the package of the selected entry is set to; the star is for what it cannot do without.
+fn options(rows: &[OptionRow]) -> Option<Node> {
+    let line = |row: &OptionRow| {
+        let star = if row.required { " *" } else { "" };
+        let value = match &row.value {
+            OptionValue::Unset => "—",
+            OptionValue::Shown(value) => value,
+            OptionValue::Hidden => "••••••",
+        };
+        format!("{}{star}: {value}", row.title)
+    };
+    (!rows.is_empty()).then(|| Node::Section {
+        key: "customization/options",
+        title_message: Message::CustomizationOptionsLabel.key(),
+        children: vec![Node::Text {
+            key: "customization/options-values",
+            text: rows.iter().map(line).collect::<Vec<_>>().join("\n"),
+        }],
+    })
+}
+
 fn catalog(cards: &[CatalogItemCard]) -> Option<Node> {
     (!cards.is_empty()).then(|| Node::Section {
         key: "customization/catalog-section",
@@ -562,6 +601,7 @@ pub fn view(props: &ViewProps) -> Node {
     children.push(installed_section(props));
     if let Some(entry) = selected(props) {
         children.push(detail(props.channel, &entry));
+        children.extend(options(&props.options));
     }
     children.extend(catalog(&props.catalog));
     Node::Column { key: "customization/root", children }

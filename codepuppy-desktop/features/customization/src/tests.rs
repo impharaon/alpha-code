@@ -97,6 +97,27 @@ fn asked() -> ViewProps {
     }
 }
 
+#[test]
+fn the_options_of_the_selected_entry_show_what_they_are_set_to_and_of_a_sensitive_one_only_that_it_is() {
+    let row = |title: &str, value, required| OptionRow { title: title.to_owned(), value, required };
+    let options = vec![
+        row("地址", OptionValue::Shown(String::from("https://a.example")), true),
+        row("令牌", OptionValue::Hidden, true),
+        row("工作区", OptionValue::Unset, true),
+        row("行数", OptionValue::Shown(String::from("20")), false),
+    ];
+    let shown = |props: ViewProps| {
+        let rt = runtime(props, Locale::ZhCn);
+        (!absent(&rt, "customization/options-values")).then(|| a11y(&rt, "customization/options-values"))
+    };
+    let selected = ViewProps { selected: Some(item("pkg.review")), options, ..skills() };
+    let node = shown(selected.clone()).unwrap();
+    let text = node.value().or(node.label()).unwrap().to_owned();
+    assert_eq!(text, "地址 *: https://a.example\n令牌 *: ••••••\n工作区 *: —\n行数: 20");
+    assert_eq!(shown(ViewProps { selected: None, ..selected.clone() }), None);
+    assert_eq!(shown(ViewProps { options: Vec::new(), ..selected }), None, "a package without options");
+}
+
 struct Window {
     props: ViewProps,
     locale: Locale,

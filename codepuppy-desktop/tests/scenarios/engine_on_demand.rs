@@ -222,6 +222,28 @@ fn a_running_turn_keeps_the_engine_and_idleness_reclaims_it_without_forgetting_a
     assert!(starts[1].generation > starts[0].generation, "every engine has a generation of its own");
 }
 
+/// ADR-059#runtime: the engine hears every few minutes that a window has a folder open, which keeps the
+/// folder open in the engine and not the engine: that one is reclaimed after ten minutes without work.
+#[test]
+fn a_folder_that_stays_open_keeps_no_idle_engine() {
+    let root = TempRoot::new("c4-viewed", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = signed_in_host(&root, &outside);
+    press_send(&host, window, "work");
+    host.flush_background();
+    let session = outside.engine.prompts.submitted()[0].session_id.clone().unwrap();
+    let generation = outside.engine.starts.lock().unwrap()[0].generation;
+    let event = LiveEvent { generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle };
+    host.session_live_event(session, event);
+    let viewed = || outside.engine.live.viewed.lock().unwrap().len();
+    poll_until(&host, "the first word of the folder", |_| viewed() == 1);
+    outside.clock.advance_millis(6 * 60_000);
+    poll_until(&host, "the next word of the folder", |_| viewed() == 2);
+    assert_eq!(outside.engine.stop_count(), 0);
+    outside.clock.advance_millis(6 * 60_000);
+    poll_until(&host, "the idle stop", |_| outside.engine.stop_count() == 1);
+}
+
 /// The answer to a prompt is lost, so its turn may run: the engine stays, however long the user takes
 /// to look. Only the window it was sent from can look; once that one closed, nobody waits for it.
 #[test]

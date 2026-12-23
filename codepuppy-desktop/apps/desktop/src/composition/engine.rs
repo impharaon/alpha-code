@@ -28,19 +28,20 @@ use codepuppy_contracts::primitives::{
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
-use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt, PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
-    EngineApproval, EngineConnectionHandle, EngineLiveNotification, EngineReadError, UnattendedDelivery,
+    EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
+    UnattendedDelivery,
 };
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    ControlFailure, EngineControl, EngineControlPort, ListedChat, PromptReceipt, PromptReconcilePort,
+    ControlFailure, ElicitationReply, EngineControl, EngineControlPort, ListedChat, PromptReceipt, PromptReconcilePort,
     PromptTransportPort, ReconcileOutcome, send_prepared,
 };
 
@@ -108,6 +109,15 @@ pub trait EngineLivePort: Send + Sync {
     /// on the UI thread.
     fn chats(&self, directory: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.list_chats(directory)
+    }
+    /// The questions that wait for an answer in `directory`. Waits for the engine, so never on the UI thread.
+    fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.fetch_pending_elicitations(directory)
+    }
+    /// Tells the engine that a window has `directory` open, so that it does not take the folder for idle.
+    /// Returns whether it took that. Waits for the engine, so never on the UI thread.
+    fn folder_viewed(&self, directory: &CanonicalDirectory) -> bool {
+        self.connection().is_some_and(|connection| connection.folder_viewed(directory).is_ok())
     }
     /// The connection to the engine itself, for what only its own requests say. An engine that is
     /// reached another way has none.
@@ -1099,15 +1109,20 @@ impl LazyEngine {
         Some(HeldEngine { key, leased })
     }
 
-    /// What the engine of `generation` reported about the conversations since the last call, oldest first
-    /// and of at most `limit` reports at once. Nothing comes from an engine of an earlier account.
-    pub fn notifications(&self, generation: EngineGeneration, limit: usize) -> Vec<EngineLiveNotification> {
+    /// What the engine of `generation` says and takes, without holding it: it may end meanwhile. `None` for
+    /// an engine of an earlier account.
+    fn live_of(&self, generation: EngineGeneration) -> Option<Arc<dyn EngineLivePort>> {
         let current = KeyPart::Known(AccountEpoch::new(self.account_epoch.load(Ordering::SeqCst)));
-        let live = {
-            let instances = self.generations.instances();
-            let of_account = |instance: &&Instance| instance.key.base().account_epoch == current;
-            instances.get(&generation).filter(of_account).and_then(|instance| instance.live.clone())
-        };
+        let instances = self.generations.instances();
+        let of_account = |instance: &&Instance| instance.key.base().account_epoch == current;
+        instances.get(&generation).filter(of_account).and_then(|instance| instance.live.clone())
+    }
+
+    /// What the engine of `generation` reported about the conversations and folders since the last call,
+    /// oldest first and of at most `limit` reports at once. Nothing comes from an engine of an earlier
+    /// account.
+    pub fn notifications(&self, generation: EngineGeneration, limit: usize) -> Vec<EngineLiveNotification> {
+        let live = self.live_of(generation);
         let said = live.iter().flat_map(|live| std::iter::from_fn(|| live.next_notification()).take(limit));
         said.filter_map(|said| self.for_the_windows(said)).collect()
     }
@@ -1115,7 +1130,7 @@ impl LazyEngine {
     /// What the windows hear of `said`. A run nobody attends is looked up, never followed, and what it
     /// asks for is its engine's to decide (EP-10): nothing of its session gets here. A session nobody
     /// here sent a prompt to may work for such a run, which only the engine can tell. It is read first
-    /// then, and what it asks for comes with that ([`Self::read_session`]).
+    /// then, and what it asks for comes with that ([`Self::read_session`], [`Self::elicitations`]).
     fn for_the_windows(&self, said: EngineLiveNotification) -> Option<EngineLiveNotification> {
         let unattended = self.unattended();
         let session = match &said {
@@ -1123,27 +1138,43 @@ impl LazyEngine {
             | EngineLiveNotification::HistoryRequired { session }
             | EngineLiveNotification::ApprovalSettled { session, .. } => session,
             EngineLiveNotification::ApprovalAsked(asked) => &asked.session,
+            EngineLiveNotification::ElicitationAsked(EngineElicitation {
+                prompt: ElicitationPrompt { owner: ElicitationOwner::Session(session), .. },
+                ..
+            })
+            | EngineLiveNotification::ElicitationSettled { owner: ElicitationOwner::Session(session), .. } => session,
             _ => return Some(said),
         };
         if unattended.contains(session) {
             return None;
         }
-        let prompted = |session| self.turns().get(session).is_some_and(|turn| turn.prompted);
+        let certain = unattended.is_empty() || self.turns().get(session).is_some_and(|turn| turn.prompted);
         Some(match said {
-            EngineLiveNotification::ApprovalAsked(asked) if !unattended.is_empty() && !prompted(&asked.session) => {
+            EngineLiveNotification::ApprovalAsked(asked) if !certain => {
                 EngineLiveNotification::HistoryRequired { session: asked.session }
+            }
+            EngineLiveNotification::ElicitationAsked(EngineElicitation { directory: Ok(directory), .. })
+                if !certain =>
+            {
+                EngineLiveNotification::ElicitationsRequired { directory }
             }
             said => said,
         })
     }
 
-    /// Whether `asked` comes from a run nobody attends or from what works for one, as `engine` has it.
-    fn is_unattended(&self, engine: &EngineRuntimePorts, asked: &EngineApproval) -> bool {
+    /// Whether `session`, which works in `directory`, is a run nobody attends or works for one, as the
+    /// engine has it.
+    fn is_unattended(
+        &self,
+        live: &dyn EngineLivePort,
+        session: &SessionId,
+        directory: Option<&CanonicalDirectory>,
+    ) -> bool {
         // Not held while the engine is asked.
         let unattended = self.unattended().clone();
-        let directory = asked.directory.as_ref().ok().filter(|_| !unattended.is_empty());
-        let lineage = directory.and_then(|directory| engine.live.lineage(&asked.session, directory));
-        unattended.contains(&asked.session) || lineage.is_some_and(|all| all.iter().any(|one| unattended.contains(one)))
+        let lineage =
+            directory.filter(|_| !unattended.is_empty()).and_then(|directory| live.lineage(session, directory));
+        unattended.contains(session) || lineage.is_some_and(|all| all.iter().any(|one| unattended.contains(one)))
     }
 
     /// Reads what the engine of `generation` holds of `session`; `None` once that engine is gone. What
@@ -1159,7 +1190,8 @@ impl LazyEngine {
             let history = engine.live.history(session);
             let mut approvals = engine.live.pending_approvals(session);
             if let Ok(waiting) = &mut approvals
-                && waiting.first().is_some_and(|asked| self.is_unattended(engine, asked))
+                && let Some(EngineApproval { session, directory, .. }) = waiting.first()
+                && self.is_unattended(engine.live.as_ref(), session, directory.as_ref().ok())
             {
                 waiting.clear();
             }
@@ -1214,6 +1246,32 @@ impl LazyEngine {
         generation: EngineGeneration,
     ) -> Option<Result<Vec<ListedChat>, EngineReadError>> {
         self.on_live_of(generation, "conversation.chats", |live| live.chats(directory))
+    }
+
+    /// The questions that wait for an answer in `directory` on the engine of `generation`; `None` once that
+    /// engine is gone. What a run nobody attends asks is not among them. Never on the UI thread.
+    pub fn elicitations(
+        &self,
+        directory: &CanonicalDirectory,
+        generation: EngineGeneration,
+    ) -> Option<Result<Vec<EngineElicitation>, EngineReadError>> {
+        self.on_live_of(generation, "conversation.questions", |live| {
+            let mut waiting = live.elicitations(directory)?;
+            waiting.retain(|asked| match &asked.prompt.owner {
+                ElicitationOwner::Session(session) => !self.is_unattended(live, session, Some(directory)),
+                ElicitationOwner::Global => true,
+            });
+            Ok(waiting)
+        })
+    }
+
+    /// Tells the engine of `generation` that the windows have `folders` open. It is not held for that: a
+    /// window that only stays open is no reason to keep an engine nobody uses. Never on the UI thread.
+    pub fn folders_viewed(&self, generation: EngineGeneration, folders: &[CanonicalDirectory]) {
+        let Some(live) = self.live_of(generation) else { return };
+        for folder in folders {
+            live.folder_viewed(folder);
+        }
     }
 
     /// Opens `directory` in the fence of the engine of `generation`. See
@@ -1420,16 +1478,27 @@ impl EngineControlPort for LazyEngine {
             | EngineControl::CancelQueued { .. }
             | EngineControl::CancelTranscript { .. } => {
                 let demand = EngineDemand::user("conversation.control");
-                self.running_generation()
-                    .and_then(|generation| self.join(generation, LeaseOwner::Application, demand))
-                    .and_then(|held| self.try_using(held, ask).ok())
+                self.at_running(demand, ask)
             }
         };
+        answer.unwrap_or(Err(ControlFailure::EngineOffline))
+    }
+
+    /// A question is of the engine that asked it: with that one gone nobody waits for the answer.
+    fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
+        let demand = EngineDemand::user("conversation.question");
+        let answer = self.at_running(demand, |engine| engine.control.settle_elicitation(reply));
         answer.unwrap_or(Err(ControlFailure::EngineOffline))
     }
 }
 
 impl LazyEngine {
+    /// Runs `call` on the interactive engine that runs. `None` without one: none is started for it.
+    fn at_running<T>(&self, demand: EngineDemand, call: impl FnOnce(&EngineRuntimePorts) -> T) -> Option<T> {
+        let held = self.join(self.running_generation()?, LeaseOwner::Application, demand)?;
+        self.try_using(held, call).ok()
+    }
+
     fn reply(
         &self,
         reply: impl FnOnce(&dyn ApprovalReplyPort) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>>,

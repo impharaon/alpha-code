@@ -5,14 +5,16 @@
 //! from a report (a history after a gap, the models an engine offers now) runs on the engine lane.
 //! An approval goes to the desk on the host lane, after the decisions queued before it.
 
-use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
-use codepuppy_engine::{AskedBy, EngineApproval, EngineLiveNotification, EngineReadError};
+use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, ToolOrigin};
+use codepuppy_contracts::session::{ElicitationPrompt, ElicitationResolution};
+use codepuppy_engine::{AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError};
 use codepuppy_permissions::directory_fence::DirectoryTargetIdentity;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_session::timeline::PartContent;
 use codepuppy_session::{ListedChat, ToolDisplaySnapshotV1};
+use codepuppy_workspace::FolderChange;
 
 use super::*;
 use crate::composition::local::{identify_directory, protected_for_user};
@@ -33,6 +35,13 @@ pub(super) struct EngineNews {
     /// The folders whose past chats are due, and those they are read of now.
     chats_wanted: BTreeSet<CanonicalDirectory>,
     chats_reading: BTreeSet<CanonicalDirectory>,
+    /// The folders whose waiting questions are due, and those they are read of now.
+    questions_wanted: BTreeSet<CanonicalDirectory>,
+    questions_reading: BTreeSet<CanonicalDirectory>,
+    /// The questions that wait, with the folder each was asked in.
+    questions: BTreeMap<ElicitationRequestId, CanonicalDirectory>,
+    /// Questions this engine no longer waits for; a read that began before may still list them.
+    questions_over: BTreeSet<ElicitationRequestId>,
     models_wanted: bool,
     models_reading: bool,
     /// What the desk has not heard yet, in the order the engine said it.
@@ -80,6 +89,9 @@ impl EngineNews {
     pub(super) fn engine_replaced(&mut self) {
         self.approvals.clear();
         self.settled.clear();
+        self.questions_wanted.clear();
+        self.questions.clear();
+        self.questions_over.clear();
     }
 }
 
@@ -105,6 +117,10 @@ impl HostCore {
             // What the timelines hold is of an earlier stream: each waits for its history.
             EngineLiveNotification::Connected => {
                 self.stream_changed(codepuppy_session::Command::StreamReconnected { generation });
+                // Questions may have come and gone while nobody listened.
+                let asked: Vec<_> = self.server.news.questions.values().cloned().collect();
+                let open: Vec<_> = self.open_folders().collect();
+                self.server.news.questions_wanted.extend(asked.into_iter().chain(open));
             }
             EngineLiveNotification::Disconnected { .. }
             | EngineLiveNotification::GapDetected { .. }
@@ -121,7 +137,69 @@ impl HostCore {
                 self.server.news.settled.insert(request.clone());
                 self.server.news.approvals.push_back(ApprovalNews::Settled(request));
             }
+            EngineLiveNotification::ElicitationAsked(asked) => self.question_asked(asked),
+            EngineLiveNotification::ElicitationSettled { id, .. } => self.question_over(id),
+            EngineLiveNotification::ElicitationsRequired { directory } => {
+                self.server.news.questions_wanted.insert(directory);
+            }
+            // Its page looks again with the next poll that shows it.
+            EngineLiveNotification::FolderChanged { event, directory, file } => {
+                self.workspace.service.folder_changed(&FolderChange { event, directory, file });
+            }
             EngineLiveNotification::ModelsChanged => self.server.news.models_wanted = true,
+        }
+    }
+
+    /// The folders of the chats the windows show.
+    fn open_folders(&self) -> impl Iterator<Item = CanonicalDirectory> + '_ {
+        self.windows.values().filter_map(|state| Some(state.chat.as_ref()?.directory.clone()))
+    }
+
+    fn question_asked(&mut self, asked: EngineElicitation) {
+        if let Ok(directory) = asked.directory {
+            self.server.news.questions.insert(asked.prompt.id.clone(), directory);
+        }
+        self.elicitation_asked(asked.prompt);
+    }
+
+    /// Nobody waits for the answer to `id` any more. The engine does not say why.
+    fn question_over(&mut self, id: ElicitationRequestId) {
+        self.server.news.questions.remove(&id);
+        self.server.news.questions_over.insert(id.clone());
+        self.elicitation_settled(id, ElicitationResolution::Cancelled { message: None });
+    }
+
+    pub(super) fn elicitation_asked(&mut self, prompt: ElicitationPrompt) {
+        let generation = self.server.engine_generation;
+        self.generation += 1;
+        // Taking a question cannot fail.
+        self.session.apply(codepuppy_session::Command::ElicitationAsked { generation, prompt }).ok();
+    }
+
+    pub(super) fn elicitation_settled(&mut self, id: ElicitationRequestId, resolution: ElicitationResolution) {
+        self.generation += 1;
+        // Ending one that is not known changes nothing.
+        self.session.apply(codepuppy_session::Command::ElicitationSettled { id, resolution }).ok();
+    }
+
+    /// Tells the engine that runs which folders the windows have open, each when its turn comes, so that it
+    /// does not take them for idle. None is started or kept for it.
+    pub(super) fn report_viewed_folders(&mut self, engine: &Arc<LazyEngine>) {
+        let generation = self.server.engine_generation;
+        if engine.running_generation() != Some(generation) {
+            return;
+        }
+        let due = self.workspace.service.viewed_folders_due(self.clock.monotonic().nanos() / 1_000_000);
+        if due.is_empty() {
+            return;
+        }
+        let engine = Arc::clone(engine);
+        let work = move || -> HostApply {
+            engine.folders_viewed(generation, &due);
+            Box::new(|_, _, _| None)
+        };
+        if self.submit_lane_work(None, LaneName::Engine, work).is_err() {
+            self.workspace.service.views_unknown();
         }
     }
 
@@ -154,7 +232,8 @@ impl HostCore {
             self.server.news.wanted.remove(&session);
             self.server.news.reading.insert(session);
         }
-        if engine.running_generation() == Some(generation) && !self.submit_chat_lists(engine) {
+        let runs = engine.running_generation() == Some(generation);
+        if runs && !(self.submit_question_reads(engine) && self.submit_chat_lists(engine)) {
             return;
         }
         if self.server.news.models_wanted && !self.server.news.models_reading {
@@ -170,6 +249,56 @@ impl HostCore {
             if self.submit_lane_work_or(None, LaneName::Engine, unread, work).is_ok() {
                 self.server.news.models_wanted = false;
                 self.server.news.models_reading = true;
+            }
+        }
+    }
+
+    /// Hands the reads of waiting questions that are due to the engine lane; `false` once it is full.
+    fn submit_question_reads(&mut self, engine: &Arc<LazyEngine>) -> bool {
+        let generation = self.server.engine_generation;
+        let news = &self.server.news;
+        let due: Vec<_> = news.questions_wanted.difference(&news.questions_reading).cloned().collect();
+        for directory in due {
+            let in_folder =
+                |(id, folder): (&ElicitationRequestId, &CanonicalDirectory)| (*folder == directory).then(|| id.clone());
+            // One that is asked while the engine is read may not be in what it says.
+            let known: Vec<_> = self.server.news.questions.iter().filter_map(in_folder).collect();
+            let (engine, asked, unasked) = (Arc::clone(engine), directory.clone(), directory.clone());
+            let work = move || -> HostApply {
+                let waiting = engine.elicitations(&asked, generation).and_then(Result::ok);
+                Box::new(move |core, _, current| {
+                    core.questions_read(&asked, known, waiting.filter(|_| current));
+                    None
+                })
+            };
+            let ended = move |core: &mut HostCore, _: &ReceiptTag| core.questions_read(&unasked, Vec::new(), None);
+            if self.submit_lane_work_or(None, LaneName::Engine, ended, work).is_err() {
+                return false;
+            }
+            self.server.news.questions_wanted.remove(&directory);
+            self.server.news.questions_reading.insert(directory);
+        }
+        true
+    }
+
+    /// The engine said which questions wait in `directory`: those of `known` it does not name are over.
+    /// `None` when it did not say; then they stay as they are until its stream comes back.
+    fn questions_read(
+        &mut self,
+        directory: &CanonicalDirectory,
+        known: Vec<ElicitationRequestId>,
+        waiting: Option<Vec<EngineElicitation>>,
+    ) {
+        self.server.news.questions_reading.remove(directory);
+        let Some(waiting) = waiting else { return };
+        for id in known {
+            if !waiting.iter().any(|asked| asked.prompt.id == id) {
+                self.question_over(id);
+            }
+        }
+        for asked in waiting {
+            if !self.server.news.questions_over.contains(&asked.prompt.id) {
+                self.question_asked(asked);
             }
         }
     }
@@ -258,8 +387,7 @@ impl HostCore {
 
     /// The engine that runs now keeps the chats of the folder of every window.
     pub(super) fn list_chats_of_windows(&mut self) {
-        let open = self.windows.values().filter_map(|state| Some(state.chat.as_ref()?.directory.clone()));
-        let open: Vec<_> = open.collect();
+        let open: Vec<_> = self.open_folders().collect();
         self.server.news.chats_wanted.extend(open);
     }
 
@@ -633,6 +761,13 @@ mod tests {
         opened: Mutex<Vec<String>>,
         /// The chats it keeps, whatever folder it is asked for; `None` while it refuses to say.
         chats: Mutex<Option<Vec<ListedChat>>>,
+        /// The questions it says wait, whatever folder it is asked for, and the answers it got.
+        waits: Mutex<Vec<EngineElicitation>>,
+        told: Mutex<Vec<codepuppy_session::ElicitationReply>>,
+        /// The session each session works for.
+        works_for: Mutex<BTreeMap<SessionId, SessionId>>,
+        /// The folders it was told somebody looks at.
+        viewed: Mutex<Vec<CanonicalDirectory>>,
     }
 
     /// The engine as each of its ports.
@@ -685,6 +820,11 @@ mod tests {
 
     impl EngineControlPort for Handle {
         fn control(&self, _: &EngineControl) -> Result<(), ControlFailure> {
+            Ok(())
+        }
+
+        fn settle_elicitation(&self, reply: &codepuppy_session::ElicitationReply) -> Result<(), ControlFailure> {
+            self.0.told.lock().unwrap().push(reply.clone());
             Ok(())
         }
     }
@@ -743,6 +883,20 @@ mod tests {
 
         fn chats(&self, _: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
             self.0.chats.lock().unwrap().clone().ok_or(EngineReadError::Refused)
+        }
+
+        fn elicitations(&self, _: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
+            Ok(self.0.waits.lock().unwrap().clone())
+        }
+
+        fn folder_viewed(&self, directory: &CanonicalDirectory) -> bool {
+            self.0.viewed.lock().unwrap().push(directory.clone());
+            true
+        }
+
+        fn lineage(&self, session: &SessionId, _: &CanonicalDirectory) -> Option<Vec<SessionId>> {
+            let works_for = self.0.works_for.lock().unwrap();
+            Some(std::iter::successors(Some(session.clone()), |session| works_for.get(session).cloned()).collect())
         }
 
         fn open_directory(&self, directory: &CanonicalDirectory, _: Duration) -> DirectoryOpened {
@@ -1243,6 +1397,107 @@ mod tests {
             ] }}"#
         );
         serde_json::from_str(&form).unwrap()
+    }
+
+    /// Which questions wait, whatever window shows them.
+    fn waiting_questions(host: &DesktopHost) -> Vec<String> {
+        host.core.borrow().session.snapshot().elicitations.keys().map(ToString::to_string).collect()
+    }
+
+    /// T15: what a connector asks through the running engine is answered there, and what came and went
+    /// while the stream was broken is caught up with.
+    #[test]
+    fn a_question_of_the_engine_that_runs_is_answered_there_and_a_broken_stream_hides_none() {
+        use feature_conversation::{ELICITATION_SUBMIT, elicitation_input};
+        let engine = Arc::<Engine>::default();
+        let host = application("asks", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        send(&host, &engine, window, "接上它");
+        settle(&host);
+        let chat = host.chat(window).unwrap();
+        let asked = |id: &str, owner: &str| EngineElicitation {
+            prompt: question(id, owner),
+            directory: Ok(chat.directory.clone()),
+        };
+        let say = |said: EngineLiveNotification| engine.says.lock().unwrap().push_back(said);
+
+        let own = chat.session.as_ref().unwrap().as_str();
+        say(EngineLiveNotification::ElicitationAsked(asked("frm_1", own)));
+        settle(&host);
+        let key = codepuppy_ui::host::KeyEvent {
+            key: codepuppy_ui::host::Key::Text(String::from("正式")),
+            mods: codepuppy_ui::host::Mods::NONE,
+        };
+        assert!(host.handle_key(window, &key, Some(elicitation_input(0))));
+        press(&host, window, ELICITATION_SUBMIT);
+        settle(&host);
+        let told: Vec<_> = engine.told.lock().unwrap().iter().map(|reply| reply.id.to_string()).collect();
+        assert_eq!((told, waiting_questions(&host)), (vec![String::from("frm_1")], Vec::new()));
+
+        // Another client answers one; of the next two, one is over before the stream is back.
+        say(EngineLiveNotification::ElicitationAsked(asked("frm_2", "global")));
+        settle(&host);
+        assert_eq!(waiting_questions(&host), ["frm_2"]);
+        let owner = codepuppy_contracts::session::ElicitationOwner::Global;
+        say(EngineLiveNotification::ElicitationSettled { id: question("frm_2", "global").id, owner });
+        say(EngineLiveNotification::ElicitationAsked(asked("frm_3", "global")));
+        say(EngineLiveNotification::ElicitationAsked(asked("frm_4", own)));
+        settle(&host);
+        assert_eq!(waiting_questions(&host), ["frm_3", "frm_4"]);
+        *engine.waits.lock().unwrap() = vec![asked("frm_4", own), asked("frm_5", "global")];
+        say(EngineLiveNotification::Disconnected { cursor: None });
+        settle(&host);
+        assert_eq!(waiting_questions(&host), ["frm_3", "frm_4"], "nothing is known to have changed");
+        say(EngineLiveNotification::Connected);
+        settle(&host);
+        assert_eq!(waiting_questions(&host), ["frm_4", "frm_5"]);
+        assert_eq!(engine.told.lock().unwrap().len(), 1, "nobody answered for the user");
+    }
+
+    /// EP-10: a run nobody attends has nobody to ask. What it or a session that works for it asks is on no
+    /// page, and everybody else's is.
+    #[test]
+    fn a_question_of_a_run_nobody_attends_is_on_no_page() {
+        let engine = Arc::<Engine>::default();
+        let host = application("asks-nobody", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        send(&host, &engine, window, "你好");
+        settle(&host);
+        let directory = host.chat(window).unwrap().directory;
+        engine.works_for.lock().unwrap().insert(session("ses_child"), session("ses_run"));
+        host.core.borrow().server.engine.as_ref().unwrap().attend_all_but(BTreeSet::from([session("ses_run")]));
+        for (id, owner) in [("frm_1", "ses_run"), ("frm_2", "ses_child"), ("frm_3", "ses_else"), ("frm_4", "global")] {
+            let asked = EngineElicitation { prompt: question(id, owner), directory: Ok(directory.clone()) };
+            engine.waits.lock().unwrap().push(asked.clone());
+            engine.says.lock().unwrap().push_back(EngineLiveNotification::ElicitationAsked(asked));
+        }
+        settle(&host);
+        assert_eq!(waiting_questions(&host), ["frm_3", "frm_4"]);
+    }
+
+    /// T17: the engine watches the folders that are open, and is told that they are; none is started for it.
+    #[test]
+    fn a_folder_that_is_open_is_named_to_the_engine_and_what_changes_in_it_is_heard() {
+        let engine = Arc::<Engine>::default();
+        let host = application("watched", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        settle(&host);
+        assert_eq!((*engine.starts.lock().unwrap(), engine.viewed.lock().unwrap().len()), (0, 0));
+        send(&host, &engine, window, "你好");
+        settle(&host);
+        let viewed = engine.viewed.lock().unwrap().clone();
+        let [directory] = viewed.as_slice() else { panic!("told once: {viewed:?}") };
+
+        let change = FolderChange {
+            event: String::from("evt_1"),
+            directory: directory.clone(),
+            file: format!("{}/new.txt", directory.as_str()),
+        };
+        let FolderChange { event, directory, file } = change.clone();
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::FolderChanged { event, directory, file });
+        settle(&host);
+        assert!(!host.folder_changed(&change), "the folder has heard of it");
+        assert!(host.folder_changed(&FolderChange { event: String::from("evt_2"), ..change }));
     }
 
     #[test]

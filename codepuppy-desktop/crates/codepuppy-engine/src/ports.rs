@@ -7,12 +7,14 @@ use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure};
 use codepuppy_contracts::session::{
-    DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot, SendFailure,
+    DefiniteSendError, ElicitationOwner, ElicitationResolution, PromptAdmission, PromptDelivery, PromptPartSnapshotV1,
+    PromptSubmissionSnapshot, SendFailure,
 };
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
 use codepuppy_session::{
-    ControlFailure, EngineControl, EngineControlPort, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
+    ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort, PromptTransportPort,
+    ReconcileOutcome,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -46,6 +48,16 @@ enum Effect {
 impl Effect {
     fn session_missing(status: u16, tag: Option<&str>) -> bool {
         status == 404 && tag == Some("SessionNotFoundError")
+    }
+
+    /// What it means for a control, whose answer has nothing to say but that it was done.
+    fn controlled(self) -> Result<(), ControlFailure> {
+        match self {
+            Self::Done(_) => Ok(()),
+            Self::Refused { .. } | Self::NotSent(NotSentReason::Unencodable) => Err(ControlFailure::Refused),
+            Self::NotSent(_) => Err(ControlFailure::EngineOffline),
+            Self::Unconfirmed(_) => Err(ControlFailure::Unconfirmed),
+        }
     }
 }
 
@@ -406,12 +418,28 @@ impl EngineControlPort for EngineConnectionHandle {
                 });
             }
         };
-        match effect {
-            Effect::Done(_) => Ok(()),
-            Effect::Refused { .. } | Effect::NotSent(NotSentReason::Unencodable) => Err(ControlFailure::Refused),
-            Effect::NotSent(_) => Err(ControlFailure::EngineOffline),
-            Effect::Unconfirmed(_) => Err(ControlFailure::Unconfirmed),
-        }
+        effect.controlled()
+    }
+
+    fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
+        let owner = String::from(reply.owner.clone());
+        let route = ["api", "session", &owner, "form", reply.id.as_str(), "reply"];
+        let request = match &reply.resolution {
+            ElicitationResolution::Submitted { answer } => EngineRequest::post(&route, &json!({ "answer": answer })),
+            ElicitationResolution::Cancelled { message } => {
+                let cancel = EngineRequest::delete(&route[..5]);
+                message.iter().fold(cancel, |cancel, message| cancel.query("message", message))
+            }
+            // That it waited too long is for the engine to say.
+            ElicitationResolution::TimedOut => return Err(ControlFailure::Refused),
+        };
+        // One that belongs to no session is found by its folder.
+        let folder = match &reply.owner {
+            ElicitationOwner::Global => lock(self.projector()).folder_of_elicitation(&reply.id),
+            ElicitationOwner::Session(_) => None,
+        };
+        let request = folder.iter().fold(request, |request, folder| request.query("location[directory]", folder));
+        self.effect(&request).controlled()
     }
 }
 

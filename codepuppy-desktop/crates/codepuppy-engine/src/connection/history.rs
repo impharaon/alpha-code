@@ -1,5 +1,5 @@
 //! Read-only views of a session: its whole history with what is queued and running, and the
-//! approvals it waits for; and the list of the sessions of a folder.
+//! approvals it waits for; and of a folder: its sessions, and the questions that wait there.
 //!
 //! The read order makes the history safe to merge: the place in the event stream is taken first,
 //! then the inbox is read before the messages. A prompt delivered in between is found in both and
@@ -15,7 +15,7 @@ use crate::client::wire::lock;
 use crate::client::{EngineRequest, ExchangeFailure};
 use crate::ports::RUN_METADATA_KEY;
 use crate::session_shapes::{last_prompt, project_history, queued_prompt, text};
-use crate::sse::EngineApproval;
+use crate::sse::{EngineApproval, EngineElicitation};
 
 /// Entries read per request; the engine allows no more messages.
 const PAGE: &str = "200";
@@ -200,6 +200,18 @@ pub(super) fn fetch(
         .collect();
     let execution = if running { HistoryExecution::Running { turn_id } } else { HistoryExecution::Idle };
     Ok(HistorySnapshot { generation: connection.generation(), seq, messages, execution, inbox, last_agent })
+}
+
+/// The questions that wait for an answer in `directory`, those of its sessions and those of none.
+pub(super) fn fetch_elicitations(
+    connection: &EngineConnectionHandle,
+    directory: &CanonicalDirectory,
+) -> Result<Vec<EngineElicitation>, EngineReadError> {
+    let directory = connection.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
+    let request = EngineRequest::get(&["api", "form"]).query("location[directory]", &directory);
+    let forms = read_list(connection, &request)?;
+    let mut projector = lock(connection.projector());
+    Ok(forms.iter().filter_map(|form| projector.adopt_elicitation(form, Some(&directory))).collect())
 }
 
 pub(super) fn fetch_approvals(

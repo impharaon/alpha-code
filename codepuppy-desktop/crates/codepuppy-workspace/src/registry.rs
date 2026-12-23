@@ -215,6 +215,13 @@ impl WorkspaceRegistry {
         due
     }
 
+    /// No engine knows that the open folders are looked at: each is due again.
+    pub fn views_unknown(&mut self) {
+        for entry in &mut self.entries {
+            entry.watch.viewed_ms = None;
+        }
+    }
+
     /// Registers a lease owned by an attached window or by the workspace itself.
     pub fn add_lease(&mut self, workspace: &WorkspaceId, lease: ResourceLease) -> Result<(), DomainError> {
         let entry = self.entry_mut(workspace)?;

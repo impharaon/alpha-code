@@ -19,6 +19,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
 use codepuppy_session::{HistorySnapshot, ListedChat};
+use serde_json::json;
 
 use crate::client::wire::lock;
 use crate::client::{
@@ -26,7 +27,7 @@ use crate::client::{
     ExchangeFailure, HandshakeError,
 };
 use crate::sse::projector::EventProjector;
-use crate::sse::{EngineApproval, EngineEventStream, EngineSubscription};
+use crate::sse::{EngineApproval, EngineElicitation, EngineEventStream, EngineSubscription};
 
 pub(crate) mod connectors;
 pub(crate) mod directories;
@@ -262,6 +263,22 @@ impl EngineConnectionHandle {
     /// The approvals a session waits for, as after events were missed.
     pub fn fetch_pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
         history::fetch_approvals(self, session)
+    }
+
+    /// The questions that wait for an answer in `directory`, as after events were missed.
+    pub fn fetch_pending_elicitations(
+        &self,
+        directory: &CanonicalDirectory,
+    ) -> Result<Vec<EngineElicitation>, EngineReadError> {
+        history::fetch_elicitations(self, directory)
+    }
+
+    /// Tells the engine that somebody looks at `directory`, which it then keeps open for a while
+    /// (`packages/util/src/codepuppy-location-view.ts`).
+    pub fn folder_viewed(&self, directory: &CanonicalDirectory) -> Result<(), EngineReadError> {
+        let directory = self.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
+        let viewing = EngineRequest::post(&["api", "rpc", "codepuppy.location-view", "viewing"], &json!({}));
+        self.done(&viewing.query("location[directory]", &directory))
     }
 
     /// Refuses new work and keeps waiting for answers already due.

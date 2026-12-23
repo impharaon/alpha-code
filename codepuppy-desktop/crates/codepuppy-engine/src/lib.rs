@@ -63,7 +63,7 @@ pub use sidecar_wire::{
     send_reply,
 };
 pub use sse::{
-    ApprovalSource, AskedBy, EngineApproval, EngineEventStream, EngineLiveNotification, EngineSubscription,
-    OversizedEvent, SseFrame, SseParser, SubscriptionEnd,
+    ApprovalSource, AskedBy, EngineApproval, EngineElicitation, EngineEventStream, EngineLiveNotification,
+    EngineSubscription, OversizedEvent, SseFrame, SseParser, SubscriptionEnd,
 };
 pub use storage::{EngineStorageSet, prepare_engine_directory, resolve_engine_storage};

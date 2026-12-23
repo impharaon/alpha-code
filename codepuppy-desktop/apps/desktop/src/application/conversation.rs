@@ -706,20 +706,13 @@ impl DesktopHost {
 
     /// The running engine asks the user something for a connector or a hook (`form.created`).
     pub fn elicitation_asked(&self, prompt: ElicitationPrompt) {
-        let mut core = self.core.borrow_mut();
-        let generation = core.server.engine_generation;
-        core.generation += 1;
-        // Taking a question cannot fail.
-        core.session.apply(codepuppy_session::Command::ElicitationAsked { generation, prompt }).ok();
+        self.core.borrow_mut().elicitation_asked(prompt);
     }
 
     /// The engine no longer waits for the answer of `id` (`form.replied`, `form.cancelled`): it was
     /// answered here or by another client, taken back, or waited too long.
     pub fn elicitation_settled(&self, id: ElicitationRequestId, resolution: ElicitationResolution) {
-        let mut core = self.core.borrow_mut();
-        core.generation += 1;
-        // Ending one that is not known changes nothing.
-        core.session.apply(codepuppy_session::Command::ElicitationSettled { id, resolution }).ok();
+        self.core.borrow_mut().elicitation_settled(id, resolution);
     }
 
     /// The history snapshot the engine returned for `session` (after a reconnect, or on open).

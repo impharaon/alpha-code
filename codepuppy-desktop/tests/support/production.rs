@@ -94,6 +94,8 @@ pub struct ScriptedLive {
     pub histories: Mutex<BTreeMap<SessionId, HistorySnapshot>>,
     pub approvals: Mutex<Vec<EngineApproval>>,
     pub read: Mutex<Vec<SessionId>>,
+    /// The folders it was told a window has open.
+    pub viewed: Mutex<Vec<CanonicalDirectory>>,
 }
 
 impl ScriptedLive {
@@ -115,6 +117,11 @@ impl EngineLivePort for ScriptedLive {
     fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
         let approvals = self.approvals.lock().unwrap();
         Ok(approvals.iter().filter(|asked| &asked.session == session).cloned().collect())
+    }
+
+    fn folder_viewed(&self, directory: &CanonicalDirectory) -> bool {
+        self.viewed.lock().unwrap().push(directory.clone());
+        true
     }
 }
 

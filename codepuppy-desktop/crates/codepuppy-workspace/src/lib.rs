@@ -262,6 +262,12 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.registry().views_due(now_ms)
     }
 
+    /// What [`Self::viewed_folders_due`] named did not get to the engine, or another engine runs now: every
+    /// open folder is named again.
+    pub fn views_unknown(&self) {
+        self.registry().views_unknown();
+    }
+
     /// Runs one command: resolve, transition the registry, then release what it gave up.
     pub fn handle(&self, command: Command) -> Result<CommandOutcome, DomainError> {
         let (attached, released) = match command {
@@ -710,6 +716,8 @@ mod tests {
         assert!(report("evt_5", "/repo/d.txt"), "the other window still shows it");
         assert_eq!(service.viewed_folders_due(VIEW_RENEW_MS - 1), []);
         assert_eq!(service.viewed_folders_due(VIEW_RENEW_MS).len(), 1);
+        service.views_unknown();
+        assert_eq!(service.viewed_folders_due(VIEW_RENEW_MS).len(), 1, "another engine was never told");
         service.handle(detach(2)).unwrap();
         assert!(!report("evt_6", "/repo/e.txt"), "nothing is kept of a folder nobody shows");
         assert_eq!((service.take_folder_news(&id), service.viewed_folders_due(u64::MAX)), (None, Vec::new()));

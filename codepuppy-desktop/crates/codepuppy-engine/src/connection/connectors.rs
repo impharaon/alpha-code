@@ -205,7 +205,7 @@ impl EngineConnectionHandle {
     }
 
     /// Sends `request` once; its answer has nothing to say but that it was done.
-    fn done(&self, request: &EngineRequest) -> Result<(), EngineReadError> {
+    pub(super) fn done(&self, request: &EngineRequest) -> Result<(), EngineReadError> {
         let answer = self.send(request).map_err(EngineReadError::Unavailable)?;
         if answer.is_success() { Ok(()) } else { Err(EngineReadError::Refused) }
     }

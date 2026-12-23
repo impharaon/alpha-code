@@ -514,13 +514,17 @@ impl HostCore {
     }
 
     /// What became of `reply`. The card says itself that an answer was not taken; that there was no engine
-    /// to take it is told besides.
+    /// to take it is told besides. One that may have arrived is not sent again by itself: the engine is asked
+    /// whether it still waits.
     fn elicitation_replied(
         &mut self,
         reply: ElicitationReply,
         result: Result<(), ControlFailure>,
     ) -> Option<HostError> {
         let id = reply.id.clone();
+        if result == Err(ControlFailure::Unconfirmed) {
+            self.server.news.question_uncertain(&id);
+        }
         // Hearing back cannot fail.
         self.session.apply(codepuppy_session::Command::ElicitationReplied { reply, result }).ok();
         self.generation += 1;

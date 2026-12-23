@@ -75,7 +75,10 @@ fn only_what_is_asked_for_is_shown_and_answered_and_a_wrong_answer_is_not_sent()
     assert_eq!(answer(&sessions), None, "the mode is required");
 
     edit(&mut sessions, MODE, ElicitationEdit::Pick(0));
-    assert_eq!(answer(&sessions), Some(serde_json::json!({ "mode": "a", "count": 2.0, "page": true })));
+    assert_eq!(
+        answer(&sessions),
+        Some(serde_json::json!({ "mode": "a", "secret": "kept", "count": 2.0, "page": true }))
+    );
     edit(&mut sessions, MODE, ElicitationEdit::Pick(1));
     assert_eq!(shown(&sessions), [MODE, PATH, TAGS, COUNT, PAGE]);
     for (path, fits) in
@@ -98,7 +101,8 @@ fn only_what_is_asked_for_is_shown_and_answered_and_a_wrong_answer_is_not_sent()
     assert_eq!(
         answer(&sessions),
         Some(serde_json::json!({
-            "mode": "b", "path": "/x", "tags": ["y", "自己的"], "extra": true, "count": 5.0, "page": true
+            "mode": "b", "path": "/x", "tags": ["y", "自己的"], "extra": true, "secret": "kept", "count": 5.0,
+            "page": true
         }))
     );
     edit(&mut sessions, TAGS, ElicitationEdit::Pick(0));
@@ -108,6 +112,49 @@ fn only_what_is_asked_for_is_shown_and_answered_and_a_wrong_answer_is_not_sent()
     // Nothing is filled in where nothing is asked for.
     edit(&mut sessions, SECRET, typed("changed"));
     assert_eq!(asked(&sessions, "frm_1").unwrap().typed("secret"), "kept");
+}
+
+/// The form of "a hidden default whose condition depends on an earlier answer applies once that answer
+/// matches" in `packages/app/src/providers/connect/form-machine.test.ts`.
+#[test]
+fn a_hidden_default_counts_for_what_depends_on_it_and_is_sent_without_being_shown() {
+    let fields = r#"[
+        { "key": "region", "type": "string",
+          "options": [{ "value": "eu", "label": "EU" }, { "value": "us", "label": "US" }] },
+        { "key": "endpoint", "type": "string", "hidden": true, "default": "eu.example",
+          "when": [{ "key": "region", "op": "eq", "value": "eu" }] },
+        { "key": "tenant", "type": "string", "required": true,
+          "when": [{ "key": "endpoint", "op": "eq", "value": "eu.example" }] }
+    ]"#;
+    let mut sessions = SessionService::new();
+    ask(&mut sessions, "frm_1", "ses_1", fields);
+    let shown = |sessions: &SessionService| -> Vec<String> {
+        asked(sessions, "frm_1").unwrap().active().iter().map(|(_, field)| field.key.clone()).collect()
+    };
+    assert_eq!((shown(&sessions), answer(&sessions)), (vec![String::from("region")], Some(serde_json::json!({}))));
+    edit(&mut sessions, 0, ElicitationEdit::Pick(0));
+    assert_eq!(shown(&sessions), ["region", "tenant"], "what depends on a default nobody sees is asked for");
+    assert_eq!(answer(&sessions), None, "and is required");
+    edit(&mut sessions, 2, typed("acme"));
+    let whole = serde_json::json!({ "region": "eu", "endpoint": "eu.example", "tenant": "acme" });
+    assert_eq!(answer(&sessions), Some(whole));
+    edit(&mut sessions, 0, ElicitationEdit::Pick(1));
+    assert_eq!(shown(&sessions), ["region"], "a hidden field has conditions of its own");
+    assert_eq!(answer(&sessions), Some(serde_json::json!({ "region": "us" })));
+}
+
+/// What nobody is asked says nothing by itself: the engine is the one that knows what it lacks.
+#[test]
+fn a_hidden_field_without_a_default_says_nothing_and_keeps_nothing_from_being_sent() {
+    let fields = r#"[
+        { "key": "quiet", "type": "boolean", "hidden": true, "required": true },
+        { "key": "loud", "type": "boolean", "hidden": true, "default": false },
+        { "key": "why", "type": "string", "required": true, "when": [{ "key": "quiet", "op": "eq", "value": false }] }
+    ]"#;
+    let mut sessions = SessionService::new();
+    ask(&mut sessions, "frm_1", "ses_1", fields);
+    assert!(asked(&sessions, "frm_1").unwrap().active().is_empty());
+    assert_eq!(answer(&sessions), Some(serde_json::json!({ "loud": false })));
 }
 
 #[test]
@@ -147,16 +194,15 @@ fn an_answer_goes_out_once_and_one_the_engine_refuses_can_be_changed() {
     assert_eq!(answer.get("name"), Some(&ElicitationValue::Text(String::from("甲"))));
     assert_eq!(replied(&mut sessions, &reply, Ok(())), None);
 
-    // Nobody waits any more when a question cannot be taken back, but for one whose fate is unknown.
-    for (failure, left) in [
-        (ControlFailure::Refused, None),
-        (ControlFailure::EngineOffline, None),
-        (ControlFailure::Unconfirmed, Some(ElicitationState::Refused)),
-    ] {
-        ask(&mut sessions, "frm_1", "ses_1", fields);
-        let reply = sessions.settle_elicitation(&id("frm_1"), ElicitationVerdict::Cancel).unwrap();
-        assert_eq!(replied(&mut sessions, &reply, Err(failure)), left, "{failure:?}");
+    // The asker still waits when its question was not taken back, so it can be taken back again.
+    ask(&mut sessions, "frm_1", "ses_1", fields);
+    let cancel = |sessions: &mut SessionService| sessions.settle_elicitation(&id("frm_1"), ElicitationVerdict::Cancel);
+    for failure in [ControlFailure::EngineOffline, ControlFailure::Refused, ControlFailure::Unconfirmed] {
+        let reply = cancel(&mut sessions).unwrap();
+        assert_eq!(replied(&mut sessions, &reply, Err(failure)), Some(ElicitationState::Refused), "{failure:?}");
     }
+    let reply = cancel(&mut sessions).unwrap();
+    assert_eq!(replied(&mut sessions, &reply, Ok(())), None);
 }
 
 #[test]

@@ -21,7 +21,8 @@ pub enum ElicitationState {
     Waiting,
     /// What the user decided is on its way to the engine.
     Settling,
-    /// The engine did not take the answer. The asker still waits, and it can be changed and sent again.
+    /// The engine did not take what the user decided. The asker still waits, and it can be changed and sent
+    /// again.
     Refused,
     /// The asker waited no longer. It is said until the chat goes on.
     TimedOut,
@@ -110,12 +111,13 @@ impl Elicitation {
 
     /// The fields that are asked for now, each with its index in the prompt. A field whose conditions do
     /// not all hold is neither shown nor answered, and with it goes what depends on it (`isActive` of
-    /// `packages/core/src/form.ts`).
+    /// `packages/core/src/form.ts`). A hidden one is answered with its default and not shown.
     pub fn active(&self) -> Vec<(usize, &ElicitationField)> {
-        self.answers().into_iter().map(|(index, field, _)| (index, field)).collect()
+        let shown = self.answers().into_iter().filter(|(_, field, _)| !is_hidden(field));
+        shown.map(|(index, field, _)| (index, field)).collect()
     }
 
-    /// The active fields with their answers.
+    /// The fields whose conditions all hold, hidden ones among them, with their answers.
     fn answers(&self) -> Vec<(usize, &ElicitationField, Option<ElicitationValue>)> {
         let mut answers: Vec<(usize, &ElicitationField, Option<ElicitationValue>)> = Vec::new();
         for (index, field) in self.prompt.fields.iter().enumerate() {
@@ -125,7 +127,7 @@ impl Elicitation {
             };
             // What is done on a page outside is always asked for.
             let external = matches!(field.kind, ElicitationFieldKind::External { .. });
-            if external || (!field.hidden && field.conditions.iter().all(holds)) {
+            if external || field.conditions.iter().all(holds) {
                 answers.push((index, field, self.value(field)));
             }
         }
@@ -158,6 +160,8 @@ impl Elicitation {
                 let number = text.trim().parse().ok().and_then(|number| ElicitationNumber::new(number).ok());
                 number.map_or_else(|| ElicitationValue::Text(text.to_owned()), ElicitationValue::Number)
             }),
+            // Nobody sees this one as off, so without a default it says nothing.
+            ElicitationFieldKind::Boolean { default: None } if is_hidden(field) => None,
             // It shows as off until it is turned on, so that is what it says.
             ElicitationFieldKind::Boolean { .. } => Some(ElicitationValue::Boolean(self.is_on(&field.key))),
             ElicitationFieldKind::SingleSelect { .. } => {
@@ -179,7 +183,8 @@ impl Elicitation {
     }
 
     /// What is filled in, when the engine can take it: every required field is answered and every answer
-    /// keeps the rules this build can check. The engine checks all of them.
+    /// keeps the rules this build can check. The engine checks all of them, and is the only one to check
+    /// a hidden field: nobody here could put it right.
     pub fn answer(&self) -> Option<ElicitationAnswer> {
         if !self.is_supported() {
             return None;
@@ -187,10 +192,10 @@ impl Elicitation {
         let mut answer = ElicitationAnswer::new();
         for (_, field, value) in self.answers() {
             match value {
-                Some(value) if keeps_rules(&field.kind, &value) => {
+                Some(value) if is_hidden(field) || keeps_rules(&field.kind, &value) => {
                     answer.insert(field.key.clone(), value);
                 }
-                None if !field.required => {}
+                None if is_hidden(field) || !field.required => {}
                 _ => return None,
             }
         }
@@ -235,6 +240,11 @@ impl Elicitation {
             _ => {}
         }
     }
+}
+
+/// Whether `field` is answered without being shown. What is done on a page outside is shown whatever it says.
+const fn is_hidden(field: &ElicitationField) -> bool {
+    field.hidden && !matches!(field.kind, ElicitationFieldKind::External { .. })
 }
 
 /// Whether `value` meets `condition`; a selection equals each value it includes.
@@ -337,16 +347,10 @@ impl Snapshot {
         Some(ElicitationReply { id: id.clone(), owner: asked.prompt.owner.clone(), resolution })
     }
 
-    /// What became of `reply`. Taking a question back only fails for certain when nobody waits any more, so
-    /// it is over then too.
+    /// What became of `reply`. Whatever it said, the asker waits on until the engine says otherwise, so the
+    /// question stays and can be settled again.
     pub(crate) fn elicitation_replied(&mut self, reply: &ElicitationReply, result: Result<(), ControlFailure>) {
-        let taken_back = matches!(reply.resolution, ElicitationResolution::Cancelled { .. });
-        let over = match result {
-            Ok(()) => true,
-            Err(ControlFailure::Refused | ControlFailure::EngineOffline) => taken_back,
-            Err(ControlFailure::Unconfirmed) => false,
-        };
-        if over {
+        if result.is_ok() {
             self.elicitations.remove(&reply.id);
         } else if let Some(asked) = self.elicitations.get_mut(&reply.id)
             && asked.state == ElicitationState::Settling

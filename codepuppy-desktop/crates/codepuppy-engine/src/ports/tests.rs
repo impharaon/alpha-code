@@ -596,6 +596,21 @@ fn a_question_is_ended_once_where_it_was_asked() {
         assert_eq!(external(&server).settle_elicitation(&reply(of_session, answer())), Err(failure));
         assert_eq!(server.lines().len(), 1, "sent once");
     }
+
+    // One that is over needs no taking back. Anything else says that the asker may still wait.
+    let cases: [(Answers, Result<(), ControlFailure>); 6] = [
+        (|_| error(404, "FormNotFoundError"), Ok(())),
+        (|_| error(404, "SessionNotFoundError"), Ok(())),
+        (|_| error(409, "FormAlreadySettledError"), Ok(())),
+        (|_| error(404, "RouteNotFound"), Err(ControlFailure::Refused)),
+        (|_| error(400, "InvalidRequestError"), Err(ControlFailure::Refused)),
+        (|_| Reply::Drop, Err(ControlFailure::Unconfirmed)),
+    ];
+    for (answered, outcome) in cases {
+        let server = questioning(answered);
+        assert_eq!(external(&server).settle_elicitation(&reply(of_session, cancelled(None))), outcome);
+        assert_eq!(server.lines().len(), 1, "sent once");
+    }
 }
 
 #[test]

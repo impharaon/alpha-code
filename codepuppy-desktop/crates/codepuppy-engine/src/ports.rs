@@ -50,6 +50,13 @@ impl Effect {
         status == 404 && tag == Some("SessionNotFoundError")
     }
 
+    /// Whether the engine said that a question waits no longer: it has none under that id, its session is
+    /// gone, or somebody settled it.
+    fn question_over(status: u16, tag: Option<&str>) -> bool {
+        Self::session_missing(status, tag)
+            || matches!((status, tag), (404, Some("FormNotFoundError")) | (409, Some("FormAlreadySettledError")))
+    }
+
     /// What it means for a control, whose answer has nothing to say but that it was done.
     fn controlled(self) -> Result<(), ControlFailure> {
         match self {
@@ -439,7 +446,15 @@ impl EngineControlPort for EngineConnectionHandle {
             ElicitationOwner::Session(_) => None,
         };
         let request = folder.iter().fold(request, |request, folder| request.query("location[directory]", folder));
-        self.effect(&request).controlled()
+        match (self.effect(&request), &reply.resolution) {
+            // Nobody waits for the answer any more, which is all that taking the question back is for.
+            (Effect::Refused { status, tag }, ElicitationResolution::Cancelled { .. })
+                if Effect::question_over(status, tag.as_deref()) =>
+            {
+                Ok(())
+            }
+            (effect, _) => effect.controlled(),
+        }
     }
 }
 

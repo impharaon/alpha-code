@@ -86,6 +86,12 @@ impl EngineNews {
         self.approvals.push_back(ApprovalNews::ComputerStopped);
     }
 
+    /// Whether the engine still waits for the answer to `id` is not known: it is asked which questions of
+    /// that folder it has.
+    pub(super) fn question_uncertain(&mut self, id: &ElicitationRequestId) {
+        self.questions_wanted.extend(self.questions.get(id).cloned());
+    }
+
     /// Another engine answers from now on; it knows nothing of the requests of the one before it.
     pub(super) fn engine_replaced(&mut self) {
         self.approvals.clear();
@@ -771,6 +777,8 @@ mod tests {
         /// The questions it says wait, whatever folder it is asked for, and the answers it got.
         waits: Mutex<Vec<EngineElicitation>>,
         told: Mutex<Vec<codepuppy_session::ElicitationReply>>,
+        /// What becomes of the next of those answers; the ones after them are taken.
+        takes: Mutex<VecDeque<Result<(), ControlFailure>>>,
         /// The session each session works for.
         works_for: Mutex<BTreeMap<SessionId, SessionId>>,
         /// The folders it was told somebody looks at.
@@ -832,7 +840,7 @@ mod tests {
 
         fn settle_elicitation(&self, reply: &codepuppy_session::ElicitationReply) -> Result<(), ControlFailure> {
             self.0.told.lock().unwrap().push(reply.clone());
-            Ok(())
+            self.0.takes.lock().unwrap().pop_front().unwrap_or(Ok(()))
         }
     }
 
@@ -1464,6 +1472,67 @@ mod tests {
         assert_eq!(engine.told.lock().unwrap().len(), 1, "nobody answered for the user");
     }
 
+    /// P1-05: a question that was not taken back stays where it can be taken back again. When nobody knows
+    /// whether it was, the engine is asked which questions wait, and told nothing a second time.
+    #[test]
+    fn a_question_that_was_not_taken_back_stays_and_one_nobody_is_sure_of_is_looked_up() {
+        use feature_conversation::ELICITATION_CANCEL;
+        let engine = Arc::<Engine>::default();
+        let host = application("asks-again", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        send(&host, &engine, window, "接上它");
+        settle(&host);
+        let directory = host.chat(window).unwrap().directory;
+        let ask = |id: &str| {
+            let asked = EngineElicitation { prompt: question(id, "global"), directory: Ok(directory.clone()) };
+            *engine.waits.lock().unwrap() = vec![asked.clone()];
+            engine.says.lock().unwrap().push_back(EngineLiveNotification::ElicitationAsked(asked));
+            settle(&host);
+            assert_eq!(waiting_questions(&host), [id]);
+        };
+        let cancel = |taken: Result<(), ControlFailure>| {
+            engine.takes.lock().unwrap().push_back(taken);
+            press(&host, window, ELICITATION_CANCEL);
+            settle(&host);
+        };
+        let told = || engine.told.lock().unwrap().len();
+
+        ask("frm_1");
+        cancel(Err(ControlFailure::EngineOffline));
+        assert_eq!(waiting_questions(&host), ["frm_1"], "nothing left this side, so the asker waits on");
+        assert_eq!(host.job_error(window), Some(ControlFailure::EngineOffline.into()), "and the window says so");
+        cancel(Ok(()));
+        assert_eq!((waiting_questions(&host), told()), (Vec::new(), 2));
+
+        ask("frm_2");
+        cancel(Err(ControlFailure::Unconfirmed));
+        assert_eq!((waiting_questions(&host), told()), (vec![String::from("frm_2")], 3), "the engine still names it");
+        engine.waits.lock().unwrap().clear();
+        cancel(Err(ControlFailure::Unconfirmed));
+        assert_eq!((waiting_questions(&host), told()), (Vec::new(), 4), "it arrived after all");
+    }
+
+    /// The questions of an engine are gone with it, so one of them is taken back without any. An answer
+    /// reaches nobody then.
+    #[test]
+    fn a_question_whose_engine_has_ended_can_be_taken_back_and_starts_none() {
+        let engine = Arc::<Engine>::default();
+        let host = application("asked-before", &engine);
+        let lazy = host.core.borrow().server.engine.clone().unwrap();
+        let settled = |resolution| {
+            let prompt = question("frm_1", "global");
+            lazy.settle_elicitation(&codepuppy_session::ElicitationReply {
+                id: prompt.id,
+                owner: prompt.owner,
+                resolution,
+            })
+        };
+        assert_eq!(settled(ElicitationResolution::Cancelled { message: None }), Ok(()));
+        let answer = codepuppy_contracts::session::ElicitationAnswer::new();
+        assert_eq!(settled(ElicitationResolution::Submitted { answer }), Err(ControlFailure::EngineOffline));
+        assert_eq!(*engine.starts.lock().unwrap(), 0);
+    }
+
     /// EP-10: a run nobody attends has nobody to ask. What it or a session that works for it asks is on no
     /// page, and everybody else's is.
     #[test]
@@ -1571,19 +1640,17 @@ mod tests {
         let answer = |name: &str| serde_json::json!({ "name": name, "go": true });
         assert_eq!(answers, [answer("正式"), answer("正式环境")]);
 
-        // Taken back by the user, even when the engine has gone.
-        for takes in [Ok(()), Err(ControlFailure::EngineOffline)] {
-            asker.told.lock().unwrap().clear();
-            asker.takes.lock().unwrap().push_back(takes);
-            host.elicitation_asked(question("frm_2", "global"));
-            press(&host, window, ELICITATION_CANCEL);
-            settle(&host);
-            assert_eq!(
-                (told(), host.job_error(window)),
-                (vec![ElicitationResolution::Cancelled { message: None }], None)
-            );
-            assert!(find(ELICITATION_CANCEL).is_none(), "{takes:?}");
-        }
+        // Taken back by the user. While the engine cannot be reached the asker waits on, and so does the card.
+        asker.told.lock().unwrap().clear();
+        asker.takes.lock().unwrap().push_back(Err(ControlFailure::EngineOffline));
+        host.elicitation_asked(question("frm_2", "global"));
+        press(&host, window, ELICITATION_CANCEL);
+        settle(&host);
+        assert_eq!(host.job_error(window), Some(ControlFailure::EngineOffline.into()));
+        press(&host, window, ELICITATION_CANCEL);
+        settle(&host);
+        assert!(find(ELICITATION_CANCEL).is_none());
+        assert_eq!(told(), [const { ElicitationResolution::Cancelled { message: None } }; 2]);
 
         // Withdrawn by who asked, or left unanswered for too long: nothing goes to the engine.
         asker.told.lock().unwrap().clear();

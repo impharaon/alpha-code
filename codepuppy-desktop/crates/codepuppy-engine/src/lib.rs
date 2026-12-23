@@ -5,6 +5,7 @@
 pub mod catalog;
 pub mod client;
 pub mod connection;
+pub mod instructions;
 pub mod jsonc;
 pub mod managed;
 pub mod model_stream;
@@ -30,10 +31,11 @@ pub use connection::{
     DirectoryTranslator, DisconnectReport, EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError,
     EngineTraffic, OpenError, SignInState, StopAuthority,
 };
+pub use instructions::{SessionCapabilities, plan_instructions};
 pub use managed::{
     EngineLost, EngineStreamChannel, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,
-    ManagedNodeRuntime, PendingReply, SidecarCall, SidecarHost, SidecarReply, StartError, StartFailure, StartedEngine,
-    StopReport, StreamEnded,
+    ManagedNodeRuntime, PendingReply, PublishedUnattended, SidecarCall, SidecarHost, SidecarReply, StartError,
+    StartFailure, StartedEngine, StopReport, StreamEnded, UnattendedDelivery,
 };
 pub use model_stream::{
     LocalModelStream, ModelCallSpec, ModelRoute, ModelStreamError, PreparedCall, RouteCredential, RouteCredentials,

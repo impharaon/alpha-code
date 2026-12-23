@@ -21,7 +21,7 @@ use codepuppy_contracts::entities::{
     StagedPromptRef,
 };
 use codepuppy_contracts::layout::BuildChannel;
-use codepuppy_contracts::ports::{ClockPort, IdMintPort};
+use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, EpochFence, LeaseGeneration, LeaseOwner, MutationFailure, ResourceLease,
 };
@@ -30,7 +30,10 @@ use codepuppy_contracts::runtime::{
 };
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_contracts::telemetry::StartupMilestone;
-use codepuppy_engine::{EngineApproval, EngineConnectionHandle, EngineLiveNotification, EngineReadError};
+use codepuppy_engine::sidecar_wire::UnattendedSession;
+use codepuppy_engine::{
+    EngineApproval, EngineConnectionHandle, EngineLiveNotification, EngineReadError, UnattendedDelivery,
+};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
@@ -107,6 +110,28 @@ pub trait EngineLivePort: Send + Sync {
     fn extension_active(&self) -> bool {
         false
     }
+    /// How long ago the start of this engine got where it had to. `None` from an adapter that did not
+    /// watch it: all that is known then is that the engine is ready now.
+    fn readiness(&self) -> Option<EngineReadiness> {
+        None
+    }
+    /// Tells the engine every session that now runs without anybody to ask, in place of the list
+    /// before, and waits up to `limit` until its extension works by it. A session counts as unattended
+    /// only from then on, so its prompt waits for [`UnattendedDelivery::Acknowledged`]. Never on the UI
+    /// thread.
+    fn publish_unattended(&self, _sessions: Vec<UnattendedSession>, _limit: Duration) -> UnattendedDelivery {
+        UnattendedDelivery::NotDelivered
+    }
+}
+
+/// How long ago an engine was seen to be ready. Ages, because its adapter need not share the clock of
+/// whoever asks; both are told at the same moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineReadiness {
+    /// Since it first answered a request.
+    pub http_ready: Duration,
+    /// Since it was seen to work with the desktop's own extension; `None` for one that has none.
+    pub extension_ready: Option<Duration>,
 }
 
 /// What an engine holds of one session, read to catch up with it.
@@ -288,6 +313,25 @@ struct EngineDriver {
     diagnostics: Arc<RuntimeDiagnostics>,
 }
 
+impl EngineDriver {
+    /// Notes when the engine that is ready now got there, each milestone at its own instant.
+    fn note_readiness(&self, live: &dyn EngineLivePort) {
+        let now = self.clock.monotonic();
+        let seen = live.readiness().unwrap_or_else(|| EngineReadiness {
+            http_ready: Duration::ZERO,
+            extension_ready: live.extension_active().then_some(Duration::ZERO),
+        });
+        let reached = |milestone, ago: Duration| {
+            let ago = u64::try_from(ago.as_nanos()).unwrap_or(u64::MAX);
+            self.diagnostics.reach(milestone, MonotonicInstant::from_nanos(now.nanos().saturating_sub(ago)));
+        };
+        reached(StartupMilestone::EngineHttpReady, seen.http_ready);
+        if let Some(ago) = seen.extension_ready {
+            reached(StartupMilestone::ExtensionActivated, ago);
+        }
+    }
+}
+
 impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
     fn start_instance(&self, context: &StartContext) -> Result<EngineRuntimePorts, StartFailure> {
         let base = context.key.base();
@@ -304,11 +348,7 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
             self.generations.starting(start.generation, context);
             let ports =
                 self.activator.activate_engine(&start).inspect_err(|_| self.generations.gone(start.generation))?;
-            let answered = self.clock.monotonic();
-            self.diagnostics.reach(StartupMilestone::EngineHttpReady, answered);
-            if ports.live.extension_active() {
-                self.diagnostics.reach(StartupMilestone::ExtensionActivated, answered);
-            }
+            self.note_readiness(ports.live.as_ref());
             // What the account calls models with may have changed while the engine started. Nobody
             // was given this one yet, so the start goes on with another.
             if context.cancel.is_cancelled() || self.activator.refresh_models(ports.instance) {
@@ -978,6 +1018,27 @@ impl LazyEngine {
             approvals: engine.live.pending_approvals(session),
         };
         self.try_using(held, read).ok()
+    }
+
+    /// Tells the running engine of `purpose` which sessions run without anybody to ask. See
+    /// [`EngineLivePort::publish_unattended`]. None is started for it, and one started later knows of no
+    /// such session until it is told. Never on the UI thread.
+    pub fn publish_unattended(
+        &self,
+        purpose: EnginePurpose,
+        sessions: Vec<UnattendedSession>,
+        limit: Duration,
+    ) -> UnattendedDelivery {
+        let demand = EngineDemand {
+            purpose,
+            policy: ActivationPolicy::OnEvent,
+            reason: ActivationReason::RequiredHook,
+            subject: "automation.unattended",
+        };
+        let running = self.key(purpose).ok().and_then(|key| self.generations.of_key(&key));
+        let held = running.and_then(|(engine, ..)| self.join(engine, LeaseOwner::Application, demand));
+        let told = held.map(|held| self.try_using(held, |engine| engine.live.publish_unattended(sessions, limit)));
+        told.and_then(Result::ok).unwrap_or(UnattendedDelivery::NotDelivered)
     }
 
     /// Reads the history of `session`, which an automation run had. Only the engine of those runs has

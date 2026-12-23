@@ -925,13 +925,11 @@ fn notices_carry_fence_egress_and_stop_bodies() {
 }
 
 #[test]
-fn an_unattended_ack_counts_only_for_the_exact_current_list() {
+fn an_unattended_ack_settles_the_one_list_it_names_also_when_a_later_one_was_published() {
     let mut mux = mux();
     let mut ledger = UnattendedLedger::default();
-    assert_eq!(
-        ledger.accept_ack(&UnattendedAck { seq: 1, nonce: "n1".into() }).unwrap_err(),
-        UnattendedAckError::NothingPublished
-    );
+    let ack = |seq, nonce: &str| UnattendedAck { seq, nonce: nonce.into() };
+    assert_eq!(ledger.accept_ack(&ack(1, "n1")).unwrap_err(), UnattendedAckError::NothingPublished);
     let session = UnattendedSession { session_id: "ses_1".into(), agent: None, prompt_id: "p1".into() };
     let (live, frame) = ledger.publish(&mut mux, "n1".into(), vec![session.clone()]).unwrap();
     let sent = body(&frame);
@@ -939,24 +937,25 @@ fn an_unattended_ack_counts_only_for_the_exact_current_list() {
     assert_eq!(sent["sessions"][0], json!({ "sessionID": "ses_1", "promptID": "p1" }));
     let (second, _) = ledger.publish(&mut mux, "n2".into(), vec![session]).unwrap();
     assert_eq!((live.seq, second.seq), (1, 2));
-    assert_eq!(
-        ledger.accept_ack(&UnattendedAck { seq: 1, nonce: "n1".into() }).unwrap_err(),
-        UnattendedAckError::Stale { acked: 1, current: 2 }
-    );
-    assert_eq!(
-        ledger.accept_ack(&UnattendedAck { seq: 2, nonce: "n1".into() }).unwrap_err(),
-        UnattendedAckError::NonceMismatch
-    );
-    let ack = decode_inbound(&inbound(
+
+    // The extension answers each list in turn, so the answer to the first may come after the second left.
+    assert_eq!(ledger.accept_ack(&ack(1, "n1")), Ok(()));
+    assert_eq!(ledger.accept_ack(&ack(1, "n1")).unwrap_err(), UnattendedAckError::Settled { acked: 1 });
+    // It says nothing about the second, and a nonce counts for its own list only.
+    assert_eq!(ledger.accept_ack(&ack(2, "n1")).unwrap_err(), UnattendedAckError::NonceMismatch);
+    let taken = decode_inbound(&inbound(
         1,
         50,
         "codepuppy.unattended.ack",
         json!({ "type": "codepuppy.unattended.ack", "seq": 2, "nonce": "n2" }),
     ))
     .unwrap();
-    let SidecarInbound::UnattendedAck(ack) = ack.message else { panic!() };
-    assert_eq!(ledger.accept_ack(&ack), Ok(()));
-    assert_eq!(ledger.accept_ack(&ack).unwrap_err(), UnattendedAckError::Duplicate);
+    let SidecarInbound::UnattendedAck(taken) = taken.message else { panic!() };
+    assert_eq!(ledger.accept_ack(&taken), Ok(()));
+    assert_eq!(ledger.accept_ack(&taken).unwrap_err(), UnattendedAckError::Settled { acked: 2 });
+    // Neither one that was never published nor one nobody waits for any more is taken.
+    assert_eq!(ledger.accept_ack(&ack(3, "n2")).unwrap_err(), UnattendedAckError::Unknown { acked: 3, newest: 2 });
+    assert_eq!(ledger.accept_ack(&ack(0, "")).unwrap_err(), UnattendedAckError::Settled { acked: 0 });
 }
 
 fn record(size_bytes: u64) -> PinnedFileIntegrityRecord {

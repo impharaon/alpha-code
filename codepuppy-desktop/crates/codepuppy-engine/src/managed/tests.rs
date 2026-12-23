@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use codepuppy_automation::{AutomationEnginePort, StageRequest, StagedProbe, TurnOutcome};
@@ -12,8 +12,8 @@ use codepuppy_contracts::entities::{
     StagedPromptRef,
 };
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
-use codepuppy_contracts::pipe_frame::{PipeFrame, StreamCloseReason};
-use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Redacted};
+use codepuppy_contracts::pipe_frame::{ControlEnvelopeHeader, PipeFrame, StreamCloseReason};
+use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Redacted, UtcTimestamp};
 use codepuppy_contracts::session::{
     DefiniteSendError, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot, SendFailure,
 };
@@ -33,7 +33,7 @@ use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsSnapshot, ExtPluginPaths,
     HostCodeBeginReply, HostReply, HubView, HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, SidecarInbound,
-    kind,
+    UnattendedSession, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -268,6 +268,41 @@ fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
     }
 }
 
+/// A clock that moves on by a millisecond at every look, so that two looks never tell the same time.
+#[derive(Default)]
+struct SteppingClock(AtomicU64);
+
+impl ClockPort for SteppingClock {
+    fn monotonic(&self) -> MonotonicInstant {
+        MonotonicInstant::from_nanos(self.0.fetch_add(1_000_000, Ordering::SeqCst))
+    }
+
+    fn now_utc(&self) -> UtcTimestamp {
+        UtcTimestamp::from_epoch_millis(0)
+    }
+}
+
+#[test]
+fn the_extension_is_ready_at_an_instant_of_its_own_and_only_in_an_engine_that_has_one() {
+    let bench = Bench::new("readiness");
+    let supervisor = ManagedEngineSupervisor::new(
+        Arc::clone(&bench.connections),
+        Arc::clone(&bench.host) as Arc<dyn SidecarHost>,
+        Arc::new(SteppingClock::default()),
+    );
+    let with = bench.spec();
+    assert!(with.bootstrap.paths.ext.is_some());
+    let started = supervisor.start(&with).unwrap();
+    let extension_ready_at = started.extension_ready_at.expect("it was given the extension");
+    assert!(started.http_ready_at < extension_ready_at, "{:?} {extension_ready_at:?}", started.http_ready_at);
+
+    let mut without = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
+    without.bootstrap.paths.ext = None;
+    let started = supervisor.start(&without).unwrap();
+    assert!(started.http_ready_at > extension_ready_at, "observed anew for every engine");
+    assert_eq!(started.extension_ready_at, None);
+}
+
 #[test]
 fn a_failed_start_says_why_and_leaves_no_process() {
     let bench = Bench::new("failed");
@@ -491,6 +526,48 @@ fn requesters_that_all_count_from_one_each_get_their_own_answer() {
 }
 
 // ── ending ──────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_unattended_list_is_confirmed_by_its_own_ack_and_by_nothing_else() {
+    let bench = Bench::new("unattended");
+    let process = start_with(
+        &bench,
+        &bench.supervisor,
+        "const lists = []
+         port.on('message', ({ data }) => {
+           if (data.type !== 'codepuppy.unattended.live') return
+           lists.push(data)
+           console.log('list', data.seq, ...data.sessions.map((one) => [one.sessionID, one.agent, one.promptID].join('/')))
+         })
+         const ack = (seq, nonce) => port.postMessage({ type: 'codepuppy.unattended.ack', seq, nonce })
+         told('mistake', () => ack(lists[0].seq, lists[1].nonce))
+         told('confirm', () => lists.forEach(({ seq, nonce }) => ack(seq, nonce)))",
+    );
+    let running = |id: &str| UnattendedSession {
+        session_id: format!("ses_{id}"),
+        agent: Some("build".into()),
+        prompt_id: format!("msg_{id}"),
+    };
+    let first = process.publish_unattended(vec![running("a")]).unwrap();
+    // Published before the first was confirmed, which it is all the same.
+    let second = process.publish_unattended(vec![running("a"), running("b")]).unwrap();
+    eventually("both lists arrive whole and in order", || {
+        printed(&process, "list 1 ses_a/build/msg_a") == 1
+            && printed(&process, "list 2 ses_a/build/msg_a ses_b/build/msg_b") == 1
+    });
+    tell(&process, "mistake", None);
+    let refusal = "an unattended list was not confirmed: the ack nonce does not match the list it names";
+    eventually("the wrong ack is seen", || printed(&process, refusal) == 1);
+    assert_eq!(first.wait(Duration::ZERO), UnattendedDelivery::Unanswered);
+    tell(&process, "confirm", None);
+    assert_eq!([first.wait(SOON), second.wait(SOON)], [UnattendedDelivery::Acknowledged; 2]);
+    assert!(lock(&bench.host.received).is_empty(), "the host is asked nothing");
+
+    let open = process.publish_unattended(Vec::new()).unwrap();
+    assert!(bench.supervisor.stop(EnginePurpose::Interactive).unwrap().is_released());
+    assert_eq!(open.wait(SOON), UnattendedDelivery::NotDelivered, "nobody is left to confirm it");
+    assert!(process.publish_unattended(Vec::new()).is_err());
+}
 
 #[test]
 fn a_stopped_engine_is_gone_and_its_open_requests_are_not_confirmed() {
@@ -771,17 +848,73 @@ fn the_engine_side_of_a_stream_keeps_to_the_credit_and_ends_only_the_channel_tha
     for (name, frame) in
         [("reserved", [2, 0, 0, 0, 12, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 4].as_slice()), ("short", &[5, 0, 0, 0, 1, 0])]
     {
-        let mut bridge = RawBridge::start(&bench.entry(""));
+        let bridge = RawBridge::start(&bench.entry(""));
         bridge.write(frame);
-        let PipeFrame::ControlJson { payload } = bridge.next() else { panic!("{name}: no report") };
-        let report: Value = serde_json::from_slice(&payload).unwrap();
-        assert_eq!(
-            (&report["kind"], &report["code"]),
-            (&json!("fatal-startup-error"), &json!("pipe-protocol")),
-            "{name}"
-        );
-        assert_eq!(bridge.child.wait().unwrap().code(), Some(1), "{name}");
+        assert_eq!(broken_pipe(bridge, name)["code"], "pipe-protocol", "{name}");
     }
+}
+
+/// What the engine end reports before it gives up a broken pipe. It ends with exit code 1.
+fn broken_pipe(mut bridge: RawBridge, name: &str) -> Value {
+    let PipeFrame::ControlJson { payload } = bridge.next() else { panic!("{name}: no report") };
+    let header = ControlEnvelopeHeader::parse(&payload).unwrap_or_else(|error| panic!("{name}: {error}"));
+    assert_eq!((header.generation, header.kind.as_str()), (7, "fatal-startup-error"), "{name}");
+    assert_eq!(bridge.child.wait().unwrap().code(), Some(1), "{name}");
+    serde_json::from_slice(&payload).unwrap()
+}
+
+#[test]
+fn both_ends_refuse_a_control_message_whose_header_is_not_whole() {
+    let bench = Bench::new("raw-header");
+    let entry = bench.entry("process.parentPort.on('message', () => {})");
+    let whole = json!({ "v": 1, "generation": 7, "requestId": 2, "kind": "note", "secret": "sk-in-the-body" });
+    assert!(ControlEnvelopeHeader::parse(whole.to_string().as_bytes()).is_ok());
+    let changed = |member: &str, value: Value| {
+        let mut message = whole.clone();
+        message[member] = value;
+        message.to_string()
+    };
+    let without = |member: &str| {
+        let mut message = whole.clone();
+        message.as_object_mut().unwrap().remove(member);
+        message.to_string()
+    };
+    let malformed = [
+        ("another version", changed("v", json!(2))),
+        ("no version", without("v")),
+        ("no generation", without("generation")),
+        ("a negative generation", changed("generation", json!(-7))),
+        ("a fractional generation", changed("generation", json!(7.5))),
+        ("a generation as text", changed("generation", json!("7"))),
+        ("a generation beyond 32 bits", changed("generation", json!(1u64 << 32))),
+        ("no request id", without("requestId")),
+        ("a negative request id", changed("requestId", json!(-1))),
+        ("a fractional request id", changed("requestId", json!(0.5))),
+        ("a request id as text", changed("requestId", json!("2"))),
+        ("no kind", without("kind")),
+        ("an empty kind", changed("kind", json!(""))),
+        ("a kind that is no text", changed("kind", json!(["note"]))),
+        ("a kind that is not printable", changed("kind", json!("no\nte"))),
+        ("null", "null".to_owned()),
+        ("a list", json!([1, 7, 2, "note"]).to_string()),
+        ("a number", "7".to_owned()),
+        ("text", json!("note").to_string()),
+        ("no JSON", "{".to_owned()),
+    ];
+    thread::scope(|scope| {
+        for (name, message) in &malformed {
+            assert!(ControlEnvelopeHeader::parse(message.as_bytes()).is_err(), "{name}");
+            let bridge = RawBridge::start(&entry);
+            // Written by hand: a frame of this side is refused before it could leave.
+            let length = u32::try_from(message.len()).unwrap().to_be_bytes();
+            bridge.write(&[&[1], length.as_slice(), message.as_bytes()].concat());
+            scope.spawn(move || {
+                let report = broken_pipe(bridge, name);
+                assert_eq!(report["code"], "pipe-protocol", "{name}");
+                assert!(!report.to_string().contains("sk-in-the-body"), "{name}: {report}");
+            });
+        }
+    });
 }
 
 /// The protocol server with `source` beside it, which finds the bridge's streams as `streams`, the
@@ -1050,7 +1183,13 @@ fn the_engine_of_this_repository_works_through_every_port() {
 
     let directory = spec.default_directory.clone().unwrap();
     let started = bench.supervisor.start(&spec).unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert!(started.extension_ready_at.is_some_and(|at| at > started.http_ready_at), "{started:?}");
     let StartedEngine { process, connection: engine, events, .. } = started;
+    // The real extension takes the lists and confirms each, also when the next one is under way already.
+    let running = |id: &str| UnattendedSession { session_id: id.into(), agent: None, prompt_id: "msg_1".into() };
+    let lists = [vec![running("ses_a")], vec![running("ses_a"), running("ses_b")], Vec::new()];
+    let lists = lists.map(|sessions| process.publish_unattended(sessions).unwrap());
+    assert_eq!(lists.map(|list| list.wait(SOON)), [UnattendedDelivery::Acknowledged; 3], "{:?}", process.output());
     let registered = LiveEngineRegistrationSource::new(engine.clone(), Some(directory.clone())).snapshot().unwrap();
     let selected =
         EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("m").unwrap() };

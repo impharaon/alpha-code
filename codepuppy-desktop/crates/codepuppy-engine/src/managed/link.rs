@@ -27,7 +27,8 @@ use crate::multiplexer::{
 };
 use crate::sidecar_wire::{
     EngineHeartbeat, FatalStartupError, HostNotice, HostReply, InboundRequestLedger, ReplyTicket, SidecarInbound,
-    SidecarReady, StartCommand, WireError, decode_inbound, send_reply,
+    SidecarReady, StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError, decode_inbound,
+    send_reply,
 };
 
 use self::stream::Inbox;
@@ -104,6 +105,52 @@ impl Drop for PendingReply {
     }
 }
 
+/// What became of a list of unattended sessions that was pushed to an engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnattendedDelivery {
+    /// The engine's extension works by this list, or already by a later one.
+    Acknowledged,
+    /// The extension did not say so in time.
+    Unanswered,
+    /// No engine took the list, or the one that did ended before it said so.
+    NotDelivered,
+}
+
+/// A published list of unattended sessions. Dropping it gives up the wait, not the list.
+#[derive(Debug)]
+pub struct PublishedUnattended {
+    shared: Arc<Shared>,
+    seq: u64,
+}
+
+impl PublishedUnattended {
+    /// Waits up to `limit` for the extension to work by the list. A later list does not end the wait.
+    /// Never on a thread that [`super::SidecarHost`] is called on: the answer comes over the same pipe.
+    pub fn wait(&self, limit: Duration) -> UnattendedDelivery {
+        let deadline = Instant::now() + limit;
+        let mut state = self.shared.state();
+        loop {
+            if !state.unattended.is_pending(self.seq) {
+                return UnattendedDelivery::Acknowledged;
+            }
+            if state.ended {
+                return UnattendedDelivery::NotDelivered;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return UnattendedDelivery::Unanswered;
+            }
+            state = self.shared.wait(state, left);
+        }
+    }
+}
+
+impl Drop for PublishedUnattended {
+    fn drop(&mut self) {
+        self.shared.state().unattended.forget(self.seq);
+    }
+}
+
 /// Where the engine's start stands, as far as the pipe tells.
 #[derive(Clone, Debug)]
 pub(super) enum Startup {
@@ -119,6 +166,8 @@ pub(super) enum Startup {
 struct State {
     mux: PipeMultiplexer,
     ledger: InboundRequestLedger,
+    /// The lists of unattended sessions the extension was told and has not confirmed.
+    unattended: UnattendedLedger,
     /// `None` once nothing more may be written; the engine then reads the end of its input.
     writer: Option<Sender<Vec<u8>>>,
     calls: Option<Sender<Arrival>>,
@@ -233,6 +282,13 @@ impl Shared {
                 state.heartbeat = Some(*beat);
                 state.heartbeats += 1;
                 return;
+            }
+            SidecarInbound::UnattendedAck(ack) => {
+                return match state.unattended.accept_ack(ack) {
+                    // Whoever published that list does not wait for the answer.
+                    Ok(()) | Err(UnattendedAckError::Settled { .. }) => {}
+                    Err(error) => self.note(&format!("an unattended list was not confirmed: {error}")),
+                };
             }
             message if message.method().is_some() => match state.ledger.admit(&inbound) {
                 Ok(ticket) => Some(SidecarReply { shared: Arc::clone(self), ticket }),
@@ -354,6 +410,7 @@ impl Link {
             state: Mutex::new(State {
                 mux,
                 ledger,
+                unattended: UnattendedLedger::default(),
                 writer: Some(writer),
                 calls: Some(calls),
                 started: Startup::Waiting,
@@ -442,6 +499,19 @@ impl Link {
         state.outcomes.insert(id, None);
         state.queue(&frame);
         Ok(PendingReply { shared: Arc::clone(&self.shared), id })
+    }
+
+    /// Tells the engine's extension every session that runs unattended, under a `nonce` of its own.
+    pub fn publish_unattended(
+        &self,
+        nonce: String,
+        sessions: Vec<UnattendedSession>,
+    ) -> Result<PublishedUnattended, WireError> {
+        let mut state = self.shared.state();
+        let State { mux, unattended, .. } = &mut *state;
+        let (live, frame) = unattended.publish(mux, nonce, sessions)?;
+        state.queue(&frame);
+        Ok(PublishedUnattended { shared: Arc::clone(&self.shared), seq: live.seq })
     }
 
     /// Waits up to `limit` for the start to move on from [`Startup::Waiting`].

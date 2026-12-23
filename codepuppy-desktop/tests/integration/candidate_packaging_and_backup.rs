@@ -423,16 +423,48 @@ fn an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once(
     go_on_working_in_a_shared_home();
 }
 
+/// A home that this test did not make is somebody's: nothing starts in one that the script did not mark as
+/// its own throwaway, and what lies in one stays when the test lets go of it, also after a failure.
+#[test]
+fn a_home_of_someone_else_is_neither_used_nor_removed() {
+    let theirs = TempRoot::new("g10-theirs", BuildChannel::Dev);
+    let kept = theirs.path.join("Library/Application Support").join(native_data_dir(BuildChannel::Dev));
+    older_client(&kept);
+    let before = tree(&theirs.path);
+    assert!(!before.is_empty());
+
+    let refused = std::panic::catch_unwind(|| shared_support(&theirs.path)).unwrap_err();
+    assert!(refused.downcast_ref::<String>().unwrap().contains(SANDBOX_MARK), "it says what is missing");
+    drop(world_beside("g10-borrowed", BuildChannel::Dev, kept.parent().unwrap()));
+    assert_eq!(tree(&theirs.path), before, "letting go of it removes nothing");
+    let failed = std::panic::catch_unwind(|| {
+        let _world = world_beside("g10-borrowed", BuildChannel::Dev, kept.parent().unwrap());
+        std::panic::panic_any("the work in it fails");
+    });
+    assert!(failed.is_err());
+    assert_eq!(tree(&theirs.path), before, "nor does a failure");
+
+    write(&theirs.path.join(SANDBOX_MARK), b"");
+    assert_eq!(shared_support(&theirs.path), kept.parent().unwrap());
+}
+
 /// Names the home that `scripts/native-package/verify-coexistence.ts` shares with a running older client.
 const SHARED_HOME: &str = "CODEPUPPY_COEXISTENCE_HOME";
+/// The file that script puts into the home it made for one run and removes afterwards.
+const SANDBOX_MARK: &str = ".codepuppy-coexistence-sandbox";
 /// Begins each line that says what the desktop has done so far.
 const TRACE: &str = "T09-TRACE ";
+
+/// Where the operating system puts the data of applications in the shared `home`.
+fn shared_support(home: &Path) -> PathBuf {
+    home.join("Library/Application Support")
+}
 
 /// In the home of `SHARED_HOME` the desktop starts as on a new computer, runs its due task once and goes on
 /// saving settings and installing packages, until the script ends it in the middle of that. The script
 /// looks at both clients; without one this is a home of its own and a few changes.
 fn go_on_working_in_a_shared_home() {
-    let shared = std::env::var_os(SHARED_HOME).map(|home| PathBuf::from(home).join("Library/Application Support"));
+    let shared = std::env::var_os(SHARED_HOME).map(|home| shared_support(Path::new(&home)));
     let alone = TempRoot::new("g10-alone", BuildChannel::Dev);
     let world = world_beside("g10-shared", BuildChannel::Dev, shared.as_deref().unwrap_or(&alone.path));
     let host = world.start();

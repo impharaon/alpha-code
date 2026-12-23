@@ -1,8 +1,10 @@
 //! The recovery mapping must equal the frozen recovery table, entry for entry.
 
-use codepuppy_contracts::models::{PreflightBlockReason, SelectedInvalidReason};
+use codepuppy_contracts::entities::AccountEpoch;
+use codepuppy_contracts::models::{PreflightBlockReason, SelectedInvalidReason, SendBlockReason};
 
-use crate::recovery::{preflight_recovery, selected_recovery};
+use crate::Snapshot;
+use crate::recovery::{RecoveryPage, preflight_recovery, selected_recovery};
 
 const RECOVERY_TABLE: &str = include_str!("../../../../../scripts/native-architecture/baseline/recovery.json");
 
@@ -50,4 +52,33 @@ fn preflight_recovery_matches_the_table() {
         let (_, action) = expected.iter().find(|(key, _)| key == wire).unwrap();
         assert_eq!(preflight_recovery(reason).as_str(), action, "{wire}");
     }
+}
+
+#[test]
+fn a_blocked_send_leads_to_the_page_that_can_change_it() {
+    let page = |block| Snapshot { send_block: block, ..Snapshot::initial(AccountEpoch::new(1)) }.send_recovery_page();
+    for (block, expected) in [
+        (SendBlockReason::Selected(SelectedInvalidReason::NeedsLogin), Some(RecoveryPage::Account)),
+        (SendBlockReason::Selected(SelectedInvalidReason::NeedsCredit), Some(RecoveryPage::Account)),
+        (SendBlockReason::Selected(SelectedInvalidReason::ProviderGone), None),
+        (SendBlockReason::Preflight(PreflightBlockReason::NotReady), None),
+        (SendBlockReason::Preflight(PreflightBlockReason::PlatformNeedsLogin), Some(RecoveryPage::SignIn)),
+        (SendBlockReason::Preflight(PreflightBlockReason::NothingUsable), Some(RecoveryPage::SignIn)),
+        (SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered), None),
+        (SendBlockReason::NoModel, None),
+    ] {
+        assert_eq!(page(Some(block)), expected, "{block:?}");
+    }
+    assert_eq!(page(None), None);
+}
+
+#[test]
+fn a_send_without_a_target_always_names_what_stops_it() {
+    let initial = Snapshot::initial(AccountEpoch::new(1));
+    let not_ready = SendBlockReason::Preflight(PreflightBlockReason::NotReady);
+    assert_eq!(initial.send_target(), Err(not_ready));
+    let gone = SendBlockReason::Selected(SelectedInvalidReason::ProviderGone);
+    assert_eq!(Snapshot { send_block: Some(gone), ..initial.clone() }.send_target(), Err(gone));
+    // A snapshot that says nothing is not known yet; it never passes for one that can send.
+    assert_eq!(Snapshot { send_block: None, ..initial }.send_target(), Err(not_ready));
 }

@@ -13,7 +13,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use codepuppy_contracts::entities::ProjectId;
+use codepuppy_contracts::entities::{CanonicalDirectory, ProjectId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken, UtcTimestamp};
 use codepuppy_contracts::settings::MemorySettings;
@@ -28,6 +28,16 @@ pub const MAX_MEMORY_TEXT_BYTES: usize = 256 * 1024;
 /// Largest total of entry text one conversation receives (`MEMORY_CONTEXT_MAX_BYTES`).
 pub const MEMORY_INJECTION_MAX_BYTES: usize = 24 * 1024;
 const MAX_INJECTED_ITEMS: u32 = 40;
+/// How many the engine side takes when nothing tells it (`MEMORY_DEFAULT_MAX_ITEMS`).
+pub const MEMORY_CONTEXT_DEFAULT_ITEMS: u32 = 5;
+/// The folder of the data root a running engine reads its memories from before every model call, and
+/// the file in it that says how many it takes (`packages/ui-mac/src/shared/memory-context.ts`).
+pub const MEMORY_CONTEXT_DIR: &str = "memory-context";
+pub const MEMORY_CONTEXT_LIMIT_FILE: &str = "limit.json";
+const CONTEXT_HEADER: &str = "<!-- codepuppy-memory projectKey:";
+const CONTEXT_HEADER_CLOSE: &str = " -->";
+const CONTEXT_ITEM: &str = "<!-- codepuppy-memory item -->";
+const CONTEXT_USER_PRIVATE: &str = "user-private";
 const MAX_ID_BYTES: usize = 128;
 
 const MARKER_OPEN: &str = "<!-- mem:";
@@ -350,10 +360,22 @@ impl MemoryInjection {
     }
 }
 
-fn newest_first(document: &MemoryDocument) -> Vec<&MemoryEntry> {
-    let mut confirmed: Vec<&MemoryEntry> = document.confirmed().collect();
+fn newest_first(entries: &[MemoryEntry]) -> Vec<&MemoryEntry> {
+    let mut confirmed: Vec<&MemoryEntry> = entries.iter().filter(|entry| entry.confirmed).collect();
     confirmed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
     confirmed
+}
+
+/// The first `limit` of `ordered`, for as long as their text fits [`MEMORY_INJECTION_MAX_BYTES`].
+fn within_budget<'a, T>(
+    ordered: impl Iterator<Item = (T, &'a MemoryEntry)>,
+    limit: u32,
+) -> impl Iterator<Item = (T, &'a MemoryEntry)> {
+    let mut bytes = 0usize;
+    ordered.take(usize::try_from(limit).unwrap_or(1)).take_while(move |(_, entry)| {
+        bytes += entry.text.len();
+        bytes <= MEMORY_INJECTION_MAX_BYTES
+    })
 }
 
 /// Chooses what a conversation carries: nothing when injection is off; otherwise confirmed
@@ -367,23 +389,68 @@ pub fn build_injection(
     if !settings.inject {
         return MemoryInjection::default();
     }
-    let limit = usize::try_from(settings.max_items.clamp(1, MAX_INJECTED_ITEMS)).unwrap_or(1);
     let ordered = project
         .into_iter()
         .flat_map(|(id, document)| {
-            newest_first(document).into_iter().map(move |entry| (MemoryScope::Project(id.clone()), entry))
+            newest_first(&document.entries).into_iter().map(move |entry| (MemoryScope::Project(id.clone()), entry))
         })
-        .chain(newest_first(private).into_iter().map(|entry| (MemoryScope::UserPrivate, entry)));
-    let mut items = Vec::new();
-    let mut bytes = 0usize;
-    for (scope, entry) in ordered {
-        if items.len() == limit || bytes + entry.text.len() > MEMORY_INJECTION_MAX_BYTES {
-            break;
-        }
-        bytes += entry.text.len();
-        items.push(InjectedMemory { scope, id: entry.id.clone(), text: entry.text.clone() });
-    }
+        .chain(newest_first(&private.entries).into_iter().map(|entry| (MemoryScope::UserPrivate, entry)));
+    let items = within_budget(ordered, injected_items(settings))
+        .map(|(scope, entry)| InjectedMemory { scope, id: entry.id.clone(), text: entry.text.clone() })
+        .collect();
     MemoryInjection { items, unavailable: Vec::new() }
+}
+
+fn injected_items(settings: &MemorySettings) -> u32 {
+    settings.max_items.clamp(1, MAX_INJECTED_ITEMS)
+}
+
+/// Whose memories one context file holds, as the engine side names it: a project by its directory,
+/// the user's own ones by a word no directory is called.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MemoryContextKey(String);
+
+impl MemoryContextKey {
+    pub fn user_private() -> Self {
+        Self(CONTEXT_USER_PRIVATE.to_owned())
+    }
+
+    /// `memoryProjectKey`: forward slashes only, none at the end.
+    pub fn of_directory(directory: &CanonicalDirectory) -> Self {
+        let slashed = directory.as_str().replace('\\', "/");
+        let key = slashed.trim_end_matches('/');
+        Self(if key.is_empty() { String::from("/") } else { key.to_owned() })
+    }
+
+    /// The key the first line of a context file names.
+    pub fn of_file(text: &str) -> Option<Self> {
+        let key = text.lines().next()?.strip_prefix(CONTEXT_HEADER)?.strip_suffix(CONTEXT_HEADER_CLOSE)?.trim();
+        (!key.is_empty()).then(|| Self(key.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// `memoryContextFileName`: the first 32 digits of the key's SHA-256.
+    pub fn file_name(&self) -> String {
+        let hex = sha256(self.0.as_bytes()).to_hex();
+        format!("{}.md", hex.get(..32).unwrap_or(&hex))
+    }
+
+    /// The file with the confirmed ones of `entries`, newest first, as many as one conversation can
+    /// take. With none it is the header alone, which carries nothing.
+    pub fn render(&self, entries: &[MemoryEntry]) -> String {
+        let ordered = newest_first(entries).into_iter().map(|entry| ((), entry));
+        let items = within_budget(ordered, MAX_INJECTED_ITEMS);
+        let header = format!("{CONTEXT_HEADER}{}{CONTEXT_HEADER_CLOSE}\n", self.0);
+        items.fold(header, |file, (_, entry)| file + CONTEXT_ITEM + "\n" + &entry.text + "\n")
+    }
+}
+
+/// [`MEMORY_CONTEXT_LIMIT_FILE`]: how many memories one conversation takes from both files together.
+pub fn memory_context_limit(settings: &MemorySettings) -> String {
+    format!("{{\"maxItems\":{}}}\n", injected_items(settings))
 }
 
 /// The revision of stored memory bytes, as [`decode_memory`] gives it: a missing file is the

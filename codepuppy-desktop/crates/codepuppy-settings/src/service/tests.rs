@@ -636,3 +636,30 @@ fn a_desktop_field_patch_changes_one_field_and_never_its_siblings() {
     settings.handle(Command::PatchDesktopField(DesktopFieldPatch::PinchZoomEnabled(Some(false)))).unwrap();
     assert_eq!(settings.ports.commits(), commits);
 }
+
+#[test]
+fn an_edit_that_cannot_be_made_is_refused_before_the_document_is_touched() {
+    let service = service(Memory::with(EXAMPLE));
+    let base = service.read_ui().unwrap();
+    let larger = |ui: &mut CodePuppySettings| {
+        ui.appearance.font_size = 21;
+        true
+    };
+    let code = |result: SettingsWriteResult| result.unwrap_err().code;
+
+    assert_eq!(code(service.edit_ui(None, larger)), SettingsWriteError::ReadFailed);
+    // What the edit changed before it gave up is not submitted either.
+    let abandoned = |ui: &mut CodePuppySettings| !larger(ui);
+    assert_eq!(code(service.edit_ui(Some(&base), abandoned)), SettingsWriteError::InvalidInput);
+    assert_eq!(service.ports.commits(), 0);
+
+    let written = service.edit_ui(Some(&base), larger).unwrap();
+    assert!(written.changed);
+    assert_eq!(service.read_ui().unwrap().value.appearance.font_size, 21);
+    // The base still names what the window showed, so an edit of the same field conflicts.
+    let conflicting = |ui: &mut CodePuppySettings| {
+        ui.appearance.font_size = 9;
+        true
+    };
+    assert_eq!(code(service.edit_ui(Some(&base), conflicting)), SettingsWriteError::RevisionConflict);
+}

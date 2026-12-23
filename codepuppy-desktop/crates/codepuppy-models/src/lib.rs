@@ -34,7 +34,7 @@ pub use custom_providers::{
     BaseUrlRejection, CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError,
     CustomProviderProtocol, CustomProvidersV1, EngineProjectionTrigger, classify_base_url, is_reserved_provider_id,
 };
-pub use recovery::{ModelRecoveryAction, preflight_recovery, selected_recovery};
+pub use recovery::{ModelRecoveryAction, RecoveryPage, preflight_recovery, selected_recovery, send_recovery};
 pub use resolve::{
     ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,
     check_selected_model, is_byok_engine_id, model_choices, model_source, model_traits, model_variants,
@@ -141,6 +141,19 @@ impl Snapshot {
     /// Recovery offered for the current send block, if any.
     pub fn preflight_recovery(&self) -> Option<ModelRecoveryAction> {
         self.preflight.map(preflight_recovery)
+    }
+
+    /// The model a send goes out on now, or what stops it. Every snapshot without a target names its
+    /// block; one that does not is not known yet.
+    pub fn send_target(&self) -> Result<&ModelKey, SendBlockReason> {
+        self.executable_target
+            .as_ref()
+            .ok_or_else(|| self.send_block.unwrap_or(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))
+    }
+
+    /// Where the user gets a blocked send going again, if anywhere.
+    pub fn send_recovery_page(&self) -> Option<RecoveryPage> {
+        self.send_block.and_then(send_recovery).and_then(ModelRecoveryAction::page)
     }
 }
 

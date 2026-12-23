@@ -4,7 +4,8 @@
 //     snapshot the settings service gave out; what a variable is called says nothing. Every value a name may have been
 //     given by then counts, in branches and loops too. `true`, `false`, a default or anything this cannot follow is
 //     reported, and so is a switch nobody sets.
-//   application-policy: the application reacts to a verdict but neither makes one nor keeps a recovery table of its own.
+//   application-policy: the application and the bindings react to a verdict but neither make one nor keep a recovery
+//     table of their own.
 //     Comparing with a verdict, or asking for one with `if let` and `matches!`, is a reaction. Writing a verdict as a
 //     value, or a `match` with a verdict in an arm, is the decision of the domain in VERDICTS, also under a type alias.
 import { fileReferences, lineOf, type ModuleNode, parseItems, type PathResolver, type ReferenceOptions, type RustItem, walkModules } from "./rust-items"
@@ -197,11 +198,14 @@ export function collectPolicyViolations(files: Map<string, string>, crates: Map<
     if (!isSet) report("preference-bypass", app.name, at(app.root.file), `nothing sets ${member} of ${feature.name}, so the user's preference in UserSettingsV1 has no effect`)
   }
 
-  const applications = modules.filter(node => inside(node, "application")).map(node => ({ node, named: fileReferences(node.file, node.tokens, options) }))
+  /** The two layers between a page and its domains, by what a report calls them. */
+  const HOSTS = { application: "the application", bindings: "the binding" } as const
+  const hosts = (Object.keys(HOSTS) as Array<keyof typeof HOSTS>).flatMap(layer =>
+    modules.filter(node => inside(node, layer)).map(node => ({ node, host: HOSTS[layer], named: fileReferences(node.file, node.tokens, options) })))
   /** `type Why = PreflightBlockReason;`, in a module or in a function of it, by the path of the new name. */
   const aliases = new Map<string, string[]>()
   const pathIn = (node: ModuleNode, name: string) => [options.crateIdent, ...node.path, name].join("::")
-  for (const { node, named } of applications) {
+  for (const { node, named } of hosts) {
     for (const [idx, tok] of node.tokens.entries()) {
       const [name, equals, target] = node.tokens.slice(idx + 1, idx + 4)
       if (tok.kind !== "ident" || tok.value !== "type" || name?.kind !== "ident" || equals?.value !== "=") continue
@@ -220,7 +224,7 @@ export function collectPolicyViolations(files: Map<string, string>, crates: Map<
       type = target
     }
   }
-  for (const { node, named } of applications) {
+  for (const { node, host, named } of hosts) {
     const verdictsIn = new Map<string, string[]>()
     const references = named.map(ref => ({ ...ref, chain: unaliased(node, ref.chain) })).filter(ref => {
       const verdict = VERDICTS[ref.chain.at(-2) ?? ""]
@@ -260,7 +264,7 @@ export function collectPolicyViolations(files: Map<string, string>, crates: Map<
         if (expr.kind !== "match") continue
         const answered = expr.arms.flatMap(arm => pathsOf(arm.pattern).flatMap(path => verdict(path)?.slice(0, 1) ?? []))
         for (const type of new Set(answered)) {
-          report("application-policy", app.name, at(node.file, expr.offset), `the application decides what follows from ${type}; that is ${VERDICTS[type]!.owner}'s recovery`)
+          report("application-policy", app.name, at(node.file, expr.offset), `${host} decides what follows from ${type}; that is ${VERDICTS[type]!.owner}'s recovery`)
         }
         for (const arm of expr.arms) for (const path of pathsOf(arm.pattern)) patterns.add(path.join("::"))
       }
@@ -273,7 +277,7 @@ export function collectPolicyViolations(files: Map<string, string>, crates: Map<
       const written = [...verdictsIn].filter(([, chain]) => chain.join() === [type, name].join()).map(([text]) => text)
       if (!values.has(ref.offset) && written.some(text => patterns.has(text))) continue
       const unread = own.some(one => !one.body && ref.offset > (node.tokens[one.item.body![0]]?.offset ?? 0) && ref.offset < (node.tokens[one.item.body![1]]?.offset ?? 0))
-      if (!unread) report("application-policy", app.name, at(node.file, ref.offset), `the application makes the verdict ${type}::${name} itself; ${owner} decides it`)
+      if (!unread) report("application-policy", app.name, at(node.file, ref.offset), `${host} makes the verdict ${type}::${name} itself; ${owner} decides it`)
     }
   }
 }

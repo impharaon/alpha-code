@@ -346,3 +346,80 @@ fn an_edit_saved_between_the_read_and_the_commit_is_a_conflict_not_an_overwrite(
     assert!(proposed.is_ok(), "a later change reads the hand edit and builds on it: {proposed:?}");
     assert!(memory.ports.text(&scope).unwrap().contains("keep the changelog current"));
 }
+
+/// What the engine side reads out of a context file (`memoryContextItems` and `readMemoryContext` in
+/// `packages/ui-mac/src/shared/memory-context{,-file}.ts`).
+fn items_read(file: &str) -> Vec<&str> {
+    if file.len() > MEMORY_INJECTION_MAX_BYTES + 4 * 1024 {
+        return Vec::new();
+    }
+    let body = match file.starts_with(CONTEXT_HEADER) {
+        true => file.split_once('\n').map_or("", |(_, body)| body),
+        false => file,
+    };
+    body.split(CONTEXT_ITEM).map(str::trim).filter(|item| !item.is_empty()).collect()
+}
+
+fn entry(id: &str, text: &str, confirmed: bool, at: i64) -> MemoryEntry {
+    let updated_at = UtcTimestamp::from_epoch_millis(at);
+    MemoryEntry { id: MemoryEntryId::new(id).unwrap(), text: text.to_owned(), confirmed, updated_at }
+}
+
+#[test]
+fn a_context_file_is_named_after_the_directory_the_engine_runs_in() {
+    let of = |directory: &str| MemoryContextKey::of_directory(&CanonicalDirectory::new(directory).unwrap());
+    // `printf '%s' <key> | shasum -a 256`, the first 32 digits.
+    for (key, spelled, file) in [
+        (of("/Users/a/repo"), "/Users/a/repo", "afc8d9e22ce7f81d0cc244cfaea78215.md"),
+        (of("C:\\Users\\a\\repo"), "C:/Users/a/repo", "094f484be0a95e8c0495157affdfcc0b.md"),
+        (of("/"), "/", "8a5edab282632443219e051e4ade2d1d.md"),
+        (MemoryContextKey::user_private(), "user-private", "fbe36458120d71342f60b678619dd8fc.md"),
+    ] {
+        assert_eq!((key.as_str(), key.file_name().as_str()), (spelled, file));
+        assert_eq!(MemoryContextKey::of_file(&key.render(&[])), Some(key), "the file says whose it is");
+    }
+    // The header as the current desktop writes it, and files that name nobody.
+    let spaced = "<!-- codepuppy-memory projectKey: /Users/a/repo -->\nany";
+    assert_eq!(MemoryContextKey::of_file(spaced), Some(of("/Users/a/repo")));
+    for nameless in
+        ["", "- [x] text\n", "<!-- codepuppy-memory projectKey: -->\n", "<!-- codepuppy-memory projectKey:/a"]
+    {
+        assert_eq!(MemoryContextKey::of_file(nameless), None, "{nameless:?}");
+    }
+}
+
+#[test]
+fn a_context_file_carries_the_confirmed_entries_newest_first() {
+    let key = MemoryContextKey::user_private();
+    let entries =
+        [entry("a", "older", true, 1), entry("b", "only proposed", false, 9), entry("c", "newer <!-- x -->", true, 2)];
+    let file = key.render(&entries);
+    assert_eq!(
+        file,
+        "<!-- codepuppy-memory projectKey:user-private -->\n<!-- codepuppy-memory item -->\nnewer <!-- x -->\n\
+         <!-- codepuppy-memory item -->\nolder\n"
+    );
+    assert_eq!(items_read(&file), ["newer <!-- x -->", "older"]);
+    assert_eq!(items_read(&key.render(&entries[1..2])), Vec::<&str>::new(), "a candidate is not carried");
+}
+
+#[test]
+fn a_context_file_never_outgrows_what_the_engine_reads() {
+    let directory = CanonicalDirectory::new(format!("/{}", "d".repeat(1_000))).unwrap();
+    let key = MemoryContextKey::of_directory(&directory);
+    let many: Vec<MemoryEntry> = (0..60).map(|at| entry(&format!("m{at}"), &format!("fact {at}"), true, at)).collect();
+    let items = key.render(&many);
+    assert_eq!(items_read(&items).len(), 40);
+    assert_eq!(items_read(&items)[0], "fact 59");
+
+    let long = "x".repeat(MAX_MEMORY_ENTRY_BYTES);
+    let large: Vec<MemoryEntry> = (0..10).map(|at| entry(&format!("l{at}"), &long, true, at)).collect();
+    assert_eq!(items_read(&key.render(&large)).len(), MEMORY_INJECTION_MAX_BYTES / MAX_MEMORY_ENTRY_BYTES);
+}
+
+#[test]
+fn the_context_limit_stays_within_what_the_engine_accepts() {
+    for (chosen, written) in [(0, 1), (1, 1), (5, 5), (40, 40), (99, 40)] {
+        assert_eq!(memory_context_limit(&settings(true, chosen)), format!("{{\"maxItems\":{written}}}\n"));
+    }
+}

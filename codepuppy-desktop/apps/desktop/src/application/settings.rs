@@ -16,6 +16,7 @@ use super::settings_writer::DesktopCapabilities;
 use super::sidecar_answers::ShutAnswers;
 use super::*;
 use crate::composition::PackagesLedger;
+use crate::composition::local::MemoryContext;
 use crate::runtime::ResourceKind;
 
 /// How long a pressed clear waits for what still writes before it gives up with nothing removed, and
@@ -576,11 +577,23 @@ impl ClearedRoot {
 }
 
 impl DesktopHost {
-    /// Connects the editor of this data root's capability document (`config.jsonc`), the one
-    /// [`crate::Composition::capability_service`] builds. Until then the settings page offers none.
-    /// Nothing is read here: the document is read when a window opens its section.
+    /// Connects what the settings page edits that running engines read from this data root's files: the
+    /// capability document (`config.jsonc`) through `service`, the one
+    /// [`crate::Composition::capability_service`] builds, and the memory. Until then the page offers no
+    /// document and engines carry no memory. Nothing is read or written here: the document is read when
+    /// a window opens its section, and the memory files follow once a window polls.
     pub fn connect_capability_editor(&self, service: DesktopCapabilities) {
-        self.core.borrow_mut().settings_writer.capability.connect(service);
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        core.settings_writer.capability.connect(service);
+        let context = Arc::new(MemoryContext::new(
+            core.app.wiper.root(),
+            Arc::clone(&core.settings),
+            core.app.memory.service(),
+            Arc::clone(&core.workspace.service),
+        ));
+        core.settings_writer.connect_memory(Arc::clone(&context));
+        core.app.memory.connect(context);
     }
 
     /// Re-reads the settings document (after a background requester committed) and republishes.
@@ -1336,6 +1349,161 @@ mod tests {
         host.settings_action(window, SettingsAction::SaveCapability(String::from("{}"))).unwrap();
         host.flush_background();
         assert_eq!(root.config_text(), "{}");
+    }
+
+    /// The files a running engine reads its memories from before every model call, by name.
+    fn carried(root: &Root) -> BTreeMap<String, String> {
+        let folder = root.0.layout.root().join("memory-context");
+        let Ok(found) = codepuppy_platform::directory_identity(&folder) else { return BTreeMap::new() };
+        let real = CanonicalDirectory::new(found.canonical.to_string_lossy()).unwrap();
+        let files = codepuppy_platform::filesystem::list_tree(&real, &BTreeSet::new()).unwrap();
+        let text = |name: &str| match codepuppy_storage::read_raw(&folder.join(name)).unwrap() {
+            RawReadOutcome::Bytes(bytes) => String::from_utf8(bytes).unwrap(),
+            RawReadOutcome::Missing => panic!("{name} was just listed"),
+        };
+        files.into_iter().map(|file| (file.name.clone(), text(&file.name))).collect()
+    }
+
+    #[test]
+    fn a_running_engine_is_given_the_memory_as_it_is_now_and_as_the_settings_allow() {
+        const ITEM: &str = "<!-- codepuppy-memory item -->\n";
+        const OWN: &str = "fbe36458120d71342f60b678619dd8fc.md";
+        let own_header = "<!-- codepuppy-memory projectKey:user-private -->\n";
+        let root = Root::new("carried");
+        let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-settings-workspace"))).unwrap();
+        let host = root.0.desktop_host(config, HostEnvironment::system(|_| None));
+        let window = host.open_window(Surface::Conversation).window();
+        let act = |action| {
+            host.settings_action(window, action).unwrap();
+            host.flush_background();
+        };
+        act(SettingsAction::SelectSection(SettingsSectionTab::Memory));
+        assert_eq!(carried(&root), BTreeMap::new(), "a data root with nothing to carry gets no files");
+
+        // The project's own memory is the user's file; the page edits what goes along everywhere.
+        let open = host.workspaces_snapshot().open;
+        let project = MemoryScope::Project(open[0].project.clone());
+        root.0.memory.commit_memory(&project, None, b"- [x] of the project\n- [ ] only proposed\n").unwrap();
+        act(SettingsAction::SaveMemory(String::from("- of the user\n")));
+        let theirs = format!("<!-- codepuppy-memory projectKey:{} -->\n", open[0].directory.as_str());
+        let files = carried(&root);
+        assert_eq!(files.len(), 3, "{files:?}");
+        assert_eq!(files["limit.json"], "{\"maxItems\":5}\n");
+        assert_eq!(files[OWN], format!("{own_header}{ITEM}of the user\n"));
+        assert!(files.values().any(|text| *text == format!("{theirs}{ITEM}of the project\n")), "{files:?}");
+
+        // Each setting holds once it is saved: nothing but the settings writer has run since.
+        let set = |action| {
+            host.settings_action(window, action).unwrap();
+            host.flush_settings();
+        };
+        set(SettingsAction::SetMemoryMaxItems(1));
+        assert_eq!(carried(&root)["limit.json"], "{\"maxItems\":1}\n");
+        set(SettingsAction::SetMemoryInject(false));
+        let mut silent: Vec<String> = carried(&root).into_values().collect();
+        silent.sort();
+        let mut headers = vec![own_header.to_owned(), theirs, String::from("{\"maxItems\":1}\n")];
+        headers.sort();
+        assert_eq!(silent, headers, "no memory is left for the engine to read");
+        let kept = root.0.memory.read_memory(&project).unwrap();
+        assert!(matches!(kept, RawReadOutcome::Bytes(kept) if kept.starts_with(b"- [x] of the project")));
+
+        // An edit made while it is off is not carried either, and is there once it is on again.
+        act(SettingsAction::SaveMemory(String::from("- changed\n")));
+        assert_eq!(carried(&root)[OWN], own_header);
+        set(SettingsAction::SetMemoryInject(true));
+        assert_eq!(carried(&root)[OWN], format!("{own_header}{ITEM}changed\n"));
+        act(SettingsAction::SaveMemory(String::new()));
+        assert_eq!(carried(&root)[OWN], own_header, "what the user removed is gone from the next call on");
+    }
+
+    /// The file a chat in `directory` is given, below its header.
+    fn carried_in(root: &Root, directory: &str) -> Option<String> {
+        let key = codepuppy_workspace::MemoryContextKey::of_directory(&CanonicalDirectory::new(directory).unwrap());
+        carried(root).get(&key.file_name()).map(|text| text.split_once('\n').unwrap().1.to_owned())
+    }
+
+    /// Opens `directory` in `window` and stores `text` as its project's memory.
+    fn open_with_memory(host: &DesktopHost, root: &Root, window: WindowId, directory: &str, text: &str) {
+        let attach = WorkspaceCommand::Attach {
+            owner: ServerOwner::Managed,
+            endpoint: None,
+            directory: directory.to_owned(),
+            window,
+        };
+        let open = host.core.borrow().workspace.service.handle(attach).unwrap().snapshot.open;
+        let open = open.iter().find(|open| open.directory.as_str() == directory).unwrap();
+        root.0.memory.commit_memory(&MemoryScope::Project(open.project.clone()), None, text.as_bytes()).unwrap();
+        // Written outside the desktop, so it is told.
+        host.refresh_memory();
+    }
+
+    #[test]
+    fn a_closed_project_stops_and_starts_carrying_its_memory_with_the_others() {
+        let root = Root::new("carried-closed");
+        let host = crate::desktop_host(&root.0, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        open_with_memory(&host, &root, window, "/work/open", "- [x] kept open\n");
+        open_with_memory(&host, &root, WindowId::new(900), "/work/closed", "- [x] of a chat still running\n");
+        host.flush_background();
+        let close = WorkspaceCommand::CloseWindow { window: WindowId::new(900) };
+        host.core.borrow().workspace.service.handle(close).unwrap();
+        host.flush_background();
+
+        let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));
+        let both = || ["/work/open", "/work/closed"].map(|directory| carried_in(&root, directory));
+        let all = [item("kept open"), item("of a chat still running")];
+        assert_eq!(both(), all);
+        for (inject, expected) in [(false, [(); 2].map(|()| Some(String::new()))), (true, all)] {
+            host.settings_action(window, SettingsAction::SetMemoryInject(inject)).unwrap();
+            host.flush_settings();
+            assert_eq!(both(), expected);
+        }
+    }
+
+    #[test]
+    fn memory_that_was_turned_off_stays_off_while_the_settings_cannot_be_read() {
+        let root = Root::new("carried-unread");
+        let host = crate::desktop_host(&root.0, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        open_with_memory(&host, &root, window, "/work/open", "- [x] mine\n");
+        host.flush_background();
+        host.settings_action(window, SettingsAction::SetMemoryInject(false)).unwrap();
+        host.flush_background();
+        assert_eq!(carried_in(&root, "/work/open").as_deref(), Some(""));
+
+        codepuppy_settings::Ports::commit_document(&root.0.settings, b"{ broken").unwrap();
+        host.reload_settings().unwrap();
+        host.refresh_memory();
+        host.flush_background();
+        assert!(host.settings_snapshot().ui.is_none());
+        assert_eq!(carried_in(&root, "/work/open").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_choice_running_engines_cannot_hear_of_is_refused_and_can_be_made_again() {
+        let root = Root::new("carried-refused");
+        let host = crate::desktop_host(&root.0, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Memory)).unwrap();
+        host.flush_background();
+        // A file where the folder belongs: nothing can be written where the engine reads.
+        let folder = root.0.layout.root().join("memory-context");
+        let ordinary = codepuppy_contracts::storage::Confidentiality::Ordinary;
+        codepuppy_storage::write_durable(&folder, b"in the way", ordinary, &crate::PlatformWriteHardening).unwrap();
+        let choose = |action| {
+            host.settings_action(window, action).unwrap();
+            host.flush_background();
+            host.core.borrow().windows.get(&window).unwrap().settings_error.error().copied()
+        };
+        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(SettingsWriteError::WriteFailed));
+        assert_eq!(choose(SettingsAction::SetFontSize(19)), None, "another setting has nothing to do with it");
+        choose(SettingsAction::SaveMemory(String::from("- of the user\n")));
+        assert_eq!(host.memory_refusal(window), Some(codepuppy_workspace::MemoryError::WriteFailed));
+        // The same choice is not taken for one that was made already.
+        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(SettingsWriteError::WriteFailed));
+        root.empty();
+        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), None);
     }
 
     #[test]

@@ -3,6 +3,12 @@ import { buildPackageManagerControlRequest, buildPackageManagerControlReply, par
 // REQ-234 `#1529` I6:parentPort `codepuppy.*` 消息族封闭 —— 只认三种 ext → main 的形状,其余(含未知 alpha.* type、
 // main → ext 方向、形状不对)一律 undefined,由收方丢弃。
 import { describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { FrameCase, FrameInput } from "../../../../scripts/native-architecture/wire"
+import goldenVectors from "../../../../scripts/native-architecture/wire/golden-vectors.json"
 import { buildUnattendedLive, buildUnattendedAck, parseUnattendedLive, parseUnattendedAck } from "./codepuppy-sidecar-messages"
 import {
   buildHubRequestQuery,
@@ -431,4 +437,57 @@ test("#1994 the diagnostics ring takes only the closed secret-mask fields from t
   expect(secretMaskDiagnosticsIn(line({ ...good, message: "sk-live-123" }), 5)).toEqual([])
   expect(secretMaskDiagnosticsIn(line({ ...good, errorCode: "/Users/me/.env not readable" }), 5)).toEqual([])
   expect(secretMaskDiagnosticsIn(line({ ...good, event: "other" }), 5)).toEqual([])
+})
+
+// The golden vectors of the pipe between the native desktop and the engine, at the engine's end. The desktop runs the same
+// list in `codepuppy-desktop/tests/contracts/wire_golden/mod.rs`, and G3 checks that it stays whole.
+const GENERATION = 2
+function bytesOf(frame: FrameInput) {
+  if ("raw" in frame) return Buffer.from(frame.raw, "hex")
+  const payload = "text" in frame ? Buffer.from(frame.text, "utf8") : Buffer.from(frame.hex, "hex")
+  const header = Buffer.alloc(5)
+  header.writeUInt8(frame.kind, 0)
+  header.writeUInt32BE(payload.length, 1)
+  return Buffer.concat([header, payload])
+}
+
+/** What the engine's end of the pipe makes of `frames`: the real bridge in a real process, with an entry that says what reached it. */
+function received(entry: string, frames: FrameInput[]) {
+  const start: FrameInput = { kind: 1, text: JSON.stringify({ v: 1, generation: GENERATION, requestId: 1, kind: "start", type: "start" }) }
+  const bridge = readFileSync(join(import.meta.dir, "../../../../codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs"), "utf8")
+  const run = spawnSync("node", ["--eval", bridge, "--", entry], { input: Buffer.concat([start, ...frames].map(one => (Buffer.isBuffer(one) ? one : bytesOf(one)))), timeout: 10_000 })
+  const sent: Array<{ kind: number; payload: Buffer }> = []
+  for (let at = 0; at < run.stdout.length; ) {
+    const end = at + 5 + run.stdout.readUInt32BE(at + 1)
+    sent.push({ kind: run.stdout[at]!, payload: run.stdout.subarray(at + 5, end) })
+    at = end
+  }
+  const fatal = sent.filter(frame => frame.kind === 1).map(frame => JSON.parse(frame.payload.toString("utf8")))
+  if (run.status !== 0) {
+    expect(fatal).toMatchObject([{ kind: "fatal-startup-error", code: "pipe-protocol" }])
+    return "refused"
+  }
+  expect(fatal).toEqual([])
+  const reached = run.stderr.toString("utf8").split("\n").filter(Boolean).map(line => JSON.parse(line))
+  expect(reached.filter(message => message.type === "start" || message.type === "stop")).toHaveLength(2)
+  if (reached.some(message => message.note === "frame")) return "delivered"
+  const onChannel = (kind: number) => sent.filter(frame => frame.kind === kind && frame.payload.readUInt32BE(4) === 1)
+  // A duplicate ends the stream as a protocol error; the first one was granted its credit.
+  if (onChannel(5).some(frame => frame.payload[8] === 3)) return "closed"
+  return onChannel(4).length ? "opened" : "nothing"
+}
+
+test("golden vectors: the engine end of the pipe takes, ignores and refuses the same frames as the desktop", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "wire-golden-"))
+  try {
+    const entry = join(scratch, "entry.mjs")
+    writeFileSync(entry, 'process.parentPort.on("message", ({ data }) => console.error(JSON.stringify(data)))\n')
+    for (const one of goldenVectors.frames as FrameCase[]) {
+      // A frame that is not whole and one of another generation look the same from here: nothing happens.
+      const expected = one.outcome === "ignored" || one.outcome === "incomplete" ? "nothing" : one.outcome
+      expect(received(entry, one.frames), one.case).toBe(expected)
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
 })

@@ -1,11 +1,9 @@
 // The cross-language half of G3 over the real tree, the same with one defect at a time, and the golden vectors through
 // the TypeScript end of each contract. The one place that runs it is
 // `packages/ui-mac/src/main/native-architecture.fast.test.ts`; `codepuppy-desktop/tests/contracts/wire_golden/mod.rs` runs
-// the same vectors through the desktop.
+// the same vectors through the desktop. The frames need the engine's end of the pipe in a process of its own, so
+// `packages/ui-mac/src/main/codepuppy-sidecar-messages.test.ts` runs those.
 import { expect, test } from "bun:test"
-import { spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { parseUnattendedAck, type UnattendedLive } from "../../packages/ui-mac/src/main/codepuppy-sidecar-messages"
 import { createUnattendedRuns } from "../../packages/ui-mac/src/main/codepuppy-unattended"
@@ -17,7 +15,6 @@ import {
   collectWireViolations,
   type DocumentCase,
   documentOf,
-  type FrameInput,
   readWireInputs,
   type Vectors,
   WIRE_MODULE,
@@ -35,60 +32,9 @@ const { vectors } = inputs
 
 for (const of of vectors.documents) {
   test.each(of.cases.map(one => [one.case, one] as const))(`golden vectors: ${of.contract} (${of.tier}) with %s`, (_, one) => {
-    expect(inputs.accepts(of.contract, documentOf(of, one))).toBe(one.accepted)
+    expect(inputs.decode(of.contract, documentOf(of, one))).toStrictEqual(one.accepted ? documentOf(of, one) : undefined)
   })
 }
-
-const GENERATION = 2
-function bytesOf(frame: FrameInput) {
-  if ("raw" in frame) return Buffer.from(frame.raw, "hex")
-  const payload = "text" in frame ? Buffer.from(frame.text, "utf8") : Buffer.from(frame.hex, "hex")
-  const header = Buffer.alloc(5)
-  header.writeUInt8(frame.kind, 0)
-  header.writeUInt32BE(payload.length, 1)
-  return Buffer.concat([header, payload])
-}
-
-/** What the engine's end of the pipe makes of `frames`: the real bridge in a real process, with an entry that says what reached it. */
-function received(entry: string, frames: FrameInput[]) {
-  const start: FrameInput = { kind: 1, text: JSON.stringify({ v: 1, generation: GENERATION, requestId: 1, kind: "start", type: "start" }) }
-  const bridge = readFileSync(join(root, "codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs"), "utf8")
-  const run = spawnSync("node", ["--eval", bridge, "--", entry], { input: Buffer.concat([start, ...frames].map(one => (Buffer.isBuffer(one) ? one : bytesOf(one)))), timeout: 10_000 })
-  const sent: Array<{ kind: number; payload: Buffer }> = []
-  for (let at = 0; at < run.stdout.length; ) {
-    const end = at + 5 + run.stdout.readUInt32BE(at + 1)
-    sent.push({ kind: run.stdout[at]!, payload: run.stdout.subarray(at + 5, end) })
-    at = end
-  }
-  const fatal = sent.filter(frame => frame.kind === 1).map(frame => JSON.parse(frame.payload.toString("utf8")))
-  if (run.status !== 0) {
-    expect(fatal).toMatchObject([{ kind: "fatal-startup-error", code: "pipe-protocol" }])
-    return "refused"
-  }
-  expect(fatal).toEqual([])
-  const reached = run.stderr.toString("utf8").split("\n").filter(Boolean).map(line => JSON.parse(line))
-  expect(reached.filter(message => message.type === "start" || message.type === "stop")).toHaveLength(2)
-  if (reached.some(message => message.note === "frame")) return "delivered"
-  const onChannel = (kind: number) => sent.filter(frame => frame.kind === kind && frame.payload.readUInt32BE(4) === 1)
-  // A duplicate ends the stream as a protocol error; the first one was granted its credit.
-  if (onChannel(5).some(frame => frame.payload[8] === 3)) return "closed"
-  return onChannel(4).length ? "opened" : "nothing"
-}
-
-test("golden vectors: the engine end of the pipe takes, ignores and refuses the same frames as the desktop", () => {
-  const scratch = mkdtempSync(join(tmpdir(), "wire-golden-"))
-  try {
-    const entry = join(scratch, "entry.mjs")
-    writeFileSync(entry, 'process.parentPort.on("message", ({ data }) => console.error(JSON.stringify(data)))\n')
-    for (const one of vectors.frames) {
-      // A frame that is not whole and one of another generation look the same from here: nothing happens.
-      const expected = one.outcome === "ignored" || one.outcome === "incomplete" ? "nothing" : one.outcome
-      expect(received(entry, one.frames), one.case).toBe(expected)
-    }
-  } finally {
-    rmSync(scratch, { recursive: true, force: true })
-  }
-})
 
 test("golden vectors: an acknowledgement counts once and only for the list it names", async () => {
   for (const one of vectors.revisions) {
@@ -196,7 +142,16 @@ const changed = (contract: string, name: string, change: Partial<DocumentCase>) 
 const accepting = (contract: string, name: string): Tree => {
   const tree = real()
   const loose = documentOf(documentCases(vectors, contract), documentCases(vectors, contract).cases.find(one => one.case === name)!)
-  tree.inputs.accepts = (of, value) => (of === contract && Bun.deepEquals(value, loose)) || inputs.accepts(of, value)
+  tree.inputs.decode = (of, value) => (of === contract && Bun.deepEquals(value, loose) ? value : inputs.decode(of, value))
+  return tree
+}
+/** The TypeScript decoder of `contract` takes what it should and gives back `lossy` of it. */
+const losing = (contract: string, lossy: (read: Record<string, unknown>) => unknown): Tree => {
+  const tree = real()
+  tree.inputs.decode = (of, value) => {
+    const read = inputs.decode(of, value)
+    return of === contract && read ? lossy(structuredClone(read) as Record<string, unknown>) : read
+  }
   return tree
 }
 
@@ -228,6 +183,9 @@ test.each<[string, () => Tree, string | RegExp]>([
   ["an open read refuses an added member", () => changed("ModelCatalogV4", "a member of the catalog", { accepted: false }), "a member of the catalog: postel-read does not refuse unknown-field"],
   ["the TypeScript decoder takes an unknown member", () => accepting(RULES, "a member of an entry"), "a member of an entry: the TypeScript decoder accepts it"],
   ["the TypeScript decoder of a strict catalog takes an endpoint", () => accepting("ByokCatalogV2", "an endpoint of a provider"), "an endpoint of a provider: the TypeScript decoder accepts it"],
+  ["the TypeScript decoder loses the partitions", () => losing(RULES, read => ({ ...read, partitions: {} })), "as written: the TypeScript decoder does not give back what it read"],
+  ["the TypeScript decoder loses a member of a rule", () => losing(RULES, read => JSON.parse(JSON.stringify(read, (key, value) => (key === "match" ? undefined : value)))), "as written: the TypeScript decoder does not give back what it read"],
+  ["the TypeScript decoder loses an addition to an open read", () => losing("ModelCatalogV4", ({ schema_version, models }) => ({ schema_version, models })), "a member of the catalog: the TypeScript decoder does not give back what it read"],
   // The vectors a defect would need to go unseen.
   ["no vector without a required member", () => without(RULES, "no effect"), `${RULES} has no vector for missing-field CapabilityRuleEntry.effect`],
   ["no vector with an unknown value", () => without(RULES, "a deny effect"), `${RULES} has no vector for unknown-value CapabilityRuleEntry.effect`],
@@ -250,6 +208,20 @@ test.each<[string, () => Tree, string | RegExp]>([
   ["the Rust vector tests are not part of a target", () => rust(WIRE_TARGET.file, "mod wire_golden;\n", ""), "no Rust test of t00_baseline runs the documents vectors"],
   ["the Rust vector tests are built by some builds only", () => rust(WIRE_TARGET.file, "mod wire_golden;", "#[cfg(windows)]\nmod wire_golden;"), "no Rust test of t00_baseline runs the frames vectors"],
   ["a Rust vector test is skipped", () => rust(WIRE_MODULE.file, "#[test]\nfn an_unanswered_send", "#[test]\n#[ignore]\nfn an_unanswered_send"), "no Rust test of t00_baseline runs the ambiguousSend vectors"],
+  ["the document vectors are skipped", () => rust(WIRE_MODULE.file, "#[test]\nfn every_document_vector_comes_to_the_same_as_in_typescript", "#[test]\n#[ignore]\nfn every_document_vector_comes_to_the_same_as_in_typescript"), /G3 tests\/contracts\/wire_golden\/mod\.rs:\d+: a vector test may not be #\[ignore\]/],
+  ["a vector test counts when it fails", () => rust(WIRE_MODULE.file, "#[test]\nfn only_the_ack", "#[test]\n#[should_panic]\nfn only_the_ack"), /mod\.rs:\d+: a vector test may not be #\[should_panic\]/],
+  ["a comparison only some builds make", () => rust(WIRE_MODULE.file, "            assert_eq!(step[\"taken\"]", "            #[cfg(windows)]\n            assert_eq!(step[\"taken\"]"), /mod\.rs:\d+: a vector test may not be #\[cfg\]/],
+  ["a vector test that compares nothing", () => rust(WIRE_MODULE.file, 'assert_eq!(received(&input), text(&case, "outcome"), "{}", text(&case, "case"));', "received(&input);"), 'no Rust test of t00_baseline compares "outcome" of the frames vectors with codepuppy_contracts::pipe_frame::PipeFrame::decode_prefix, .accept'],
+  ["a vector test that compares the list with itself", () => rust(WIRE_MODULE.file, "assert_eq!(received(&input), ", 'received(&input);\n        assert_eq!(text(&case, "outcome"), '), 'compares "outcome" of the frames vectors'],
+  ["a vector test that leaves early", () => rust(WIRE_MODULE.file, "fn every_frame_vector_comes_to_the_same_as_at_the_engine_end() {\n", "fn every_frame_vector_comes_to_the_same_as_at_the_engine_end() {\n    if cfg!(debug_assertions) {\n        return;\n    }\n"), 'compares "outcome" of the frames vectors'],
+  ["a vector test without the desktop's rules", () => rust(WIRE_MODULE.file, "retention_misses(|one| (selection(one), send(one)))", "retention_misses(|_| (Ok(()), None))"), 'compares "selection", "send" of the byokRetention vectors with codepuppy_models::check_selected_model, codepuppy_models::preflight_block_reason'],
+  ["a contract without its desktop decoder", () => rust(WIRE_MODULE.file, "decode_byok_catalog_v2(document).is_ok()", 'document.contains("providers")'), 'compares "accepted" of the documents vectors with codepuppy_permissions::rules::CapabilityRulesDocument::decode, codepuppy_models::decode_byok_catalog_v2'],
+  ["the desktop's rules are not compared with what they keep", () => rust(WIRE_MODULE.file, '            assert_eq!(serde_json::to_value(&written).unwrap(), document, "{name}");\n', ""), "compares document_of of the documents vectors with codepuppy_permissions::rules::CapabilityRulesDocument::decode, .encode"],
+  ["a stand-in under the name of the desktop's send", () => {
+    const tree = rust(WIRE_MODULE.file, "ReconcileOutcome, SessionService, SubmitOutcome, send_prepared,", "ReconcileOutcome, SessionService, SubmitOutcome,")
+    tree.files.set(WIRE_MODULE.file, tree.files.get(WIRE_MODULE.file)! + "\nfn send_prepared(ports: &dyn Ports, submission: &PromptSubmissionSnapshot) -> PromptReceipt {\n    PromptReceipt { admission: ports.submit(submission), probed: None }\n}\n")
+    return tree
+  }, 'compares "result" of the ambiguousSend vectors with codepuppy_session::send_prepared'],
   ["the test target is not registered", () => rust("apps/desktop/Cargo.toml", 'name = "t00_baseline"', 'name = "t00_other"'), "the test target t00_baseline is not registered"],
 ])("G3: %s", (_, mutate, expected) => {
   const tree = mutate()

@@ -30,7 +30,7 @@ import { expect, problems, watch } from "./verify-candidate"
 
 const EVIDENCE = join(repository, "docs/verification/2026-12-23-t09-clean-root-coexistence/t09-evidence.json")
 const NATIVE_TEST = "candidate_packaging_and_backup"
-const NATIVE_CASE = "a_native_desktop_goes_on_working_in_a_home_it_shares"
+const NATIVE_CASE = "an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once"
 const TRACE = "T09-TRACE "
 /** The Electron copy of a run has an identity of its own: macOS keeps preferences by it, whatever the home is. */
 const COPY_ID = "com.tide.codepuppy.coexistence-check"

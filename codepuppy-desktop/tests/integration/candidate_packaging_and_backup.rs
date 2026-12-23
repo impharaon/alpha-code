@@ -420,6 +420,7 @@ fn an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once(
     theirs.integrity_check().unwrap();
     assert_eq!(theirs.installed_packages().unwrap().len(), written.load(SeqCst) + 2);
     world.nothing_left_this_computer();
+    go_on_working_in_a_shared_home();
 }
 
 /// Names the home that `scripts/native-package/verify-coexistence.ts` shares with a running older client.
@@ -427,11 +428,10 @@ const SHARED_HOME: &str = "CODEPUPPY_COEXISTENCE_HOME";
 /// Begins each line that says what the desktop has done so far.
 const TRACE: &str = "T09-TRACE ";
 
-/// AC-16: in the home of `SHARED_HOME` the desktop starts as on a new computer, runs its due task once and
-/// goes on saving settings and installing packages, until the script ends it in the middle of that. The
-/// script looks at both clients; without one this is a home of its own and a few changes.
-#[test]
-fn a_native_desktop_goes_on_working_in_a_home_it_shares() {
+/// In the home of `SHARED_HOME` the desktop starts as on a new computer, runs its due task once and goes on
+/// saving settings and installing packages, until the script ends it in the middle of that. The script
+/// looks at both clients; without one this is a home of its own and a few changes.
+fn go_on_working_in_a_shared_home() {
     let shared = std::env::var_os(SHARED_HOME).map(|home| PathBuf::from(home).join("Library/Application Support"));
     let alone = TempRoot::new("g10-alone", BuildChannel::Dev);
     let world = world_beside("g10-shared", BuildChannel::Dev, shared.as_deref().unwrap_or(&alone.path));

@@ -588,6 +588,12 @@ impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
         Ok(projection_of(scope, &current.document, current.revision))
     }
 
+    /// The revision the scope is stored at now, readable or not, without decoding it: whoever keeps a
+    /// copy of the memory compares it with the one the copy was made of.
+    pub fn stored_revision(&self, scope: &MemoryScope) -> Result<RevisionToken, MemoryError> {
+        self.ports.read_memory(scope).map(|raw| memory_revision(&raw)).map_err(|_| MemoryError::ReadFailed)
+    }
+
     /// Applies the user's edited projection text against the revision it was read at.
     pub fn edit(
         &self,

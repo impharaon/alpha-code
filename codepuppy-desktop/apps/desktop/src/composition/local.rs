@@ -606,6 +606,9 @@ pub struct MemoryContext {
     workspaces: Arc<DesktopWorkspaces>,
     /// What the files were last asked to follow. Held only to compare, never while the disk is used.
     followed: Mutex<Option<CarriedUnder>>,
+    /// The stored memories the files were made of, each at the revision it had; one that could not be
+    /// read has none. `None` while the files may not say what is stored. Held only to look or to replace.
+    made_of: Mutex<Option<Vec<(MemoryScope, Option<RevisionToken>)>>>,
     /// Held for a whole refresh: the last one to run reads everything after every earlier one.
     writing: Mutex<()>,
 }
@@ -619,7 +622,8 @@ impl MemoryContext {
         workspaces: Arc<DesktopWorkspaces>,
     ) -> Self {
         let folder = root.join(MEMORY_CONTEXT_DIR);
-        Self { folder, settings, memory, workspaces, followed: Mutex::default(), writing: Mutex::default() }
+        let (followed, made_of, writing) = (Mutex::default(), Mutex::default(), Mutex::default());
+        Self { folder, settings, memory, workspaces, followed, made_of, writing }
     }
 
     /// `None` while the settings cannot be read: what the user wants is not known, so the files stay.
@@ -641,6 +645,15 @@ impl MemoryContext {
         true
     }
 
+    /// [`Self::refresh`], unless every memory in the files is stored as it was when they were made of it.
+    /// The user edits and removes those in other programs too, where nobody tells of it. Off the frame
+    /// only.
+    pub fn refresh_if_edited(&self) -> Result<(), MutationFailure<StorageFailure>> {
+        let made_of = self.made_of.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let as_it_was = |(scope, at): &(MemoryScope, _)| self.memory.stored_revision(scope).ok() == *at;
+        if made_of.is_some_and(|made_of| made_of.iter().all(as_it_was)) { Ok(()) } else { self.refresh() }
+    }
+
     /// Brings the files up to date with the memory and the settings as they are now. A file that says
     /// so already is not written again, and a data root with nothing to carry gets none. One that
     /// cannot be written keeps no other from being brought up to date. Off the frame only.
@@ -648,6 +661,10 @@ impl MemoryContext {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(now) = self.now() else { return Ok(()) };
         *self.followed.lock().unwrap_or_else(PoisonError::into_inner) = Some(now.clone());
+        // Until all of it worked the files are not known to say what is stored.
+        let made_of = |of| *self.made_of.lock().unwrap_or_else(PoisonError::into_inner) = of;
+        made_of(None);
+        let mut read = Vec::new();
         let written = self.written_before()?;
         let mut scopes = BTreeMap::from([(MemoryContextKey::user_private(), Some(MemoryScope::UserPrivate))]);
         let open = now.open.into_iter();
@@ -656,23 +673,28 @@ impl MemoryContext {
         for key in written.iter().flatten() {
             scopes.entry(key.clone()).or_insert_with(|| project_of(key));
         }
-        let carried = |scope: Option<MemoryScope>| match scope {
+        let mut carried = |scope: Option<MemoryScope>| {
+            let Some(scope) = scope.filter(|_| now.settings.inject) else { return Vec::new() };
+            // Looked up first: an edit between the two is taken for one that is still to follow.
+            let at = self.memory.stored_revision(&scope).ok();
             // A memory that cannot be read is not carried, as in the domain's own injection.
-            Some(scope) if now.settings.inject => self.memory.read(&scope).map(|memory| memory.confirmed),
-            _ => Ok(Vec::new()),
+            let entries = self.memory.read(&scope).map(|memory| memory.confirmed).unwrap_or_default();
+            read.push((scope, at));
+            entries
         };
         let mut carries = now.settings.max_items != MEMORY_CONTEXT_DEFAULT_ITEMS;
         let mut files = vec![(MEMORY_CONTEXT_LIMIT_FILE.to_owned(), memory_context_limit(&now.settings))];
         for (key, scope) in scopes {
-            let entries = carried(scope).unwrap_or_default();
+            let entries = carried(scope);
             carries |= !entries.is_empty();
             files.push((key.file_name(), key.render(&entries)));
         }
-        if written.is_none() && !carries {
-            return Ok(());
+        if written.is_some() || carries {
+            let outcomes: Vec<_> = files.iter().map(|(name, text)| self.write(name, text)).collect();
+            outcomes.into_iter().collect::<Result<(), _>>()?;
         }
-        let outcomes: Vec<_> = files.iter().map(|(name, text)| self.write(name, text)).collect();
-        outcomes.into_iter().collect()
+        made_of(Some(read));
+        Ok(())
     }
 
     /// Whose memories were written here before, by this run or an earlier one: a project that is closed

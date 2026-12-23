@@ -96,4 +96,4 @@ console.log("G11 native decision citations in force:", g11.cited, "in", g11.file
 const { surfaces, entrypoints, upstreamGroups, activeAuthorities, candidate } = t24.summary
 console.log("T24 parity:", surfaces, "surfaces,", entrypoints, "entry points,", upstreamGroups, "upstream groups and", activeAuthorities,
   "authorities,", T24_MUTATIONS.length, "deletions caught. ⑥ and ⑦ are of candidate", candidate.sourceCommit.slice(0, 10) + ",",
-  candidate.current === null ? "whose commit this clone does not have" : candidate.current ? "built from these sources" : "built from other sources than these")
+  candidate.current ? "built from these sources" : "built from other sources than these")

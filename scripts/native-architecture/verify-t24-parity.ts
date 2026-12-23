@@ -495,40 +495,60 @@ const git = (...args: string[]) =>
 const hasCommit = once((revision: string) => commitIn(ROOT, revision))
 const isShallow = once((_: "clone") => git("rev-parse", "--is-shallow-repository").trim() === "true")
 
-/**
- * The candidate the readiness report measured, and whether its product sources are still those of this commit; null where a shallow
- * clone does not have the commit. The product goes on after a candidate, which is no error: the claims stay those of that
- * candidate, and whoever reads the summary sees that it is not the product of today.
- */
-const candidate = once((_: "report") => {
-  const sourceCommit = String(json(READINESS).candidate.sourceCommit)
-  const tree = (commit: string, path: string) => git("rev-parse", "--verify", `${commit}:${path}`)
-  const current = hasCommit(sourceCommit)
-    ? [NATIVE, "packages"].every((path) => tree(sourceCommit, path) === tree("HEAD", path))
-    : null
-  return { sourceCommit, current }
+/** The folders a candidate is built from. */
+const PRODUCT = [NATIVE, "packages"] as const
+/** The id of the tree at `path` of a commit, or null where that commit has no such folder. */
+const treeOf = once((object: string) => {
+  try {
+    return git("rev-parse", "--verify", object).trim()
+  } catch {
+    return null
+  }
 })
+const measured = once((_: "report"): any => json(READINESS).candidate)
+
+/**
+ * The candidate the readiness report measured, and whether its product sources are still those of this commit. The ids of the two trees
+ * say so in every clone: a pull request is squashed, which leaves the commit of the candidate behind and its trees as they are. The
+ * product goes on after a candidate, which is no error: the claims stay those of that candidate, and whoever reads the summary sees
+ * that it is not the product of today.
+ */
+const candidate = once((_: "report") => ({
+  sourceCommit: String(measured("report")?.sourceCommit),
+  current: PRODUCT.every((path) => measured("report")?.productTrees?.[path] === treeOf(`HEAD:${path}`)),
+}))
+
+/** What is wrong with the candidate the report names. Where its commit is at hand, the trees are held to it. */
+function candidateErrors(said: any): string[] {
+  const { sourceCommit, productTrees } = said ?? {}
+  const malformed = [
+    ["sourceCommit", sourceCommit],
+    ...PRODUCT.map((path) => [`productTrees["${path}"]`, productTrees?.[path]]),
+  ].filter(([, id]) => typeof id !== "string" || !/^[0-9a-f]{40}$/.test(id))
+  if (malformed.length)
+    return malformed.map(([name, id]) => `candidate.${name} of ${READINESS} is ${id}, which is no git id`)
+  if (!hasCommit(sourceCommit)) return []
+  return PRODUCT.filter((path) => productTrees[path] !== treeOf(`${sourceCommit}:${path}`)).map(
+    (path) =>
+      `candidate.productTrees["${path}"] is ${productTrees[path]}, and that of ${sourceCommit} is ${treeOf(`${sourceCommit}:${path}`)}`,
+  )
+}
 
 type History = { shallow: boolean; has: (commit: string) => boolean; landed: (change: string) => boolean }
 
 /**
  * What this verifier compares with the history and cannot find there. A shallow clone has no history, and the manifest is then held to
- * the files alone. A full one has it, and without one of these the comparison would be left out and nobody would know.
+ * the files alone. A full one has it, and without one of these the comparison would be left out and nobody would know. The commit of
+ * the candidate is none of them: it never lands, and its trees stand for it (`candidateErrors`).
  */
 export function missingHistory(
   history: History = { shallow: isShallow("clone"), has: hasCommit, landed: (change) => batch(change) !== null },
 ): string[] {
   if (history.shallow) return []
-  const { sourceCommit } = candidate("report")
-  // A pull request is squashed, so its own commits come with no clone. The remote still hands them out by their name.
-  const fetch = (commit: string) => `is not in this full repository: \`git fetch origin ${commit}\` brings it`
   return [
     ...(history.has(REPORTED_AT)
       ? []
-      : [`commit ${REPORTED_AT}, whose readiness report classes the authorities, ${fetch(REPORTED_AT)}`]),
-    ...(history.has(sourceCommit)
-      ? []
-      : [`commit ${sourceCommit}, which the candidate was built from, ${fetch(sourceCommit)}`]),
+      : [`commit ${REPORTED_AT}, whose readiness report classes the authorities, is not in this full repository`]),
     ...(history.landed("#2058")
       ? []
       : ["the commit of #2058, which the credits of a batch are checked on, is not in this full repository"]),
@@ -917,14 +937,14 @@ const count = (values: string[]) =>
   )
 
 /**
- * Checks `manifest` against this checkout. `errors` names every surface, entry point, component or authority that
- * is missing, broken or claimed too high; it is empty exactly when the manifest holds.
+ * Checks `manifest`, and the candidate `said` to have shown its highest levels, against this checkout. `errors` names every surface,
+ * entry point, component or authority that is missing, broken or claimed too high; it is empty exactly when both hold.
  */
-export function verifyT24Parity(manifestOverride?: T24Manifest) {
+export function verifyT24Parity(manifestOverride?: T24Manifest, said: unknown = measured("report")) {
   const manifest = manifestOverride ?? T24_MANIFEST
   const errors: string[] = []
   if (manifest.schemaVersion !== 1) errors.push(`manifest has schema version ${manifest.schemaVersion}`)
-  errors.push(...missingHistory())
+  errors.push(...missingHistory(), ...candidateErrors(said))
 
   checkCover(
     "surface",

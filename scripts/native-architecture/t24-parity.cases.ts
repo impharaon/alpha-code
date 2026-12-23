@@ -19,6 +19,7 @@ import {
   verifyT24Parity,
 } from "./verify-t24-parity"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
+import readiness from "../../docs/verification/2026-12-22-c6-t24-t25-t26-readiness/readiness-report.json"
 
 const names = T24_MUTATIONS.map((mutation) => mutation.name)
 
@@ -121,13 +122,41 @@ describe("the negative checks", () => {
   test("a full clone without a commit the comparison needs is an error, and a shallow one is held to the files", () => {
     const nothing = { has: () => false, landed: () => false }
     const missing = missingHistory({ shallow: false, ...nothing })
-    expect(missing).toHaveLength(3)
-    const { sourceCommit } = verifyT24Parity().summary.candidate
-    expect(missing[1]).toContain(`git fetch origin ${sourceCommit}`)
-    expect(missingHistory({ shallow: false, has: (commit) => commit !== sourceCommit, landed: () => true })).toEqual([missing[1]!])
-    expect(missingHistory({ shallow: false, has: () => true, landed: () => false })).toEqual([missing[2]!])
+    expect(missing).toHaveLength(2)
+    expect(missingHistory({ shallow: false, has: () => false, landed: () => true })).toEqual([missing[0]!])
+    expect(missingHistory({ shallow: false, has: () => true, landed: () => false })).toEqual([missing[1]!])
     expect(missingHistory({ shallow: false, has: () => true, landed: () => true })).toEqual([])
     expect(missingHistory({ shallow: true, ...nothing })).toEqual([])
+    // The commit of the candidate is squashed away, so no clone is asked for it.
+    const { sourceCommit } = verifyT24Parity().summary.candidate
+    expect(missingHistory({ shallow: false, has: (commit) => commit !== sourceCommit, landed: () => true })).toEqual([])
+  })
+
+  test("a candidate without its commit or its trees is an error, and so are trees that are not those of the commit", () => {
+    const { sourceCommit, productTrees } = readiness.candidate
+    const errors = (said: unknown) => verifyT24Parity(undefined, said).errors
+    expect(errors({ sourceCommit, productTrees })).toEqual([])
+    for (const bad of [undefined, null, "", 7, "HEAD", sourceCommit.slice(0, 10), sourceCommit.toUpperCase(), `${sourceCommit}\n`]) {
+      expect(errors({ sourceCommit: bad, productTrees })).toEqual([expect.stringContaining("candidate.sourceCommit")])
+      for (const path of ["codepuppy-desktop", "packages"])
+        expect(errors({ sourceCommit, productTrees: { ...productTrees, [path]: bad } })).toEqual([
+          expect.stringContaining(`candidate.productTrees["${path}"]`),
+        ])
+    }
+    expect(errors({ sourceCommit })).toHaveLength(2)
+    expect(errors(null)).toHaveLength(3)
+
+    // Any commit of this checkout has trees to compare; the candidate's own is not in every clone.
+    const git = (object: string) => Bun.spawnSync(["git", "rev-parse", object], { cwd: import.meta.dir }).stdout.toString().trim()
+    const here = { "codepuppy-desktop": git("HEAD:codepuppy-desktop"), packages: git("HEAD:packages") }
+    const head = git("HEAD")
+    expect(errors({ sourceCommit: head, productTrees: here })).toEqual([])
+    for (const path of ["codepuppy-desktop", "packages"])
+      expect(errors({ sourceCommit: head, productTrees: { ...here, [path]: "0".repeat(40) } })).toEqual([
+        expect.stringMatching(new RegExp(`productTrees\\["${path}"\\] is 0{40}, and that of ${head} is ${here[path as keyof typeof here]}`)),
+      ])
+    // Without the commit only the shape can be judged, and nobody has to fetch it.
+    expect(errors({ sourceCommit: "0".repeat(40), productTrees })).toEqual([])
   })
 
   test("a mutation the verifier lets through is reported", () => {

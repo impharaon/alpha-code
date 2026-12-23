@@ -5,6 +5,10 @@
  "productBaseline": "alpha-code@939bd1ecc0",
  "candidate": {
   "sourceCommit": "a0cf8108e1d1896d9e807f34909636d17e817032",
+  "productTrees": {
+   "codepuppy-desktop": "745c34e02f6aff03c5c5b186c1e2da52ee726998",
+   "packages": "7f88762aadc9a7afb2f9f33996c9c31f386eb2ae"
+  },
   "bundleSha256": "b00780870487989adbab8a631bfc2edb1f4e28b0b9202e827ff0e521f3e780e9",
   "version": "0.1.0",
   "channel": "dev",

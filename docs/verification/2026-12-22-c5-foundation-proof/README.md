@@ -20,6 +20,12 @@ last_reviewed: 2026-12-23
 
 2026-12-23 第三批（3B）组装后再补充：分支 `native/batch3b-domains-u28-closure`，基线为四个切片合并后的 `e92ec2358c`。设置页的「自动批准工具请求」开关已按 U-27 退役，要不要询问改由输入框旁的四档权限决定（EP-08）。原来两个自动批准用例换成「四档权限」与「用户自己的询问和拒绝规则」两例，档位由按键在真实选择器上选出，测试不再改写提示里的助手名。对话与自动化共用一个引擎（U-28）的用例是本批切片加入的。文件现有 11 个用例，在本批提交上全部重跑。`c5-evidence.json` 仍是提交 `86c1c2f9ea` 的读数，其中两个自动批准用例的名字与结果是那时的记录，本批没有改写它。
 
+2026-12-23 第四批再补充：分支 `native/batch4-candidate-readiness`，基线 `alpha-code@939bd1ecc0`。全部 11 个用例在 `a0cf8108e1` 上重跑通过，约 20 秒。同一提交构建的候选包（整包摘要 `b00780870487989a…`）另走了一遍旅程，见 [T22](../2026-12-22-c6-t24-t25-t26-readiness/README.md)。本文里被 #2062、#2063 取代的说法已改成现状。更早的报告里还有三种说法也不再成立：
+
+- 钱包不再打开系统浏览器。会话写进自己的 `Partitions/` 分区，换账号即清除，网页本身还不显示。
+- 图片预览不再只有元数据。PNG、JPEG、WebP 解码成像素画出。
+- 自动化不再另起引擎。它与对话共用一个主引擎（U-28），由本场景的 `a_chat_and_the_run_beside_it_…` 核对。
+
 ## 命令
 
 ```sh
@@ -124,7 +130,7 @@ macOS arm64、Bun 1.4.4。11 个用例全部通过，约 20 秒（2026-12-22 时
 | 自动，写工作区外的文件 | 出卡片并一直等。按「拒绝」，文件没有写出 | 拒绝 |
 | 自动，重复第二步的命令 | 直接执行，不再询问 | 无 |
 
-各条提示带的助手依次对应：自动、自动、请求审批、只读、自动、自动（第一条是推理摘要那一步）。结束时规则文件不存在：换档没有留下任何长期规则。「完全放开」档没有在这里走，选择、确认与发送的助手名由 `feature-conversation`、`codepuppy-session` 与 `application/engine_events.rs` 的用例覆盖。
+各条提示带的助手依次对应：自动、自动、请求审批、只读、自动、自动（第一条是推理摘要那一步）。结束时规则文件不存在：换档没有留下任何长期规则。「完全放开」档没有在这里走。选择、确认与发送的助手名由 `feature-conversation`、`codepuppy-session` 与 `application/engine_events.rs` 的用例覆盖，真实效果在 T22 的候选包引擎上走过。
 
 用户自己的询问与拒绝规则：对话一直在「自动」档。`config.jsonc` 里的 `permission.shell` 写法与 `permissions` 列表写法各走一遍，各用一台新引擎，结果相同。
 
@@ -144,7 +150,7 @@ macOS arm64、Bun 1.4.4。11 个用例全部通过，约 20 秒（2026-12-22 时
 | 第 2 次 | 不出卡片，命令执行。引擎仍来问，由桌面审批台按规则代答 |
 | 把同一条规则用桌面的写入函数存到该账户的 `user-global` 分区，第 3 次 | 引擎自己认出规则，没有来问 |
 
-第 2 步与第 3 步的差别见「没有证明的」中的项目分区一条。
+第 2 步与第 3 步的差别当时来自项目分区：桌面和引擎用不同的项目 id。#2062 之后，项目规则同时写进引擎所用的项目分区，两边查到同一条（`wave1_engine_security` 的 `a_rule_of_a_project_is_kept_where_the_engine_looks_for_it`）。还没有提交和远端的 Git 仓库没有引擎项目 id，规则只写在桌面自己的分区里，不会变成处处放行。
 
 反向验证：断开记忆的连接，第 2 回合的请求里没有记忆，用例失败；启动文档带上用户的开关（组装时的原样），「之后打开」的回合 2 没有记忆，用例失败；规则按原始账户 id 保存（组装时的原样），分区名比对失败；应用与各 crate 退回 `a7547fcf6d`，应用外删除的记忆 60 秒后仍在引擎读的文件里，用例失败。随后已还原。本批合并四个切片、还没有改用例时，两个自动批准用例都因页面上不再有 `settings/auto-approve` 而失败，这是改用四档权限之前的读数。
 
@@ -157,10 +163,10 @@ macOS arm64、Bun 1.4.4。11 个用例全部通过，约 20 秒（2026-12-22 时
 | `ui.general.followup` | `application/mod.rs` 的 `followup`：回车与发送的投递方式、状态栏 | 生效 | 路径 A |
 | `ui.general.showReasoningSummaries` | `application/conversation.rs` → 对话页的行 | 生效 | 路径 C |
 | `ui.general.openFilesWith` | 无 | 只存。V1 用它选打开文件的编辑器 | 查代码 |
-| `ui.general.shellToolPartsExpanded`、`editToolPartsExpanded` | 无。对话页的工具卡没有展开状态 | 只存 | 查代码 |
+| `ui.general.shellToolPartsExpanded`、`editToolPartsExpanded` | `application/conversation.rs` 的 `ToolCardFolds` → 工具卡初始展开或收起 | 生效（#2063 接通） | 查代码 |
 | `ui.general.autoSave`、`releaseNotes`、`showFileTree`、`showNavigation`、`showSearch`、`showStatus`、`showTerminal`、`showSessionProgressBar`、`showCustomAgents`、`mobileTitlebarPosition`、`shouldDisplayTabsToast` | 无 | 只存。V1 的 `packages/ui-mac` 除设置页、适配器和初始值外也没有读取方 | 查代码 |
 | `ui.appearance.fontSize` | `application/frame.rs` → `DesktopTheme` | 生效 | 路径 A |
-| `ui.appearance.sans`、`mono`、`terminal` | 无。`DesktopTheme::for_env` 只收字号 | 只存 | 查代码 |
+| `ui.appearance.sans`、`mono`、`terminal` | `DesktopTheme::with_fonts` → 界面、代码与终端的字体，没装的字体用默认值 | 生效（#2062 接通） | `application/input.rs` 的 `a_font_set_in_the_settings_is_the_one_the_window_draws_with` |
 | `ui.keybinds` | `application/input.rs` → `CommandRegistry` | 生效 | `wave1_settings_memory_deeplink` |
 | `ui.permissions.autoApprove` | 无。界面开关已按 U-27 退役，判定代码已移除 | 只读兼容：旧文件里的值能读、能保留，不参与判定。要不要询问由输入框旁的权限档决定 | 路径 C 的「四档权限」；`what_an_earlier_version_approved_automatically_waits_for_the_user` |
 | `ui.memory.inject`、`maxItems` | `composition/local.rs` 的 `MemoryContext` → `memory-context/` → 引擎每次请求现读 | 生效（本次接通） | 路径 C |
@@ -210,17 +216,16 @@ M3 与 M5 的场景断言另做过反向验证：让中断等提示返回，或�
 
 ## 没有证明的
 
-- 引擎从源码在 Bun 上运行，握手版本报 `local`。没有进入系统围栏（ADR-051#sandbox），也不含连接器启动器、远程技能确认和代理环境。安装包内的 `sidecar.js` 加 Node 未在此验证。
+- 引擎从源码在 Bun 上运行，握手版本报 `local`。没有进入系统围栏（ADR-051#sandbox），也不含连接器启动器、远程技能确认和代理环境。安装包内的 `sidecar.js` 加 Node 未在此验证，见 T22。
 - 渲染线程等待为 0 只指生产装配里包了 `Watched` 的接缝：HTTP、浏览器、`MasterKeyStore`、工作目录访问和引擎模型表文件。其余读写不在计数内。
 - 对外流量：端点全部指向本机，两次抽查引擎进程组的连接对端都是 `127.0.0.1`。这是抽样，不是抓包。
-- 引擎仍是仓库当前代次，不是 2.6.7。附件、未信任项目、BYOK 与自定义服务商、Windows 不在本场景内。
-- 审批只走了命令、工作区外写入和托管策略三种。电脑操作、出网连接、安装、云派发、目录授权和规则文档损坏时仍由用户回答，由 `application/engine_events.rs` 的用例在进程内引擎上证明，没有经过真实引擎。
-- 「完全放开」档没有在真实引擎上走。换档从下一条提示起生效，正在进行的回合仍按它开始时的档位，本场景没有在回合中途换档。
+- 引擎仍是仓库当前代次，不是 2.6.7。附件、未信任项目、BYOK 与自定义服务商、Windows 不在本场景内，其中附件、BYOK 与自定义服务商在 T22 走过。
+- 审批只走了命令、工作区外写入和托管策略三种。电脑操作、出网连接、安装、云派发、目录授权和规则文档损坏时仍由用户回答，由 `application/engine_events.rs` 的用例在进程内引擎上证明，在本场景里没有经过真实引擎。对话里的安装和目录授权在 T22 的候选包引擎上走过。
+- 换档从下一条提示起生效，正在进行的回合仍按它开始时的档位，本场景没有在回合中途换档。
 - 引擎的审批请求不带助手名。只给某个助手写的询问规则，会让所有助手的同类调用都询问。
 - 原生桌面没有托管审批策略的来源与格式。桌面不再替用户代答，所以也不再逐键核对它：引擎提出的每个请求都等用户，引擎自己执行的策略不经过桌面。
 - 设置文件读不出来时，记忆的改动暂不送达。应用外改了记忆，已打开的记忆页要重新打开才显示新内容。
-- 项目级的「始终允许」只有桌面认得，引擎认不出。桌面用自己的项目 id（`prj_<路径摘要>`）作工作区键，扩展按引擎的项目 id 查，不在 Git 仓库里的目录查 `user-global`。实测把规则移到引擎的键下，引擎就不再询问。对话里没有影响，桌面会代答；没有桌面代答的运行得不到这条规则。两边的范围不同：桌面是单个文件夹；引擎是同一仓库的所有克隆，不在 Git 仓库里时则是该账户在所有地方。采用哪一个尚未决定。
 - 以前写在原始账户 id 下的规则没有迁移，登录用户会再被询问一次。
 - `EngineHttpReady` 与 `ExtensionActivated` 由 `composition/engine.rs` 的 `note_readiness` 写入，都是宿主看到的时刻：前者是引擎第一次应答带口令的请求，后者是 sidecar 报告就绪的时刻，不含随后订阅事件流的时间，也不是扩展内部激活的时刻，没有装扩展时为空。证据在 `wave1_engine_security` 与 `production_composition_g6`。本场景的 `Observed` 不转交这些时刻，所以这里的里程碑耗时不能引用。
-- 原生桌面还不会读取账户余额，也不会自己写入已应用平台目录，本场景里的目录是预置的。
+- 本场景里已应用的平台目录是预置的，也不读取账户余额。应用自己会读余额（`application/cloud.rs`），也会在启动引擎前写入平台目录（`composition/managed_engine.rs`），证据不在本场景。
 - 本场景的 `Observed` 不把宿主的应答交给激活器，所以引擎提出的扩展、云端等请求在这里都得到「不提供」。应用里由 `SidecarAnswers` 应答，证据不在本场景。

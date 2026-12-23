@@ -13,7 +13,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use codepuppy_contracts::entities::{AccountEpoch, EnginePurpose};
+use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_extensions::definition::{ConnectorEndpoint, connector_definitions};
@@ -57,32 +57,25 @@ pub struct WayOut {
 
 /// The proxies of the engines of one host, and the only place that moves their fences.
 ///
-/// The interactive and the automation engine have generations of their own, so each has a proxy of
-/// its own: a new interactive engine does not cut off a running automation.
+/// The one engine there is, for conversations and automation runs alike (U-28), leaves through one proxy.
 pub struct EngineEgress {
-    interactive: Arc<EgressProxyHost>,
-    automation: Arc<EgressProxyHost>,
+    engine: Arc<EgressProxyHost>,
     /// The user's own terminals: no change of the account or the engine moves this one, only a data clear.
     terminals: Arc<EgressProxyHost>,
     /// Opened with the first terminal, for all of this run or until a data clear.
     terminals_out: Mutex<Option<WayOut>>,
     listener: Option<Arc<dyn EgressListener>>,
-    /// What the engines run on.
+    /// What the engine runs on.
     target: HostTarget,
     /// Held while a fence moves: the UI thread moves them with the account, a start with its engine.
     moving: Mutex<()>,
 }
 
 impl EngineEgress {
-    pub fn new(
-        interactive: Arc<EgressProxyHost>,
-        automation: Arc<EgressProxyHost>,
-        listener: Option<Arc<dyn EgressListener>>,
-    ) -> Self {
-        let terminals = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), interactive.current_fence()));
+    pub fn new(engine: Arc<EgressProxyHost>, listener: Option<Arc<dyn EgressListener>>) -> Self {
+        let terminals = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), engine.current_fence()));
         Self {
-            interactive,
-            automation,
+            engine,
             terminals,
             terminals_out: Mutex::default(),
             listener,
@@ -91,7 +84,7 @@ impl EngineEgress {
         }
     }
 
-    /// The same for engines that run on `target`.
+    /// The same for an engine that runs on `target`.
     #[must_use]
     pub fn on(self, target: HostTarget) -> Self {
         Self { target, ..self }
@@ -102,31 +95,26 @@ impl EngineEgress {
         self.listener.as_ref().filter(|_| self.target == HostTarget::MacOs)
     }
 
-    pub const fn proxy(&self, purpose: EnginePurpose) -> &Arc<EgressProxyHost> {
-        match purpose {
-            EnginePurpose::Interactive => &self.interactive,
-            EnginePurpose::Automation => &self.automation,
-        }
+    /// The proxy of the engine.
+    pub const fn proxy(&self) -> &Arc<EgressProxyHost> {
+        &self.engine
     }
 
-    /// Moves the proxy of `purpose` on to `fence` and returns how many tunnels that revoked, or
+    /// Moves the proxy of the engine on to `fence` and returns how many tunnels that revoked, or
     /// `None` when it is past `fence` already: an identity that is gone never comes back.
-    pub fn advance(&self, purpose: EnginePurpose, fence: ProxyFence) -> Option<usize> {
+    pub fn advance(&self, fence: ProxyFence) -> Option<usize> {
         let _moving = self.moving.lock().unwrap_or_else(PoisonError::into_inner);
-        let (proxy, order) = (self.proxy(purpose), |fence: ProxyFence| (fence.account_epoch, fence.engine_generation));
-        (order(fence) >= order(proxy.current_fence())).then(|| proxy.advance_fence(fence).len())
+        let order = |fence: ProxyFence| (fence.account_epoch, fence.engine_generation);
+        (order(fence) >= order(self.engine.current_fence())).then(|| self.engine.advance_fence(fence).len())
     }
 
     /// Ends every lease and tunnel of the earlier account. Returns how many tunnels that revoked.
     pub fn account_changed(&self, account_epoch: AccountEpoch) -> usize {
         let _moving = self.moving.lock().unwrap_or_else(PoisonError::into_inner);
-        [&self.interactive, &self.automation]
-            .into_iter()
-            .map(|proxy| proxy.advance_fence(ProxyFence { account_epoch, ..proxy.current_fence() }).len())
-            .sum()
+        self.engine.advance_fence(ProxyFence { account_epoch, ..self.engine.current_fence() }).len()
     }
 
-    /// What asks the user about the connections of these engines.
+    /// What asks the user about the connections of the engine.
     pub fn desk(&self) -> Option<Arc<EgressDesk>> {
         self.listener.as_ref()?.desk()
     }
@@ -137,12 +125,11 @@ impl EngineEgress {
     pub fn way_out(&self, start: &EngineStart) -> Result<Option<WayOut>, StartFailure> {
         let superseded = || StartFailure::clean("engine-start-superseded");
         let fence = ProxyFence { account_epoch: start.account_epoch, engine_generation: start.generation };
-        self.advance(start.purpose, fence).ok_or_else(superseded)?;
+        self.advance(fence).ok_or_else(superseded)?;
         let Some(listener) = self.listener() else { return Ok(None) };
-        let proxy = self.proxy(start.purpose);
         let unavailable = || StartFailure::clean("engine-egress-unavailable");
-        let port = listener.listen(proxy, fence).map_err(|NotListening| unavailable())?;
-        let minted = proxy.mint_engine_lease(fence).map_err(|error| match error {
+        let port = listener.listen(&self.engine, fence).map_err(|NotListening| unavailable())?;
+        let minted = self.engine.mint_engine_lease(fence).map_err(|error| match error {
             ProxyBindError::StaleFence => superseded(),
             _ => unavailable(),
         })?;
@@ -261,7 +248,7 @@ impl KnownDestinations for EngineDestinations {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::entities::EngineGeneration;
+    use codepuppy_contracts::entities::{EngineGeneration, EnginePurpose};
 
     use super::*;
     use crate::runtime::resource_registry::CancelFlag;
@@ -299,27 +286,25 @@ mod tests {
     #[test]
     fn only_where_a_fence_closes_every_other_way_are_processes_sent_through_the_policy_proxy() {
         let first = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
-        let proxy = || Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), first));
         for (target, sent) in [
             (HostTarget::MacOs, true),
             (HostTarget::Windows, false),
             (HostTarget::Linux, false),
             (HostTarget::Other, false),
         ] {
-            let egress = EngineEgress::new(proxy(), proxy(), Some(Arc::new(Listening))).on(target);
-            for (generation, purpose) in [(2, EnginePurpose::Interactive), (3, EnginePurpose::Automation)] {
-                let generation = EngineGeneration::new(generation);
-                let start = EngineStart {
-                    purpose,
-                    account_epoch: first.account_epoch,
-                    generation,
-                    cancel: CancelFlag::default(),
-                };
-                let port = egress.way_out(&start).unwrap().map(|out| out.port);
-                assert_eq!(port, sent.then_some(47011), "{target:?} {purpose:?}");
-                // Whoever starts late is refused everywhere alike.
-                assert_eq!(egress.proxy(purpose).current_fence().engine_generation, generation, "{target:?}");
-            }
+            let engine = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), first));
+            let egress = EngineEgress::new(engine, Some(Arc::new(Listening))).on(target);
+            let start = |generation| EngineStart {
+                purpose: EnginePurpose::Interactive,
+                account_epoch: first.account_epoch,
+                generation: EngineGeneration::new(generation),
+                cancel: CancelFlag::default(),
+            };
+            let port = egress.way_out(&start(2)).unwrap().map(|out| out.port);
+            assert_eq!(port, sent.then_some(47011), "{target:?}");
+            // Whoever starts late is refused everywhere alike.
+            assert_eq!(egress.proxy().current_fence().engine_generation, EngineGeneration::new(2), "{target:?}");
+            assert_eq!(egress.way_out(&start(1)).unwrap_err().code.as_str(), "engine-start-superseded", "{target:?}");
             let terminals = egress.terminals_way_out().unwrap().map(|out| out.port);
             assert_eq!(terminals, sent.then_some(47011), "{target:?}");
         }

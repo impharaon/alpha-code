@@ -305,7 +305,6 @@ fn the_published_sidecar_parser_accepts_every_command_the_host_sends() {
     let fenced = StartCommand::build(start_input(HostTarget::MacOs, true, Some("(version 1)(deny default)"))).unwrap();
     let fenced = fenced.with_launch(launch(Some(fence_runtime()))).unwrap();
     let mut least = bootstrap_input();
-    least.purpose = codepuppy_contracts::entities::EnginePurpose::Automation;
     (least.paths.runtime_snapshot, least.paths.user_config, least.paths.ext) = (None, None, None);
     (least.registry_channel, least.policy_account, least.permission_ask_timeout_ms) = (None, None, None);
     (least.egress_proxy_port, least.sidecar_generation, least.model_timeouts) = (None, None, None);

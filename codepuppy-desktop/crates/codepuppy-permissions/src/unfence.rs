@@ -31,8 +31,6 @@ pub enum UnfenceRefusal {
 /// What the host knows of the sessions of one engine, for as long as that engine runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineSessions {
-    /// The engine only runs automations.
-    automation: bool,
     /// The chats the user sent a prompt to outside the fence. A choice they take back counts from the
     /// next step on, which the extension sees to; the calls of the step that runs still are its own.
     declared: BTreeSet<SessionId>,
@@ -40,11 +38,6 @@ pub struct EngineSessions {
 }
 
 impl EngineSessions {
-    /// Those of an engine for automations: none of them ever leaves the fence.
-    pub fn of_automation() -> Self {
-        Self { automation: true, ..Self::default() }
-    }
-
     /// The user sends a prompt to `session`, for `agent` to work on.
     pub fn prompted(&mut self, session: &SessionId, agent: Option<&str>) {
         if agent == Some(UNSANDBOXED_AGENT) {
@@ -63,7 +56,7 @@ impl EngineSessions {
         if !SESSION_TOOLS.contains(&tool) {
             return Err(UnfenceRefusal::OtherTool);
         }
-        if self.automation || lineage.iter().any(|session| self.unattended.contains(session)) {
+        if lineage.iter().any(|session| self.unattended.contains(session)) {
             return Err(UnfenceRefusal::Automation);
         }
         let root = lineage.last().ok_or(UnfenceRefusal::UnknownSession)?;
@@ -122,9 +115,5 @@ mod tests {
         }
         sessions.set_unattended([]);
         assert_eq!(sessions.may_leave_fence("shell", std::slice::from_ref(&chat)), Ok(()));
-
-        let mut automation = EngineSessions::of_automation();
-        automation.prompted(&chat, Some(UNSANDBOXED_AGENT));
-        assert_eq!(automation.may_leave_fence("shell", &[chat]), Err(UnfenceRefusal::Automation));
     }
 }

@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "status": "passed",
-  "checkedAt": "2026-12-23T04:57:12.013Z",
-  "sourceCommit": "80905deb90e0434788ff9df73cca1ac8fc4620c8",
+  "checkedAt": "2026-12-23T17:00:53.857Z",
+  "sourceCommit": "a0cf8108e1d1896d9e807f34909636d17e817032",
   "modified": [],
   "seconds": {
-    "build": 61,
-    "run": 21
+    "build": 51,
+    "run": 20
   },
   "machine": {
     "platform": "macOS-arm64",
@@ -18,9 +18,9 @@
     "kernel": "25.3.0",
     "power": "AC Power",
     "loadAverage": [
-      8.32,
-      5.83,
-      5.02
+      6.48,
+      4.09,
+      3.53
     ]
   },
   "olderClient": {
@@ -48,8 +48,8 @@
       "XDG_DATA_HOME",
       "XDG_STATE_HOME"
     ],
-    "sourceCommit": "80905de",
-    "entrySha256": "637cbe7597d168eaab59c4ed489d66b721201d893ee8607a51fb691feb4ca597",
+    "sourceCommit": "a0cf810",
+    "entrySha256": "abe83133541c6baccfffd26da70b451666ed052ad216976474d418d5f1b0d087",
     "electron": "42.3.3",
     "flags": [
       "--use-mock-keychain",
@@ -60,16 +60,17 @@
       "/older/Electron.app/Contents/Frameworks/Electron Helper (Renderer).app/Contents/MacOS/Electron Helper (Renderer)",
       "/older/Electron.app/Contents/Frameworks/Electron Helper.app/Contents/MacOS/Electron Helper",
       "/older/Electron.app/Contents/MacOS/Electron",
-      "/older/packages/ui-mac/out/generated-resources/connector-launchers/node/bin/node"
+      "/older/packages/ui-mac/out/generated-resources/connector-launchers/node/bin/node",
+      "go"
     ],
     "dataRoot": "/older/tmp/opencode-onboarding-<uuid>/desktop",
-    "changes": 60,
+    "changes": 57,
     "task": {
       "id": "brief",
       "prompt": "旧端的晨报",
       "runs": [
         {
-          "runId": "auto-brief-20261222-235702-afe5",
+          "runId": "auto-brief-20261223-120047-99d1",
           "status": "failed"
         }
       ]
@@ -78,7 +79,7 @@
     "exit": "0"
   },
   "native": {
-    "desktopSha256": "adb647c6355a2e1b0b6a217427062baeadd1e372475f425c93d301e36e6082b8",
+    "desktopSha256": "a8c62e7deb91717f47f7c6a88b8f55f29db492829cc903f71ed676b5ad6cc2a3",
     "engine": {
       "nodeVersion": "22.22.3",
       "engineVersion": "2.2.5"
@@ -92,8 +93,8 @@
     "firstStart": "headless-smoke surface=Models section=General refused-links=0 elements=45",
     "engineStart": "engine-smoke version=2.2.5 pid=<pid> stopped=true entry=/native/Applications/CodePuppyNative.app/Contents/Resources/runtimes/engine/sidecar.js",
     "restart": "headless-smoke surface=Models section=General refused-links=0 elements=45",
-    "changes": 55,
-    "packages": 55,
+    "changes": 49,
+    "packages": 49,
     "taskRuns": 1,
     "ledgerIntegrity": "ok",
     "endedBy": "SIGKILL"
@@ -102,7 +103,7 @@
     "olderAlive": true,
     "nativeAlive": true,
     "olderChanges": 20,
-    "nativeChanges": 55
+    "nativeChanges": 49
   },
   "afterNativeWasKilled": {
     "olderChanges": 29,
@@ -124,8 +125,8 @@
     "nativeFilesHoldingOlderData": 0,
     "olderFilesHoldingNativeData": 0,
     "samples": {
-      "older": 96,
-      "native": 66
+      "older": 101,
+      "native": 73
     },
     "openedInTheOwnersHome": {
       "older": 0,
@@ -134,7 +135,7 @@
     "visibleWindows": 0,
     "broughtToFront": 0,
     "connections": {
-      "samples": 32,
+      "samples": 34,
       "remote": 0,
       "refused": [
         "~/.docker/run/docker.sock"

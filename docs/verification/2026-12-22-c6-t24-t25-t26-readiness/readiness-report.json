@@ -1,10 +1,15 @@
 {
  "schemaVersion": 1,
- "date": "2026-12-22",
- "specification": "alpha-work@624bdac",
- "productBaseline": "alpha-code@8c02e4feea",
+ "date": "2026-12-23",
+ "specification": "alpha-work@ff38dc1",
+ "productBaseline": "alpha-code@939bd1ecc0",
  "candidate": {
-  "sourceCommit": "6692a3b5fa46f50ec840ac2c1349b91af36cb98b",
+  "sourceCommit": "a0cf8108e1d1896d9e807f34909636d17e817032",
+  "productTrees": {
+   "codepuppy-desktop": "745c34e02f6aff03c5c5b186c1e2da52ee726998",
+   "packages": "7f88762aadc9a7afb2f9f33996c9c31f386eb2ae"
+  },
+  "bundleSha256": "b00780870487989adbab8a631bfc2edb1f4e28b0b9202e827ff0e521f3e780e9",
   "version": "0.1.0",
   "channel": "dev",
   "engine": "2.2.5",
@@ -53,21 +58,26 @@
    "id": "AC-01",
    "macOS-arm64": "open",
    "windows-x64": "unverified-on-windows-device",
-   "level": "⑥",
+   "level": "⑦",
    "evidence": [
     {
-     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs one_user_works_on_the_candidate_…",
-     "shows": "随包引擎 2.2.5 完成对话、审批、停止和重开续聊"
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
+     "shows": "随包引擎 2.2.5 完成对话、审批、停止和重开续聊，模型调用了本机连接器的工具，并在对话里请求安装扩展（⑥）"
+    },
+    {
+     "by": "scripts/native-package/verify-candidate.ts",
+     "shows": "候选程序自己在数据根写出身份与行为说明，内容与源码一致"
     },
     {
      "by": "codepuppy-desktop/tests/integration/wave1_engine_security.rs an_untrusted_project_receives_no_executable_definition_…",
-     "shows": "未信任项目拿不到可执行配置（③）"
+     "shows": "未信任项目拿不到可执行配置（②）"
     }
    ],
    "gaps": [
-    "引擎不是 2.6.7。2.6.7 没有起跑过：试合并有 43 个冲突路径，其中 37 个是接管路径",
-    "候选包上没有对比可信与未信任项目，也没有让模型调用连接器工具",
-    "桌面不写引擎的身份与行为说明，也不写出厂配置层，`/init`、`/review` 等由它带来的内容缺失"
+    "引擎不是 2.6.7。2.6.7 的移植在隔离分支 `spike/t06-opencode-267-port@45bff53f48`：37 个接管冲突已解决，26 项实测在 Electron 的 Node 24.15.0 上全过，在 Node 22.22.3 上过 24 项。没有合入，换代要按 ADR-037#switch 单独授权",
+    "候选包带的是 Node 22.22.3，换到 2.6.7 要先换成 Node 24 以上",
+    "候选包上没有对比可信与未信任项目，也没有核对模型请求里带着身份与行为说明",
+    "没有出厂命令层，`/init`、`/review` 缺失，候选包也没有随带技能"
    ]
   },
   {
@@ -82,12 +92,12 @@
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
-     "shows": "账户与对话旅程（⑥）"
+     "shows": "账户、扩展安装和对话的旅程，分两个系统进程走完（⑥）"
     }
    ],
    "gaps": [
-    "没有在屏幕上开窗",
-    "账户、扩展安装和对话的旅程没有在包里的可执行文件上走。它只由 `--headless-smoke` 和 `--engine-smoke` 作为新进程重开过"
+    "没有在屏幕上开窗：画面都在无界面的 `rune::Runtime` 里核对",
+    "旅程的桌面一侧是测试程序里的同一份发布库，不是包里的可执行文件。包里的程序只走过 `--headless-smoke` 和 `--engine-smoke`"
    ]
   },
   {
@@ -98,35 +108,39 @@
    "evidence": [
     {
      "by": "scripts/native-sdk-probe/verify-t12.ts",
-     "shows": "SDK 在隔离环境里三路各发一次，取消即断开"
+     "shows": "Rust SDK 在隔离环境里三路各发一次，取消即断开"
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
-     "shows": "平台一路得到回答，自定义与 BYOK 只证明请求走向正确的服务器（⑥，经 TypeScript SDK）"
+     "shows": "平台、BYOK、自定义三路在带围栏的随包引擎上都得到完整的流式回答，各用自己的密钥（⑥，经 TypeScript SDK）"
     }
    ],
    "gaps": [
-    "生产没有切换到 Rust SDK，ADR-037#switch 六轴都有缺口",
-    "自定义与 BYOK 在候选包上没有得到过回答"
+    "生产仍用 TypeScript AI SDK。Rust SDK 只有隔离的 T07、T12 探针，ADR-037#switch 六轴门禁没有通过",
+    "三路的模型都由测试服务器应答，没有连过真实供应商"
    ]
   },
   {
    "id": "AC-04",
    "macOS-arm64": "met",
    "windows-x64": "unverified-on-windows-device",
-   "level": "④",
+   "level": "⑥",
    "evidence": [
     {
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
+     "shows": "从窗口改字号、选模型，第二个系统进程重开后仍在"
+    },
+    {
      "by": "codepuppy-desktop/tests/integration/port_swap.rs",
-     "shows": "换掉存储与目录实现，业务结果和页面不变"
+     "shows": "换掉存储与目录实现，业务结果和页面不变（③）"
     },
     {
      "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_models_entry_…、the_settings_entry_…",
-     "shows": "从窗口输入到落盘、重开后一致"
+     "shows": "从窗口输入到落盘、重开后一致（④）"
     },
     {
      "by": "scripts/native-architecture/check.ts",
-     "shows": "G4、G5 检查分层与公开接口"
+     "shows": "G4、G5 检查分层与公开接口（②）"
     }
    ],
    "gaps": []
@@ -143,11 +157,11 @@
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/vertical_slice_journey.rs chinese_light_journey、english_dark_journey",
-     "shows": "明暗与中英文"
+     "shows": "明暗与中英文（③）"
     }
    ],
    "gaps": [
-    "没有用真实窗口、系统读屏和系统缩放验证",
+    "没有用真实的 `NSWindow`、VoiceOver 和系统缩放验证",
     "没有对照批准的样张"
    ]
   },
@@ -155,62 +169,85 @@
    "id": "AC-06",
    "macOS-arm64": "partial",
    "windows-x64": "unverified-on-windows-device",
-   "level": "④",
+   "level": "⑥",
    "evidence": [
     {
-     "by": "codepuppy-desktop/tests/scenarios/host_convergence.rs two_windows_keep_their_own_page_draft_…、closing_a_window_…",
-     "shows": "两窗各自保留页面、草稿和租约"
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
+     "shows": "第二个系统进程恢复字号、账户、所选模型和上次的文件夹，不启动引擎。对话从历史列表搜到并重开"
     },
     {
-     "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs two_windows_share_…、the_workspace_entry_…",
-     "shows": "关一窗只结束它自己的终端"
+     "by": "codepuppy-desktop/tests/scenarios/host_convergence.rs two_windows_keep_their_own_page_draft_…、closing_a_window_…",
+     "shows": "两窗各自保留页面、草稿和租约（③）"
+    },
+    {
+     "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs two_windows_share_the_account_…、the_workspace_entry_…",
+     "shows": "两窗的页面、草稿、所选模型和对话互不影响；关一窗只结束它自己的终端（④）"
     }
    ],
    "gaps": [
-    "阅读位置只有领域层用例，没有从窗口验证"
+    "阅读位置只有领域层用例，没有从窗口验证",
+    "窗口只恢复所选模型和上次的文件夹，不恢复页面、草稿和窗口位置。两窗场景没有在候选包上走过"
    ]
   },
   {
    "id": "AC-07",
    "macOS-arm64": "met",
    "windows-x64": "unverified-on-windows-device",
-   "level": "④",
+   "level": "⑥",
    "evidence": [
     {
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
+     "shows": "第二个系统进程在没有引擎时就列出缓存的模型，保留所选模型"
+    },
+    {
      "by": "codepuppy-desktop/tests/scenarios/staged_start.rs a_send_pressed_before_the_stored_models_are_read_…",
-     "shows": "账号等待时保留选择"
+     "shows": "账号等待时保留选择（④）"
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/vertical_slice_journey.rs a_directory_refresh_that_removes_the_provider_…",
-     "shows": "目录刷新后保留选择并说明原因"
+     "shows": "目录刷新后保留选择并说明原因（③）"
     },
     {
-     "by": "codepuppy-desktop/crates/codepuppy-models/src/tests/resolve.rs",
-     "shows": "BYOK 未就绪等情况逐条移植自旧端用例（②）"
+     "by": "codepuppy-desktop/apps/desktop/src/application/models.rs ac07_…",
+     "shows": "有密钥但引擎没有登记的模型照样列出，并说明不能发送的原因（③）"
     }
    ],
    "gaps": []
   },
   {
    "id": "AC-08",
-   "macOS-arm64": "met",
+   "macOS-arm64": "partial",
    "windows-x64": "unverified-on-windows-device",
    "level": "⑥",
    "evidence": [
     {
      "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
-     "shows": "带附件首发、停止、断流补读，5 条提示各发一次，重开后续聊"
+     "shows": "带附件首发、回合进行中停止、断流后自动重连补读且每条提示只发一次；连接器的提问在对话里显示并作答；退出后第二个系统进程从历史列表搜到并重开同一对话，再续聊（⑥）"
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs",
-     "shows": "回执丢失后只读核对，不重发，草稿保留（⑤）"
+     "shows": "回执丢失后只读核对，不重发，核对期间草稿保留（⑤）"
     },
     {
-     "by": "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs",
-     "shows": "插入与重开（④）"
+     "by": "codepuppy-desktop/apps/desktop/src/application/engine_events.rs each_review_turn_brings_its_own_files_…",
+     "shows": "回合进行中排队和插入的后续提示各带自己的发送方式交给引擎（③，引擎是测试替身，由宿主动作发出）"
+    },
+    {
+     "by": "codepuppy-desktop/features/conversation/src/tests.rs the_dock_queues_steers_and_stops_while_a_turn_runs",
+     "shows": "输入框旁的排队、插入、停止按钮，以及排队项的插入与撤回各自产生对应的动作（②）"
+    },
+    {
+     "by": "codepuppy-desktop/apps/desktop/src/application/engine_events.rs a_question_…",
+     "shows": "提问只作答一次，引擎没收下可改了再交，无人值守的运行自动收回一次（③）"
+    },
+    {
+     "by": "codepuppy-desktop/crates/codepuppy-session/src/tests/elicitation.rs a_hidden_default_…",
+     "shows": "隐藏字段的默认值随答案提交，不显示（②）"
     }
    ],
-   "gaps": []
+   "gaps": [
+    "排队（queue）、插入（steer）及已受理回合断流期间新输入未受理草稿的保留尚未从窗口经真实或候选包引擎验证（现有证据为组件级②与宿主替身级③）"
+   ]
   },
   {
    "id": "AC-09",
@@ -220,15 +257,7 @@
    "evidence": [
     {
      "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
-     "shows": "允许一次、始终允许并在再次启动后仍有效"
-    },
-    {
-     "by": "codepuppy-desktop/crates/codepuppy-permissions/src/rules/tests.rs a_call_allowed_for_good_…",
-     "shows": "记住的一条命令不放行拼写相同的两条，换拆分或换次序都要重新询问（②）"
-    },
-    {
-     "by": "codepuppy-desktop/apps/desktop/src/application/engine_events.rs allowing_one_command_for_good_…",
-     "shows": "同一情形从审批台走一遍：`echo hello pwd` 被记住后，`echo hello && pwd` 仍会询问（③）"
+     "shows": "输入框旁四档都在随包引擎上走过。允许一次、始终允许与拒绝各自生效，规则在第二个系统进程里仍有效。批准项目外的文件夹后，运行中的引擎不重启就能写入。写进引擎库的批准不起作用"
     },
     {
      "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_conversation_entry_…",
@@ -236,51 +265,70 @@
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs an_unconfirmed_approval_replays_…",
-     "shows": "重启后重放原决定（④）"
+     "shows": "重启后重放原决定（③）"
+    },
+    {
+     "by": "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs the_folders_of_one_request_…",
+     "shows": "一次批准多个文件夹时全部放行或全部拒绝（③）"
     }
    ],
    "gaps": [
-    "界面上没有权限档位",
-    "桌面没有把账户分区交给引擎，引擎按账户与项目划分的规则因此不起作用",
-    "「始终允许」只认完全相同的命令。引擎只交出一行里的各条命令，不交出它们之间的 `&&`、`|`、`;`，所以记住 `a && b` 之后 `a | b` 也不再询问"
+    "一行里有几条命令时，「始终允许」分不清它们之间是 `&&` 还是 `;`：引擎不交出原文",
+    "引擎扩展一侧的前缀规则仍会放行复合命令，如 `cargo *` 放行 `cargo test && cargo fmt`（U-51，搁置）",
+    "收回规则、两窗相反作答和一次批准多个文件夹没有在候选包上走过"
    ]
   },
   {
    "id": "AC-10",
    "macOS-arm64": "partial",
    "windows-x64": "unverified-on-windows-device",
-   "level": "④",
+   "level": "⑥",
    "evidence": [
     {
-     "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_workspace_entry_…、the_preview_refuses_…",
-     "shows": "差异、真实终端、文档文字预览、摘要不符时拒绝"
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
+     "shows": "候选包的桌面代码把 PNG 解码成像素画出，Word 文档分页显示"
+    },
+    {
+     "by": "codepuppy-desktop/apps/desktop/src/application/workspace.rs an_image_is_drawn_…、a_file_is_edited_saved_…",
+     "shows": "JPEG、WebP、编辑与保存，磁盘内容被改过时拒绝覆盖（③）"
+    },
+    {
+     "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_workspace_entry_…",
+     "shows": "从窗口逐行看差异、暂存和还原，换文件夹后预览撤下（④）"
+    },
+    {
+     "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_preview_refuses_…",
+     "shows": "摘要不符或失去授权时取不到正文（④）"
     }
    ],
    "gaps": [
-    "图片只显示格式与尺寸，不画出图像。文档不还原版式",
-    "没有原生网页视图，网页与交互内容不能预览",
-    "候选包没有随带 Office 与文档运行时"
+    "HTML 预览和 MCP App 不画出内容：`PlatformWebSurfaceBackend` 只有策略、分区、Cookie、CSP 和文档服务，`#![forbid(unsafe_code)]` 下没有挂接 `WKWebView`/`WebView2`",
+    "Office 文档只显示提取出的内容，不还原版式。候选包没有随带 Office 与文档运行时",
+    "云端运行的产物没有打开入口"
    ]
   },
   {
    "id": "AC-11",
    "macOS-arm64": "partial",
    "windows-x64": "unverified-on-windows-device",
-   "level": "④",
+   "level": "⑤",
    "evidence": [
     {
+     "by": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs a_chat_and_the_run_beside_it_…",
+     "shows": "自动化与对话共用一个引擎，用明确的 `build` 代理在创建时的工作区运行，要审批的步骤按无人值守处理"
+    },
+    {
      "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_automation_entry_…",
-     "shows": "重复唤醒只运行一次"
+     "shows": "重复唤醒只运行一次，没有窗口也能到期运行，应答丢失并重启后按原编号找回同一次运行（④）"
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs an_automation_whose_steer_receipt_was_lost_…",
-     "shows": "回执丢失并重启后按原编号跟进"
+     "shows": "回执丢失并重启后按原编号跟进（③）"
     }
    ],
    "gaps": [
-    "桌面没有向系统登记唤醒，窗口都关掉后到期任务不会运行",
-    "桌面没有把无人值守名单交给引擎，按代码看，要审批的步骤会等用户，直到 300 秒超时",
-    "没有在随包引擎上跑过自动化"
+    "退出应用后到期任务不会运行：没有向 `launchd` 或任务计划程序登记",
+    "没有在候选包的引擎上跑过自动化"
    ]
   },
   {
@@ -291,7 +339,11 @@
    "evidence": [
     {
      "by": "packages/ui-mac/src/main/native-architecture.fast.test.ts",
-     "shows": "改坏真实工作区的反例被 G1–G11 指出位置"
+     "shows": "改坏真实工作区的反例被 G1–G11 与 T24 指出位置"
+    },
+    {
+     "by": "scripts/native-architecture/verify-t24-parity.ts",
+     "shows": "删掉一项决定、旧入口或原生符号都会失败，并指出是哪一项"
     },
     {
      "by": "scripts/native-sdk-probe/verify-t12.ts",
@@ -299,7 +351,7 @@
     }
    ],
    "gaps": [
-    "没有用真正的新候选版本（2.6.7）从客户端复验"
+    "没有用 2.6.7 从客户端复验。Rust 桌面与 2.6.7 的握手只在 `spike/t06-opencode-267-port@45bff53f48` 上通过，那里连的是源码起的引擎"
    ]
   },
   {
@@ -310,39 +362,50 @@
    "evidence": [
     {
      "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_account_entry_…",
-     "shows": "4 个请求同时被拒只续期 1 次，换账号后旧结果被丢弃"
+     "shows": "4 个请求同时被拒只续期 1 次，换账号后旧结果被丢弃；钱包会话写进自己的 `Partitions/` 分区，不打开系统浏览器，换账号即清除（④）"
+    },
+    {
+     "by": "codepuppy-desktop/tests/integration/production_composition_g6.rs signing_out_uses_no_disk_…、a_wipe_the_disk_refuses_…、codepuppy-desktop/apps/desktop/src/application/account.rs the_wallet_…",
+     "shows": "钱包会话的 Cookie 为 `HttpOnly`，磁盘拒绝清除时会再试，不占用界面线程（③）"
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs an_ambiguous_billable_cloud_dispatch_…",
-     "shows": "结果未知时按原编号核对，不重发"
+     "shows": "结果未知时按原编号核对，不重发（③）"
     }
    ],
    "gaps": [
-    "没有真实账号、真实扣费和真实平台"
+    "没有真实账号、真实扣费和真实平台",
+    "钱包只显示地址，不画出网页，用户不能在应用里充值"
    ]
   },
   {
    "id": "AC-14",
    "macOS-arm64": "partial",
    "windows-x64": "unverified-on-windows-device",
-   "level": "④",
+   "level": "⑥",
    "evidence": [
     {
-     "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_customization_entry_…",
-     "shows": "验签、安装、登录、测试、停用、卸载、隔离与解除"
-    },
-    {
-     "by": "codepuppy-desktop/tests/scenarios/engine_connectors.rs",
-     "shows": "闲置断开、再用重连"
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
+     "shows": "对话里发起安装，用户确认后写入账本；按路径导入一个本机连接器，发现工具、调用并在对话里提问"
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs",
      "shows": "100 个插件、30 个连接器启用后引擎认得全部连接器，一个也没有启动（⑥）"
+    },
+    {
+     "by": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_customization_entry_…",
+     "shows": "验签、安装、登录、测试、停用、卸载、隔离与解除，连接器闲置断开、再用重连（④）"
+    },
+    {
+     "by": "codepuppy-desktop/tests/integration/engine_connectors.rs",
+     "shows": "停用后进程与工具都消失（③）"
     }
    ],
    "gaps": [
-    "在对话里安装扩展不可用：桌面不应答 `codepuppy.hub.install.request`",
-    "没有从窗口在候选包上安装过扩展"
+    "对话里装完扩展后，桌面不应答引擎的 `codepuppy.hub.request.request`：模型要等 20 秒，只得到「已提交」",
+    "围栏外的包管理器请求（`Authorize`、`Bind`）立即回答 `UNAVAILABLE`，页面用 `unserved_shell` 提示写出没有照批准执行的命令",
+    "需要宿主授权、容器或随包 Node（`bundledNode`）的连接器，原生不启动",
+    "停用、卸载、登录与隔离没有在候选包上走过，没有连过真实的 OAuth 服务"
    ]
   },
   {
@@ -360,41 +423,45 @@
   },
   {
    "id": "AC-16",
-   "macOS-arm64": "partial",
+   "macOS-arm64": "met",
    "windows-x64": "unverified-on-windows-device",
    "level": "⑦",
    "evidence": [
     {
      "by": "scripts/native-package/verify-candidate.ts",
-     "shows": "候选程序运行时旧端账本一直可写，旧端文件逐字节未变"
+     "shows": "候选程序运行时，模拟的旧端账本一直可写，旧端文件逐字节未变"
+    },
+    {
+     "by": "scripts/native-package/verify-coexistence.ts",
+     "shows": "真实的 Electron 0.3.10 与原生程序在同一个临时主目录里同时运行，互不读写；强杀原生端后旧端继续写入并正常退出。这里的原生端是本仓的调试构建，不是候选包"
     },
     {
      "by": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs an_older_client_…",
      "shows": "两端同时到期的任务各归各（③）"
     }
    ],
-   "gaps": [
-    "旧端由测试模拟，没有与真实的 Electron 客户端并行运行"
-   ]
+   "gaps": []
   },
   {
    "id": "AC-17",
-   "macOS-arm64": "partial",
+   "macOS-arm64": "met",
    "windows-x64": "unverified-on-windows-device",
-   "level": "③",
+   "level": "⑥",
    "evidence": [
     {
-     "by": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/README.md",
-     "shows": "2.6.7 的嵌入入口与 Rust SDK 的消费点"
+     "by": "scripts/native-architecture/t24-parity-manifest.json",
+     "shows": "十一组上游各有消费点、可重跑的探针、记录在案的差异和保留的理由，删掉一组或改动一处事实都会失败（②）"
     },
     {
-     "by": "scripts/native-architecture/g9.ts",
-     "shows": "23 个桌面包都不链接引擎专用库（②）"
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
+     "shows": "引擎编排、流式、模型登记、工具、MCP、历史、配置和事件流八组在候选包上走过"
+    },
+    {
+     "by": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/README.md",
+     "shows": "2.6.7 的嵌入入口与 Rust SDK 的消费点（③）"
     }
    ],
-   "gaps": [
-    "没有十一组上游组件的逐组记录，只覆盖了引擎、SDK 与 Rune"
-   ]
+   "gaps": []
   },
   {
    "id": "AC-18",
@@ -403,12 +470,16 @@
    "level": "②",
    "evidence": [
     {
+     "by": "scripts/native-architecture/verify-t24-parity.ts",
+     "shows": "旧端的界面、IPC 能力、菜单与快捷键、系统回调逐项对到原生，删掉一项即失败"
+    },
+    {
      "by": "scripts/native-architecture/g8.ts",
-     "shows": "7 个入口、103 个动作逐一接到处理者，删掉映射即失败"
+     "shows": "7 个入口的每个动作都接到处理者，删掉映射即失败"
     }
    ],
    "gaps": [
-    "没有逐项对照旧端的入口清单（`frontend-surface-manifest.ts`、IPC、系统事件）"
+    "命令行工具安装器、反馈报告和日志导出在原生没有对应，应用内更新、系统通知和登录时启动也没有接通，逐项记在清单里"
    ]
   },
   {
@@ -424,6 +495,10 @@
     {
      "by": "codepuppy-desktop/crates/codepuppy-session/src/tests/service.rs",
      "shows": "歧义发送不重发"
+    },
+    {
+     "by": "codepuppy-desktop/tests/integration/wave1_account_routing.rs p0_03_…",
+     "shows": "缺密钥时不走平台付费通道（④）"
     }
    ],
    "gaps": [
@@ -443,7 +518,7 @@
     },
     {
      "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
-     "shows": "账号、选择、发送、审批与恢复连在一起"
+     "shows": "账号、选择、发送、审批、扩展、预览与恢复连在一起"
     }
    ],
    "gaps": []
@@ -468,8 +543,8 @@
     }
    ],
    "gaps": [
-    "没有验证从旧版本升级",
-    "没有正式签名与公证",
+    "发布清单用一次性的 ed25519 测试密钥签名，应用没有 Developer ID 签名和公证",
+    "没有验证从 0.3.x 升级：候选版本 0.1.0 更低，应用标识也不同",
     "Windows 没有候选包"
    ]
   },
@@ -503,7 +578,8 @@
     "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs"
    ],
    "gaps": [
-    "登录在 T22 里连到测试的账户服务。钱包、续期与换账号只到④"
+    "登录在 T22 里连到测试的账户服务。续期与换账号只到④",
+    "钱包只显示地址，不画出网页"
    ]
   },
   {
@@ -518,9 +594,8 @@
     "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs"
    ],
    "gaps": [
-    "自定义端点在候选包上没有得到过回答",
-    "内置供应商的密钥没有原生页面",
-    "窗口里选的模型重启后不保留，要用「新对话默认模型」设置"
+    "回答来自测试服务器，没有连过真实供应商，页面上也不能测试连接",
+    "没有缓存目录时，内置供应商的模型要等引擎登记后才出现"
    ]
   },
   {
@@ -533,12 +608,12 @@
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
     "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_conversation_entry_…（④）",
-    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs（⑤）",
     "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs"
    ],
    "gaps": [
-    "界面不处理引擎的 `form.*` 事件：模型或连接器向用户提问时窗口没有显示",
-    "首次发送若赶上模型表未就绪会被拦下，草稿保留，需再按一次"
+    "首次发送若赶上引擎还没登记模型，会被拦在输入框里，草稿保留，需再按一次",
+    "排队与插入只有组件级（②）和宿主替身级（③）的证据。没有斜杠命令、@ 提及和粘贴图片"
    ]
   },
   {
@@ -553,8 +628,8 @@
     "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs"
    ],
    "gaps": [
-    "没有权限档位",
-    "「始终允许」只认完全相同的命令"
+    "一行里有几条命令时，「始终允许」分不清 `&&` 与 `;`",
+    "一次批准多个文件夹只到③"
    ]
   },
   {
@@ -567,11 +642,12 @@
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
     "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_workspace_entry_…",
-    "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs"
+    "codepuppy-desktop/apps/desktop/src/application/workspace.rs（③）",
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs（⑥，只到选择文件夹和重启后恢复）"
    ],
    "gaps": [
-    "重启后不自动打开上次的目录",
-    "候选包上只走过选择目录"
+    "差异与终端只到④，编辑与保存只到③，都没有在候选包上走过",
+    "终端按行输入、按纯文本显示，全屏程序用不了"
    ]
   },
   {
@@ -579,14 +655,15 @@
    "criteria": [
     "AC-10"
    ],
-   "level": "④",
+   "level": "⑥",
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
-    "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_workspace_entry_…、the_preview_refuses_…",
-    "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs"
+    "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_workspace_entry_…、the_preview_refuses_…（④）",
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs"
    ],
    "gaps": [
-    "不画出图像，没有网页视图"
+    "网页与 MCP App 不画出内容",
+    "Office 文档不还原版式"
    ]
   },
   {
@@ -594,16 +671,17 @@
    "criteria": [
     "AC-14"
    ],
-   "level": "④",
+   "level": "⑥",
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
-    "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_customization_entry_…",
-    "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs",
-    "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs（⑥，只到已安装的包被引擎认出）"
+    "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_customization_entry_…（④）",
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
+    "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs"
    ],
    "gaps": [
-    "不能在对话里安装",
-    "插件的语言服务收不到桌面的通知"
+    "对话里装完后，模型 20 秒后只得到「已提交」",
+    "从目录页安装、停用与卸载只到④",
+    "语言服务没有返回过真实诊断"
    ]
   },
   {
@@ -611,16 +689,16 @@
    "criteria": [
     "AC-11"
    ],
-   "level": "④",
+   "level": "⑤",
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
-    "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_automation_entry_…",
-    "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs"
+    "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_automation_entry_…（④）",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs"
    ],
    "gaps": [
-    "没有窗口时不会到期运行",
-    "引擎不知道这是无人值守的运行，要审批的步骤会等用户",
-    "没有在随包引擎上跑过"
+    "退出应用后不会到期运行",
+    "没有在随包引擎上跑过",
+    "不能定时刻或写 cron"
    ]
   },
   {
@@ -632,11 +710,12 @@
    "level": "④",
    "windows-x64": "unverified-on-windows-device",
    "evidence": [
-    "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_account_entry_…、the_automation_entry_…"
+    "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_account_entry_…、the_automation_entry_…",
+    "codepuppy-desktop/apps/desktop/src/application/cloud.rs（③）"
    ],
    "gaps": [
-    "没有真实云端",
-    "模型在对话里就视频提问不可用：桌面不识别 `codepuppy.video.understand`"
+    "没有真实云端，没有产生过真实扣费",
+    "视频提问已接到云域，只在宿主替身上走过（③）。超长片段不会自动减半"
    ]
   },
   {
@@ -652,11 +731,12 @@
     "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs"
    ],
    "gaps": [
-    "能力配置的改动在下一次启动引擎时才生效"
+    "能力配置的改动在下一次启动引擎时才生效",
+    "通知、声音和「用什么打开文件」只保存，没有功能读取"
    ]
   }
  ],
- "authorityLevelsNote": "② 指决定的证明用例在本提交上通过，包括在真实引擎上运行的 TypeScript 用例。更高的级别只给原生旅程里实际走到的决定",
+ "authorityLevelsNote": "级别、原生证据与缺口取自 `scripts/native-architecture/t24-parity-manifest.json`，由 `verify-t24-parity.ts` 核对。没有 `nativeEvidence` 的②指只有 `proofs` 里引擎一侧的用例，有 `nativeEvidence` 的②指原生用例只核对内存里的规则。107 个证明文件里，能到达已改动产品代码（`packages/ext/src/hub-bridge.ts`）的 21 个在候选包提交上重跑通过，其余 86 个的输入没有变化，沿用在 `6692a3b5fa` 上的通过结果",
  "authorities": [
   {
    "id": "engine-data-config-sovereignty",
@@ -674,10 +754,15 @@
     ],
     "result": "passed"
    },
-   "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs、scripts/native-package/verify-candidate.ts：引擎只用桌面数据根里的目录",
+   "level": "⑦",
+   "nativeEvidence": [
+    "scripts/native-package/verify-candidate.ts::codepuppy-identity.md",
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_first_start_finds_its_instructions_and_a_valid_configuration_already_written",
+    "codepuppy-desktop/crates/codepuppy-engine/src/instructions.rs::every_engine_is_told_what_the_published_sources_say"
+   ],
    "gaps": [
-    "桌面不写身份与行为说明"
+    "没有核对模型请求里带着这些说明。"
    ]
   },
   {
@@ -693,10 +778,12 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": [
-    "桌面以清空的环境启动引擎（`process.rs`），没有针对遥测变量的用例"
-   ]
+   "level": "④",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/integration/wave1_account_routing.rs::l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_and_stops_with_them",
+    "codepuppy-desktop/crates/codepuppy-engine/src/managed/environment.rs::an_engine_inherits_the_named_variables_and_its_own_directories_only"
+   ],
+   "gaps": []
   },
   {
    "id": "sidecar-stop-drains",
@@ -713,7 +800,12 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs、codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs：退出后子进程 0",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs::a_run_measures_every_duration_and_counts_every_invariant_as_zero",
+    "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::quitting_stops_everything_of_ours_and_only_leaves_what_someone_else_runs",
+    "codepuppy-desktop/crates/codepuppy-engine/src/managed/tests.rs::an_engine_that_ignores_the_stop_is_ended_when_the_drain_time_is_over"
+   ],
    "gaps": []
   },
   {
@@ -739,7 +831,10 @@
     "result": "passed"
    },
    "level": "③",
-   "nativeEvidence": "codepuppy-desktop/tests/integration/wave1_engine_security.rs an_untrusted_project_…",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust",
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
+   ],
    "gaps": []
   },
   {
@@ -755,10 +850,13 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": [
-    "原生界面没有权限档位"
-   ]
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
+    "codepuppy-desktop/crates/codepuppy-session/src/tests/tier.rs::a_new_chat_is_automatic_and_each_tier_is_the_agent_its_prompt_names"
+   ],
+   "gaps": []
   },
   {
    "id": "tool-policy-tier-default",
@@ -773,10 +871,13 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": [
-    "原生界面没有权限档位，引擎用默认值"
-   ]
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_ask_and_deny_rules_of_the_user_hold_in_the_automatic_tier"
+   ],
+   "gaps": []
   },
   {
    "id": "tool-policy-execution-gate",
@@ -791,8 +892,14 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": []
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_ask_and_deny_rules_of_the_user_hold_in_the_automatic_tier"
+   ],
+   "gaps": [
+    "候选包上，只读档的 `write` 和 `shell` 都没有执行，也没有询问。「先于其他钩子」只有引擎侧用例。"
+   ]
   },
   {
    "id": "tool-policy-settings-api",
@@ -808,9 +915,13 @@
     ],
     "result": "passed"
    },
-   "level": "②",
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::the_tool_settings_are_written_whole_and_a_write_that_fails_leaves_the_ones_there_were",
+    "codepuppy-desktop/crates/codepuppy-permissions/src/tool_policy.rs::a_record_the_extension_would_quarantine_the_document_for_is_never_written"
+   ],
    "gaps": [
-    "桌面不应答 `codepuppy.tool-policy.write.request`"
+    "没有按工具改策略的页面，用户只能在卡片上选「始终允许」、收回规则或改配置原文。"
    ]
   },
   {
@@ -827,8 +938,14 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs；codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs the_conversation_entry_…（④）",
-   "gaps": []
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
+    "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_card_decides_only_itself"
+   ],
+   "gaps": [
+    "结果未知时重放原决定只在测试引擎上走过。"
+   ]
   },
   {
    "id": "permission-session-grant",
@@ -852,10 +969,13 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs：始终允许在重开后仍有效",
-   "gaps": [
-    "只认完全相同的命令"
-   ]
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
+    "codepuppy-desktop/crates/codepuppy-permissions/src/rules/tests.rs::allowing_a_command_always_allows_that_command_and_nothing_else",
+    "codepuppy-desktop/crates/codepuppy-permissions/src/rules/tests.rs::a_pattern_allows_no_second_command_redirection_or_substitution"
+   ],
+   "gaps": []
   },
   {
    "id": "stored-credentials-in-memory",
@@ -873,7 +993,9 @@
     "result": "passed"
    },
    "level": "⑤",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs：令牌更新后同一进程的下一次请求就用新令牌",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_account"
+   ],
    "gaps": []
   },
   {
@@ -891,7 +1013,9 @@
     "result": "passed"
    },
    "level": "⑤",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs：模型端点收到当前账户的令牌",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_account"
+   ],
    "gaps": []
   },
   {
@@ -910,8 +1034,14 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs：只出现平台、自定义和有密钥的供应商",
-   "gaps": []
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/apps/desktop/src/application/models.rs::rt01_a_cold_start_shows_the_stored_models_and_what_each_lacks_and_starts_no_engine",
+    "codepuppy-desktop/tests/integration/production_composition_g6.rs::an_engine_is_started_with_the_model_route_and_credentials_of_its_account"
+   ],
+   "gaps": [
+    "候选包上三类允许的来源都能选、能回答。不在名单里的供应商会被挡下，只有引擎侧用例。"
+   ]
   },
   {
    "id": "upstream-model-sources-not-loaded",
@@ -929,7 +1059,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "runtime-plugin-admission",
@@ -945,8 +1077,14 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": []
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_imported_plugin_waits_for_consent_and_one_that_keeps_crashing_stays_out_until_let_back_in",
+    "codepuppy-desktop/crates/codepuppy-extensions/src/admission/tests.rs::host_code_runs_only_with_the_users_grant_bound_to_its_source"
+   ],
+   "gaps": [
+    "用户授权绑定到来源，崩溃后隔离。求值前的检查点和保留身份保护只有引擎侧用例。"
+   ]
   },
   {
    "id": "chat-install-main-owned",
@@ -963,9 +1101,14 @@
     ],
     "result": "passed"
    },
-   "level": "②",
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_asked_for_in_a_chat_is_on_record_only_after_the_user_confirmed_it_here",
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_nobody_answered_in_time_still_can_be_and_one_a_clear_overtakes_is_gone"
+   ],
    "gaps": [
-    "桌面不应答安装请求，对话里不能安装"
+    "候选包上由模型发起，用户在扩展页确认后才写入账本。桌面不应答 `codepuppy.hub.request.request`，所以模型只得到「已提交」。"
    ]
   },
   {
@@ -983,10 +1126,12 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": [
-    "原生没有找到从窗口到插件连接器的用例"
-   ]
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::a_program_of_another_tool_is_imported_used_by_the_model_and_ended_when_it_is_switched_off"
+   ],
+   "gaps": []
   },
   {
    "id": "package-disable-pending-mcp-requests",
@@ -1002,9 +1147,13 @@
     ],
     "result": "passed"
    },
-   "level": "②",
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::what_waits_in_a_connector_is_denied_once_when_its_package_is_switched_off_or_removed",
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::what_waits_in_a_connector_is_denied_once_when_the_code_of_its_package_breaks"
+   ],
    "gaps": [
-    "原生没有找到对应实现"
+    "引擎由测试提供，没有在真实引擎上走过。"
    ]
   },
   {
@@ -1021,9 +1170,14 @@
     ],
     "result": "passed"
    },
-   "level": "②",
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_of_the_engine_that_runs_is_answered_there_and_a_broken_stream_hides_none",
+    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_is_answered_once_and_one_that_is_over_leaves_the_page"
+   ],
    "gaps": [
-    "桌面不处理 `form.*` 事件，请求到不了用户"
+    "候选包上由本机连接器提问，用户在对话里作答。远程连接器和插件钩子的提问没有走过。"
    ]
   },
   {
@@ -1040,8 +1194,12 @@
     "result": "passed"
    },
    "level": "②",
+   "nativeEvidence": [
+    "codepuppy-desktop/crates/codepuppy-session/src/tests/tool_display.rs::the_timeline_stores_only_host_checked_cards_and_keeps_the_first_provenance",
+    "codepuppy-desktop/crates/codepuppy-engine/src/sse/tests.rs::a_turn_reads_the_same_from_the_live_stream_and_from_the_history"
+   ],
    "gaps": [
-    "只对从旧版迁移的历史有意义。原生不迁移旧数据"
+    "原生没有这项转换。以后如果决定迁移旧版历史，要另行实现。"
    ]
   },
   {
@@ -1057,9 +1215,12 @@
     ],
     "result": "passed"
    },
-   "level": "②",
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::each_review_turn_brings_its_own_files_and_the_tier_of_its_chat"
+   ],
    "gaps": [
-    "原生没有找到对应实现"
+    "引擎由测试提供，没有在真实引擎上审查过。"
    ]
   },
   {
@@ -1068,7 +1229,7 @@
    "ownerCrate": "codepuppy-platform",
    "binding": "desktop",
    "mechanism": "packages/ui-mac/src/main/execution-host.ts",
-   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
+   "carriedBy": "随包引擎（打进 `sidecar.js`）",
    "proofs": {
     "files": [
      "packages/core/test/codepuppy-execution.test.ts",
@@ -1079,8 +1240,18 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs：随包引擎在 macOS 围栏里执行命令；codepuppy-desktop/tests/integration/wave1_engine_security.rs（③）",
-   "gaps": []
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_running_engine_learns_what_its_fence_makes_of_the_real_path",
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_call_leaves_the_fence_only_in_a_watched_chat_the_user_took_out_of_it",
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::no_engine_without_its_host_leaves_the_fence",
+    "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire/tests/execution.rs::a_new_fence_arrives_whole_and_is_confirmed_or_refused_by_its_revision",
+    "codepuppy-desktop/crates/codepuppy-platform/src/fence.rs::the_kernel_enforces_the_allow_block_carve_outs_data_root_and_credentials",
+    "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs::the_folders_of_one_request_go_to_the_engine_in_one_revision_or_not_at_all"
+   ],
+   "gaps": [
+    "候选包上走过批准单个项目外文件夹和 `FullUnsandboxed`。一次批准多个文件夹时全部放行或全部拒绝，只有模块用例。Windows 和 Linux 没有系统级围栏。"
+   ]
   },
   {
    "id": "secrets-output-capture",
@@ -1099,7 +1270,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "secrets-tool-progress",
@@ -1116,7 +1289,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "unattended-run-permissions",
@@ -1133,10 +1308,12 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": [
-    "桌面没有把无人值守名单交给引擎：`UnattendedLedger` 只有用例在用"
-   ]
+   "level": "⑤",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the_chat_asks",
+    "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_run_is_known_as_unattended_before_its_turn_starts_and_no_longer_once_it_ended"
+   ],
+   "gaps": []
   },
   {
    "id": "tool-policy-unknown-identity",
@@ -1152,7 +1329,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "tool-policy-approved-input-pinned",
@@ -1168,7 +1347,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "tool-policy-catalog-gate",
@@ -1184,7 +1365,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "tool-policy-three-state-ask",
@@ -1200,8 +1383,15 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": []
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_ask_and_deny_rules_of_the_user_hold_in_the_automatic_tier",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer"
+   ],
+   "gaps": [
+    "询问会等用户，批准前不运行。「别的插件不能把询问改成允许」只有引擎侧用例。"
+   ]
   },
   {
    "id": "tool-policy-session-grants",
@@ -1217,7 +1407,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "tool-policy-deny-ceiling",
@@ -1234,7 +1426,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "tool-policy-managed-cap",
@@ -1250,7 +1444,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "tool-policy-document",
@@ -1265,8 +1461,14 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": []
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::the_tool_settings_are_written_whole_and_a_write_that_fails_leaves_the_ones_there_were",
+    "codepuppy-desktop/crates/codepuppy-permissions/src/tool_policy.rs::two_records_about_the_same_tools_make_no_document"
+   ],
+   "gaps": [
+    "桌面按同一格式写整份文档，拒绝重复和坏记录。没有让真实引擎读过桌面写的文档。"
+   ]
   },
   {
    "id": "tool-policy-partitions",
@@ -1281,10 +1483,12 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": [
-    "桌面没有把账户分区交给引擎（`policy_account` 为空）"
-   ]
+   "level": "⑤",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_rule_of_a_project_is_kept_where_the_engine_looks_for_it"
+   ],
+   "gaps": []
   },
   {
    "id": "tool-renames",
@@ -1301,7 +1505,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "risk-classification",
@@ -1318,7 +1524,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "adr041-identity-derivation",
@@ -1334,7 +1542,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "adr041-authority-minting",
@@ -1352,7 +1562,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "adr041-display-snapshot",
@@ -1369,7 +1581,13 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "nativeEvidence": [
+    "codepuppy-desktop/crates/codepuppy-engine/src/sse/tests.rs::a_tool_call_is_shown_once_its_provenance_is_known",
+    "codepuppy-desktop/crates/codepuppy-session/src/tests/tool_display.rs::the_timeline_stores_only_host_checked_cards_and_keeps_the_first_provenance"
+   ],
+   "gaps": [
+    "桌面读取快照并核对来源。快照由引擎侧生成，只有引擎侧用例证明它不可变。"
+   ]
   },
   {
    "id": "adr041-location",
@@ -1386,7 +1604,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "contract-authority-names",
@@ -1402,7 +1622,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "adr041-collision-rejection",
@@ -1421,7 +1643,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "adr035-websearch",
@@ -1440,7 +1664,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "l1r-output-caps",
@@ -1457,7 +1683,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "tool-net-failure-metadata",
@@ -1473,7 +1701,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "l1r-subtask-attachment-policy",
@@ -1489,7 +1719,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "project-agent-permissions",
@@ -1506,7 +1738,12 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
+   ],
+   "gaps": [
+    "未信任项目的定义不会交给引擎。已信任项目的只读代理不能改文件，只有引擎侧用例。"
+   ]
   },
   {
    "id": "tool-post-hook-settles-before-stop",
@@ -1523,7 +1760,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "adr033-receipt-premises",
@@ -1539,8 +1778,14 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
-   "gaps": []
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_card_decides_only_itself",
+    "codepuppy-desktop/crates/codepuppy-permissions/src/tests.rs::stale_fences_and_changed_fingerprints_are_refused_before_any_side_effect"
+   ],
+   "gaps": [
+    "候选包上核对过：换一条命令要重新询问，写进引擎库的批准不算数。指纹过期后拒绝执行只有领域用例。"
+   ]
   },
   {
    "id": "adr038-ask-deadline",
@@ -1558,7 +1803,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "engine-db-records-not-honoured",
@@ -1576,8 +1823,13 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": []
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one"
+   ],
+   "gaps": [
+    "库里的其他记录只有引擎侧用例。"
+   ]
   },
   {
    "id": "mcp-workspace-argv",
@@ -1593,7 +1845,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "mcp-branched-schema",
@@ -1609,7 +1863,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "mcp-tool-list-tolerance",
@@ -1625,7 +1881,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "adr042-oauth-brand",
@@ -1641,7 +1899,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "mcp-independent-startup",
@@ -1657,7 +1917,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "mcp-named-start-failures",
@@ -1673,7 +1935,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "mcp-reconnect-backoff",
@@ -1689,7 +1953,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "mcp-start-concurrency",
@@ -1705,7 +1971,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "mcp-declared-tools-before-connect",
@@ -1722,7 +1990,7 @@
    },
    "level": "②",
    "gaps": [
-    "候选包没有随带 Office 连接器"
+    "要先决定是否随包提供 Office 连接器，才能在原生上验证。"
    ]
   },
   {
@@ -1740,7 +2008,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "mcp-net-failure-runtime",
@@ -1756,7 +2026,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "mcp-failure-no-remote-text",
@@ -1772,7 +2044,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "plugin-mcp-transport",
@@ -1793,7 +2067,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "plugin-hook-elicitation",
@@ -1810,9 +2086,12 @@
     ],
     "result": "passed"
    },
-   "level": "②",
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_of_the_engine_that_runs_is_answered_there_and_a_broken_stream_hides_none"
+   ],
    "gaps": [
-    "桌面不处理 `form.*` 事件"
+    "没有由插件钩子发起提问的原生用例。"
    ]
   },
   {
@@ -1829,7 +2108,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "mcp-oauth-client-and-revocation",
@@ -1846,7 +2127,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "mcp-2026-skills-and-tasks",
@@ -1862,9 +2145,12 @@
     ],
     "result": "passed"
    },
-   "level": "②",
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connectors_skill_is_used_only_as_the_user_agreed_to_it"
+   ],
    "gaps": [
-    "桌面不发 `codepuppy.skill-consent.reply`"
+    "MCP 任务没有原生界面，不能查看或取消。"
    ]
   },
   {
@@ -1881,7 +2167,12 @@
     "result": "passed"
    },
    "level": "⑥",
-   "nativeEvidence": "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs：30 个连接器都被认出，启动 0 个",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs::a_run_measures_every_duration_and_counts_every_invariant_as_zero",
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing",
+    "codepuppy-desktop/tests/integration/engine_connectors.rs::a_connector_that_was_switched_on_to_be_used_is_switched_off_when_nobody_uses_it"
+   ],
    "gaps": []
   },
   {
@@ -1903,7 +2194,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "plugin-hook-lifecycle",
@@ -1924,7 +2217,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "plugin-hook-config-change",
@@ -1942,7 +2237,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "plugin-hook-instructions",
@@ -1961,7 +2258,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "plugin-hook-tool-batch",
@@ -1977,7 +2276,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "plugin-hook-compaction",
@@ -1995,7 +2296,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "plugin-session-monitors",
@@ -2012,7 +2315,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "plugin-language-services",
@@ -2028,9 +2333,12 @@
     ],
     "result": "passed"
    },
-   "level": "②",
+   "level": "④",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::the_engine_hears_of_an_opened_file_only_when_a_language_service_that_is_on_is_for_it"
+   ],
    "gaps": [
-    "桌面不发 `codepuppy.package.lsp.open`"
+    "用例核对发出的消息，没有让真实语言服务返回过诊断。"
    ]
   },
   {
@@ -2047,7 +2355,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "plugin-default-settings",
@@ -2064,7 +2374,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "l2r-auth-fail-closed",
@@ -2080,7 +2392,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "l1r-net-failure-settle",
@@ -2096,7 +2410,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "l1r-command-model-priority",
@@ -2112,7 +2428,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "review-diff-engine-started-turn",
@@ -2128,7 +2446,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "plan-directory-in-engine-data",
@@ -2144,8 +2464,13 @@
     ],
     "result": "passed"
    },
-   "level": "②",
-   "gaps": []
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one"
+   ],
+   "gaps": [
+    "计划由自动档的对话写出。桌面没有页面能选引擎自带的 plan 代理。"
+   ]
   },
   {
    "id": "project-file-change-events",
@@ -2160,9 +2485,13 @@
     ],
     "result": "passed"
    },
-   "level": "②",
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_folder_that_is_open_is_named_to_the_engine_and_what_changes_in_it_is_heard",
+    "codepuppy-desktop/crates/codepuppy-engine/src/sse/tests.rs::a_changed_file_is_reported_as_this_host_names_it"
+   ],
    "gaps": [
-    "桌面不读引擎的文件变化事件"
+    "事件由测试引擎发出，没有在真实引擎上走过。"
    ]
   },
   {
@@ -2178,9 +2507,13 @@
     ],
     "result": "passed"
    },
-   "level": "②",
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_folder_that_is_open_is_named_to_the_engine_and_what_changes_in_it_is_heard",
+    "codepuppy-desktop/crates/codepuppy-engine/src/ports/tests.rs::a_folder_somebody_looks_at_is_named_to_the_engine"
+   ],
    "gaps": [
-    "桌面不告诉引擎哪个目录正被查看"
+    "引擎由测试提供。没有核对真实引擎因此不回收该目录。"
    ]
   },
   {
@@ -2197,7 +2530,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   },
   {
    "id": "test-isolation-default",
@@ -2213,7 +2548,9 @@
     "result": "passed"
    },
    "level": "②",
-   "gaps": []
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
   }
  ],
  "developmentEfficiency": {
@@ -2338,14 +2675,13 @@
     "merge": "7 路分支与 4 路修复的合并均退出 0，没有冲突。合并后有 5 个文件的断言仍按单路行为书写，另行对齐（`d410498899`）"
    },
    {
-    "batch": "第四批 C6",
-    "firstCommit": "d26ee667e8",
-    "firstCommitAt": "2026-12-22T16:16:13-05:00",
-    "status": "没有合入",
+    "batch": "候选包与评估 C6 #2056",
+    "mergeCommit": "12d2c0f90d",
+    "mergedAt": "2026-12-22T17:27:29-08:00",
+    "minutesSincePreviousDeliveryMerge": 270,
     "independentReview": {
      "rounds": 1,
      "reviewer": "Codex gpt-6.3-astra / xhigh",
-     "range": "8c02e4feea..496f583ad0",
      "blocker": 1,
      "major": 10,
      "minor": 3,
@@ -2354,6 +2690,85 @@
     },
     "merge": "两路合并均退出 0，没有冲突",
     "defectsFoundByT22AndT25": 6
+   },
+   {
+    "batch": "第一批 #2058",
+    "mergeCommit": "5ecc903e40",
+    "mergedAt": "2026-12-22T21:16:14-08:00",
+    "minutesSincePreviousDeliveryMerge": 229,
+    "independentReview": {
+     "rounds": 1,
+     "reviewer": "Codex gpt-6.3-astra / xhigh",
+     "blocker": 0,
+     "major": 8,
+     "minor": 5,
+     "fixed": 13,
+     "fixesReviewed": false
+    },
+    "merge": "4 次合并 `merge-delta` 均退出 0"
+   },
+   {
+    "batch": "第二批 A #2060",
+    "mergeCommit": "99eceadb52",
+    "mergedAt": "2026-12-22T23:43:14-08:00",
+    "minutesSincePreviousDeliveryMerge": 147,
+    "independentReview": {
+     "rounds": 1,
+     "reviewer": "Codex gpt-6.3-astra / xhigh",
+     "acFail": 10,
+     "obs": 3,
+     "fixed": 13,
+     "note": "修复没有再做独立审查",
+     "fixesReviewed": false
+    },
+    "merge": "3 次合并 `merge-delta` 均退出 0"
+   },
+   {
+    "batch": "第二批 B / 第三批 A #2062",
+    "mergeCommit": "d21c440a31",
+    "mergedAt": "2026-12-23T02:31:24-08:00",
+    "minutesSincePreviousDeliveryMerge": 168,
+    "independentReview": {
+     "rounds": 1,
+     "reviewer": "Codex gpt-6.3-astra / xhigh",
+     "acFail": 12,
+     "obs": 4,
+     "fixed": 13,
+     "note": "AC-FAIL #1 撤销，#2 只修 Rust 一半（U-51），OBS #3 未改；修复没有再做独立审查",
+     "fixesReviewed": false
+    },
+    "merge": "每次合并 `merge-delta` 退出 0"
+   },
+   {
+    "batch": "第三批 B #2063",
+    "mergeCommit": "939bd1ecc0",
+    "mergedAt": "2026-12-23T07:06:52-08:00",
+    "minutesSincePreviousDeliveryMerge": 275,
+    "independentReview": {
+     "rounds": 1,
+     "reviewer": "Codex gpt-6.3-astra / xhigh",
+     "acFail": 13,
+     "obs": 5,
+     "fixed": 13,
+     "note": "13 项 AC-FAIL 全部已改；修复没有再做独立审查",
+     "fixesReviewed": false
+    },
+    "merge": "3 次合并没有冲突"
+   },
+   {
+    "batch": "第四批（本批）",
+    "candidateCommit": "a0cf8108e1",
+    "status": "没有合入",
+    "independentReview": {
+     "rounds": 1,
+     "reviewer": "agy gemini-4-carbon / high（Codex gpt-6.3-astra 用量已满，按 delivery-dispatch 换到非作者的另一系）",
+     "acFail": 2,
+     "obs": 3,
+     "fixed": 2,
+     "note": "2 项 AC-FAIL 全部已改（AC-08 改为部分，级别上限按用例实际走过的代码判定）。OBS #1 记为缺口，#2 已改，#3 留作后续；修复没有再做独立审查",
+     "fixesReviewed": false
+    },
+    "defectsFoundByT25": "测试驱动的 2 个缺陷：在引擎登记模型之前就按下发送；把上一个引擎残留的连接算到新引擎上"
    }
   ]
  },
@@ -2437,18 +2852,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 924.3,
+     "coldFrame": 1045.6,
      "warmFrame": "notApplicable",
-     "interactive": 928.5,
-     "admission": 176.1,
+     "interactive": 1051.1,
+     "admission": 31.4,
      "permissionContext": 0.0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 230.3,
-     "firstModelRequestToToolProcessObservedMs": 50.3,
-     "firstToolProcessToNextModelObservedMs": 22.1,
-     "repeatModelRequestToToolProcessObservedMs": 31.0,
-     "repeatToolProcessToNextModelObservedMs": 16.2
+     "sendToModelServerObservedMs": 60.6,
+     "firstModelRequestToToolProcessObservedMs": 51.1,
+     "firstToolProcessToNextModelObservedMs": 23.5,
+     "repeatModelRequestToToolProcessObservedMs": 32.5,
+     "repeatToolProcessToNextModelObservedMs": 17.1
     },
     "invariantsAllZero": true
    },
@@ -2464,17 +2879,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 10.9,
-     "interactive": 12.7,
-     "admission": 177.4,
+     "warmFrame": 11.4,
+     "interactive": 13.4,
+     "admission": 29.1,
      "permissionContext": 0.0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 231.8,
-     "firstModelRequestToToolProcessObservedMs": 49.3,
-     "firstToolProcessToNextModelObservedMs": 21.6,
-     "repeatModelRequestToToolProcessObservedMs": 30.5,
-     "repeatToolProcessToNextModelObservedMs": 16.3
+     "sendToModelServerObservedMs": 56.3,
+     "firstModelRequestToToolProcessObservedMs": 51.1,
+     "firstToolProcessToNextModelObservedMs": 23.0,
+     "repeatModelRequestToToolProcessObservedMs": 32.2,
+     "repeatToolProcessToNextModelObservedMs": 17.1
     },
     "invariantsAllZero": true
    },
@@ -2489,18 +2904,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 915.8,
+     "coldFrame": 1042.1,
      "warmFrame": "notApplicable",
-     "interactive": 919.8,
-     "admission": 188.1,
+     "interactive": 1046.8,
+     "admission": 33.8,
      "permissionContext": 0.0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 247.1,
-     "firstModelRequestToToolProcessObservedMs": 48.3,
-     "firstToolProcessToNextModelObservedMs": 24.9,
-     "repeatModelRequestToToolProcessObservedMs": 31.4,
-     "repeatToolProcessToNextModelObservedMs": 19.0
+     "sendToModelServerObservedMs": 64.5,
+     "firstModelRequestToToolProcessObservedMs": 49.7,
+     "firstToolProcessToNextModelObservedMs": 24.8,
+     "repeatModelRequestToToolProcessObservedMs": 33.2,
+     "repeatToolProcessToNextModelObservedMs": 18.6
     },
     "invariantsAllZero": true
    },
@@ -2516,17 +2931,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 11.0,
-     "interactive": 12.7,
-     "admission": 188.1,
+     "warmFrame": 11.3,
+     "interactive": 13.2,
+     "admission": 32.5,
      "permissionContext": 0.0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 244.8,
-     "firstModelRequestToToolProcessObservedMs": 46.7,
-     "firstToolProcessToNextModelObservedMs": 24.6,
-     "repeatModelRequestToToolProcessObservedMs": 31.2,
-     "repeatToolProcessToNextModelObservedMs": 19.0
+     "sendToModelServerObservedMs": 60.7,
+     "firstModelRequestToToolProcessObservedMs": 48.6,
+     "firstToolProcessToNextModelObservedMs": 24.2,
+     "repeatModelRequestToToolProcessObservedMs": 33.1,
+     "repeatToolProcessToNextModelObservedMs": 18.9
     },
     "invariantsAllZero": true
    },
@@ -2541,18 +2956,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 923.6,
+     "coldFrame": 1041.2,
      "warmFrame": "notApplicable",
-     "interactive": 927.6,
-     "admission": 217.2,
+     "interactive": 1046.2,
+     "admission": 44.7,
      "permissionContext": 0.0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 289.7,
-     "firstModelRequestToToolProcessObservedMs": 50.7,
-     "firstToolProcessToNextModelObservedMs": 33.8,
-     "repeatModelRequestToToolProcessObservedMs": 34.1,
-     "repeatToolProcessToNextModelObservedMs": 27.6
+     "sendToModelServerObservedMs": 80.7,
+     "firstModelRequestToToolProcessObservedMs": 51.1,
+     "firstToolProcessToNextModelObservedMs": 33.9,
+     "repeatModelRequestToToolProcessObservedMs": 35.6,
+     "repeatToolProcessToNextModelObservedMs": 28.0
     },
     "invariantsAllZero": true
    },
@@ -2568,17 +2983,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 10.8,
-     "interactive": 12.6,
-     "admission": 216.6,
+     "warmFrame": 11.3,
+     "interactive": 13.1,
+     "admission": 44.7,
      "permissionContext": 0.0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 289.5,
-     "firstModelRequestToToolProcessObservedMs": 49.8,
-     "firstToolProcessToNextModelObservedMs": 32.9,
-     "repeatModelRequestToToolProcessObservedMs": 33.6,
-     "repeatToolProcessToNextModelObservedMs": 27.7
+     "sendToModelServerObservedMs": 78.6,
+     "firstModelRequestToToolProcessObservedMs": 50.5,
+     "firstToolProcessToNextModelObservedMs": 33.6,
+     "repeatModelRequestToToolProcessObservedMs": 35.5,
+     "repeatToolProcessToNextModelObservedMs": 28.2
     },
     "invariantsAllZero": true
    },
@@ -2593,18 +3008,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 944.2,
+     "coldFrame": 1041.3,
      "warmFrame": "notApplicable",
-     "interactive": 947.8,
-     "admission": 256.9,
+     "interactive": 1046.4,
+     "admission": 103.7,
      "permissionContext": 0.0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 350.0,
-     "firstModelRequestToToolProcessObservedMs": 53.6,
-     "firstToolProcessToNextModelObservedMs": 46.0,
-     "repeatModelRequestToToolProcessObservedMs": 36.5,
-     "repeatToolProcessToNextModelObservedMs": 39.8
+     "sendToModelServerObservedMs": 147.3,
+     "firstModelRequestToToolProcessObservedMs": 54.7,
+     "firstToolProcessToNextModelObservedMs": 47.1,
+     "repeatModelRequestToToolProcessObservedMs": 38.5,
+     "repeatToolProcessToNextModelObservedMs": 41.3
     },
     "invariantsAllZero": true
    },
@@ -2620,17 +3035,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 10.9,
-     "interactive": 12.7,
-     "admission": 260.2,
+     "warmFrame": 11.2,
+     "interactive": 13.2,
+     "admission": 103.8,
      "permissionContext": 0.0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 351.2,
-     "firstModelRequestToToolProcessObservedMs": 53.4,
-     "firstToolProcessToNextModelObservedMs": 45.8,
-     "repeatModelRequestToToolProcessObservedMs": 36.3,
-     "repeatToolProcessToNextModelObservedMs": 40.3
+     "sendToModelServerObservedMs": 144.8,
+     "firstModelRequestToToolProcessObservedMs": 55.4,
+     "firstToolProcessToNextModelObservedMs": 47.2,
+     "repeatModelRequestToToolProcessObservedMs": 38.6,
+     "repeatToolProcessToNextModelObservedMs": 41.0
     },
     "invariantsAllZero": true
    },
@@ -2645,18 +3060,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 901.6,
+     "coldFrame": 1542.9,
      "warmFrame": "notApplicable",
-     "interactive": 905.3,
-     "admission": 286.6,
-     "permissionContext": 0.1
+     "interactive": 1548.1,
+     "admission": 69.2,
+     "permissionContext": 0.0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 387.9,
-     "firstModelRequestToToolProcessObservedMs": 55.9,
-     "firstToolProcessToNextModelObservedMs": 52.1,
-     "repeatModelRequestToToolProcessObservedMs": 39.2,
-     "repeatToolProcessToNextModelObservedMs": 46.3
+     "sendToModelServerObservedMs": 158.3,
+     "firstModelRequestToToolProcessObservedMs": 60.5,
+     "firstToolProcessToNextModelObservedMs": 56.5,
+     "repeatModelRequestToToolProcessObservedMs": 42.7,
+     "repeatToolProcessToNextModelObservedMs": 50.0
     },
     "invariantsAllZero": true
    },
@@ -2672,17 +3087,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 10.9,
-     "interactive": 12.8,
-     "admission": 282.9,
-     "permissionContext": 0.1
+     "warmFrame": 11.2,
+     "interactive": 14.0,
+     "admission": 69.7,
+     "permissionContext": 0.0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 379.0,
-     "firstModelRequestToToolProcessObservedMs": 55.6,
-     "firstToolProcessToNextModelObservedMs": 52.4,
-     "repeatModelRequestToToolProcessObservedMs": 39.6,
-     "repeatToolProcessToNextModelObservedMs": 46.5
+     "sendToModelServerObservedMs": 155.2,
+     "firstModelRequestToToolProcessObservedMs": 60.4,
+     "firstToolProcessToNextModelObservedMs": 55.9,
+     "repeatModelRequestToToolProcessObservedMs": 43.6,
+     "repeatToolProcessToNextModelObservedMs": 49.8
     },
     "invariantsAllZero": true
    }
@@ -2696,32 +3111,33 @@
    "journeyLevel": "⑥",
    "journeyReopen": {
     "desktopHosts": 2,
-    "desktopProcesses": 1,
+    "desktopProcesses": 2,
     "engineProcesses": 2,
-    "how": "the second DesktopHost is assembled in the same test process and the same Machine, over the data root the first one left; the engine of the unpacked candidate is started again as a new process",
-    "acrossDesktopProcesses": "the packaged program is started again on its own data root by --headless-smoke and --engine-smoke only (verify-candidate.ts), which open no window and go through no step of this journey"
+    "how": "each start is a new process of the operating system. The second begins when the first has ended and nothing it started is left; the two share the data root, the file that stands for the key store, and the servers of the test. Font size, account, models, chosen model and folder are there before the second start has an engine; the chat is found in the list of past ones and read from a new process of the candidate's engine",
+    "packagedProgram": "the program of the application itself is started again on its own data root by --headless-smoke and --engine-smoke only (verify-candidate.ts), which open no window and go through no step of this journey"
    },
    "invariants": "13 项在 30 次运行里逐次为 0",
-   "gates": "G1–G11 全部通过",
+   "gates": "G1–G11 与 T24 全部通过",
    "open": [
-    "AC-01：引擎是 2.2.5。2.6.7 的 37 个接管路径还没有移植",
+    "AC-01、AC-12：引擎是 2.2.5。2.6.7 的移植在 `spike/t06-opencode-267-port@45bff53f48`，没有合入，等换代授权",
     "AC-03：生产没有切换到 Rust AI SDK，需要 ADR-037#switch 要求的独立决策与门禁",
-    "用户会直接遇到的能力缺口，见上文与 `openForUsers`",
-    "候选包没有在真实窗口、真实钥匙串和真实账号上走过旅程，也没有关掉应用、作为新进程重开后再走一遍",
+    "用户会直接遇到的能力缺口，见 `openForUsers` 与 `t24-parity-manifest.json`",
+    "候选包没有在真实窗口、VoiceOver、真实钥匙串弹窗和真实账号上走过旅程。旅程的桌面一侧是测试程序里的同一份发布库",
     "没有验证从旧版本升级。版本 0.1.0 低于已发布的 0.3.10，应用标识也不同",
-    "没有 Apple Developer ID 签名、公证和负责人的发布授权",
-    "本批的独立审查做了一轮，14 项意见都已修改。修改本身还没有复审"
+    "没有 Apple Developer ID 签名、公证和负责人的发布授权，发布清单用的是一次性测试密钥",
+    "#2056、#2058、#2060、#2062、#2063 和本批各做了一轮独立审查，审查后的修复没有再审"
    ],
    "openForUsers": [
-    "模型或连接器向用户提问时窗口没有显示，这一轮会一直等到用户停止",
-    "窗口都关掉后，到期任务不会运行。运行中的任务遇到要审批的步骤会等用户，直到 300 秒超时",
-    "没有权限档位（全部批准、询问、只读）",
-    "内置供应商的密钥没有页面",
-    "不能在对话里安装扩展，也不能让模型就视频提问",
-    "图片预览不画出图像，网页与交互内容不能预览",
-    "重启后不记得窗口里选的模型和上次的目录。模型表每次启动都要先启动引擎才能取得",
-    "引擎拿不到身份与行为说明和出厂配置层",
-    "围栏外的包管理器请求一律回答不可用"
+    "退出应用后，到期任务不会运行",
+    "网页预览、MCP 应用界面和钱包网页都不显示，钱包只有地址",
+    "对话里装完扩展后，模型要等 20 秒，只得到「已提交」",
+    "围栏外的包管理器命令一律立即回答不可用，命令留在围栏里执行，页面会写明",
+    "首次发送若赶上引擎还没登记模型，会被拦在输入框里，要再按一次",
+    "没有 `/init`、`/review`，候选包也没有随带技能、Office、视频和电脑操作组件",
+    "需要容器、宿主授权或随包 Node 的连接器不会启动",
+    "没有首页、项目列表、命令面板、斜杠命令和 @ 提及，回答不排版 Markdown，模型只能在模型页更换",
+    "没有命令行工具安装器、反馈报告、日志导出、应用内更新、系统通知和登录时启动",
+    "只能经上游代理上网时，「全部批准（无沙盒）」档位下围栏外的命令连不出去：原生没有把用户或系统的代理交给它们（由代码核对得出，没有实测）"
    ]
   },
   "Windows-x64": {

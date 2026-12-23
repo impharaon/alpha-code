@@ -46,7 +46,7 @@ use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeInvariantReport, ZeroPerRun};
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_engine::{EngineTraffic, ManagedEngineProcess};
+use codepuppy_engine::{ConnectorState, EngineTraffic, ManagedEngineProcess};
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
@@ -227,10 +227,37 @@ fn idle(rt: &mut Runtime<WindowShell>, host: &DesktopHost) {
     });
 }
 
-/// Installs the population the way a user does, with nothing of it in use, and signs in.
+/// Works in the folder of `machine`, which a later start opens by itself, and shows its chat.
+fn in_the_folder(machine: &Machine, rt: &mut Runtime<WindowShell>) {
+    go(rt, Surface::Workspace);
+    if element(rt, "workspace/folder-input").is_some() {
+        fill(rt, "workspace/folder-input", machine.world.directory().as_str());
+        press(rt, "workspace/choose");
+    }
+    let open = |rt: &Runtime<WindowShell>| Some(host_of(rt).chat(id_of(rt))?.directory);
+    until(rt, "the folder", |rt| open(rt) == Some(machine.world.directory()));
+    go(rt, Surface::Conversation);
+}
+
+/// Picks the platform's model, and waits until a prompt can run on it. The list has the model as soon as the
+/// platform's catalog does; until an engine registered it, a prompt stays in the composer.
+fn choose_the_model(rt: &mut Runtime<WindowShell>) {
+    choose(rt, "models/picker-option-platform", FLASH);
+    until_within(rt, ENGINE_PATIENCE, "a model a prompt can run on", |rt| {
+        host_of(rt).models_snapshot().send_block.is_none()
+    });
+}
+
+/// How many programs of installed connectors run now.
+fn connector_programs() -> usize {
+    tree().iter().filter(|process| process.command.contains("server.mjs")).count()
+}
+
+/// Installs the population the way a user does, with nothing of it in use, and signs in. One prompt has the
+/// engine run each connector for the first and only time: from then on it knows what each has to offer.
 fn fill_data_root(order: &Order) {
     let machine = machine(order, &RunningClock::start());
-    let (host, _activator) = machine.start();
+    let (host, activator) = machine.start();
     let mut rt = opened(host.open_window(Surface::Account).headless(VIEWPORT, Env::new(false, 2.0)));
     sign_in(&machine.world, &mut rt, "account/sign-in", SUBJECT);
     let layout = machine.world.root.compose().layout;
@@ -238,7 +265,12 @@ fn fill_data_root(order: &Order) {
         host.install_package(&skill_package(&layout, &format!("plugin-{index}"))).unwrap();
     }
     for index in 0..order.connectors {
-        let package = connector_package(&layout, &format!("connector-{index}"), &started_file(order));
+        let package = connector_package(
+            &layout,
+            runtime_of(&machine.install),
+            &format!("connector-{index}"),
+            &started_file(order),
+        );
         host.install_package(&package).unwrap();
     }
     go(&mut rt, Surface::Models);
@@ -260,6 +292,28 @@ fn fill_data_root(order: &Order) {
             saved(host_of(rt)) == index + 1 && host_of(rt).pending_background_jobs() == 0
         });
     }
+    until_within(&mut rt, ENGINE_PATIENCE, "the platform's models", |rt| {
+        offers(rt, "models/picker-option-platform", FLASH).is_some()
+    });
+    choose_the_model(&mut rt);
+    in_the_folder(&machine, &mut rt);
+    machine.gateway.says_next("noted");
+    Sent::press(&mut rt, MESSAGE);
+    until_within(&mut rt, ENGINE_PATIENCE, "the answer", |rt| shows(rt, "noted"));
+    let connection = activator.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
+    let folder = machine.world.directory();
+    until_within(&mut rt, ENGINE_PATIENCE, "every connector to be known and at rest", |_| {
+        let known = |index| {
+            let listed = connection.connector(&format!("connector-{index}"), Some(&folder)).unwrap();
+            listed.is_some_and(|listed| listed.state == ConnectorState::Connected)
+        };
+        numbered(known) == order.connectors && connector_programs() == 0
+    });
+    idle(&mut rt, &host);
+    let ran = std::fs::read_to_string(started_file(order)).unwrap_or_default();
+    let ran: BTreeSet<_> = ran.lines().collect();
+    assert_eq!(ran.len(), order.connectors, "each ran: {ran:?}");
+    std::fs::remove_file(started_file(order)).ok();
     let report = host.shutdown(END);
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
     // The next process goes on with what is there.
@@ -432,27 +486,27 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let signed_in = account(&host);
     assert_eq!(signed_in.0.as_deref(), Some(SUBJECT), "the start brought the sign-in back");
 
-    // A start remembers neither the chosen model nor the last folder. The picker is what needs the engine
-    // first: only an engine says which models there are, so opening it bears the engine's start.
+    // The picker is what needs the engine first: it shows the catalog the last engine left at once, and has
+    // the next one started to say which models there are now.
     assert_eq!(host.resource_states(ResourceKind::Engine), [], "nothing so far needed an engine");
     go(&mut rt, Surface::Models);
+    let earlier = Earlier::look().unwrap();
     let picker = Instant::now();
     press_only(&mut rt, "models/picker");
     until_within(&mut rt, ENGINE_PATIENCE, "the platform's models", |rt| {
         offers(rt, "models/picker-option-platform", FLASH).is_some()
     });
     let offered = Instant::now();
+    until_within(&mut rt, ENGINE_PATIENCE, "the engine", |_| {
+        activator.process(EnginePurpose::Interactive).is_some_and(|process| process.connection().is_some())
+    });
     let process = activator.process(EnginePurpose::Interactive).unwrap();
     assert!(tree().iter().any(|one| one.pid == process.pid()), "the engine is a child of the application");
     let port = port_of(&process);
-    let mut engine_accepted = Accepted::by(port, picker);
+    let mut engine_accepted = Accepted::by(port, earlier);
     engine_accepted.look().unwrap();
-    choose(&mut rt, "models/picker-option-platform", FLASH);
-    go(&mut rt, Surface::Workspace);
-    fill(&mut rt, "workspace/folder-input", machine.world.directory().as_str());
-    press(&mut rt, "workspace/choose");
-    until(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
-    go(&mut rt, Surface::Conversation);
+    choose_the_model(&mut rt);
+    in_the_folder(&machine, &mut rt);
 
     // The first message of this start. The model answers at once.
     machine.gateway.says_next("answer one");
@@ -676,19 +730,19 @@ fn a_failed_look_at_the_sockets_is_an_error_and_not_zero() {
     let head = "Active Internet connections (including servers)\nProto Recv-Q Send-Q  Local Address  Foreign Address  (state)\n";
     let listed =
         format!("{head}tcp4 0 0 127.0.0.1.50000 127.0.0.1.50001 TIME_WAIT\ntcp4 0 0 127.0.0.1.50000 *.* LISTEN\n");
-    assert_eq!(clients_in(true, &listed, 50000), Ok(BTreeSet::from([50001])));
+    assert_eq!(port_pairs_in(true, &listed), Ok(BTreeSet::from([[50000, 50001]])));
     for (succeeded, listed) in [(false, &listed[..]), (true, ""), (true, "tcp4\n"), (true, &format!("{head}tcp4\n"))] {
-        clients_in(succeeded, listed, 50000).unwrap_err();
+        port_pairs_in(succeeded, listed).unwrap_err();
     }
 }
 
 #[test]
 fn a_connection_that_came_and_went_between_two_looks_is_counted() {
-    let began = Instant::now();
+    let earlier = Earlier::look().unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = server.local_addr().unwrap();
     let connect = || (TcpStream::connect(address).unwrap(), server.accept().unwrap());
-    let mut accepted = Accepted::by(address.port(), began);
+    let mut accepted = Accepted::by(address.port(), earlier);
     assert_eq!(accepted.look(), Ok(0));
     let _stream = connect();
     let request = connect();
@@ -704,7 +758,27 @@ fn a_connection_that_came_and_went_between_two_looks_is_counted() {
     assert_eq!(seen(accepted.look().unwrap()).unexplained(), Ok(1));
     // Fewer than were opened: the looks missed some, so nothing is known.
     seen(1).unexplained().unwrap_err();
-    Accepted::by(address.port(), began.checked_sub(Duration::from_secs(600)).unwrap()).look().unwrap_err();
+    let mut long_ago = Earlier::look().unwrap();
+    long_ago.at = long_ago.at.checked_sub(Duration::from_secs(600)).unwrap();
+    Accepted::by(address.port(), long_ago).look().unwrap_err();
+}
+
+/// The system goes on listing a connection that ended, and gives the port of its client to the next server.
+#[test]
+fn an_old_connection_whose_client_had_the_port_of_the_server_is_not_one_to_it() {
+    let earlier = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(earlier.local_addr().unwrap()).unwrap();
+    let address = client.local_addr().unwrap();
+    // The server ends it first, so its end is the one that stays listed, and the port of the client is free.
+    drop(earlier.accept().unwrap());
+    drop(client);
+
+    let before = Earlier::look().unwrap();
+    let server = TcpListener::bind(address).unwrap();
+    let mut accepted = Accepted::by(address.port(), before);
+    assert_eq!(accepted.look(), Ok(0));
+    let _stream = (TcpStream::connect(address).unwrap(), server.accept().unwrap());
+    assert_eq!(accepted.look(), Ok(1));
 }
 
 #[test]

@@ -39,6 +39,8 @@ import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE } from "./release"
 
 /** What a data root holds after a start (`crates/codepuppy-storage/src/layout.rs`). */
 const LAYERS = ["settings.json", "config.jsonc", "credentials", "state", "cache", "runtimes", "opencode", "engine-scratch-cwd", "logs"]
+/** Where the desktop writes the instructions of its engine (`LayoutKey::Identity`, `LayoutKey::Behavior`). */
+const [INSTRUCTIONS, IDENTITY, BEHAVIOR] = ["state/engine", "codepuppy-identity.md", "codepuppy-behavior.md"]
 
 const run = (command: string, args: string[], cwd = "/") => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 })
 export const problems: string[] = []
@@ -242,6 +244,11 @@ async function main() {
     expect(!existsSync(dataRoot) || (statSync(dataRoot).mode & 0o777) === 0o700, "others can read the data root")
     const taken = ours.filter((path) => readFileSync(join(home, path)).includes("older-client"))
     expect(taken.length === 0, `taken from the older client: ${taken.join(", ")}`)
+    // What the program tells its engine about itself, where the engine reads it (T11). The start above wrote it; nobody else has.
+    const told = (name: string) => (ours.includes(`${root}/${INSTRUCTIONS}/${name}`) ? readFileSync(join(dataRoot, INSTRUCTIONS, name), "utf8") : "")
+    const guidance = readFileSync(join(repository, "codepuppy-desktop/crates/codepuppy-engine/assets/response-guidance.md"), "utf8")
+    const instructions = { identity: told(IDENTITY).includes("You are running inside **Code Puppy**"), behavior: told(BEHAVIOR) === guidance }
+    expect(instructions.identity && instructions.behavior, `the engine of the desktop was not told what it runs in: ${JSON.stringify(instructions)}`)
 
     const turnFolder = at("turn")
     const turnWatch = watch(folder)
@@ -280,7 +287,7 @@ async function main() {
         headless: { starts: starts.length, exit: Math.max(...starts.map((one) => one.code)), said: starts[0]!.out, developerFolders: "refused by the kernel", ...headlessSeen },
         engine: { exit: smoke.code, version: said?.[1], entry: `${APP_BUNDLE}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`, ...smokeSeen },
         session: { ...turn, ...turnSeen },
-        dataRoot: { name: BUNDLE_IDS[channel], layers, homeEntries: entries, filesOutside: strays.length },
+        dataRoot: { name: BUNDLE_IDS[channel], layers, homeEntries: entries, filesOutside: strays.length, instructions: { folder: INSTRUCTIONS, files: [IDENTITY, BEHAVIOR], ...instructions } },
         olderClient: beside,
         ownedChildrenAfterExit: headlessSeen.ownedChildrenAfterExit + smokeSeen.ownedChildrenAfterExit + turnSeen.ownedChildrenAfterExit,
       },

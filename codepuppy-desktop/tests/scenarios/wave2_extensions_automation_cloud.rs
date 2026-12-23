@@ -106,7 +106,7 @@ fn assert_typed_snapshot(composition: &Composition) {
     let unavailable = HashSet::new();
     let typed = db
         .runtime_snapshot(&RuntimeSnapshotInputs {
-            plugin_data: &composition.engine_storage.interactive.data_home,
+            plugin_data: &composition.engine_storage.data_home,
             // No package here ships per-platform trees, so the host platform changes nothing.
             platform: None,
             trust_prompt_version: 1,

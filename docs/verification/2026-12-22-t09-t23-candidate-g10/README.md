@@ -5,12 +5,12 @@ kind: verification
 status: active
 summary: "构建并脱离源码树运行自包含 macOS arm64 原生候选包，验证纯净渠道数据根、在线账本备份、新旧并跑隔离、签名发布清单与 SBOM 及 G10 双平台诚实校验。"
 owners: [owner]
-last_reviewed: 2026-12-22
+last_reviewed: 2026-12-23
 ---
 
 # T09 / T23 原生候选包与 G10
 
-日期 2026-12-22。候选包由已提交的干净工作树构建，提交号见记录里的 `candidate.sourceCommit`。规格 `alpha-work@624bdac`，基线 `alpha-code@8c02e4feea`。依据 ADR-059#runtime、ADR-060#boundaries、ADR-061#rust、ADR-062#governance、ADR-063#entry。机器可读记录见 [g10-evidence.json](g10-evidence.json)，发布文件样本见 [release/](release/)。
+日期 2026-12-23。候选包由已提交的干净工作树构建，提交 `a0cf8108e1`（记录里的 `candidate.sourceCommit`，`modified` 为空），整包摘要 `b00780870487989a…`。规格 `alpha-work@ff38dc1`，基线 `alpha-code@939bd1ecc0`。2026-12-22 版对应的 `6692a3b5fa` 候选包已被取代。依据 ADR-059#runtime、ADR-060#boundaries、ADR-061#rust、ADR-062#governance、ADR-063#entry。机器可读记录见 [g10-evidence.json](g10-evidence.json)，发布文件样本见 [release/](release/)。
 
 ## 各平台结论
 
@@ -23,9 +23,9 @@ macOS 的结果不能代替 Windows。G10 会拒绝没有本平台主机事实�
 
 | AC | 结论 | 依据 |
 | --- | --- | --- |
-| AC-02 | macOS 部分通过 | 随包引擎由桌面程序自己找到并启动，全程只有桌面程序和随包 Node 两种进程。账户、对话和重开的旅程见 [T22](../2026-12-22-c6-t24-t25-t26-readiness/README.md)，那里的桌面一侧是测试程序里的发布构建，不是包里的程序。没有在屏幕上开窗 |
+| AC-02 | macOS 部分通过 | 随包引擎由桌面程序自己找到并启动，全程只有桌面程序和随包 Node 两种进程。账户、扩展安装和对话的旅程，以及第二个桌面进程的重开，见 [T22](../2026-12-22-c6-t24-t25-t26-readiness/README.md)，那里的桌面一侧是测试程序里的发布构建，不是包里的程序。没有在屏幕上开窗 |
 | AC-13 | 只覆盖凭据隔离 | 旧端的登录和密钥不进入原生数据根。换号与续期由 [G8 旅程](../2026-12-22-c5-product-entrypoints/README.md)证明 |
-| AC-16 | macOS 部分通过 | 已核：渠道数据根相互隔离，模拟的旧端文件逐字节未变，旧端账本一直可写，两端同时到期的任务各归各，原生任务只运行 1 次。未核：没有与真实运行中的 Electron 0.3.x 客户端并行运行 |
+| AC-16 | macOS 通过 | 渠道数据根相互隔离，模拟的旧端文件逐字节未变，旧端账本一直可写，两端同时到期的任务各归各，原生任务只运行 1 次。与真实 Electron 0.3.10 并行的核对见 [T09](../2026-12-23-t09-clean-root-coexistence/README.md)，那里的原生端是调试构建，不是本候选包 |
 | AC-21 | 部分通过 | 干净安装、重启、在线备份与损坏拒绝、签名校验通过。旧版本升级、正式签名和 Windows 归 T25 |
 
 ## 命令
@@ -42,12 +42,12 @@ bun scripts/native-package/verify-candidate.ts --bundle <该目录>/CodePuppyNat
 
 ## 候选包
 
-`CodePuppyNative.app` 共 55 个文件、211 MB，其中 Node 占 113 MB。
+`CodePuppyNative.app` 共 55 个文件、214 MB，其中 Node 占 113 MB。
 
 | 位置 | 内容 |
 | --- | --- |
 | `Contents/Info.plist` | 渠道标识 `com.tide.codepuppy.native.dev`，与该渠道数据根同名；注册 `codepuppy://` |
-| `Contents/MacOS/codepuppy-desktop` | release 构建，45 MB |
+| `Contents/MacOS/codepuppy-desktop` | release 构建，48 MB |
 | `Contents/Resources/runtimes/engine/` | 独立 Node 22.22.3、`engine.mjs`（官方构建链产物加 4 行 CJS 头）、`sidecar.js`、文件执行器、`assets/`、`codepuppy-ext/`、围栏插件、`office-mcp/tools.json`、逐文件摘要 `runtime-manifest.json` |
 | `Contents/Resources/sbom.cdx.json` | CycloneDX 1.6，175 项：125 个 crate、48 个引擎文件、引擎与 Node |
 
@@ -66,6 +66,7 @@ bun scripts/native-package/verify-candidate.ts --bundle <该目录>/CodePuppyNat
 | `--engine-smoke` | 桌面程序启动随包引擎 2.2.5，得到版本后结束它，退出码 0 |
 | 一轮会话 | 无口令 401，有口令 200；`codepuppy.ext` 为 `active`；对本机零费用 SSE 模型只发 1 次请求，且只经策略代理；收到回答后退出码 0 |
 | 打开的文件与变量 | `ps` 与 `lsof` 采样：开发者目录 0 个，Electron 0 个，没有 `ELECTRON_RUN_AS_NODE` |
+| 引擎的身份与行为说明 | 桌面程序启动引擎前写出 `state/engine/codepuppy-identity.md` 和 `codepuppy-behavior.md`。前者写明运行在 Code Puppy 里，后者与源码逐字节一致。只证明文件已写出，没有核对模型请求里带着它们 |
 | 退出后残留的子进程 | 0 |
 | 留下的文件 | 只在 `com.tide.codepuppy.native.dev` 里，另有一个空的 `~/code-puppy` 项目目录 |
 
@@ -106,7 +107,7 @@ bun scripts/native-package/verify-candidate.ts --bundle <该目录>/CodePuppyNat
 3. 引擎的文件访问是采样观察。引擎要给子进程套沙箱，而 macOS 的沙箱不能嵌套，所以不能像桌面程序那样由内核禁止。
 4. 一轮会话由校验脚本按宿主的管道协议驱动，不经过桌面窗口。
 5. SBOM 不列出已打包进 `engine.mjs` 等文件的 JavaScript 依赖，只有这些文件本身的摘要。
-6. Office、视频与 `cua-driver` 连接器没有随包，`office-mcp/tools.json` 为空表。CLI 安装器与崩溃诊断不在本批。
+6. Office、视频与 `cua-driver` 连接器没有随包，`office-mcp/tools.json` 为空表，也没有随带技能和出厂命令层。CLI 安装器与崩溃诊断不在本批。
 
 ## 留给后续
 

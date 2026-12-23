@@ -1336,7 +1336,6 @@ mod launch_inputs {
     };
     use codepuppy_platform::SystemClock;
     use codepuppy_session::timeline::HistorySnapshot;
-    use codepuppy_storage::engine_config_path;
     use serde_json::{Value, json};
 
     use crate::production::{CountingEngine, Outside, open_drawn, poll_until, sign_in, sign_out};
@@ -1370,7 +1369,7 @@ mod launch_inputs {
     type Below = fn(&ResolvedDataLayout) -> String;
     const IDENTITY: Below = |layout| below(layout, layout.path(LayoutKey::Identity));
     const BEHAVIOR: Below = |layout| below(layout, layout.path(LayoutKey::Behavior));
-    const CONFIG: Below = |layout| below(layout, &engine_config_path(layout, EnginePurpose::Interactive));
+    const CONFIG: Below = |layout| below(layout, layout.path(LayoutKey::EngineConfig));
 
     fn below(layout: &ResolvedDataLayout, path: &Path) -> String {
         path.strip_prefix(layout.root()).unwrap().to_str().unwrap().to_owned()
@@ -2337,20 +2336,15 @@ mod launch_inputs {
         }
 
         #[test]
-        fn no_automation_and_no_engine_without_its_host_leaves_the_fence() {
-            for (name, automation) in [("s3a1-automation", true), ("s3a1-hostless", false)] {
-                let (bench, outside) = (Bench::new(name), Outside::new(CountingEngine::managed()));
-                let extension = Extension::of(&bench);
-                let host = automation.then(|| bench.host(&outside));
-                let epoch = host.as_ref().map_or(EPOCH, |host| host.account_snapshot().unwrap().epoch);
-                let purpose = if automation { EnginePurpose::Automation } else { EnginePurpose::Interactive };
-                let engine = bench.activator.activate_engine(&EngineStart { purpose, ..bench.start(epoch) }).unwrap();
-                let declared = prompt("ses_open", Some(UNSANDBOXED_AGENT));
-                assert_eq!(engine.prompts.submit(&declared), PromptAdmission::Admitted);
-                let refused = extension.unfence(engine.generation.get(), "ses_open", "/work/repo", "shell");
-                assert_eq!(refused, no(if automation { "automation" } else { "unknown-session" }));
-                bench.stop(&engine);
-            }
+        fn no_engine_without_its_host_leaves_the_fence() {
+            let bench = Bench::new("s3a1-hostless");
+            let extension = Extension::of(&bench);
+            let engine = bench.activator.activate_engine(&bench.start(EPOCH)).unwrap();
+            let declared = prompt("ses_open", Some(UNSANDBOXED_AGENT));
+            assert_eq!(engine.prompts.submit(&declared), PromptAdmission::Admitted);
+            let refused = extension.unfence(engine.generation.get(), "ses_open", "/work/repo", "shell");
+            assert_eq!(refused, no("unknown-session"));
+            bench.stop(&engine);
         }
 
         /// The connectors of a test, whose credentials it changes; `None` while they cannot be told.

@@ -54,8 +54,7 @@ pub use permission_rules::{PermissionRule, PermissionRules, PermissionRulesError
 pub use ports::LiveEngineRegistrationSource;
 pub use projection::{
     ConfigDiagnostic, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause, LastGoodState,
-    ProjectionOutcome, ProjectionReport, PurposeLocks, UserConfigError, merge_runtime_overlay,
-    project_user_engine_config,
+    ProjectionOutcome, ProjectionReport, UserConfigError, merge_runtime_overlay, project_user_engine_config,
 };
 pub use registration::ReplayRegistrationSource;
 pub use sidecar_wire::{
@@ -66,4 +65,4 @@ pub use sse::{
     ApprovalSource, AskedBy, EngineApproval, EngineElicitation, EngineEventStream, EngineLiveNotification,
     EngineSubscription, OversizedEvent, SseFrame, SseParser, SubscriptionEnd,
 };
-pub use storage::{EngineStorageSet, prepare_engine_directory, resolve_engine_storage};
+pub use storage::{prepare_engine_directory, resolve_engine_storage};

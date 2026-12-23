@@ -52,25 +52,23 @@ impl PressedClear {
     /// Ends the engines and terminals and waits for their end, and for the last answer an engine was
     /// given, until the step gives up. Returns whether none is left. Off the frame only.
     fn quiesce(&self) -> bool {
-        let engines = self.engine.as_ref().is_none_or(|engine| engines_ended(engine, self.until));
+        let engines = self.engine.as_ref().is_none_or(|engine| engine_ended(engine, self.until));
         let terminals = self.pty.as_ref().is_none_or(|pty| pty.shutdown(self.until) == 0);
         let answers = self.answers.as_ref().is_none_or(|answers| answers.drained(self.until));
         engines && terminals && answers
     }
 }
 
-/// Stops every engine of this host, whatever holds it, and waits for its end until `until`. The keys
-/// stay, so the next request starts a new one. Off the frame only.
-fn engines_ended(engine: &LazyEngine, until: Instant) -> bool {
+/// Stops the engine of this host, whatever holds it, and waits for its end until `until`. Its key
+/// stays, so the next request starts a new one. Off the frame only.
+fn engine_ended(engine: &LazyEngine, until: Instant) -> bool {
     let registry = engine.registry();
     loop {
         registry.tick();
-        for purpose in [EnginePurpose::Interactive, EnginePurpose::Automation] {
-            if let Ok(key) = engine.key(purpose)
-                && let Some(running) = registry.view(&key)
-            {
-                registry.retire(&key, running.generation);
-            }
+        if let Ok(key) = engine.key(EnginePurpose::Interactive)
+            && let Some(running) = registry.view(&key)
+        {
+            registry.retire(&key, running.generation);
         }
         if registry.is_dormant(ResourceKind::Engine) {
             return true;
@@ -1152,11 +1150,9 @@ mod tests {
         let (window, other) =
             (host.open_window(Surface::Settings).window(), host.open_window(Surface::Settings).window());
         host.workspace_action(other, WorkspaceAction::NewTerminal).unwrap();
-        // Both engines run and the interactive one is in use.
+        // The engine runs and is in use.
         let used = lazy.request_blocking(LeaseOwner::Window { id: other }, EngineDemand::user("test")).unwrap();
-        let scheduled = EngineDemand { purpose: EnginePurpose::Automation, ..EngineDemand::user("test") };
-        lazy.give_back(lazy.request_blocking(LeaseOwner::Window { id: other }, scheduled).unwrap());
-        assert_eq!(engine.started(), 2);
+        assert_eq!(engine.started(), 1);
 
         // The terminals have not ended yet: the press has returned, every window says that a clear runs,
         // and nothing is removed.
@@ -1174,7 +1170,7 @@ mod tests {
         tell.send(()).unwrap();
         host.flush_background();
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { level: ClearLevel::Data, .. }));
-        assert_eq!((engine.stopped(), lazy.registry().is_dormant(ResourceKind::Engine)), (2, true));
+        assert_eq!((engine.stopped(), lazy.registry().is_dormant(ResourceKind::Engine)), (1, true));
         assert!(host.window_leases(other).is_empty(), "no terminal is left in any window");
         assert_eq!(terminals.released.lock().unwrap().len(), 1);
         let waited = terminals.shutdowns.lock().unwrap().clone();
@@ -1185,7 +1181,7 @@ mod tests {
         assert!(!is_off(&host, window, "settings/clear-data"));
         drop(used);
         lazy.give_back(lazy.request_blocking(LeaseOwner::Window { id: window }, EngineDemand::user("test")).unwrap());
-        assert_eq!(engine.started(), 3);
+        assert_eq!(engine.started(), 2);
     }
 
     /// The data root is emptied on a worker while the windows go on: whatever one of them saves beside
@@ -1303,40 +1299,38 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_capability_document_is_mended_in_the_page_and_each_engine_purpose_keeps_its_own_last_good() {
-        let root = Root::new("purposes");
+    fn a_broken_capability_document_is_mended_in_the_page_and_the_engine_keeps_its_last_good() {
+        let root = Root::new("last-good");
         root.0.capability_config.commit_config(b"{ \"model\": ").unwrap();
         let (host, [window, _]) = editing(&root);
-        let last_good = |purpose| match root.0.engine_config.read_last_good(purpose).unwrap() {
+        let last_good = || match root.0.engine_config.read_last_good().unwrap() {
             RawReadOutcome::Bytes(bytes) => Some(String::from_utf8(bytes).unwrap()),
             _ => None,
         };
-        let start = |purpose| {
-            root.0.project_engine_config(purpose);
-            last_good(purpose)
+        let start = || {
+            root.0.project_engine_config();
+            last_good()
         };
 
-        // The first start of either purpose finds a broken document: neither gets one.
-        assert_eq!(EnginePurpose::ALL.map(start), [None, None]);
+        // The first start finds a broken document, so there is no last good one yet.
+        assert_eq!(start(), None);
         assert_eq!(capability_text(&host, window).as_deref(), Some("{ \"model\": "), "shown, so it can be mended");
         assert_eq!(save(&host, window, "{ \"model\": \"a/one\" }"), None);
-        assert!(start(EnginePurpose::Interactive).unwrap().contains("a/one"));
+        assert!(start().unwrap().contains("a/one"));
 
-        // Broken again outside the desktop: automation still has none and does not take the other's.
+        // Broken again outside the desktop: a start keeps the last one it could use.
         root.0.capability_config.commit_config(b"[").unwrap();
-        assert_eq!(start(EnginePurpose::Automation), None);
-        assert!(start(EnginePurpose::Interactive).unwrap().contains("a/one"));
+        assert!(start().unwrap().contains("a/one"));
 
         host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
         host.flush_background();
         assert_eq!(save(&host, window, "{ \"model\": \"b/two\" }"), None);
-        assert!(start(EnginePurpose::Automation).unwrap().contains("b/two"));
-        assert!(last_good(EnginePurpose::Interactive).unwrap().contains("a/one"), "until its own next start");
+        assert!(last_good().unwrap().contains("a/one"), "until the next start");
+        assert!(start().unwrap().contains("b/two"));
 
-        // An edit that is no document never reaches the disk, so neither purpose loses what it has.
+        // An edit that is no document never reaches the disk, so the engine loses nothing.
         assert_eq!(save(&host, window, "{ broken"), Some(SettingsWriteError::InvalidInput));
-        assert!(start(EnginePurpose::Interactive).unwrap().contains("b/two"));
-        assert!(start(EnginePurpose::Automation).unwrap().contains("b/two"));
+        assert!(start().unwrap().contains("b/two"));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use codepuppy_account::{PlatformPurposeScope, ProcessEndpointOverrides, base64url};
 use codepuppy_automation::{RunPhase, RunRecord};
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, PackageId, ServerConnectionKey, ServerEndpoint,
-    ServerOwner, SessionId, WindowId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, PackageId, ServerConnectionKey, ServerEndpoint, ServerOwner,
+    SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
@@ -183,7 +183,7 @@ pub struct PlatformState {
     pub uploaded: Vec<Vec<u8>>,
     /// The finished turns the website keeps, in order.
     pub archived: Vec<Value>,
-    /// Who the browser signs in next.
+    /// Who the browser signs in next. Empty: whoever the code it brings back names.
     pub signing_in: String,
     /// Tokens issued so far; the last token of a subject is the one in force.
     pub issued: usize,
@@ -314,7 +314,9 @@ impl Platform {
                 Reply::Json(200, state.grant(&subject))
             }
             "POST /auth/token" => {
-                let subject = state.signing_in.clone();
+                let named = asked.body["code"].as_str().and_then(|code| code.strip_prefix("code-"));
+                let named = named.filter(|_| state.signing_in.is_empty()).map(str::to_owned);
+                let subject = named.unwrap_or_else(|| state.signing_in.clone());
                 Reply::Json(200, state.grant(&subject))
             }
             "POST /api/auth/desktop-session" => {
@@ -412,32 +414,37 @@ impl HttpExchangePort for ThisComputer {
     }
 }
 
-/// Where every tunnel out of this computer ends instead: a server that sends back what it is told.
+/// Where every tunnel out of this computer ends instead: a server that sends back what it is told, or one
+/// of the caller's.
 pub struct ToUpstream {
-    pub upstream: TcpListener,
+    pub address: SocketAddr,
     pub dialled: Mutex<Vec<String>>,
 }
 
 impl ToUpstream {
     pub fn start() -> Arc<ToUpstream> {
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-        let serving = upstream.try_clone().unwrap();
+        let address = upstream.local_addr().unwrap();
         thread::spawn(move || {
-            for stream in serving.incoming().flatten() {
+            for stream in upstream.incoming().flatten() {
                 thread::spawn(move || {
                     let mut back = stream.try_clone().unwrap();
                     std::io::copy(&mut &stream, &mut back).ok();
                 });
             }
         });
-        Arc::new(ToUpstream { upstream, dialled: Mutex::default() })
+        Self::at(address)
+    }
+
+    pub fn at(address: SocketAddr) -> Arc<ToUpstream> {
+        Arc::new(ToUpstream { address, dialled: Mutex::default() })
     }
 }
 
 impl EgressDialer for ToUpstream {
     fn dial(&self, target: &EgressTarget, _: DialScope, _: Duration) -> Result<TcpStream, DialFailure> {
         self.dialled.lock().unwrap().push(target.authority());
-        TcpStream::connect(self.upstream.local_addr().unwrap()).map_err(|_| DialFailure::Unreachable)
+        TcpStream::connect(self.address).map_err(|_| DialFailure::Unreachable)
     }
 }
 
@@ -809,14 +816,13 @@ impl Engine {
         self.state().chats[session].running
     }
 
-    /// The engine of the windows ends by itself, as a crashed process does. Its sessions are on disk.
+    /// The engine ends by itself, as a crashed process does. Its sessions are on disk.
     pub fn crash(&self) {
         let (instance, generation) = {
             let mut state = self.state();
             state.asking.clear();
             state.chats.values_mut().for_each(|chat| chat.running = false);
-            let of_windows = |(_, start): &(usize, &EngineStart)| start.purpose == EnginePurpose::Interactive;
-            let (at, start) = state.starts.iter().enumerate().rfind(of_windows).unwrap();
+            let (at, start) = state.starts.iter().enumerate().next_back().unwrap();
             (EngineInstanceId(at as u64 + 1), start.generation)
         };
         self.disconnect_engine(instance);
@@ -824,20 +830,20 @@ impl Engine {
         watcher.unwrap().engine_lost(generation);
     }
 
-    pub fn starts_for(&self, purpose: EnginePurpose) -> usize {
-        self.state().starts.iter().filter(|start| start.purpose == purpose).count()
+    pub fn start_count(&self) -> usize {
+        self.state().starts.len()
     }
 }
 
-/// What a running engine says by itself. Automation runs are looked up, never followed.
+/// What a running engine says by itself.
 pub struct Live {
     pub connection: EngineConnectionHandle,
-    pub events: Option<EngineEventStream>,
+    pub events: EngineEventStream,
 }
 
 impl EngineLivePort for Live {
     fn next_notification(&self) -> Option<EngineLiveNotification> {
-        self.events.as_ref()?.recv_timeout(Duration::ZERO)
+        self.events.recv_timeout(Duration::ZERO)
     }
 
     fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
@@ -880,8 +886,8 @@ impl EngineActivatorPort for Engine {
             let mut state = self.state();
             state.models = state.platform.iter().cloned().chain(own).collect();
         }
-        let events = (start.purpose == EnginePurpose::Interactive).then(|| handle.subscribe());
-        if events.is_some() && !handle.subscription().wait_connected(PATIENCE) {
+        let events = handle.subscribe();
+        if !handle.subscription().wait_connected(PATIENCE) {
             return Err(StartFailure::clean("engine-stream-refused"));
         }
         let port = Arc::new(handle.clone());
@@ -947,8 +953,18 @@ impl World {
 
     /// The same on a data root and a folder of the caller's choice.
     pub fn over(root: TempRoot, folder: TempRoot, keys: CountingKeys) -> World {
+        Self::among(root, folder, keys, Platform::start(), ToUpstream::start())
+    }
+
+    /// The same among servers that run already, in this process or another.
+    pub fn among(
+        root: TempRoot,
+        folder: TempRoot,
+        keys: CountingKeys,
+        platform: Platform,
+        upstream: Arc<ToUpstream>,
+    ) -> World {
         std::fs::create_dir_all(&folder.path).unwrap();
-        let platform = Platform::start();
         let network = ThisComputer {
             client: SystemHttpClient::default(),
             platform: platform.url.clone(),
@@ -960,7 +976,7 @@ impl World {
             folder,
             platform,
             network: Arc::new(network),
-            upstream: ToUpstream::start(),
+            upstream,
             browser: Arc::default(),
             keys: Arc::new(keys),
             clock: Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW))),
@@ -1027,7 +1043,7 @@ impl World {
         let composed = self.root.compose();
         let ledger = PackagesDb::open_existing(&composed.layout, Arc::new(PlatformWriteHardening)).unwrap().unwrap();
         let inputs = RuntimeSnapshotInputs {
-            plugin_data: &composed.engine_storage.interactive.data_home,
+            plugin_data: &composed.engine_storage.data_home,
             platform: None,
             trust_prompt_version: 1,
             unavailable_entries: &HashSet::new(),
@@ -1065,7 +1081,7 @@ pub fn until_within(
     let deadline = Instant::now() + patience;
     while !done(rt) {
         let said = host_of(rt).job_error(id_of(rt));
-        assert!(Instant::now() < deadline, "{what} did not happen; the window says {said:?}");
+        assert!(Instant::now() < deadline, "{what} did not happen; the window says {said:?} and shows {:?}", drawn(rt));
         host_of(rt).poll_background();
         rt.invalidate();
         rt.frame(1.0 / 60.0);
@@ -1302,8 +1318,13 @@ pub const SEED: &str = "packages/ui-mac/resources/catalog-v2";
 /// The catalog this build ships, as it is published: the documents with their real signatures and the
 /// packages it has the ZIP of. Its payload.
 pub fn publish_catalog(platform: &Platform) -> Value {
-    let read = |file: &str| std::fs::read(repo().join(SEED).join(file)).unwrap();
-    let bundle: Value = serde_json::from_slice(&read("snapshot.json")).unwrap();
+    let read = |file: &str| std::fs::read(repo().join(SEED).join(file)).ok();
+    publish_catalog_from(platform, &read("snapshot.json").unwrap(), read)
+}
+
+/// The same from the document `snapshot`, with the ZIPs `read` has by their path below [`SEED`].
+pub fn publish_catalog_from(platform: &Platform, snapshot: &[u8], read: impl Fn(&str) -> Option<Vec<u8>>) -> Value {
+    let bundle: Value = serde_json::from_slice(snapshot).unwrap();
     let stable = &bundle["channels"]["stable"];
     let channel: Value = serde_json::from_str(stable["doc"]["body"].as_str().unwrap()).unwrap();
     let payload: Value = serde_json::from_str(stable["payload"]["body"].as_str().unwrap()).unwrap();
@@ -1323,7 +1344,7 @@ pub fn publish_catalog(platform: &Platform) -> Value {
     for package in payload["packages"].as_array().unwrap() {
         let address = below(&package["payloadUrl"]);
         let (folder, digest) = address.trim_start_matches("v2/packages/").split_once('/').unwrap();
-        if let Ok(zip) = std::fs::read(repo().join(format!("{SEED}/packages/{folder}-{digest}"))) {
+        if let Some(zip) = read(&format!("packages/{folder}-{digest}")) {
             state.catalog.insert(address, zip);
         }
     }

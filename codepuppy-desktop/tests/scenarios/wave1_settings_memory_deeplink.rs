@@ -5,8 +5,8 @@
 //! outside the desktop is never overwritten by a window still holding the old text, and memory
 //! candidates are confirmed or dismissed one by one; links that arrive before any window is ready
 //! wait and land in arrival order on the first frame, and a chat link opens its own workspace and
-//! session without touching another draft; the interactive and automation engines each keep their
-//! own projection of the capability config; and a clear wipes only after every writer drained,
+//! session without touching another draft; the engine keeps its projection of the capability config
+//! while the user mends it; and a clear wipes only after every writer drained,
 //! a data clear emptying the data root and nothing outside it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use codepuppy_account::{AuthState, Edition};
-use codepuppy_contracts::entities::{EnginePurpose, SessionId, WindowId};
+use codepuppy_contracts::entities::{SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_desktop::{Composition, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
@@ -254,56 +254,50 @@ fn links_that_arrive_before_any_window_is_ready_wait_and_land_in_order_on_the_fi
 }
 
 #[test]
-fn the_interactive_and_automation_engines_each_keep_their_own_projection_of_the_capability_config() {
+fn the_engine_keeps_its_projection_of_the_capability_config_while_the_user_mends_it() {
     let root = TempRoot::new("w1-capability", BuildChannel::Dev);
     let composition = sealed_composition(&root);
     let editor = composition.capability_service();
     let config_path = composition.layout.path(LayoutKey::Config).to_path_buf();
-    let last_good = |purpose| composition.engine_config.last_good_path(purpose).to_path_buf();
-    let kept = |outcome: &ProjectionOutcome, state| matches!(outcome, ProjectionOutcome::KeptLastGood { last_good, .. } if *last_good == state);
+    let last_good = || fs::read_to_string(composition.engine_config.last_good_path()).unwrap();
 
-    // The editor creates the document; only the interactive engine projects it now.
+    // The editor creates the document, and the engine projects it.
     let empty = editor.read().unwrap();
     assert!(!empty.exists);
     let servers = json!({ "servers": { "docs": { "type": "remote", "url": "https://mcp.example.test" } } });
     let written =
         editor.apply(&empty.revision, &[CapabilityEdit::Set { key: CapabilityKey::Mcp, value: servers }]).unwrap();
     assert!(written.changed);
-    assert_eq!(composition.project_engine_config(EnginePurpose::Interactive).outcome, ProjectionOutcome::Written);
-    let interactive = fs::read(last_good(EnginePurpose::Interactive)).unwrap();
-    assert!(String::from_utf8_lossy(&interactive).contains("mcp.example.test"));
-    assert!(!last_good(EnginePurpose::Automation).exists(), "automation is not projected by an interactive start");
+    assert_eq!(composition.project_engine_config().outcome, ProjectionOutcome::Written);
+    let first = last_good();
+    assert!(first.contains("mcp.example.test"));
 
     // An edit from a revision that is gone is refused with the current document.
     let stale =
         editor.apply(&empty.revision, &[CapabilityEdit::Set { key: CapabilityKey::Permission, value: json!("ask") }]);
     assert!(matches!(stale, Err(CapabilityEditError::RevisionConflict { .. })), "{stale:?}");
 
-    // The user breaks the file by hand: nothing overwrites it, and automation borrows nothing.
+    // The user breaks the file by hand: nothing overwrites it, and the engine keeps what it has.
     write(&config_path, b"{ \"permission\": ");
     let broken = fs::read(&config_path).unwrap();
     assert!(matches!(editor.read(), Err(CapabilityEditError::Malformed { .. })));
-    let automation = composition.project_engine_config(EnginePurpose::Automation);
+    let kept = composition.project_engine_config().outcome;
     assert!(
-        matches!(&automation.outcome, ProjectionOutcome::KeptLastGood { cause: KeepCause::UserError(_), last_good } if *last_good == LastGoodState::Absent),
-        "{:?}",
-        automation.outcome
+        matches!(&kept, ProjectionOutcome::KeptLastGood { cause: KeepCause::UserError(_), last_good } if *last_good == LastGoodState::Present),
+        "{kept:?}"
     );
-    assert!(!last_good(EnginePurpose::Automation).exists());
-    assert!(kept(&composition.project_engine_config(EnginePurpose::Interactive).outcome, LastGoodState::Present));
-    assert_eq!(fs::read(last_good(EnginePurpose::Interactive)).unwrap(), interactive);
+    assert_eq!(last_good(), first);
     assert_eq!(fs::read(&config_path).unwrap(), broken, "a projection never rewrites the user's file");
 
-    // Fixed by hand, with a comment the editor keeps; automation projects its own copy.
+    // Fixed by hand, with a comment the editor keeps; the engine takes it over.
     write(&config_path, b"{\n  // reviewed by hand\n  \"permission\": \"ask\"\n}\n");
     let fixed = editor.read().unwrap();
     let servers = json!({ "servers": { "search": { "type": "remote", "url": "https://search.example.test" } } });
     editor.apply(&fixed.revision, &[CapabilityEdit::Set { key: CapabilityKey::Mcp, value: servers }]).unwrap();
     assert!(String::from_utf8_lossy(&fs::read(&config_path).unwrap()).contains("// reviewed by hand"));
-    assert_eq!(composition.project_engine_config(EnginePurpose::Automation).outcome, ProjectionOutcome::Written);
-    let automation = String::from_utf8(fs::read(last_good(EnginePurpose::Automation)).unwrap()).unwrap();
-    assert!(automation.contains("search.example.test") && !automation.contains("mcp.example.test"));
-    assert_eq!(fs::read(last_good(EnginePurpose::Interactive)).unwrap(), interactive, "interactive is untouched");
+    assert_eq!(composition.project_engine_config().outcome, ProjectionOutcome::Written);
+    let mended = last_good();
+    assert!(mended.contains("search.example.test") && !mended.contains("mcp.example.test"));
 }
 
 #[test]

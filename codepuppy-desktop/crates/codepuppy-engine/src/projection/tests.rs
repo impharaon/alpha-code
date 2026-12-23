@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io;
 
@@ -10,13 +10,13 @@ use serde_json::json;
 
 use super::*;
 
-/// In-memory store recording which purpose files were touched.
+/// In-memory store counting how often the last-good document was touched.
 struct Memory {
     user: Result<RawReadOutcome, StorageFailure>,
     dir: Option<PathBuf>,
-    last_good: RefCell<BTreeMap<EnginePurpose, Vec<u8>>>,
-    reads: RefCell<Vec<EnginePurpose>>,
-    writes: RefCell<Vec<EnginePurpose>>,
+    last_good: RefCell<Option<Vec<u8>>>,
+    reads: Cell<usize>,
+    writes: Cell<usize>,
     write_fails: bool,
 }
 
@@ -30,23 +30,24 @@ impl Memory {
             user,
             dir: None,
             last_good: RefCell::default(),
-            reads: RefCell::default(),
-            writes: RefCell::default(),
+            reads: Cell::default(),
+            writes: Cell::default(),
             write_fails: false,
         }
     }
 
-    fn seeded(self, purpose: EnginePurpose, bytes: &[u8]) -> Self {
-        self.last_good.borrow_mut().insert(purpose, bytes.to_vec());
+    fn seeded(self, bytes: &[u8]) -> Self {
+        self.last_good.replace(Some(bytes.to_vec()));
         self
     }
 
-    fn stored(&self, purpose: EnginePurpose) -> Option<Value> {
-        self.last_good.borrow().get(&purpose).map(|bytes| serde_json::from_slice(bytes).unwrap())
+    fn stored(&self) -> Option<Value> {
+        self.last_good.borrow().as_ref().map(|bytes| serde_json::from_slice(bytes).unwrap())
     }
 
-    fn touched(&self) -> (Vec<EnginePurpose>, Vec<EnginePurpose>) {
-        (self.reads.borrow().clone(), self.writes.borrow().clone())
+    /// How often the last-good document was read and written.
+    fn touched(&self) -> (usize, usize) {
+        (self.reads.get(), self.writes.get())
     }
 }
 
@@ -59,42 +60,33 @@ impl EngineConfigStore for Memory {
         self.dir.as_deref()
     }
 
-    fn read_last_good(&self, purpose: EnginePurpose) -> Result<RawReadOutcome, StorageFailure> {
-        self.reads.borrow_mut().push(purpose);
-        Ok(self
-            .last_good
-            .borrow()
-            .get(&purpose)
-            .map_or(RawReadOutcome::Missing, |bytes| RawReadOutcome::Bytes(bytes.clone())))
+    fn read_last_good(&self) -> Result<RawReadOutcome, StorageFailure> {
+        self.reads.set(self.reads.get() + 1);
+        Ok(self.last_good.borrow().clone().map_or(RawReadOutcome::Missing, RawReadOutcome::Bytes))
     }
 
-    fn write_last_good(&self, purpose: EnginePurpose, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
-        self.writes.borrow_mut().push(purpose);
+    fn write_last_good(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.writes.set(self.writes.get() + 1);
         if self.write_fails {
             return Err(MutationFailure::definite(StorageFailure::StorageFull));
         }
-        self.last_good.borrow_mut().insert(purpose, bytes.to_vec());
+        self.last_good.replace(Some(bytes.to_vec()));
         Ok(())
     }
 
-    fn with_purpose_lock(&self, _: EnginePurpose, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
+    fn with_projection_lock(&self, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
         // Single-threaded store: nothing can interleave.
         critical()
     }
 }
 
-use EnginePurpose::{Automation, Interactive};
-
 #[test]
-fn a_missing_user_config_projects_an_empty_object_for_that_purpose_only() {
+fn a_missing_user_config_projects_an_empty_object() {
     let store = Memory::with(Ok(RawReadOutcome::Missing));
-    let report = project_user_engine_config(&store, Interactive, None);
-    assert_eq!(
-        report,
-        ProjectionReport { purpose: Interactive, outcome: ProjectionOutcome::Written, diagnostics: vec![] }
-    );
-    assert_eq!(store.last_good.borrow().get(&Interactive).map(Vec::as_slice), Some(&b"{}\n"[..]));
-    assert_eq!(store.touched(), (vec![Interactive], vec![Interactive]));
+    let report = project_user_engine_config(&store, None);
+    assert_eq!(report, ProjectionReport { outcome: ProjectionOutcome::Written, diagnostics: vec![] });
+    assert_eq!(store.last_good.borrow().as_deref(), Some(&b"{}\n"[..]));
+    assert_eq!(store.touched(), (1, 1));
 }
 
 #[test]
@@ -111,7 +103,7 @@ fn retired_spellings_are_dropped_with_their_source_lines() {
   },
 }"#;
     let store = Memory::user(text);
-    let report = project_user_engine_config(&store, Interactive, None);
+    let report = project_user_engine_config(&store, None);
     assert_eq!(report.outcome, ProjectionOutcome::Written);
     let lines: Vec<(usize, &str, &str)> = report
         .diagnostics
@@ -121,7 +113,7 @@ fn retired_spellings_are_dropped_with_their_source_lines() {
     assert_eq!(lines, [(4, "agent", "agents"), (5, "command", "commands"), (9, "mcp.github", "mcp.servers.github")]);
     assert_eq!(report.diagnostics[0].to_string(), "第 4 行使用了旧写法 agent，请改为 agents");
     assert_eq!(
-        store.stored(Interactive).unwrap(),
+        store.stored().unwrap(),
         json!({
             "agents": { "review": { "model": "p/m" } },
             "mcp": { "servers": { "docs": { "url": "https://mcp.example.test/sse" } }, "timeout": 30 },
@@ -130,9 +122,9 @@ fn retired_spellings_are_dropped_with_their_source_lines() {
 }
 
 #[test]
-fn an_invalid_first_run_keeps_the_purpose_absent() {
+fn an_invalid_first_run_keeps_the_last_good_absent() {
     let store = Memory::user("{ \"agents\": ");
-    let report = project_user_engine_config(&store, Automation, None);
+    let report = project_user_engine_config(&store, None);
     assert!(matches!(
         report.outcome,
         ProjectionOutcome::KeptLastGood {
@@ -140,14 +132,13 @@ fn an_invalid_first_run_keeps_the_purpose_absent() {
             last_good: LastGoodState::Absent,
         }
     ));
-    assert!(store.last_good.borrow().is_empty());
-    assert_eq!(store.touched(), (vec![Automation], vec![]));
+    assert_eq!((store.stored(), store.touched()), (None, (1, 0)));
 }
 
 #[test]
 fn an_invalid_edit_keeps_the_previous_last_good_byte_exact() {
-    let store = Memory::user("[1, 2]").seeded(Interactive, b"PRIOR");
-    let report = project_user_engine_config(&store, Interactive, None);
+    let store = Memory::user("[1, 2]").seeded(b"PRIOR");
+    let report = project_user_engine_config(&store, None);
     assert_eq!(
         report.outcome,
         ProjectionOutcome::KeptLastGood {
@@ -155,22 +146,13 @@ fn an_invalid_edit_keeps_the_previous_last_good_byte_exact() {
             last_good: LastGoodState::Present,
         }
     );
-    assert_eq!(store.last_good.borrow().get(&Interactive).map(Vec::as_slice), Some(&b"PRIOR"[..]));
-}
-
-#[test]
-fn an_invalid_purpose_never_borrows_the_other_purposes_last_good() {
-    let store = Memory::user("{ nope }").seeded(Interactive, b"{\"interactive\":true}\n");
-    let report = project_user_engine_config(&store, Automation, None);
-    assert!(matches!(report.outcome, ProjectionOutcome::KeptLastGood { last_good: LastGoodState::Absent, .. }));
-    assert_eq!(store.last_good.borrow().get(&Automation), None, "automation stays absent");
-    assert_eq!(store.touched(), (vec![Automation], vec![]), "the interactive file is never read");
+    assert_eq!(store.last_good.borrow().as_deref(), Some(&b"PRIOR"[..]));
 }
 
 #[test]
 fn an_unreadable_user_config_is_not_mistaken_for_a_missing_one() {
-    let store = Memory::with(Err(StorageFailure::PermissionDenied)).seeded(Interactive, b"PRIOR");
-    let kept = project_user_engine_config(&store, Interactive, None);
+    let store = Memory::with(Err(StorageFailure::PermissionDenied)).seeded(b"PRIOR");
+    let kept = project_user_engine_config(&store, None);
     assert_eq!(
         kept.outcome,
         ProjectionOutcome::KeptLastGood {
@@ -178,28 +160,19 @@ fn an_unreadable_user_config_is_not_mistaken_for_a_missing_one() {
             last_good: LastGoodState::Present,
         }
     );
-    assert_eq!(store.last_good.borrow().get(&Interactive).map(Vec::as_slice), Some(&b"PRIOR"[..]));
+    assert_eq!(store.last_good.borrow().as_deref(), Some(&b"PRIOR"[..]));
     let fresh = Memory::with(Err(StorageFailure::Other));
-    let report = project_user_engine_config(&fresh, Automation, None);
+    let report = project_user_engine_config(&fresh, None);
     assert!(matches!(report.outcome, ProjectionOutcome::KeptLastGood { last_good: LastGoodState::Absent, .. }));
-    assert!(fresh.writes.borrow().is_empty(), "an unreadable config never becomes `{{}}`");
+    assert_eq!(fresh.writes.get(), 0, "an unreadable config never becomes `{{}}`");
 }
 
 #[test]
-fn each_purpose_receives_only_its_own_overlay() {
+fn the_projection_carries_the_overlay() {
     let store = Memory::user(r#"{ "share": "on" }"#);
-    let interactive = json!({ "providers": { "platform": { "name": "Interactive" } } });
-    let automation = json!({ "providers": { "batch": { "name": "Automation" } } });
-    project_user_engine_config(&store, Interactive, interactive.as_object());
-    project_user_engine_config(&store, Automation, automation.as_object());
-    assert_eq!(
-        store.stored(Interactive).unwrap(),
-        json!({ "share": "on", "providers": { "platform": { "name": "Interactive" } } })
-    );
-    assert_eq!(
-        store.stored(Automation).unwrap(),
-        json!({ "share": "on", "providers": { "batch": { "name": "Automation" } } })
-    );
+    let overlay = json!({ "providers": { "platform": { "name": "Platform" } } });
+    project_user_engine_config(&store, overlay.as_object());
+    assert_eq!(store.stored().unwrap(), json!({ "share": "on", "providers": { "platform": { "name": "Platform" } } }));
 }
 
 #[test]
@@ -244,7 +217,7 @@ fn the_permission_rules_of_the_user_reach_the_engine_in_the_order_they_were_writ
         "permissions": [{ "action": "mcp:*", "resource": "*", "effect": "ask" }],
     }"#;
     let store = Memory::user(written);
-    project_user_engine_config(&store, EnginePurpose::Interactive, None);
+    project_user_engine_config(&store, None);
     let rule = |action: &str, resource: &str, effect: &str| json!({ "action": action, "resource": resource, "effect": effect });
     let expected = [
         rule("webfetch", "*", "allow"),
@@ -256,28 +229,28 @@ fn the_permission_rules_of_the_user_reach_the_engine_in_the_order_they_were_writ
         rule("edit", "*", "allow"),
         rule("mcp:*", "*", "ask"),
     ];
-    assert_eq!(store.stored(EnginePurpose::Interactive), Some(json!({ "permissions": expected })));
+    assert_eq!(store.stored(), Some(json!({ "permissions": expected })));
 
     // Rules this build cannot read are for the engine to judge, as they are.
     let store = Memory::user(r#"{ "permission": { "shell": "sometimes" } }"#);
-    project_user_engine_config(&store, EnginePurpose::Interactive, None);
+    project_user_engine_config(&store, None);
     let unread = json!({ "permission": { "shell": "sometimes" } });
-    assert_eq!(store.stored(EnginePurpose::Interactive), Some(unread));
+    assert_eq!(store.stored(), Some(unread));
 }
 
 #[test]
 fn an_identical_projection_is_not_rewritten() {
     let store = Memory::user(r#"{ "share": "on" }"#);
-    assert_eq!(project_user_engine_config(&store, Interactive, None).outcome, ProjectionOutcome::Written);
-    assert_eq!(project_user_engine_config(&store, Interactive, None).outcome, ProjectionOutcome::Unchanged);
-    assert_eq!(store.writes.borrow().len(), 1);
+    assert_eq!(project_user_engine_config(&store, None).outcome, ProjectionOutcome::Written);
+    assert_eq!(project_user_engine_config(&store, None).outcome, ProjectionOutcome::Unchanged);
+    assert_eq!(store.writes.get(), 1);
 }
 
 #[test]
 fn a_failed_write_is_reported() {
     let mut store = Memory::user("{}");
     store.write_fails = true;
-    let report = project_user_engine_config(&store, Automation, None);
+    let report = project_user_engine_config(&store, None);
     assert_eq!(report.outcome, ProjectionOutcome::WriteFailed(MutationFailure::definite(StorageFailure::StorageFull)));
 }
 
@@ -289,8 +262,8 @@ fn relative_file_references_resolve_against_the_user_config_directory() {
             "home": "{file:~/k}", "two": "a{file:b}c{file:/d}" } } } }"#,
     );
     store.dir = Some(PathBuf::from("/u/cfg"));
-    project_user_engine_config(&store, Interactive, None);
-    let options = store.stored(Interactive).unwrap()["providers"]["x"]["options"].clone();
+    project_user_engine_config(&store, None);
+    let options = store.stored().unwrap()["providers"]["x"]["options"].clone();
     assert_eq!(
         options,
         json!({
@@ -344,74 +317,60 @@ fn file_paths_come_from_the_storage_layout() {
     let root = Root::new("paths");
     let layout = root.layout();
     let files = EngineConfigFiles::new(&layout, Arc::new(NoHardening)).unwrap();
-    let interactive = files.last_good_path(Interactive);
-    let automation = files.last_good_path(Automation);
-    assert_eq!(interactive, layout.path(LayoutKey::EngineConfig));
-    assert_eq!(automation.parent(), interactive.parent());
-    let stem = interactive.file_stem().unwrap().to_str().unwrap();
-    let extension = interactive.extension().unwrap().to_str().unwrap();
-    assert_eq!(automation.file_name().unwrap().to_str().unwrap(), format!("{stem}-automation.{extension}"));
-    // One path authority: the storage layout names both purposes' files.
-    for purpose in [Interactive, Automation] {
-        assert_eq!(files.last_good_path(purpose), codepuppy_storage::engine_config_path(&layout, purpose));
-    }
+    assert_eq!(files.last_good_path(), layout.path(LayoutKey::EngineConfig));
     assert_eq!(files.user_config_dir(), layout.path(LayoutKey::Config).parent());
     assert!(!root.0.exists(), "locating the files touches nothing");
 }
 
 #[test]
-fn file_store_projects_both_purposes_without_touching_the_user_config() {
+fn file_store_projects_without_touching_the_user_config() {
     let root = Root::new("files");
     let layout = root.layout();
     let files = EngineConfigFiles::new(&layout, Arc::new(NoHardening)).unwrap();
 
-    let missing = project_user_engine_config(&files, Automation, None);
+    let missing = project_user_engine_config(&files, None);
     assert_eq!(missing.outcome, ProjectionOutcome::Written);
     assert!(!layout.path(LayoutKey::Config).exists(), "the user config is never created");
-    assert!(!files.last_good_path(Interactive).exists());
+    assert_eq!(fs::read(files.last_good_path()).unwrap(), b"{}\n");
 
     let source = "{ // keep me\n  \"share\": \"on\",\n}\n";
     fs::create_dir_all(layout.root()).unwrap();
     fs::write(layout.path(LayoutKey::Config), source).unwrap();
-    for purpose in EnginePurpose::ALL {
-        assert_eq!(project_user_engine_config(&files, purpose, None).outcome, ProjectionOutcome::Written);
-        let stored: Value = serde_json::from_slice(&fs::read(files.last_good_path(purpose)).unwrap()).unwrap();
-        assert_eq!(stored, json!({ "share": "on" }));
-    }
+    assert_eq!(project_user_engine_config(&files, None).outcome, ProjectionOutcome::Written);
+    let stored: Value = serde_json::from_slice(&fs::read(files.last_good_path()).unwrap()).unwrap();
+    assert_eq!(stored, json!({ "share": "on" }));
     assert_eq!(fs::read_to_string(layout.path(LayoutKey::Config)).unwrap(), source);
 
     fs::write(layout.path(LayoutKey::Config), "{ broken").unwrap();
-    let good = fs::read(files.last_good_path(Interactive)).unwrap();
+    let good = fs::read(files.last_good_path()).unwrap();
     assert!(matches!(
-        project_user_engine_config(&files, Interactive, None).outcome,
+        project_user_engine_config(&files, None).outcome,
         ProjectionOutcome::KeptLastGood { last_good: LastGoodState::Present, .. }
     ));
-    assert_eq!(fs::read(files.last_good_path(Interactive)).unwrap(), good);
+    assert_eq!(fs::read(files.last_good_path()).unwrap(), good);
 }
 
 #[test]
 fn malformed_commas_and_non_utf8_bytes_never_overwrite_a_valid_last_good() {
     for broken in ["{,}", "[,]", r#"{"a":,}"#, "[1,,2]"] {
-        for purpose in [Interactive, Automation] {
-            let store = Memory::user(broken).seeded(purpose, b"{\"kept\":true}\n");
-            let report = project_user_engine_config(&store, purpose, None);
-            assert!(
-                matches!(
-                    report.outcome,
-                    ProjectionOutcome::KeptLastGood {
-                        cause: KeepCause::UserError(UserConfigError::Jsonc(JsoncError::Syntax { .. })),
-                        last_good: LastGoodState::Present,
-                    }
-                ),
-                "{broken}: {:?}",
-                report.outcome
-            );
-            assert_eq!(store.stored(purpose), Some(json!({ "kept": true })), "{broken}");
-            assert!(store.touched().1.is_empty(), "{broken}: nothing is written");
-        }
+        let store = Memory::user(broken).seeded(b"{\"kept\":true}\n");
+        let report = project_user_engine_config(&store, None);
+        assert!(
+            matches!(
+                report.outcome,
+                ProjectionOutcome::KeptLastGood {
+                    cause: KeepCause::UserError(UserConfigError::Jsonc(JsoncError::Syntax { .. })),
+                    last_good: LastGoodState::Present,
+                }
+            ),
+            "{broken}: {:?}",
+            report.outcome
+        );
+        assert_eq!(store.stored(), Some(json!({ "kept": true })), "{broken}");
+        assert_eq!(store.writes.get(), 0, "{broken}: nothing is written");
     }
-    let store = Memory::with(Ok(RawReadOutcome::Bytes(b"{\"a\": \"\xff\"}".to_vec()))).seeded(Interactive, b"PRIOR");
-    let report = project_user_engine_config(&store, Interactive, None);
+    let store = Memory::with(Ok(RawReadOutcome::Bytes(b"{\"a\": \"\xff\"}".to_vec()))).seeded(b"PRIOR");
+    let report = project_user_engine_config(&store, None);
     assert_eq!(
         report.outcome,
         ProjectionOutcome::KeptLastGood {
@@ -419,7 +378,7 @@ fn malformed_commas_and_non_utf8_bytes_never_overwrite_a_valid_last_good() {
             last_good: LastGoodState::Present,
         }
     );
-    assert_eq!(store.last_good.borrow().get(&Interactive).map(Vec::as_slice), Some(&b"PRIOR"[..]));
+    assert_eq!(store.last_good.borrow().as_deref(), Some(&b"PRIOR"[..]));
 }
 
 /// A file store whose user-config read can be held open, to interleave two projections.
@@ -445,25 +404,21 @@ impl EngineConfigStore for Paused {
         self.files.user_config_dir()
     }
 
-    fn read_last_good(&self, purpose: EnginePurpose) -> Result<RawReadOutcome, StorageFailure> {
-        self.files.read_last_good(purpose)
+    fn read_last_good(&self) -> Result<RawReadOutcome, StorageFailure> {
+        self.files.read_last_good()
     }
 
-    fn write_last_good(&self, purpose: EnginePurpose, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
-        self.files.write_last_good(purpose, bytes)
+    fn write_last_good(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.files.write_last_good(bytes)
     }
 
-    fn with_purpose_lock(
-        &self,
-        purpose: EnginePurpose,
-        critical: &mut dyn FnMut() -> ProjectionReport,
-    ) -> ProjectionReport {
-        self.files.with_purpose_lock(purpose, critical)
+    fn with_projection_lock(&self, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
+        self.files.with_projection_lock(critical)
     }
 }
 
 #[test]
-fn a_stale_projection_of_a_purpose_cannot_overwrite_a_newer_one() {
+fn a_stale_projection_cannot_overwrite_a_newer_one() {
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -482,23 +437,21 @@ fn a_stale_projection_of_a_purpose_cannot_overwrite_a_newer_one() {
 
     // A reads the old config and stalls inside its read-to-commit section.
     let first = Arc::clone(&store);
-    let a = std::thread::spawn(move || project_user_engine_config(first.as_ref(), Interactive, None));
+    let a = std::thread::spawn(move || project_user_engine_config(first.as_ref(), None));
     read_done.recv().unwrap();
-    // The user saves a newer config; B projects the same purpose meanwhile.
+    // The user saves a newer config; B projects it meanwhile.
     fs::write(&store.user_path, br#"{ "model": "new/two" }"#).unwrap();
     let second = Arc::clone(&store);
     let (b_done_tx, b_done) = mpsc::channel();
     let b = std::thread::spawn(move || {
-        let report = project_user_engine_config(second.as_ref(), Interactive, None);
+        let report = project_user_engine_config(second.as_ref(), None);
         b_done_tx.send(()).unwrap();
         report
     });
     assert!(b_done.recv_timeout(Duration::from_millis(200)).is_err(), "B must wait for A's read-to-commit section");
-    // The other purpose is not held up by A.
-    assert_eq!(project_user_engine_config(store.as_ref(), Automation, None).outcome, ProjectionOutcome::Written);
     release.send(()).unwrap();
     assert_eq!(a.join().unwrap().outcome, ProjectionOutcome::Written);
     assert_eq!(b.join().unwrap().outcome, ProjectionOutcome::Written);
-    let last_good: Value = serde_json::from_slice(&fs::read(store.files.last_good_path(Interactive)).unwrap()).unwrap();
+    let last_good: Value = serde_json::from_slice(&fs::read(store.files.last_good_path()).unwrap()).unwrap();
     assert_eq!(last_good, json!({ "model": "new/two" }), "the newer projection wins");
 }

@@ -151,7 +151,7 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     assert_eq!(host.account_snapshot().unwrap().epoch, epoch_a, "a renewal is not another account");
 
     // Account a has its wallet, a tunnel of its engine and a dispatch under way.
-    let generation = egress.proxy(EnginePurpose::Interactive).current_fence().engine_generation;
+    let generation = egress.proxy().current_fence().engine_generation;
     let (purpose, cancel) = (EnginePurpose::Interactive, CancelFlag::default());
     let start = EngineStart { purpose, account_epoch: epoch_a, generation, cancel };
     let out = egress.way_out(&start).unwrap().unwrap();
@@ -419,7 +419,7 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     });
     press(&mut rt, "conversation/send");
     until(&mut rt, "the new turn", |_| world.engine.prompts_of("重新开始") == 1);
-    assert_eq!(world.engine.starts_for(EnginePurpose::Interactive), 2);
+    assert_eq!(world.engine.start_count(), 2);
     assert!(!carries(&mut tunnel), "the connection of the engine that is gone is closed");
     let first = connect(&world.engine.state().ways[0], "docs.example.test:443");
     assert_eq!(proxy_status(&mut { first }), "HTTP/1.1 407");
@@ -911,7 +911,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
         host.flush_background();
     }
     assert_eq!((sent(), runs_of(&host).len()), (1, 1), "one slot, one run");
-    assert_eq!(EnginePurpose::ALL.map(|purpose| world.engine.starts_for(purpose)), [1, 0], "one primary engine");
+    assert_eq!(world.engine.start_count(), 1, "one primary engine");
     world.engine.say(&session, "今天有三件事");
     world.engine.end_turn(&session);
     keep_going(&world, &host, "the end of the run", |host| has_ended(host, 0));
@@ -1044,10 +1044,10 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     // The capability document, typed on the page. The one engine takes a copy when it starts, for the
     // conversations and the automation runs alike.
     let kept = || {
-        let path = composition.engine_config.last_good_path(EnginePurpose::Interactive);
+        let path = composition.engine_config.last_good_path();
         std::fs::read_to_string(path).unwrap_or_default()
     };
-    let project = || composition.project_engine_config(EnginePurpose::Interactive).outcome;
+    let project = || composition.project_engine_config().outcome;
     let server = |name: &str| {
         let servers = json!({ name: { "type": "remote", "url": format!("https://{name}.example.test") } });
         json!({ "mcp": { "servers": servers } }).to_string()

@@ -3,7 +3,7 @@
 use codepuppy_contracts::entities::{CanonicalDirectory, CanonicalToolId, ToolOrigin};
 use codepuppy_contracts::primitives::Sha256Digest;
 
-use crate::directory_fence::DirectoryTargetIdentity;
+use crate::directory_fence::{DirectoryTargetIdentity, DirectoryTargets};
 use crate::fingerprint::{ApprovalAction, ApprovalFacts};
 
 pub(crate) const WORKSPACE: &str = "/work/repo";
@@ -60,12 +60,19 @@ pub(crate) fn target(requested: &str, canonical: &str, device_id: u64, inode_id:
 
 /// A file write whose directory target is `target`.
 pub(crate) fn write_facts(target: DirectoryTargetIdentity) -> ApprovalFacts {
-    let resource = format!("{}/new.txt", target.canonical_dir.as_str());
+    writes_facts(vec![target])
+}
+
+/// A write of one file in each of `targets`.
+pub(crate) fn writes_facts(targets: Vec<DirectoryTargetIdentity>) -> ApprovalFacts {
     ApprovalFacts {
         canonical_tool_id: tool("builtin::write"),
         action: ApprovalAction::Write,
-        normalized_resources: vec![resource],
-        target_identity: Some(target),
+        normalized_resources: targets
+            .iter()
+            .map(|target| format!("{}/new.txt", target.canonical_dir.as_str()))
+            .collect(),
+        target_identity: DirectoryTargets::new(targets),
         ..facts(ApprovalAction::Write, &[])
     }
 }

@@ -8,7 +8,6 @@
 use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, ToolOrigin};
 use codepuppy_contracts::session::{ElicitationPrompt, ElicitationResolution};
 use codepuppy_engine::{AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError};
-use codepuppy_permissions::directory_fence::DirectoryTargetIdentity;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
@@ -17,7 +16,7 @@ use codepuppy_session::{ListedChat, ToolDisplaySnapshotV1};
 use codepuppy_workspace::FolderChange;
 
 use super::*;
-use crate::composition::local::{identify_directory, protected_for_user};
+use crate::composition::local::{identify_directories, protected_for_user};
 
 /// Reports applied by one poll. The rest waits for the next one, so a burst never holds up a frame.
 const REPORTS_PER_POLL: usize = 512;
@@ -529,9 +528,11 @@ impl HostCore {
         let account = self.account.host.as_ref().and_then(|account| account.service.snapshot().account.clone());
         let policy = self.approvals.policy.clone();
         let protected = Arc::clone(&self.approvals.protected);
-        let writes_in = folder_to_write(asked);
+        let writes_in = folders_to_write(asked);
         Some(Box::new(move |desk| {
-            let target_identity = writes_in.and_then(|folder| identified(&folder, protected()));
+            // As they really are now, for the card to be decided about. It reads the disk.
+            let target_identity =
+                writes_in.and_then(|folders| identify_directories(&folders, &protected_for_user(protected())));
             let facts = ApprovalFacts { target_identity, ..facts };
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
@@ -593,27 +594,27 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
     Some((facts, format!("{title}: {}", asked.resources.join("\n"))))
 }
 
-/// The one folder `asked` wants to write in (`directoryAccess` of
-/// `packages/ui-mac/src/shared/directory-write-approval.ts`), when an approval opens that folder as a whole.
-/// `None` for a request to read, one for several folders, and one for a new path, whose `directory` is
-/// only what the path will be made in: opening that would open more than was asked for.
-fn folder_to_write(asked: &EngineApproval) -> Option<String> {
+/// The folders `asked` wants to write in (`directoryAccess` of
+/// `packages/ui-mac/src/shared/directory-write-approval.ts`), when an approval opens each of them as a
+/// whole: the folders its targets name are exactly those it asks to use. `None` for a request to read, one
+/// that names more or less than it asks for, and one for a new path, whose `directory` is only what the path
+/// will be made in: opening that would open more than was asked for.
+fn folders_to_write(asked: &EngineApproval) -> Option<Vec<String>> {
     let access = asked.metadata.get("directoryAccess")?;
     if asked.action != EXTERNAL_DIRECTORY_ACTION || access.get("access")?.as_str()? != "write" {
         return None;
     }
-    let mut folders = access.get("targets")?.as_array()?.iter().map(|target| target.get("directory")?.as_str());
-    let folder = folders.next()??;
-    let whole = format!("{}/*", folder.trim_end_matches(['/', '\\']));
-    let opens_it = !asked.resources.is_empty() && asked.resources.iter().all(|resource| *resource == whole);
-    (opens_it && folders.all(|other| other == Some(folder))).then(|| folder.to_owned())
-}
-
-/// `folder` as it really is now, for the card to be decided about. It reads the disk.
-fn identified(folder: &str, protected: ProtectedRoots) -> Option<DirectoryTargetIdentity> {
-    let target = identify_directory(folder)?;
-    let is_protected_subpath = protected_for_user(protected).protects(&target);
-    Some(DirectoryTargetIdentity { is_protected_subpath, ..target })
+    let named = access.get("targets")?.as_array()?.iter().map(|target| target.get("directory")?.as_str());
+    let mut folders: Vec<String> = Vec::new();
+    for folder in named.collect::<Option<Vec<&str>>>()? {
+        if !folders.iter().any(|known| known == folder) {
+            folders.push(folder.to_owned());
+        }
+    }
+    let whole = |folder: &String| format!("{}/*", folder.trim_end_matches(['/', '\\']));
+    let named: BTreeSet<String> = folders.iter().map(whole).collect();
+    let used: BTreeSet<String> = asked.resources.iter().cloned().collect();
+    (!folders.is_empty() && named == used).then_some(folders)
 }
 
 /// Whether `asked` puts software on this computer, whether or not the engine could name it.
@@ -763,8 +764,8 @@ mod tests {
         prompts: Mutex<Vec<PromptSubmissionSnapshot>>,
         /// How often it was started.
         starts: Mutex<usize>,
-        /// The folders opened in its fence.
-        opened: Mutex<Vec<String>>,
+        /// The folders opened in its fence by each revision.
+        opened: Mutex<Vec<Vec<String>>>,
         /// The chats it keeps, whatever folder it is asked for; `None` while it refuses to say.
         chats: Mutex<Option<Vec<ListedChat>>>,
         /// The questions it says wait, whatever folder it is asked for, and the answers it got.
@@ -905,8 +906,9 @@ mod tests {
             Some(std::iter::successors(Some(session.clone()), |session| works_for.get(session).cloned()).collect())
         }
 
-        fn open_directory(&self, directory: &CanonicalDirectory, _: Duration) -> DirectoryOpened {
-            self.0.opened.lock().unwrap().push(directory.as_str().to_owned());
+        fn open_directories(&self, directories: &[CanonicalDirectory], _: Duration) -> DirectoryOpened {
+            let opened = directories.iter().map(|directory| directory.as_str().to_owned()).collect();
+            self.0.opened.lock().unwrap().push(opened);
             DirectoryOpened::Opened
         }
     }
@@ -1203,7 +1205,9 @@ mod tests {
         *engine.chats.lock().unwrap() = Some(chats);
         press(&host, window, feature_conversation::CHATS_BUTTON);
         settle(&host);
-        assert_eq!(listed(&host, window).unwrap(), ["昨天的纪要", "旧预算", "未命名对话"]);
+        let unnamed =
+            codepuppy_ui::I18nCatalog::new(Locale::ZhCn).text(codepuppy_ui::Message::ConversationUntitled).to_owned();
+        assert_eq!(listed(&host, window).unwrap(), ["昨天的纪要", "旧预算", unnamed.as_str()]);
         press(&host, window, feature_conversation::CHATS_BUTTON);
         assert_eq!(*engine.starts.lock().unwrap(), 1);
 
@@ -1927,6 +1931,7 @@ mod tests {
         let (file, whole) = (format!("{folder}/notes.md"), format!("{folder}/*"));
         ask_to_write(&host, &engine, "per_1", "write", (&[&whole], &[(&file, &folder)]));
         let shown = host.pending_approvals()[0].facts.target_identity.clone().expect("the card is about a folder");
+        let [shown] = shown.as_slice() else { panic!("one folder: {shown:?}") };
         assert_eq!((shown.requested_path.as_str(), shown.canonical_dir.as_str()), (&*folder, &*folder));
         let real = codepuppy_platform::directory_identity(std::path::Path::new(&folder)).unwrap();
         assert_eq!((shown.device_id, shown.inode_id), (real.device, real.inode));
@@ -1937,7 +1942,7 @@ mod tests {
         assert_eq!(host.job_error(window), None);
         assert_eq!(
             *engine.opened.lock().unwrap(),
-            std::slice::from_ref(&folder),
+            [std::slice::from_ref(&folder)],
             "the fence of the engine that runs was revised"
         );
         assert_eq!(answered_and_waiting(&host, &engine), (vec![(String::from("per_1"), true)], Vec::new()));
@@ -1958,7 +1963,7 @@ mod tests {
             let (file, whole) = (format!("{folder}/a"), format!("{folder}/*"));
             ask_to_write(&host, &engine, request, "write", (&[&whole], &[(&file, folder)]));
             let shown = host.pending_approvals()[0].facts.target_identity.clone().unwrap();
-            assert_eq!(shown.is_protected_subpath, *folder == internals);
+            assert!(shown.iter().all(|shown| shown.is_protected_subpath == (*folder == internals)));
             if *folder == moved {
                 // One made beside it first is certainly another folder.
                 shell(r#"mkdir "$1-new" && rm -r "$1" && mv "$1-new" "$1""#, folder);
@@ -1973,18 +1978,70 @@ mod tests {
         }
     }
 
+    /// One card stands for every folder a command was refused in (`approveRefusedWrites`), and one answer
+    /// opens them all: together, each as itself, and none while any of them is not what the card showed.
+    #[test]
+    fn the_folders_of_one_request_are_opened_together_or_not_at_all() {
+        let (host, engine, window) = chat("folders-write");
+        let ask = |request: &str, folders: [&str; 2]| {
+            let [first, second] = folders.map(|folder| (format!("{folder}/a.txt"), format!("{folder}/*")));
+            let targets = [(first.0.as_str(), folders[0]), (second.0.as_str(), folders[1])];
+            ask_to_write(&host, &engine, request, "write", (&[&first.1, &second.1], &targets));
+        };
+        let sound = folder_beside(&host, "sound");
+        let other = folder_beside(&host, "sound-too");
+        for (request, choice) in [("per_1", Command::ApprovalAllowOnce), ("per_2", Command::ApprovalAllowAlways)] {
+            ask(request, [&sound, &other]);
+            host.run_command(window, choice).unwrap();
+            settle(&host);
+            assert_eq!(host.job_error(window), None);
+            let opened = std::mem::take(&mut *engine.opened.lock().unwrap());
+            assert_eq!(opened, [[sound.clone(), other.clone()]], "{request}: one revision");
+            let answered = std::mem::take(&mut *engine.answers.lock().unwrap());
+            assert_eq!(answered, [(request.to_owned(), true)]);
+        }
+        let policy = host.core.borrow().approvals.policy.clone();
+        for document in [PolicyDocument::WriteLocations, PolicyDocument::CapabilityRules] {
+            let Ok(RawReadOutcome::Bytes(bytes)) = policy.read(document) else { panic!("{document:?} was not kept") };
+            let kept = String::from_utf8(bytes).unwrap();
+            for folder in [&sound, &other] {
+                let named = [format!("{folder}\""), format!("{folder}/*\"")];
+                assert!(named.iter().any(|named| kept.contains(named)), "{document:?}: {kept}");
+            }
+        }
+
+        let (moved, kept) = (folder_beside(&host, "swapped"), folder_beside(&host, "holds"));
+        let internals = format!("{kept}/.git");
+        shell(r#"mkdir -p "$1""#, &internals);
+        for (request, folder) in [("per_3", &moved), ("per_4", &internals)] {
+            ask(request, [&sound, folder]);
+            if *folder == moved {
+                shell(r#"mkdir "$1-new" && rm -r "$1" && mv "$1-new" "$1""#, folder);
+            }
+            host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+            settle(&host);
+            assert!(engine.opened.lock().unwrap().is_empty(), "{folder}");
+            assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request.to_owned()]), "{folder}");
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+            engine.answers.lock().unwrap().clear();
+        }
+    }
+
     /// Opening the folder such a request names would open more, or less, than it asks for.
     #[test]
-    fn a_request_that_is_not_about_writing_in_one_folder_names_none() {
+    fn a_request_that_names_more_or_less_than_the_folders_it_writes_in_is_about_none() {
         let (host, engine, window) = chat("folder-other");
         let (one, two) = (folder_beside(&host, "one"), folder_beside(&host, "two"));
         let [of_one, of_two] = [&one, &two].map(|folder| format!("{folder}/*"));
         let [in_one, in_two] = [&one, &two].map(|folder| format!("{folder}/a.txt"));
         let (made, of_made) = (format!("{one}/made"), format!("{one}/made/*"));
         type Ask<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
-        let asks: [Ask<'_>; 5] = [
+        let asks: [Ask<'_>; 7] = [
             ("read", &[&of_one], &[(&in_one, &one)]),
-            ("write", &[&of_one, &of_two], &[(&in_one, &one), (&in_two, &two)]),
+            ("write", &[&of_one, &of_two], &[(&in_one, &one)]),
+            ("write", &[&of_one], &[(&in_one, &one), (&in_two, &two)]),
+            ("write", &[&of_one, &of_made], &[(&in_one, &one), (&made, &one)]),
             // A folder that is not there yet goes with the one it will be made in.
             ("write", &[&of_made], &[(&made, &one)]),
             ("write", &[&of_one], &[]),

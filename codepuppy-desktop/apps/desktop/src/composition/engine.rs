@@ -146,10 +146,15 @@ pub trait EngineLivePort: Send + Sync {
     fn publish_unattended(&self, _sessions: Vec<UnattendedSession>, _limit: Duration) -> UnattendedDelivery {
         UnattendedDelivery::NotDelivered
     }
-    /// Opens `directory` in the fence of the running engine and waits up to `limit` for it to say so.
-    /// Whatever runs in it goes on, under the fence it was started with. Never on the UI thread.
-    fn open_directory(&self, _directory: &CanonicalDirectory, _limit: Duration) -> DirectoryOpened {
+    /// Opens every one of `directories` in the fence of the running engine, all by one revision or none,
+    /// and waits up to `limit` for it to say so. Whatever runs in it goes on, under the fence it was
+    /// started with. Never on the UI thread.
+    fn open_directories(&self, _directories: &[CanonicalDirectory], _limit: Duration) -> DirectoryOpened {
         DirectoryOpened::NoFence
+    }
+    /// [`Self::open_directories`] for one directory.
+    fn open_directory(&self, directory: &CanonicalDirectory, limit: Duration) -> DirectoryOpened {
+        self.open_directories(std::slice::from_ref(directory), limit)
     }
     /// Gives the engine the credentials that count now and waits up to `limit` until its extension works
     /// by them, which whoever saved one of them may need to know. Never on the UI thread.
@@ -163,10 +168,10 @@ pub trait EngineLivePort: Send + Sync {
     }
 }
 
-/// What became of a folder that was to be opened in the fence of a running engine.
+/// What became of the folders that were to be opened in the fence of a running engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectoryOpened {
-    /// The engine writes there from now on.
+    /// The engine writes in all of them from now on.
     Opened,
     /// The engine goes on with the fence it had.
     Refused,
@@ -1274,16 +1279,26 @@ impl LazyEngine {
         }
     }
 
-    /// Opens `directory` in the fence of the engine of `generation`. See
-    /// [`EngineLivePort::open_directory`]. One that is gone confirms nothing.
+    /// Opens `directories` in the fence of the engine of `generation`. See
+    /// [`EngineLivePort::open_directories`]. One that is gone confirms nothing.
+    pub fn open_directories(
+        &self,
+        generation: EngineGeneration,
+        directories: &[CanonicalDirectory],
+        limit: Duration,
+    ) -> DirectoryOpened {
+        self.on_live_of(generation, "permissions.directory", |live| live.open_directories(directories, limit))
+            .unwrap_or(DirectoryOpened::Unconfirmed)
+    }
+
+    /// [`Self::open_directories`] for one directory.
     pub fn open_directory(
         &self,
         generation: EngineGeneration,
         directory: &CanonicalDirectory,
         limit: Duration,
     ) -> DirectoryOpened {
-        self.on_live_of(generation, "permissions.directory", |live| live.open_directory(directory, limit))
-            .unwrap_or(DirectoryOpened::Unconfirmed)
+        self.open_directories(generation, std::slice::from_ref(directory), limit)
     }
 
     /// Gives the running engine of `purpose` the credentials that count now. See

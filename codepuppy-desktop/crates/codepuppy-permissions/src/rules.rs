@@ -138,11 +138,11 @@ impl PolicySelector {
     }
 }
 
-/// The absolute directory targets of a call: its write target, and for file reads and writes
+/// The absolute directory targets of a call: its write targets, and for file reads and writes
 /// each resource placed against the workspace. `None` is a resource that cannot be placed.
 fn directory_targets(facts: &ApprovalFacts) -> Vec<Option<String>> {
     let mut targets: Vec<Option<String>> =
-        facts.target_identity.iter().map(|target| Some(target.canonical_dir.as_str().to_owned())).collect();
+        facts.target_identity.iter().flatten().map(|target| Some(target.canonical_dir.as_str().to_owned())).collect();
     if matches!(facts.action, ApprovalAction::Read | ApprovalAction::Write) {
         targets.extend(placed_resources(facts));
     }
@@ -467,6 +467,7 @@ fn requested_resources(facts: &ApprovalFacts, action: &str) -> Option<Vec<Option
             let mut resources: Vec<Option<String>> = facts
                 .target_identity
                 .iter()
+                .flatten()
                 .map(|target| Some(format!("{}/*", target.canonical_dir.as_str().trim_end_matches('/'))))
                 .collect();
             if matches!(facts.action, ApprovalAction::Read | ApprovalAction::Write) {

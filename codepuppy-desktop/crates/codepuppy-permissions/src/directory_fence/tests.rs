@@ -1,13 +1,14 @@
 //! #1994 / R4: re-stat before any mutation, refuse a swapped target with `FingerprintMismatch`,
 //! refuse protected locations, then fence grant, folder rule, record and one `once` reply.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
 
 use super::*;
 use crate::rules::{MatchPurpose, PolicySelector, RuleEffect};
-use crate::tests::support::{dir, target, write_facts};
+use crate::tests::support::{dir, target, write_facts, writes_facts};
 use crate::tests::{Fault, Recorder, clock, decision, fence, project, request};
 use crate::{Command, RequestKind};
 
@@ -25,21 +26,24 @@ enum DirFault {
 /// The engine ports and the directory ports, recording into one ordered log.
 struct World {
     engine: Recorder,
-    stat: Mutex<DirectoryStat>,
+    /// What each requested path is now.
+    stats: Mutex<BTreeMap<String, DirectoryStat>>,
     fault: Mutex<DirFault>,
 }
 
 impl World {
     fn new(shown: &DirectoryTargetIdentity) -> Self {
-        Self {
-            engine: Recorder::default(),
-            stat: Mutex::new(DirectoryStat {
-                canonical_dir: shown.canonical_dir.clone(),
-                device_id: shown.device_id,
-                inode_id: shown.inode_id,
-            }),
-            fault: Mutex::new(DirFault::None),
-        }
+        Self::of(std::slice::from_ref(shown))
+    }
+
+    fn of(shown: &[DirectoryTargetIdentity]) -> Self {
+        let stats = shown.iter().map(|shown| (shown.requested_path.clone(), stat_of(shown))).collect();
+        Self { engine: Recorder::default(), stats: Mutex::new(stats), fault: Mutex::new(DirFault::None) }
+    }
+
+    /// `requested` is something else from now on.
+    fn becomes(&self, requested: &str, stat: DirectoryStat) {
+        self.stats.lock().unwrap().insert(requested.to_owned(), stat);
     }
 
     fn log(&self, call: String) {
@@ -61,15 +65,16 @@ impl DirectoryApprovalPorts for World {
         if *self.fault.lock().unwrap() == DirFault::StatMissing {
             return Err(DirectoryStatFailure::Missing);
         }
-        Ok(self.stat.lock().unwrap().clone())
+        self.stats.lock().unwrap().get(requested_path).cloned().ok_or(DirectoryStatFailure::Missing)
     }
 
-    fn grant_fence_directory(
+    fn grant_fence_directories(
         &self,
-        directory: &CanonicalDirectory,
+        directories: &[CanonicalDirectory],
         _fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-        self.log(format!("grant:{}", directory.as_str()));
+        let directories: Vec<&str> = directories.iter().map(CanonicalDirectory::as_str).collect();
+        self.log(format!("grant:{}", directories.join(",")));
         match *self.fault.lock().unwrap() {
             DirFault::GrantDefinite => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
             DirFault::GrantUnfenced => Err(MutationFailure::definite(FenceGrantFailure::NoFence)),
@@ -81,12 +86,13 @@ impl DirectoryApprovalPorts for World {
         }
     }
 
-    fn persist_folder_rule(
+    fn persist_folder_rules(
         &self,
         _scope: &ApprovalScope,
-        rule: &CapabilityRule,
+        rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        self.log(format!("folder-rule:{:?}", rule.selector));
+        let selectors: Vec<_> = rules.iter().map(|rule| &rule.selector).collect();
+        self.log(format!("folder-rule:{selectors:?}"));
         if *self.fault.lock().unwrap() == DirFault::PersistFolder {
             return Err(MutationFailure::definite(StorageFailure::StorageFull));
         }
@@ -96,6 +102,10 @@ impl DirectoryApprovalPorts for World {
 
 fn shown_target() -> DirectoryTargetIdentity {
     target("/work/repo/out", "/work/repo/out", 16_777_220, 4_200)
+}
+
+fn stat_of(shown: &DirectoryTargetIdentity) -> DirectoryStat {
+    DirectoryStat { canonical_dir: shown.canonical_dir.clone(), device_id: shown.device_id, inode_id: shown.inode_id }
 }
 
 /// A service with request `per_1` shown with the fingerprint of `facts`.
@@ -168,6 +178,48 @@ fn a_grant_restats_then_grants_saves_the_folder_rule_records_and_replies_once() 
     assert!(!rule.selector.matches(&beside, MatchPurpose::Grant));
 }
 
+/// AC-09: `approveRefusedWrites` of `packages/ext/src/policy/index.ts` asks for every folder a command was
+/// refused in with one request.
+#[test]
+fn several_directories_are_opened_by_one_grant_each_as_itself_or_none_is() {
+    let [one, two] = [target("/work/one", "/work/one", 1, 10), target("/work/link", "/work/two", 1, 20)];
+    let both = [one.clone(), two.clone()];
+    let facts = writes_facts(both.to_vec());
+    let world = World::of(&both);
+    let mut service = asked(&facts, &world);
+    decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
+    let calls = world.engine.calls();
+    assert_eq!(calls[..3], ["restat:/work/one", "restat:/work/link", "grant:/work/one,/work/two"]);
+    assert!(calls[3].contains(r#"resource: "/work/one/*""#) && calls[3].contains(r#"resource: "/work/two/*""#));
+    assert!(!calls[3].contains(r#"resource: "/work/*""#), "never through the parent they share");
+    assert_eq!(world.calls()[3..], ["folder-rule", "awaiting", "once", "settled"], "one write, one reply");
+
+    // Whichever of them is not what the card showed, or may not be opened, none is.
+    let hooks = target("/work/repo/.git/hooks", "/work/repo/.git/hooks", 1, 30);
+    for shown in [[one.clone(), hooks.clone()], [hooks, one.clone()]] {
+        let (facts, world) = (writes_facts(shown.to_vec()), World::of(&shown));
+        let mut service = asked(&facts, &world);
+        let decided = decide(&mut service, &world, &facts, &project(), "dec_1");
+        assert_eq!(decided, Err(DomainError::ProtectedTarget), "{shown:?}");
+        assert!(world.calls().is_empty(), "{shown:?}");
+    }
+    for swapped in [&one, &two] {
+        let world = World::of(&both);
+        let mut service = asked(&facts, &world);
+        world.becomes(&swapped.requested_path, DirectoryStat { inode_id: 99, ..stat_of(swapped) });
+        let decided = decide(&mut service, &world, &facts, &project(), "dec_1");
+        assert_eq!(decided, Err(DomainError::FingerprintMismatch), "{swapped:?}");
+        assert!(world.calls().iter().all(|call| call == "restat"), "{swapped:?}: {:?}", world.calls());
+    }
+
+    // Two paths of one real directory open it once.
+    let twice = [one.clone(), target("/work/link-to-one", "/work/one", 1, 10)];
+    let (facts, world) = (writes_facts(twice.to_vec()), World::of(&twice));
+    let mut service = asked(&facts, &world);
+    decide(&mut service, &world, &facts, &ApprovalScope::Once, "dec_1").unwrap();
+    assert_eq!(world.engine.calls()[2], "grant:/work/one");
+}
+
 #[test]
 fn a_symlink_swap_between_asked_and_decide_is_refused_before_any_mutation() {
     let facts = write_facts(shown_target());
@@ -178,7 +230,7 @@ fn a_symlink_swap_between_asked_and_decide_is_refused_before_any_mutation() {
     ] {
         let world = World::new(&shown_target());
         let mut service = asked(&facts, &world);
-        *world.stat.lock().unwrap() = swap.clone();
+        world.becomes("/work/repo/out", swap.clone());
         assert_eq!(
             decide(&mut service, &world, &facts, &project(), "dec_1"),
             Err(DomainError::FingerprintMismatch),
@@ -188,8 +240,7 @@ fn a_symlink_swap_between_asked_and_decide_is_refused_before_any_mutation() {
         assert!(service.snapshot().pending.contains_key(&request("per_1")));
         assert!(service.snapshot().receipts.is_empty());
         // The original identity back: the same decision completes.
-        *world.stat.lock().unwrap() =
-            DirectoryStat { canonical_dir: dir("/work/repo/out"), device_id: 16_777_220, inode_id: 4_200 };
+        world.becomes("/work/repo/out", stat_of(&shown_target()));
         decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
     }
 
@@ -337,10 +388,10 @@ fn a_directory_write_cannot_be_decided_through_the_generic_path() {
     assert!(world.calls().is_empty(), "no persist, record or reply: {:?}", world.calls());
     assert!(service.snapshot().pending.contains_key(&request("per_1")));
     // A swapped target is still caught on the only path that decides it.
-    *world.stat.lock().unwrap() = DirectoryStat { canonical_dir: dir("/etc"), device_id: 16_777_220, inode_id: 4_200 };
+    let elsewhere = DirectoryStat { canonical_dir: dir("/etc"), device_id: 16_777_220, inode_id: 4_200 };
+    world.becomes("/work/repo/out", elsewhere);
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::FingerprintMismatch));
-    *world.stat.lock().unwrap() =
-        DirectoryStat { canonical_dir: dir("/work/repo/out"), device_id: 16_777_220, inode_id: 4_200 };
+    world.becomes("/work/repo/out", stat_of(&shown_target()));
     let receipt = decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
     assert!(service.snapshot().directory_writes.is_empty(), "settled requests drop their tag");
     // Replaying the settled decision through either path returns the receipt and sends nothing.

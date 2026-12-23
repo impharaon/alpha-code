@@ -27,7 +27,8 @@ use codepuppy_contracts::settings::MemorySettings;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::directory_fence::{
-    DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, FenceGrantFailure,
+    DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, DirectoryTargets,
+    FenceGrantFailure,
 };
 use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
@@ -376,12 +377,12 @@ struct WritableLocations {
 
 const WRITE_LOCATIONS_VERSION: u32 = 1;
 
-/// Adds `directory` to the fence's writable locations (`state/fence/write-locations.json`), which
-/// only the desktop writes and the engine's fence planner reads at its next revision. A truth this
-/// build cannot read is never overwritten.
-fn add_write_location(
+/// Adds `directories` to the fence's writable locations (`state/fence/write-locations.json`) in one
+/// write, which only the desktop writes and the engine's fence planner reads at its next revision. A
+/// truth this build cannot read is never overwritten.
+fn add_write_locations(
     stores: &PolicyJsonStores,
-    directory: &CanonicalDirectory,
+    directories: &[CanonicalDirectory],
 ) -> Result<(), MutationFailure<FenceGrantFailure>> {
     let refused = || MutationFailure::definite(FenceGrantFailure::Refused);
     let mut truth = match stores.read(PolicyDocument::WriteLocations).map_err(|_| refused())? {
@@ -391,16 +392,19 @@ fn add_write_location(
             _ => return Err(refused()),
         },
     };
-    let path = directory.as_str().to_owned();
-    let known = truth.entries.iter().any(|entry| entry.source_path == path && entry.kind == LocationKind::Directory);
-    if known {
+    let known = truth.entries.len();
+    for path in directories.iter().map(CanonicalDirectory::as_str) {
+        if !truth.entries.iter().any(|entry| entry.source_path == path && entry.kind == LocationKind::Directory) {
+            truth.entries.push(WritableLocation {
+                source_path: path.to_owned(),
+                target_path: path.to_owned(),
+                kind: LocationKind::Directory,
+            });
+        }
+    }
+    if truth.entries.len() == known {
         return Ok(());
     }
-    truth.entries.push(WritableLocation {
-        source_path: path.clone(),
-        target_path: path,
-        kind: LocationKind::Directory,
-    });
     let mut bytes = serde_json::to_vec_pretty(&truth).map_err(|_| refused())?;
     bytes.push(b'\n');
     stores.commit(PolicyDocument::WriteLocations, &bytes).map_err(|failure| match failure {
@@ -515,7 +519,7 @@ pub fn stat_directory(path: &str) -> Result<DirectoryStat, DirectoryStatFailure>
 
 /// The identity a directory-write card shows: the path the engine asked for, the real directory it
 /// resolves to and its `(device, inode)` now. `None` when it cannot be identified.
-pub fn identify_directory(requested_path: &str) -> Option<DirectoryTargetIdentity> {
+fn identity_of(requested_path: &str) -> Option<DirectoryTargetIdentity> {
     let stat = stat_directory(requested_path).ok()?;
     Some(DirectoryTargetIdentity {
         requested_path: requested_path.to_owned(),
@@ -524,6 +528,21 @@ pub fn identify_directory(requested_path: &str) -> Option<DirectoryTargetIdentit
         inode_id: stat.inode_id,
         is_protected_subpath: false,
     })
+}
+
+/// The target of a card about the one directory `requested_path`.
+pub fn identify_directory(requested_path: &str) -> Option<DirectoryTargets> {
+    identity_of(requested_path).map(DirectoryTargets::from)
+}
+
+/// The targets of a card about every one of `requested_paths`, with what `protected` says of each. `None`
+/// when any of them cannot be identified: the card then stands for no folder rather than for some.
+pub(crate) fn identify_directories(requested_paths: &[String], protected: &ProtectedRoots) -> Option<DirectoryTargets> {
+    let identified = |requested_path: &String| {
+        let target = identity_of(requested_path)?;
+        Some(DirectoryTargetIdentity { is_protected_subpath: protected.protects(&target), ..target })
+    };
+    DirectoryTargets::new(requested_paths.iter().map(identified).collect::<Option<_>>()?)
 }
 
 /// The directory-write ports of one decision: the real re-stat, the fence truth and the folder rule
@@ -538,32 +557,32 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
         stat_directory(requested_path)
     }
 
-    fn grant_fence_directory(
+    fn grant_fence_directories(
         &self,
-        directory: &CanonicalDirectory,
+        directories: &[CanonicalDirectory],
         _fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-        add_write_location(self.stores, directory)
+        add_write_locations(self.stores, directories)
     }
 
-    fn persist_folder_rule(
+    fn persist_folder_rules(
         &self,
         scope: &ApprovalScope,
-        rule: &CapabilityRule,
+        rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let partition =
             partition_of(scope, self.account.as_ref()).ok_or(MutationFailure::definite(StorageFailure::Other))?;
-        persist_rules(self.stores, &partition, vec![rule.clone()])
+        persist_rules(self.stores, &partition, rules.to_vec())
     }
 }
 
 /// How long a running engine may take to say what it made of a new fence. It starts what works on files
 /// anew under that fence first, and gives up on that within five seconds itself.
-const FENCE_REVISION: Duration = Duration::from_secs(6);
+pub(crate) const FENCE_REVISION: Duration = Duration::from_secs(6);
 
 /// [`LocalDirectoryApprovals`] for a request of an engine that runs, which came from the folder
-/// `project`: the directory is opened in the fence of that engine too, and the folder rule is kept where
-/// its extension looks for it.
+/// `project`: the directories are opened in the fence of that engine too, and their rules are kept where
+/// its extension looks for them.
 pub struct ProjectDirectoryApprovals<'a> {
     pub local: LocalDirectoryApprovals<'a>,
     pub project: Option<CanonicalDirectory>,
@@ -576,35 +595,38 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         self.local.restat(requested_path)
     }
 
-    fn grant_fence_directory(
+    fn grant_fence_directories(
         &self,
-        directory: &CanonicalDirectory,
+        directories: &[CanonicalDirectory],
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
         let running = self.engine.as_ref();
-        let opened = running.map(|engine| engine.open_directory(fence.engine_generation, directory, FENCE_REVISION));
+        let opened =
+            running.map(|engine| engine.open_directories(fence.engine_generation, directories, FENCE_REVISION));
         match opened.unwrap_or(DirectoryOpened::NoFence) {
             // Put on record for the engines to come only once the one that asked has it: an answer that
             // failed there is given again, and until then nothing was granted.
-            DirectoryOpened::Opened | DirectoryOpened::NoFence => self.local.grant_fence_directory(directory, fence),
+            DirectoryOpened::Opened | DirectoryOpened::NoFence => {
+                self.local.grant_fence_directories(directories, fence)
+            }
             DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
             DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
-                correlation_id: directory.as_str().to_owned(),
+                correlation_id: directories.first().map(|first| first.as_str().to_owned()).unwrap_or_default(),
                 cause: AmbiguousCause::Timeout,
             }),
         }
     }
 
-    fn persist_folder_rule(
+    fn persist_folder_rules(
         &self,
         scope: &ApprovalScope,
-        rule: &CapabilityRule,
+        rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let partitions = partitions_of(scope, self.local.account.as_ref(), self.project.as_ref());
         if partitions.is_empty() {
             return Err(MutationFailure::definite(StorageFailure::Other));
         }
-        persist_rules_in(self.local.stores, &partitions, vec![rule.clone()])
+        persist_rules_in(self.local.stores, &partitions, rules.to_vec())
     }
 }
 

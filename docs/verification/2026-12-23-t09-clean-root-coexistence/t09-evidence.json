@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "status": "passed",
-  "checkedAt": "2026-12-23T03:50:16.374Z",
-  "sourceCommit": "7f4589b98cb16aa749f6e72add9e23fc254e41f4",
+  "checkedAt": "2026-12-23T04:57:12.013Z",
+  "sourceCommit": "80905deb90e0434788ff9df73cca1ac8fc4620c8",
   "modified": [],
   "seconds": {
-    "build": 11,
-    "run": 20
+    "build": 61,
+    "run": 21
   },
   "machine": {
     "platform": "macOS-arm64",
@@ -18,9 +18,9 @@
     "kernel": "25.3.0",
     "power": "AC Power",
     "loadAverage": [
-      4.78,
-      6.6,
-      8.14
+      8.32,
+      5.83,
+      5.02
     ]
   },
   "olderClient": {
@@ -48,8 +48,8 @@
       "XDG_DATA_HOME",
       "XDG_STATE_HOME"
     ],
-    "sourceCommit": "5eefb8a",
-    "entrySha256": "42d068c82e351f544aca9ac9157a0e95e220a8f974ae67936543b33c34328c08",
+    "sourceCommit": "80905de",
+    "entrySha256": "637cbe7597d168eaab59c4ed489d66b721201d893ee8607a51fb691feb4ca597",
     "electron": "42.3.3",
     "flags": [
       "--use-mock-keychain",
@@ -63,13 +63,13 @@
       "/older/packages/ui-mac/out/generated-resources/connector-launchers/node/bin/node"
     ],
     "dataRoot": "/older/tmp/opencode-onboarding-<uuid>/desktop",
-    "changes": 56,
+    "changes": 60,
     "task": {
       "id": "brief",
       "prompt": "旧端的晨报",
       "runs": [
         {
-          "runId": "auto-brief-20261222-225010-9393",
+          "runId": "auto-brief-20261222-235702-afe5",
           "status": "failed"
         }
       ]
@@ -78,7 +78,7 @@
     "exit": "0"
   },
   "native": {
-    "desktopSha256": "2ba624133cefdbd85dac61df9d0fe7d627153adc56a3bcaa10866bf45fddd371",
+    "desktopSha256": "adb647c6355a2e1b0b6a217427062baeadd1e372475f425c93d301e36e6082b8",
     "engine": {
       "nodeVersion": "22.22.3",
       "engineVersion": "2.2.5"
@@ -92,8 +92,8 @@
     "firstStart": "headless-smoke surface=Models section=General refused-links=0 elements=45",
     "engineStart": "engine-smoke version=2.2.5 pid=<pid> stopped=true entry=/native/Applications/CodePuppyNative.app/Contents/Resources/runtimes/engine/sidecar.js",
     "restart": "headless-smoke surface=Models section=General refused-links=0 elements=45",
-    "changes": 46,
-    "packages": 46,
+    "changes": 55,
+    "packages": 55,
     "taskRuns": 1,
     "ledgerIntegrity": "ok",
     "endedBy": "SIGKILL"
@@ -102,7 +102,7 @@
     "olderAlive": true,
     "nativeAlive": true,
     "olderChanges": 20,
-    "nativeChanges": 46
+    "nativeChanges": 55
   },
   "afterNativeWasKilled": {
     "olderChanges": 29,
@@ -116,12 +116,16 @@
       "~/Library/Application Support"
     ],
     "trapProof": "SIGKILL",
+    "observedOnly": [
+      "the older client in the native data root",
+      "the files and connections of the native engine start"
+    ],
     "filesOpenedByBoth": 0,
     "nativeFilesHoldingOlderData": 0,
     "olderFilesHoldingNativeData": 0,
     "samples": {
-      "older": 92,
-      "native": 67
+      "older": 96,
+      "native": 66
     },
     "openedInTheOwnersHome": {
       "older": 0,
@@ -130,7 +134,7 @@
     "visibleWindows": 0,
     "broughtToFront": 0,
     "connections": {
-      "samples": 31,
+      "samples": 32,
       "remote": 0,
       "refused": [
         "~/.docker/run/docker.sock"

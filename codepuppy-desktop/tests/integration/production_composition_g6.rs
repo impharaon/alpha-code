@@ -37,7 +37,7 @@ use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCl
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration,
-    EnginePurpose, InstallScope, PreviewResourceRef, SessionId, ToolOrigin, WindowId,
+    EnginePurpose, InstallScope, McpAppViewId, PreviewResourceRef, SessionId, ToolOrigin, WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
@@ -69,8 +69,10 @@ use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
+use codepuppy_platform::web_surface::{McpAppBinding, OffscreenCaptureSpec, SurfaceSpec, preview_document_url};
 use codepuppy_platform::{
-    EgressProxyHost, EgressTarget, HostTarget, ProxyFence, PtySessionSpec, PtySize, directory_identity, host_target,
+    EgressProxyHost, EgressTarget, HostTarget, PreviewDocumentSource, ProxyFence, PtySessionSpec, PtySize,
+    WebSurfaceError, directory_identity, host_target,
 };
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
@@ -509,22 +511,36 @@ fn a_defective_composition_is_named_by_the_capability_it_cannot_serve() {
 
 // ── the composition refuses a defective set itself ──────────────────────────────────────────
 
+/// What Production wires at `root`, before a host is built over it.
+fn production_ports_of(root: &TempRoot, outside: &Outside) -> ProductionPorts {
+    let sealer = Arc::new(codepuppy_platform::PlatformCredentialSealer::new(
+        outside.keys.clone(),
+        codepuppy_platform::KeyStoreLabel::new("g6", "dev").unwrap(),
+        Arc::new(fixtures::CountingSecrets::default()),
+    ));
+    let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
+    let composition = compose_with_sealer(&root.layout(), &roots, sealer.clone()).unwrap();
+    let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
+    let diagnostics = Arc::new(RuntimeDiagnostics::default());
+    production_ports(&composition, BuildChannel::Dev, sealer, outside.seams(), diagnostics)
+}
+
+fn app_binding() -> McpAppBinding {
+    McpAppBinding {
+        view: McpAppViewId::new("view-1").unwrap(),
+        origin_id: "a1".to_owned(),
+        proxy_port: 47011,
+        proxy_token: Redacted::new("0123456789abcdef".repeat(4)),
+        connect_origins: vec!["https://api.example.com".to_owned()],
+        resource_origins: Vec::new(),
+    }
+}
+
 #[test]
 fn production_refuses_a_port_without_its_adapter_by_capability() {
     let root = TempRoot::new("g6-verify", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    let ports = || -> ProductionPorts {
-        let sealer = Arc::new(codepuppy_platform::PlatformCredentialSealer::new(
-            outside.keys.clone(),
-            codepuppy_platform::KeyStoreLabel::new("g6", "dev").unwrap(),
-            Arc::new(fixtures::CountingSecrets::default()),
-        ));
-        let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
-        let composition = compose_with_sealer(&root.layout(), &roots, sealer.clone()).unwrap();
-        let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
-        let diagnostics = Arc::new(RuntimeDiagnostics::default());
-        production_ports(&composition, BuildChannel::Dev, sealer, outside.seams(), diagnostics)
-    };
+    let ports = || production_ports_of(&root, &outside);
     assert!(HostEnvironment::production(ports()).is_ok());
 
     let missing: [(&str, &str, Defect); 11] = [
@@ -577,6 +593,78 @@ fn production_refuses_a_port_without_its_adapter_by_capability() {
     let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
     let refused = codepuppy_desktop::compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams);
     assert!(matches!(refused.err(), Some(CompositionError::MissingProvider { .. })));
+}
+
+/// `web.surface`: every profile opens on the backend Production wires, whose type is fixed, and is
+/// answered from what is registered with it. Only the wallet has storage, below this data root.
+#[test]
+fn every_web_surface_profile_opens_on_the_production_carrier() {
+    struct Report;
+    impl PreviewDocumentSource for Report {
+        fn document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
+            (*digest == Sha256Digest::hash_bytes(REPORT)).then(|| Arc::from(REPORT))
+        }
+    }
+    const REPORT: &[u8] = b"<!doctype html><p>report";
+    let root = TempRoot::new("g6-web", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let carrier = production_ports_of(&root, &outside).web_surfaces;
+    assert!(!root.path.exists(), "wiring it creates nothing");
+    carrier.backend().serve_documents(Arc::new(Report));
+
+    let capture =
+        OffscreenCaptureSpec { css_width: 800, css_height: 600, device_scale_factor_percent: 200, timeout_ms: 5_000 };
+    let report = preview_document_url(&Sha256Digest::hash_bytes(REPORT));
+    let web = HostEnvironment::registry().unwrap().entry(EnvironmentTier::Prod).unwrap().direct.web.as_str().to_owned();
+    let surfaces = [
+        (SurfaceSpec::McpAppSandbox(app_binding()), "codepuppy-mcp-app://shell-a1/".to_owned()),
+        (SurfaceSpec::HtmlPreviewSandbox, report.clone()),
+        (SurfaceSpec::OffscreenHtmlCapture(capture), report),
+        (SurfaceSpec::WalletSession, web),
+    ];
+    let stored = |root: &TempRoot| root.path.join("Partitions/wallet-epoch-1").is_dir();
+    for (spec, url) in &surfaces {
+        let profile = spec.profile();
+        assert!(!root.path.exists(), "{profile:?} is the first to write");
+        let handle = carrier.open_surface(spec, AccountEpoch::new(1)).unwrap_or_else(|error| {
+            panic!("web.surface: {profile:?}: {error}");
+        });
+        assert_eq!(carrier.navigate(handle, url), Ok(()), "web.surface: {profile:?}");
+        assert_eq!(
+            carrier.navigate(handle, "https://evil.example.com/"),
+            Err(WebSurfaceError::NavigationRefused(profile))
+        );
+        let shown = carrier.backend().surface(handle).unwrap();
+        assert_eq!(shown.storage.is_some(), stored(&root), "{profile:?}");
+        assert_eq!(shown.slot.is_none(), profile == WebSurfaceProfile::OffscreenHtmlCapture);
+        let frame = shown.capture.map(|frame| (frame.pixel_width, frame.pixel_height));
+        assert_eq!(frame, shown.slot.is_none().then_some((1600, 1200)));
+    }
+    assert!(stored(&root), "the wallet session has its storage");
+}
+
+/// Signing out of the application removes the wallet session of that account from the disk.
+#[test]
+fn an_account_change_wipes_the_wallet_session_of_production_from_the_disk() {
+    let root = TempRoot::new("g6-wallet", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let ports = production_ports_of(&root, &outside);
+    let carrier = Arc::clone(&ports.web_surfaces);
+    let host = root.compose().desktop_host(outside.config(), HostEnvironment::production(ports).unwrap());
+    let (window, _rt) = open_drawn(&host, Surface::Account);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    sign_in(&host, &outside, window, SUBJECT);
+
+    let epoch = host.account_service().unwrap().snapshot().epoch;
+    carrier.open_surface(&SurfaceSpec::WalletSession, epoch).unwrap();
+    let partitions = root.path.join("Partitions");
+    let session = partitions.join(format!("wallet-epoch-{}", epoch.get()));
+    std::fs::write(session.join("Cookies"), "session").unwrap();
+
+    sign_out(&host, window);
+    assert!(!session.exists() && partitions.is_dir());
+    let stale = carrier.open_surface(&SurfaceSpec::WalletSession, epoch);
+    assert_eq!(stale, Err(WebSurfaceError::StaleAccountEpoch));
 }
 
 // ── the profiles ────────────────────────────────────────────────────────────────────────────

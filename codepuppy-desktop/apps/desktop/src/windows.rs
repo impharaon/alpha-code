@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationId, CanonicalDirectory, SessionId, WindowId,
+    AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationId, CanonicalDirectory, PartId, SessionId, WindowId,
     WorkspaceId,
 };
 use codepuppy_contracts::models::{ModelKey, ReasoningVariantId};
@@ -19,7 +19,7 @@ use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::{DeepLinkRoute, MemoryError, MemoryProjection};
 use feature_customization::{CustomizationChannel, ItemRef};
 use feature_models::{CustomProviderField, CustomProviderForm, SendNotice};
-use feature_settings::{SettingsSectionTab, SettingsTextField};
+use feature_settings::{SavedRuleView, SettingsSectionTab, SettingsTextField};
 
 use crate::application::HostError;
 use crate::application::approval_desk::{ApprovalError, PresentedApproval};
@@ -122,6 +122,15 @@ pub struct CustomizationWindow {
     pub notice: Option<String>,
 }
 
+/// What the user allowed for good, as a window last read it: by the account signed in then, in the
+/// workspace the window was in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedRules {
+    pub account_epoch: AccountEpoch,
+    pub workspace: Option<WorkspaceId>,
+    pub rules: Vec<SavedRuleView>,
+}
+
 /// The window-local choices of one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowSummary {
@@ -205,6 +214,8 @@ impl PageTextField {
 pub(crate) struct WindowState {
     pub(crate) summary: WindowSummary,
     pub(crate) section: SettingsSectionTab,
+    /// The saved rules its settings page lists; `None` until it asked for them.
+    pub(crate) saved_rules: Option<SavedRules>,
     pub(crate) memory: WindowMemory,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
@@ -255,6 +266,10 @@ pub(crate) struct WindowState {
     pub(crate) rendered_generation: u64,
     /// The waiting approval requests whose card this window collapsed.
     pub(crate) collapsed_approvals: BTreeSet<ApprovalRequestId>,
+    /// The tier selector of the conversation page is open.
+    pub(crate) choosing_tier: bool,
+    /// The tool cards this window opened or folded against what the settings say.
+    pub(crate) turned_cards: BTreeSet<PartId>,
     /// What the window's last background approval decision ended in, until read.
     pub(crate) approval_outcome: Option<Result<Option<ApprovalReceipt>, ApprovalError>>,
     /// Why the window's last press, or the background work it queued, failed; until a later press
@@ -267,6 +282,7 @@ impl WindowState {
         WindowState {
             summary,
             section: SettingsSectionTab::default(),
+            saved_rules: None,
             memory: WindowMemory::default(),
             chat,
             selected_model: None,
@@ -292,6 +308,8 @@ impl WindowState {
             workspace_on_screen: None,
             rendered_generation: 0,
             collapsed_approvals: BTreeSet::new(),
+            choosing_tier: false,
+            turned_cards: BTreeSet::new(),
             approval_outcome: None,
             job_error: None,
         }
@@ -333,6 +351,7 @@ impl WindowState {
     /// the page it shows and its theme stay, and its chat returns to the new-chat slot.
     pub(crate) fn reset_after_data_clear(&mut self) {
         self.memory = WindowMemory::default();
+        self.saved_rules = None;
         self.selected_model = None;
         self.selected_variant = None;
         self.picker_query.clear();
@@ -352,6 +371,8 @@ impl WindowState {
         self.presented = None;
         self.workspace_on_screen = None;
         self.collapsed_approvals.clear();
+        self.choosing_tier = false;
+        self.turned_cards.clear();
         self.approval_outcome = None;
         self.job_error = None;
         if let Some(chat) = self.chat.as_mut() {

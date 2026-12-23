@@ -2,14 +2,16 @@
 //! translation between the page's scroll position and the anchor the session domain keeps. It
 //! decides nothing; the approval card it shows is the approval desk's.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{PartId, SessionId, ToolOrigin};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_permissions::can_remember;
 use codepuppy_permissions::fingerprint::classify_risk;
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent};
-use codepuppy_session::tool_display::{ToolCallStatus, ToolProvenance};
+use codepuppy_session::tool_display::{ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance};
 use codepuppy_session::{AttachmentRef, DraftKey, ScrollAnchor, Snapshot as SessionSnapshot, TranscriptPrefetchState};
 use feature_conversation::{
     AttachmentChipView, ChipStatus, ExecutionView, InlineApprovalView, ProvenanceView, QueuedPromptView,
@@ -76,7 +78,37 @@ pub fn file_attachment(path: &Path) -> AttachmentRef {
     }
 }
 
-fn timeline_items(session: &SessionSnapshot, id: &SessionId) -> Vec<TimelineItemView> {
+/// Which tool cards of a window are open: what the settings say of commands and file edits, but for the
+/// cards the window turned over.
+#[derive(Clone, Copy, Debug)]
+pub struct ToolCardFolds<'a> {
+    pub shell_expanded: bool,
+    pub edit_expanded: bool,
+    pub turned: &'a BTreeSet<PartId>,
+}
+
+impl ToolCardFolds<'_> {
+    /// Whether the card of the call `id` is open; `None` for a tool whose cards do not fold.
+    fn expanded(&self, id: &PartId, tool: &ToolDisplaySnapshotV1) -> Option<bool> {
+        if tool.origin != ToolOrigin::Builtin {
+            return None;
+        }
+        let by_default = match tool.canonical_id.as_str().rsplit(':').next()? {
+            "shell" | "bash" => self.shell_expanded,
+            "edit" | "write" | "patch" | "apply_patch" | "multiedit" => self.edit_expanded,
+            _ => return None,
+        };
+        Some(by_default != self.turned.contains(id))
+    }
+}
+
+/// The part the row `item` of the page shows, when it is a tool call.
+pub fn tool_call_at(session: &SessionSnapshot, id: &SessionId, item: usize) -> Option<PartId> {
+    let part = session.timeline(id)?.messages().iter().flat_map(|message| &message.parts).nth(item)?;
+    matches!(part.content, PartContent::ToolCall(_)).then(|| part.id.clone())
+}
+
+fn timeline_items(session: &SessionSnapshot, id: &SessionId, folds: ToolCardFolds<'_>) -> Vec<TimelineItemView> {
     let Some(timeline) = session.timeline(id) else { return Vec::new() };
     let mut items = Vec::new();
     for message in timeline.messages() {
@@ -94,6 +126,7 @@ fn timeline_items(session: &SessionSnapshot, id: &SessionId) -> Vec<TimelineItem
                     provenance: provenance(call.display.provenance()),
                     risk: call.display.risk,
                     status: tool_status(call.display.status),
+                    expanded: folds.expanded(&part.id, &call.display),
                 }),
                 PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
                     name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
@@ -168,11 +201,13 @@ pub fn props(
     approval: Option<&PendingApproval>,
     preedit: Option<String>,
     show_reasoning: bool,
+    folds: ToolCardFolds<'_>,
 ) -> ViewProps {
     let id = key.and_then(|key| key.session.clone());
     let mut props = ViewProps::new(id.clone());
     props.show_reasoning_summaries = show_reasoning;
     props.preedit = preedit;
+    props.tier = key.map_or(Some(PermissionTier::default()), |key| session.tier(key));
     if let Some(key) = key
         && let Some(draft) = session.drafts.get(key)
     {
@@ -197,7 +232,7 @@ pub fn props(
         None => SubmissionState::Idle,
     };
     if let Some(id) = &id {
-        props.timeline = timeline_items(session, id);
+        props.timeline = timeline_items(session, id, folds);
         if let Some(timeline) = session.timeline(id) {
             props.execution = match timeline.status() {
                 ExecutionStatus::Idle => ExecutionView::Idle,

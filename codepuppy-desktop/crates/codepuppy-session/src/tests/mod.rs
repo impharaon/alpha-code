@@ -6,6 +6,7 @@ mod media_prefetch;
 mod prompt;
 mod recovery;
 mod service;
+mod tier;
 mod timeline;
 mod tool_display;
 

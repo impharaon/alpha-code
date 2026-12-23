@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, resolve_contained_file};
 use codepuppy_platform::release_manifest::observe_file;
@@ -381,9 +382,17 @@ impl HostCore {
         let approval = self.approvals.view.shown_in(state);
         let snapshot = self.session.snapshot();
         // The committed preference, which every frame reads again: an edit applies once it landed.
-        let show_reasoning = ui_value(&self.settings.shared_snapshot()).general.show_reasoning_summaries;
-        let mut props =
-            conversation_binding::props(snapshot, key.as_ref(), approval, state.preedit.clone(), show_reasoning);
+        let general = ui_value(&self.settings.shared_snapshot()).general;
+        let folds = conversation_binding::ToolCardFolds {
+            shell_expanded: general.shell_tool_parts_expanded,
+            edit_expanded: general.edit_tool_parts_expanded,
+            turned: &state.turned_cards,
+        };
+        let reasoning = general.show_reasoning_summaries;
+        let preedit = state.preedit.clone();
+        let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit, reasoning, folds);
+        props.choosing_tier = state.choosing_tier;
+        props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
         if let Some(card) = props.approval.as_mut()
             && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
         {
@@ -490,8 +499,43 @@ impl DesktopHost {
             ConversationAction::RemoveAttachment(index) => {
                 return self.core.borrow_mut().remove_attachment(window, index);
             }
+            ConversationAction::ToggleTiers => {
+                let mut core = self.core.borrow_mut();
+                let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+                state.choosing_tier = !state.choosing_tier;
+                core.generation += 1;
+                return Ok(());
+            }
+            ConversationAction::SelectTier(tier) => return self.select_tier(window, tier),
+            ConversationAction::ToggleToolCard(item) => {
+                let mut core = self.core.borrow_mut();
+                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                let Some(card) = conversation_binding::tool_call_at(core.session.snapshot(), &session, item) else {
+                    return Ok(());
+                };
+                let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+                if !state.turned_cards.remove(&card) {
+                    state.turned_cards.insert(card);
+                }
+                core.generation += 1;
+                return Ok(());
+            }
         };
         self.models_action(window, models_action)
+    }
+
+    /// The next prompts of the chat `window` shows go out in `tier`. A prompt that was sent keeps the one
+    /// it named, with the turn and the subagents it drives, and so does every other chat; no engine is
+    /// started again for it (EP-08).
+    fn select_tier(&self, window: WindowId, tier: PermissionTier) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        let key = core.draft_key(window).ok_or(HostError::NoWorkspace)?;
+        core.session.apply(codepuppy_session::Command::SelectTier { key, tier })?;
+        if let Some(state) = core.windows.get_mut(&window) {
+            state.choosing_tier = false;
+        }
+        core.generation += 1;
+        Ok(())
     }
 
     /// Engine controls sent so far, with their outcome, oldest first.

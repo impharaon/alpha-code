@@ -25,7 +25,19 @@ fn downgraded_card() -> ToolCardView {
         provenance: ProvenanceView::ThirdParty,
         risk: RiskClassification::Mid,
         status: ToolStatusView::Error,
+        expanded: None,
     }
+}
+
+fn command_card(expanded: Option<bool>) -> TimelineItemView {
+    TimelineItemView::ToolCard(ToolCardView {
+        title: String::from("运行命令"),
+        summary: Some(String::from("bun test --watch")),
+        provenance: ProvenanceView::Builtin,
+        risk: RiskClassification::Mid,
+        status: ToolStatusView::Done,
+        expanded,
+    })
 }
 
 fn timeline() -> Vec<TimelineItemView> {
@@ -42,6 +54,7 @@ fn timeline() -> Vec<TimelineItemView> {
             provenance: ProvenanceView::Builtin,
             risk: RiskClassification::Low,
             status: ToolStatusView::Done,
+            expanded: None,
         }),
         TimelineItemView::ToolCard(downgraded_card()),
         TimelineItemView::AssistantText { text: String::from("会议有三个结论。") },
@@ -133,6 +146,8 @@ fn every_state_validates_and_resolves_in_both_locales() {
         },
         ViewProps { execution: ExecutionView::Stopping, ..busy_with_approval() },
         ViewProps { submission: SubmissionState::Refused, draft: String::from("hi"), ..ViewProps::new(None) },
+        ViewProps { choosing_tier: true, os_sandbox: false, ..ViewProps::new(None) },
+        ViewProps { timeline: vec![command_card(Some(true)), command_card(Some(false))], ..ViewProps::new(None) },
     ];
     for props in states {
         let tree = view(&props);
@@ -479,4 +494,68 @@ fn history_controls_show_only_when_there_is_somewhere_to_go() {
     for locale in Locale::ALL {
         assert_eq!(I18nCatalog::new(locale).missing_keys(&view(&pinned)), Vec::<&str>::new(), "{locale:?}");
     }
+}
+
+#[test]
+fn the_tier_of_the_chat_shows_by_the_composer_and_another_can_be_picked() {
+    let closed = ViewProps::new(None);
+    let mut rt = runtime(&closed, Locale::ZhCn);
+    assert_eq!(element(&rt, TIER_BADGE).label.as_deref(), Some("自动"), "a new chat is automatic");
+    assert!(rt.find(TIERS).is_none());
+    let pressed = press(&mut rt, TIER_BUTTON).unwrap();
+    assert_eq!(intent_action(&closed, pressed), Some(FeatureAction::ToggleTiers));
+
+    let open = ViewProps { choosing_tier: true, tier: Some(PermissionTier::Ask), ..closed.clone() };
+    let Some(Node::Listbox { choices, .. }) = view(&open).find(TIERS).cloned() else { panic!("no tiers") };
+    let selected: Vec<bool> = choices.iter().map(|choice| choice.selected).collect();
+    assert_eq!(selected, [false, true, false, false]);
+    let rt = runtime(&open, Locale::ZhCn);
+    for text in ["只读", "请求审批", "自动", "全部批准（无沙盒）"] {
+        assert!(shown(&rt, text), "{text}");
+    }
+    assert!(shown(&rt, "只看文件，不改文件、不运行命令。"), "each tier says what it does");
+    assert!(shown(&rt, "命令和文件修改直接执行、可能联网，不再询问。"));
+    for (index, tier) in PermissionTier::ALL.into_iter().enumerate() {
+        let pick = UiIntent::Choose { listbox: TIERS, index };
+        assert_eq!(intent_action(&open, pick), Some(FeatureAction::SelectTier(tier)));
+        assert_eq!(intent_action(&closed, pick), None, "nothing to pick from while it is closed");
+    }
+    assert_eq!(intent_action(&open, UiIntent::Choose { listbox: TIERS, index: 4 }), None);
+
+    let unknown = view(&ViewProps { tier: None, choosing_tier: true, ..closed });
+    assert!(unknown.find(TIER_BADGE).is_none(), "a tier nobody knows is not made up");
+    let Some(Node::Listbox { choices, .. }) = unknown.find(TIERS) else { panic!("no tiers") };
+    assert!(choices.iter().all(|choice| !choice.selected && choice.enabled));
+}
+
+#[test]
+fn a_system_without_a_sandbox_is_said_to_have_none_and_every_tier_stays_to_be_picked() {
+    let confined = ViewProps { choosing_tier: true, ..ViewProps::new(None) };
+    assert!(view(&confined).find(NO_OS_SANDBOX).is_none());
+    let open = ViewProps { os_sandbox: false, ..confined };
+    let tree = view(&open);
+    let said = Some(&Node::Notice { key: NO_OS_SANDBOX, message: Message::PermissionNoOsSandbox.key() });
+    assert_eq!(tree.find(NO_OS_SANDBOX), said);
+    let Some(Node::Listbox { choices, .. }) = tree.find(TIERS) else { panic!("no tiers") };
+    assert_eq!(choices.iter().filter(|choice| choice.enabled).count(), 4);
+    assert_eq!(view(&ViewProps { choosing_tier: false, ..open }).find(NO_OS_SANDBOX), said);
+}
+
+#[test]
+fn a_card_that_folds_opens_and_closes_and_the_others_always_say_what_they_did() {
+    let props = ViewProps {
+        timeline: vec![command_card(Some(false)), command_card(Some(true)), command_card(None)],
+        ..ViewProps::new(None)
+    };
+    let tree = view(&props);
+    let details: Vec<bool> = (0..3).map(|row| tree.find(slot(row).detail).is_some()).collect();
+    assert_eq!(details, [false, true, true]);
+    let mut rt = runtime(&props, Locale::ZhCn);
+    assert!(shown(&rt, "运行命令") && shown(&rt, "打开") && shown(&rt, "收起"));
+    for row in 0..2 {
+        let pressed = press(&mut rt, &action_list_key(slot(row).actions, 0, "fold")).unwrap();
+        assert_eq!(intent_action(&props, pressed), Some(FeatureAction::ToggleToolCard(row)));
+    }
+    let pick = UiIntent::Choose { listbox: slot(2).actions, index: 0 };
+    assert_eq!(intent_action(&props, pick), None);
 }

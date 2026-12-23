@@ -7,7 +7,7 @@
     "AC-17"
   ],
   "ac03Status": "isolated-verified-pending-adr037-production-switch",
-  "codepuppyRevision": "2e6af85284c0b2ef67436eab40ac12dffec7000c",
+  "codepuppyRevision": "396b7b632f54afab14c19e1d5e02f5edba84fbeb",
   "upstream": {
     "source": "anomalyco/opencode",
     "revision": "adc701182843aa571988547015c31c3117d3b82f",
@@ -310,7 +310,7 @@
   },
   "capabilityInventory": {
     "rule": "ADR-037#switch",
-    "todayAt": "2e6af85284c0b2ef67436eab40ac12dffec7000c",
+    "todayAt": "396b7b632f54afab14c19e1d5e02f5edba84fbeb",
     "targetAt": "adc701182843aa571988547015c31c3117d3b82f",
     "switchAllowed": false,
     "axes": {

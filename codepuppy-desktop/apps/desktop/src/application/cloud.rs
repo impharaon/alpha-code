@@ -733,7 +733,6 @@ impl CloudHost {
     /// a data clear nothing is written, and nothing that cannot be put on record is sent. Starting
     /// waits for the upload; every other step waits for a short answer at most. A question that was
     /// started is found again by its request id, whatever became of the one who waited.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine's side of the wire has no such question yet"))]
     pub fn video_understand(
         &self,
         epoch: AccountEpoch,
@@ -795,7 +794,6 @@ impl CloudHost {
 }
 
 /// What came of one step of a video question ([`CloudHost::video_understand`]).
-#[cfg_attr(not(test), expect(dead_code, reason = "the engine's side of the wire has no such question yet"))]
 pub(super) struct EngineVideoAnswer {
     pub(super) reply: Result<VideoStanding, VideoFailure>,
     /// As in [`EngineCloudCall`].

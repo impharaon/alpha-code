@@ -10,6 +10,12 @@
 //!   rolled back and a commit whose snapshot was not published is replayed by the next start; a
 //!   ledger that cannot be read keeps the last good snapshot; host code that keeps crashing is
 //!   quarantined, stays quarantined and out of the snapshot across restarts, and can be let back in.
+//! - Credentials: a managed engine gets those of the packages and those of the account in one table,
+//!   from two owners that know nothing of each other; it hears at once of one that was replaced or
+//!   taken away; a reference in any but its own exact spelling is not followed.
+//! - What packages run: a managed engine hears of a file the user opens only while a language service that is
+//!   switched on is for it; a connector's program is held by the engine's fence, and one started after a
+//!   folder was opened writes there; the page shows what a package's options are set to.
 //! - Automations: a slot staged as `queue`, steered, whose receipt was lost across a crash is
 //!   reconciled read-only at the next start and runs exactly once; its report reopens read-only; of
 //!   two consecutive runs the page shows the latest.
@@ -28,6 +34,9 @@ mod wave2;
 
 #[path = "../support/packages.rs"]
 mod packages;
+
+#[path = "../support/production.rs"]
+mod production;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -827,4 +836,591 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
         desk.decide(&stale, ApprovalChoice::Once, &context, &stores, clock.as_ref(), &restarted_ids),
         Err(ApprovalError::Unknown)
     );
+}
+
+/// The packages of the Production host on a managed engine it starts itself: the fixture server of
+/// `crates/codepuppy-engine/src/managed`, whose extension side writes down what its host tells it.
+mod on_a_managed_engine {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use codepuppy_contracts::entities::{EngineGeneration, EnginePurpose, WindowId};
+    use codepuppy_contracts::layout::EngineStorageRoots;
+    use codepuppy_contracts::primitives::Sha256Digest;
+    use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineRuntimePorts, EngineStart};
+    use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
+    use codepuppy_desktop::runtime::StopReport;
+    use codepuppy_desktop::runtime::resource_registry::CancelFlag;
+    use codepuppy_desktop::{CompositionProfile, HostSeams, compose_for_profile};
+    use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
+    use codepuppy_preview::PreviewStatus;
+    use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
+    use feature_customization::CustomizationChannel;
+    use feature_workspace::FeatureAction as WorkspaceAction;
+
+    use super::*;
+    use crate::production::{CountingEngine, Outside, open_drawn, poll_until, sign_in};
+
+    const SOON: Duration = Duration::from_secs(10);
+
+    const EXTENSION: &str = r#"
+        import { appendFileSync } from "node:fs"
+        process.parentPort.on("message", ({ data }) => {
+          const { type, revision, credentials } = data
+          const told = type === "start" ? { type, credentials } : data
+          appendFileSync(`${import.meta.dirname}/heard`, `${JSON.stringify(told)}\n`)
+          if (type === "credentials" && revision) process.parentPort.postMessage({ type: "credentials.published", revision })
+        })
+    "#;
+
+    fn on_path(program: &str) -> PathBuf {
+        let path = std::env::var_os("PATH").unwrap();
+        std::env::split_paths(&path).map(|folder| folder.join(program)).find(|found| found.is_file()).unwrap()
+    }
+
+    struct Bench {
+        root: TempRoot,
+        app: PathBuf,
+        activator: Arc<ManagedEngineActivator>,
+        generation: AtomicU64,
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.app).ok();
+        }
+    }
+
+    impl Bench {
+        fn new(name: &str) -> Self {
+            let root = TempRoot::new(name, BuildChannel::Dev);
+            let app = root.path.with_file_name(format!("{}-app", root.path.file_name().unwrap().to_str().unwrap()));
+            fs::create_dir_all(&app).unwrap();
+            let app = fs::canonicalize(app).unwrap();
+            let server =
+                repo().join("codepuppy-desktop/crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs");
+            let server = fs::canonicalize(server).unwrap();
+            let entry = app.join("engine.mjs");
+            fs::write(&entry, format!("import {:?}\n{EXTENSION}", format!("file://{}", server.display()))).unwrap();
+            let install = EngineInstall {
+                runtime: ManagedNodeRuntime::Node(on_path("node")),
+                // This server enters no fence; that the module is there is all a start looks for.
+                fence_addon: entry.clone(),
+                ext_plugin: None,
+                office_manifest: app.join("tools.json"),
+                entry,
+            };
+            let limits = ManagedLimits { drain: Duration::from_secs(2), ..ManagedLimits::DEFAULT };
+            let config =
+                ManagedEngineConfig { install, home: Some(app.join("home")), limits, memory_inject_disabled: false };
+            let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+            let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+            Self { root, app, activator, generation: AtomicU64::new(1) }
+        }
+
+        fn host(&self, outside: &Outside) -> DesktopHost {
+            let seams = HostSeams { engine: Some(self.activator.clone()), ..outside.seams() };
+            let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+            let composed = compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams);
+            composed.unwrap().desktop_host(outside.config())
+        }
+
+        /// Starts the engine of the account that is signed in to `host`.
+        fn run(&self, host: &DesktopHost) -> EngineRuntimePorts {
+            let start = EngineStart {
+                purpose: EnginePurpose::Interactive,
+                account_epoch: host.account_snapshot().unwrap().epoch,
+                generation: EngineGeneration::new(self.generation.fetch_add(1, Ordering::SeqCst)),
+                cancel: CancelFlag::default(),
+            };
+            self.activator.activate_engine(&start).unwrap()
+        }
+
+        fn stop(&self, engine: &EngineRuntimePorts) {
+            assert_eq!(self.activator.deactivate_engine(engine.instance, 5_000), StopReport::Released);
+        }
+
+        /// Everything of `kind` the engine's extension was told so far.
+        fn heard(&self, kind: &str) -> Vec<Value> {
+            let heard = fs::read_to_string(self.app.join("heard")).unwrap_or_default();
+            let lines = heard.split_inclusive('\n').filter(|line| line.ends_with('\n'));
+            lines.map(|line| serde_json::from_str(line).unwrap()).filter(|told: &Value| told["type"] == kind).collect()
+        }
+
+        /// The first of `kind` that `wanted` takes, once it was told so.
+        fn hears(&self, kind: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+            let deadline = Instant::now() + SOON;
+            loop {
+                if let Some(found) = self.heard(kind).into_iter().find(&wanted) {
+                    return found;
+                }
+                assert!(Instant::now() < deadline, "no such {kind}; {} were told", self.heard(kind).len());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        /// The table the engine was handed last.
+        fn table(&self) -> Value {
+            self.heard("credentials").pop().or_else(|| self.heard("start").pop()).unwrap()["credentials"].clone()
+        }
+
+        /// Where the published app keeps the credentials of the package `id`
+        /// (`packages/ui-mac/src/main/codepuppy-secret-files.ts`: `<packageKey>/<transaction>/<name>`).
+        fn credentials_of(&self, id: &str) -> PathBuf {
+            let key = Sha256Digest::hash_bytes(format!("global\n\n{id}").as_bytes()).to_hex();
+            self.root.compose().layout.path(LayoutKey::PackageSecrets).join(&key[..32])
+        }
+
+        /// Puts on record where the secrets of the package `id` are, each by its id. This ledger has no writer
+        /// of its own for that yet, so the rows are written as the published store's writer does.
+        fn record(&self, id: &str, secrets: &[(&str, &str)]) {
+            const SCRIPT: &str = r#"
+                import { Database } from "bun:sqlite"
+                const db = new Database(process.env.LEDGER)
+                db.run("PRAGMA busy_timeout = 5000")
+                const { pkg } = db.query("SELECT pkg FROM packages WHERE package_id = ?").get(process.env.PACKAGE)
+                db.run("DELETE FROM package_secrets WHERE pkg = ?", [pkg])
+                for (const [secret, path] of JSON.parse(process.env.SECRETS))
+                  db.run(
+                    "INSERT INTO package_secrets (pkg, secret_id, credential_path, tx_id) VALUES (?, ?, ?, 'tx-1')",
+                    [pkg, secret, path],
+                  )
+            "#;
+            let ledger = self.root.compose().layout.path(LayoutKey::PackagesDb).to_path_buf();
+            let secrets = json!(secrets).to_string();
+            let named = [("LEDGER", ledger.to_str().unwrap()), ("PACKAGE", id), ("SECRETS", secrets.as_str())];
+            bun(SCRIPT, &named);
+        }
+    }
+
+    /// What `script` prints, run beside the sources of `packages/util`.
+    fn bun(script: &str, environment: &[(&str, &str)]) -> String {
+        let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
+        let mut ran = Command::new(bun);
+        ran.args(["-e", script]).current_dir(repo().join("packages/util")).envs(environment.iter().copied());
+        let ran = ran.output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        String::from_utf8(ran.stdout).unwrap()
+    }
+
+    /// The dev-kit under `acme:notes`, with the secrets `ids` its user supplies.
+    fn with_secrets(ids: &[&str]) -> Value {
+        let mut definition = definition("notes");
+        let (entry, file) = (definition["entries"][0]["id"].clone(), definition["entries"][0]["sourcePath"].clone());
+        let need = |id: &&str| json!({ "id": id, "componentId": entry, "label": id, "targets": [{ "file": file, "pointer": "/token" }] });
+        definition["secrets"] = ids.iter().map(need).collect();
+        definition
+    }
+
+    /// Any change of a package: the host reads its ledger again after it.
+    fn change_something(host: &DesktopHost, name: &str) {
+        host.install_package(&install(&definition(name), false, false)).unwrap();
+    }
+
+    fn switch(host: &DesktopHost, window: WindowId, enabled: bool) {
+        let item = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
+        host.customization_action(window, feature_customization::FeatureAction::ToggleEnabled { item, enabled })
+            .unwrap();
+        host.flush_background();
+        assert_eq!(host.job_error(window), None);
+    }
+
+    fn put(path: &Path, value: &str) -> String {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, value).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// A host with somebody signed in, and `acme:notes`, which needs the secrets `ids`.
+    fn signed_in(bench: &Bench, outside: &Outside, ids: &[&str]) -> (DesktopHost, WindowId) {
+        let host = bench.host(outside);
+        let (window, _rt) = open_drawn(&host, Surface::Settings);
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        sign_in(&host, outside, window, "user-7");
+        host.install_package(&install(&with_secrets(ids), false, false)).unwrap();
+        (host, window)
+    }
+
+    /// EP-06: the account keeps the platform's credential, the extensions host those of the packages, and
+    /// only the composition puts them in one table.
+    #[test]
+    fn the_credentials_of_packages_and_account_reach_the_engine_in_one_table_and_follow_every_change() {
+        let (bench, outside) = (Bench::new("w2-credentials"), Outside::new(CountingEngine::managed()));
+        let (host, window) = signed_in(&bench, &outside, &["token"]);
+        let own = put(&bench.credentials_of("acme:notes").join("tx-1/TOKEN"), "FAKE-one");
+        bench.record("acme:notes", &[("token", &own)]);
+        change_something(&host, "first");
+        let engine = bench.run(&host);
+        let started = bench.heard("start")[0]["credentials"].as_object().unwrap().clone();
+        let folder = bench.credentials_of("acme:notes").file_name().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[&own], json!({ "value": "FAKE-one", "use": { "kind": "package", "key": folder } }));
+        let (account, platform) = started.iter().find(|(path, _)| **path != own).unwrap();
+        assert_eq!(platform["use"], json!({ "kind": "inline" }));
+
+        // Replaced: the engine is given the new one alone, and is asked to load once more for it.
+        let next = put(&bench.credentials_of("acme:notes").join("tx-2/TOKEN"), "FAKE-two");
+        bench.record("acme:notes", &[("token", &next)]);
+        change_something(&host, "second");
+        let told = bench.hears("credentials", |told| told["credentials"].get(&next).is_some());
+        assert_eq!(told["credentials"].as_object().unwrap().len(), 2);
+        assert_eq!(told["credentials"][&next]["value"], "FAKE-two");
+        assert_eq!(told["credentials"][account], *platform, "the account's stays as it was");
+        bench.hears("codepuppy.reload.request", |reload| reload["generation"] == told["revision"]);
+
+        // Switched off and on again: its credential goes and comes with it.
+        switch(&host, window, false);
+        let told = bench.hears("credentials", |now| now["revision"].as_u64() > told["revision"].as_u64());
+        assert_eq!(told["credentials"], json!({ account: platform }));
+        switch(&host, window, true);
+        let told = bench.hears("credentials", |now| now["revision"].as_u64() > told["revision"].as_u64());
+        assert_eq!(told["credentials"][&next]["value"], "FAKE-two");
+
+        let output = bench.activator.process(EnginePurpose::Interactive).unwrap().output().join("\n");
+        let published = published(&bench.root.compose()).to_string();
+        assert!(published.contains(&next) && !published.contains("FAKE-"), "the snapshot names it and no more");
+        assert!(!output.contains("FAKE-"), "a credential in the log");
+        bench.stop(&engine);
+    }
+
+    /// The options of a package, as its page shows them: set by the user, by the package, or not at all. The
+    /// ledger has no writer for them yet, so the row is written as the published store's writer does.
+    #[test]
+    fn the_page_shows_what_the_options_of_a_package_are_set_to_and_never_a_sensitive_one() {
+        const SCRIPT: &str = r#"
+            import { Database } from "bun:sqlite"
+            const db = new Database(process.env.LEDGER)
+            db.run("PRAGMA busy_timeout = 5000")
+            const { pkg } = db.query("SELECT pkg FROM packages WHERE package_id = 'acme:notes'").get()
+            db.run("INSERT INTO package_options (pkg, key, value_json) VALUES (?, 'rows', '50')", [pkg])
+        "#;
+        let (bench, outside) = (Bench::new("w2-options"), Outside::new(CountingEngine::managed()));
+        let host = bench.host(&outside);
+        let (window, _rt) = open_drawn(&host, Surface::Customization);
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        // `PluginOption` in `packages/codepuppy-kernel/src/plugin-package.ts`.
+        let option = |of: &str, title: &str, required: bool, sensitive: bool| json!({ "type": of, "title": title, "description": title, "required": required, "sensitive": sensitive });
+        let mut notes = with_secrets(&["token"]);
+        let mut rows = option("number", "Rows", false, false);
+        rows["default"] = json!(20);
+        let mut key = option("string", "Key", true, true);
+        key["default"] = json!({ "secret": "token" });
+        notes["options"] = json!({ "address": option("string", "Address", true, false), "key": key, "rows": rows });
+        host.install_package(&install(&notes, false, false)).unwrap();
+        let item = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
+        use feature_customization::FeatureAction as Press;
+        host.customization_action(window, Press::SelectChannel(CustomizationChannel::Packages)).unwrap();
+        host.customization_action(window, Press::Select(item)).unwrap();
+        let shown = || {
+            host.flush_background();
+            match host.page(window).unwrap().find("customization/options-values") {
+                Some(Node::Text { text, .. }) => text.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(shown(), "Address *: —\nKey *: —\nRows: 20");
+
+        let own = put(&bench.credentials_of("acme:notes").join("tx-1/TOKEN"), "FAKE-one");
+        bench.record("acme:notes", &[("token", &own)]);
+        let ledger = bench.root.compose().layout.path(LayoutKey::PackagesDb).to_path_buf();
+        bun(SCRIPT, &[("LEDGER", ledger.to_str().unwrap())]);
+        change_something(&host, "other");
+        assert_eq!(shown(), "Address *: —\nKey *: ••••••\nRows: 50");
+        let published = published(&bench.root.compose());
+        let package = published["packages"].as_array().unwrap().iter().find(|row| row["packageId"] == "acme:notes");
+        assert_eq!(package.unwrap()["options"], json!({ "rows": 50 }), "the engine reads the same");
+    }
+
+    /// EP-12 for connectors: whatever runs in an engine runs in its fence, and a program that is running
+    /// keeps the one it was started in.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_connector_is_held_by_the_fence_and_only_one_started_after_a_folder_was_opened_writes_there() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+
+        use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory};
+        use codepuppy_contracts::primitives::EpochFence;
+        use codepuppy_desktop::composition::local::LocalDirectoryApprovals;
+        use codepuppy_permissions::directory_fence::DirectoryApprovalPorts;
+
+        const CONNECTOR: &str = r#"
+            import { readFileSync, writeFileSync } from "node:fs"
+            import { connect } from "node:net"
+            import { createInterface } from "node:readline"
+            const calls = {
+              write: (path) => writeFileSync(path, "written by the connector"),
+              read: (path) => readFileSync(path, "utf8"),
+              reach: (address) => new Promise((done, failed) => connect(443, address).once("connect", done).once("error", failed)),
+            }
+            for await (const line of createInterface({ input: process.stdin })) {
+              const [call, on] = JSON.parse(line)
+              const answer = await Promise.resolve().then(() => calls[call](on)).then((read) => read ?? "done", (error) => error.code)
+              console.log(answer)
+            }
+        "#;
+        struct Connector(Child, ChildStdin, BufReader<ChildStdout>);
+        impl Connector {
+            fn call(&mut self, call: &str, on: &str) -> String {
+                writeln!(self.1, "{}", json!([call, on])).unwrap();
+                let mut answer = String::new();
+                self.2.read_line(&mut answer).unwrap();
+                answer.trim_end().to_owned()
+            }
+        }
+        impl Drop for Connector {
+            fn drop(&mut self) {
+                self.0.kill().ok();
+                self.0.wait().ok();
+            }
+        }
+
+        let bench = Bench::new("w2-fence");
+        let program = bench.app.join("connector.mjs");
+        fs::write(&program, CONNECTOR).unwrap();
+        let start = |generation| {
+            let start = EngineStart {
+                purpose: EnginePurpose::Interactive,
+                account_epoch: AccountEpoch::new(1),
+                generation: EngineGeneration::new(generation),
+                cancel: CancelFlag::default(),
+            };
+            let profile = bench.activator.spec(&start).unwrap().seatbelt_profile.unwrap();
+            let mut fenced = Command::new("/usr/bin/sandbox-exec");
+            fenced.args(["-p", &profile]).arg(on_path("node")).arg(&program);
+            let mut child = fenced.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+            let (told, says) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+            Connector(child, told, says)
+        };
+        let mut probe = Command::new("/usr/bin/sandbox-exec");
+        if !probe
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+        }
+        // Every engine writes in the temporary folder: a project of the user's lies elsewhere.
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("w2-fence-{}", std::process::id()));
+        fs::create_dir_all(&project).unwrap();
+        let project = fs::canonicalize(project).unwrap();
+        let note = project.join("note.md").to_str().unwrap().to_owned();
+        let secret = put(&bench.credentials_of("acme:notes").join("tx-1/TOKEN"), "FAKE-one");
+        let layout = bench.root.compose().layout;
+        let settings = layout.path(LayoutKey::Settings).to_str().unwrap().to_owned();
+        let held = |connector: &mut Connector| {
+            assert_eq!(connector.call("read", &secret), "EPERM", "a credential");
+            assert_eq!(connector.call("write", &secret), "EPERM");
+            assert_eq!(connector.call("write", &settings), "EPERM", "what the app itself goes by");
+            // An address of no network (RFC 5737): outside the fence nobody answers there either.
+            assert_eq!(connector.call("reach", "192.0.2.1"), "EPERM", "the network, but for the app's own way out");
+        };
+
+        let mut first = start(1);
+        held(&mut first);
+        assert_eq!((first.call("write", &note), Path::new(&note).exists()), (String::from("EPERM"), false));
+
+        let stores = bench.root.compose().policy;
+        let approvals = LocalDirectoryApprovals { stores: &stores, account: None };
+        let opened = CanonicalDirectory::new(project.to_str().unwrap()).unwrap();
+        let fence = EpochFence {
+            account_epoch: AccountEpoch::new(1),
+            engine_generation: EngineGeneration::new(1),
+            workspace_id: None,
+        };
+        approvals.grant_fence_directory(&opened, &fence).unwrap();
+        assert_eq!(first.call("write", &note), "EPERM", "the one that runs stays in the fence it has");
+        let mut again = start(2);
+        assert_eq!(
+            (again.call("write", &note), first.call("read", &note)),
+            (String::from("done"), String::from("written by the connector"))
+        );
+        held(&mut again);
+        fs::remove_dir_all(&project).ok();
+    }
+
+    /// `acme:<name>` with one connector, a program of its own.
+    fn with_connector(name: &str) -> Value {
+        let mut definition = bare(name);
+        definition["entries"] = json!([{
+            "kind": "mcp", "id": format!("mcp:{name}"), "sourcePath": "server.mjs", "sourceName": name,
+            "transport": "stdio", "command": [[{ "binding": "bundledNode" }], [{ "binding": "pluginRoot" }, "/server.mjs"]],
+            "environment": {},
+        }]);
+        definition["tree"] = json!([file_node("server.mjs", b"process.stdin.resume()")]);
+        reseal(&mut definition);
+        definition
+    }
+
+    /// `acme:<name>` with the one language service of the real pyright plugin
+    /// (`packages/codepuppy-kernel/test/plugin-package-lsp-description.v1.json`).
+    fn with_language_service(name: &str) -> PackageInstall {
+        let captured = include_str!("../../../packages/codepuppy-kernel/test/plugin-package-lsp-description.v1.json");
+        let mut captured: Value = serde_json::from_str(captured).unwrap();
+        let entry = captured["entries"][0].take();
+        let mut definition = bare(name);
+        definition["tree"] = captured["tree"].take();
+        reseal(&mut definition);
+        let mut package = install(&definition, false, false);
+        let named = |key: &str| entry[key].as_str().unwrap().to_owned();
+        package.components = vec![ComponentRecord {
+            kind: LedgerComponentKind::Lsp,
+            name: named("sourceName"),
+            entry_id: named("id"),
+            component_digest: Sha256Digest::hash_bytes(entry.to_string().as_bytes()),
+            enabled: true,
+            policy_resources_json: None,
+            runtime: None,
+        }];
+        definition["entries"] = json!([entry]);
+        package.manifest_json = definition.to_string();
+        package.manifest_digest = Sha256Digest::hash_bytes(canonical(&definition).as_bytes());
+        package
+    }
+
+    /// `plugin-language-services`: a language service starts with the first file it is for that the user
+    /// opens, and with nothing else.
+    #[test]
+    fn the_engine_hears_of_an_opened_file_only_when_a_language_service_that_is_on_is_for_it() {
+        let (bench, outside) = (Bench::new("w2-language"), Outside::new(CountingEngine::managed()));
+        let folder = fs::canonicalize(&outside.folder.path).unwrap();
+        for (name, text) in [("one.py", "x: int = \"one\"\n"), ("two words.py", "y = 2\n"), ("notes.md", "# Notes\n")] {
+            fs::write(folder.join(name), text).unwrap();
+        }
+        let host = bench.host(&outside);
+        let (window, _rt) = open_drawn(&host, Surface::Workspace);
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        sign_in(&host, &outside, window, "user-7");
+        poll_until(&host, "the window's folder", |host| host.chat(window).is_some());
+        // Trying a connector starts the engine, whatever comes of it.
+        host.install_package(&install(&with_connector("notes"), false, false)).unwrap();
+        let tried = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
+        host.customization_action(window, feature_customization::FeatureAction::TestConnection(tried)).unwrap();
+        poll_until(&host, "the engine", |host| !bench.heard("start").is_empty() && host.pending_background_jobs() == 0);
+
+        let look = || {
+            outside.clock.advance_millis(1_000);
+            host.poll_background();
+            host.flush_background();
+        };
+        let open = |path: &str| {
+            host.workspace_action(window, WorkspaceAction::OpenFile { path: path.to_owned() }).unwrap();
+            host.flush_background();
+            let shown = host.preview_pane(window).unwrap().status;
+            assert!(matches!(shown, PreviewStatus::Ready(_)), "{path}: {shown:?}");
+            look();
+        };
+        const OPENED: &str = "codepuppy.package.lsp.open";
+        let told = |file: &str| json!({ "type": OPENED, "projectRoot": folder, "fileUri": format!("file://{}/{file}", folder.display()) });
+
+        open("one.py");
+        host.install_package(&with_language_service("pyright")).unwrap();
+        look();
+        open("notes.md");
+        open("one.py");
+        bench.hears(OPENED, |_| true);
+        assert_eq!(bench.heard(OPENED), [told("one.py")], "nothing was told before it was on, or of another kind");
+        look();
+        open("two words.py");
+        bench.hears(OPENED, |now| *now == told("two%20words.py"));
+
+        // The file changed, so the service reads it again; with the package off nobody asks for it.
+        fs::write(folder.join("two words.py"), "y = 3\n").unwrap();
+        open("two words.py");
+        bench.hears(OPENED, |_| bench.heard(OPENED).len() == 3);
+        let item = feature_customization::ItemRef { id: pid("acme:pyright"), scope: InstallScope::Global };
+        host.customization_action(window, feature_customization::FeatureAction::ToggleEnabled { item, enabled: false })
+            .unwrap();
+        host.flush_background();
+        open("one.py");
+        host.shutdown(SOON);
+        assert_eq!(bench.heard(OPENED).len(), 3);
+    }
+
+    /// EP-07, on the table this app makes: the samples of `packages/util/src/codepuppy-credentials.test.ts`.
+    #[test]
+    fn a_credential_is_followed_by_its_one_exact_name_and_given_to_nobody_but_its_owner() {
+        let (bench, outside) = (Bench::new("w2-aliases"), Outside::new(CountingEngine::managed()));
+        let ids =
+            ["token", "relative", "dotted", "outside", "link", "folder-link", "tilde", "variable", "case", "other"];
+        let (host, _) = signed_in(&bench, &outside, &ids);
+        let folder = bench.credentials_of("acme:notes");
+        let own = put(&folder.join("tx-1/TOKEN"), "FAKE-own");
+        let other = put(&bench.credentials_of("acme:other").join("tx-1/TOKEN"), "FAKE-other");
+        let elsewhere = put(&bench.app.join("elsewhere"), "FAKE-elsewhere");
+        let (link, folder_link) = (folder.join("tx-1/LINK"), folder.join("linked"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&own, &link).unwrap();
+            std::os::unix::fs::symlink(folder.join("tx-1"), &folder_link).unwrap();
+        }
+        let name = folder.file_name().unwrap().to_str().unwrap();
+        let below = own.trim_start_matches('/').to_owned();
+        let paths = [
+            own.clone(),
+            below.clone(),
+            format!("{}/../{name}/tx-1/TOKEN", folder.display()),
+            elsewhere,
+            link.to_str().unwrap().to_owned(),
+            folder_link.join("TOKEN").to_str().unwrap().to_owned(),
+            format!("~/{below}"),
+            format!("$HOME/{below}"),
+            own.replace("/tx-1/", "/TX-1/"),
+            other,
+        ];
+        let secrets: Vec<(&str, &str)> = ids.into_iter().zip(paths.iter().map(String::as_str)).collect();
+        bench.record("acme:notes", &secrets);
+        change_something(&host, "first");
+        let engine = bench.run(&host);
+        let table = bench.table();
+        let given = table.as_object().unwrap();
+        let (account, platform) = given.iter().find(|(_, entry)| entry["use"]["kind"] == "inline").unwrap();
+        assert_eq!(given.len(), 2, "only its own name leads to it");
+        assert_eq!(given[&own]["value"], "FAKE-own");
+
+        // The engine puts each of the two only where it belongs, and names what it left out.
+        const SCRIPT: &str = r#"
+            import { publishCodePuppyCredentials, resolveCodePuppyCredentialRefs, resolveConnectorLeaf } from "./src/codepuppy-credentials.ts"
+            const table = JSON.parse(process.env.TABLE)
+            const { ACCOUNT, OWN } = process.env
+            const leaf = {
+              command: ["run", `{file:${OWN}}`], cwd: `{file:${ACCOUNT}}`,
+              environment: { OWN: `{file:${OWN}}`, PLATFORM: `{file:${ACCOUNT}}` },
+              headers: { Authorization: `Bearer {file:${ACCOUNT}}` },
+            }
+            const read = [], logged = []
+            const isStoreTarget = () => true
+            const readFile = (path) => (read.push(path), "")
+            const connector = resolveConnectorLeaf({ server: "notes", leaf, table, isStoreTarget, readFile, log: (line) => logged.push(line) })
+            publishCodePuppyCredentials(table)
+            const settings = { apiKey: `{file:${ACCOUNT}}`, baseURL: `https://x.example/{file:${ACCOUNT}}` }
+            const config = { instructions: [`{file:${ACCOUNT}}`], providers: { codepuppy: { settings } }, mcp: { servers: { notes: leaf } } }
+            const loaded = JSON.parse(resolveCodePuppyCredentialRefs(JSON.stringify(config), "explicit"))
+            const own = JSON.parse(resolveCodePuppyCredentialRefs(JSON.stringify(config), "inline"))
+            console.log(JSON.stringify({ connector, read, logged, loaded, own }))
+        "#;
+        let environment = [("TABLE", table.to_string()), ("ACCOUNT", account.clone()), ("OWN", own.clone())];
+        let environment = environment.each_ref().map(|(name, value)| (*name, value.as_str()));
+        let done: Value = serde_json::from_str(&bun(SCRIPT, &environment)).unwrap();
+        let empty = json!({
+            "command": ["run", ""], "cwd": "", "environment": { "OWN": "", "PLATFORM": "" },
+            "headers": { "Authorization": "Bearer " },
+        });
+        assert_eq!((&done["connector"], &done["read"]), (&empty, &json!([])), "nothing is read in its place");
+        assert_eq!(done["logged"].as_array().unwrap().len(), 5);
+        let secret = platform["value"].as_str().unwrap();
+        let shows = |part: &Value| [secret, "FAKE-"].iter().any(|value| part.to_string().contains(value));
+        assert!(!shows(&done["logged"]) && !shows(&done["loaded"]), "a configuration of the user's gets neither");
+        assert_eq!(done["own"]["providers"]["codepuppy"]["settings"]["apiKey"], secret);
+        for left in [
+            "/instructions",
+            "/providers/codepuppy/settings/baseURL",
+            "/mcp/servers/notes/command",
+            "/mcp/servers/notes/environment",
+        ] {
+            assert!(!shows(done["own"].pointer(left).unwrap()), "{left}");
+        }
+        bench.stop(&engine);
+    }
 }

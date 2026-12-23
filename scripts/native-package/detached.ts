@@ -70,6 +70,7 @@ export function openCandidate(path: string) {
   return {
     bundle, candidate, files, runtime, manifest, published,
     archive: join(published, archive.filename),
+    cargoLock,
     cargoLockSha256: createHash("sha256").update(cargoLock).digest("hex"),
     /** Whose trust accepts the release. It would not be here without the first. */
     trusted: { acceptedByTestTrust: true, acceptedByPublishedTrust: false },

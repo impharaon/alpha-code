@@ -1,5 +1,5 @@
-// The G8 gate over a small workspace that has all of it, and over that workspace with one defect at a time. Run with
-// `bun test ./scripts/native-architecture/g8.test.ts`.
+// The G8 gate over a small workspace that has all of it, and over that workspace with one defect at a time. The test gate runs it
+// through `packages/ui-mac/src/main/native-architecture.fast.test.ts`.
 import { expect, test } from "bun:test"
 import { join, resolve } from "node:path"
 import { checkG8, collectG8Violations, G8_GATE, PRODUCT_ENTRIES } from "./g8"

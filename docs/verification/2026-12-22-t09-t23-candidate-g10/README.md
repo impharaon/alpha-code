@@ -85,8 +85,8 @@ bun scripts/native-package/verify-candidate.ts --bundle <该目录>/CodePuppyNat
 - 清单沿用现有 `ReleaseManifestV1` 与 ed25519 精确字节签名。原生校验器接受脚本写出的原文，拒绝多一个换行、改一个版本号、已吊销的密钥和已撤回的清单。
 - 密钥每次构建时生成，私钥不落盘。[正式信任文件](../../contracts/desktop-release-manifest.trust.json)不认这份清单。
 - 同样的输入得到逐字节相同的 SBOM，与顺序和时间无关。
-- G10 每次都用候选包自己的 `Cargo.lock` 重算 SBOM，并与签名清单里的摘要比对，没有跳过的情形。`g10-evidence.json` 记下 `cargoLockSha256` 与 `candidateBuildCommit`。工作树的 `Cargo.lock` 变了之后，G10 从该提交取原文件。
-- **因此构建候选包的提交必须一直能取到。** 如果 PR 以压缩方式合并、分支又被删除，`Cargo.lock` 之后再有改动时 G10 会失败，需要取回该提交，或者重新验证一个候选包。
+- G10 每次都用候选包自己的 `Cargo.lock` 重算 SBOM，并与签名清单里的摘要比对，没有跳过的情形。`g10-evidence.json` 记下 `cargoLockSha256` 与 `candidateBuildCommit`。工作树的 `Cargo.lock` 变了之后，G10 改用[随证据保存的原文件](release/Cargo.lock)，摘要不符即失败。
+- 原文件由 `verify-candidate.ts` 与其他发布样本一起写出。压缩合并后取不到构建候选包的提交，也不影响核对。
 - `latest-mac.yml` 由仓库自带的 `electron-updater` 6.8.9 解析，选中 arm64 压缩包。`latest.yml` 用样本文件核对了格式。
 
 ## 没有证明的

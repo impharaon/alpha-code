@@ -6,7 +6,7 @@
 // - package-layout: a package has the identifiers, folders and names the native code looks for.
 // - packaging-script: the builder and the detached check use those rules, and neither takes anything from an Electron build.
 // - release, sbom: the committed samples of a real candidate verify byte by byte, under the key of that candidate only, and the bill
-//   its signed manifest names can be made again from the lock file of the commit it was built from.
+//   its signed manifest names can be made again from the lock file it was built with, which is kept among those samples.
 // - platform-evidence: a platform is called verified only by facts of a host of that platform, over artifacts its release signs for
 //   that platform, with no process left behind.
 // - benchmarks: the committed T25 report is of a committed candidate, and everything `scripts/native-package/benchmarks.ts` asks of
@@ -253,8 +253,9 @@ function checkRelease(files: Map<string, string>, inputs: G10Inputs, report: Rep
 }
 
 /**
- * The lock file the candidate was built from. The dependencies go on after a candidate, and then it is the one of the commit the
- * evidence names. Without the very file the signed bill cannot be checked, which is a violation and no reason to skip it.
+ * The lock file the candidate was built from. The dependencies go on after a candidate, and then it is the copy kept with the
+ * evidence, or without one the file of the commit the evidence names, which no clone has once that commit was squashed. Without the
+ * very file the signed bill cannot be checked, which is a violation and no reason to skip it.
  */
 function candidateLock(files: Map<string, string>, inputs: G10Inputs, runtime: RuntimeManifest, report: Report) {
   const { release, candidate } = readEvidence(inputs)?.platforms?.["macOS-arm64"] ?? {}
@@ -263,9 +264,9 @@ function candidateLock(files: Map<string, string>, inputs: G10Inputs, runtime: R
   if (!/^[0-9a-f]{64}$/.test(digest ?? "") || !/^[0-9a-f]{40}$/.test(commit ?? "")) return refuse(`names no Cargo.lock by its digest and commit: ${digest} at ${commit}`)
   if (commit !== candidate?.sourceCommit || commit !== runtime.sourceCommit) return refuse(`the lock file is of ${commit}, the candidate of ${candidate?.sourceCommit} and its engine of ${runtime.sourceCommit}`)
   const here = files.get("Cargo.lock") ?? ""
-  const lock = sha256(here) === digest ? here : inputs.cargoLockAt(commit)
-  if (lock === undefined) return refuse(`Cargo.lock went on and ${commit} is not in this repository: fetch it, or verify a new candidate`)
-  if (sha256(lock) !== digest) return refuse(`Cargo.lock at ${commit} is not the file with the digest ${digest}`)
+  const lock = sha256(here) === digest ? here : (inputs.evidence.get(`${SAMPLES}/Cargo.lock`)?.toString("utf8") ?? inputs.cargoLockAt(commit))
+  if (lock === undefined) return refuse(`Cargo.lock went on, ${SAMPLES}/Cargo.lock is missing and ${commit} is not in this repository: restore the copy, or verify a new candidate`)
+  if (sha256(lock) !== digest) return refuse(`the Cargo.lock kept of ${commit} is not the file with the digest ${digest}`)
   return lock
 }
 

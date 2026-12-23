@@ -146,22 +146,29 @@ test("the release documents verify byte by byte and under their own key only", (
 
 test("the signed digest of the bill is checked whatever became of Cargo.lock", () => {
   const { cargoLockSha256, candidateBuildCommit } = JSON.parse(inputs.evidence.get(EVIDENCE_FILE)!.toString("utf8")).platforms["macOS-arm64"].release
-  const built = inputs.cargoLockAt(candidateBuildCommit)!
+  // The copy beside the evidence and not the commit: a squash merge leaves no clone with the commit of the candidate.
+  const kept = `${SAMPLES}/Cargo.lock`
+  const built = inputs.evidence.get(kept)!.toString("utf8")
   expect(new Bun.CryptoHasher("sha256").update(built).digest("hex")).toBe(cargoLockSha256)
-  /** The tree after a dependency went on, where `known` is what the repository has of the commit of the candidate. */
-  const moved = (tree: Tree, known: string | undefined = built): Tree => ({
-    files: new Map(tree.files).set("Cargo.lock", built + '\n[[package]]\nname = "one-more"\nversion = "1.0.0"\n'),
-    inputs: { ...tree.inputs, cargoLockAt: (commit) => (commit === candidateBuildCommit ? known : undefined) },
-  })
-  expect(found(moved(real()))).toEqual([])
+  /** The tree after a dependency went on, with `copy` beside the evidence and `known` at the commit of the candidate. */
+  const moved = (tree: Tree, { copy, known }: { copy?: string; known?: string } = { copy: built }): Tree => {
+    const evidence = new Map(tree.inputs.evidence)
+    evidence.delete(kept)
+    if (copy !== undefined) evidence.set(kept, Buffer.from(copy))
+    return {
+      files: new Map(tree.files).set("Cargo.lock", built + '\n[[package]]\nname = "one-more"\nversion = "1.0.0"\n'),
+      inputs: { ...tree.inputs, evidence, cargoLockAt: (commit) => (commit === candidateBuildCommit ? known : undefined) },
+    }
+  }
+  expect(found(moved(real())), "the copy, and a commit nobody has").toEqual([])
+  expect(found(moved(real(), { known: built })), "the commit, and no copy").toEqual([])
   const swapped = sample("runtime-manifest.json", (text) => text.replace(/"sha256": "[0-9a-f]{64}"/, `"sha256": "${"0".repeat(64)}"`))
   for (const tree of [swapped, moved(swapped)]) expect(found(tree)).toEqual(["sbom: digest", "sbom: candidate"])
 
   const [lock, mac] = ["sbom: Cargo.lock", "platform-evidence: macOS-arm64"]
-  const absent = moved(real())
-  absent.inputs.cargoLockAt = () => undefined
-  expect(found(absent), "a commit nobody has").toEqual([lock])
-  expect(found(moved(real(), built + "# another\n")), "another file at that commit").toEqual([lock])
+  expect(found(moved(real(), {})), "no copy, and a commit nobody has").toEqual([lock])
+  expect(found(moved(real(), { known: built + "# another\n" })), "another file at that commit").toEqual([lock])
+  expect(found(moved(real(), { copy: built + "# another\n", known: built })), "another file beside the evidence").toEqual([lock])
   const says: [string, (release: any, facts: any) => void, string[]][] = [
     ["no digest", (release) => delete release.cargoLockSha256, [lock]],
     ["another digest", (release) => (release.cargoLockSha256 = "0".repeat(64)), [lock]],

@@ -8,7 +8,8 @@
 // home and three variables. An older client's data root lies in that home, and its ledger is written to all the while. The
 // desktop runs where the kernel refuses it every file of the developer's; the engine, whose children need a sandbox of their
 // own, runs without that and is watched. With `--evidence` the findings replace the `macOS-arm64` part of
-// `<folder>/g10-evidence.json`, and the small release documents they speak of are copied beside it for the G10 gate.
+// `<folder>/g10-evidence.json`, and the small release documents they speak of and the `Cargo.lock` of the candidate are copied
+// beside it for the G10 gate.
 import { Database } from "bun:sqlite"
 import { execFileSync } from "node:child_process"
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -178,7 +179,7 @@ export function foreign(what: string, watched: Watched, folder: string, develope
 async function main() {
   const { values } = parseArgs({ options: { bundle: { type: "string" }, evidence: { type: "string" } } })
   if (!values.bundle) throw new Error("--bundle names the application to check")
-  const { bundle, candidate, files, runtime, manifest, published, archive, cargoLockSha256, trusted } = openCandidate(values.bundle)
+  const { bundle, candidate, files, runtime, manifest, published, archive, cargoLock, cargoLockSha256, trusted } = openCandidate(values.bundle)
   const developer = developerFolders()
   const channel = inspect(bundle, files)
   const links = linked(files, bundle)
@@ -299,6 +300,8 @@ async function main() {
       mkdirSync(samples, { recursive: true })
       for (const name of [MANIFEST_FILE, `${MANIFEST_FILE}.sig`, TRUST_FILE, manifest.updater.feeds[0].filename]) cpSync(join(published, name), join(samples, name))
       cpSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), join(samples, RUNTIME_MANIFEST))
+      // The bill is made again from it after the dependencies went on and the commit of the candidate was squashed away.
+      writeFileSync(join(samples, "Cargo.lock"), cargoLock)
       writeFileSync(file, `${JSON.stringify(evidence, null, 2)}\n`)
     }
   } finally {

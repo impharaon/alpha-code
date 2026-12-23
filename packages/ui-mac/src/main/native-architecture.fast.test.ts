@@ -1076,6 +1076,49 @@ const g5Mutations: Array<{ name: string; expected: string | RegExp; apply: (tree
     expected: "conversation.rs:7: show_reasoning_summaries of feature-conversation is not read from the committed settings",
     apply: edit("apps/desktop/src/application/conversation.rs", "= ui.general.show_reasoning_summaries", "= ui.general.auto_save"),
   },
+  // A name says nothing: what counts is where its value comes from, and every value it is given before the read.
+  ...[
+    {
+      name: "settings of the page's own under the usual name", line: 7, found: "a fixed value",
+      from: "ui = ui_value(&self.settings.shared_snapshot());\n        let show_reasoning = ui.", to: "settings = CodePuppySettings::default();\n        let show_reasoning = settings.",
+    },
+    { name: "a draft called settings", line: 7, found: "not read from the committed settings", from: "&self.settings.shared_snapshot()", to: "&self.draft.settings" },
+    {
+      name: "a value replaced in a branch", line: 9, found: "a fixed value",
+      from: "let show_reasoning = ui.general.show_reasoning_summaries;", to: "let mut show_reasoning = ui.general.show_reasoning_summaries;\n        if self.narrow() {\n            show_reasoning = false;\n        }",
+    },
+    {
+      name: "a value replaced on the next round of a loop", line: 10, found: "a fixed value",
+      from: "        conversation_binding::props(self.session, show_reasoning)\n",
+      to: "        let mut show_reasoning = show_reasoning;\n        while self.drawing() {\n            conversation_binding::props(self.session, show_reasoning);\n            show_reasoning = false;\n        }\n",
+    },
+    {
+      name: "a value given in the branches only", line: 11, found: "a fixed value",
+      from: "let show_reasoning = ui.general.show_reasoning_summaries;", to: "let show_reasoning;\n        if self.wide() {\n            show_reasoning = ui.general.show_reasoning_summaries;\n        } else {\n            show_reasoning = true;\n        }",
+    },
+    {
+      name: "a copy of the settings that was changed", line: 8, found: "a fixed value",
+      from: "        let show_reasoning = ui.", to: "        ui.general.show_reasoning_summaries = false;\n        let show_reasoning = ui.",
+    },
+    {
+      name: "a copy of the settings handed out to be changed", line: 8, found: "not read from the committed settings",
+      from: "        let show_reasoning = ui.", to: "        self.adjust(&mut ui);\n        let show_reasoning = ui.",
+    },
+    {
+      name: "a name a pattern binds again", line: 9, found: "not read from the committed settings",
+      from: "        conversation_binding::props(self.session, show_reasoning)\n",
+      to: "        if let Some(show_reasoning) = self.forced {\n            return conversation_binding::props(self.session, show_reasoning);\n        }\n        conversation_binding::props(self.session, show_reasoning)\n",
+    },
+  ].map(({ name, from, to, line, found }) => ({
+    name: "shown preference from " + name,
+    expected: `G5 apps/desktop/src/application/conversation.rs:${line}: show_reasoning_summaries of feature-conversation is ${found}`,
+    apply: edit("apps/desktop/src/application/conversation.rs", from, to),
+  })),
+  {
+    name: "shown preference replaced in the binding",
+    expected: "G5 apps/desktop/src/bindings/conversation.rs:4: show_reasoning_summaries of feature-conversation is a fixed value",
+    apply: edit("apps/desktop/src/bindings/conversation.rs", "    let mut props = ViewProps::new(session);\n", "    let mut props = ViewProps::new(session);\n    if session.is_new() { show_reasoning = false; }\n"),
+  },
   {
     name: "shown preference fixed in the binding",
     expected: "G5 apps/desktop/src/bindings/conversation.rs:4: show_reasoning_summaries of feature-conversation is a fixed value",
@@ -1103,6 +1146,22 @@ const g5Mutations: Array<{ name: string; expected: string | RegExp; apply: (tree
     apply: appendSource("apps/desktop/src/application/mod.rs", "use codepuppy_contracts::models::PreflightBlockReason as Reason;\nfn check(models: &[Model], model: &Model) -> Option<Reason> {\n    (!models.contains(model)).then_some(Reason::ByokNotRegistered)\n}"),
   },
   {
+    name: "verdict made under a type alias",
+    expected: /G5 apps\/desktop\/src\/application\/mod\.rs:\d+: the application makes the verdict PreflightBlockReason::NotReady itself; codepuppy-models decides it/,
+    apply: appendSource("apps/desktop/src/application/mod.rs", "use codepuppy_contracts::models::PreflightBlockReason;\ntype Why = PreflightBlockReason;\nfn check(ready: bool) -> Option<Why> {\n    (!ready).then_some(Why::NotReady)\n}"),
+  },
+  {
+    name: "verdict made under an alias of another module's alias",
+    expected: /G5 apps\/desktop\/src\/application\/conversation\.rs:\d+: the application makes the verdict PreflightBlockReason::NotReady itself/,
+    apply: tree => appendSource("apps/desktop/src/application/conversation.rs", "fn check(ready: bool) -> Option<PreflightBlockReason> {\n    type Short = super::Why;\n    (!ready).then_some(Short::NotReady)\n}")(
+      appendSource("apps/desktop/src/application/mod.rs", "pub(super) type Why = codepuppy_contracts::models::PreflightBlockReason;")(tree)),
+  },
+  {
+    name: "recovery table under a type alias",
+    expected: /G5 apps\/desktop\/src\/application\/mod\.rs:\d+: the application decides what follows from PreflightBlockReason; that is codepuppy-models's recovery/,
+    apply: appendSource("apps/desktop/src/application/mod.rs", "type Why = codepuppy_contracts::models::PreflightBlockReason;\nfn recover(reason: Why) -> u8 {\n    match reason {\n        Why::NotReady => 0,\n        Why::ByokNotRegistered => 1,\n    }\n}"),
+  },
+  {
     name: "recovery table in the application",
     expected: /G5 apps\/desktop\/src\/application\/mod\.rs:\d+: the application decides what follows from PreflightBlockReason; that is codepuppy-models's recovery/,
     apply: appendSource("apps/desktop/src/application/mod.rs", "use codepuppy_contracts::models::PreflightBlockReason;\nfn recover(reason: PreflightBlockReason) -> u8 {\n    match reason {\n        PreflightBlockReason::NotReady => 0,\n        PreflightBlockReason::ByokNotRegistered => 1,\n    }\n}"),
@@ -1114,12 +1173,30 @@ const g5Mutations: Array<{ name: string; expected: string | RegExp; apply: (tree
   },
 ]
 
+/** Other ways to write the same, none of which is a violation. */
+const g5Accepted: Array<{ name: string; from: string; to: string }> = [
+  { name: "the snapshot in a local called settings", from: "ui = ui_value(&self.settings.shared_snapshot())", to: "settings = self.settings.shared_snapshot();\n        let ui = ui_value(&settings)" },
+  { name: "the queue in a local", from: "&self.settings.shared_snapshot()", to: "&{\n            let queue = &self.settings;\n            queue.shared_snapshot()\n        }" },
+  { name: "the snapshot the host gives out", from: "&self.settings.shared_snapshot()", to: "&self.settings_snapshot()" },
+  {
+    name: "both ways read the settings", from: "show_reasoning = ui.general.show_reasoning_summaries",
+    to: "show_reasoning = if self.wide() { ui.general.show_reasoning_summaries } else { ui_value(&self.settings.shared_snapshot()).general.show_reasoning_summaries }",
+  },
+  { name: "a value given later, from the settings", from: "let show_reasoning = ui.", to: "let show_reasoning;\n        show_reasoning = ui." },
+  { name: "another member of the copy is changed", from: "        let show_reasoning = ui.", to: "        ui.general.open_files_with = String::new();\n        let show_reasoning = ui." },
+  { name: "another local of the same name", from: "        let show_reasoning = ui.general.show_reasoning_summaries;\n", to: "        {\n            let mut show_reasoning = true;\n            show_reasoning = false;\n        }\n        let show_reasoning = ui.general.show_reasoning_summaries;\n" },
+  { name: "a reaction under a type alias", from: "        matches!(stopped, Some(PreflightBlockReason::NotReady))", to: "        type Why = PreflightBlockReason;\n        stopped == Some(Why::NotReady) || matches!(stopped, Some(Why::ByokNotRegistered))" },
+]
+
 test("G5: a workspace following module-standards.json passes and every violation category fails at its location", () => {
   const tree = g5Workspace()
   expect(() => checkManifests(tree, rules, { requireCompleteWorkspace: true })).not.toThrow()
   expect(checkG5(tree, rules, moduleStandards)).toEqual({ crates: 23 })
   for (const mutation of g5Mutations) {
     expect(() => checkG5(mutation.apply(tree), rules, moduleStandards), mutation.name).toThrow(mutation.expected)
+  }
+  for (const { name, from, to } of g5Accepted) {
+    expect(() => checkG5(edit("apps/desktop/src/application/conversation.rs", from, to)(tree), rules, moduleStandards), name).not.toThrow()
   }
 })
 

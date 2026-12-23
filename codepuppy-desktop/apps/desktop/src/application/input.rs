@@ -1,7 +1,7 @@
 //! Input routing: keys and input-method events go to the focused text field or a bound command, a
 //! paste goes to the focused text field, and dropped files and folders to the chat and the workspace.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use codepuppy_platform::directory_identity;
 use codepuppy_ui::EditChord;
@@ -9,7 +9,7 @@ use feature_models::CustomProviderField;
 
 use self::background::HostApply;
 use super::*;
-use crate::shell::{DropInbox, DroppedPaths, EditedField, TextEditing};
+use crate::shell::{DropInbox, DroppedPaths, EditOrigin, EditedField, TextEditing};
 use crate::windows::PageTextField;
 
 /// Shown for each character composed into an API key.
@@ -96,7 +96,8 @@ impl DesktopHost {
         false
     }
 
-    /// Takes away the selected text an input method starts to write over.
+    /// Takes away the selected text an input method writes over. An open composition writes nothing: the
+    /// text stays, still selected, so that it is there when the composition is cancelled.
     pub(crate) fn edit_before_ime(
         &self,
         window: WindowId,
@@ -105,15 +106,21 @@ impl DesktopHost {
         editing: &mut TextEditing,
     ) {
         editing.follow(self.edited_field(window, focused));
-        let writes = matches!(event, Ime::Preedit(text, ..) | Ime::Commit(text) if !text.is_empty());
+        let writes = matches!(event, Ime::Commit(text) if !text.is_empty());
         if writes && editing.erase_selected(true) {
             self.replace_text(window, editing, String::new());
         }
     }
 
-    /// Remembers what became of the focused text, for an undo; `erased` when a key took a part of it away.
-    pub(crate) fn edit_done(&self, window: WindowId, focused: Option<&str>, erased: bool, editing: &mut TextEditing) {
-        editing.edited(self.edited_field(window, focused), erased);
+    /// Remembers what an edit from `origin` made of the focused text, for an undo.
+    pub(crate) fn edit_done(
+        &self,
+        window: WindowId,
+        focused: Option<&str>,
+        origin: EditOrigin,
+        editing: &mut TextEditing,
+    ) {
+        editing.edited(self.edited_field(window, focused), origin);
     }
 
     /// Adds the text of the clipboard to the focused text, in place of what is selected of it.
@@ -123,20 +130,19 @@ impl DesktopHost {
         let pasted = Ime::Commit(text);
         self.edit_before_ime(window, &pasted, focused, editing);
         let taken = self.handle_ime(window, &pasted, focused);
-        self.edit_done(window, focused, false, editing);
+        self.edit_done(window, focused, EditOrigin::Pasted, editing);
         taken
     }
 
     /// Paths were dropped on `window`. Which of them are folders is looked up off the frame, and left in
-    /// `inbox` for [`Self::take_dropped`].
+    /// `inbox` for [`Self::take_dropped`], with the chat they were dropped on.
     pub(crate) fn drop_paths(&self, window: WindowId, paths: &[PathBuf], inbox: &DropInbox) {
         let (paths, inbox) = (paths.to_vec(), Arc::clone(inbox));
+        let target = self.core.borrow().drop_target(window);
         let look_up = move || -> HostApply {
             let (folders, files) = paths.into_iter().partition(|path| directory_identity(path).is_ok());
-            Box::new(move |_, _, current| {
-                if current {
-                    lock(&inbox).push(DroppedPaths { folders, files });
-                }
+            Box::new(move |_, _, _| {
+                lock(&inbox).push(DroppedPaths { target, folders, files });
                 None
             })
         };
@@ -144,19 +150,20 @@ impl DesktopHost {
         self.record_intent_result(window, queued.map_err(HostError::from));
     }
 
-    /// Attaches the dropped files to the chat of `window` and opens the dropped folders: the first in
-    /// `window`, unless files stay with its chat, and every further one in a window of its own. The
-    /// window shows where they went, or why they went nowhere.
+    /// Attaches the dropped files to the chat they were dropped on and opens the dropped folders: the
+    /// first in `window`, unless files stay with its chat, and every further one in a window of its own.
+    /// The window shows where they went, or why they went nowhere. What was dropped under another
+    /// account goes nowhere; an engine that started since changes nothing.
     pub(crate) fn take_dropped(&self, window: WindowId, inbox: &DropInbox) {
         let dropped = std::mem::take(&mut *lock(inbox));
-        for DroppedPaths { folders, files } in dropped {
+        for DroppedPaths { target, folders, files } in dropped {
+            if target.account_epoch != self.core.borrow().fence().account_epoch {
+                continue;
+            }
             let mut taken = Ok(());
             let mut folders = folders.into_iter();
             if !files.is_empty() {
-                self.set_surface(window, Surface::Conversation);
-                for file in &files {
-                    taken = taken.and(self.attach_dropped(window, file));
-                }
+                taken = self.core.borrow_mut().attach_dropped(window, &target, files);
             } else if let Some(folder) = folders.next() {
                 self.set_surface(window, Surface::Workspace);
                 let path = folder.to_string_lossy().into_owned();
@@ -170,18 +177,6 @@ impl DesktopHost {
             }
             self.record_intent_result(window, taken);
         }
-    }
-
-    /// Attaches the file at `path` the way a typed path is attached; what the user typed there stays.
-    fn attach_dropped(&self, window: WindowId, path: &Path) -> Result<(), HostError> {
-        let put = |text: String| {
-            let mut core = self.core.borrow_mut();
-            core.windows.get_mut(&window).map(|state| std::mem::replace(&mut state.attachment_input, text))
-        };
-        let typed = put(path.to_string_lossy().into_owned()).ok_or(HostError::UnknownWindow)?;
-        let taken = self.conversation_action(window, ConversationAction::Attach);
-        put(typed);
-        taken
     }
 
     /// The settings text field `focused` names in `window`, when the window shows the settings
@@ -463,9 +458,12 @@ impl DesktopHost {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::io::Read;
+    use std::path::Path;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::session::PromptAdmission;
     use codepuppy_platform::{ManagedChild, ProcessSpec};
+    use codepuppy_session::{PromptOrigin, PromptReceipt};
     use codepuppy_ui::host::{A11yRole, Mods, Runtime};
     use feature_automation::INSTRUCTIONS_INPUT_KEY;
     use feature_conversation::{ATTACHMENT_INPUT, COMPOSER};
@@ -657,14 +655,59 @@ mod tests {
         hit(rt, Key::Command('z'), Mods::CMD);
     }
 
+    fn compose(rt: &mut Runtime<WindowShell>, composition: &str) {
+        rt.ime(Ime::Preedit(composition.to_owned(), None, Vec::new()));
+        rt.frame(0.0);
+    }
+
     fn drop_paths(host: &DesktopHost, rt: &mut Runtime<WindowShell>, paths: Vec<PathBuf>) {
         rt.drop_files(paths, None);
+        settle_drop(host, rt);
+    }
+
+    fn settle_drop(host: &DesktopHost, rt: &mut Runtime<WindowShell>) {
         // Once to tell the files from the folders, once for what each of them asks for.
         for _ in 0..3 {
             rt.frame(0.0);
             host.flush_background();
         }
         rt.frame(0.0);
+    }
+
+    /// Drops `paths` while the folder lane is busy, does `meanwhile` before anybody looked at them, and
+    /// lets the lane go on.
+    fn drop_paths_slowly(
+        host: &DesktopHost,
+        rt: &mut Runtime<WindowShell>,
+        paths: Vec<PathBuf>,
+        meanwhile: impl FnOnce(&DesktopHost, WindowId),
+    ) {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let busy = move || -> HostApply {
+            held.recv().ok();
+            Box::new(|_, _, _| None)
+        };
+        host.core.borrow_mut().submit_lane_work(None, LaneName::Folder, busy).unwrap();
+        // What the host changed since the last frame is drawn before anything is dropped on it.
+        rt.frame(0.0);
+        rt.drop_files(paths, None);
+        rt.frame(0.0);
+        assert_eq!(host.pending_background_jobs(), 2, "the dropped paths wait behind the busy lane");
+        meanwhile(host, rt.state.window());
+        rt.frame(0.0);
+        drop(release);
+        settle_drop(host, rt);
+    }
+
+    fn session(id: &str) -> Option<SessionId> {
+        Some(SessionId::new(id).unwrap())
+    }
+
+    /// The names of the files attached to the draft of `key`.
+    fn attached(host: &DesktopHost, key: &DraftKey) -> Vec<String> {
+        let snapshot = host.session_snapshot();
+        let held = snapshot.drafts.get(key).map(|draft| draft.attachments.clone()).unwrap_or_default();
+        held.into_iter().filter_map(|held| held.filename).collect()
     }
 
     fn value(rt: &Runtime<WindowShell>, field: &str) -> String {
@@ -732,6 +775,43 @@ mod tests {
         click(&mut rt, COMPOSER);
         write(&mut rt, "一");
         assert_eq!(host.draft(window), "原来的中文内容，加一");
+    }
+
+    #[test]
+    fn a_composition_over_the_selected_text_replaces_it_once_committed_and_leaves_it_when_cancelled() {
+        let host = host("compose-over");
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        for field in [COMPOSER, ATTACHMENT_INPUT] {
+            let cancels: [fn(&mut Runtime<WindowShell>); 2] = [
+                |rt| compose(rt, ""),
+                |rt| {
+                    rt.ime(Ime::Disabled);
+                    rt.frame(0.0);
+                },
+            ];
+            for cancel in cancels {
+                click(&mut rt, field);
+                select_all(&mut rt);
+                hit(&mut rt, Key::Backspace, Mods::NONE);
+                paste(&mut rt, "原来的中文草稿");
+                select_all(&mut rt);
+                compose(&mut rt, "n");
+                compose(&mut rt, "ni");
+                assert_eq!(value(&rt, field), "原来的中文草稿", "{field}: nothing is written yet");
+                cancel(&mut rt);
+                assert_eq!(value(&rt, field), "原来的中文草稿", "{field}: nothing was written");
+
+                // Some systems end the composition before they commit it.
+                compose(&mut rt, "ni hao");
+                compose(&mut rt, "");
+                commit(&mut rt, "你好");
+                assert_eq!(value(&rt, field), "你好", "{field}");
+                undo(&mut rt);
+                assert_eq!(value(&rt, field), "原来的中文草稿", "{field}: one step brings the replaced text back");
+            }
+        }
+        assert_eq!(host.draft(window), "原来的中文草稿");
     }
 
     #[test]
@@ -809,6 +889,37 @@ mod tests {
     }
 
     #[test]
+    fn undo_goes_back_to_an_empty_text_however_many_steps_that_takes() {
+        let host = host("undo-all");
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        click(&mut rt, COMPOSER);
+        write(&mut rt, "字");
+        write(&mut rt, &" 字".repeat(120));
+        for _ in 0..120 {
+            undo(&mut rt);
+        }
+        assert_eq!(host.draft(window), "字");
+        undo(&mut rt);
+        assert_eq!(host.draft(window), "");
+    }
+
+    #[test]
+    fn one_pasted_character_is_a_step_of_its_own_between_typed_ones() {
+        let host = host("undo-paste");
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        click(&mut rt, COMPOSER);
+        write(&mut rt, "ba");
+        paste(&mut rt, "好");
+        write(&mut rt, "cd");
+        for before in ["ba好", "ba", ""] {
+            undo(&mut rt);
+            assert_eq!(host.draft(window), before);
+        }
+    }
+
+    #[test]
     fn an_api_key_leaves_no_steps_to_bring_it_back_with() {
         let host = host("secret");
         let mut rt = live(&host, Surface::Models);
@@ -838,24 +949,125 @@ mod tests {
     fn dropped_files_are_attached_to_the_chat_and_what_was_typed_stays() {
         let host = host("drop-files");
         let folder = Folder::new("drop-files");
-        let files = vec![folder.with("第一份 报告.txt"), folder.with("图.png")];
+        let files = vec![folder.with("第一份 报告.txt"), folder.with("图.png"), folder.with("空格结尾 ")];
         let mut rt = live(&host, Surface::Settings);
         let window = rt.state.window();
         host.core.borrow_mut().windows.get_mut(&window).unwrap().attachment_input = String::from("/写了一半");
 
         drop_paths(&host, &mut rt, files);
         let key = host.draft_key(window).unwrap();
-        let names: Vec<_> =
-            host.session_snapshot().drafts[&key].attachments.iter().map(|held| held.filename.clone()).collect();
-        assert_eq!(names, [Some(String::from("第一份 报告.txt")), Some(String::from("图.png"))]);
+        assert_eq!(attached(&host, &key), ["第一份 报告.txt", "图.png", "空格结尾 "]);
         assert_eq!(host.window(window).unwrap().surface, Surface::Conversation, "the files show where they went");
         assert_eq!(read(&host, window, |state| state.attachment_input.clone()), "/写了一半");
         assert_eq!(host.job_error(window), None);
 
         // A file that is gone by the time it is read is said, and is not attached.
         drop_paths(&host, &mut rt, vec![folder.0.join("没有.txt")]);
-        assert_eq!(host.session_snapshot().drafts[&key].attachments.len(), 2);
+        assert_eq!(attached(&host, &key).len(), 3);
         assert!(host.job_error(window).is_some());
+    }
+
+    #[test]
+    fn a_file_dropped_on_one_session_stays_with_it_when_the_window_moves_to_another() {
+        let host = host("drop-switch");
+        let folder = Folder::new("drop-switch");
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        let draft_in = |id: &str, text: &str| {
+            host.open_chat_session(window, session(id)).unwrap();
+            host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+            host.draft_key(window).unwrap()
+        };
+        let second = draft_in("ses_b", "乙会话的草稿");
+        let first = draft_in("ses_a", "甲会话的草稿");
+
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("甲的资料.txt")], |host, window| {
+            host.open_chat_session(window, session("ses_b")).unwrap();
+            host.set_surface(window, Surface::Settings);
+        });
+        assert_eq!((attached(&host, &first), attached(&host, &second)), (vec![String::from("甲的资料.txt")], vec![]));
+        assert_eq!(host.job_error(window), None);
+        assert_eq!(host.draft_key(window).unwrap(), second, "the window stays in the session it moved to");
+        assert_eq!(host.window(window).unwrap().surface, Surface::Settings, "and on its page: the file is not there");
+        assert_eq!(host.draft(window), "乙会话的草稿");
+
+        // One that cannot be read is said, and offers the session of the window no path of the other.
+        let gone = folder.0.join("没有.txt");
+        host.open_chat_session(window, session("ses_a")).unwrap();
+        drop_paths_slowly(&host, &mut rt, vec![gone], |host, window| {
+            host.open_chat_session(window, session("ses_b")).unwrap();
+        });
+        assert_eq!((attached(&host, &first).len(), attached(&host, &second).len()), (1, 0));
+        assert!(host.job_error(window).is_some());
+        assert_eq!(read(&host, window, |state| state.attachment_input.clone()), "");
+    }
+
+    #[test]
+    fn a_file_dropped_on_a_new_chat_follows_it_into_the_session_it_becomes() {
+        let host = host("drop-new-chat");
+        let folder = Folder::new("drop-new-chat");
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        host.conversation_action(window, ConversationAction::EditDraft(String::from("先发出去"))).unwrap();
+        let slot = host.draft_key(window).unwrap();
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("后到.txt")], |host, window| {
+            let slot = host.draft_key(window).unwrap();
+            let directory = host.chat(window).unwrap().directory;
+            let mut core = host.core.borrow_mut();
+            let ids = Arc::clone(&core.ids);
+            let sent = core.session.prepare_prompt_submission(&slot, directory, PromptOrigin::Composer, &*ids).unwrap();
+            let message = sent.submission().message_id.clone();
+            core.session.begin_prompt_submission(sent);
+            let tag = ReceiptTag { window: Some(window), fence: core.fence() };
+            let receipt = PromptReceipt { admission: PromptAdmission::Admitted, probed: None };
+            core.prompt_ended(&tag, &slot, &message, receipt);
+        });
+        let became = host.draft_key(window).unwrap();
+        assert!(became.session.is_some());
+        assert_eq!((attached(&host, &became), attached(&host, &slot)), (vec![String::from("后到.txt")], vec![]));
+
+        // A session the window only moves to is not what the new chat became.
+        host.open_chat_session(window, None).unwrap();
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("留在新会话.txt")], |host, window| {
+            host.open_chat_session(window, became.session.clone()).unwrap();
+        });
+        assert_eq!((attached(&host, &became).len(), attached(&host, &slot)), (1, vec![String::from("留在新会话.txt")]));
+    }
+
+    #[test]
+    fn a_dropped_file_outlives_an_engine_start_but_neither_its_account_nor_its_folder() {
+        let host = host("drop-fences");
+        let folder = Folder::new("drop-fences");
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        let key = host.draft_key(window).unwrap();
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("引擎启动.txt")], |host, _| {
+            host.core.borrow_mut().server.engine_generation = EngineGeneration::new(9);
+        });
+        assert_eq!(attached(&host, &key), ["引擎启动.txt"], "an engine that starts takes no file away");
+
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("换了账号.txt")], |host, _| {
+            host.core.borrow_mut().account.published_epoch = AccountEpoch::new(9);
+        });
+        assert_eq!((attached(&host, &key).len(), host.job_error(window)), (1, None));
+
+        // The window left the folder, which another window still has open: the draft is there to go back to.
+        let elsewhere = |host: &DesktopHost, window: WindowId| {
+            let mut core = host.core.borrow_mut();
+            let chat = core.windows.get_mut(&window).unwrap().chat.as_mut().unwrap();
+            chat.workspace = WorkspaceId::new("wsp_2").unwrap();
+        };
+        let (other, here) = (live(&host, Surface::Conversation), host.chat(window));
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("离开了文件夹.txt")], elsewhere);
+        assert_eq!((attached(&host, &key).len(), host.job_error(window)), (2, None));
+
+        // No window has it open any more: nobody could find the draft again.
+        host.close_window(other.state.window());
+        host.core.borrow_mut().windows.get_mut(&window).unwrap().chat = here;
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("换了文件夹.txt")], elsewhere);
+        assert_eq!(host.job_error(window), Some(HostError::NoWorkspace));
+        let there = host.draft_key(window).unwrap();
+        assert_eq!((attached(&host, &key).len(), attached(&host, &there)), (2, vec![]));
     }
 
     #[test]
@@ -890,5 +1102,15 @@ mod tests {
         drop_paths(&host, &mut rt, vec![folder.with("图.png")]);
         assert_eq!(host.job_error(window), Some(HostError::NoWorkspace));
         assert_eq!(read(&host, window, |state| state.attachment_input.clone()), "");
+
+        // The folder that opens before the file was looked at takes it.
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("早到.txt")], |host, window| {
+            host.core.borrow_mut().windows.get_mut(&window).unwrap().chat = Some(ChatSlot {
+                workspace: WorkspaceId::new("wsp_1").unwrap(),
+                directory: CanonicalDirectory::new("/项目").unwrap(),
+                session: None,
+            });
+        });
+        assert_eq!(attached(&host, &host.draft_key(window).unwrap()), ["早到.txt"]);
     }
 }

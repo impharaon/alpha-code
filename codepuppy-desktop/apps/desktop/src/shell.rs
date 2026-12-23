@@ -9,13 +9,13 @@
 //! window the host has is put on it, whichever way it was opened.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::WindowId;
+use codepuppy_contracts::entities::{AccountEpoch, SessionId, WindowId};
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
 use codepuppy_ui::host::{
@@ -138,17 +138,25 @@ pub(crate) enum EditedField {
     Draft(DraftKey),
 }
 
+/// Where an edit of a text comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditOrigin {
+    /// A key or an input method, whether it wrote anything or not.
+    Typed,
+    /// A key that takes text away.
+    Erased,
+    Pasted,
+}
+
 /// What the last edit of a text did, to tell what the next one continues.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LastEdit {
     Typed,
     Erased,
+    Pasted,
     /// The selected text went for what comes next.
     Replaced,
 }
-
-/// How many steps back a text remembers.
-const UNDO_STEPS: usize = 100;
 
 /// The focused element, the field it edits and the text in it.
 type FocusedText = (String, EditedField, String);
@@ -228,16 +236,13 @@ impl TextEditing {
         if self.field.as_ref().is_some_and(|(_, field)| *field == EditedField::Page(api_key)) {
             return;
         }
-        if self.steps.len() == UNDO_STEPS {
-            self.steps.remove(0);
-        }
         self.steps.push(self.text.clone());
     }
 
-    /// Takes what an edit left; `erased` when it took a part of the text away. Letters typed after one
-    /// another are one step up to the next space, and so are characters erased; what was pasted, or
-    /// written with an input method, is a step of its own.
-    pub(crate) fn edited(&mut self, now: Option<FocusedText>, erased: bool) {
+    /// Takes what an edit from `origin` left. Letters typed after one another are one step up to the
+    /// next space, and so are characters erased. Several characters an input method writes at once
+    /// start a step, and what was pasted is a step of its own, a single character too.
+    pub(crate) fn edited(&mut self, now: Option<FocusedText>, origin: EditOrigin) {
         let text = match now {
             Some((key, field, text)) if self.field == Some((key.clone(), field.clone())) => text,
             other => return self.follow(other),
@@ -249,10 +254,11 @@ impl TextEditing {
             Some(added) => {
                 let mut typed = added.chars();
                 let letter = typed.next().is_some_and(|first| !first.is_whitespace()) && typed.next().is_none();
-                let continued = self.last == Some(LastEdit::Replaced) || (letter && self.last == Some(LastEdit::Typed));
-                Some((LastEdit::Typed, continued))
+                let edit = if origin == EditOrigin::Pasted { LastEdit::Pasted } else { LastEdit::Typed };
+                let goes_on = letter && edit == LastEdit::Typed && self.last == Some(LastEdit::Typed);
+                Some((edit, goes_on || self.last == Some(LastEdit::Replaced)))
             }
-            None => erased.then_some((LastEdit::Erased, self.last == Some(LastEdit::Erased))),
+            None => (origin == EditOrigin::Erased).then_some((LastEdit::Erased, self.last == Some(LastEdit::Erased))),
         };
         match edit {
             Some((edit, continued)) => {
@@ -268,8 +274,19 @@ impl TextEditing {
     }
 }
 
+/// What a window showed when paths were dropped on it. They are for that, whatever it shows once they
+/// are told apart.
+pub(crate) struct DropTarget {
+    /// The draft of its chat; `None` while it had no folder open.
+    pub(crate) draft: Option<DraftKey>,
+    pub(crate) account_epoch: AccountEpoch,
+    /// The sessions that had taken a message by then. One that has since may be what a new chat became.
+    pub(crate) sessions: BTreeSet<SessionId>,
+}
+
 /// The folders and the files among dropped paths, each in the order they were dropped.
 pub(crate) struct DroppedPaths {
+    pub(crate) target: DropTarget,
     pub(crate) folders: Vec<PathBuf>,
     pub(crate) files: Vec<PathBuf>,
 }
@@ -629,7 +646,7 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     let focused = tx.focused();
     shell.host.edit_before_ime(shell.window, event, focused, &mut shell.editing);
     let taken = shell.host.handle_ime(shell.window, event, focused);
-    shell.host.edit_done(shell.window, focused, false, &mut shell.editing);
+    shell.host.edit_done(shell.window, focused, EditOrigin::Typed, &mut shell.editing);
     taken
 }
 
@@ -655,7 +672,8 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let taken = shell.host.handle_key(shell.window, event, focused);
-    shell.host.edit_done(shell.window, focused, event.key == Key::Backspace, &mut shell.editing);
+    let origin = if event.key == Key::Backspace { EditOrigin::Erased } else { EditOrigin::Typed };
+    shell.host.edit_done(shell.window, focused, origin, &mut shell.editing);
     shell.show_new_windows();
     taken
 }

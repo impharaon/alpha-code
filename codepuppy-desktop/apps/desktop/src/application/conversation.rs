@@ -12,16 +12,17 @@ use codepuppy_ui::Message;
 use super::engine_use::TurnChange;
 use super::*;
 use crate::composition::engine::{EngineDemand, EngineHold};
+use crate::shell::DropTarget;
 
-/// A press on "attach" whose file is being read.
+/// A file that was attached and is being read.
 #[derive(Clone)]
 struct ReadingFile {
     window: WindowId,
     key: DraftKey,
     url: String,
-    /// What the user typed, for the field to show again when the file cannot be read.
+    /// The path for the field to show again when the file cannot be read; empty for none.
     typed: String,
-    /// The press put the file into the draft; it was not there before.
+    /// Attaching it put the file into the draft; it was not there before.
     added: bool,
 }
 
@@ -181,15 +182,76 @@ impl HostCore {
         Ok(())
     }
 
-    /// Attaches the file whose path `window` typed, seen from its chat's folder. Its chip shows at
-    /// once; the file is read off the frame, and the digest of an audio or video file starts its
-    /// transcript (#233).
+    /// What is dropped on `window` now is for.
+    pub(super) fn drop_target(&self, window: WindowId) -> DropTarget {
+        DropTarget {
+            draft: self.draft_key(window),
+            account_epoch: self.fence().account_epoch,
+            sessions: self.session.snapshot().admitted.keys().cloned().collect(),
+        }
+    }
+
+    /// The draft that files dropped on `target` go to, with `window` in the chat `shown` by now: the one
+    /// they were dropped on, or the one of the session that a new chat became since. Without a folder
+    /// open there was none, and it is the first chat the window has.
+    fn dropped_on(&self, target: &DropTarget, shown: Option<&DraftKey>) -> Option<DraftKey> {
+        let Some(asked) = &target.draft else { return shown.cloned() };
+        let admitted = &self.session.snapshot().admitted;
+        let became = shown.filter(|now| {
+            let started = |session| admitted.contains_key(session) && !target.sessions.contains(session);
+            asked.session.is_none() && now.workspace == asked.workspace && now.session.as_ref().is_some_and(started)
+        });
+        Some(became.unwrap_or(asked).clone())
+    }
+
+    /// Attaches `files` to the chat they were dropped on, whichever chat `window` is in by now. The
+    /// window shows them there only while it is still in that chat.
+    pub(super) fn attach_dropped(
+        &mut self,
+        window: WindowId,
+        target: &DropTarget,
+        files: Vec<PathBuf>,
+    ) -> Result<(), HostError> {
+        let shown = self.draft_key(window);
+        let key = self.dropped_on(target, shown.as_ref());
+        let stays = key == shown;
+        if stays {
+            self.switch_surface(window, Surface::Conversation);
+        }
+        // A folder that no window has open any more is another workspace when it is opened again: its
+        // drafts are out of reach.
+        let open = |key: &DraftKey| {
+            self.windows.contains_key(&window)
+                && self
+                    .windows
+                    .values()
+                    .filter_map(|state| state.chat.as_ref())
+                    .any(|chat| chat.workspace == key.workspace)
+        };
+        let key = key.filter(open).ok_or(HostError::NoWorkspace)?;
+        let mut taken = Ok(());
+        // One that is refused keeps none of the others away.
+        for path in files {
+            let typed = if stays { path.to_string_lossy().into_owned() } else { String::new() };
+            taken = taken.and(self.attach_file(window, key.clone(), path, typed));
+        }
+        taken
+    }
+
+    /// Attaches the file whose path `window` typed, seen from its chat's folder.
     fn attach_typed_file(&mut self, window: WindowId) -> Result<(), HostError> {
         let key = self.draft_key(window).ok_or(HostError::NoWorkspace)?;
         let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
         let folder = state.chat.as_ref().map(|chat| chat.directory.as_str()).ok_or(HostError::NoWorkspace)?;
         let path: PathBuf = Path::new(folder).join(state.attachment_input.trim());
         let typed = std::mem::take(&mut state.attachment_input);
+        self.attach_file(window, key, path, typed)
+    }
+
+    /// Attaches the file at `path` to the draft of `key`, a draft of `window`. Its chip shows at once; the
+    /// file is read off the frame, and the digest of an audio or video file starts its transcript
+    /// (#233). When it cannot be read, `window` says so and has `typed` in its field again.
+    fn attach_file(&mut self, window: WindowId, key: DraftKey, path: PathBuf, typed: String) -> Result<(), HostError> {
         let attachment = conversation_binding::file_attachment(&path);
         let name = attachment.filename.as_deref().unwrap_or_default();
         let media = classify_attachment(name, &attachment.mime).media().is_some();
@@ -245,7 +307,7 @@ impl HostCore {
         }
     }
 
-    /// Takes back a press on "attach": the draft and the field are as they were before it. Nothing
+    /// Takes back an attached file: the draft and the field are as they were before it. Nothing
     /// is left to take back once the draft was sent or the file removed.
     fn attachment_refused(&mut self, file: &ReadingFile) -> bool {
         use codepuppy_session::Command as SessionCommand;

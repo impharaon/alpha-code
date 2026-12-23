@@ -1,0 +1,227 @@
+//! The permission tier of a chat: it travels with each prompt as the agent the prompt names, and a chat
+//! goes on in the tier of its last message (execution-permissions EP-08).
+
+use codepuppy_contracts::entities::{EngineGeneration, MessageId};
+use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT, UNSANDBOXED_AGENT};
+use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::primitives::AmbiguousCause;
+use codepuppy_contracts::session::PromptAdmission;
+
+use super::{ScriptedEngine, ambiguous, dir, key, session};
+use crate::prompt::PromptOrigin;
+use crate::service::{SessionService, SubmitOutcome, send_prepared};
+use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
+use crate::{Command, DraftKey, LastAgent, ReconcileOutcome};
+
+fn engine() -> ScriptedEngine {
+    ScriptedEngine::new([], ReconcileOutcome::Absent)
+}
+
+fn choose(sessions: &mut SessionService, key: &DraftKey, tier: PermissionTier) {
+    sessions.apply(Command::SelectTier { key: key.clone(), tier }).unwrap();
+}
+
+/// Sends `text` from `key`; the agent the prompt named.
+fn send(
+    sessions: &mut SessionService,
+    key: &DraftKey,
+    text: &str,
+    engine: &ScriptedEngine,
+    ids: &SequentialIdMint,
+) -> Option<String> {
+    sessions.apply(Command::EditDraft { key: key.clone(), text: text.to_owned() }).unwrap();
+    sessions.submit_prompt(key, dir(), PromptOrigin::Composer, engine, ids).unwrap();
+    engine.sent.lock().unwrap().last().unwrap().agent.clone()
+}
+
+#[test]
+fn a_new_chat_is_automatic_and_each_tier_is_the_agent_its_prompt_names() {
+    for (tier, agent) in [
+        (PermissionTier::ReadOnly, Some(READONLY_AGENT)),
+        (PermissionTier::Ask, Some(ASK_AGENT)),
+        (PermissionTier::Auto, None),
+        (PermissionTier::FullUnsandboxed, Some(UNSANDBOXED_AGENT)),
+    ] {
+        let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+        let new = key(1, None);
+        assert_eq!(sessions.snapshot().tier(&new), Some(PermissionTier::Auto));
+        choose(&mut sessions, &new, tier);
+        assert_eq!(sessions.snapshot().tier(&new), Some(tier));
+        assert_eq!(send(&mut sessions, &new, "hi", &engine, &ids).as_deref(), agent, "{tier:?}");
+    }
+}
+
+#[test]
+fn a_chat_goes_on_in_the_tier_of_its_last_message_in_every_window_and_no_other_chat_does() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    let (chat, elsewhere, other) = (key(1, Some("ses_1")), key(2, Some("ses_1")), key(1, Some("ses_2")));
+    choose(&mut sessions, &chat, PermissionTier::Ask);
+    assert_eq!(sessions.snapshot().tier(&elsewhere), None, "it is chosen for the next message here");
+    assert_eq!(send(&mut sessions, &chat, "one", &engine, &ids).as_deref(), Some(ASK_AGENT));
+
+    assert_eq!(send(&mut sessions, &chat, "two", &engine, &ids).as_deref(), Some(ASK_AGENT), "nobody chose anew");
+    assert_eq!(sessions.snapshot().tier(&elsewhere), Some(PermissionTier::Ask));
+    assert_eq!(sessions.snapshot().tier(&other), None);
+    assert_eq!(send(&mut sessions, &elsewhere, "three", &engine, &ids).as_deref(), Some(ASK_AGENT));
+}
+
+/// The engine keeps the agent of a chat until a prompt names another one, so going back to automatic
+/// names one.
+#[test]
+fn a_chat_that_goes_back_to_automatic_names_the_agent_that_works_in_the_sandbox() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    let chat = key(1, Some("ses_1"));
+    choose(&mut sessions, &chat, PermissionTier::FullUnsandboxed);
+    assert_eq!(send(&mut sessions, &chat, "one", &engine, &ids).as_deref(), Some(UNSANDBOXED_AGENT));
+    choose(&mut sessions, &chat, PermissionTier::Auto);
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Auto));
+    assert_eq!(send(&mut sessions, &chat, "two", &engine, &ids).as_deref(), Some("build"));
+    assert_eq!(send(&mut sessions, &chat, "three", &engine, &ids).as_deref(), Some("build"));
+}
+
+/// A chat from before this host started may be read-only: saying it is automatic, or making it so, would
+/// give the assistant more than the user left it.
+#[test]
+fn a_chat_nothing_is_known_of_goes_on_as_the_engine_has_it_until_a_tier_is_chosen() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    let chat = key(1, Some("ses_1"));
+    assert_eq!(sessions.snapshot().tier(&chat), None);
+    assert_eq!(send(&mut sessions, &chat, "one", &engine, &ids), None);
+    assert_eq!(sessions.snapshot().tier(&chat), None);
+    choose(&mut sessions, &chat, PermissionTier::Auto);
+    assert_eq!(send(&mut sessions, &chat, "two", &engine, &ids).as_deref(), Some("build"));
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Auto));
+}
+
+/// A history read after a restart says what the last prompt of the chat went to.
+#[test]
+fn a_chat_from_before_this_start_goes_on_in_the_tier_its_history_says() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    let history = |id: &str, agent: Option<&str>| HistorySnapshot {
+        generation: EngineGeneration::new(1),
+        seq: EventSeq::new(0),
+        messages: Vec::new(),
+        execution: HistoryExecution::Idle,
+        inbox: Vec::new(),
+        last_agent: Some(LastAgent { message_id: MessageId::new(id).unwrap(), agent: agent.map(str::to_owned) }),
+    };
+    for (id, agent, tier) in [
+        ("ses_ask", Some(ASK_AGENT), PermissionTier::Ask),
+        ("ses_read", Some(READONLY_AGENT), PermissionTier::ReadOnly),
+        ("ses_open", Some(UNSANDBOXED_AGENT), PermissionTier::FullUnsandboxed),
+        ("ses_build", Some("build"), PermissionTier::Auto),
+        ("ses_own", None, PermissionTier::Auto),
+    ] {
+        let chat = key(1, Some(id));
+        assert_eq!(sessions.snapshot().tier(&chat), None, "{id}");
+        sessions.apply_history(session(id), history("msg_0", agent)).unwrap();
+        assert_eq!(sessions.snapshot().tier(&chat), Some(tier), "{id}");
+        assert_eq!(send(&mut sessions, &chat, "one", &engine, &ids).as_deref(), agent, "{id}");
+    }
+
+    // What was sent here since is not replaced by a history that is older than that.
+    let chat = key(1, Some("ses_ask"));
+    choose(&mut sessions, &chat, PermissionTier::ReadOnly);
+    send(&mut sessions, &chat, "two", &engine, &ids);
+    sessions.apply_history(session("ses_ask"), history("msg_0", Some(ASK_AGENT))).unwrap();
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
+    // Another client of the same engine sent there later.
+    sessions.apply_history(session("ses_ask"), history("msg_z", Some(ASK_AGENT))).unwrap();
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
+    // The engine's own agent has a name in the history. No prompt has to name it for that.
+    let own = key(1, Some("ses_own"));
+    sessions.apply_history(session("ses_own"), history("msg_z", Some("build"))).unwrap();
+    assert_eq!(send(&mut sessions, &own, "three", &engine, &ids), None);
+}
+
+/// The first prompt may be learned to be admitted only after the second one was.
+#[test]
+fn an_admission_learned_late_does_not_bring_an_earlier_tier_back() {
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+    let chat = key(1, Some("ses_1"));
+    choose(&mut sessions, &chat, PermissionTier::Auto);
+    send(&mut sessions, &chat, "one", &engine, &ids);
+    choose(&mut sessions, &chat, PermissionTier::ReadOnly);
+    send(&mut sessions, &chat, "two", &engine, &ids);
+    let first = engine.sent_ids()[0].clone();
+    sessions.settle_reconcile_probe(&first, ReconcileOutcome::Accepted).unwrap();
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
+}
+
+#[test]
+fn a_prompt_on_its_way_keeps_the_tier_it_was_sent_with_and_the_choice_made_since_is_for_the_next() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    let chat = key(1, None);
+    choose(&mut sessions, &chat, PermissionTier::ReadOnly);
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("one") }).unwrap();
+    let prepared = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+    let submission = prepared.submission().clone();
+    sessions.begin_prompt_submission(prepared);
+
+    choose(&mut sessions, &chat, PermissionTier::FullUnsandboxed);
+    let record = &sessions.snapshot().submissions[&submission.message_id];
+    assert_eq!(record.submission.agent.as_deref(), Some(READONLY_AGENT));
+    let sent = sessions.settle_prompt_submission(&submission.message_id, send_prepared(&engine, &submission)).unwrap();
+    let SubmitOutcome::Admitted { session_id: Some(started), draft_cleared: true, .. } = sent else {
+        panic!("the choice is no edit of the text that was sent: {sent:?}")
+    };
+
+    // The new chat became a session: the choice goes along, and the next new chat starts automatic.
+    sessions.bind_submissions(&chat, &started);
+    let bound = DraftKey { session: Some(started.clone()), ..chat.clone() };
+    assert_eq!(sessions.snapshot().tier(&bound), Some(PermissionTier::FullUnsandboxed));
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Auto));
+    let other_window = DraftKey { session: Some(started), ..key(2, None) };
+    assert_eq!(
+        sessions.snapshot().tier(&other_window),
+        Some(PermissionTier::ReadOnly),
+        "the last message was read-only"
+    );
+    assert_eq!(send(&mut sessions, &bound, "two", &engine, &ids).as_deref(), Some(UNSANDBOXED_AGENT));
+}
+
+/// Another window may have changed the tier of the chat meanwhile; the same words under another agent
+/// would be another message, and the engine might answer both.
+#[test]
+fn a_prompt_whose_outcome_is_unknown_is_sent_again_as_the_same_message() {
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let engine = ScriptedEngine::new(
+        [ambiguous(AmbiguousCause::Timeout), PromptAdmission::Admitted, PromptAdmission::Admitted],
+        ReconcileOutcome::StillUnknown,
+    );
+    let (chat, elsewhere) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    send(&mut sessions, &chat, "one", &engine, &ids);
+    choose(&mut sessions, &elsewhere, PermissionTier::Ask);
+    send(&mut sessions, &elsewhere, "other", &engine, &ids);
+    send(&mut sessions, &chat, "one", &engine, &ids);
+    let sent = engine.sent_ids();
+    assert_eq!((sent.len(), &sent[0]), (3, &sent[2]), "the engine admits it once");
+
+    // What the user chooses is another message all the same.
+    let refused = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+    let last = key(3, Some("ses_3"));
+    send(&mut sessions, &last, "one", &refused, &ids);
+    choose(&mut sessions, &last, PermissionTier::ReadOnly);
+    assert_eq!(send(&mut sessions, &last, "one", &refused, &ids).as_deref(), Some(READONLY_AGENT));
+    assert_ne!(refused.sent_ids()[0], refused.sent_ids()[1]);
+    assert!(sessions.snapshot().admitted.contains_key(&session("ses_3")), "the second one was admitted");
+}
+
+#[test]
+fn a_tier_overrides_the_agent_the_user_picked_until_the_chat_is_automatic_again() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    let chat = key(1, Some("ses_1"));
+    let pick = |sessions: &mut SessionService| {
+        let agent = Some(String::from("reviewer"));
+        sessions.apply(Command::SetDraftAgent { key: chat.clone(), agent }).unwrap();
+    };
+    pick(&mut sessions);
+    choose(&mut sessions, &chat, PermissionTier::Ask);
+    assert_eq!(send(&mut sessions, &chat, "one", &engine, &ids).as_deref(), Some(ASK_AGENT));
+    pick(&mut sessions);
+    choose(&mut sessions, &chat, PermissionTier::Auto);
+    assert_eq!(send(&mut sessions, &chat, "two", &engine, &ids).as_deref(), Some("reviewer"));
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Auto));
+    assert_eq!(send(&mut sessions, &chat, "three", &engine, &ids).as_deref(), Some("reviewer"), "it stays");
+}

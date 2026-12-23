@@ -6,12 +6,12 @@
 //! Those happen when a capability is first used, off the UI thread.
 
 use std::any::type_name;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use codepuppy_account::{EnvironmentTier, ProcessEndpointOverrides};
+use codepuppy_account::{EnvironmentTier, GatewayError, ProcessEndpointOverrides};
 use codepuppy_automation::AutomationEnginePort;
 use codepuppy_cloud::CloudTransportPort;
-use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
@@ -20,15 +20,16 @@ use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::proxy::DirectDialer;
+use codepuppy_platform::web_surface::{BackendOperation, EpochWipeReport, PreviewSurfaces, WebsiteSession};
 use codepuppy_platform::{
     BrowserError, BrowserOpener, CatalogSignatureVerifier, CloudRouteTable, Ed25519Verifier, EgressProxyHost,
-    HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, ManagedWebSurfaceCarrier, MasterKey,
-    MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway, PlatformCloudTransport,
-    PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs, ProxyFence,
-    PtySupervisor, SecretSource, SignInClient, SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure,
-    WebOrigin,
+    EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, ManagedWebSurfaceCarrier,
+    MasterKey, MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway, PlatformCloudTransport,
+    PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs,
+    PreviewDocumentSource, ProxyFence, PtySupervisor, SecretSource, SignInClient, SystemBrowserOpener, SystemClock,
+    SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceError, WebSurfaceHandle,
 };
-use codepuppy_preview::PreviewReadPort;
+use codepuppy_preview::{PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
 use codepuppy_storage::{CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, resolve_data_layout};
 use codepuppy_workspace::WorkspaceFsPorts;
@@ -42,9 +43,10 @@ use super::profiles::{ComposedHost, CompositionProfile};
 use super::terminals::terminals;
 use super::uploads::UploadShelf;
 use super::{
-    Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder, WalletPagePort, boot_id_mint,
-    compose_with_sealer,
+    AccountEpochSink, Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder,
+    WalletPagePort, boot_id_mint, compose_with_sealer,
 };
+use crate::application::PreviewViewsPort;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
 use crate::bindings::account::{AccountGateway, process_endpoints};
@@ -225,7 +227,6 @@ pub struct ProductionPorts {
     pub account_link: Arc<AccountLink>,
     /// The isolated web surfaces, on the storage partitions of this data root.
     pub web_surfaces: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
-    pub wallet_page: Arc<dyn WalletPagePort>,
     pub catalog_feed: Arc<dyn CatalogFeedPort>,
     pub uploads: Arc<UploadShelf>,
     pub egress: Arc<EngineEgress>,
@@ -322,10 +323,16 @@ impl HostEnvironment {
     }
 
     /// The environment over `ports` as they are.
-    pub(super) fn connected(ports: ProductionPorts) -> Result<HostEnvironment, CompositionError> {
+    pub(crate) fn connected(ports: ProductionPorts) -> Result<HostEnvironment, CompositionError> {
         let gateway = ports
             .account_gateway
             .ok_or(CompositionError::MissingProvider { capability: "account.sign-in", port: "AccountGateway" })?;
+        let previews = PaneViews {
+            carrier: Arc::clone(&ports.web_surfaces),
+            surfaces: PreviewSurfaces::new(Arc::clone(&ports.web_surfaces)),
+        };
+        let website = SignInEndpoints(Arc::clone(&ports.account_link));
+        let wallet = Arc::new(WalletSurface { carrier: ports.web_surfaces, website, open: Mutex::default() });
         Ok(HostEnvironment {
             clock: ports.clock,
             ids: ports.ids,
@@ -335,8 +342,8 @@ impl HostEnvironment {
             secrets: ports.secrets,
             process_endpoints: ports.process_endpoints,
             tier: EnvironmentTier::Prod,
-            web_surfaces: Some(ports.web_surfaces),
-            wallet_page: Some(ports.wallet_page),
+            web_surfaces: Some(wallet.clone()),
+            wallet_page: Some(wallet),
             catalog_feed: Some(ports.catalog_feed),
             uploads: ports.uploads,
             egress: Some(ports.egress),
@@ -358,10 +365,88 @@ impl HostEnvironment {
             pty: Some(ports.pty),
             customization: Some(ports.customization),
             preview_reader: ports.preview_reader.map(Wired::into_port),
+            preview_views: Some(Arc::new(previews)),
             account_link: Some(ports.account_link),
             diagnostics: ports.diagnostics,
             start: StartOrder::AfterFirstFrame,
         })
+    }
+}
+
+// ── the previews ─────────────────────────────────────────────────────────────────────────────
+
+/// The web views of the preview panes, on the carrier the wallet is on: a new account ends them all.
+struct PaneViews {
+    carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
+    surfaces: PreviewSurfaces<PlatformWebSurfaceBackend>,
+}
+
+impl PreviewViewsPort for PaneViews {
+    fn serve_documents(&self, source: Arc<dyn PreviewDocumentSource>) {
+        self.carrier.backend().serve_documents(source);
+    }
+
+    fn follow_panes(&self, panes: &Snapshot) -> Vec<(WindowId, WebSurfaceError)> {
+        // Nothing in this build runs the proxy of an MCP application, so none is bound and none opens.
+        self.surfaces.follow_panes(panes, |_| None)
+    }
+}
+
+// ── the wallet ───────────────────────────────────────────────────────────────────────────────
+
+/// Path of the wallet page below the website.
+const WALLET_PATH: &str = "/wallet";
+
+/// The wallet of the account that is signed in: an isolated surface with a partition of its own, signed
+/// in with the session the website answered with for that very account. The user's browser takes no part
+/// in it: it may be signed in as somebody else. Nothing in this build draws the surface yet, so what the
+/// user sees of an open wallet is that it is, and where.
+struct WalletSurface {
+    carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
+    /// Which website the account signed in to: the one that answers with its session.
+    website: SignInEndpoints,
+    /// The surface that was opened last. The carrier closes it when its account goes.
+    open: Mutex<Option<WebSurfaceHandle>>,
+}
+
+impl WalletSurface {
+    /// Opens the wallet of `epoch` with `session`. One that comes after its account is gone opens nothing
+    /// and is no failure.
+    fn open_with(&self, epoch: AccountEpoch, session: WebsiteSession) -> EpochWipeReport {
+        let website = self.website.endpoints(None).map(|endpoints| endpoints.web.to_string());
+        let url = website.map(|web| format!("{}{WALLET_PATH}", web.trim_end_matches('/'))).unwrap_or_default();
+        let opened = self.carrier.open_wallet(epoch, &url, session);
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = opened.as_ref().ok().copied();
+        let failure = match opened {
+            Ok(_) => return EpochWipeReport { wallet: Some(url), ..EpochWipeReport::default() },
+            Err(WebSurfaceError::StaleAccountEpoch) => return EpochWipeReport::default(),
+            Err(WebSurfaceError::Backend(operation)) => operation,
+            Err(_) => BackendOperation::Create,
+        };
+        EpochWipeReport { failures: vec![failure], ..EpochWipeReport::default() }
+    }
+}
+
+impl AccountEpochSink for WalletSurface {
+    fn account_epoch_changed(&self, epoch: AccountEpoch, owner: WalletOwner) -> EpochWipeReport {
+        match owner {
+            WalletOwner::Vouched(session) => self.open_with(epoch, session),
+            owner => self.carrier.account_epoch_changed(epoch, owner),
+        }
+    }
+
+    fn wipe_ended_epochs(&self) -> EpochWipeReport {
+        self.carrier.wipe_ended_epochs()
+    }
+}
+
+impl WalletPagePort for WalletSurface {
+    /// The page is the one the session was handed over for. Without one there is no page of the account
+    /// to show, here or anywhere else.
+    fn open_wallet_page(&self) -> Result<(), GatewayError> {
+        let open = *self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let shown = open.and_then(|open| self.carrier.policy(open));
+        shown.map(drop).ok_or(GatewayError::Unavailable)
     }
 }
 
@@ -417,11 +502,10 @@ pub fn production_ports(
     let uploads = Arc::new(UploadShelf::default());
     let catalog = PlatformModelCatalog::new(Arc::clone(&http), link.clone());
     let cloud = PlatformCloudTransport::new(Arc::clone(&http), link.clone(), link.clone(), routes, uploads.clone());
-    let proxy = || {
-        let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
-        Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence))
-    };
-    let egress = Arc::new(EngineEgress::new(proxy(), proxy(), egress_listener));
+    // The one engine there is, for conversations and automation runs alike, leaves through one proxy.
+    let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
+    let engines = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
+    let egress = Arc::new(EngineEgress::new(Arc::clone(&engines), engines, egress_listener));
     if let Some(desk) = egress.desk() {
         desk.send_engines_to(Arc::new(EngineDestinations {
             account: Arc::clone(&link),
@@ -438,7 +522,8 @@ pub fn production_ports(
             account_epoch: FIRST_EPOCH,
             generation: FIRST_GENERATION,
         };
-        Arc::new(LazyEngine::new(activator, site, Arc::clone(&clock), Arc::clone(&ids), Arc::clone(&diagnostics)))
+        let engine = LazyEngine::new(activator, site, Arc::clone(&clock), Arc::clone(&ids), Arc::clone(&diagnostics));
+        Arc::new(engine.primary_only().with_models_at_rest(Arc::clone(&link), composition.layout.clone()))
     });
     let registration = engine.clone().map(|engine| {
         let file: Arc<dyn RegistrationSource> =
@@ -479,7 +564,6 @@ pub fn production_ports(
         process_endpoints,
         diagnostics,
         web_surfaces: Arc::new(web_surfaces),
-        wallet_page: Arc::new(gateway.clone()),
         catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link) }),
         account_link: link,
         uploads,

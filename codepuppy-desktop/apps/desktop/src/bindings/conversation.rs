@@ -2,18 +2,25 @@
 //! translation between the page's scroll position and the anchor the session domain keeps. It
 //! decides nothing; the approval card it shows is the approval desk's.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{CanonicalDirectory, PartId, SessionId, ToolOrigin};
+use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::session::{ElicitationField, ElicitationFieldKind};
 use codepuppy_permissions::can_remember;
 use codepuppy_permissions::fingerprint::classify_risk;
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent};
-use codepuppy_session::tool_display::{ToolCallStatus, ToolProvenance};
-use codepuppy_session::{AttachmentRef, DraftKey, ScrollAnchor, Snapshot as SessionSnapshot, TranscriptPrefetchState};
+use codepuppy_session::tool_display::{ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance};
+use codepuppy_session::{
+    AttachmentRef, DraftKey, Elicitation, ElicitationState, ScrollAnchor, Snapshot as SessionSnapshot,
+    TranscriptPrefetchState,
+};
 use feature_conversation::{
-    AttachmentChipView, ChipStatus, ExecutionView, InlineApprovalView, ProvenanceView, QueuedPromptView,
-    SubmissionState, TimelineAnchor, TimelineItemView, ToolCardView, ToolStatusView, ViewProps,
+    AttachmentChipView, ChatView, ChipStatus, ElicitationControl, ElicitationFieldView, ElicitationStatus,
+    ElicitationView, ExecutionView, InlineApprovalView, ProvenanceView, QueuedPromptView, SubmissionState,
+    TimelineAnchor, TimelineItemView, ToolCardView, ToolStatusView, ViewProps,
 };
 
 use crate::application::approval_desk::PendingApproval;
@@ -76,6 +83,36 @@ pub fn file_attachment(path: &Path) -> AttachmentRef {
     }
 }
 
+/// Which tool cards of a window are open: what the settings say of commands and file edits, but for the
+/// cards the window turned over.
+#[derive(Clone, Copy, Debug)]
+pub struct ToolCardFolds<'a> {
+    pub shell_expanded: bool,
+    pub edit_expanded: bool,
+    pub turned: &'a BTreeSet<PartId>,
+}
+
+impl ToolCardFolds<'_> {
+    /// Whether the card of the call `id` is open; `None` for a tool whose cards do not fold.
+    fn expanded(&self, id: &PartId, tool: &ToolDisplaySnapshotV1) -> Option<bool> {
+        if tool.origin != ToolOrigin::Builtin {
+            return None;
+        }
+        let by_default = match tool.canonical_id.as_str().rsplit(':').next()? {
+            "shell" | "bash" => self.shell_expanded,
+            "edit" | "write" | "patch" | "apply_patch" | "multiedit" => self.edit_expanded,
+            _ => return None,
+        };
+        Some(by_default != self.turned.contains(id))
+    }
+}
+
+/// The part the row `item` of the page shows, when it is a tool call.
+pub fn tool_call_at(session: &SessionSnapshot, id: &SessionId, item: usize) -> Option<PartId> {
+    let part = session.timeline(id)?.messages().iter().flat_map(|message| &message.parts).nth(item)?;
+    matches!(part.content, PartContent::ToolCall(_)).then(|| part.id.clone())
+}
+
 fn timeline_items(session: &SessionSnapshot, id: &SessionId) -> Vec<TimelineItemView> {
     let Some(timeline) = session.timeline(id) else { return Vec::new() };
     let mut items = Vec::new();
@@ -94,6 +131,7 @@ fn timeline_items(session: &SessionSnapshot, id: &SessionId) -> Vec<TimelineItem
                     provenance: provenance(call.display.provenance()),
                     risk: call.display.risk,
                     status: tool_status(call.display.status),
+                    expanded: None,
                 }),
                 PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
                     name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
@@ -111,6 +149,16 @@ fn timeline_items(session: &SessionSnapshot, id: &SessionId) -> Vec<TimelineItem
         }
     }
     items
+}
+
+/// Folds the tool cards of the page of the chat `id`, which shows one row per part.
+pub fn fold_cards(page: &mut ViewProps, session: &SessionSnapshot, id: &SessionId, folds: ToolCardFolds<'_>) {
+    let messages = session.timeline(id).map_or(&[][..], |timeline| timeline.messages());
+    for (part, row) in messages.iter().flat_map(|message| &message.parts).zip(&mut page.timeline) {
+        if let (PartContent::ToolCall(call), TimelineItemView::ToolCard(card)) = (&part.content, row) {
+            card.expanded = folds.expanded(&part.id, &call.display);
+        }
+    }
 }
 
 /// Nominal height of one virtual timeline row. The session domain keeps a pinned position as a
@@ -161,6 +209,70 @@ pub fn session_anchor(session: &SessionSnapshot, id: &SessionId, anchor: Timelin
     )
 }
 
+/// The past chats of `directory` that `query` leaves, the one used last first. One without a name is
+/// called `untitled`.
+pub fn past_chats(
+    session: &SessionSnapshot,
+    directory: &CanonicalDirectory,
+    query: &str,
+    untitled: &str,
+) -> Vec<ChatView> {
+    let chats = session.chats_in(directory, query).into_iter();
+    chats
+        .map(|chat| ChatView { session: chat.session, title: chat.title.unwrap_or_else(|| untitled.to_owned()) })
+        .collect()
+}
+
+/// What `field` of `asked` is filled in with; `None` for a kind this build does not know.
+fn elicitation_control(asked: &Elicitation, field: &ElicitationField) -> Option<ElicitationControl> {
+    let typed = || asked.typed(&field.key).to_owned();
+    Some(match &field.kind {
+        ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. } => {
+            ElicitationControl::Typed { text: typed() }
+        }
+        ElicitationFieldKind::Boolean { .. } => ElicitationControl::Switch { on: asked.is_on(&field.key) },
+        ElicitationFieldKind::SingleSelect { options, allow_custom, .. }
+        | ElicitationFieldKind::MultiSelect { options, allow_custom, .. } => ElicitationControl::Options {
+            options: options
+                .iter()
+                .map(|option| {
+                    let label = match &option.description {
+                        Some(description) => format!("{}：{description}", option.label),
+                        None => option.label.clone(),
+                    };
+                    (label, asked.is_picked(&field.key, &option.value))
+                })
+                .collect(),
+            own: allow_custom.then(typed),
+        },
+        ElicitationFieldKind::External { url } => ElicitationControl::Page { url: url.clone() },
+        ElicitationFieldKind::Unsupported => return None,
+    })
+}
+
+fn elicitation(asked: &Elicitation) -> ElicitationView {
+    let fields = asked.active().into_iter().filter_map(|(index, field)| {
+        Some(ElicitationFieldView {
+            index,
+            title: field.title.clone().unwrap_or_else(|| field.key.clone()),
+            help: field.description.clone(),
+            required: field.required,
+            control: elicitation_control(asked, field)?,
+        })
+    });
+    ElicitationView {
+        title: asked.prompt.title.clone(),
+        fields: fields.collect(),
+        complete: asked.answer().is_some(),
+        status: match asked.state {
+            ElicitationState::Waiting => ElicitationStatus::Open { refused: false },
+            ElicitationState::Refused => ElicitationStatus::Open { refused: true },
+            ElicitationState::Settling => ElicitationStatus::Settling,
+            ElicitationState::TimedOut => ElicitationStatus::TimedOut,
+        },
+    }
+}
+
 /// The conversation page of the chat `key` composes in.
 pub fn props(
     session: &SessionSnapshot,
@@ -173,6 +285,8 @@ pub fn props(
     let mut props = ViewProps::new(id.clone());
     props.show_reasoning_summaries = show_reasoning;
     props.preedit = preedit;
+    props.tier = key.map_or(Some(PermissionTier::default()), |key| session.tier(key));
+    props.elicitation = session.elicitation_in(id.as_ref()).map(elicitation);
     if let Some(key) = key
         && let Some(draft) = session.drafts.get(key)
     {

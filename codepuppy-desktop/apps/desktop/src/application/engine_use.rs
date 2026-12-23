@@ -143,6 +143,7 @@ impl HostCore {
         }
         self.take_over_engine();
         self.follow_events(&engine);
+        self.report_viewed_folders(&engine);
         self.generation != before
     }
 
@@ -160,6 +161,8 @@ impl HostCore {
             self.registrations += 1;
             // A failed read leaves the facts unknown, which the snapshot says.
             self.models.refresh().ok();
+            self.list_chats_of_windows();
+            self.workspace.service.views_unknown();
         }
     }
 

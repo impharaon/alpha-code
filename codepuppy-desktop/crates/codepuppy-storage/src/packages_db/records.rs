@@ -2,10 +2,12 @@
 //! here; free-form documents (`manifest_json`, `record_json`, ...) stay the domain's bytes and are only
 //! checked to be JSON before they are stored.
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ContentDigest, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId, ProjectId,
 };
-use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
 
 /// Where a package row lives. A project row carries the project's key and its canonical folder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -149,6 +151,15 @@ pub struct ComponentRecord {
 pub struct GrantRecord {
     pub capability: String,
     pub source_key: Option<String>,
+}
+
+/// What the user set for an installed package.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackageConfig {
+    /// The JSON text of every option that was set, by its key.
+    pub options: BTreeMap<String, String>,
+    /// The credentials that were entered, by the id the definition gives each.
+    pub secrets: BTreeMap<String, Redacted<String>>,
 }
 
 /// Everything one install or update commits for a package.

@@ -68,6 +68,116 @@ fn prompt() -> ConsentPrompt {
     }
 }
 
+/// What engines asked for: an install for one project, and two skills of one connector.
+fn asked() -> ViewProps {
+    let skill = |uri: &str, name: &str| SkillPrompt {
+        skill: SkillRef {
+            project: Some(project()),
+            server: String::from("mcp:docs"),
+            uri: uri.to_owned(),
+            content: Sha256Digest::hash_bytes(uri.as_bytes()),
+            revision: 3,
+        },
+        name: name.to_owned(),
+        server_name: String::from("Docs"),
+        description: String::new(),
+    };
+    ViewProps {
+        requested: Some(InstallPrompt {
+            request: String::from("install_0001"),
+            name: String::from("命令守卫"),
+            description: String::from("运行命令前先检查"),
+            package: PackageId::new("pkg.guard").unwrap(),
+            directory: Some(String::from("/work/repo")),
+            runs_code: true,
+        }),
+        skills: vec![skill("skill://a", "a"), skill("skill://b", "b")],
+        unserved_shell: Some(String::from("npm install -g typescript")),
+        ..skills()
+    }
+}
+
+fn option(title: &str, kind: OptionKind, value: OptionValue) -> OptionRow {
+    let sensitive = value == OptionValue::Hidden;
+    let (key, title) = (format!("option:{title}"), title.to_owned());
+    OptionRow { key, title, help: String::new(), kind, value, draft: None, sensitive, required: false }
+}
+
+fn with_options(options: Vec<OptionRow>) -> ViewProps {
+    ViewProps { selected: Some(item("pkg.review")), options, ..skills() }
+}
+
+#[test]
+fn the_options_of_the_selected_entry_show_what_they_are_set_to_and_of_a_sensitive_one_only_that_it_is() {
+    let shown = |value: &str| OptionValue::Shown(value.to_owned());
+    let address = OptionRow {
+        required: true,
+        help: "服务的地址".into(),
+        ..option("地址", OptionKind::Text, shown("https://a.example"))
+    };
+    let options = vec![
+        address,
+        option("令牌", OptionKind::Text, OptionValue::Hidden),
+        option("工作区", OptionKind::Text, OptionValue::Unset),
+        option("行数", OptionKind::Number, shown("20")),
+        option("只读", OptionKind::Switch, shown("true")),
+    ];
+    let props = with_options(options);
+    let rt = runtime(props.clone(), Locale::ZhCn);
+    let text = |key: &str| a11y(&rt, key).value().or(a11y(&rt, key).label()).unwrap_or_default().to_owned();
+    assert_eq!(text("customization/option-00:title"), "地址 *");
+    assert_eq!(text("customization/option-00:help"), "服务的地址");
+    assert_eq!(text(option_input(0)), "https://a.example");
+    assert_eq!((text("customization/option-01:title"), text(option_input(1))), ("令牌".into(), "••••••".into()));
+    assert_eq!(a11y(&rt, option_input(2)).value().unwrap_or_default(), "");
+    assert_eq!(text(option_input(3)), "20");
+    let read_only = a11y(&rt, "customization/option-04:option");
+    assert_eq!((read_only.label(), read_only.is_selected()), (Some("只读"), Some(true)));
+    for props in [ViewProps { selected: None, ..props.clone() }, with_options(Vec::new())] {
+        assert!(absent(&runtime(props, Locale::ZhCn), OPTIONS_SAVE), "nothing selected, or nothing to set");
+    }
+}
+
+#[test]
+fn only_a_changed_option_can_be_saved_and_a_switch_turns_from_what_it_shows() {
+    let live = option("启用", OptionKind::Switch, OptionValue::Unset);
+    let save = |props: &ViewProps| {
+        let mut rt = runtime(props.clone(), Locale::ZhCn);
+        let disabled = a11y(&rt, OPTIONS_SAVE).is_disabled();
+        assert_eq!(disabled, props.options.iter().all(|row| row.draft.is_none()));
+        let switched = press(&mut rt, "customization/option-00:option");
+        (switched, (!disabled).then(|| press(&mut rt, OPTIONS_SAVE)).flatten())
+    };
+    let switched = |on| Some(FeatureAction::SwitchOption { key: "option:启用".into(), on });
+    assert_eq!(save(&with_options(vec![live.clone()])), (switched(true), None));
+    let changed = with_options(vec![OptionRow { draft: Some("true".into()), ..live }]);
+    assert_eq!(save(&changed), (switched(false), Some(FeatureAction::SaveOptions(item("pkg.review")))));
+    let unchanged = with_options(vec![option("启用", OptionKind::Switch, OptionValue::Unset)]);
+    assert_eq!(intent_action(&unchanged, UiIntent::Command("customization.options.save")), None);
+}
+
+/// What the form has no field for is on the page all the same, and is not taken for changed.
+#[test]
+fn the_options_beyond_the_fields_of_the_form_are_named() {
+    let numbered = |at: usize| option(&format!("选项 {at}"), OptionKind::Text, OptionValue::Shown(at.to_string()));
+    let mut options: Vec<OptionRow> = (0..26).map(numbered).collect();
+    options[25].draft = Some("x".into());
+    let rt = runtime(with_options(options), Locale::ZhCn);
+    let beyond = a11y(&rt, OPTIONS_BEYOND);
+    assert_eq!(beyond.value().or(beyond.label()), Some("选项 24: 24\n选项 25: x"));
+    assert!(a11y(&rt, OPTIONS_SAVE).is_disabled());
+}
+
+#[test]
+fn a_file_is_imported_once_its_path_was_typed() {
+    let typed = |path: &str| ViewProps { import_path: path.to_owned(), ..skills() };
+    let mut rt = runtime(typed("/home/me/.mcp.json"), Locale::ZhCn);
+    assert_eq!(a11y(&rt, IMPORT_INPUT_KEY).value(), Some("/home/me/.mcp.json"));
+    assert_eq!(press(&mut rt, IMPORT_KEY), Some(FeatureAction::Import));
+    assert!(a11y(&runtime(typed("  "), Locale::ZhCn), IMPORT_KEY).is_disabled());
+    assert_eq!(intent_action(&typed("  "), UiIntent::Command(IMPORT_COMMAND)), None);
+}
+
 struct Window {
     props: ViewProps,
     locale: Locale,
@@ -116,7 +226,7 @@ fn press(rt: &mut Runtime<Window>, key: &str) -> Option<FeatureAction> {
 
 #[test]
 fn every_state_validates_and_resolves_in_both_locales() {
-    let mut cases = vec![ViewProps::default(), skills(), connectors()];
+    let mut cases = vec![ViewProps::default(), skills(), connectors(), asked()];
     for channel in CustomizationChannel::ALL {
         cases.push(ViewProps { channel, selected: Some(item("pkg.review")), ..skills() });
     }
@@ -376,6 +486,62 @@ fn what_waits_for_consent_is_shown_in_full_and_allowed_or_dismissed() {
     for command in [ALLOW_CONSENT_COMMAND, DISMISS_CONSENT_COMMAND] {
         assert_eq!(intent_action(&skills(), UiIntent::Command(command)), None, "nothing is waiting");
     }
+}
+
+#[test]
+fn an_install_from_a_chat_names_what_goes_where_and_the_answer_is_for_that_one() {
+    let mut rt = runtime(asked(), Locale::ZhCn);
+    let tree = view(&asked());
+    for (key, shown) in [
+        ("customization/request-name", "命令守卫"),
+        ("customization/request-description", "运行命令前先检查"),
+        ("customization/request-package", "pkg.guard"),
+        ("customization/request-directory", "/work/repo"),
+    ] {
+        assert!(matches!(tree.find(key), Some(Node::Text { text, .. }) if text == shown), "{key}");
+    }
+    assert!(tree.find("customization/request-code").is_some(), "it runs its own code");
+    let request = String::from("install_0001");
+    assert_eq!(a11y(&rt, "customization/request-confirm").label(), Some("确认安装"));
+    assert_eq!(a11y(&rt, "customization/request-decline").label(), Some("拒绝安装"));
+    assert_eq!(press(&mut rt, "customization/request-confirm"), Some(FeatureAction::ConfirmInstall(request.clone())));
+    assert_eq!(press(&mut rt, "customization/request-decline"), Some(FeatureAction::DeclineInstall(request)));
+
+    for command in [CONFIRM_INSTALL_COMMAND, DECLINE_INSTALL_COMMAND] {
+        assert_eq!(intent_action(&skills(), UiIntent::Command(command)), None, "nobody asked");
+    }
+    let mut everywhere = asked();
+    let prompt = everywhere.requested.as_mut().unwrap();
+    (prompt.directory, prompt.runs_code) = (None, false);
+    let tree = view(&everywhere);
+    assert!(
+        tree.find("customization/request-directory").is_none() && tree.find("customization/request-code").is_none()
+    );
+}
+
+#[test]
+fn each_skill_that_waits_is_allowed_as_shown_or_put_off() {
+    let props = asked();
+    let mut rt = runtime(props.clone(), Locale::ZhCn);
+    let second = props.skills[1].skill.clone();
+    let key = |part| action_list_key("customization/skill-consents", 1, part);
+    assert_eq!(press(&mut rt, &key("allow")), Some(FeatureAction::AllowSkill(second.clone())));
+    assert_eq!(press(&mut rt, &key("later")), Some(FeatureAction::PutOffSkill(second)));
+    let past = UiIntent::Choose { listbox: "customization/skill-consents", index: 4 };
+    assert_eq!(intent_action(&props, past), None);
+    assert!(view(&skills()).find("customization/skill-consent").is_none());
+}
+
+#[test]
+fn a_command_that_was_approved_and_not_run_as_approved_is_named_in_an_alert() {
+    let mut rt = runtime(asked(), Locale::ZhCn);
+    assert_eq!(a11y(&rt, "customization/unserved-notice").role(), A11yRole::Alert);
+    let tree = view(&asked());
+    let command = tree.find("customization/unserved-command");
+    assert!(matches!(command, Some(Node::Text { text, .. }) if text == "npm install -g typescript"));
+    assert_eq!(press(&mut rt, "customization/unserved-dismiss"), Some(FeatureAction::DismissUnserved));
+    assert!(view(&skills()).find("customization/unserved").is_none());
+    assert_eq!(intent_action(&skills(), UiIntent::Command(DISMISS_UNSERVED_COMMAND)), None);
 }
 
 #[test]

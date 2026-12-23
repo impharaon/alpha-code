@@ -1,14 +1,12 @@
 //! The permission rules in the user's own configuration, read as the engine reads them
 //! (`normalizeConfig`, `packages/core/src/config/normalize.ts`): `tools`, then `permission`, then
 //! `permissions`, one list in the order they are written. Of the rules that match a resource the last
-//! one counts (`evaluate`, `packages/core/src/permission.ts`).
-//!
-//! The engine asks by these rules and does not say which one made it ask. The host reads them too, so
-//! that a call the user wants to be asked about is theirs to answer.
+//! one counts (`evaluate`, `packages/core/src/permission.ts`), so the order is part of what they say and
+//! the engine is given the list in it.
 
 use std::fmt;
 
-use codepuppy_permissions::rules::{RuleEffect, wildcard_match};
+use codepuppy_permissions::rules::RuleEffect;
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 
@@ -24,10 +22,6 @@ pub struct PermissionRule {
 }
 
 impl PermissionRule {
-    fn matches(&self, action: &str, resource: &str) -> bool {
-        wildcard_match(action, &self.action) && wildcard_match(resource, &self.resource)
-    }
-
     /// As a member of `permissions`, the engine's own spelling.
     pub fn to_json(&self) -> Value {
         let effect = match self.effect {
@@ -55,8 +49,6 @@ use PermissionRulesError::Malformed;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PermissionRules {
     everywhere: Vec<PermissionRule>,
-    /// The rules of each agent that has its own; they come after those for everyone.
-    agents: Vec<Vec<PermissionRule>>,
 }
 
 impl PermissionRules {
@@ -67,54 +59,16 @@ impl PermissionRules {
             UserConfigError::from(JsoncError::Syntax { line: error.line(), column: error.column() })
         })?;
         let Ordered::Object(_) = &config else { return Err(UserConfigError::NotAnObject.into()) };
-        let mut agents = Vec::new();
-        for section in ["mode", "agents"] {
-            for (_, agent) in config.member(section).map_or(Ok(&[][..]), Ordered::object)? {
-                agent.object()?;
-                agents.push(rules_of(agent)?);
-            }
-        }
-        agents.retain(|rules| !rules.is_empty());
-        Ok(Self { everywhere: rules_of(&config)?, agents })
-    }
-
-    /// Adds the rules the managed policy `governance` gives the agents it rewrites
-    /// (`governance-materialized.json`).
-    pub fn add_governed_agents(&mut self, governance: &[u8]) -> Result<(), PermissionRulesError> {
-        let policy = serde_json::from_slice::<Ordered>(governance).map_err(|_| Malformed)?;
-        let agents = policy.member("document").and_then(|document| document.member("agent"));
-        for (_, agent) in agents.map_or(Ok(&[][..]), Ordered::object)? {
-            if let Some(permission) = agent.member("permission") {
-                self.agents.push(legacy_rules(permission)?);
-            }
-        }
-        Ok(())
+        Ok(Self { everywhere: rules_of(&config)? })
     }
 
     /// The rules that hold for every agent.
     pub fn everywhere(&self) -> &[PermissionRule] {
         &self.everywhere
     }
-
-    /// [`RuleEffect::Ask`] or [`RuleEffect::Deny`] when the user wants to be asked about, or refuses, this
-    /// call of the engine; `None` when no rule holds it back. Which agent the engine asks for is not known,
-    /// so one whose rules ask is enough. One whose rules refuse was not asked for: the engine refuses
-    /// without asking.
-    pub fn hold_back(&self, action: &str, resources: &[&str]) -> Option<RuleEffect> {
-        let of = |own: &[PermissionRule]| {
-            let last = |resource: &str| {
-                let mut rules = own.iter().rev().chain(self.everywhere.iter().rev());
-                rules.find(|rule| rule.matches(action, resource)).map(|rule| rule.effect)
-            };
-            let effects: Vec<_> = resources.iter().filter_map(|resource| last(resource)).collect();
-            [RuleEffect::Deny, RuleEffect::Ask].into_iter().find(|effect| effects.contains(effect))
-        };
-        let asked_for = |own: &Vec<PermissionRule>| of(own) == Some(RuleEffect::Ask);
-        of(&[]).or_else(|| self.agents.iter().any(asked_for).then_some(RuleEffect::Ask))
-    }
 }
 
-/// The rules of the configuration of everyone, or of one agent.
+/// The rules `section` has for everyone.
 fn rules_of(section: &Ordered) -> Result<Vec<PermissionRule>, PermissionRulesError> {
     let mut rules = Vec::new();
     for (action, enabled) in section.member("tools").map_or(Ok(&[][..]), Ordered::object)? {

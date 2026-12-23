@@ -39,6 +39,9 @@ pub fn action_list_key(key: &str, entry: usize, part: &str) -> String {
     format!("{}:{part}", list_item_key(key, entry))
 }
 
+/// How high a [`Node::NativeRegion`] is, in logical pixels.
+const NATIVE_REGION_HEIGHT: f32 = 480.0;
+
 /// What a press on a rendered node asks the application to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UiIntent {
@@ -46,6 +49,8 @@ pub enum UiIntent {
     Command(&'static str),
     /// Pick the choice at `index` of the listbox keyed `listbox`.
     Choose { listbox: &'static str, index: usize },
+    /// No press: the layout has the native region keyed `region` here, in logical pixels of the window.
+    Placed { region: &'static str, x: i32, y: i32, width: u32, height: u32 },
 }
 
 impl UiIntent {
@@ -53,7 +58,7 @@ impl UiIntent {
     pub fn command(&self) -> Option<Command> {
         match self {
             Self::Command(id) => Command::from_id_str(id),
-            Self::Choose { .. } => None,
+            Self::Choose { .. } | Self::Placed { .. } => None,
         }
     }
 }
@@ -184,6 +189,16 @@ where
             .w_full()
             .max_w(*width as f32)
             .pixels(&raster_pixels(*width, *height, rgba)),
+        Node::NativeRegion { key } => {
+            let (dispatch, region) = (Rc::clone(dispatch), *key);
+            el().key(region).role(Role::Group.aria()).w_full().h(NATIVE_REGION_HEIGHT).on_layout(
+                move |state: &mut S, [x, y, width, height]| {
+                    let (x, y) = (x.round() as i32, y.round() as i32);
+                    let (width, height) = (width.round() as u32, height.round() as u32);
+                    dispatch(state, UiIntent::Placed { region, x, y, width, height });
+                },
+            )
+        }
         Node::Notice { key, message } => info_banner(key, BannerRole::Status, say(message), "", Tone::Info, theme),
         Node::Alert { key, message } => info_banner(key, BannerRole::Alert, say(message), "", Tone::Warning, theme),
         Node::Button { key, message, command, enabled } => {

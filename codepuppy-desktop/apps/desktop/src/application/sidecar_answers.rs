@@ -15,18 +15,19 @@
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Weak};
-use std::time::Instant;
+use std::sync::{Condvar, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
 use codepuppy_automation::{CloudJobState, LinkedCloudJob};
-use codepuppy_cloud::CloudStoragePorts;
+use codepuppy_cloud::{CloudStoragePorts, CutClip, SourceRange, VideoFailure, VideoStanding, VideoState};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::managed::write_tool_policy;
 use codepuppy_engine::sidecar_wire::{
-    CloudCallReply, CloudCallRequest, HubInstallReply, HubInstallRequest, PackageManagerControl, PackageManagerReply,
-    ProjectConfigSections, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest,
-    UnfenceReply, UnfenceRequest, VideoUnderstandReply, VideoUnderstandRequest,
+    CloudCallReply, CloudCallRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest, JsonDocument,
+    PackageManagerControl, PackageManagerReply, ProjectConfigSections, SkillConsentFailure, SkillConsentReply,
+    SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction,
+    VideoUnderstandReply, VideoUnderstandRequest,
 };
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
@@ -34,7 +35,8 @@ use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
 use super::background::HostApply;
-use super::cloud::{EngineCloudCall, JobNews};
+use super::cloud::{EngineCloudCall, EngineVideoAnswer, JobNews};
+use super::extensions_host::{PackageCredential, PackageCredentials};
 use super::startup::ExtensionsRestore;
 use super::*;
 use crate::composition::PlatformWriteHardening;
@@ -91,6 +93,11 @@ impl AnswerGate {
     fn is_current(&self, data_root_epoch: u64) -> bool {
         self.state().data_root_epoch == data_root_epoch
     }
+
+    /// Whether a clear waits for the answers under way.
+    fn is_shut(&self) -> bool {
+        self.state().shut > 0
+    }
 }
 
 /// The leave to answer one question, given as it arrives and counted until it is dropped.
@@ -103,6 +110,15 @@ impl AdmittedAnswer {
     /// Whether the data root still is the one the question was asked about.
     fn is_current(&self) -> bool {
         self.gate.is_current(self.data_root_epoch)
+    }
+
+    /// Does the part of the answer that another domain works on, on this thread: what it writes belongs
+    /// to the data root the question was asked about.
+    fn answering<T>(&self, work: impl FnOnce() -> T) -> T {
+        let before = ANSWERING.replace(Some(self.data_root_epoch));
+        let done = work();
+        ANSWERING.set(before);
+        done
     }
 }
 
@@ -176,8 +192,8 @@ pub(super) struct AnswerNotes {
 // ── questions other domains answer ───────────────────────────────────────────────────────────
 
 /// Answers what belongs to the domains of the packages, the skills and the cloud, on the thread that
-/// asks. `None` is said for a question nobody answers here; the engine is then told so in the words of
-/// that question, and nothing of it was done. The question is `engine`'s, which may be gone by the time
+/// asks. `None` is said for a question nobody answers here (the host is gone, its data root was cleared);
+/// the engine is then told so in the words of that question, and nothing of it was done. The question is `engine`'s, which may be gone by the time
 /// its answer comes.
 pub trait DelegatedAnswers: Send + Sync {
     /// Takes on the installation the user agreed to. How it goes is told later, by its own name.
@@ -201,16 +217,170 @@ pub trait DelegatedAnswers: Send + Sync {
     }
 }
 
-/// No domain has taken any of these questions on.
-struct Undelegated;
+/// The extensions host, whose ledger a staged start may not have opened yet.
+#[derive(Clone)]
+struct InstalledPackages {
+    host: Weak<Mutex<ExtensionsHost>>,
+    restore: Arc<ExtensionsRestore>,
+}
 
-impl DelegatedAnswers for Undelegated {}
+impl InstalledPackages {
+    fn ask<T>(&self, ask: impl FnOnce(&mut ExtensionsHost) -> T) -> Option<T> {
+        let host = self.host.upgrade()?;
+        self.restore.run(&host);
+        let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(ask(&mut host))
+    }
+}
+
+/// How long an engine that asks for an install is kept waiting for the user. It gives up after twenty
+/// seconds (`DEFAULT_TIMEOUT_MS` of `packages/ext/src/hub-bridge.ts`).
+const INSTALL_ANSWER: Duration = Duration::from_secs(15);
+
+/// The domains of this host. Each answers its own questions, and none knows of another.
+struct HostDomains {
+    packages: InstalledPackages,
+    cloud: Arc<CloudHost>,
+    clock: Arc<dyn ClockPort>,
+    notes: Arc<AnswerNotes>,
+    gate: Arc<AnswerGate>,
+    patience: Duration,
+}
+
+impl HostDomains {
+    /// Asks the extensions host about the data root the question was asked about, if it is still there.
+    fn packages<T>(&self, ask: impl FnOnce(&mut ExtensionsHost) -> T) -> Option<T> {
+        let current = ANSWERING.get().is_none_or(|epoch| self.gate.is_current(epoch));
+        if current { self.packages.ask(ask) } else { None }
+    }
+}
+
+impl DelegatedAnswers for HostDomains {
+    /// The engine hears whether it was installed when the user decides while it waits. Later than that it
+    /// hears that the install was taken on, and the page goes on asking.
+    fn install(&self, _engine: &AskingEngine, request: &HubInstallRequest) -> Option<HubInstallReply> {
+        let asked = self.packages(|host| host.request_from_chat(request))?;
+        let awaited = match asked {
+            Ok(awaited) => awaited,
+            Err(refusal) => return Some(HubInstallReply::refused(refusal)),
+        };
+        self.notes.extensions.store(true, Ordering::SeqCst);
+        // A clear of the data root waits for this answer, and takes with it what waits for the user.
+        let installed = awaited.wait(self.patience, || !self.gate.is_shut());
+        if installed.is_none() && self.gate.is_shut() {
+            self.packages(|host| host.decline_request(&request.request_id));
+            self.notes.extensions.store(true, Ordering::SeqCst);
+            return Some(HubInstallReply::refused(HubInstallRefusal::Unavailable));
+        }
+        Some(match installed {
+            Some(false) => HubInstallReply::refused(HubInstallRefusal::Unavailable),
+            Some(true) | None => HubInstallReply::ACCEPTED,
+        })
+    }
+
+    fn skill_consent(&self, _engine: &AskingEngine, request: &SkillConsentRequest) -> Option<SkillConsentReply> {
+        let Some(command) = &request.command else {
+            return Some(SkillConsentReply::failed(SkillConsentFailure::IntegrityError));
+        };
+        let at = self.clock.now_utc();
+        let reply = self.packages(|host| host.skill_consent(command, at))?;
+        self.notes.extensions.store(true, Ordering::SeqCst);
+        Some(reply)
+    }
+
+    fn package_manager(&self, _engine: &AskingEngine, request: &PackageManagerControl) -> Option<PackageManagerReply> {
+        let reply = self.packages(|host| host.package_manager(request))?;
+        if matches!(request, PackageManagerControl::Authorize { .. }) {
+            self.notes.extensions.store(true, Ordering::SeqCst);
+        }
+        Some(reply)
+    }
+
+    fn video(&self, engine: &AskingEngine, request: &VideoUnderstandRequest) -> Option<VideoUnderstandReply> {
+        let action = match video_action(&request.action) {
+            Ok(action) => action,
+            Err(failure) => return Some(VideoUnderstandReply::failed(failure.code())),
+        };
+        // The packages are not held while the clip is on its way.
+        let cuts = self.packages(|host| host.video_cuts())??;
+        let EngineVideoAnswer { reply, credentials_moved } =
+            self.cloud.video_understand(engine.account_epoch, &cuts, &request.call, action);
+        if credentials_moved {
+            self.notes.account.store(true, Ordering::SeqCst);
+        }
+        Some(match reply.and_then(|standing| video_reply(&standing)) {
+            Ok(reply) => reply,
+            Err(failure) => VideoUnderstandReply::failed(failure.code()),
+        })
+    }
+}
+
+/// What a tool call wants of a video question, in the words of the cloud domain.
+fn video_action(asked: &VideoAction) -> Result<codepuppy_cloud::VideoAction, VideoFailure> {
+    /// `VideoUnderstandingInputV1` of `alpha-platform/contracts/v1`.
+    #[derive(serde::Deserialize)]
+    struct Input {
+        schema_version: u32,
+        question: String,
+        model: Option<String>,
+        source_range: SourceRange,
+    }
+    let named = |request: &str| RequestId::new(request).map_err(|_| VideoFailure::Unauthorized);
+    Ok(match asked {
+        VideoAction::Start { request } => {
+            let invalid = VideoFailure::InvalidRequest("the question does not match its contract");
+            let input = serde_json::from_str::<Input>(&request.input.to_json_text()).ok();
+            let input = input.filter(|input| input.schema_version == 1).ok_or(invalid)?;
+            let digest = Sha256Digest::parse_hex(&request.clip.sha256);
+            let digest = digest.map_err(|_| VideoFailure::InvalidRequest("the clip has no digest"))?;
+            let clip = CutClip { path: request.clip.relative_path.clone(), digest, byte_size: request.clip.bytes };
+            let Input { question, model, source_range: range, .. } = input;
+            codepuppy_cloud::VideoAction::Start { question, model, clip, range }
+        }
+        VideoAction::Query { request_id } => codepuppy_cloud::VideoAction::Query(named(request_id)?),
+        VideoAction::Cancel { request_id } => codepuppy_cloud::VideoAction::Cancel(named(request_id)?),
+        // A clip the cloud refuses for its size fails by name; no other cut is ever asked for.
+        VideoAction::Prepare { .. } => {
+            return Err(VideoFailure::InvalidRequest("this app asked for no other cut of the video"));
+        }
+    })
+}
+
+/// How far a video question is, as `VideoCloudState` of `packages/ui-mac/src/shared/video-understanding.ts`.
+fn video_reply(VideoStanding { request_id, state }: &VideoStanding) -> Result<VideoUnderstandReply, VideoFailure> {
+    use serde_json::json;
+    let state = match state {
+        VideoState::Sending => {
+            json!({ "progress": { "phase": "uploading", "completed": 0, "total": 1, "unit": "items" } })
+        }
+        // It is looked up until somebody knows more.
+        VideoState::Unconfirmed => json!({}),
+        VideoState::Running { .. } => {
+            json!({ "progress": { "phase": "understanding", "completed": 0, "total": 1, "unit": "items" } })
+        }
+        VideoState::Answered { transcript, range, job, cached } => json!({ "result": {
+            "schema_version": 1,
+            "model": transcript.model,
+            "model_revision": transcript.model_revision,
+            "source_range": { "start_ms": range.start_ms(), "end_ms": range.end_ms() },
+            "usage": { "input_tokens": transcript.input_tokens, "output_tokens": transcript.output_tokens },
+            "text": transcript.text,
+            "jobIds": [job.as_str()],
+            "cached": cached,
+        } }),
+        VideoState::NotReceived => json!({ "error": VideoFailure::Unavailable.code() }),
+        VideoState::Failed { code } => json!({ "error": VideoFailure::Cloud(code.clone()).code() }),
+        VideoState::Cancelled => json!({ "error": VideoFailure::Cancelled.code() }),
+    };
+    let state = JsonDocument::from_json_text(&state.to_string()).map_err(|_| VideoFailure::ContractIncompatible)?;
+    Ok(VideoUnderstandReply::known(request_id.as_str(), state))
+}
 
 /// The host's side of every question a running engine asks. Every clone answers alike.
 #[derive(Clone)]
 pub struct SidecarAnswers {
-    extensions: Weak<Mutex<ExtensionsHost>>,
-    restore: Arc<ExtensionsRestore>,
+    packages: InstalledPackages,
+    credentials: Arc<PackageCredentials>,
     automations: Weak<Mutex<AutomationHost>>,
     cloud: Arc<CloudHost>,
     writes: SidecarWrites,
@@ -227,6 +397,29 @@ impl SidecarAnswers {
     #[must_use]
     pub fn delegating_to(self, delegated: Arc<dyn DelegatedAnswers>) -> Self {
         Self { delegated, ..self }
+    }
+
+    /// The credentials of the installed packages as they count now, from memory. `None` as long as a staged
+    /// start has not read them: they are unknown then, and not none.
+    pub fn package_credentials(&self) -> Option<Vec<PackageCredential>> {
+        let due = match self.packages.restore.due.try_lock() {
+            Ok(due) => *due,
+            Err(TryLockError::Poisoned(due)) => *due.into_inner(),
+            Err(TryLockError::WouldBlock) => true,
+        };
+        (!due).then(|| self.credentials.held())
+    }
+
+    /// Calls `moved` whenever a credential of the packages is added, replaced or taken away. It must not
+    /// wait for anything.
+    pub fn watch_package_credentials(&self, moved: impl Fn() + Send + Sync + 'static) {
+        self.credentials.watch(moved);
+    }
+
+    /// Opens the ledger of the packages for an engine that starts before the host needed it. Reads the
+    /// disk, so never on the UI thread.
+    pub fn read_packages(&self, admitted: &AdmittedAnswer) {
+        self.extensions(admitted, |_| ());
     }
 
     /// The leave to answer a question that arrives now; `None` while the data root is cleared.
@@ -286,15 +479,17 @@ impl SidecarAnswers {
             }
             SidecarInbound::CloudAccess => HostReply::CloudAccess(self.cloud.access(engine.account_epoch)),
             SidecarInbound::CloudCall(request) => HostReply::CloudCall(self.cloud_call(admitted, engine, request)),
-            SidecarInbound::HubInstall(request) => HostReply::HubInstall(self.delegated.install(engine, request)?),
+            SidecarInbound::HubInstall(request) => {
+                HostReply::HubInstall(admitted.answering(|| self.delegated.install(engine, request))?)
+            }
             SidecarInbound::SkillConsent(request) => {
-                HostReply::SkillConsent(self.delegated.skill_consent(engine, request)?)
+                HostReply::SkillConsent(admitted.answering(|| self.delegated.skill_consent(engine, request))?)
             }
             SidecarInbound::PackageManager(request) => {
-                HostReply::PackageManager(self.delegated.package_manager(engine, request)?)
+                HostReply::PackageManager(admitted.answering(|| self.delegated.package_manager(engine, request))?)
             }
             SidecarInbound::VideoUnderstand(request) => {
-                HostReply::VideoUnderstand(self.delegated.video(engine, request)?)
+                HostReply::VideoUnderstand(admitted.answering(|| self.delegated.video(engine, request))?)
             }
             // Whoever started the engine answers these, with what it alone knows of it.
             SidecarInbound::PinnedFile(_)
@@ -308,7 +503,8 @@ impl SidecarAnswers {
             | SidecarInbound::UnattendedAck(_)
             | SidecarInbound::CredentialsUnavailable
             | SidecarInbound::CredentialsPublished(_)
-            | SidecarInbound::FenceRevised(_) => return None,
+            | SidecarInbound::FenceRevised(_)
+            | SidecarInbound::FolderReady(_) => return None,
         })
     }
 
@@ -360,12 +556,8 @@ impl SidecarAnswers {
         }
     }
 
-    /// Asks the extensions host, whose ledger a staged start may not have opened yet.
     fn extensions<T>(&self, admitted: &AdmittedAnswer, ask: impl FnOnce(&mut ExtensionsHost) -> T) -> Option<T> {
-        let host = self.extensions.upgrade().filter(|_| admitted.is_current())?;
-        self.restore.run(&host);
-        let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
-        Some(ask(&mut host))
+        if admitted.is_current() { self.packages.ask(ask) } else { None }
     }
 
     fn cloud_call(
@@ -375,9 +567,8 @@ impl SidecarAnswers {
         request: &CloudCallRequest,
     ) -> CloudCallReply {
         // The cloud domain sends and records on this thread.
-        let before = ANSWERING.replace(Some(admitted.data_root_epoch));
-        let EngineCloudCall { reply, news, credentials_moved } = self.cloud.call(engine.account_epoch, request);
-        ANSWERING.set(before);
+        let called = admitted.answering(|| self.cloud.call(engine.account_epoch, request));
+        let EngineCloudCall { reply, news, credentials_moved } = called;
         if let Some(news) = news
             && admitted.is_current()
         {
@@ -428,9 +619,21 @@ pub(super) fn linked(status: &codepuppy_cloud::JobStatus) -> LinkedCloudJob {
 impl HostCore {
     fn sidecar_answers(&self) -> SidecarAnswers {
         let protected = Arc::clone(&self.approvals.protected);
-        SidecarAnswers {
-            extensions: Arc::downgrade(&self.extensions.host),
+        let packages = InstalledPackages {
+            host: Arc::downgrade(&self.extensions.host),
             restore: Arc::clone(&self.extensions.restore),
+        };
+        let domains = HostDomains {
+            packages: packages.clone(),
+            cloud: Arc::clone(&self.cloud),
+            clock: Arc::clone(&self.clock),
+            notes: Arc::clone(&self.answered),
+            gate: Arc::clone(&self.answering),
+            patience: INSTALL_ANSWER,
+        };
+        SidecarAnswers {
+            packages,
+            credentials: self.extensions_host().package_credentials(),
             automations: Arc::downgrade(&self.automation.host),
             cloud: Arc::clone(&self.cloud),
             writes: SidecarWrites::new(Arc::new(move || protected_for_user(protected()))),
@@ -439,7 +642,7 @@ impl HostCore {
             clock: Arc::clone(&self.clock),
             notes: Arc::clone(&self.answered),
             gate: Arc::clone(&self.answering),
-            delegated: Arc::new(Undelegated),
+            delegated: Arc::new(domains),
         }
     }
 
@@ -569,13 +772,15 @@ mod tests {
         AskingEngine { generation: EngineGeneration::new(3), account_epoch: AccountEpoch::new(1), fence: None }
     }
 
-    /// The domain of the packages, which takes what it is asked and leaves the rest.
+    /// The domain of the packages, which takes what it is asked and leaves the rest. It writes down which
+    /// data root it answers about.
     #[derive(Default)]
-    struct Packages(Mutex<Vec<String>>);
+    struct Packages(Mutex<Vec<String>>, Mutex<Vec<Option<u64>>>);
 
     impl DelegatedAnswers for Packages {
         fn install(&self, engine: &AskingEngine, request: &HubInstallRequest) -> Option<HubInstallReply> {
             self.0.lock().unwrap().push(format!("{} for {}", request.request_id, engine.generation.get()));
+            self.1.lock().unwrap().push(ANSWERING.get());
             Some(HubInstallReply::ACCEPTED)
         }
 
@@ -584,33 +789,184 @@ mod tests {
         }
     }
 
-    #[test]
-    fn what_belongs_to_another_domain_is_answered_by_it_and_by_nobody_while_it_is_not_there() {
-        let host = host(&place("delegated"));
-        let install = SidecarInbound::HubInstall(
-            serde_json::from_value(serde_json::json!({
-                "requestId": "install_0001", "directory": "/work/repo", "sessionID": "ses_1", "agent": "build",
-                "ref": { "kind": "id", "id": "catalog:x" }, "scope": "this-project",
-            }))
-            .unwrap(),
-        );
-        let finish = SidecarInbound::PackageManager(PackageManagerControl::Finish { execution_id: "x".into() });
-        let bind = SidecarInbound::PackageManager(PackageManagerControl::Bind { execution_id: "x".into(), pid: 7 });
-        let consent = SidecarInbound::SkillConsent(Box::new(SkillConsentRequest { command: None }));
+    fn install() -> SidecarInbound {
+        let request = serde_json::json!({
+            "requestId": "install_0001", "directory": "/work/repo", "sessionID": "ses_1", "agent": "build",
+            "ref": { "kind": "id", "id": "package:video" }, "scope": "all-projects",
+        });
+        SidecarInbound::HubInstall(serde_json::from_value(request).unwrap())
+    }
 
-        let answers = host.sidecar_answers();
-        for asked in [&install, &finish, &bind, &consent] {
-            assert_eq!(answers.answer(&engine(), asked), None, "{asked:?}");
-        }
+    fn package_manager(request: serde_json::Value) -> SidecarInbound {
+        SidecarInbound::PackageManager(serde_json::from_value(request).unwrap())
+    }
+
+    fn video(action: serde_json::Value) -> SidecarInbound {
+        let mut asked = serde_json::json!({ "call": {
+            "directory": "/work/repo", "sessionID": "ses_1", "agent": "build", "callID": "call_1", "messageID": "msg_1",
+        } });
+        asked.as_object_mut().unwrap().extend(action.as_object().unwrap().clone());
+        SidecarInbound::VideoUnderstand(Box::new(serde_json::from_value(asked).unwrap()))
+    }
+
+    /// `VideoCloudRequest` as `cloud_video_understand` of `packages/ext/src/video-understanding.ts` sends it.
+    fn cut(change: impl FnOnce(&mut serde_json::Value)) -> serde_json::Value {
+        let mut request = serde_json::json!({
+            "sourceId": "a".repeat(64),
+            "input": {
+                "schema_version": 1, "question": "what is said?", "model": "qwen3-vl",
+                "source_range": { "start_ms": 60_000, "end_ms": 60_040 },
+            },
+            "clip": { "relativePath": "clips/one.mp4", "sha256": "b".repeat(64), "bytes": 1019, "mime": "video/mp4" },
+            "sensitivity": { "originalName": "speech.mp4" },
+        });
+        change(&mut request);
+        serde_json::json!({ "action": "start", "request": request })
+    }
+
+    #[test]
+    fn what_belongs_to_another_domain_is_answered_by_it_for_the_data_root_it_was_asked_about() {
+        let host = host(&place("delegated"));
+        let finish = package_manager(serde_json::json!({ "op": "finish", "executionID": "x" }));
+        let bind = package_manager(serde_json::json!({ "op": "bind", "executionID": "x", "pid": 7 }));
         let packages = Arc::<Packages>::default();
-        let answers = answers.delegating_to(packages.clone());
-        assert_eq!(answers.answer(&engine(), &install), Some(HostReply::HubInstall(HubInstallReply::ACCEPTED)));
+        let answers = host.sidecar_answers().delegating_to(packages.clone());
+        assert_eq!(answers.answer(&engine(), &install()), Some(HostReply::HubInstall(HubInstallReply::ACCEPTED)));
         assert_eq!(
             answers.clone().answer(&engine(), &finish),
             Some(HostReply::PackageManager(PackageManagerReply::NOTED))
         );
-        assert_eq!((answers.answer(&engine(), &bind), answers.answer(&engine(), &consent)), (None, None));
+        assert_eq!(answers.answer(&engine(), &bind), None);
         assert_eq!(*packages.0.lock().unwrap(), ["install_0001 for 3"]);
+        answers.gate.shut().data_root_emptied();
+        answers.answer(&engine(), &install()).unwrap();
+        assert_eq!((*packages.1.lock().unwrap()).clone(), [Some(0), Some(1)]);
+        assert_eq!(ANSWERING.get(), None, "the thread goes on as nobody's");
+    }
+
+    #[test]
+    fn the_host_answers_every_question_of_its_own_domains() {
+        let host = host(&place("domains"));
+        let answers = host.sidecar_answers();
+        let failed = |code: &str| Some(HostReply::VideoUnderstand(VideoUnderstandReply::failed(code)));
+        // This host is connected to no cloud, which the cloud domain says before it looks at the clip.
+        assert_eq!(answers.answer(&engine(), &video(cut(|_| ()))), failed("unavailable"));
+        let query = serde_json::json!({ "action": "query", "requestId": "vid_1" });
+        assert_eq!(answers.answer(&engine(), &video(query)), failed("unavailable"));
+        let again = serde_json::json!({ "action": "prepare", "requestId": "vid_1", "request": cut(|_| ())["request"] });
+        assert_eq!(answers.answer(&engine(), &video(again)), failed("video_request_invalid"));
+        // The catalog was never read, so nobody can tell whether there is such a package.
+        let refused = HubInstallReply::refused(HubInstallRefusal::Unavailable);
+        assert_eq!(answers.answer(&engine(), &install()), Some(HostReply::HubInstall(refused)));
+        let nonsense = SidecarInbound::SkillConsent(Box::new(SkillConsentRequest { command: None }));
+        let broken = SkillConsentReply::failed(SkillConsentFailure::IntegrityError);
+        assert_eq!(answers.answer(&engine(), &nonsense), Some(HostReply::SkillConsent(broken)));
+
+        // A question of before the clear is nobody's after it.
+        let before = answers.admit().unwrap();
+        answers.gate.shut().data_root_emptied();
+        assert_eq!(answers.answer_admitted(&before, &engine(), &video(cut(|_| ()))), None);
+        assert_eq!(answers.answer_admitted(&before, &engine(), &install()), None);
+    }
+
+    #[test]
+    fn a_shell_command_keeps_its_fence_and_one_the_user_approved_for_outside_is_named() {
+        let host = host(&place("package-manager"));
+        let answers = host.sidecar_answers();
+        // `PackageManagerAuthorization` of `packages/plugin/src/codepuppy-package-manager.ts`.
+        let authorize = |approved: serde_json::Value| {
+            package_manager(serde_json::json!({ "op": "authorize", "input": {
+                "shellID": "sh_1", "sessionID": "ses_1", "messageID": "msg_1", "callID": "call_1", "fenced": true,
+                "command": "npm install -g typescript", "cwd": "/work/repo", "shell": "/bin/zsh",
+                "approvedCommands": approved,
+            } }))
+        };
+        let answer = |asked: &SidecarInbound| match answers.answer(&engine(), asked) {
+            Some(HostReply::PackageManager(reply)) => reply,
+            other => panic!("{other:?}"),
+        };
+        let shown = || {
+            host.flush_background();
+            host.core.borrow().extensions.view.unserved_shell.clone()
+        };
+        assert_eq!(answer(&authorize(serde_json::json!([]))), PackageManagerReply::UNAVAILABLE);
+        assert_eq!(shown(), None, "nothing was to run outside");
+        let approved = serde_json::json!([["npm", "install", "-g", "typescript"]]);
+        assert_eq!(answer(&authorize(approved)), PackageManagerReply::UNAVAILABLE);
+        assert_eq!(shown().as_deref(), Some("npm install -g typescript"));
+        let window = host.open_window(Surface::Customization).window();
+        host.customization_action(window, CustomizationAction::DismissUnserved).unwrap();
+        assert_eq!(shown(), None, "the user read it");
+        let bind = package_manager(serde_json::json!({ "op": "bind", "executionID": "x", "pid": 7 }));
+        assert_eq!(answer(&bind), PackageManagerReply::UNAVAILABLE, "nothing was handed out to bind to");
+        for ended in [
+            serde_json::json!({ "op": "finish", "executionID": "x" }),
+            serde_json::json!({ "op": "cancel", "executionID": "x", "reason": "timeout" }),
+        ] {
+            assert_eq!(answer(&package_manager(ended)), PackageManagerReply::NOTED);
+        }
+    }
+
+    #[test]
+    fn a_video_question_reaches_the_cloud_domain_whole_and_a_broken_one_does_not() {
+        let asked = |action: serde_json::Value| match video(action) {
+            SidecarInbound::VideoUnderstand(request) => video_action(&request.action),
+            other => panic!("{other:?}"),
+        };
+        let start = codepuppy_cloud::VideoAction::Start {
+            question: String::from("what is said?"),
+            model: Some(String::from("qwen3-vl")),
+            clip: CutClip {
+                path: String::from("clips/one.mp4"),
+                digest: Sha256Digest::parse_hex(&"b".repeat(64)).unwrap(),
+                byte_size: 1019,
+            },
+            range: SourceRange::new(60_000, 60_040).unwrap(),
+        };
+        assert_eq!(asked(cut(|_| ())), Ok(start));
+        let cancel = serde_json::json!({ "action": "cancel", "requestId": "vid_1" });
+        let named = RequestId::new("vid_1").unwrap();
+        assert_eq!(asked(cancel), Ok(codepuppy_cloud::VideoAction::Cancel(named)));
+        for broken in [
+            cut(|request| request["input"]["schema_version"] = serde_json::json!(2)),
+            cut(|request| request["input"]["source_range"]["end_ms"] = serde_json::json!(60_000)),
+            cut(|request| request["clip"]["sha256"] = serde_json::json!("../../account")),
+        ] {
+            assert_eq!(asked(broken).unwrap_err().code(), "video_request_invalid");
+        }
+    }
+
+    #[test]
+    fn how_far_a_video_question_is_reads_as_the_engine_expects_it() {
+        let told = |state: VideoState| {
+            let standing = VideoStanding { request_id: RequestId::new("vid_1").unwrap(), state };
+            let VideoUnderstandReply::Known { ok: true, request_id, state } = video_reply(&standing).unwrap() else {
+                panic!("the engine loses the question")
+            };
+            assert_eq!(request_id, "vid_1");
+            serde_json::from_str::<serde_json::Value>(&state.to_json_text()).unwrap()
+        };
+        let job = codepuppy_contracts::entities::CloudJobId::new("job_clip").unwrap();
+        assert_eq!(told(VideoState::Running { job: job.clone(), phase: None })["progress"]["phase"], "understanding");
+        assert_eq!(told(VideoState::Sending)["progress"]["phase"], "uploading");
+        assert_eq!(told(VideoState::Unconfirmed), serde_json::json!({}));
+        assert_eq!(told(VideoState::Cancelled), serde_json::json!({ "error": "cancelled" }));
+        let transcript = codepuppy_cloud::VideoTranscript {
+            model: String::from("qwen3-vl"),
+            model_revision: String::from("r1"),
+            text: String::from("hello"),
+            input_tokens: 11,
+            output_tokens: 3,
+        };
+        let range = SourceRange::new(60_000, 60_040).unwrap();
+        assert_eq!(
+            told(VideoState::Answered { transcript, range, job, cached: false }),
+            serde_json::json!({ "result": {
+                "schema_version": 1, "model": "qwen3-vl", "model_revision": "r1", "text": "hello",
+                "source_range": { "start_ms": 60_000, "end_ms": 60_040 },
+                "usage": { "input_tokens": 11, "output_tokens": 3 }, "jobIds": ["job_clip"], "cached": false,
+            } })
+        );
     }
 
     #[test]

@@ -32,7 +32,9 @@ use codepuppy_models::{
     EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot, preferred_model_ref,
 };
 use codepuppy_platform::web_surface::EpochWipeReport;
-use codepuppy_platform::{ProxyFence, PtySupervisor, RunningInstance, SecretSource};
+use codepuppy_platform::{
+    PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, WebSurfaceError,
+};
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
     PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, SessionTimeline,
@@ -119,6 +121,7 @@ pub mod extensions_host;
 mod frame;
 mod input;
 mod links;
+mod local_import;
 pub(crate) mod memory_worker;
 mod models;
 mod settings;
@@ -624,6 +627,19 @@ struct PreviewScope {
     effects: Vec<codepuppy_preview::Effect>,
     /// Reads the bytes of an authorised workspace file; `None` leaves the read to an adapter.
     reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
+    /// What shows web pages and applications; `None` leaves the panes to whoever asks for them.
+    views: Option<Arc<dyn PreviewViewsPort>>,
+    /// Whether any pane had a native view when `views` was last brought up to date.
+    had_views: bool,
+}
+
+/// The native views of the preview panes.
+pub trait PreviewViewsPort: Send + Sync {
+    /// Where the views load their documents from, on any thread.
+    fn serve_documents(&self, source: Arc<dyn PreviewDocumentSource>);
+    /// Opens, places, hides and closes the view of every window as its pane in `panes` says. Returns the
+    /// views that could not be shown.
+    fn follow_panes(&self, panes: &codepuppy_preview::Snapshot) -> Vec<(WindowId, WebSurfaceError)>;
 }
 
 /// The custom endpoint document and the saves queued for it.
@@ -759,6 +775,7 @@ impl DesktopHost {
             automation_engine,
             cloud_transport,
             preview_authority,
+            preview_views,
             packages,
             packages_source,
             runtime_snapshot,
@@ -982,10 +999,15 @@ impl DesktopHost {
                 authority: preview_authority,
                 effects: Vec::new(),
                 reader: preview_reader,
+                views: preview_views,
+                had_views: false,
             },
             capabilities: CapabilityCache::default(),
             registrations: 0,
         };
+        if let Some(views) = &core.previews.views {
+            views.serve_documents(Arc::new(core.previews.service.documents()));
+        }
         if !staged {
             core.load_custom_providers();
         }

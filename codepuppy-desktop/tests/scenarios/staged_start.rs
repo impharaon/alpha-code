@@ -17,13 +17,14 @@ mod wave2;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use codepuppy_account::AuthState;
+use codepuppy_account::{AuthState, Command as AccountCommand};
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory};
 use codepuppy_contracts::layout::BuildChannel;
-use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_contracts::telemetry::StartupMilestone;
@@ -43,6 +44,17 @@ use production::*;
 use support::*;
 
 const SUBJECT: &str = "acct_user_1";
+
+/// Saves the user's own key of the provider whose models the engine of these tests registers: without one
+/// nothing is sent to it.
+fn save_own_key(host: &DesktopHost) {
+    let (provider, api_key) = (ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("sk-own")));
+    let account = host.account_service().unwrap();
+    // Off the thread that draws, as the page saves it.
+    let save = move || account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
+    std::thread::spawn(save).join().unwrap();
+    host.account_changed();
+}
 const AFTER_FRAME: (ActivationPolicy, ActivationReason) =
     (ActivationPolicy::AfterFirstFrame, ActivationReason::FirstFrameReady);
 const RESUMED: (ActivationPolicy, ActivationReason) = (ActivationPolicy::OnEvent, ActivationReason::Recovery);
@@ -301,6 +313,12 @@ fn a_send_pressed_before_the_stored_models_are_read_goes_out_once_they_are() {
     let outside = Outside::new(CountingEngine::managed());
     write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     outside.engine.registers(&[(BYOK, "deepseek-chat")]);
+    // The run before saved the user's own key.
+    let earlier = outside.start(&root);
+    let (_, rt) = open_drawn(&earlier, Surface::Models);
+    poll_until(&earlier, "the restore", settled);
+    save_own_key(&earlier);
+    drop((rt, earlier));
     // The disk keeps what the last run registered to itself for a while.
     let gate = Arc::new(StepGate::default());
     let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();

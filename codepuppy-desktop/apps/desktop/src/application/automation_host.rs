@@ -6,9 +6,11 @@
 //! probe and the slot fires exactly once. A run's report opens read-only in the preview pane.
 //!
 //! Nobody attends a run, and the desktop's extension in the engine has to know that before the turn
-//! starts: otherwise what the run asks for waits for a person until it runs out. [`UnattendedList`]
-//! hands every engine the whole list and waits until it works by it. What a run needs of an engine is
-//! then asked under the very lease that engine confirmed the list under, so it never reaches another.
+//! starts: otherwise what the run asks for waits for a person until it runs out. That engine is the one
+//! the conversations use, so the windows must not take a run for a chat either. [`UnattendedList`]
+//! hands every engine the whole list and waits until it works by it, with the project of each run open in
+//! that engine's fence. What a run needs of an engine is then asked under the very lease that engine
+//! confirmed the list under, so it never reaches another.
 //!
 //! [`ScheduleWatch`] is what the schedule's poll remembers. The poll reads the published copy of the
 //! state and never the host itself, which a worker may be holding while it talks to the engine.
@@ -18,12 +20,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask, BeginOutcome,
-    DomainError, DueWork, EngineRefusal, LinkedCloudJob, RecoveredRun, RunPhase, RunRecord, ScheduleSpec, Snapshot,
-    StageRequest, StagedProbe, TaskEdit, TurnOutcome, UnattendedRunsPort,
+    AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
+    BeginOutcome, DomainError, DueWork, EngineRefusal, LinkedCloudJob, RecoveredRun, RunPhase, RunRecord, ScheduleSpec,
+    Snapshot, StageRequest, StagedProbe, TaskEdit, TurnOutcome, UnattendedRun, UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
-    AutomationId, AutomationRunId, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef, WindowId,
+    AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef,
+    WindowId,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, LeaseGeneration, LeaseOwner, MutationFailure};
@@ -33,7 +36,8 @@ use codepuppy_engine::sidecar_wire::UnattendedSession;
 use codepuppy_platform::WakeDetector;
 use feature_automation::TaskField;
 
-use crate::composition::engine::{EngineDemand, EngineRuntimePorts, HeldEngine, LazyEngine};
+use crate::composition::engine::{DirectoryOpened, EngineDemand, EngineRuntimePorts, HeldEngine, LazyEngine};
+use crate::composition::local::FENCE_REVISION;
 use crate::runtime::{IdleBlocker, ResourceKey};
 
 /// How often a run that has not ended is looked up.
@@ -45,8 +49,6 @@ pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(30);
 pub(crate) const CLOUD_EVERY: Duration = Duration::from_secs(15);
 /// How long an engine may take to say that it knows which runs nobody attends.
 const UNATTENDED_WITHIN: Duration = Duration::from_secs(10);
-/// The agent of the automatic tier, which every run works as.
-const AUTOMATIC_AGENT: &str = "build";
 
 /// The schedules a new automation can be made with: every hour, every day and every week from the
 /// moment it is made. They need no time zone, which the host does not know.
@@ -145,14 +147,15 @@ type RunningEngine = (ResourceKey, LeaseGeneration);
 /// The list of unattended runs an engine was handed last.
 struct Told {
     engine: RunningEngine,
-    runs: Vec<StagedPromptRef>,
+    runs: Vec<UnattendedRun>,
     /// It said that it works by them.
     confirmed: bool,
 }
 
 type ToldLast = Arc<Mutex<Option<Told>>>;
 
-/// Hands the engine of automation runs the list of those nobody attends.
+/// Hands the engine the list of the runs nobody attends. It is the engine of the conversations too, so
+/// what the windows hear of it goes by the same list.
 struct UnattendedList<'a> {
     engine: &'a dyn AutomationEnginePort,
     /// The engine behind it. `None` for one that is always there: it has no extension that would ask
@@ -163,12 +166,20 @@ struct UnattendedList<'a> {
 }
 
 impl UnattendedList<'_> {
+    /// From here on no window hears of `runs`, and of every other session as ever.
+    fn keep_from_windows(&self, runs: &[UnattendedRun]) {
+        if let Some(engine) = self.on_demand {
+            let of = |run: &UnattendedRun| (run.staged.session_id.clone(), run.workspace_directory.clone());
+            engine.attend_all_but(runs.iter().map(of).collect());
+        }
+    }
+
     /// Hands `engine` the list through `send` unless it was handed that one already. Whether it works
     /// by it.
     fn publish(
         &self,
         engine: RunningEngine,
-        runs: &[StagedPromptRef],
+        runs: &[UnattendedRun],
         limit: Duration,
         send: impl FnOnce(Vec<UnattendedSession>, Duration) -> UnattendedDelivery,
     ) -> bool {
@@ -179,7 +190,7 @@ impl UnattendedList<'_> {
         if same && (confirmed || limit.is_zero()) {
             return confirmed;
         }
-        let sessions = runs.iter().map(|staged| UnattendedSession {
+        let sessions = runs.iter().map(|UnattendedRun { staged, .. }| UnattendedSession {
             session_id: staged.session_id.as_str().to_owned(),
             agent: Some(String::from(AUTOMATIC_AGENT)),
             prompt_id: staged.message_id.as_str().to_owned(),
@@ -194,11 +205,11 @@ impl UnattendedList<'_> {
 
     /// Runs `call` on an engine that works by `runs`: the one that runs, or one started for it. It is
     /// held from before it is told of them until `call` is done, so `call` reaches no other engine.
-    /// `None` when it did not confirm them or is gone; `call` was not run then.
+    /// `None` when it did not confirm them and their projects or is gone; `call` was not run then.
     fn on_confirmed<T>(
         &self,
         engine: &LazyEngine,
-        runs: &[StagedPromptRef],
+        runs: &[UnattendedRun],
         call: impl FnOnce(&EngineRuntimePorts) -> T,
     ) -> Option<T> {
         let held = engine.request_blocking(LeaseOwner::Application, self.demand).ok()?;
@@ -211,7 +222,7 @@ impl UnattendedList<'_> {
         &self,
         engine: &LazyEngine,
         held: &HeldEngine,
-        runs: &[StagedPromptRef],
+        runs: &[UnattendedRun],
         call: impl FnOnce(&EngineRuntimePorts) -> T,
     ) -> Option<T> {
         // The key is that of the account signed in now, so an engine of an earlier one is not in use.
@@ -227,6 +238,10 @@ impl UnattendedList<'_> {
             if !self.publish((key, held.lease().generation), runs, UNATTENDED_WITHIN, send) {
                 return None;
             }
+            // The extension is also what changes the fence of an engine that runs.
+            if !open_projects(ports, runs) {
+                return None;
+            }
         }
         // The account may have changed while the engine took its time to answer.
         let _called = in_use()?;
@@ -234,15 +249,29 @@ impl UnattendedList<'_> {
     }
 }
 
+/// Opens the project of every one of `runs` in the fence of the engine behind `ports`, which costs nothing
+/// where it is open already: a run works in the project it was made in, whichever one a window opened
+/// since. Whether the engine is sure of all of them. A project that cannot be opened, because it is gone
+/// or protected, keeps no run back: the run finds out what it may do there as any other turn does.
+fn open_projects(ports: &EngineRuntimePorts, runs: &[UnattendedRun]) -> bool {
+    let projects: BTreeSet<&CanonicalDirectory> =
+        runs.iter().filter_map(|run| run.workspace_directory.as_ref()).collect();
+    projects
+        .into_iter()
+        .all(|project| ports.live.open_directory(project, FENCE_REVISION) != DirectoryOpened::Unconfirmed)
+}
+
 impl UnattendedRunsPort for UnattendedList<'_> {
-    fn confirm(&self, runs: &[StagedPromptRef]) -> Option<Box<dyn AutomationEnginePort + '_>> {
+    fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>> {
+        self.keep_from_windows(runs);
         if let Some(on_demand) = self.on_demand {
             self.on_confirmed(on_demand, runs, |_| ())?;
         }
         Some(Box::new(ConfirmedEngine { list: self, runs: runs.to_vec() }))
     }
 
-    fn tell(&self, runs: &[StagedPromptRef]) {
+    fn tell(&self, runs: &[UnattendedRun]) {
+        self.keep_from_windows(runs);
         let Some(engine) = self.on_demand else { return };
         let purpose = self.demand.purpose;
         let running = engine.key(purpose).ok().and_then(|key| {
@@ -260,7 +289,7 @@ impl UnattendedRunsPort for UnattendedList<'_> {
 /// first, which costs nothing while it is the one that did before.
 struct ConfirmedEngine<'a> {
     list: &'a UnattendedList<'a>,
-    runs: Vec<StagedPromptRef>,
+    runs: Vec<UnattendedRun>,
 }
 
 impl AutomationEnginePort for ConfirmedEngine<'_> {
@@ -508,6 +537,7 @@ impl AutomationHost {
         Ok(act(service, &ctx)?)
     }
 
+    /// Adds or replaces a task. One that is replaced stays in its project.
     pub fn upsert(
         &mut self,
         task: AutomationTask,
@@ -515,6 +545,17 @@ impl AutomationHost {
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
         self.with(false, ids, clock, |service, ctx| service.upsert_task(task, ctx))
+    }
+
+    /// Adds a task whose runs work in `project`; `None` for the engine's own folder.
+    pub(crate) fn create(
+        &mut self,
+        task: AutomationTask,
+        project: Option<CanonicalDirectory>,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        self.with(false, ids, clock, |service, ctx| service.upsert_task_in(task, project, ctx))
     }
 
     pub fn set_enabled(

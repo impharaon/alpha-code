@@ -25,7 +25,8 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{
-    AutomationId, AutomationRunId, CloudJobId, IdError, PreviewResourceRef, SessionId, StagedPromptRef, TurnId,
+    AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, IdError, PreviewResourceRef, SessionId,
+    StagedPromptRef, TurnId,
 };
 use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
@@ -35,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use crate::schedule::{Busy, CatchUpPolicy, DueAction, DueSlot, OverlapPolicy, ScheduleSpec, ScheduleState, evaluate};
 use crate::{
     AutomationContext, AutomationStoragePort, Command, DomainError, Snapshot, StageRequest, StagedProbe, TurnOutcome,
+    UnattendedRun,
 };
 
 /// Version of the automation state document.
@@ -103,14 +105,18 @@ pub struct TaskEdit {
     pub schedule: ScheduleSpec,
 }
 
-/// A task as it is stored: with the agent it asks to run as, when it names one. Every run works in the
-/// automatic tier whatever that says, except that asking for no sandbox is refused.
+/// A task as it is stored: with the project it was made in, and with the agent it asks to run as when it
+/// names one. Every run works in the automatic tier whatever that says, except that asking for no sandbox
+/// is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskEntry {
     #[serde(flatten)]
     pub task: AutomationTask,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The project its runs work in; `None` for one made while no project was open.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspaceDirectory")]
+    pub workspace_directory: Option<CanonicalDirectory>,
 }
 
 impl TaskEntry {
@@ -343,6 +349,11 @@ impl AutomationService {
         self.document.tasks.iter().find(|entry| &entry.task.id == id)
     }
 
+    /// The project the runs of a task work in; `None` for the engine's own folder.
+    pub fn workspace_directory(&self, id: &AutomationId) -> Option<&CanonicalDirectory> {
+        self.entry(id).and_then(|entry| entry.workspace_directory.as_ref())
+    }
+
     /// Whether every run of the task is refused, so starting one needs no engine.
     pub fn refuses_to_run(&self, id: &AutomationId) -> bool {
         self.entry(id).is_some_and(TaskEntry::asks_for_no_sandbox)
@@ -419,12 +430,23 @@ impl AutomationService {
     }
 
     /// Adds or replaces a task, which runs in the automatic tier. An enabled task is next due at its
-    /// first slot after now.
-    pub fn upsert_task(&mut self, mut task: AutomationTask, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
+    /// first slot after now. One that is replaced stays in its project.
+    pub fn upsert_task(&mut self, task: AutomationTask, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
+        let project = self.workspace_directory(&task.id).cloned();
+        self.upsert_task_in(task, project, ctx)
+    }
+
+    /// The same for a task whose runs work in `project`; `None` for the engine's own folder.
+    pub fn upsert_task_in(
+        &mut self,
+        mut task: AutomationTask,
+        project: Option<CanonicalDirectory>,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
         task.schedule.validate()?;
         task.next_due = if task.enabled { task.schedule.next_after(ctx.clock.now_utc(), task.anchor) } else { None };
         task.queued = None;
-        let entry = TaskEntry { task, agent: None };
+        let entry = TaskEntry { task, agent: None, workspace_directory: project };
         match self.document.tasks.iter_mut().find(|existing| existing.task.id == entry.task.id) {
             Some(existing) => *existing = entry,
             None => self.document.tasks.push(entry),
@@ -543,6 +565,7 @@ impl AutomationService {
         }
         let entry = self.entry(&slot.automation).ok_or(DomainError::UnknownAutomation)?;
         let (prompt, refused) = (entry.task.prompt.clone(), entry.asks_for_no_sandbox());
+        let workspace_directory = entry.workspace_directory.clone();
         let staged = StagedPromptRef {
             run_id: run_id.clone(),
             session_id: ctx.ids.mint_session_id()?,
@@ -552,7 +575,7 @@ impl AutomationService {
             None
         } else {
             let mut unattended = self.unattended();
-            unattended.push(staged.clone());
+            unattended.push(UnattendedRun { staged: staged.clone(), workspace_directory: workspace_directory.clone() });
             let confirmed = ctx.unattended.confirm(&unattended);
             if confirmed.is_none() {
                 self.tell_unattended(ctx);
@@ -586,6 +609,7 @@ impl AutomationService {
         let request = StageRequest {
             staged,
             automation: slot.automation.clone(),
+            workspace_directory,
             prompt,
             delivery: PromptDelivery::Queue,
             resume: false,
@@ -698,8 +722,13 @@ impl AutomationService {
     }
 
     /// The runs that have not ended, as the engine has to know them.
-    fn unattended(&self) -> Vec<StagedPromptRef> {
-        self.document.runs.iter().filter(|run| !run.phase.is_terminal()).map(|run| run.staged.clone()).collect()
+    fn unattended(&self) -> Vec<UnattendedRun> {
+        let unfinished = self.document.runs.iter().filter(|run| !run.phase.is_terminal());
+        let of_task = |run: &RunRecord| UnattendedRun {
+            staged: run.staged.clone(),
+            workspace_directory: self.workspace_directory(&run.automation).cloned(),
+        };
+        unfinished.map(of_task).collect()
     }
 
     fn tell_unattended(&self, ctx: &AutomationContext<'_>) {

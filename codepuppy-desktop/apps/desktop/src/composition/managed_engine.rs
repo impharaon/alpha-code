@@ -10,7 +10,7 @@
 //! platform) is written before the process exists. The connection that comes back is every engine port
 //! at once.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -65,6 +65,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::account_link::AccountLink;
+use super::connectors::PackagedCredentials;
 use super::egress::EngineEgress;
 use super::engine::{
     ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
@@ -315,6 +316,8 @@ struct KnownEngine {
     /// What it writes under now; `None` where this system has no fence.
     fence: Mutex<Option<WriteFence>>,
     sessions: Mutex<EngineSessions>,
+    /// The folders it has opened that nobody was told of yet, by its own names for them.
+    opened: Mutex<VecDeque<String>>,
     /// The platform's endpoint it was started for.
     endpoint: Option<EndpointUrl>,
     /// The keys of providers it was started with, as [`told_apart`]. They are part of what it loaded then.
@@ -424,11 +427,26 @@ impl KnownEngine {
             return;
         }
         let tried = aside((Arc::clone(self), Arc::clone(sources)), |(engine, sources)| {
-            engine.give_again(&sources);
-            engine.recovering.store(false, Ordering::SeqCst);
+            loop {
+                engine.give_again(&sources);
+                engine.recovering.store(false, Ordering::SeqCst);
+                // What moved while it was being told: whoever told it so left it to this thread.
+                if engine.was_told(&sources) || engine.recovering.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+            }
         });
         if tried.is_err() {
             self.recovering.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether it was sent the table that counts now, or nothing is sent to it any more.
+    fn was_told(&self, sources: &CredentialSources) -> bool {
+        let handed = lock(&self.handed);
+        match self.table(sources) {
+            Ok((_, given)) => handed.last == given || self.is_gone(),
+            Err(missing) => missing == NoTable::AccountGone || self.is_gone(),
         }
     }
 
@@ -608,7 +626,8 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         | SidecarInbound::UnattendedAck(_)
         | SidecarInbound::CredentialsUnavailable
         | SidecarInbound::CredentialsPublished(_)
-        | SidecarInbound::FenceRevised(_) => return None,
+        | SidecarInbound::FenceRevised(_)
+        | SidecarInbound::FolderReady(_) => return None,
     })
 }
 
@@ -625,6 +644,16 @@ impl EngineDesk {
         let Some((answers, admitted)) = self.admitted() else { return false };
         let access = answers.answer_admitted(&admitted, engine, &SidecarInbound::CloudAccess);
         matches!(access, Some(HostReply::CloudAccess(access)) if access.state == CloudAccessState::Ready)
+    }
+
+    /// A credential of a package was added, replaced or taken away. Every engine is given the table without
+    /// what counts no more, and loads once more for it when nothing runs in it: it reads those of a
+    /// connector as it connects it.
+    fn connectors_moved(&self) {
+        let engines: Vec<_> = lock(&self.engines).values().cloned().collect();
+        for engine in engines.iter().filter(|engine| !engine.was_told(&self.credentials)) {
+            engine.recover(&self.credentials);
+        }
     }
 
     /// Nothing asks for the engine of `generation` any more, and nothing is given to it.
@@ -653,8 +682,12 @@ impl SidecarHost for EngineDesk {
         let engine = lock(&self.engines).get(&generation).cloned();
         let credentials = Arc::clone(&self.credentials);
         let Some(reply) = reply else {
-            if let (SidecarInbound::CredentialsUnavailable, Some(engine)) = (message, engine) {
-                engine.recover(&credentials);
+            match (message, engine) {
+                (SidecarInbound::CredentialsUnavailable, Some(engine)) => engine.recover(&credentials),
+                (SidecarInbound::FolderReady(ready), Some(engine)) => {
+                    lock(&engine.opened).push_back(ready.directory);
+                }
+                _ => {}
             }
             return;
         };
@@ -749,6 +782,51 @@ struct LiveFence {
     inputs: FenceInputs,
     /// Held while the engine takes a revision: each holds everything the ones before it opened.
     opened: Mutex<Opened>,
+}
+
+impl LiveFence {
+    /// Opens every one of `wanted` by one revision, which `revise` hands to the engine and hears back
+    /// about; `in_force` is the fence the engine works under. One that may not be opened keeps the others
+    /// closed too: the user agreed to all of them at once. Nothing is sent for folders that are open.
+    fn open(
+        &self,
+        wanted: &[CanonicalDirectory],
+        in_force: &Mutex<Option<WriteFence>>,
+        revise: impl FnOnce(FenceRevision) -> RevisionDelivery,
+    ) -> DirectoryOpened {
+        let mut opened = lock(&self.opened);
+        let mut directories = opened.directories.clone();
+        for directory in wanted {
+            if !directories.contains(directory) {
+                directories.push(directory.clone());
+            }
+        }
+        let Some((profile, writes)) = self.inputs.compile(&directories) else { return DirectoryOpened::Refused };
+        if !wanted.iter().all(|directory| writes.writable.contains(directory)) {
+            return DirectoryOpened::Refused;
+        }
+        let is_open = |fence: &WriteFence| {
+            let within = |directory: &CanonicalDirectory, root: &CanonicalDirectory| {
+                Path::new(directory.as_str()).starts_with(root.as_str())
+            };
+            wanted.iter().all(|directory| fence.writable.iter().any(|root| within(directory, root)))
+        };
+        if lock(in_force).as_ref().is_some_and(is_open) {
+            return DirectoryOpened::Opened;
+        }
+        // Each attempt has a number of its own, so that a late answer to one says nothing about the next.
+        opened.revision = opened.revision.saturating_add(1);
+        let revision = opened.revision;
+        match revise(FenceRevision { revision, profile, granted: directories.clone() }) {
+            RevisionDelivery::Applied => {
+                opened.directories = directories;
+                *lock(in_force) = Some(WriteFence { revision, ..writes });
+                DirectoryOpened::Opened
+            }
+            RevisionDelivery::Refused => DirectoryOpened::Refused,
+            RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => DirectoryOpened::Unconfirmed,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1222,6 +1300,7 @@ impl ManagedEngineActivator {
             tool_policy: Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
             fence: Mutex::new(writes),
             sessions: Mutex::new(sessions),
+            opened: Mutex::default(),
             endpoint: given.platform.clone(),
             provider_keys,
             handed: Mutex::new(Handed { last: given, revision: 0, receipt: None }),
@@ -1300,6 +1379,12 @@ struct LiveConnection {
 
 impl EngineLivePort for LiveConnection {
     fn next_notification(&self) -> Option<EngineLiveNotification> {
+        while let Some(opened) = lock(&self.known.opened).pop_front() {
+            // One this host has no name for is none of its folders.
+            if let Ok(directory) = self.connection.directories().to_host(&opened) {
+                return Some(EngineLiveNotification::FolderReady { directory });
+            }
+        }
         self.events.as_ref()?.recv_timeout(Duration::ZERO)
     }
 
@@ -1334,33 +1419,11 @@ impl EngineLivePort for LiveConnection {
         published.map_or(UnattendedDelivery::NotDelivered, |published| published.wait(limit))
     }
 
-    fn open_directory(&self, directory: &CanonicalDirectory, limit: Duration) -> DirectoryOpened {
-        let Some(LiveFence { inputs, opened }) = &self.fence else { return DirectoryOpened::NoFence };
-        let mut opened = lock(opened);
-        let mut directories = opened.directories.clone();
-        directories.push(directory.clone());
-        let Some((profile, writes)) = inputs.compile(&directories) else { return DirectoryOpened::Refused };
-        if !writes.writable.contains(directory) {
-            return DirectoryOpened::Refused;
-        }
-        let within = |root: &CanonicalDirectory| Path::new(directory.as_str()).starts_with(root.as_str());
-        if lock(&self.known.fence).as_ref().is_some_and(|fence| fence.writable.iter().any(within)) {
-            return DirectoryOpened::Opened;
-        }
-        // Each attempt has a number of its own, so that a late answer to one says nothing about the next.
-        opened.revision = opened.revision.saturating_add(1);
-        let revision = opened.revision;
-        let next = FenceRevision { revision, profile, granted: directories.clone() };
-        let Ok(pushed) = self.process.revise_fence(next) else { return DirectoryOpened::Unconfirmed };
-        match pushed.wait(limit) {
-            RevisionDelivery::Applied => {
-                opened.directories = directories;
-                *lock(&self.known.fence) = Some(WriteFence { revision, ..writes });
-                DirectoryOpened::Opened
-            }
-            RevisionDelivery::Refused => DirectoryOpened::Refused,
-            RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => DirectoryOpened::Unconfirmed,
-        }
+    fn open_directories(&self, directories: &[CanonicalDirectory], limit: Duration) -> DirectoryOpened {
+        let Some(fence) = &self.fence else { return DirectoryOpened::NoFence };
+        fence.open(directories, &self.known.fence, |revision| {
+            self.process.revise_fence(revision).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
+        })
     }
 
     fn push_credentials(&self, limit: Duration) -> RevisionDelivery {
@@ -1400,6 +1463,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        // The first start may come before the host needed its packages, and this one needs their credentials.
+        if let Some((answers, admitted)) = self.desk.admitted() {
+            answers.read_packages(&admitted);
+        }
         let Plan { spec, known, fence } = self.plan(start)?;
         let LivePackages { skills, computer_use } = self.live_packages();
         let factory = spec.bootstrap.factory_skill_dirs.iter().cloned();
@@ -1482,6 +1549,15 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn answer_with(&self, answers: SidecarAnswers) {
+        let packaged = Arc::new(PackagedCredentials(answers.clone()));
+        if self.desk.credentials.connectors.set(packaged).is_ok() {
+            let desk = Arc::downgrade(&self.desk);
+            answers.watch_package_credentials(move || {
+                if let Some(desk) = desk.upgrade() {
+                    aside(desk, |desk| desk.connectors_moved()).ok();
+                }
+            });
+        }
         self.desk.answers.set(answers).ok();
     }
 
@@ -1528,5 +1604,84 @@ impl EngineActivatorPort for ManagedEngineActivator {
             Err(NoTable::AccountGone) => return false,
         }
         same_keys
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+
+    use super::*;
+
+    /// The folder `name` of `root`, made and by its real path.
+    fn folder(root: &Path, name: &str) -> CanonicalDirectory {
+        prepare_engine_directory(&root.join(name)).unwrap()
+    }
+
+    /// The fence of an engine whose data root is below `root` and which was opened no folder yet.
+    fn fence_below(root: &Path) -> LiveFence {
+        let data_root = folder(root, "data");
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(data_root.as_str()).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let prepared = Prepared {
+            home: root.join("home"),
+            data: folder(root, "data/engine"),
+            storage: Vec::new(),
+            scratch: folder(root, "data/scratch"),
+            workspace: folder(root, "home/workspace"),
+            data_root,
+        };
+        let layout = resolve_data_layout(&layout).unwrap();
+        let inputs = FenceInputs { layout, policy: composition.policy, prepared, proxy_port: None };
+        LiveFence { inputs, opened: Mutex::default() }
+    }
+
+    /// AC-09: the engine hears of all the folders of one request in one revision, or of none.
+    #[test]
+    fn the_folders_of_one_request_go_to_the_engine_in_one_revision_or_not_at_all() {
+        // Beside this test program: the temporary folders are open in every fence.
+        let root = own_executable().unwrap().with_extension("live-fence");
+        let fence = fence_below(&root);
+        let [one, two, three] = ["work/one", "work/two", "work/three"].map(|name| folder(&root, name));
+        let in_force = Mutex::new(Some(WriteFence { revision: 0, writable: Vec::new() }));
+        let sent = Mutex::new(Vec::new());
+        let open = |wanted: &[&CanonicalDirectory], answer: RevisionDelivery| {
+            let wanted: Vec<_> = wanted.iter().map(|wanted| (*wanted).clone()).collect();
+            fence.open(&wanted, &in_force, |revision| {
+                lock(&sent).push((revision.revision, revision.granted, revision.profile));
+                answer
+            })
+        };
+        let sent_so_far = || lock(&sent).iter().map(|(revision, granted, _)| (*revision, granted.clone())).collect();
+        let writes =
+            |folder: &CanonicalDirectory| lock(&in_force).as_ref().is_some_and(|fence| fence.writable.contains(folder));
+
+        // What the engine did not take opened neither of them, and is asked for again as a whole.
+        assert_eq!(open(&[&one, &two], RevisionDelivery::Refused), DirectoryOpened::Refused);
+        assert_eq!(open(&[&one, &two], RevisionDelivery::Unanswered), DirectoryOpened::Unconfirmed);
+        assert!(!writes(&one) && !writes(&two));
+        assert_eq!(open(&[&one, &two], RevisionDelivery::Applied), DirectoryOpened::Opened);
+        assert!(writes(&one) && writes(&two));
+        let both = vec![one.clone(), two.clone()];
+        let first: Vec<(u64, Vec<CanonicalDirectory>)> = sent_so_far();
+        assert_eq!(first, [(1, both.clone()), (2, both.clone()), (3, both)]);
+        let parent = folder(&root, "work");
+        for (_, granted, profile) in lock(&sent).iter() {
+            assert!(granted.iter().all(|folder| profile.contains(&format!("\"{}\"", folder.as_str()))), "{profile}");
+            assert!(!profile.contains(&format!("\"{}\"", parent.as_str())), "never the folder they share: {profile}");
+        }
+
+        // One that may not be opened keeps the others closed, wherever it stands; nothing is sent.
+        let gone = CanonicalDirectory::new(format!("{}/gone", parent.as_str())).unwrap();
+        for wanted in [[&three, &fence.inputs.prepared.data_root], [&gone, &three]] {
+            assert_eq!(open(&wanted, RevisionDelivery::Applied), DirectoryOpened::Refused, "{wanted:?}");
+        }
+        assert!(!writes(&three));
+        // Of what is open already nothing is said again; what is not goes with all that is.
+        assert_eq!(open(&[&two, &one], RevisionDelivery::Refused), DirectoryOpened::Opened);
+        assert_eq!(open(&[&one, &three], RevisionDelivery::Applied), DirectoryOpened::Opened);
+        let revisions: Vec<(u64, Vec<CanonicalDirectory>)> = sent_so_far();
+        assert_eq!(revisions[3..], [(4, vec![one, two, three])]);
     }
 }

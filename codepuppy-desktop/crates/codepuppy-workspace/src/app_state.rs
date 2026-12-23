@@ -1,7 +1,7 @@
 //! First-run application state and the one-click data-clear coordinator.
 //!
 //! `AppStateV1` holds only app-shell facts (D3): whether onboarding finished, the last active
-//! workspace and the surface diagnostics opt-in. Cloud pending runs live with the cloud domain
+//! workspace, where a window left off and the surface diagnostics opt-in. Cloud pending runs live with the cloud domain
 //! and are refused here. The application shell (writer `app-lifecycle-state`) persists it; this
 //! module decodes, encodes and transitions it without I/O, and a read never repairs anything.
 //!
@@ -12,9 +12,11 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::models::ModelKey;
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_contracts::window::WindowRestoreV1;
 use serde::{Deserialize, Serialize};
 
 use crate::sha256::revision_of;
@@ -54,6 +56,13 @@ pub struct AppStateV1 {
     pub last_active_workspace: Option<CanonicalDirectory>,
     #[serde(default)]
     pub surface_diagnostics_opt_in: bool,
+    /// Where the window that was used last left off.
+    #[serde(default, skip_serializing_if = "left_nothing")]
+    pub window: WindowRestoreV1,
+}
+
+fn left_nothing(window: &WindowRestoreV1) -> bool {
+    *window == WindowRestoreV1::default()
 }
 
 /// Changes the app shell makes to its state.
@@ -62,6 +71,7 @@ pub enum AppStateCommand {
     CompleteOnboarding,
     SetLastActiveWorkspace(Option<CanonicalDirectory>),
     SetSurfaceDiagnostics(bool),
+    SetSelectedModel(Option<ModelKey>),
 }
 
 impl AppStateV1 {
@@ -72,6 +82,7 @@ impl AppStateV1 {
             AppStateCommand::CompleteOnboarding => next.onboarding_completed = true,
             AppStateCommand::SetLastActiveWorkspace(directory) => next.last_active_workspace = directory,
             AppStateCommand::SetSurfaceDiagnostics(opt_in) => next.surface_diagnostics_opt_in = opt_in,
+            AppStateCommand::SetSelectedModel(model) => next.window.selected_model = model,
         }
         next
     }

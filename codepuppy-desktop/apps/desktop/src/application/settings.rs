@@ -98,6 +98,8 @@ impl HostCore {
             last_error: state.settings_error.error().copied(),
             memory: settings_binding::memory_view(&state.memory),
             capability: self.settings_writer.capability.view(state.text_drafts.get(&SettingsTextField::Capability)),
+            saved_rules: self.saved_rules_of(state),
+            os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
             clearing: self.is_clearing(),
             text_drafts: state.text_drafts.clone(),
             composing: state.composing.clone(),
@@ -798,6 +800,9 @@ impl DesktopHost {
             SettingsAction::SaveCapability(text) => {
                 return self.with_window(window, |core| core.save_capability(window, text));
             }
+            SettingsAction::RevokeRule(rule) => {
+                return self.with_window(window, |core| core.revoke_rule(window, rule));
+            }
             SettingsAction::OpenAccount => {
                 return self.with_window(window, |core| {
                     core.open_account(window);
@@ -828,7 +833,10 @@ impl DesktopHost {
                 state.section = section;
                 match section {
                     SettingsSectionTab::Memory => core.observe_memory(Some(window)),
-                    SettingsSectionTab::Permissions => core.observe_capability(),
+                    SettingsSectionTab::Permissions => {
+                        core.observe_capability();
+                        core.observe_saved_rules(window);
+                    }
                     _ => {}
                 }
                 core.generation += 1;

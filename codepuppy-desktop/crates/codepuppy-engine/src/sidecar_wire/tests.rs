@@ -1107,3 +1107,15 @@ fn hub_view_and_status_replies_use_the_typescript_shapes() {
         (Some("codepuppy.hub.status.reply"), Some("unavailable"))
     );
 }
+
+/// `buildPackageLocationReady` of `packages/ui-mac/src/main/codepuppy-sidecar-messages.ts`.
+#[test]
+fn a_folder_the_engine_opened_is_said_by_the_engines_name_for_it_and_waits_for_no_answer() {
+    let kind = "codepuppy.package.location.ready";
+    let said = |payload: Value| decode_inbound(&inbound(1, 7, kind, payload)).map(|taken| taken.message);
+    let ready = said(json!({ "type": kind, "directory": "/work/site" })).unwrap();
+    assert_eq!(ready, SidecarInbound::FolderReady(FolderReady { directory: "/work/site".into() }));
+    assert_eq!(ready.method(), None);
+    assert!(said(json!({ "type": kind })).is_err());
+    assert!(said(json!({ "type": "ready", "directory": "/work/site" })).is_err());
+}

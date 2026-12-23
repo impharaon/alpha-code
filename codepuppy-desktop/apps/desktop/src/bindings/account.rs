@@ -80,7 +80,8 @@ pub fn cloud_runs(activity: &[RunActivity]) -> Vec<CloudRunSummary> {
 }
 
 /// Account page props from the published snapshot, the region the next sign-in uses, the route
-/// the resolver selected and the short code of a pending sign-in. The caller adds the cloud runs.
+/// the resolver selected and the short code of a pending sign-in. The caller adds the cloud runs and
+/// the open wallet.
 pub fn props(
     snapshot: &AccountSnapshot,
     edition: AccountEditionChoice,
@@ -105,7 +106,7 @@ pub fn props(
         },
         (None, false) => AccountViewState::SignedOut,
     };
-    AccountProps { state, cloud_runs: Vec::new(), edition, manual_endpoints: manual }
+    AccountProps { state, cloud_runs: Vec::new(), wallet: None, edition, manual_endpoints: manual }
 }
 
 /// The facts the models domain decides availability with. Like the desktop baseline, a

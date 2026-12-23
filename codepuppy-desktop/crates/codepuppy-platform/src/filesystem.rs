@@ -1,8 +1,9 @@
 //! File-system adapters of the workspace, preview and permission domains: the workspace's real-path
 //! resolution ([`WorkspaceFsPorts`]), its bounded file tree ([`list_tree`]) and git changes
 //! ([`WorkspaceGit`]), the preview's bounded read of a granted workspace file ([`PreviewReadPort`]),
-//! the read of a file pinned to a prompt ([`read_pinned_file`]) and the permission domain's re-stat
-//! of a directory-write target. All of them wait for the disk: none belongs on the thread that draws.
+//! the read of a file pinned to a prompt ([`read_pinned_file`]), of a file or folder the user names to
+//! import it ([`read_named_file`], [`read_folder`]) and the permission domain's re-stat of a
+//! directory-write target. All of them wait for the disk: none belongs on the thread that draws.
 //!
 //! Every read follows symlinks and changes nothing, and nothing outside the workspace's real
 //! directory is listed, read, staged or reverted. A preview read re-resolves the granted file
@@ -25,7 +26,7 @@ use codepuppy_preview::{MAX_PREVIEW_BYTES, PreviewReadError, PreviewReadPort, Re
 use codepuppy_workspace::WorkspaceFsPorts;
 
 use crate::fs_identity::{
-    ContainmentError, canonical_path, directory_identity, open_contained_file, resolve_contained_file,
+    ContainedFile, ContainmentError, canonical_path, directory_identity, open_contained_file, resolve_contained_file,
 };
 use crate::process::{ManagedChild, ProcessSpec};
 use crate::{HostTarget, host_target};
@@ -324,10 +325,52 @@ pub fn read_pinned_file(root: &CanonicalDirectory, relative: &str, ceiling: u64)
     if contained.root != base {
         return Err(PreviewReadError::NotContained);
     }
-    let (file, _) = open_contained_file(&contained).map_err(read_refusal)?;
+    read_up_to(&contained, ceiling)
+}
+
+fn read_up_to(contained: &ContainedFile, ceiling: u64) -> Result<Vec<u8>, PreviewReadError> {
+    let (file, _) = open_contained_file(contained).map_err(read_refusal)?;
     let mut bytes = Vec::new();
     file.take(ceiling.saturating_add(1)).read_to_end(&mut bytes).map_err(|_| PreviewReadError::Io)?;
     if bytes.len() as u64 > ceiling { Err(PreviewReadError::TooLarge) } else { Ok(bytes) }
+}
+
+/// The real path of the regular file the user named with `path`, wherever its links lead, and its bytes.
+/// More than `ceiling` bytes are refused, never cut.
+pub fn read_named_file(path: &Path, ceiling: u64) -> Result<(PathBuf, Vec<u8>), PreviewReadError> {
+    let real = canonical_path(path).map_err(|error| read_refusal(error.into()))?;
+    let (Some(folder), Some(name)) = (real.parent(), real.file_name()) else { return Err(PreviewReadError::NotAFile) };
+    let contained = resolve_contained_file(folder, Path::new(name)).map_err(read_refusal)?;
+    let bytes = read_up_to(&contained, ceiling)?;
+    Ok((contained.file, bytes))
+}
+
+/// The bytes of every file below `folder`, by its path in it with `/` between names. A folder with more
+/// than `entries` files and folders or `ceiling` bytes, or with one that cannot be read, is refused as a
+/// whole.
+pub fn read_folder(folder: &Path, entries: usize, ceiling: u64) -> Result<BTreeMap<String, Vec<u8>>, PreviewReadError> {
+    let root = directory_identity(folder).map_err(|error| read_refusal(error.into()))?.canonical;
+    let root = canonical_directory(&root).ok_or(PreviewReadError::NotContained)?;
+    let (mut files, mut unread) = (BTreeMap::new(), vec![String::new()]);
+    let (mut entries, mut ceiling) = (entries, ceiling);
+    while let Some(folder) = unread.pop() {
+        let found = folder_entries(&root, &folder, entries).map_err(read_refusal)?;
+        if found.beyond + found.unnamed > 0 {
+            return Err(PreviewReadError::TooLarge);
+        }
+        entries -= found.listed.len();
+        for (name, kind) in found.listed {
+            let path = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+            if kind == TreeRowKind::Folder {
+                unread.push(path);
+            } else {
+                let bytes = read_pinned_file(&root, &path, ceiling)?;
+                ceiling -= bytes.len() as u64;
+                files.insert(path, bytes);
+            }
+        }
+    }
+    Ok(files)
 }
 
 const GIT_READ_TIMEOUT: Duration = Duration::from_secs(20);

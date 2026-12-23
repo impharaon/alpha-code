@@ -7,7 +7,8 @@
 //! activator the application uses, over its own bootstrap, credentials, event stream and controls,
 //! down to the model request that leaves it. Everything between a press in a window and that
 //! request is the build's own. Path C: what is pressed on the settings page while that engine runs is
-//! what its next request, the page of the conversation and the approvals go by.
+//! what its next request and the page of the conversation go by, and the tier picked next to the composer
+//! what is asked about.
 //!
 //! What lies outside this computer is on it: the model is a server on a loopback port that costs
 //! nothing and records each request, and the sign-in is answered by the test's HTTP seam. The
@@ -42,19 +43,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{Command as AccountCommand, ProcessEndpointOverrides, RenewalAction, RenewalOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, RunRecord, ScheduleSpec};
 use codepuppy_contracts::entities::{
-    AccountId, ApprovalRequestId, ApprovalScope, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId,
-    ServerOwner, SessionId, WindowId,
+    AccountId, ApprovalRequestId, ApprovalScope, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose,
+    MessageId, ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
-use codepuppy_contracts::ports::TimestampedIdMint;
+use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, EpochFence, MutationFailure, Redacted, RevisionToken, Sha256Digest,
 };
 use codepuppy_contracts::runtime::{RuntimeState, StartupPhase};
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
 use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_desktop::application::SidecarAnswers;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
@@ -67,9 +71,10 @@ use codepuppy_desktop::runtime::{ResourceKind, ShutdownReport, StartFailure, Sto
 use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostSeams, Surface, WINDOW_SIZE, WindowShell, compose_for_profile,
 };
+use codepuppy_engine::sidecar_wire::UnattendedSession;
 use codepuppy_engine::{
-    ClientTimeouts, ConnectionPhase, EngineApproval, EngineEndpoint, EngineHttpClient, EngineLiveNotification,
-    EngineReadError, HandshakeError, ManagedLimits, ManagedNodeRuntime,
+    ClientTimeouts, ConnectionPhase, EngineApproval, EngineConnectionHandle, EngineEndpoint, EngineHttpClient,
+    EngineLiveNotification, EngineReadError, HandshakeError, ManagedLimits, ManagedNodeRuntime, UnattendedDelivery,
 };
 use codepuppy_permissions::rules::CapabilityRulesDocument;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionsError};
@@ -80,7 +85,8 @@ use codepuppy_session::{
 use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{ThemeChoice, approval_part_key};
 use codepuppy_workspace::{MemoryPorts, MemoryScope};
-use feature_conversation::COMPOSER;
+use feature_automation::FeatureAction as AutomationAction;
+use feature_conversation::{COMPOSER, TIER_BUTTON};
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
 use production::*;
 use serde_json::{Value, json};
@@ -311,6 +317,10 @@ struct Traffic {
     /// Every answer to an approval the engine was given, and whether it allowed the call.
     approvals: Mutex<Vec<(ApprovalRequestId, bool)>>,
     histories: AtomicUsize,
+    /// Every list of the runs nobody attends the engine was told.
+    unattended: Mutex<Vec<Vec<UnattendedSession>>>,
+    /// The sessions the engine said it waits for an answer in.
+    asked_in: Mutex<Vec<SessionId>>,
     /// What the event stream said about itself.
     stream: Mutex<Vec<&'static str>>,
     /// What happened to a held answer and to the controls, in the order it happened.
@@ -321,9 +331,8 @@ struct Traffic {
     lost_answers: AtomicUsize,
     /// While set, nothing of the event stream is delivered yet.
     late_events: AtomicBool,
-    /// The permission tier every prompt is sent under, as the agent the engine has for it. The desktop
-    /// has no page to choose one on yet and names none.
-    tier: Mutex<Option<&'static str>>,
+    /// The agent each prompt named, which is how the engine is told the tier it runs in.
+    agents: Mutex<Vec<Option<String>>>,
 }
 
 impl Traffic {
@@ -391,6 +400,10 @@ impl EngineActivatorPort for Observed {
         self.activator.call_models_as(account);
     }
 
+    fn answer_with(&self, answers: SidecarAnswers) {
+        self.activator.answer_with(answers);
+    }
+
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
         self.activator.refresh_models(instance)
     }
@@ -399,9 +412,8 @@ impl EngineActivatorPort for Observed {
 impl PromptTransportPort for ObservedPorts {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
         self.traffic.prompts.lock().unwrap().push(submission.message_id.clone());
-        let mut submission = submission.clone();
-        submission.agent = self.traffic.tier.lock().unwrap().map(str::to_owned).or(submission.agent);
-        let answer = self.ports.prompts.submit(&submission);
+        self.traffic.agents.lock().unwrap().push(submission.agent.clone());
+        let answer = self.ports.prompts.submit(submission);
         let gate = self.traffic.slow_answer.lock().unwrap().clone();
         if let Some(gate) = gate {
             self.traffic.happened("the answer to the prompt waits");
@@ -464,6 +476,9 @@ impl EngineLivePort for ObservedPorts {
             _ => None,
         };
         self.traffic.stream.lock().unwrap().extend(said);
+        if let EngineLiveNotification::ApprovalAsked(asked) = &next {
+            self.traffic.asked_in.lock().unwrap().push(asked.session.clone());
+        }
         Some(next)
     }
 
@@ -474,6 +489,19 @@ impl EngineLivePort for ObservedPorts {
 
     fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
         self.ports.live.pending_approvals(session)
+    }
+
+    fn connection(&self) -> Option<&EngineConnectionHandle> {
+        self.ports.live.connection()
+    }
+
+    fn extension_active(&self) -> bool {
+        self.ports.live.extension_active()
+    }
+
+    fn publish_unattended(&self, sessions: Vec<UnattendedSession>, limit: Duration) -> UnattendedDelivery {
+        self.traffic.unattended.lock().unwrap().push(sessions.clone());
+        self.ports.live.publish_unattended(sessions, limit)
     }
 }
 
@@ -685,6 +713,21 @@ impl Desk {
         self.press(window, key);
         self.until("the commit", |desk| desk.host.pending_settings_writes() == 0);
         self.turn();
+    }
+
+    /// Picks `tier` next to the composer of `window`. The next prompt goes out in it.
+    fn choose_tier(&mut self, window: usize, tier: PermissionTier) {
+        let choice = match tier {
+            PermissionTier::ReadOnly => "conversation/tier-read-only",
+            PermissionTier::Ask => "conversation/tier-ask",
+            PermissionTier::Auto => "conversation/tier-auto",
+            PermissionTier::FullUnsandboxed => "conversation/tier-unsandboxed",
+        };
+        self.press(window, TIER_BUTTON);
+        self.turn();
+        self.press(window, choice);
+        self.turn();
+        assert!(!self.drawn(window, choice), "the selector closes with the choice");
     }
 
     /// The key of the option of the list `key` that `window` shows as `text`.
@@ -1183,12 +1226,6 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
 
 // ── path C: the settings of a running conversation ──────────────────────────────────────────
 
-/// The switch that approves by itself, and the page it is on.
-const APPROVE: (&str, &str) = ("settings/tab-permissions", "settings/auto-approve");
-/// The agent of the engine that asks before it changes a file or runs a command
-/// (`packages/ui-mac/src/main/codepuppy-agents.ts`).
-const ASKING_TIER: &str = "codepuppy-ask";
-
 const PROJECT_MEMORY: &str = "This project is built with Bazel";
 const USER_MEMORY: &str = "The user reads Welsh";
 /// An entry of the project nobody confirmed.
@@ -1347,19 +1384,22 @@ fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
 }
 
+/// EP-08, U-27: what is asked about is the tier picked next to the composer, for the next message of the
+/// very conversation that runs. The settings page has no switch for it.
 #[test]
-fn reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_settings_page() {
+fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer() {
     const REASONING: (&str, &str) = ("settings/tab-general", "settings/show-reasoning-summaries");
     let machine = Machine::new("c5-switches");
     machine.ran_before();
     let layout = machine.root.compose().layout;
-    // The tier asks before a command runs. The user has no rule of their own.
-    *machine.traffic.tier.lock().unwrap() = Some(ASKING_TIER);
+    // The user has no rule of their own: only the tier asks.
     assert!(!layout.path(LayoutKey::Config).exists());
     let (host, activator) = machine.start();
     let mut desk = Desk::new(host, &machine);
     let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
     desk.settle();
+    desk.press(settings, "settings/tab-permissions");
+    assert!(!desk.drawn(settings, "settings/auto-approve"), "the retired switch is on no page");
     desk.begin_chat(&machine, chat);
     let shown = |desk: &Desk, text: &str| desk.rows(chat).iter().any(|row| row == text);
 
@@ -1391,115 +1431,221 @@ fn reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_
         desk.until("a while", |_| Instant::now() > watched);
         assert_eq!((desk.host.pending_approvals().len(), answers(&machine).len()), (1, answered));
     };
+    let asked_in = |machine: &Machine| machine.traffic.asked_in.lock().unwrap().len();
 
-    // Approvals: asked while the switch is off, answered once for each call while it is on.
+    // A new chat begins in the automatic tier: the engine runs the command and asks nobody.
+    calls(&mut desk, "automatic", "shell", runs("c5-automatic"));
+    machine.model.answers_next(Answer::Whole("reply-automatic"));
+    desk.replied(chat, "reply-automatic");
+    assert_eq!((answers(&machine).len(), asked_in(&machine)), (0, 0), "nothing was asked");
+
+    // Asking is picked, and the very next message goes by it.
+    desk.choose_tier(chat, PermissionTier::Ask);
     calls(&mut desk, "asked", "shell", runs("c5-asked"));
     waits(&mut desk, 0);
     machine.model.answers_next(Answer::Whole("reply-asked"));
     desk.press(chat, &card("allow-once"));
     desk.replied(chat, "reply-asked");
-    desk.set(settings, APPROVE.0, APPROVE.1);
-    machine.model.answers_next(Answer::Calls { id: "unasked", tool: "shell", input: runs("c5-unasked") });
-    machine.model.answers_next(Answer::Whole("reply-unasked"));
-    desk.send(chat, "unasked");
-    desk.replied(chat, "reply-unasked");
-    assert_eq!(answers(&machine), [true, true]);
-    assert_eq!(machine.model.turns().last().unwrap().texts("tool"), ["c5-asked\n", "c5-unasked\n"], "both ran");
 
-    // A folder outside the workspace is the user's to open, with the switch on as well.
+    // Reading only: the command neither runs nor is asked about.
+    let before = asked_in(&machine);
+    desk.choose_tier(chat, PermissionTier::ReadOnly);
+    calls(&mut desk, "refused", "shell", runs("c5-refused"));
+    machine.model.answers_next(Answer::Whole("reply-refused"));
+    desk.replied(chat, "reply-refused");
+    assert_eq!((answers(&machine), asked_in(&machine)), (vec![true], before));
+
+    // Automatic again. A folder outside the workspace is the user's to open in this tier as well.
+    desk.choose_tier(chat, PermissionTier::Auto);
     let outside = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("c5-outside-{}", std::process::id()));
     calls(&mut desk, "outside", "write", json!({ "path": outside.join("notes.md"), "content": "not allowed" }));
-    waits(&mut desk, 2);
+    waits(&mut desk, 1);
     desk.press(chat, &card("deny"));
     desk.until("the refusal", |desk| desk.host.pending_approvals().is_empty() && desk.idle(chat));
-    assert_eq!((answers(&machine), outside.exists()), (vec![true, true, false], false));
-
-    // So is every call under a managed policy that sets more than this build understands.
-    let managed = layout.path(LayoutKey::GovernanceMaterialized);
-    write(managed, br#"{"keys":[],"document":{},"killSwitch":true}"#);
-    calls(&mut desk, "managed", "shell", runs("c5-managed"));
-    waits(&mut desk, 3);
-    desk.press(chat, &card("deny"));
-    desk.until("the refusal", |desk| desk.host.pending_approvals().is_empty() && desk.idle(chat));
-    std::fs::remove_file(managed).unwrap();
-
-    // Off again: the very command that ran unasked waits for the user, as nothing was remembered.
-    desk.set(settings, APPROVE.0, APPROVE.1);
-    calls(&mut desk, "again", "shell", runs("c5-unasked"));
-    waits(&mut desk, 4);
+    assert_eq!((answers(&machine), outside.exists()), (vec![true, false], false));
+    calls(&mut desk, "again", "shell", runs("c5-asked"));
     machine.model.answers_next(Answer::Whole("reply-again"));
-    desk.press(chat, &card("allow-once"));
     desk.replied(chat, "reply-again");
-    assert_eq!(answers(&machine), [true, true, false, false, true]);
-    assert!(!layout.path(LayoutKey::PolicyCapabilityRules).exists(), "no rule was written");
+    assert_eq!(answers(&machine).len(), 2, "what was asked about in the other tier runs unasked in this one");
 
+    let ran = machine.model.turns().last().unwrap().texts("tool");
+    let echoed: Vec<_> = ran.iter().filter(|said| said.starts_with("c5-")).collect();
+    assert_eq!(echoed, ["c5-automatic\n", "c5-asked\n", "c5-asked\n"], "{ran:?}");
+    let told = machine.traffic.agents.lock().unwrap().clone();
+    let told: Vec<_> = told.iter().map(|agent| PermissionTier::from_agent_name(agent.as_deref())).collect();
+    let (auto, ask, read) = (PermissionTier::Auto, PermissionTier::Ask, PermissionTier::ReadOnly);
+    assert_eq!(told, [auto, auto, ask, read, auto, auto]);
+    assert!(!layout.path(LayoutKey::PolicyCapabilityRules).exists(), "no rule was written");
     assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process, "on one engine");
     assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
-    println!("path C: approvals {:?}", machine.traffic.approvals.lock().unwrap());
+    println!("path C: tiers {told:?}, approvals {:?}", machine.traffic.approvals.lock().unwrap());
     let (report, _) = desk.end(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
 }
 
-/// The switch stands in for a tier that asks about everything. What the user wrote down to be asked about is
-/// asked nevertheless, however they wrote it, and so is everything while nobody can read what they wrote.
+/// U-28, EP-10, AC-11: an automation falls due while the user has a chat. One engine process does both.
+/// The run works in the automatic tier and nobody attends it: what it would have to ask for is refused at
+/// once and shown nowhere, while the chat beside it asks its user as ever. The engine stays for whichever
+/// goes on and ends once neither needs it.
 #[test]
-fn a_rule_of_the_user_to_be_asked_is_kept_with_automatic_approval_on() {
-    let machine = Machine::new("c5-own-rule");
+fn a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the_chat_asks() {
+    let machine = Machine::new("c5-shared");
     machine.ran_before();
-    let layout = machine.root.compose().layout;
-    let config = layout.path(LayoutKey::Config);
-    write(config, br#"{ "permission": { "shell": { "*": "ask" } } }"#);
-    *machine.traffic.tier.lock().unwrap() = Some(ASKING_TIER);
     let (host, activator) = machine.start();
     let mut desk = Desk::new(host, &machine);
-    let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
+    let chat = desk.open(Surface::Models);
     desk.settle();
     desk.begin_chat(&machine, chat);
-    desk.set(settings, APPROVE.0, APPROVE.1);
-    assert!(desk.host.settings_snapshot().ui.unwrap().value.permissions.auto_approve);
-    let card = |part: &str| approval_part_key("conversation/approval", part);
-    let answers =
-        || -> Vec<bool> { machine.traffic.approvals.lock().unwrap().iter().map(|(_, allowed)| *allowed).collect() };
-    let runs = |desk: &mut Desk, command: &'static str, reply: &'static str| {
-        let input = json!({ "command": format!("echo {command}"), "description": "say it" });
-        machine.model.answers_next(Answer::Calls { id: reply, tool: "shell", input });
-        machine.model.answers_next(Answer::Whole(reply));
-        desk.send(chat, command);
+    desk.choose_tier(chat, PermissionTier::Ask);
+    desk.say(&machine, chat, "hello", "reply-hello");
+    let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
+    let one_engine = |machine: &Machine| {
+        assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process);
+        assert!(activator.process(EnginePurpose::Automation).is_none());
+        assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (1, 1));
     };
-    // The card stands for as long as nobody presses it.
-    let allowed = |desk: &mut Desk, reply: &'static str| {
-        let before = answers();
+
+    // The slot comes. The run would write outside its folder, and then goes on for a while.
+    let elsewhere = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("c5-run-{}", std::process::id()));
+    let input = json!({ "path": elsewhere.join("notes.md"), "content": "nobody allowed this" });
+    machine.model.answers_next(Answer::Calls { id: "run-writes", tool: "write", input });
+    let held = machine.model.holds_next("the brief", " is done");
+    let task = AutomationTask {
+        id: AutomationId::new("brief").unwrap(),
+        name: String::from("brief"),
+        prompt: String::from("write the brief"),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 5 },
+        overlap: OverlapPolicy::Skip,
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor: machine.outside.clock.now_utc(),
+        next_due: None,
+        queued: None,
+    };
+    desk.host.upsert_automation(task).unwrap();
+    machine.outside.clock.advance_millis(5 * 60_000);
+    let run = |desk: &Desk| -> RunRecord {
+        let runs = desk.host.automation_snapshot().unwrap().runs;
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        runs[0].clone()
+    };
+    desk.until("the run went on without an answer", |desk| {
+        assert_eq!(desk.host.pending_approvals(), [], "the run asks a user who does not attend it");
+        machine.model.turns().len() == 3
+    });
+    let of_run = run(&desk).staged;
+    assert!(matches!(run(&desk).phase, RunPhase::Running { .. }), "{:?}", run(&desk));
+    let refusal = machine.model.turns()[2].texts("tool");
+    assert!(refusal.len() == 1 && !refusal[0].is_empty() && !elsewhere.exists(), "{refusal:?}");
+    let told = machine.traffic.unattended.lock().unwrap().last().cloned().unwrap();
+    let [listed] = told.as_slice() else { panic!("{told:?}") };
+    assert_eq!((listed.session_id.as_str(), listed.agent.as_deref()), (of_run.session_id.as_str(), Some("build")));
+    assert!(desk.host.session_snapshot().timeline(&of_run.session_id).is_none(), "a run is no conversation");
+    one_engine(&machine);
+
+    // The chat goes on beside it, and its user is asked.
+    let input = json!({ "command": "echo c5-shared", "description": "say it" });
+    machine.model.answers_next(Answer::Calls { id: "chat-runs", tool: "shell", input });
+    desk.send(chat, "run it");
+    let allow = approval_part_key("conversation/approval", "allow-once");
+    desk.until("the card", |desk| desk.drawn(chat, &allow));
+    let session = desk.host.chat(desk.id(chat)).unwrap().session.unwrap();
+    let pending = desk.host.pending_approvals();
+    assert_eq!(pending.iter().map(|asked| &asked.session).collect::<Vec<_>>(), [&session]);
+    machine.model.answers_next(Answer::Whole("reply-shared"));
+    desk.press(chat, &allow);
+    desk.replied(chat, "reply-shared");
+    assert_eq!(machine.traffic.approvals.lock().unwrap().len(), 1, "one answer, to the chat");
+    assert_eq!(run(&desk).staged, of_run);
+    one_engine(&machine);
+
+    // The chat has nothing to do any more, and the run keeps the engine it is on.
+    machine.outside.idle();
+    let watched = Instant::now() + Duration::from_millis(500);
+    desk.until("a while", |_| Instant::now() > watched);
+    assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+    one_engine(&machine);
+    // No other slot comes, and the run is looked up every few seconds until it has ended.
+    let no_more = AutomationAction::SetEnabled { id: AutomationId::new("brief").unwrap(), enabled: false };
+    desk.host.automation_action(desk.id(chat), no_more).unwrap();
+    held.released.store(true, Ordering::SeqCst);
+    desk.until("the end of the run", |desk| {
+        machine.outside.clock.advance_millis(100);
+        run(desk).phase.is_terminal()
+    });
+    assert!(matches!(run(&desk).phase, RunPhase::Succeeded { .. }), "{:?}", run(&desk));
+    assert_eq!(machine.traffic.unattended.lock().unwrap().last(), Some(&Vec::new()), "it is over");
+
+    machine.outside.idle();
+    desk.until("the end of the engine", |_| activator.process(EnginePurpose::Interactive).is_none());
+    assert_eq!((machine.engine_processes(), machine.traffic.starts.load(Ordering::SeqCst)), (0, 1));
+    println!("shared: the engine asked in {:?}", machine.traffic.asked_in.lock().unwrap());
+    let (report, _) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+}
+
+/// EP-08: the automatic tier asks about what the user wrote down to be asked about and refuses what they
+/// wrote down to refuse, in either spelling, and nothing else of the kind.
+#[test]
+fn the_ask_and_deny_rules_of_the_user_hold_in_the_automatic_tier() {
+    let asks = json!({ "permission": { "shell": { "echo c5-ask": "ask", "echo c5-deny": "deny" } } });
+    let listed = |command: &str, effect: &str| json!({ "action": "shell", "resource": command, "effect": effect });
+    let lists = json!({ "permissions": [listed("echo c5-ask", "ask"), listed("echo c5-deny", "deny")] });
+    for (name, config) in [("c5-own-rules", asks), ("c5-own-list", lists)] {
+        let machine = Machine::new(name);
+        machine.ran_before();
+        let layout = machine.root.compose().layout;
+        write(layout.path(LayoutKey::Config), config.to_string().as_bytes());
+        let (host, activator) = machine.start();
+        let mut desk = Desk::new(host, &machine);
+        let chat = desk.open(Surface::Models);
+        desk.settle();
+        desk.begin_chat(&machine, chat);
+        let card = |part: &str| approval_part_key("conversation/approval", part);
+        let answers =
+            || -> Vec<bool> { machine.traffic.approvals.lock().unwrap().iter().map(|(_, allowed)| *allowed).collect() };
+        let asked = || machine.traffic.asked_in.lock().unwrap().len();
+        let runs = |desk: &mut Desk, command: &'static str, reply: &'static str| {
+            let input = json!({ "command": format!("echo {command}"), "description": "say it" });
+            machine.model.answers_next(Answer::Calls { id: reply, tool: "shell", input });
+            machine.model.answers_next(Answer::Whole(reply));
+            desk.send(chat, command);
+        };
+
+        runs(&mut desk, "c5-free", "reply-free");
+        desk.replied(chat, "reply-free");
+        assert_eq!(asked(), 0, "{name}: no rule names it");
+
+        // The card stands for as long as nobody presses it.
+        runs(&mut desk, "c5-ask", "reply-ask");
         desk.until("the card", |desk| desk.drawn(chat, &card("allow-once")));
         let watched = Instant::now() + Duration::from_millis(500);
         desk.until("a while", |_| Instant::now() > watched);
-        assert_eq!((desk.host.pending_approvals().len(), answers()), (1, before), "{reply}");
+        assert_eq!((desk.host.pending_approvals().len(), answers()), (1, Vec::new()), "{name}");
         desk.press(chat, &card("allow-once"));
-        desk.replied(chat, reply);
-    };
+        desk.replied(chat, "reply-ask");
 
-    // The rule the engine was started with, for every command.
-    runs(&mut desk, "c5-every", "reply-every");
-    allowed(&mut desk, "reply-every");
-    // The other spelling, for one command. The next one only the tier asks about: the switch answers.
-    write(config, br#"{ "permissions": [{ "action": "shell", "resource": "echo c5-one", "effect": "ask" }] }"#);
-    runs(&mut desk, "c5-one", "reply-one");
-    allowed(&mut desk, "reply-one");
-    runs(&mut desk, "c5-other", "reply-other");
-    desk.replied(chat, "reply-other");
-    // It is asked about too once the document cannot be read: a rule for it may stand there.
-    write(config, br#"{ "permission": "#);
-    runs(&mut desk, "c5-other", "reply-unread");
-    allowed(&mut desk, "reply-unread");
+        let before = asked();
+        runs(&mut desk, "c5-deny", "reply-deny");
+        desk.replied(chat, "reply-deny");
+        assert_eq!((asked(), answers()), (before, vec![true]), "{name}: a refusal is no question");
 
-    let ran = machine.model.turns().last().unwrap().texts("tool");
-    assert_eq!(ran, ["c5-every\n", "c5-one\n", "c5-other\n", "c5-other\n"], "each of them ran");
-    assert_eq!(answers(), [true; 4], "each was answered once");
-    assert!(!layout.path(LayoutKey::PolicyCapabilityRules).exists(), "no rule was written");
-    assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
-    assert!(activator.process(EnginePurpose::Interactive).is_some());
-    println!("path C: the user's own rule, approvals {:?}", machine.traffic.approvals.lock().unwrap());
-    let (report, _) = desk.end(Duration::from_secs(20));
-    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+        let ran = machine.model.turns().last().unwrap().texts("tool");
+        assert_eq!(ran.len(), 3, "{name}: {ran:?}");
+        assert_eq!((ran[0].as_str(), ran[1].as_str()), ("c5-free\n", "c5-ask\n"), "{name}");
+        assert!(!ran[2].starts_with("c5-deny"), "{name}: it did not run: {ran:?}");
+        assert_eq!(
+            *machine.traffic.agents.lock().unwrap(),
+            [None::<String>, None, None],
+            "{name}: one tier throughout"
+        );
+        assert!(!layout.path(LayoutKey::PolicyCapabilityRules).exists(), "no rule was written");
+        assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
+        assert!(activator.process(EnginePurpose::Interactive).is_some());
+        println!("path C: {name}, approvals {:?}, refused with {:?}", answers(), ran[2]);
+        let (report, _) = desk.end(Duration::from_secs(20));
+        assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+    }
 }
 
 /// The host keeps the rules of an account under the very name it tells the engine, so either finds them.

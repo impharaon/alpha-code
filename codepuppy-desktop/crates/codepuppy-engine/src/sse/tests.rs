@@ -320,6 +320,7 @@ fn a_turn_reads_the_same_from_the_live_stream_and_from_the_history() {
         messages,
         execution: codepuppy_session::timeline::HistoryExecution::Idle,
         inbox: Vec::new(),
+        last_agent: None,
     };
     stored.apply_history(snapshot, &TrustedToolBindings::default());
     assert_eq!(shown(&live), shown(&stored));
@@ -463,6 +464,62 @@ fn an_approval_carries_the_engines_facts_and_the_hosts_directory() {
     assert_eq!(projector.project(&replied), [settled]);
 }
 
+/// The questions a connector asked through the in-tree engine, as it stated them (recorded with
+/// `packages/ui-mac/src/main/unattended-run.engine.cases.ts`).
+fn recorded_forms() -> Vec<Value> {
+    let recorded = include_str!("../../../../../packages/ui-mac/src/main/unattended-run.messages.fixture.json");
+    let mut recorded: Value = serde_json::from_str(recorded).unwrap();
+    recorded["forms"].as_array_mut().map(std::mem::take).unwrap()
+}
+
+#[test]
+fn a_question_is_reported_with_its_folder_and_again_when_it_is_over() {
+    let mut projector = projector();
+    let work = CanonicalDirectory::new("/work").unwrap();
+    for form in recorded_forms() {
+        let (id, owner) = (form["id"].clone(), form["sessionID"].clone());
+        let created = json!({ "id": "evt_1", "type": "form.created", "location": { "directory": "/work" },
+            "data": { "form": form } });
+        let items = projector.project(&created);
+        let [EngineLiveNotification::ElicitationAsked(asked)] = items.as_slice() else { panic!("{items:?}") };
+        assert_eq!(asked.directory, Ok(work.clone()));
+        assert_eq!((json!(asked.prompt.id), json!(asked.prompt.owner)), (id.clone(), owner.clone()));
+        assert_eq!(asked.prompt.fields.len(), 1);
+        // Only what belongs to no session has to be found by its folder.
+        let folder = projector.folder_of_elicitation(&asked.prompt.id);
+        assert_eq!(folder.as_deref(), (owner == "global").then_some("/work"));
+
+        let kind = if owner == "global" { "form.replied" } else { "form.cancelled" };
+        let settled = projector.project(&json!({ "type": kind, "data": { "id": id, "sessionID": owner } }));
+        let (id, owner) = (asked.prompt.id.clone(), asked.prompt.owner.clone());
+        assert_eq!(settled, [EngineLiveNotification::ElicitationSettled { id: id.clone(), owner }]);
+        assert_eq!(projector.folder_of_elicitation(&id), None);
+    }
+}
+
+#[test]
+fn a_changed_file_is_reported_as_this_host_names_it() {
+    let mapping = WslPathMapping {
+        distro: String::from("Ubuntu"),
+        linux_path: String::from("/work"),
+        host_path: CanonicalDirectory::new(r"C:\work").unwrap(),
+    };
+    let mut projector = projector_for(&ServerOwner::Wsl { distro: String::from("Ubuntu") }, vec![mapping]);
+    let changed = |directory: &str, file: &str| {
+        json!({ "id": "evt_7", "type": "filesystem.changed", "location": { "directory": directory },
+            "data": { "file": file, "event": "change" } })
+    };
+    let reported = |file: &str| EngineLiveNotification::FolderChanged {
+        event: String::from("evt_7"),
+        directory: CanonicalDirectory::new(r"C:\work\repo").unwrap(),
+        file: file.to_owned(),
+    };
+    assert_eq!(projector.project(&changed("/work/repo", "/work/repo/src/a.rs")), [reported(r"C:\work\repo\src\a.rs")]);
+    // Version control may keep its files anywhere: the folder still changed.
+    assert_eq!(projector.project(&changed("/work/repo", "/elsewhere/HEAD")), [reported("/elsewhere/HEAD")]);
+    assert_eq!(projector.project(&changed("/elsewhere", "/elsewhere/a.rs")), [], "no window can have it open");
+}
+
 #[test]
 fn unknown_and_malformed_events_project_to_nothing() {
     let mut projector = projector();
@@ -472,6 +529,9 @@ fn unknown_and_malformed_events_project_to_nothing() {
         json!({ "type": "session.text.ended", "data": { "sessionID": SESSION } }),
         json!({ "type": "session.usage.recorded", "data": { "sessionID": SESSION } }),
         json!({ "type": "permission.asked", "data": { "id": "per_1" } }),
+        json!({ "type": "form.created", "data": { "form": { "id": "frm_1" } } }),
+        json!({ "type": "form.cancelled", "data": { "id": "frm_1" } }),
+        json!({ "type": "filesystem.changed", "data": { "file": "/work/a.txt", "event": "add" } }),
         json!({ "type": "pty.created", "data": {} }),
     ] {
         assert_eq!(projector.project(&event), [], "{event}");

@@ -528,6 +528,100 @@ fn a_transcript_request_is_refused_without_reaching_the_engine() {
     assert!(server.lines().is_empty());
 }
 
+// ── questions ───────────────────────────────────────────────────────────────────────────────
+
+/// Two questions that wait, one of a session and one of none, as the in-tree engine stated them
+/// (`packages/ui-mac/src/main/unattended-run.messages.fixture.json`). What ends one is answered with `reply`.
+fn questioning(reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> LoopbackServer {
+    let form = |id: &str, owner: &str| {
+        json!({ "id": id, "sessionID": owner, "title": "elicitor is requesting input",
+            "metadata": { "kind": "mcp-elicitation", "server": "elicitor", "message": "More input" },
+            "fields": [{ "key": "answer", "title": "answer", "required": true, "type": "string" }] })
+    };
+    let waiting = json!([form("frm_1", "ses_1"), form("frm_2", "global"), { "id": "frm_3" }]);
+    LoopbackServer::start(move |request| match request.line().as_str() {
+        "GET /api/form?location%5Bdirectory%5D=%2Fwork%2Fa%20b" => ok(waiting.clone()),
+        _ => reply(request),
+    })
+}
+
+#[test]
+fn a_question_is_ended_once_where_it_was_asked() {
+    let server = questioning(|_| no_content());
+    let engine = external(&server);
+    let folder = CanonicalDirectory::new("/work/a b").unwrap();
+    let waiting = engine.fetch_pending_elicitations(&folder).unwrap();
+    assert_eq!(waiting.len(), 2, "one that cannot be read is not shown");
+    assert!(waiting.iter().all(|asked| asked.directory.as_ref() == Ok(&folder)));
+    let [of_session, of_none] = waiting.as_slice() else { panic!("{waiting:?}") };
+
+    let reply = |asked: &crate::EngineElicitation, resolution| ElicitationReply {
+        id: asked.prompt.id.clone(),
+        owner: asked.prompt.owner.clone(),
+        resolution,
+    };
+    let answer = || {
+        let value = codepuppy_contracts::session::ElicitationValue::Text(String::from("yes"));
+        ElicitationResolution::Submitted { answer: [(String::from("answer"), value)].into() }
+    };
+    let cancelled = |message: Option<&str>| ElicitationResolution::Cancelled { message: message.map(str::to_owned) };
+    for asked in [of_session, of_none] {
+        assert_eq!(engine.settle_elicitation(&reply(asked, answer())), Ok(()));
+        assert_eq!(engine.settle_elicitation(&reply(asked, cancelled(None))), Ok(()));
+    }
+    assert_eq!(engine.settle_elicitation(&reply(of_session, cancelled(Some("not now")))), Ok(()));
+    let timed_out = engine.settle_elicitation(&reply(of_session, ElicitationResolution::TimedOut));
+    assert_eq!(timed_out, Err(ControlFailure::Refused), "the engine is the one that says so");
+    let at = "location%5Bdirectory%5D=%2Fwork%2Fa%20b";
+    assert_eq!(
+        server.lines()[1..],
+        [
+            String::from("POST /api/session/ses_1/form/frm_1/reply"),
+            String::from("DELETE /api/session/ses_1/form/frm_1"),
+            format!("POST /api/session/global/form/frm_2/reply?{at}"),
+            format!("DELETE /api/session/global/form/frm_2?{at}"),
+            String::from("DELETE /api/session/ses_1/form/frm_1?message=not%20now"),
+        ]
+    );
+    assert_eq!(server.requests()[1].json(), json!({ "answer": { "answer": "yes" } }));
+
+    type Answers = fn(&Request) -> Reply;
+    let cases: [(Answers, ControlFailure); 3] = [
+        (|_| error(409, "FormAlreadySettledError"), ControlFailure::Refused),
+        (|_| error(400, "FormInvalidAnswerError"), ControlFailure::Refused),
+        (|_| Reply::Drop, ControlFailure::Unconfirmed),
+    ];
+    for (answered, failure) in cases {
+        let server = questioning(answered);
+        assert_eq!(external(&server).settle_elicitation(&reply(of_session, answer())), Err(failure));
+        assert_eq!(server.lines().len(), 1, "sent once");
+    }
+
+    // One that is over needs no taking back. Anything else says that the asker may still wait.
+    let cases: [(Answers, Result<(), ControlFailure>); 6] = [
+        (|_| error(404, "FormNotFoundError"), Ok(())),
+        (|_| error(404, "SessionNotFoundError"), Ok(())),
+        (|_| error(409, "FormAlreadySettledError"), Ok(())),
+        (|_| error(404, "RouteNotFound"), Err(ControlFailure::Refused)),
+        (|_| error(400, "InvalidRequestError"), Err(ControlFailure::Refused)),
+        (|_| Reply::Drop, Err(ControlFailure::Unconfirmed)),
+    ];
+    for (answered, outcome) in cases {
+        let server = questioning(answered);
+        assert_eq!(external(&server).settle_elicitation(&reply(of_session, cancelled(None))), outcome);
+        assert_eq!(server.lines().len(), 1, "sent once");
+    }
+}
+
+#[test]
+fn a_folder_somebody_looks_at_is_named_to_the_engine() {
+    let server = LoopbackServer::start(|_| ok(Value::Null));
+    let engine = external(&server);
+    assert_eq!(engine.folder_viewed(&CanonicalDirectory::new("/work").unwrap()), Ok(()));
+    let viewed = "POST /api/rpc/codepuppy.location-view/viewing?location%5Bdirectory%5D=%2Fwork";
+    assert_eq!((server.lines(), server.requests()[0].json()), (vec![viewed.to_owned()], json!({})));
+}
+
 // ── approvals ───────────────────────────────────────────────────────────────────────────────
 
 /// A session waiting for two approvals, whose replies are answered with `reply`.
@@ -691,18 +785,34 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
     let request = StageRequest {
         staged: staged(),
         automation: AutomationId::new("daily").unwrap(),
+        workspace_directory: None,
         prompt: String::from("summarise"),
         delivery: PromptDelivery::Queue,
         resume: false,
     };
-    assert_eq!(connect(spec).stage(&request), Ok(()));
+    assert_eq!(connect(spec.clone()).stage(&request), Ok(()));
     let requests = server.requests();
     assert_eq!(server.lines(), ["POST /api/session", "POST /api/session/ses_1/prompt"]);
-    assert_eq!(requests[0].json(), json!({ "id": "ses_1", "location": { "directory": "/automations" } }));
+    let run = json!({ "codepuppyAutomationRunId": "run_1" });
+    assert_eq!(
+        requests[0].json(),
+        json!({ "id": "ses_1", "location": { "directory": "/automations" }, "metadata": run, "agent": "build" })
+    );
     assert_eq!(
         requests[1].json(),
-        json!({ "id": "msg_1", "text": "summarise", "delivery": "queue", "resume": false,
-            "metadata": { "codepuppyAutomationRunId": "run_1" } })
+        json!({
+            "id": "msg_1", "text": "summarise", "delivery": "queue", "resume": false, "metadata": run, "agent": "build"
+        })
+    );
+
+    // One that was made in a project works there, wherever the engine starts its own sessions.
+    let project = CanonicalDirectory::new("/work/project-b").unwrap();
+    let in_project = StageRequest { workspace_directory: Some(project), ..request.clone() };
+    assert_eq!(connect(spec).stage(&in_project), Ok(()));
+    let created = server.requests()[2].json();
+    assert_eq!(
+        (&created["location"], &created["agent"]),
+        (&json!({ "directory": "/work/project-b" }), &json!("build"))
     );
 
     let dropping = LoopbackServer::start(|request| match request.line().as_str() {

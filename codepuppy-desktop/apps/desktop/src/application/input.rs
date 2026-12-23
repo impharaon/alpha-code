@@ -5,15 +5,13 @@ use std::path::PathBuf;
 
 use codepuppy_platform::directory_identity;
 use codepuppy_ui::EditChord;
-use feature_models::CustomProviderField;
 
 use self::background::HostApply;
 use super::*;
 use crate::shell::{DropInbox, DroppedPaths, EditOrigin, EditedField, TextEditing};
-use crate::windows::PageTextField;
+use codepuppy_session::ElicitationEdit;
 
-/// Shown for each character composed into an API key.
-const KEY_DOT: &str = "•";
+use crate::windows::{PageTextField, dots};
 
 /// Text arriving in a single-line field: it takes no line breaks.
 fn single_line(typed: &str) -> String {
@@ -224,6 +222,9 @@ impl DesktopHost {
     /// The page text field `focused` names in `window`, with its current text.
     fn focused_page_text(&self, window: WindowId, focused: Option<&str>) -> Option<(PageTextField, String)> {
         let core = self.core.borrow();
+        if let Some(asked) = core.elicitation_text(window, focused?).or_else(|| core.option_text(window, focused?)) {
+            return Some(asked);
+        }
         let (field, text) = core.windows.get(&window)?.page_text(focused?)?;
         Some((field, text.to_owned()))
     }
@@ -231,26 +232,26 @@ impl DesktopHost {
     /// Replaces the text of a page text field with what the user typed.
     fn edit_page_text(&self, window: WindowId, field: PageTextField, text: String) {
         let mut core = self.core.borrow_mut();
-        if let Some(state) = core.windows.get_mut(&window) {
+        if let PageTextField::Elicitation(asked) = field {
+            core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
+        } else if let PageTextField::Option { field, .. } = field {
+            core.type_option(window, field, text);
+        } else if let Some(state) = core.windows.get_mut(&window) {
             state.set_page_text(field, text);
         }
         core.generation += 1;
     }
 
     /// Keeps the composition the input method has open in the page text field or picker search keyed
-    /// `field`, for that field to show; a committed or abandoned one is gone. `false` for an event that
-    /// says nothing about a composition.
-    fn compose_in_page(&self, window: WindowId, field: &'static str, event: &Ime) -> bool {
+    /// `field`, for that field to show, as dots when it is `secret`; a committed or abandoned one is gone.
+    /// `false` for an event that says nothing about a composition.
+    fn compose_in_page(&self, window: WindowId, field: &'static str, secret: bool, event: &Ime) -> bool {
         let composition = match event {
             Ime::Preedit(text, ..) => text.as_str(),
             Ime::Commit(_) | Ime::Disabled => "",
             _ => return false,
         };
-        let shown = if field == CustomProviderField::ApiKey.key() {
-            KEY_DOT.repeat(composition.chars().count())
-        } else {
-            composition.to_owned()
-        };
+        let shown = if secret { dots(composition) } else { composition.to_owned() };
         let mut core = self.core.borrow_mut();
         if let Some(state) = core.windows.get_mut(&window) {
             state.page_composing = (!shown.is_empty()).then_some((field, shown));
@@ -318,14 +319,14 @@ impl DesktopHost {
             return true;
         }
         if self.search_focused(window, focused) {
-            let taken = self.compose_in_page(window, feature_models::SEARCH_KEY, event);
+            let taken = self.compose_in_page(window, feature_models::SEARCH_KEY, false, event);
             if let Ime::Commit(text) = event {
                 self.edit_search(window, SearchEdit::Append(text.clone()));
             }
             return taken;
         }
         if let Some((field, current)) = self.focused_page_text(window, focused) {
-            let taken = self.compose_in_page(window, field.key(), event);
+            let taken = self.compose_in_page(window, field.key(), field.is_secret(), event);
             if let Ime::Commit(text) = event {
                 self.edit_page_text(window, field, current + &single_line(text));
             }
@@ -456,7 +457,7 @@ impl DesktopHost {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(super) mod tests {
     use std::io::Read;
     use std::path::Path;
 
@@ -466,8 +467,8 @@ mod tests {
     use codepuppy_session::{PromptOrigin, PromptReceipt};
     use codepuppy_ui::host::{A11yRole, Mods, Runtime};
     use feature_automation::INSTRUCTIONS_INPUT_KEY;
-    use feature_conversation::{ATTACHMENT_INPUT, COMPOSER};
-    use feature_models::CustomProviderForm;
+    use feature_conversation::{ATTACHMENT_INPUT, CHAT_SEARCH, COMPOSER, elicitation_input};
+    use feature_models::{CustomProviderField, CustomProviderForm};
     use feature_workspace::FOLDER_INPUT_KEY;
 
     use super::*;
@@ -530,12 +531,18 @@ mod tests {
             let state = core.windows.get_mut(&window).unwrap();
             state.custom_provider_form = Some(CustomProviderForm::default());
             state.summary.picker_open = true;
+            state.chat_search = Some(String::new());
         }
+        let form =
+            r#"{ "id": "frm_1", "sessionID": "global", "title": "?", "fields": [{ "key": "a", "type": "string" }] }"#;
+        host.elicitation_asked(serde_json::from_str(form).unwrap());
         let name = CustomProviderField::Name.key();
         let api_key = CustomProviderField::ApiKey.key();
         let fields = [
             (Surface::Workspace, FOLDER_INPUT_KEY, "yan"),
             (Surface::Conversation, ATTACHMENT_INPUT, "yan"),
+            (Surface::Conversation, CHAT_SEARCH, "yan"),
+            (Surface::Conversation, elicitation_input(0), "yan"),
             (Surface::Automations, INSTRUCTIONS_INPUT_KEY, "yan"),
             (Surface::Models, feature_models::SEARCH_KEY, "yan"),
             (Surface::Models, name, "yan"),
@@ -553,6 +560,18 @@ mod tests {
             }
         }
         assert_eq!(read(&host, window, |state| state.workspace_folder_input.clone()), "演", "only the commit is kept");
+        assert_eq!(read(&host, window, |state| state.chat_search.clone()).as_deref(), Some("演"));
+        host.set_surface(window, Surface::Workspace);
+        assert!(!press(&host, window, elicitation_input(0), Key::Text(String::from("示"))), "it is on another page");
+        host.set_surface(window, Surface::Conversation);
+        assert!(press(&host, window, elicitation_input(0), Key::Text(String::from("示x"))));
+        assert!(press(&host, window, elicitation_input(0), Key::Backspace));
+        let typed = |host: &DesktopHost| match host.page(window).unwrap().find(elicitation_input(0)) {
+            Some(Node::TextInput { value, .. }) => value.clone(),
+            other => panic!("no field: {other:?}"),
+        };
+        assert_eq!(typed(&host), "演示", "a question is filled in like any other field");
+        assert!(!press(&host, window, elicitation_input(1), Key::Text(String::from("x"))), "it asks for one thing");
     }
 
     #[test]
@@ -598,7 +617,7 @@ mod tests {
     }
 
     /// What a system tool printed once it ended.
-    fn run_tool(program: &str, args: &[&str], folder: &Path) -> String {
+    pub(in crate::application) fn run_tool(program: &str, args: &[&str], folder: &Path) -> String {
         let spec = args.iter().fold(ProcessSpec::new(program, folder), |spec, arg| spec.arg(*arg));
         let mut child = ManagedChild::spawn(&spec.inherit_env(&["PATH"])).unwrap();
         let mut printed = String::new();

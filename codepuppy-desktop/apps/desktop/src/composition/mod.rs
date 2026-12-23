@@ -41,8 +41,8 @@ use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
-use crate::application::DesktopHost;
 use crate::application::extensions_host::CustomizationServices;
+use crate::application::{DesktopHost, PreviewViewsPort};
 use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
@@ -262,6 +262,7 @@ impl Composition {
             pty,
             customization,
             preview_reader,
+            preview_views,
             account_link,
             diagnostics,
             start,
@@ -304,6 +305,7 @@ impl Composition {
             packages,
             packages_source,
             preview_reader,
+            preview_views,
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
             pty,
@@ -436,6 +438,8 @@ pub struct HostEnvironment {
     /// Reads the bytes of what the preview authority granted; `None` reads the host's own workspace
     /// files and leaves the grants of an injected authority to its adapter.
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
+    /// The native views of the preview panes; `None` opens none.
+    pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
     /// Where the network adapters ask the account domain, bound when the host is assembled.
     pub account_link: Option<Arc<AccountLink>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
@@ -473,6 +477,7 @@ impl HostEnvironment {
             pty: None,
             customization: None,
             preview_reader: None,
+            preview_views: None,
             account_link: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),
             start: StartOrder::BeforeFirstFrame,
@@ -534,6 +539,7 @@ pub(crate) struct HostParts {
     pub packages_source: PackagesLedgerSource,
     /// Reads the bytes of an authorised workspace file; `None` leaves them to the authority's adapter.
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
+    pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
     pub engine: Option<Arc<LazyEngine>>,
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
     pub pty: Option<Arc<dyn PtySupervisor>>,

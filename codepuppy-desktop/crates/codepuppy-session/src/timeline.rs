@@ -21,6 +21,7 @@ use codepuppy_contracts::entities::{
     EngineGeneration, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, TurnId, WindowId,
 };
 
+use crate::LastAgent;
 use crate::dock::{InboxEvent, QueuedPrompt, SessionDock};
 use crate::media_prefetch::{AttachmentClass, classify_attachment};
 use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindingSet};
@@ -219,6 +220,8 @@ pub struct HistorySnapshot {
     pub messages: Vec<HistoryMessage>,
     pub execution: HistoryExecution,
     pub inbox: Vec<QueuedPrompt>,
+    /// The agent the user's last prompt went to. `None` when there is none, or the engine does not say.
+    pub last_agent: Option<LastAgent>,
 }
 
 /// What happened to one live event.

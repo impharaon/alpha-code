@@ -6,18 +6,25 @@
 //! without holding the extensions host, and the host lane checks and commits what came back. The
 //! window says it is loading until the last step, and every step's failure is named there.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-use codepuppy_contracts::entities::InstallScope;
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
+use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
+use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
 use codepuppy_extensions::conversion::ConvertedPlugin;
+use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::PackagesDbError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
-use feature_customization::ItemRef;
+use feature_customization::{ItemRef, OptionKind, OptionRow, OptionValue, SkillRef, option_field};
 
-use super::extensions_host::{ConnectorRuntime, CustomizationServices, InstallStep, Verdict};
+use super::extensions_host::{
+    AskedSkill, ConnectorRuntime, ConnectorTurn, CustomizationServices, InstallStep, ShownFile, Verdict,
+};
+use super::local_import::read_import;
 use super::*;
+use crate::windows::PageTextField;
 
 /// How far one step of a press got it.
 enum Step {
@@ -34,6 +41,8 @@ fn refused(error: CustomizationError) -> HostError {
     HostError::OperationRefused(match error {
         E::AddressRefused | E::Unreachable(_) | E::Answered(_) | E::WrongSize => Message::CustomizationConnectorFailed,
         E::SecretsMissing | E::AwaitsAuthorization | E::Authorization(_) => Message::CustomizationNeedsAuth,
+        E::Setting(_) => Message::SettingsErrorInvalidInput,
+        E::Import(_) | E::ImportUnread(_) | E::ImportUnfit(_) => Message::CustomizationImportFailed,
         E::NotConnected(_)
         | E::WrongContent
         | E::CatalogUntrusted(_)
@@ -42,9 +51,9 @@ fn refused(error: CustomizationError) -> HostError {
         | E::NotOffered
         | E::Withdrawn
         | E::ConsentChanged
+        | E::RequestGone
         | E::Refused(_)
         | E::Archive(_)
-        | E::Import(_)
         | E::HostCode(_)
         | E::NothingToAuthorize
         | E::ConnectionRecord(_)
@@ -102,14 +111,135 @@ impl HostCore {
         changed
     }
 
-    /// Reclaims idle connectors as the host's loop turns, once in a while: their limit is minutes.
+    /// Keeps up with the connectors as the host's loop turns: settles what their packages left behind,
+    /// and reclaims idle ones once in a while, as their limit is minutes.
     pub(super) fn sweep_connectors(&mut self) -> bool {
+        let settled = self.settle_turned_connectors();
+        self.run_connectors_in_opened_folders();
         let now = self.clock.monotonic();
         if self.extensions.swept.is_some_and(|last| now.saturating_elapsed_since(last) < SWEEP_NANOS) {
-            return false;
+            return settled;
         }
         self.extensions.swept = Some(now);
-        self.reclaim_idle_connectors()
+        self.tell_left_connectors();
+        self.tell_opened_files();
+        self.reclaim_idle_connectors() | settled
+    }
+
+    /// Tells the engine that runs of the files the windows opened that an extension has a language service
+    /// for, which starts with the first of them. The engine keeps it, restarts it a few times when it
+    /// breaks, and ends it with its extension.
+    fn tell_opened_files(&mut self) {
+        let Some(engine) = self.server.engine.clone() else { return };
+        let projects = &self.workspace.service.snapshot().open;
+        let shown = |window| {
+            let pane = self.previews.service.pane(window)?;
+            let codepuppy_preview::PreviewStatus::Ready(ready) = &pane.status else { return None };
+            let Some(PreviewResourceRef::WorkspaceFile { workspace_id, relative_path }) =
+                pane.current().map(|shown| &shown.resource)
+            else {
+                return None;
+            };
+            let project = projects.iter().find(|open| &open.id == workspace_id)?.directory.clone();
+            Some(ShownFile { window, project, path: relative_path.clone(), content: ready.content.as_ref()?.digest })
+        };
+        let shown: Vec<_> = self.windows.ids().into_iter().filter_map(shown).collect();
+        let host = Arc::clone(&self.extensions.host);
+        let Ok(mut host) = host.try_lock() else { return };
+        let opened = host.opened(&shown);
+        if !opened.is_empty() {
+            let work = move || -> HostApply {
+                for ShownFile { project, path, .. } in opened {
+                    let file = conversation_binding::file_attachment(&Path::new(project.as_str()).join(path)).url;
+                    if let Ok(open) = PackageLanguageOpen::new(project.as_str(), file) {
+                        engine.package_file_opened(open);
+                    }
+                }
+                Box::new(|_, _, _| None)
+            };
+            if self.submit_lane_work(None, LaneName::Engine, work).is_err() {
+                // The next look finds them again.
+                return;
+            }
+        }
+        host.saw(shown);
+    }
+
+    /// Has the connectors that are on run in the folders the engine has just opened: it knows none of them
+    /// by itself (`plugin-local-mcp`).
+    fn run_connectors_in_opened_folders(&mut self) {
+        if self.server.news.folders_opened.is_empty() {
+            return;
+        }
+        let host = Arc::clone(&self.extensions.host);
+        // A busy ledger or a full lane is asked again with the next turn.
+        let Ok(held) = host.try_lock() else { return };
+        let tell = held.opened_in(self.server.news.folders_opened.iter().cloned().collect());
+        let work = move || -> HostApply {
+            tell();
+            Box::new(|_, _, _| None)
+        };
+        if self.submit_lane_work(None, LaneName::Engine, work).is_ok() {
+            self.server.news.folders_opened.clear();
+        }
+    }
+
+    /// Has the engine told with the next turn of the connectors it did not follow everywhere the last time: one
+    /// that could not be ended still has its tools.
+    fn tell_left_connectors(&mut self) {
+        let host = Arc::clone(&self.extensions.host);
+        if let Ok(mut held) = host.try_lock()
+            && held.turned_again()
+        {
+            self.extensions.view.turned = held.view().turned;
+        }
+    }
+
+    /// Settles what is under way in the connectors whose package the user switched off or removed, or
+    /// whose code broke: a request of theirs that waits for the user is denied, and the engine ends the
+    /// rest. It can grant nothing (`package-disable-pending-mcp-requests`).
+    fn settle_turned_connectors(&mut self) -> bool {
+        // While a change or a decision is on its way the cards are not what they will be.
+        if self.extensions.view.turned.is_empty() || self.tasks.pending() > 0 {
+            return false;
+        }
+        let host = Arc::clone(&self.extensions.host);
+        let Ok(held) = host.try_lock() else { return true };
+        let off: Vec<_> = self.extensions.view.turned.iter().filter(|turn| !turn.is_on).collect();
+        let of_one = |asked: &&PendingApproval| {
+            let folder = asked.facts.workspace_directory.as_ref();
+            let folder = folder.or(asked.origin.as_ref().map(|origin| &origin.directory));
+            let is_named = |turn: &&&ConnectorTurn| asked.facts.namespace.as_ref() == Some(&turn.name);
+            asked.facts.origin == ToolOrigin::Mcp && off.iter().filter(is_named).any(|turn| held.waits_in(turn, folder))
+        };
+        // A denial releases its whole chat in the engine, so a chat gets one.
+        let mut chats = BTreeSet::new();
+        let asked = self.approvals.view.pending.iter().filter(of_one);
+        let denied: Vec<_> =
+            asked.filter(|asked| chats.insert(asked.session.clone())).map(PendingApproval::presented).collect();
+        drop(held);
+        for request in denied {
+            if self.submit_decision(None, request, ApprovalChoice::Deny).is_err() {
+                // The lane takes the rest later.
+                return true;
+            }
+        }
+        let Ok(mut held) = host.try_lock() else { return true };
+        let told = held.turned().is_none_or(|(turned, tell)| {
+            let host = Arc::clone(&self.extensions.host);
+            let work = move || -> HostApply {
+                let left = tell();
+                host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
+                Box::new(|_, _, _| None)
+            };
+            let abort = move |core: &mut HostCore, _: &ReceiptTag| core.extensions_host().tell_again(turned);
+            self.submit_lane_work_or(None, LaneName::Engine, abort, work).is_ok()
+        });
+        if told {
+            held.told_turned();
+            self.extensions.view.turned.clear();
+        }
+        true
     }
 
     /// Runs an extensions change on the UI thread after the worker finished, and publishes it.
@@ -347,6 +477,105 @@ impl HostCore {
         }
     }
 
+    /// Where the install an engine asked for under `request` goes: the project it named has to be open in
+    /// some window, as only then the user has let this app into it.
+    fn requested_scope(&self, request: &str) -> Result<LedgerScope, HostError> {
+        let asked = self.extensions.view.requested.iter().find(|asked| asked.request == request);
+        let Some(directory) = &asked.ok_or_else(|| refused(CustomizationError::RequestGone))?.directory else {
+            return Ok(LedgerScope::Global);
+        };
+        let open = self.workspace.service.snapshot().open.into_iter().find(|open| open.directory == *directory);
+        let project = open.ok_or(HostError::NoWorkspace)?.project;
+        Ok(LedgerScope::Project { project, path: directory.clone() })
+    }
+
+    /// The options of the entry `window` has selected.
+    fn selected_options(&self, window: WindowId) -> Option<&[OptionRow]> {
+        let state = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Customization)?;
+        let selected = state.customization.selected.as_ref()?;
+        let mut rows = self.extensions.view.packages.iter().map(|row| (&row.package.key, &row.options));
+        rows.find(|(key, _)| key.id == selected.id && key.scope == selected.scope).map(|(_, options)| &**options)
+    }
+
+    /// The text field of an option on the page of `window` that is keyed `key`, with what typing goes on
+    /// from: what is not shown is typed anew.
+    pub(super) fn option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
+        let field = option_field(key)?;
+        let row = self.selected_options(window)?.get(field).filter(|row| row.kind != OptionKind::Switch)?;
+        let draft = self.windows.get(&window)?.customization.option_drafts.get(&row.key);
+        let text = match (draft, &row.value) {
+            (Some(draft), _) => draft.expose_secret().clone(),
+            (None, OptionValue::Shown(value)) => value.clone(),
+            (None, OptionValue::Hidden | OptionValue::Unset) => String::new(),
+        };
+        Some((PageTextField::Option { field, secret: row.sensitive }, text))
+    }
+
+    /// Keeps `text` for the option at index `field` of the entry `window` shows, until it is saved.
+    pub(super) fn type_option(&mut self, window: WindowId, field: usize, text: String) {
+        let Some(key) = self.selected_options(window).and_then(|rows| Some(rows.get(field)?.key.clone())) else {
+            return;
+        };
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.customization.option_drafts.insert(key, Redacted::new(text));
+        }
+    }
+
+    /// Saves what `window` typed for the options of `item`. The fields keep it until the ledger has it.
+    fn save_options(&mut self, window: WindowId, item: ItemRef) -> Result<(), HostError> {
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let typed = state.customization.option_drafts.clone();
+        let key = PackageKey { id: item.id.clone(), scope: item.scope.clone() };
+        self.extensions_step(
+            window,
+            move |host, clock| host.save_options(&key, &typed, clock.now_utc()).map(|()| typed),
+            move |core, saved: BTreeMap<String, Redacted<String>>| {
+                let state = core.windows.get_mut(&window);
+                let shown = state.map(|state| &mut state.customization);
+                if let Some(shown) = shown.filter(|shown| shown.selected.as_ref() == Some(&item)) {
+                    // What was typed since is not saved yet.
+                    shown.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
+                }
+                Ok(Step::Ends(None))
+            },
+        )
+    }
+
+    /// Reads the file whose path `window` typed and asks there for consent to what it becomes, for all
+    /// projects. The path stays in its field until the file was read.
+    fn import_file(&mut self, window: WindowId) -> Result<(), HostError> {
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let typed = state.customization.import_input.clone();
+        let folder = state.chat.as_ref().map_or("", |chat| chat.directory.as_str());
+        let path = Path::new(folder).join(typed.trim());
+        if !path.is_absolute() {
+            return Err(refused(CustomizationError::ImportUnread(PreviewReadError::NotFound)));
+        }
+        self.outside_step(
+            window,
+            LaneName::Folder,
+            move || read_import(&path),
+            move |core, plugin, _| {
+                let open = core.windows.ids().into_iter().collect();
+                core.install(window, move |host| {
+                    host.request_import(window, &open, plugin, LedgerScope::Global).map(|()| InstallStep::AwaitsConsent)
+                })?;
+                let shown = core.windows.get_mut(&window).map(|state| &mut state.customization);
+                if let Some(shown) = shown.filter(|shown| shown.import_input == typed) {
+                    shown.import_input.clear();
+                }
+                Ok(Step::GoesOn)
+            },
+        )
+    }
+
+    /// The skill the page showed as `shown`, as long as it is that one.
+    fn asked_skill(&self, shown: &SkillRef) -> Result<AskedSkill, HostError> {
+        let mut asked = self.extensions.view.skills.iter();
+        let asked = asked.find(|asked| customization_binding::skill_ref(asked).as_ref() == Some(shown));
+        asked.cloned().ok_or_else(|| refused(CustomizationError::ConsentChanged))
+    }
+
     /// Runs `press` and shows that it is on its way.
     fn begin_press(
         &mut self,
@@ -402,9 +631,23 @@ impl DesktopHost {
         core.generation += 1;
         match action {
             CustomizationAction::SelectChannel(channel) => {
-                state.customization = CustomizationWindow { channel, ..CustomizationWindow::default() };
+                let import_input = std::mem::take(&mut state.customization.import_input);
+                state.customization = CustomizationWindow { channel, import_input, ..CustomizationWindow::default() };
             }
-            CustomizationAction::Select(item) => state.customization.selected = Some(item),
+            CustomizationAction::Select(item) => {
+                let shown = &mut state.customization;
+                if shown.selected.as_ref() != Some(&item) {
+                    shown.option_drafts.clear();
+                }
+                shown.selected = Some(item);
+            }
+            CustomizationAction::SwitchOption { key, on } => {
+                state.customization.option_drafts.insert(key, Redacted::new(on.to_string()));
+            }
+            CustomizationAction::SaveOptions(item) => {
+                core.begin_press(window, |core| core.save_options(window, item))?;
+            }
+            CustomizationAction::Import => core.begin_press(window, |core| core.import_file(window))?,
             CustomizationAction::ToggleEnabled { item, enabled } => {
                 let key = key(item);
                 core.extensions_job(window, None, move |host, now| host.set_enabled(&key, enabled, now))?;
@@ -441,6 +684,35 @@ impl DesktopHost {
             CustomizationAction::DismissConsent => {
                 core.extensions_job(window, None, move |host, _| {
                     host.dismiss_consent(window);
+                    Ok(())
+                })?;
+            }
+            CustomizationAction::ConfirmInstall(request) => {
+                let scope = core.requested_scope(&request)?;
+                core.begin_press(window, |core| {
+                    core.install(window, move |host| host.confirm_request(&request, scope))
+                })?;
+            }
+            CustomizationAction::DeclineInstall(request) => {
+                core.extensions_job(window, None, move |host, _| {
+                    host.decline_request(&request);
+                    Ok(())
+                })?;
+            }
+            CustomizationAction::AllowSkill(shown) => {
+                let asked = core.asked_skill(&shown)?;
+                core.extensions_job(window, None, move |host, now| host.allow_skill(&asked, now))?;
+            }
+            CustomizationAction::PutOffSkill(shown) => {
+                let asked = core.asked_skill(&shown)?;
+                core.extensions_job(window, None, move |host, _| {
+                    host.put_off_skill(&asked);
+                    Ok(())
+                })?;
+            }
+            CustomizationAction::DismissUnserved => {
+                core.extensions_job(window, None, |host, _| {
+                    host.dismiss_unserved();
                     Ok(())
                 })?;
             }
@@ -589,14 +861,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use codepuppy_contracts::entities::{CanonicalToolId, HostCodeAttemptId, ProjectId};
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
     use codepuppy_contracts::ports::ManualClock;
     use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
     use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
     use codepuppy_engine::sidecar_wire::{
         HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeOutcome, HostCodeRequestId,
-        HostCodeSettleReply, HostCodeSettleRequest, HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest,
-        ProjectConfigViewRequest,
+        HostCodeSettleReply, HostCodeSettleRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest,
+        HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, ProjectConfigViewRequest, SkillConsentRequest,
     };
     use codepuppy_engine::{HostReply, SidecarInbound};
     use codepuppy_extensions::archive::read_package_archive;
@@ -604,11 +877,13 @@ mod tests {
     use codepuppy_extensions::connection::{
         AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
     };
+    use codepuppy_extensions::conversion::local::{LocalFile, convert};
     use codepuppy_extensions::conversion::verify_files;
     use codepuppy_extensions::definition::PackageDefinition;
     use codepuppy_extensions::encoding::{decode_base64, format_iso_utc};
     use codepuppy_extensions::governance::{ConnectorHealth, PackageRuntimeState};
-    use codepuppy_extensions::supervisor::TripReason;
+    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, TripReason};
+    use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_platform::release_manifest::ManifestSignatureVerifier;
     use codepuppy_platform::{
         CatalogSignatureVerifier, HttpExchangePort, HttpRequest, HttpResponse, HttpVerb, SystemClock, TransportFailure,
@@ -617,11 +892,12 @@ mod tests {
     use codepuppy_storage::{PackagesDb, TxOp, read_raw, write_durable};
     use codepuppy_ui::host::{Env, Runtime};
     use codepuppy_ui::{ChoiceLabel, action_list_key};
+    use feature_customization::{IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input, option_switch};
     use serde_json::{Value, json};
 
     use super::*;
     use crate::application::extensions_host::{
-        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns,
+        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, applies,
     };
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
@@ -833,6 +1109,9 @@ mod tests {
     #[derive(Default)]
     struct SignIn {
         closes: std::sync::atomic::AtomicBool,
+        /// The page stays open until its turn is over.
+        stays: std::sync::atomic::AtomicBool,
+        turn: std::sync::atomic::AtomicU64,
         asked: AtomicUsize,
     }
 
@@ -856,13 +1135,59 @@ mod tests {
         }
     }
 
-    impl ConnectorSignIns for SignIn {}
+    impl ConnectorSignIns for SignIn {
+        fn take_turn(&self) -> u64 {
+            self.turn.fetch_add(1, Ordering::SeqCst) + 1
+        }
+
+        fn authorize_in_turn(
+            &self,
+            turn: u64,
+            request: &AuthorizationRequest,
+        ) -> Result<AuthorizedAccount, AuthorizationFailure> {
+            if !self.stays.load(Ordering::SeqCst) {
+                return self.authorize(request);
+            }
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let asked = std::time::Instant::now();
+            while self.turn.load(Ordering::SeqCst) == turn && asked.elapsed() < PATIENCE {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let is_over = self.turn.load(Ordering::SeqCst) != turn;
+            Err(if is_over { AuthorizationFailure::Cancelled } else { AuthorizationFailure::Unreachable })
+        }
+    }
+
+    /// The denials the engine was told, in order.
+    #[derive(Default)]
+    struct Replies(Mutex<Vec<String>>);
+
+    impl ApprovalReplyPort for Replies {
+        fn reply_once(&self, request: &ApprovalRequestId, _: &EpochFence) -> ReplyResult {
+            panic!("{} was allowed", request.as_str());
+        }
+
+        fn reply_reject(&self, request: &ApprovalRequestId, _: &EpochFence) -> ReplyResult {
+            self.0.lock().unwrap().push(request.as_str().to_owned());
+            Ok(())
+        }
+    }
+
+    type ReplyResult = Result<(), codepuppy_contracts::primitives::MutationFailure<codepuppy_permissions::DomainError>>;
 
     /// Runs local connectors that need a moment to start, and counts them.
     #[derive(Default)]
     struct Launcher {
         started: AtomicUsize,
         stopped: Arc<AtomicUsize>,
+        /// The connectors that went on or off, as it was told.
+        turned: Mutex<Vec<(String, bool)>>,
+        /// The connectors that were on when it was told last, each with the credentials it is given.
+        on: Mutex<Vec<(String, Vec<String>)>>,
+        /// Those it is told to end go on running.
+        keeps: std::sync::atomic::AtomicBool,
+        /// The folders where the user has a connector of their own under every name.
+        own: Mutex<Vec<CanonicalDirectory>>,
     }
 
     struct Instance(Arc<AtomicUsize>);
@@ -878,12 +1203,37 @@ mod tests {
         }
     }
 
+    impl Launcher {
+        fn told(&self, on: &[ConnectorLaunch]) {
+            let name = |launch: &ConnectorLaunch| launch.entry().unwrap().host_name.clone().unwrap();
+            let given = |launch: &ConnectorLaunch| {
+                launch.credentials.values().map(|value| value.expose_secret().clone()).collect()
+            };
+            *self.on.lock().unwrap() = on.iter().map(|launch| (name(launch), given(launch))).collect();
+        }
+    }
+
     impl ConnectorLauncher for Launcher {
         fn launch(&self, _: &ConnectorLaunch, _: &StartContext) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
             self.started.fetch_add(1, Ordering::SeqCst);
             // Long enough for whoever asks at the same time to find it starting.
             std::thread::sleep(Duration::from_millis(80));
             Ok(Arc::new(Instance(Arc::clone(&self.stopped))))
+        }
+
+        fn follow(&self, turned: &[ConnectorTurn], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
+            self.told(on);
+            self.turned.lock().unwrap().extend(turned.iter().map(|turn| (turn.name.clone(), turn.is_on)));
+            let left = turned.iter().filter(|turn| !turn.is_on && self.keeps.load(Ordering::SeqCst));
+            left.cloned().collect()
+        }
+
+        fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
+            applies(turn.project.as_ref(), folder) && !self.own.lock().unwrap().contains(folder)
+        }
+
+        fn opened(&self, _: &[CanonicalDirectory], on: &[ConnectorLaunch]) {
+            self.told(on);
         }
     }
 
@@ -895,6 +1245,7 @@ mod tests {
         web: Arc<Web>,
         user: Arc<SignIn>,
         launcher: Arc<Launcher>,
+        replies: Arc<Replies>,
     }
 
     impl Drop for Desk {
@@ -921,6 +1272,7 @@ mod tests {
                 web: Arc::default(),
                 user: Arc::default(),
                 launcher: Arc::default(),
+                replies: Arc::default(),
             }
         }
 
@@ -935,6 +1287,7 @@ mod tests {
             let mut environment = HostEnvironment::system(|_| None);
             environment.clock = Arc::<ManualClock>::clone(&self.clock);
             environment.engine_generation = GENERATION;
+            environment.approvals = Some(Arc::<Replies>::clone(&self.replies));
             let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-hub-project"))).unwrap();
             let host = self.compose().desktop_host(config, environment);
             let window = host.open_window(Surface::Customization);
@@ -1231,6 +1584,329 @@ mod tests {
         assert_eq!(read(&tree.join("README.md")).len(), 570);
     }
 
+    /// A call of `tool`, a connector's, that waits for the user in `session`.
+    fn waits(host: &DesktopHost, request: &str, session: &str, tool: &str) {
+        waits_in(host, request, session, tool, None);
+    }
+
+    /// [`waits`] in a chat of `folder`.
+    fn waits_in(host: &DesktopHost, request: &str, session: &str, tool: &str, folder: Option<&CanonicalDirectory>) {
+        let facts = ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new(format!("mcp:{tool}")).unwrap(),
+            origin: ToolOrigin::Mcp,
+            namespace: tool.split(':').next().map(str::to_owned),
+            action: ApprovalAction::Tool,
+            normalized_resources: Vec::new(),
+            binding_evidence_digest: None,
+            workspace_directory: folder.cloned(),
+            target_identity: None,
+        };
+        let request = ApprovalRequestId::new(request).unwrap();
+        host.approval_asked(request, SessionId::new(session).unwrap(), facts, tool).unwrap();
+    }
+
+    /// `package-disable-pending-mcp-requests`, RT-05: whatever waits in a connector ends with its package,
+    /// once, and nothing else does.
+    #[test]
+    fn what_waits_in_a_connector_is_denied_once_when_its_package_is_switched_off_or_removed() {
+        let desk = Desk::new("settled");
+        let offer = Offer::connector(true);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        press(&mut rt, "customization/detail-authorize");
+        let host = host(&rt);
+        let turn = || {
+            host.poll_background();
+            host.flush_background();
+            std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
+        };
+        let own = |is_on| vec![(String::from("supabase"), is_on), (String::from("codepuppy-video"), is_on)];
+        assert_eq!(turn(), own(true), "a newly installed package's connectors went on");
+
+        let left =
+            || host.pending_approvals().into_iter().map(|asked| asked.request.as_str().to_owned()).collect::<Vec<_>>();
+        let denied = || desk.replies.0.lock().unwrap().clone();
+        waits(&host, "apr_1", "ses_1", "supabase:list_tables");
+        waits(&host, "apr_2", "ses_2", "codepuppy-video:cut");
+        waits(&host, "apr_3", "ses_2", "github:create_issue");
+        waits(&host, "apr_4", "ses_3", "supabase-other:list_tables");
+        press(&mut rt, "customization/detail-enabled");
+        assert_eq!(turn(), own(false));
+        assert_eq!(left(), ["apr_3", "apr_4"], "another connector's calls go on waiting");
+        assert_eq!(denied(), ["apr_1", "apr_2"]);
+        assert_eq!((turn(), denied().len()), (Vec::new(), 2), "each is settled once");
+
+        press(&mut rt, "customization/detail-enabled");
+        assert_eq!(turn(), own(true));
+        // A denial releases the whole chat in the engine: the second one is the engine's to settle.
+        waits(&host, "apr_5", "ses_1", "supabase:list_tables");
+        waits(&host, "apr_6", "ses_1", "supabase:run_sql");
+        press(&mut rt, "customization/detail-uninstall");
+        assert_eq!(turn(), own(false));
+        assert_eq!(denied(), ["apr_1", "apr_2", "apr_5"]);
+        assert_eq!(error(&rt), None);
+    }
+
+    #[test]
+    fn what_waits_in_a_connector_is_denied_once_when_the_code_of_its_package_breaks() {
+        let desk = Desk::new("settled-broken");
+        let mut rt = desk.start();
+        // The converted plugin, which runs code, with the connector of another real package.
+        let mut plugin = superpowers();
+        let mut connector = Offer::connector(false).definition["entries"][0].take();
+        connector["sourcePath"] = plugin.definition["entries"][0]["sourcePath"].clone();
+        plugin.definition["entries"].as_array_mut().unwrap().push(connector);
+        let id = PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap();
+        let host = host(&rt);
+        host.import_plugin(rt.state.window(), plugin, InstallScope::Global).unwrap();
+        settle(&mut rt);
+        press(&mut rt, "customization/consent-allow");
+        assert_eq!(error(&rt), None);
+        let turn = || {
+            look(&host);
+            std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
+        };
+        assert_eq!(turn(), [], "it waits for a sign-in");
+        press(&mut rt, "customization/installed-item");
+        press(&mut rt, "customization/detail-authorize");
+        assert_eq!(turn(), [(String::from("supabase"), true)]);
+
+        waits(&host, "apr_1", "ses_1", "supabase:list_tables");
+        let attempt_id = HostCodeAttemptId::new("hca_1").unwrap();
+        let started_at = desk.clock.now_utc();
+        host.begin_host_code(BeginAttempt {
+            attempt_id: attempt_id.clone(),
+            package_id: id,
+            generation: GENERATION,
+            started_at,
+        })
+        .unwrap();
+        let reason = TripReason::UncaughtException;
+        let broke = CrashReport { generation: GENERATION, attempt: Some(attempt_id), reason };
+        assert!(!host.report_host_code_crash(&broke).is_empty());
+        assert_eq!(turn(), [(String::from("supabase"), false)]);
+        assert_eq!((host.pending_approvals().len(), turn()), (0, Vec::new()));
+        assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_1"]);
+    }
+
+    /// The connector `notes` of a file of another tool: a process that is given a key.
+    fn notes_plugin() -> ConvertedPlugin {
+        let servers =
+            json!({ "mcpServers": { "notes": { "command": "notes", "env": { "NOTES_TOKEN": "FAKE-old" } } } });
+        convert("/home/me/notes.json", LocalFile::Servers(servers)).unwrap()
+    }
+
+    /// Imports [`notes_plugin`] into the project at `path`, enters its key and, when `trusted`, trusts the project.
+    fn notes_in(rt: &Runtime<WindowShell>, name: &str, path: &CanonicalDirectory, trusted: bool) -> PackageKey {
+        let window = rt.state.window();
+        let project = ProjectId::new(name).unwrap();
+        let scope = LedgerScope::Project { project: project.clone(), path: path.clone() };
+        host(rt).core.borrow_mut().extensions_inline(|host, clock| {
+            let (now, plugin) = (clock.now_utc(), notes_plugin());
+            let key = PackageKey {
+                id: PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap(),
+                scope: scope.install_scope(),
+            };
+            let need = format!("secret:{}", plugin.definition["secrets"][0]["id"].as_str().unwrap());
+            host.request_import(window, &BTreeSet::from([window]), plugin, scope).unwrap();
+            let digest = host.view().consents[&window].definition.digest;
+            let InstallStep::Ready(files) = host.allow_consent(window, &digest).unwrap() else { panic!("it is here") };
+            host.install_files(*files, now).unwrap();
+            let typed = BTreeMap::from([(need, Redacted::new(format!("FAKE-{name}")))]);
+            host.save_options(&key, &typed, now).unwrap();
+            if trusted {
+                host.grant_project_trust(project, path.clone(), now).unwrap();
+            }
+            key
+        })
+    }
+
+    /// Lets the host look at its connectors and tell whoever runs them.
+    fn look(host: &DesktopHost) {
+        host.poll_background();
+        host.flush_background();
+    }
+
+    /// ADR-049#project-trust: a process of a package of a project is started for nobody before the user trusts
+    /// that project, however it was installed and whoever asks for it.
+    #[test]
+    fn a_connector_of_a_project_is_started_only_once_the_user_trusts_the_project() {
+        let desk = Desk::new("untrusted");
+        let mut offer = Offer::connector(true);
+        // Its process alone, which waits for no sign-in.
+        offer.definition["entries"].as_array_mut().unwrap().remove(0);
+        let id = offer.definition["id"].as_str().unwrap().to_owned();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "customization/refresh");
+        let asking = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-project"));
+        press(&mut rt, "customization/request-confirm");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+        let host = host(&rt);
+        let (project_id, _, directory) = host.core.borrow().chat_project(rt.state.window()).unwrap();
+        let key = PackageKey { scope: InstallScope::Project { project_id }, ..offer.key() };
+        assert_eq!(state(&rt, &key), Some(PackageRuntimeState::NeedsConsent));
+
+        // The engine opens the folder of the project.
+        let opens = || {
+            host.core.borrow_mut().server.news.folders_opened.insert(directory.clone());
+            look(&host);
+            let turned = std::mem::take(&mut *desk.launcher.turned.lock().unwrap());
+            (turned, std::mem::take(&mut *desk.launcher.on.lock().unwrap()))
+        };
+        assert_eq!(opens(), (Vec::new(), Vec::new()));
+        press(&mut rt, "customization/installed-item");
+        press(&mut rt, "customization/detail-test");
+        assert_eq!(desk.launcher.started.load(Ordering::SeqCst), 0, "nor to see whether it answers");
+
+        press(&mut rt, "customization/project-trust-allow");
+        let name = || String::from("codepuppy-video");
+        assert_eq!(opens(), (vec![(name(), true)], vec![(name(), Vec::new())]));
+        press(&mut rt, "customization/detail-test");
+        assert_eq!(desk.launcher.started.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_credentials_of_a_package_are_handed_out_only_once_it_may_run() {
+        let desk = Desk::new("untrusted-key");
+        let rt = desk.start();
+        let host = host(&rt);
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
+        let key = notes_in(&rt, "a", &folder, false);
+        let held = || {
+            let held = host.core.borrow().extensions_host().package_credentials().held();
+            held.into_iter().map(|held| held.value.expose_secret().clone()).collect::<Vec<_>>()
+        };
+        assert_eq!((state(&rt, &key), held()), (Some(PackageRuntimeState::NeedsConsent), Vec::new()));
+        let InstallScope::Project { project_id } = key.scope.clone() else { panic!("a project's") };
+        host.core.borrow_mut().extensions_inline(|host, clock| {
+            host.grant_project_trust(project_id, folder, clock.now_utc()).unwrap();
+        });
+        assert_eq!((state(&rt, &key), held()), (Some(PackageRuntimeState::PendingReload), vec!["FAKE-a".to_owned()]));
+    }
+
+    /// Two projects each have the connector `notes`: what one of them does with it is not the other's.
+    #[test]
+    fn a_connector_that_goes_off_in_one_project_goes_on_in_another() {
+        let desk = Desk::new("two-projects");
+        let rt = desk.start();
+        let host = host(&rt);
+        let [a, b] = ["a", "b"].map(|name| CanonicalDirectory::new(format!("/tmp/cp-hub-{name}")).unwrap());
+        let of_a = notes_in(&rt, "a", &a, true);
+        notes_in(&rt, "b", &b, true);
+        let turn = || {
+            look(&host);
+            std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
+        };
+        let notes = |is_on| (String::from("notes"), is_on);
+        assert_eq!(turn(), [notes(true), notes(true)]);
+        for folder in [&a, &b] {
+            drop(host.open_window_in(folder.clone()));
+        }
+
+        waits_in(&host, "apr_a", "ses_a", "notes:find", Some(&a));
+        waits_in(&host, "apr_b", "ses_b", "notes:find", Some(&b));
+        let item = ItemRef { id: of_a.id, scope: of_a.scope };
+        let off = CustomizationAction::ToggleEnabled { item, enabled: false };
+        host.customization_action(rt.state.window(), off).unwrap();
+        host.flush_background();
+        assert_eq!(turn(), [notes(false)]);
+        assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_a"]);
+        let left: Vec<_> = host.pending_approvals().into_iter().map(|asked| asked.request).collect();
+        assert_eq!(left, [ApprovalRequestId::new("apr_b").unwrap()]);
+        assert_eq!(*desk.launcher.on.lock().unwrap(), [(String::from("notes"), vec![String::from("FAKE-b")])]);
+    }
+
+    /// Whoever runs a connector is asked to end it until it is ended, and its tools do nothing meanwhile.
+    #[test]
+    fn a_connector_that_could_not_be_ended_is_asked_to_again_unless_it_is_on_again() {
+        let desk = Desk::new("kept");
+        let rt = desk.start();
+        let host = host(&rt);
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
+        let of_a = notes_in(&rt, "a", &folder, true);
+        drop(host.open_window_in(folder.clone()));
+        let turn = || {
+            look(&host);
+            std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
+        };
+        let later = || {
+            desk.clock.advance_millis(1_000);
+            look(&host);
+            turn()
+        };
+        let switch = |enabled| {
+            let item = ItemRef { id: of_a.id.clone(), scope: of_a.scope.clone() };
+            host.customization_action(rt.state.window(), CustomizationAction::ToggleEnabled { item, enabled }).unwrap();
+            host.flush_background();
+        };
+        let notes = |is_on| (String::from("notes"), is_on);
+        assert_eq!(turn(), [notes(true)]);
+
+        desk.launcher.keeps.store(true, Ordering::SeqCst);
+        switch(false);
+        assert_eq!((turn(), turn()), (vec![notes(false)], Vec::new()));
+        waits_in(&host, "apr_1", "ses_1", "notes:find", Some(&folder));
+        assert_eq!(later(), [notes(false)]);
+        assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_1"]);
+        switch(true);
+        assert_eq!((turn(), later()), (vec![notes(true)], Vec::new()), "it is on, and nobody ends it after all");
+
+        switch(false);
+        assert_eq!(turn(), [notes(false)]);
+        desk.launcher.keeps.store(false, Ordering::SeqCst);
+        assert_eq!((later(), later()), (vec![notes(false)], Vec::new()), "it is ended now");
+    }
+
+    #[test]
+    fn what_waits_in_a_connector_of_the_users_own_outlasts_a_package_with_one_of_its_name() {
+        let desk = Desk::new("own-waits");
+        let rt = desk.start();
+        let host = host(&rt);
+        let [work, sub] = ["/tmp/cp-hub-a", "/tmp/cp-hub-a/sub"].map(|path| CanonicalDirectory::new(path).unwrap());
+        let of_a = notes_in(&rt, "a", &work, true);
+        for folder in [&work, &sub] {
+            drop(host.open_window_in(folder.clone()));
+        }
+        look(&host);
+        desk.launcher.own.lock().unwrap().push(sub.clone());
+        waits_in(&host, "apr_own", "ses_1", "notes:find", Some(&sub));
+        waits_in(&host, "apr_package", "ses_2", "notes:find", Some(&work));
+        let item = ItemRef { id: of_a.id, scope: of_a.scope };
+        let off = CustomizationAction::ToggleEnabled { item, enabled: false };
+        host.customization_action(rt.state.window(), off).unwrap();
+        host.flush_background();
+        look(&host);
+        assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_package"]);
+    }
+
+    /// The sign-in a package waits for ends with it, instead of holding the page up for a quarter of an hour.
+    #[test]
+    fn a_sign_in_that_waits_ends_with_its_package() {
+        let desk = Desk::new("sign-in-ends");
+        let offer = Offer::connector(false);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        desk.user.stays.store(true, Ordering::SeqCst);
+        press_only(&mut rt, "customization/detail-authorize");
+        let asked = std::time::Instant::now();
+        while desk.user.asked.load(Ordering::SeqCst) == 0 {
+            assert!(asked.elapsed() < PATIENCE, "nobody was asked");
+            host(&rt).poll_background();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let item = ItemRef { id: offer.key().id, scope: InstallScope::Global };
+        let off = CustomizationAction::ToggleEnabled { item, enabled: false };
+        host(&rt).customization_action(rt.state.window(), off).unwrap();
+        settle(&mut rt);
+        assert!(asked.elapsed() < PATIENCE, "the sign-in was waited for");
+        assert_eq!((desk.connections(), notice(&rt)), (Vec::new(), None));
+        assert_eq!(state(&rt, &offer.key()), Some(PackageRuntimeState::Disabled));
+    }
+
     #[test]
     fn reclaiming_an_idle_connector_keeps_its_authorization_and_the_next_use_starts_one_instance() {
         let desk = Desk::new("idle");
@@ -1500,5 +2176,430 @@ mod tests {
         host.schedule_l2_restore();
         settle(&mut rt);
         assert_eq!(known(), shown);
+    }
+
+    // ── what engines ask the user for ───────────────────────────────────────────────────────────
+
+    /// `HubInstallRequest` as `requestHubInstall` of `packages/ext/src/hub-bridge.ts` sends it.
+    fn install_request(id: &str, scope: &str, directory: &str) -> Box<HubInstallRequest> {
+        let request = json!({
+            "requestId": "install_0001", "directory": directory, "sessionID": "ses_1", "agent": "build",
+            "ref": { "kind": "id", "id": id }, "scope": scope,
+        });
+        serde_json::from_value(request).unwrap()
+    }
+
+    /// The engine asks for `request` on a thread of its own, as it is answered in the app. Comes back once
+    /// the page shows what it asked for.
+    fn ask_to_install(
+        rt: &mut Runtime<WindowShell>,
+        request: Box<HubInstallRequest>,
+    ) -> std::thread::JoinHandle<Option<HostReply>> {
+        let answers = host(rt).sidecar_answers();
+        let asking = std::thread::spawn(move || answers.answer(&engine(), &SidecarInbound::HubInstall(request)));
+        let waited = std::time::Instant::now();
+        while page(rt).find("customization/request").is_none() {
+            assert!(waited.elapsed() < PATIENCE && !asking.is_finished(), "nobody asks the user");
+            std::thread::sleep(Duration::from_millis(5));
+            settle(rt);
+        }
+        asking
+    }
+
+    fn installed_from_chat(asking: std::thread::JoinHandle<Option<HostReply>>) -> HubInstallReply {
+        match asking.join().unwrap() {
+            Some(HostReply::HubInstall(reply)) => reply,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Whether anything at all was put on record for `key`.
+    fn on_record(desk: &Desk, key: &PackageKey) -> bool {
+        let ledger = PackagesDb::open_existing(&desk.compose().layout, Arc::new(PlatformWriteHardening)).unwrap();
+        ledger.is_some_and(|ledger| ledger.installed_packages().unwrap().iter().any(|package| &package.key == key))
+    }
+
+    /// `chat-install-main-owned`: the card in the chat installs nothing; the user of this app does.
+    #[test]
+    fn an_install_asked_for_in_a_chat_is_on_record_only_after_the_user_confirmed_it_here() {
+        let desk = Desk::new("chat-install");
+        let offer = Offer::connector(false);
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        let refused = HubInstallReply::refused;
+        let ask_now = |rt: &Runtime<WindowShell>, request| match ask(rt, SidecarInbound::HubInstall(request)) {
+            HostReply::HubInstall(reply) => reply,
+            other => panic!("{other:?}"),
+        };
+        let everywhere = || install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        assert_eq!(ask_now(&rt, everywhere()), refused(HubInstallRefusal::Unavailable), "no catalog was read");
+        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "customization/refresh");
+        let unknown = install_request("package:unknown", "all-projects", "/tmp/cp-hub-project");
+        assert_eq!(ask_now(&rt, unknown), refused(HubInstallRefusal::Invalid));
+
+        // Declined: nothing was written, and the engine is told.
+        let asking = ask_to_install(&mut rt, everywhere());
+        assert!(!on_record(&desk, &key) && !desk.tree(&offer.definition).exists());
+        press(&mut rt, "customization/request-decline");
+        assert_eq!(installed_from_chat(asking), refused(HubInstallRefusal::Unavailable));
+        assert_eq!((error(&rt), state(&rt, &key)), (None, None));
+        assert!(page(&rt).find("customization/request").is_none() && !on_record(&desk, &key));
+
+        // Confirmed: files, rows and snapshot are there before the engine hears of it.
+        let asking = ask_to_install(&mut rt, everywhere());
+        assert!(!on_record(&desk, &key));
+        press(&mut rt, "customization/request-confirm");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+        assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::NeedsAuth)));
+        assert!(on_record(&desk, &key) && desk.published_package(&key).is_some());
+        assert!(page(&rt).find("customization/request").is_none());
+    }
+
+    #[test]
+    fn an_install_for_one_project_needs_that_project_open_and_one_that_fails_is_answered_so() {
+        let desk = Desk::new("chat-install-project");
+        let offer = Offer::connector(false);
+        let id = offer.definition["id"].as_str().unwrap().to_owned();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "customization/refresh");
+
+        let elsewhere = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-elsewhere"));
+        press(&mut rt, "customization/request-confirm");
+        assert_eq!(error(&rt), Some(HostError::NoWorkspace));
+        assert!(page(&rt).find("customization/request").is_some(), "it still can be answered");
+        press(&mut rt, "customization/request-decline");
+        assert_eq!(installed_from_chat(elsewhere), HubInstallReply::refused(HubInstallRefusal::Unavailable));
+
+        let here = install_request(&id, "this-project", "/tmp/cp-hub-project");
+        desk.web.put(&offer.address(), vec![0; offer.zip.len()]);
+        let broken = ask_to_install(&mut rt, here.clone());
+        press(&mut rt, "customization/request-confirm");
+        assert_eq!(installed_from_chat(broken), HubInstallReply::refused(HubInstallRefusal::Unavailable));
+        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+
+        desk.web.put(&offer.address(), offer.zip.clone());
+        let asking = ask_to_install(&mut rt, here);
+        press(&mut rt, "customization/request-confirm");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+        let (project_id, ..) = host(&rt).core.borrow().chat_project(rt.state.window()).unwrap();
+        let key = PackageKey { scope: InstallScope::Project { project_id }, ..offer.key() };
+        assert!(state(&rt, &key).is_some() && state(&rt, &offer.key()).is_none(), "only this project");
+    }
+
+    /// The engine gives up on an answer long before a user has to have decided.
+    #[test]
+    fn an_install_nobody_answered_in_time_still_can_be_and_one_a_clear_overtakes_is_gone() {
+        let desk = Desk::new("chat-install-late");
+        let offer = Offer::connector(false);
+        let id = offer.definition["id"].as_str().unwrap().to_owned();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "customization/refresh");
+        let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        let first = host(&rt).core.borrow().extensions_host().request_from_chat(&request).unwrap();
+        assert_eq!(first.wait(Duration::ZERO, || true), None, "not decided is not declined");
+        // Asked again meanwhile: it is the same question.
+        let again = host(&rt).core.borrow().extensions_host().request_from_chat(&request).unwrap();
+        host(&rt).core.borrow().extensions_host().decline_request("install_0001");
+        assert_eq!((first.wait(PATIENCE, || true), again.wait(PATIENCE, || true)), (Some(false), Some(false)));
+
+        let asking = ask_to_install(&mut rt, request);
+        let shut = Arc::clone(&host(&rt).core.borrow().answering).shut();
+        assert!(shut.drained(std::time::Instant::now() + PATIENCE), "the clear does not wait for the user");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::refused(HubInstallRefusal::Unavailable));
+        drop(shut);
+        settle(&mut rt);
+        assert!(page(&rt).find("customization/request").is_none());
+        assert!(!on_record(&desk, &offer.key()));
+    }
+
+    /// `mcp-2026-skills-and-tasks`, ADR-054#mcp: consent is for one content, given by the user, and kept.
+    #[test]
+    fn a_connectors_skill_is_used_only_as_the_user_agreed_to_it() {
+        let desk = Desk::new("skill-consent");
+        let mut rt = desk.start();
+        // As `skillConsentHost` of `packages/core/src/skill` asks: the list of a server names every file.
+        let skill = json!({ "scope": { "kind": "global" }, "serverKey": "docs", "uri": "skill://a" });
+        let file = |body: &[u8]| json!([{ "uri": "skill://a/SKILL.md", "digest": Sha256Digest::hash_bytes(body).to_prefixed(), "size": body.len() }]);
+        let entry = |body: &[u8]| json!({ "uri": "skill://a", "frontmatter": { "name": "写作", "description": "怎样写" }, "resources": file(body) });
+        let command = |command: Value| {
+            SidecarInbound::SkillConsent(Box::new(SkillConsentRequest {
+                command: Some(serde_json::from_value(command).unwrap()),
+            }))
+        };
+        let observe = |body: &[u8]| {
+            command(
+                json!({ "action": "observe", "ref": skill, "serverName": "Docs", "observation": { "entry": entry(body) } }),
+            )
+        };
+        let read = || command(json!({ "action": "read", "ref": skill, "serverName": "Docs" }));
+        let consent = |rt: &Runtime<WindowShell>, asked| match ask(rt, asked) {
+            HostReply::SkillConsent(told) => {
+                let told = serde_json::to_value(told).unwrap();
+                told["reply"]["consent"]["state"].as_str().unwrap_or_else(|| panic!("{told}")).to_owned()
+            }
+            other => panic!("{other:?}"),
+        };
+        let prompt = |rt: &Runtime<WindowShell>| match page(rt).find("customization/skill-consents") {
+            Some(Node::ActionList { entries, .. }) => entries.clone(),
+            None => Vec::new(),
+            Some(other) => panic!("{other:?}"),
+        };
+
+        assert_eq!(consent(&rt, observe(b"one")), "unapproved");
+        settle(&mut rt);
+        assert_eq!(prompt(&rt), ["写作 · Docs · 怎样写"]);
+        // Put off: it stays unapproved, and the user is not asked again about the same content.
+        press(&mut rt, &action_list_key("customization/skill-consents", 0, "later"));
+        assert_eq!(consent(&rt, observe(b"one")), "unapproved");
+        settle(&mut rt);
+        assert_eq!(prompt(&rt), Vec::<String>::new());
+
+        assert_eq!(consent(&rt, observe(b"two")), "unapproved");
+        settle(&mut rt);
+        press(&mut rt, &action_list_key("customization/skill-consents", 0, "allow"));
+        assert_eq!((error(&rt), prompt(&rt)), (None, Vec::new()));
+        assert_eq!(consent(&rt, read()), "approved");
+        drop(rt);
+
+        // It is kept, for that content and no other.
+        let mut rt = desk.start();
+        assert_eq!(consent(&rt, observe(b"two")), "approved");
+        assert_eq!(consent(&rt, observe(b"three")), "changed");
+        settle(&mut rt);
+        assert_eq!(prompt(&rt).len(), 1, "the user is asked about what it became");
+        assert_eq!(consent(&rt, read()), "changed");
+    }
+
+    // ── files the user names, and what a package lets them set ──────────────────────────────────
+
+    /// Types `text` into the field keyed `key`, as an input method hands it over.
+    fn type_text(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
+        assert!(host(rt).handle_ime(rt.state.window(), &Ime::Commit(text.to_owned()), Some(key)), "{key} takes text");
+        settle(rt);
+    }
+
+    /// The text the field keyed `key` shows.
+    fn field(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+        match page(rt).find(key)? {
+            Node::TextInput { value, .. } => Some(value.clone()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Writes a file of another tool and has its path typed and imported on the page that is shown.
+    fn import_file(rt: &mut Runtime<WindowShell>, path: &Path, content: &[u8]) {
+        write_durable(path, content, Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        type_text(rt, IMPORT_INPUT_KEY, path.to_str().unwrap());
+        press(rt, IMPORT_KEY);
+    }
+
+    /// The packages on record that came from a file on this computer.
+    fn imported(desk: &Desk) -> Vec<PackageKey> {
+        let ledger = PackagesDb::open_existing(&desk.compose().layout, Arc::new(PlatformWriteHardening)).unwrap();
+        let packages = ledger.map(|ledger| ledger.installed_packages().unwrap()).unwrap_or_default();
+        packages.into_iter().map(|package| package.key).filter(|key| key.id.as_str().starts_with("local:")).collect()
+    }
+
+    /// ADR-023#import and ADR-024#inheritance: the user names a file of another tool, sees what it would
+    /// become, and agrees; a credential in it is not taken over but asked for, sealed, and never shown.
+    #[test]
+    fn a_connector_of_another_tool_is_imported_by_its_path_and_runs_once_its_key_was_entered() {
+        const CONFIG: &str = r#"{
+            "numStartups": 3,
+            // As the README of the npm package has it.
+            "mcpServers": {
+                "github": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-github"],
+                    "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "FAKE-in-the-file" },
+                },
+            },
+        }"#;
+        let desk = Desk::new("import-connector");
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        import_file(&mut rt, &desk.root.join("other-tool/mcp.json"), CONFIG.as_bytes());
+        assert_eq!((error(&rt), field(&rt, IMPORT_INPUT_KEY).as_deref()), (None, Some("")));
+        let Some(Node::Text { text: notes, .. }) = page(&rt).find("customization/consent-notes").cloned() else {
+            panic!("the user reads what comes along")
+        };
+        assert!(!notes.contains("FAKE-"), "{notes}");
+        assert_eq!(imported(&desk), [], "nothing is installed before the user agreed");
+
+        press(&mut rt, "customization/consent-allow");
+        let [key] = &imported(&desk)[..] else { panic!("one package") };
+        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::NeedsAuth)));
+        let package = desk.published_package(key).unwrap();
+        let root = PathBuf::from(package["packageRoot"].as_str().unwrap());
+        let copy = String::from_utf8(read(&root.join("mcp.json"))).unwrap();
+        assert!(copy.contains("{secret:") && !copy.contains("FAKE-"), "{copy}");
+
+        // Its key is typed as dots, and saved sealed.
+        press(&mut rt, "customization/installed-item");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""));
+        type_text(&mut rt, option_input(0), "FAKE-typed");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••••••"));
+        press(&mut rt, OPTIONS_SAVE);
+        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::PendingReload)));
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"), "it only says that there is one");
+        let on = || desk.launcher.on.lock().unwrap().clone();
+        assert_eq!(
+            on(),
+            [(String::from("github"), vec![String::from("FAKE-typed")])],
+            "an engine that runs has it now"
+        );
+        let package = desk.published_package(key).unwrap();
+        let [reference] = &package["secretRefs"].as_object().unwrap().values().collect::<Vec<_>>()[..] else {
+            panic!("{package}")
+        };
+        let sealed = reference.as_str().unwrap().strip_prefix("{file:").and_then(|path| path.strip_suffix('}'));
+        assert_eq!(read(Path::new(sealed.unwrap())), b"FAKE-typed");
+        assert!(!desk.published().to_string().contains("FAKE-"), "the snapshot names it and no more");
+        drop(rt);
+
+        // It is there after a start, and gone with the package.
+        let sealed = PathBuf::from(sealed.unwrap());
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "customization/installed-item");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"));
+        press(&mut rt, "customization/detail-uninstall");
+        assert_eq!((error(&rt), imported(&desk), on()), (None, Vec::new(), Vec::new()));
+        assert_eq!(read_raw(&sealed).unwrap(), RawReadOutcome::Missing);
+    }
+
+    /// The recorded skill and agent of `testdata/local-imports.json`.
+    #[test]
+    fn a_skill_is_imported_with_its_folder_and_an_agent_as_the_one_file_it_is() {
+        let desk = Desk::new("import-files");
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-skills");
+        let samples = json_file("codepuppy-desktop/crates/codepuppy-extensions/testdata/local-imports.json");
+        let bytes = |value: &Value| decode_base64(value.as_str().unwrap()).unwrap();
+        let folder = desk.root.join("other-tool/skills/frontend-design");
+        let skill = samples["samples"]["recorded skill"]["skill"].as_object().unwrap();
+        for (path, content) in skill.iter().filter(|(path, _)| *path != "SKILL.md") {
+            let path = folder.join(path);
+            write_durable(&path, &bytes(content), Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        }
+        let agent = &samples["samples"]["recorded agent"]["agent"];
+        let agent_path = desk.root.join("other-tool/agents/code-reviewer.md");
+        for (path, content) in [(folder.join("SKILL.md"), &skill["SKILL.md"]), (agent_path, agent)] {
+            let before = imported(&desk);
+            import_file(&mut rt, &path, &bytes(content));
+            assert!(page(&rt).find("customization/consent").is_some(), "{}: {:?}", path.display(), error(&rt));
+            press(&mut rt, "customization/consent-allow");
+            assert_eq!(error(&rt), None);
+            let new: Vec<PackageKey> = imported(&desk).into_iter().filter(|key| !before.contains(key)).collect();
+            let [key] = &new[..] else { panic!("{new:?}") };
+            assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload));
+            let package = desk.published_package(key).unwrap();
+            let root = PathBuf::from(package["packageRoot"].as_str().unwrap());
+            if path.ends_with("SKILL.md") {
+                assert_eq!(package["entries"][0]["entry"]["kind"], "skill");
+                for (path, content) in skill {
+                    assert_eq!(read(&root.join(path)), bytes(content), "{path}");
+                }
+            } else {
+                assert_eq!(package["entries"][0]["entry"]["kind"], "agent");
+                assert_eq!(read(&root.join("agents/code-reviewer.md")), bytes(content));
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_imported_is_named_so_and_its_path_can_be_corrected() {
+        let desk = Desk::new("import-refused");
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        let missing = desk.root.join("other-tool/no-such.json");
+        type_text(&mut rt, IMPORT_INPUT_KEY, missing.to_str().unwrap());
+        press(&mut rt, IMPORT_KEY);
+        let failed = Some(HostError::OperationRefused(Message::CustomizationImportFailed));
+        assert_eq!((error(&rt), field(&rt, IMPORT_INPUT_KEY).as_deref()), (failed.clone(), missing.to_str()));
+        assert!(page(&rt).find("customization/consent").is_none());
+
+        // The same field, a file that is there, and no server in it.
+        write_durable(&missing, b"{ \"theme\": \"dark\" }", Confidentiality::Ordinary, &PlatformWriteHardening)
+            .unwrap();
+        press(&mut rt, IMPORT_KEY);
+        assert_eq!((error(&rt), page(&rt).find("customization/consent").is_none()), (failed, true));
+        write_durable(
+            &missing,
+            br#"{ "notes": { "command": "./notes" } }"#,
+            Confidentiality::Ordinary,
+            &PlatformWriteHardening,
+        )
+        .unwrap();
+        press(&mut rt, IMPORT_KEY);
+        assert_eq!((error(&rt), page(&rt).find("customization/consent").is_some()), (None, true));
+    }
+
+    /// `PluginOption` of the kernel: a number is one, and what does not fit saves none of the form.
+    #[test]
+    fn options_are_saved_together_or_not_at_all_and_what_was_typed_belongs_to_its_package() {
+        let desk = Desk::new("options");
+        let mut offer = Offer::connector(false);
+        let option = |of: &str, title: &str| json!({ "type": of, "title": title, "description": title, "required": false, "sensitive": false });
+        let mut rows = option("number", "Rows");
+        rows["default"] = json!(20);
+        offer.definition["options"] =
+            json!({ "a_folder": option("string", "Folder"), "b_rows": rows, "c_quiet": option("boolean", "Quiet") });
+        let key = offer.key();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        let options = |desk: &Desk| desk.published_package(&key).unwrap()["options"].clone();
+        assert_eq!(
+            (field(&rt, option_input(0)), field(&rt, option_input(1))),
+            (Some(String::new()), Some("20".into()))
+        );
+
+        type_text(&mut rt, option_input(0), "/tmp/a");
+        type_text(&mut rt, option_input(1), "x");
+        press(&mut rt, OPTIONS_SAVE);
+        let refused = Some(HostError::OperationRefused(Message::SettingsErrorInvalidInput));
+        assert_eq!((error(&rt), options(&desk)), (refused, json!({})));
+        assert_eq!(field(&rt, option_input(1)).as_deref(), Some("20x"), "it can be corrected");
+
+        // Another entry of the page has fields of its own.
+        import_file(&mut rt, &desk.root.join("other-tool/mcp.json"), br#"{ "notes": { "command": "./notes" } }"#);
+        press(&mut rt, "customization/consent-allow");
+        let own = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let [other] = &imported(&desk)[..] else { panic!("one package") };
+        let other = ItemRef { id: other.id.clone(), scope: other.scope.clone() };
+        let window = rt.state.window();
+        host(&rt).customization_action(window, CustomizationAction::Select(other)).unwrap();
+        settle(&mut rt);
+        assert_eq!(field(&rt, option_input(0)), None, "it has nothing to set");
+        host(&rt).customization_action(window, CustomizationAction::Select(own)).unwrap();
+        settle(&mut rt);
+        assert_eq!(
+            (field(&rt, option_input(0)), field(&rt, option_input(1))),
+            (Some(String::new()), Some("20".into()))
+        );
+
+        type_text(&mut rt, option_input(0), "/tmp/b");
+        type_text(&mut rt, option_input(1), "0");
+        press(&mut rt, option_switch(2));
+        press(&mut rt, OPTIONS_SAVE);
+        assert_eq!(
+            (error(&rt), options(&desk)),
+            (None, json!({ "a_folder": "/tmp/b", "b_rows": 200, "c_quiet": true }))
+        );
+        assert_eq!(field(&rt, option_input(1)).as_deref(), Some("200"));
+        // Left as it is, a field is not saved again; changed, only it is.
+        type_text(&mut rt, option_input(1), "1");
+        press(&mut rt, OPTIONS_SAVE);
+        assert_eq!(
+            (error(&rt), options(&desk)),
+            (None, json!({ "a_folder": "/tmp/b", "b_rows": 2001, "c_quiet": true }))
+        );
     }
 }

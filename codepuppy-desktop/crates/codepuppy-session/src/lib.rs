@@ -5,7 +5,9 @@
 //! pre-minted message id and is never resent automatically (S2).
 #![forbid(unsafe_code)]
 
+pub mod chats;
 pub mod dock;
+pub mod elicitation;
 pub mod engine_control;
 pub mod media_prefetch;
 pub mod prompt;
@@ -17,15 +19,20 @@ pub mod tool_display;
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
-    EngineGeneration, IdError, InboxItemId, MessageId, SessionId, WindowId, WorkspaceId,
+    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, SessionId, WindowId,
+    WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
-    AmbiguousSendCause, DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot,
+    AmbiguousSendCause, DefiniteSendError, ElicitationPrompt, ElicitationResolution, PromptAdmission,
+    PromptPartSnapshotV1, PromptSubmissionSnapshot,
 };
 
+pub use chats::{ChatEntry, KnownChat, ListedChat};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
+pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use media_prefetch::{
     AttachmentClass, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey, TranscriptBinding,
@@ -61,6 +68,7 @@ pub struct AttachmentRef {
 pub struct Draft {
     pub text: String,
     pub attachments: Vec<AttachmentRef>,
+    /// The agent the user picked. A tier with an agent of its own goes before it.
     pub agent: Option<String>,
     pub model: Option<EngineModelRef>,
     pub variant: Option<ReasoningVariantId>,
@@ -112,6 +120,14 @@ impl SubmissionRecord {
     }
 }
 
+/// The agent a session works with since one of its user messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastAgent {
+    pub message_id: MessageId,
+    /// `None` is the engine's own agent: no message of the session named one yet.
+    pub agent: Option<String>,
+}
+
 /// Immutable view published to windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -122,12 +138,21 @@ pub struct Snapshot {
     pub latest: BTreeMap<DraftKey, MessageId>,
     /// Admitted messages per session, each recorded once, in admission order.
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,
+    /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
+    pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
+    /// The agent each session goes on with, by the last user message this host sent there or found in its
+    /// history. A session is absent while nothing is known of it.
+    pub last_agents: BTreeMap<SessionId, LastAgent>,
     /// The projected timeline of each session the engine reported.
     pub timelines: BTreeMap<SessionId, SessionTimeline>,
     /// Where each window scrolled in each session; absent means following the tail.
     pub viewports: BTreeMap<ViewportKey, ScrollAnchor>,
     /// Audio and video transcripts, by content address (#233).
     pub media: MediaPrefetchCoordinator,
+    /// The chats this host sent to or opened, whichever window did, and those the engine keeps.
+    pub chats: BTreeMap<SessionId, KnownChat>,
+    /// The questions that wait for the user, oldest first, and those that waited too long.
+    pub elicitations: BTreeMap<ElicitationRequestId, Elicitation>,
 }
 
 impl Snapshot {
@@ -147,6 +172,24 @@ impl Snapshot {
     /// The session that admitted `message_id`.
     pub fn admitted_in(&self, message_id: &MessageId) -> Option<&SessionId> {
         self.admitted.iter().find(|(_, messages)| messages.contains(message_id)).map(|(session, _)| session)
+    }
+
+    /// The permission tier the next prompt of `key` goes out in: the one chosen for it, else the one of
+    /// the chat's last user message. A new chat is [`PermissionTier::Auto`]. `None` for a session whose
+    /// last message this host does not know: it goes on as the engine has it until a tier is chosen.
+    pub fn tier(&self, key: &DraftKey) -> Option<PermissionTier> {
+        if let Some(chosen) = self.chosen_tiers.get(key) {
+            return Some(*chosen);
+        }
+        if let Some(agent) = self.latest_submission(key).and_then(|record| record.submission.agent.as_deref()) {
+            return Some(PermissionTier::from_agent_name(Some(agent)));
+        }
+        match &key.session {
+            None => Some(PermissionTier::Auto),
+            Some(session) => {
+                self.last_agents.get(session).map(|last| PermissionTier::from_agent_name(last.agent.as_deref()))
+            }
+        }
     }
 
     pub fn timeline(&self, session: &SessionId) -> Option<&SessionTimeline> {
@@ -177,6 +220,11 @@ pub enum Command {
     SetDraftAgent {
         key: DraftKey,
         agent: Option<String>,
+    },
+    /// The next prompts of this chat go out in `tier`. What was sent before keeps its own.
+    SelectTier {
+        key: DraftKey,
+        tier: PermissionTier,
     },
     DiscardDraft {
         key: DraftKey,
@@ -245,6 +293,37 @@ pub enum Command {
     /// Stops the running turn; a second request while stopping sends nothing.
     RequestStop {
         session: SessionId,
+    },
+    /// These are all the chats the engine keeps in `directory`.
+    ChatsListed {
+        directory: CanonicalDirectory,
+        chats: Vec<ListedChat>,
+    },
+    /// A window opened the chat `session` in `directory`.
+    ChatOpened {
+        session: SessionId,
+        directory: CanonicalDirectory,
+    },
+    /// The engine of `generation` asks the user something.
+    ElicitationAsked {
+        generation: EngineGeneration,
+        prompt: ElicitationPrompt,
+    },
+    /// The asker no longer waits: it was answered here or elsewhere, taken back, or waited too long.
+    ElicitationSettled {
+        id: ElicitationRequestId,
+        resolution: ElicitationResolution,
+    },
+    /// The user filled in the field at this index of the question `id`.
+    EditElicitation {
+        id: ElicitationRequestId,
+        field: usize,
+        edit: ElicitationEdit,
+    },
+    /// What became of a reply of [`SessionService::settle_elicitation`].
+    ElicitationReplied {
+        reply: ElicitationReply,
+        result: Result<(), ControlFailure>,
     },
 }
 

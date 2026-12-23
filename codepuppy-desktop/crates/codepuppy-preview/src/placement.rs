@@ -2,8 +2,8 @@
 //!
 //! Each window has one slot. At most one native web view (HTML preview or MCP application) is
 //! placed in it; placing another replaces it. The view is shown only while nothing covers it: an
-//! open popover, modal, menu or command palette occludes it, a different top-level mode hides it,
-//! and a minimised window minimises it. Native views draw above the window's own UI, so hiding is
+//! open popover, modal, menu or command palette occludes it, a different top-level mode or page hides
+//! it, and a minimised window minimises it. Native views draw above the window's own UI, so hiding is
 //! the only way an overlay stays visible. When the region becomes visible again the focus target
 //! saved at the moment it was covered is handed back.
 
@@ -82,13 +82,22 @@ struct WindowSlot {
     slot: Option<ActiveNativePlacement>,
     mode: SurfaceMode,
     overlays: Vec<OverlayKind>,
+    /// The window draws the region the view is placed over.
+    is_drawn: bool,
     minimized: bool,
     saved_focus: Option<A11yNodeKey>,
 }
 
 impl Default for WindowSlot {
     fn default() -> Self {
-        Self { slot: None, mode: SurfaceMode::Chat, overlays: Vec::new(), minimized: false, saved_focus: None }
+        Self {
+            slot: None,
+            mode: SurfaceMode::Chat,
+            overlays: Vec::new(),
+            is_drawn: true,
+            minimized: false,
+            saved_focus: None,
+        }
     }
 }
 
@@ -96,7 +105,7 @@ impl WindowSlot {
     fn occlusion(&self) -> OcclusionState {
         if self.minimized {
             OcclusionState::Minimized
-        } else if self.slot.as_ref().is_some_and(|slot| slot.mode != self.mode) {
+        } else if !self.is_drawn || self.slot.as_ref().is_some_and(|slot| slot.mode != self.mode) {
             OcclusionState::Hidden
         } else if !self.overlays.is_empty() {
             OcclusionState::Occluded
@@ -189,6 +198,16 @@ impl NativePlacementCoordinator {
     /// The window switched to `mode`; `focus` is where focus was before the switch.
     pub fn set_mode(&mut self, window: WindowId, mode: SurfaceMode, focus: Option<A11yNodeKey>) -> OcclusionChange {
         self.windows.entry(window).or_default().transition(focus, |entry| entry.mode = mode)
+    }
+
+    /// Whether `window` draws the region of its native view; one that never said otherwise does.
+    pub fn is_drawn(&self, window: WindowId) -> bool {
+        self.windows.get(&window).is_none_or(|entry| entry.is_drawn)
+    }
+
+    /// The window began or ceased to draw the region of its native view.
+    pub fn set_drawn(&mut self, window: WindowId, is_drawn: bool) -> OcclusionChange {
+        self.windows.entry(window).or_default().transition(None, |entry| entry.is_drawn = is_drawn)
     }
 
     pub fn set_minimized(&mut self, window: WindowId, minimized: bool) -> NativeView {

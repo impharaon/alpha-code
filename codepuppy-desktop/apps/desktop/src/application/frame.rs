@@ -127,12 +127,15 @@ impl DesktopHost {
             .get(&window)
             .and_then(|state| core.approvals.view.shown_in(state))
             .map(PendingApproval::presented);
+        let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
+        let chats = core.windows.get(&window).and_then(|state| core.past_chats(state));
         let Some(state) = core.windows.get_mut(&window) else {
-            let theme = DesktopTheme::for_env(ThemeChoice::System, env, ui.appearance.font_size);
+            let theme =
+                DesktopTheme::for_env(ThemeChoice::System, env, ui.appearance.font_size).with_fonts(&ui.appearance);
             return Frame::Closed { locale: core.locale, theme };
         };
         let summary = state.summary;
-        let theme = DesktopTheme::for_env(summary.theme, env, ui.appearance.font_size);
+        let theme = DesktopTheme::for_env(summary.theme, env, ui.appearance.font_size).with_fonts(&ui.appearance);
         let page = page.unwrap_or(Node::Column { key: "app/empty", children: Vec::new() });
         let account_epoch = account_epoch.unwrap_or(published_epoch);
         state.presented = Some(Presented {
@@ -146,9 +149,46 @@ impl DesktopHost {
             page: page.clone(),
             status: status.clone(),
             approval,
+            elicitation,
+            chats,
             workspace: workspace.flatten().map(Arc::new),
         });
         state.rendered_generation = generation;
         Frame::Open(Box::new(OpenFrame { summary, theme, page, status, account_epoch }))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use feature_settings::FontSlot;
+
+    use super::*;
+
+    #[test]
+    fn a_window_is_drawn_in_the_fonts_of_the_settings_and_remembers_that_it_was() {
+        let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
+        let root = std::env::temp_dir().join(format!("cp-frame-fonts-{started}"));
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        let env = Env::new(false, 1.0);
+        for (slot, family) in [(FontSlot::Sans, "Georgia"), (FontSlot::Mono, "Menlo"), (FontSlot::Terminal, "Monaco")] {
+            host.settings_action(window, SettingsAction::SetFont(slot, family.to_owned())).unwrap();
+            host.flush_background();
+        }
+        let chosen = host.settings_snapshot().ui.unwrap().value.appearance;
+        let plain = DesktopTheme::for_env(ThemeChoice::System, env, chosen.font_size);
+        assert_ne!(plain.with_fonts(&chosen), plain);
+
+        let Frame::Open(frame) = host.present(window, env) else { panic!("the window is open") };
+        assert_eq!(frame.theme, plain.with_fonts(&chosen));
+        let shown = host.core.borrow().windows.get(&window).unwrap().presented.as_ref().unwrap().theme;
+        assert_eq!(shown, frame.theme);
+        host.close_window(window);
+        let Frame::Closed { theme, .. } = host.present(window, env) else { panic!("the window was closed") };
+        assert_eq!(theme, plain.with_fonts(&chosen));
     }
 }

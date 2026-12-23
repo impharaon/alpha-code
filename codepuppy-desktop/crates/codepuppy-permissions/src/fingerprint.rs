@@ -15,7 +15,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::Sha256Digest;
 
-use crate::directory_fence::DirectoryTargetIdentity;
+use crate::directory_fence::{DirectoryTargetIdentity, DirectoryTargets};
 use crate::egress_cua::{ComputerUseClass, EgressDestination};
 
 /// Version folded into every fingerprint; changing the fact set or its encoding bumps it.
@@ -67,8 +67,8 @@ pub struct ApprovalFacts {
     /// Digest of the de-secreted service definition (an MCP binary, command and cwd, or URL).
     pub binding_evidence_digest: Option<Sha256Digest>,
     pub workspace_directory: Option<CanonicalDirectory>,
-    /// The directory a write targets, with the identity it had when the card was shown.
-    pub target_identity: Option<DirectoryTargetIdentity>,
+    /// The directories a write targets, each with the identity it had when the card was shown.
+    pub target_identity: Option<DirectoryTargets>,
 }
 
 // ── canonical JSON ─────────────────────────────────────────────────────────────────────────
@@ -214,6 +214,14 @@ fn target_value(target: &DirectoryTargetIdentity) -> Canonical {
     ])
 }
 
+/// One target is written as itself and several as their list, so no two sets of targets read the same.
+fn targets_value(targets: &DirectoryTargets) -> Canonical {
+    match targets.as_slice() {
+        [target] => target_value(target),
+        targets => Canonical::Array(targets.iter().map(target_value).collect()),
+    }
+}
+
 /// The canonical JSON text the fingerprint is taken over.
 pub fn canonical_approval_json(facts: &ApprovalFacts) -> String {
     let value = Canonical::Object(vec![
@@ -225,7 +233,7 @@ pub fn canonical_approval_json(facts: &ApprovalFacts) -> String {
         ("normalizedResources", Canonical::Array(facts.normalized_resources.iter().map(|item| text(item)).collect())),
         ("bindingEvidenceDigest", optional(facts.binding_evidence_digest, |digest| text(&digest.to_prefixed()))),
         ("workspaceDirectory", optional(facts.workspace_directory.as_ref(), |dir| text(dir.as_str()))),
-        ("targetIdentity", optional(facts.target_identity.as_ref(), target_value)),
+        ("targetIdentity", optional(facts.target_identity.as_ref(), targets_value)),
     ]);
     let mut out = String::new();
     write_canonical(&value, &mut out);
@@ -280,11 +288,12 @@ fn resource_inside(resource: &str, workspace: Option<&CanonicalDirectory>) -> bo
 fn all_inside(facts: &ApprovalFacts) -> bool {
     let workspace = facts.workspace_directory.as_ref();
     let resources = facts.normalized_resources.iter().all(|resource| resource_inside(resource, workspace));
-    let target = facts
+    let targets = facts
         .target_identity
-        .as_ref()
-        .is_none_or(|target| workspace.is_some_and(|dir| path_within(target.canonical_dir.as_str(), dir.as_str())));
-    resources && target
+        .iter()
+        .flatten()
+        .all(|target| workspace.is_some_and(|dir| path_within(target.canonical_dir.as_str(), dir.as_str())));
+    resources && targets
 }
 
 // ── probes (raise-only) ────────────────────────────────────────────────────────────────────
@@ -437,7 +446,7 @@ pub fn classify_risk(facts: &ApprovalFacts) -> RiskClassification {
         ApprovalAction::HostCode { verified: false } => High,
     };
     let reading = matches!(facts.action, ApprovalAction::Read);
-    let target_sensitive = facts.target_identity.as_ref().is_some_and(|target| {
+    let target_sensitive = facts.target_identity.iter().flatten().any(|target| {
         sensitive_path(&target.requested_path, reading) || sensitive_path(target.canonical_dir.as_str(), reading)
     });
     let probed =

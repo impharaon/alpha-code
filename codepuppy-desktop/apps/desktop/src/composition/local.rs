@@ -25,16 +25,15 @@ use codepuppy_contracts::primitives::{
 };
 use codepuppy_contracts::settings::MemorySettings;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
-use codepuppy_engine::PermissionRules;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::directory_fence::{
-    DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, FenceGrantFailure,
+    DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, DirectoryTargets,
+    FenceGrantFailure,
 };
 use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::{
-    AccountPartition, CapabilityRule, CapabilityRulesDocument, ExecutionContext, GovernanceMaterialized, LayerView,
-    PolicyInputs, PolicyPartition, PolicySelector, PolicyVerdict, RuleEffect, TierMode, WorkspacePartition, evaluate,
+    AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, WorkspacePartition,
 };
 use codepuppy_platform::fence::real_path;
 use codepuppy_platform::{
@@ -50,11 +49,9 @@ use codepuppy_workspace::{
     WorkspaceFsPorts, WorkspaceService, memory_context_limit, resolve_location,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::engine::{DirectoryOpened, LazyEngine};
 use super::{PlatformWriteHardening, SettingsPortsBox};
-use crate::application::approval_desk::EngineRequest;
 
 /// The directory of every open workspace, as the host attached it. The preview adapter reads it on
 /// whatever thread the preview domain asks from.
@@ -323,144 +320,6 @@ pub fn is_remembered(stores: &PolicyJsonStores, partition: &PolicyPartition, fac
     CapabilityRulesDocument::decode(&bytes).is_ok_and(|document| document.remembers(partition, facts))
 }
 
-/// Whether the permissions domain lets the call `facts` state run without a card once the user has
-/// permissions approved automatically, under what is saved now for its `project` and for the `user` and
-/// under the rules of the user's own configuration, which are written for what the engine `asked`.
-/// A refusal, an ask rule and a document this build cannot read leave the call to the user.
-pub fn passes_unasked(
-    stores: &PolicyJsonStores,
-    project: Option<&PolicyPartition>,
-    user: Option<&PolicyPartition>,
-    facts: &ApprovalFacts,
-    asked: &EngineRequest,
-) -> bool {
-    let document = match stores.read(PolicyDocument::CapabilityRules) {
-        Ok(RawReadOutcome::Missing) => Some(CapabilityRulesDocument::default()),
-        Ok(RawReadOutcome::Bytes(bytes)) => CapabilityRulesDocument::decode(&bytes).ok(),
-        Err(_) => None,
-    };
-    let mut own = own_rules(stores);
-    let governance = governance(stores, own.as_mut());
-    let resources: Vec<_> = asked.resources.iter().map(String::as_str).collect();
-    let held_back = own.as_ref().map(|own| {
-        let effect = own.hold_back(&asked.action, &resources).or(asked.by_rule.then_some(RuleEffect::Ask));
-        let selector = PolicySelector::Tool(facts.canonical_tool_id.clone());
-        effect.map(|effect| CapabilityRule { selector, effect, binding_evidence_digest: None })
-    });
-    // They hold in every project, so what is saved for one does not lift them.
-    let rules_of = |partition: Option<&PolicyPartition>| {
-        let saved = partition.zip(document.as_ref()).map(|(partition, document)| document.rules_for(partition));
-        saved.into_iter().flatten().chain(held_back.clone().flatten()).collect::<Vec<_>>()
-    };
-    let (project, user) = (rules_of(project), rules_of(user));
-    let known = document.is_some() && held_back.is_some();
-    let layer = |rules| if known { LayerView::Rules(rules) } else { LayerView::Quarantined };
-    let inputs = PolicyInputs {
-        governance: &governance,
-        session: &[],
-        project: layer(&project),
-        user: layer(&user),
-        tier: TierMode::AutoApprove,
-        context: ExecutionContext::Interactive,
-    };
-    matches!(evaluate(facts, &inputs).verdict, PolicyVerdict::Allow(_))
-}
-
-/// The permission rules the user wrote in their `config.jsonc`; `None` when it is there and cannot be
-/// read, so nobody knows what they want to be asked about.
-fn own_rules(stores: &PolicyJsonStores) -> Option<PermissionRules> {
-    // The documents of one data root lie where its layout has them.
-    let governance = stores.path(PolicyDocument::GovernanceMaterialized);
-    let depth = Path::new(relative_path(LayoutKey::GovernanceMaterialized)).components().count();
-    let config = governance.ancestors().nth(depth)?.join(relative_path(LayoutKey::Config));
-    match read_raw(&config) {
-        Ok(RawReadOutcome::Missing) => Some(PermissionRules::default()),
-        Ok(RawReadOutcome::Bytes(bytes)) => PermissionRules::of_config(&bytes).ok(),
-        Err(_) => None,
-    }
-}
-
-/// The managed layer of this data root. The document that exists today only hides, disables and
-/// rewrites built-in agents, skills and commands, which the engine itself carries out
-/// (`projectBuiltinPolicy` in `packages/ui-mac/src/main/codepuppy-builtin-policy.ts`): it sets no
-/// ceiling for approvals, and the permission rules it gives an agent join those of the user in `rules`.
-/// One that says anything else, or says it in another form, is not understood, so it refuses.
-fn governance(stores: &PolicyJsonStores, rules: Option<&mut PermissionRules>) -> GovernanceMaterialized {
-    let bytes = match stores.read(PolicyDocument::GovernanceMaterialized) {
-        Ok(RawReadOutcome::Missing) => return GovernanceMaterialized::Unmanaged,
-        Ok(RawReadOutcome::Bytes(bytes)) => bytes,
-        Err(_) => return GovernanceMaterialized::Unreadable,
-    };
-    let mut unused = PermissionRules::default();
-    let rules = rules.unwrap_or(&mut unused);
-    let understood = serde_json::from_slice::<Value>(&bytes).is_ok_and(|document| is_builtin_policy(&document))
-        && rules.add_governed_agents(&bytes).is_ok();
-    if understood { GovernanceMaterialized::Unmanaged } else { GovernanceMaterialized::Unreadable }
-}
-
-/// A member a document may have, and whether a value is of its form.
-type Member = (&'static str, fn(&Value) -> bool);
-
-/// Whether `value` is an object with no other members than `known`, each of its form.
-fn has_only(value: &Value, known: &[Member]) -> bool {
-    value.as_object().is_some_and(|record| {
-        record.iter().all(|(key, value)| known.iter().any(|(name, valid)| name == key && valid(value)))
-    })
-}
-
-/// Whether `value` is an object whose every member has this form.
-fn each(value: &Value, valid: fn(&Value) -> bool) -> bool {
-    value.as_object().is_some_and(|record| record.values().all(valid))
-}
-
-/// Whether `value` is the document [`governance`] knows, member for member as `materializeEdits` writes it.
-fn is_builtin_policy(value: &Value) -> bool {
-    const REQUIRED: [&str; 2] = ["keys", "document"];
-    fn path(value: &Value) -> bool {
-        value.as_array().is_some_and(|path| path.iter().all(Value::is_string))
-    }
-    fn on(value: &Value) -> bool {
-        value == &Value::Bool(true)
-    }
-    fn positive(value: &Value) -> bool {
-        value.as_u64().is_some_and(|number| number > 0)
-    }
-    fn verdict(value: &Value) -> bool {
-        value == "allow" || value == "deny"
-    }
-    fn agent(value: &Value) -> bool {
-        let fields: [Member; 10] = [
-            ("hidden", on),
-            ("disable", on),
-            ("prompt", Value::is_string),
-            ("model", Value::is_string),
-            ("description", Value::is_string),
-            ("variant", Value::is_string),
-            ("color", Value::is_string),
-            ("temperature", Value::is_number),
-            ("steps", positive),
-            ("permission", Value::is_object),
-        ];
-        has_only(value, &fields)
-    }
-    fn command(value: &Value) -> bool {
-        value.get("template").is_some()
-            && has_only(value, &[("template", Value::is_string), ("description", Value::is_string)])
-    }
-    fn permission(value: &Value) -> bool {
-        has_only(value, &[("skill", |skills| each(skills, verdict))])
-    }
-    fn document(value: &Value) -> bool {
-        let agents: fn(&Value) -> bool = |agents| each(agents, agent);
-        has_only(value, &[("agent", agents), ("command", |all| each(all, command)), ("permission", permission)])
-    }
-    REQUIRED.iter().all(|name| value.get(name).is_some())
-        && has_only(
-            value,
-            &[("keys", |keys| keys.as_array().is_some_and(|keys| keys.iter().all(path))), ("document", document)],
-        )
-}
-
 /// [`persist_rules_in`] one partition.
 pub fn persist_rules(
     stores: &PolicyJsonStores,
@@ -518,12 +377,12 @@ struct WritableLocations {
 
 const WRITE_LOCATIONS_VERSION: u32 = 1;
 
-/// Adds `directory` to the fence's writable locations (`state/fence/write-locations.json`), which
-/// only the desktop writes and the engine's fence planner reads at its next revision. A truth this
-/// build cannot read is never overwritten.
-fn add_write_location(
+/// Adds `directories` to the fence's writable locations (`state/fence/write-locations.json`) in one
+/// write, which only the desktop writes and the engine's fence planner reads at its next revision. A
+/// truth this build cannot read is never overwritten.
+fn add_write_locations(
     stores: &PolicyJsonStores,
-    directory: &CanonicalDirectory,
+    directories: &[CanonicalDirectory],
 ) -> Result<(), MutationFailure<FenceGrantFailure>> {
     let refused = || MutationFailure::definite(FenceGrantFailure::Refused);
     let mut truth = match stores.read(PolicyDocument::WriteLocations).map_err(|_| refused())? {
@@ -533,16 +392,19 @@ fn add_write_location(
             _ => return Err(refused()),
         },
     };
-    let path = directory.as_str().to_owned();
-    let known = truth.entries.iter().any(|entry| entry.source_path == path && entry.kind == LocationKind::Directory);
-    if known {
+    let known = truth.entries.len();
+    for path in directories.iter().map(CanonicalDirectory::as_str) {
+        if !truth.entries.iter().any(|entry| entry.source_path == path && entry.kind == LocationKind::Directory) {
+            truth.entries.push(WritableLocation {
+                source_path: path.to_owned(),
+                target_path: path.to_owned(),
+                kind: LocationKind::Directory,
+            });
+        }
+    }
+    if truth.entries.len() == known {
         return Ok(());
     }
-    truth.entries.push(WritableLocation {
-        source_path: path.clone(),
-        target_path: path,
-        kind: LocationKind::Directory,
-    });
     let mut bytes = serde_json::to_vec_pretty(&truth).map_err(|_| refused())?;
     bytes.push(b'\n');
     stores.commit(PolicyDocument::WriteLocations, &bytes).map_err(|failure| match failure {
@@ -657,7 +519,7 @@ pub fn stat_directory(path: &str) -> Result<DirectoryStat, DirectoryStatFailure>
 
 /// The identity a directory-write card shows: the path the engine asked for, the real directory it
 /// resolves to and its `(device, inode)` now. `None` when it cannot be identified.
-pub fn identify_directory(requested_path: &str) -> Option<DirectoryTargetIdentity> {
+fn identity_of(requested_path: &str) -> Option<DirectoryTargetIdentity> {
     let stat = stat_directory(requested_path).ok()?;
     Some(DirectoryTargetIdentity {
         requested_path: requested_path.to_owned(),
@@ -666,6 +528,21 @@ pub fn identify_directory(requested_path: &str) -> Option<DirectoryTargetIdentit
         inode_id: stat.inode_id,
         is_protected_subpath: false,
     })
+}
+
+/// The target of a card about the one directory `requested_path`.
+pub fn identify_directory(requested_path: &str) -> Option<DirectoryTargets> {
+    identity_of(requested_path).map(DirectoryTargets::from)
+}
+
+/// The targets of a card about every one of `requested_paths`, with what `protected` says of each. `None`
+/// when any of them cannot be identified: the card then stands for no folder rather than for some.
+pub(crate) fn identify_directories(requested_paths: &[String], protected: &ProtectedRoots) -> Option<DirectoryTargets> {
+    let identified = |requested_path: &String| {
+        let target = identity_of(requested_path)?;
+        Some(DirectoryTargetIdentity { is_protected_subpath: protected.protects(&target), ..target })
+    };
+    DirectoryTargets::new(requested_paths.iter().map(identified).collect::<Option<_>>()?)
 }
 
 /// The directory-write ports of one decision: the real re-stat, the fence truth and the folder rule
@@ -680,32 +557,32 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
         stat_directory(requested_path)
     }
 
-    fn grant_fence_directory(
+    fn grant_fence_directories(
         &self,
-        directory: &CanonicalDirectory,
+        directories: &[CanonicalDirectory],
         _fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-        add_write_location(self.stores, directory)
+        add_write_locations(self.stores, directories)
     }
 
-    fn persist_folder_rule(
+    fn persist_folder_rules(
         &self,
         scope: &ApprovalScope,
-        rule: &CapabilityRule,
+        rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let partition =
             partition_of(scope, self.account.as_ref()).ok_or(MutationFailure::definite(StorageFailure::Other))?;
-        persist_rules(self.stores, &partition, vec![rule.clone()])
+        persist_rules(self.stores, &partition, rules.to_vec())
     }
 }
 
 /// How long a running engine may take to say what it made of a new fence. It starts what works on files
 /// anew under that fence first, and gives up on that within five seconds itself.
-const FENCE_REVISION: Duration = Duration::from_secs(6);
+pub(crate) const FENCE_REVISION: Duration = Duration::from_secs(6);
 
 /// [`LocalDirectoryApprovals`] for a request of an engine that runs, which came from the folder
-/// `project`: the directory is opened in the fence of that engine too, and the folder rule is kept where
-/// its extension looks for it.
+/// `project`: the directories are opened in the fence of that engine too, and their rules are kept where
+/// its extension looks for them.
 pub struct ProjectDirectoryApprovals<'a> {
     pub local: LocalDirectoryApprovals<'a>,
     pub project: Option<CanonicalDirectory>,
@@ -718,35 +595,38 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         self.local.restat(requested_path)
     }
 
-    fn grant_fence_directory(
+    fn grant_fence_directories(
         &self,
-        directory: &CanonicalDirectory,
+        directories: &[CanonicalDirectory],
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
         let running = self.engine.as_ref();
-        let opened = running.map(|engine| engine.open_directory(fence.engine_generation, directory, FENCE_REVISION));
+        let opened =
+            running.map(|engine| engine.open_directories(fence.engine_generation, directories, FENCE_REVISION));
         match opened.unwrap_or(DirectoryOpened::NoFence) {
             // Put on record for the engines to come only once the one that asked has it: an answer that
             // failed there is given again, and until then nothing was granted.
-            DirectoryOpened::Opened | DirectoryOpened::NoFence => self.local.grant_fence_directory(directory, fence),
+            DirectoryOpened::Opened | DirectoryOpened::NoFence => {
+                self.local.grant_fence_directories(directories, fence)
+            }
             DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
             DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
-                correlation_id: directory.as_str().to_owned(),
+                correlation_id: directories.first().map(|first| first.as_str().to_owned()).unwrap_or_default(),
                 cause: AmbiguousCause::Timeout,
             }),
         }
     }
 
-    fn persist_folder_rule(
+    fn persist_folder_rules(
         &self,
         scope: &ApprovalScope,
-        rule: &CapabilityRule,
+        rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let partitions = partitions_of(scope, self.local.account.as_ref(), self.project.as_ref());
         if partitions.is_empty() {
             return Err(MutationFailure::definite(StorageFailure::Other));
         }
-        persist_rules_in(self.local.stores, &partitions, vec![rule.clone()])
+        persist_rules_in(self.local.stores, &partitions, rules.to_vec())
     }
 }
 

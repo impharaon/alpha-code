@@ -700,6 +700,30 @@ fn a_page_behind_another_tab_or_a_closed_list_takes_no_press_and_no_focus() {
     }
 }
 
+#[test]
+fn the_region_of_a_native_view_says_where_the_layout_has_it_once_and_again_when_that_moved() {
+    const REGION: &str = "preview/native";
+    let node = Node::NativeRegion { key: REGION };
+    assert_eq!((node.validate(), node.role().aria(), node.key()), (Ok(()), "group", REGION));
+    let above = Node::Column { key: "preview/above", children: Vec::new() };
+    let mut rt = runtime(Page::new(Node::Column { key: "preview/root", children: vec![above, node] }));
+    let place = |rt: &Runtime<Page>| {
+        let [x, y, width, height] = element(rt, REGION).rect.map(f32::round);
+        UiIntent::Placed { region: REGION, x: x as i32, y: y as i32, width: width as u32, height: height as u32 }
+    };
+    rt.frame(0.0);
+    let first = place(&rt);
+    assert_eq!(rt.state.intents, [first]);
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(rt.state.intents, [first], "the same place is no news");
+    rt.set_viewport((640.0, 900.0), 2.0);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_ne!(place(&rt), first);
+    assert_eq!(rt.state.intents, [first, place(&rt)]);
+}
+
 const RASTER: &str = "preview/page";
 const RASTER_ALT: &str = "第 1 页：季度报告";
 

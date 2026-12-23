@@ -2,11 +2,15 @@
 //! web view library directly; they open one of four closed profiles here.
 //!
 //! [`ManagedWebSurfaceCarrier`] turns each profile into a fixed [`SurfacePolicy`] (partition,
-//! network reach, CSP, navigation scope), enforces it on every open and navigation, ends wallet
-//! sessions when the account epoch changes, and is the single coordinator of native
+//! network reach, CSP, navigation scope), enforces it on every open and navigation, closes every
+//! surface when the account epoch changes, and is the single coordinator of native
 //! placement: occluded surfaces are detached at once and restored with their focus when the
 //! region is visible again. The operating system web view sits behind
 //! [`NativeWebViewBackend`], which performs mechanics and decides nothing.
+//!
+//! A wallet is signed in with the session its website answered the desktop with
+//! ([`ManagedWebSurfaceCarrier::open_wallet`]): one cookie, for the partition of that account under
+//! that epoch and for nothing else. The desktop's own tokens never come here.
 //!
 //! A wallet session ends in two steps. [`ManagedWebSurfaceCarrier::begin_account_epoch`] ends it in
 //! memory, on the thread that draws: its views close and its partition is never opened again.
@@ -19,8 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, McpAppViewId, OcclusionState, WebSurfaceProfile, WindowId,
 };
-use codepuppy_contracts::primitives::{EpochFence, Redacted, Sha256Digest};
-use codepuppy_preview::{NativeTarget, NativeView};
+use codepuppy_contracts::primitives::{EpochFence, Redacted, Sha256Digest, UtcTimestamp};
+use codepuppy_preview::{NativeTarget, NativeView, Snapshot};
 
 use crate::crypto::{OsSecretSource, constant_time_eq, decode_hex, encode_hex, mint_token, sha256};
 use crate::proxy::{EgressHost, parse_authority, parse_host};
@@ -51,6 +55,7 @@ pub enum BackendOperation {
     Place,
     Destroy,
     WipePartition,
+    StoreCookie,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -65,6 +70,8 @@ pub enum WebSurfaceError {
     StaleAccountEpoch,
     #[error("no wallet origin is configured")]
     NoWalletOrigin,
+    #[error("the website session is no cookie")]
+    InvalidSession,
     #[error("the origin is not https, or http on an explicit loopback development host")]
     InvalidOrigin,
     #[error("the MCP App binding is invalid")]
@@ -215,6 +222,54 @@ impl WebOrigin {
         } else {
             format!("{scheme}://{host}:{}", self.port)
         }
+    }
+}
+
+/// Name of the cookie the website keeps its session in.
+const SESSION_COOKIE: &str = "alpha_session";
+
+/// The session the website answered with for `account`, for that account's wallet only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebsiteSession {
+    pub account: AccountId,
+    /// The value of the session cookie.
+    pub ticket: Redacted<String>,
+    pub expires_at: UtcTimestamp,
+}
+
+/// The session cookie of one wallet partition. It goes to `origin` and to no other host, no script of a
+/// page can read it, and another site cannot make the wallet send it along with a form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCookie {
+    origin: WebOrigin,
+    value: Redacted<String>,
+    expires_at: UtcTimestamp,
+}
+
+impl SessionCookie {
+    /// A value that could say more than itself in a header is refused.
+    fn new(origin: WebOrigin, value: Redacted<String>, expires_at: UtcTimestamp) -> Result<Self, WebSurfaceError> {
+        let plain = |byte: u8| byte.is_ascii_graphic() && !matches!(byte, b'"' | b',' | b';' | b'\\');
+        let text = value.expose_secret();
+        if text.is_empty() || !text.bytes().all(plain) {
+            return Err(WebSurfaceError::InvalidSession);
+        }
+        Ok(Self { origin, value, expires_at })
+    }
+
+    pub fn origin(&self) -> &WebOrigin {
+        &self.origin
+    }
+
+    pub fn expires_at(&self) -> UtcTimestamp {
+        self.expires_at
+    }
+
+    /// The cookie as its origin would set it. Without a `Domain` it is that host's alone.
+    pub fn header(&self) -> Redacted<String> {
+        let secure = if self.origin.is_secure() { "; Secure" } else { "" };
+        let value = self.value.expose_secret();
+        Redacted::new(format!("{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax{secure}"))
     }
 }
 
@@ -540,6 +595,11 @@ pub trait NativeWebViewBackend: Send + Sync {
     fn place(&self, handle: WebSurfaceHandle, placement: SurfacePlacement) -> Result<(), BackendFailure>;
     fn destroy(&self, handle: WebSurfaceHandle) -> Result<(), BackendFailure>;
     fn wipe_partition(&self, partition: &PartitionSpec) -> Result<(), BackendFailure>;
+    /// Keeps `cookie` in the persistent partition of the open surface `handle`, instead of the one that is
+    /// there. A backend that has no place for it refuses it.
+    fn store_cookie(&self, _handle: WebSurfaceHandle, _cookie: &SessionCookie) -> Result<(), BackendFailure> {
+        Err(BackendFailure)
+    }
     /// The persistent partitions that exist now, those of earlier runs included. A backend that keeps
     /// none has none.
     fn stored_partitions(&self) -> Result<Vec<PartitionSpec>, BackendFailure> {
@@ -547,14 +607,16 @@ pub trait NativeWebViewBackend: Send + Sync {
     }
 }
 
-/// Outcome of an account epoch change: every wallet surface of an earlier epoch is closed and
-/// its partition wiped, whichever run left it. A wiped partition is named by its epoch. Failed wipes
+/// Outcome of an account epoch change: every surface of an earlier epoch is closed and every wallet
+/// partition of one wiped, whichever run left it. A wiped partition is named by its epoch. Failed wipes
 /// stay pending and are retried on the next change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EpochWipeReport {
     pub closed: Vec<WebSurfaceHandle>,
     pub wiped: Vec<PartitionSpec>,
     pub failures: Vec<BackendOperation>,
+    /// The address of the wallet that is open and signed in for the account of the epoch.
+    pub wallet: Option<String>,
 }
 
 /// Who an account epoch belongs to. Epoch numbers start over with every run, so a number alone says
@@ -568,16 +630,28 @@ pub enum WalletOwner {
     /// The stored sign-in of this very account was restored under the epoch. Its wallet goes on with
     /// the session it left under the same epoch.
     Restored(AccountId),
+    /// Still the account the epoch belongs to already, for which its website answered with a session.
+    /// This begins no epoch; [`ManagedWebSurfaceCarrier::open_wallet`] takes the session.
+    Vouched(WebsiteSession),
 }
 
 impl WalletOwner {
+    /// The account, if there is one.
+    pub fn account(&self) -> Option<&AccountId> {
+        match self {
+            Self::Nobody => None,
+            Self::SignedIn(account) | Self::Restored(account) => Some(account),
+            Self::Vouched(session) => Some(&session.account),
+        }
+    }
+
     /// What the partitions of this owner under `epoch` begin with. Without an account nobody can take
     /// them up later. The name says which account it is only to who knows the account already.
     fn partition_prefix(&self, epoch: AccountEpoch) -> String {
         let partition = wallet_partition(epoch).name;
-        match self {
-            Self::Nobody => format!("{partition}-"),
-            Self::SignedIn(account) | Self::Restored(account) => {
+        match self.account() {
+            None => format!("{partition}-"),
+            Some(account) => {
                 let digest = sha256(format!("codepuppy wallet owner\n{}", account.as_str()).as_bytes()).to_hex();
                 format!("{partition}-{}-", digest.get(..SESSION_DIGITS).unwrap_or(&digest))
             }
@@ -675,7 +749,55 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
 
     /// Opens a surface of `spec` for a request issued under `epoch`.
     pub fn open_surface(&self, spec: &SurfaceSpec, epoch: AccountEpoch) -> Result<WebSurfaceHandle, WebSurfaceError> {
+        self.open_in(&mut self.lock(), spec, epoch, self.wallet_origin.as_ref())
+    }
+
+    /// Opens the wallet at `url` with the `session` its website answered with for the account of `epoch`,
+    /// and with nothing else of the desktop. The surface is pinned to the origin of `url`; a wallet that
+    /// is open for the same account goes on in its partition with the new session. A session that comes
+    /// after its epoch ended is dropped, and one that cannot be kept or shown leaves no surface open.
+    /// Waits for the disk, so never from a frame.
+    pub fn open_wallet(
+        &self,
+        epoch: AccountEpoch,
+        url: &str,
+        session: WebsiteSession,
+    ) -> Result<WebSurfaceHandle, WebSurfaceError> {
+        let origin = WebOrigin::of_url(url).ok_or(WebSurfaceError::InvalidOrigin)?;
+        let cookie = SessionCookie::new(origin.clone(), session.ticket, session.expires_at)?;
+        // Held to the end: the epoch cannot end between the check and the cookie.
         let mut state = self.lock();
+        if epoch != state.epoch || state.owner.account() != Some(&session.account) {
+            return Err(WebSurfaceError::StaleAccountEpoch);
+        }
+        let wallet = NavigationScope::Origin(origin.clone());
+        let is_wallet = |entry: &SurfaceEntry| entry.policy.profile == WebSurfaceProfile::WalletSession;
+        let open: Vec<_> = state.surfaces.iter().filter(|(_, entry)| is_wallet(entry)).collect();
+        let reused = open.iter().find(|(_, entry)| entry.policy.navigation == wallet).map(|(handle, _)| **handle);
+        let others: Vec<_> = open.into_iter().map(|(handle, _)| *handle).filter(|open| Some(*open) != reused).collect();
+        // Another website's wallet has no part in this session.
+        others.into_iter().for_each(|other| drop(self.close_in(&mut state, other)));
+        let handle = match reused {
+            Some(handle) => handle,
+            None => self.open_in(&mut state, &SurfaceSpec::WalletSession, epoch, Some(&origin))?,
+        };
+        let failed = |operation| move |_: BackendFailure| WebSurfaceError::Backend(operation);
+        let stored = self.backend.store_cookie(handle, &cookie).map_err(failed(BackendOperation::StoreCookie));
+        let shown = stored.and_then(|()| self.backend.load(handle, url).map_err(failed(BackendOperation::Load)));
+        if let Err(refused) = shown {
+            self.close_in(&mut state, handle).ok();
+            return Err(refused);
+        }
+        Ok(handle)
+    }
+
+    fn open_in(
+        &self,
+        state: &mut CarrierState,
+        spec: &SurfaceSpec,
+        epoch: AccountEpoch,
+        wallet_origin: Option<&WebOrigin>,
+    ) -> Result<WebSurfaceHandle, WebSurfaceError> {
         if epoch != state.epoch {
             return Err(WebSurfaceError::StaleAccountEpoch);
         }
@@ -691,10 +813,10 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
             }
         }
         let handle = WebSurfaceHandle(state.next_handle.saturating_add(1));
-        let mut policy = policy_for(spec, epoch, handle, self.wallet_origin.as_ref())?;
+        let mut policy = policy_for(spec, epoch, handle, wallet_origin)?;
         let refused = |_: BackendFailure| WebSurfaceError::Backend(BackendOperation::Create);
         if policy.partition.persistent {
-            policy.partition = self.wallet_session(&state).map_err(refused)?;
+            policy.partition = self.wallet_session(state).map_err(refused)?;
         }
         self.backend.create(handle, &policy).map_err(refused)?;
         state.next_handle = handle.0;
@@ -744,30 +866,23 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         Ok(PartitionSpec { name: format!("{}{session}", state.owner.partition_prefix(state.epoch)), persistent: true })
     }
 
-    /// Begins `epoch`, which belongs to `owner`: ends the wallet session of the epoch before it. Its
-    /// views are closed and nothing opens its partition again. Uses no disk, so the thread that draws
-    /// may call it; [`Self::wipe_ended_wallets`] removes what is there.
+    /// Begins `epoch`, which belongs to `owner`: closes every surface of the epoch before it, so that no
+    /// page, application or capture of the earlier account stays, and ends its wallet session, whose
+    /// partition nothing opens again. Uses no disk, so the thread that draws may call it;
+    /// [`Self::wipe_ended_wallets`] removes what is there.
     pub fn begin_account_epoch(&self, epoch: AccountEpoch, owner: WalletOwner) -> EpochWipeReport {
         let mut state = self.lock();
         let mut report = EpochWipeReport::default();
-        if (epoch, &owner) == (state.epoch, &state.owner) {
+        // A session handed over late says nothing about whose epoch it is now.
+        if matches!(owner, WalletOwner::Vouched(_)) || (epoch, &owner) == (state.epoch, &state.owner) {
             return report;
         }
         state.epoch = epoch;
         state.owner = owner;
         let ended = state.wallet.take();
         state.ended.extend(ended);
-        let wallets: Vec<WebSurfaceHandle> = state
-            .surfaces
-            .iter()
-            .filter(|(_, entry)| entry.policy.profile == WebSurfaceProfile::WalletSession)
-            .map(|(handle, _)| *handle)
-            .collect();
-        for handle in wallets {
-            state.surfaces.remove(&handle);
-            if state.focused == Some(handle) {
-                state.focused = None;
-            }
+        state.focused = None;
+        for (handle, _) in std::mem::take(&mut state.surfaces) {
             if self.backend.destroy(handle).is_err() {
                 report.failures.push(BackendOperation::Destroy);
             }
@@ -802,6 +917,14 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
             }
         }
         report
+    }
+
+    fn close_in(&self, state: &mut CarrierState, handle: WebSurfaceHandle) -> Result<(), WebSurfaceError> {
+        state.surfaces.remove(&handle).ok_or(WebSurfaceError::AlreadyClosed)?;
+        if state.focused == Some(handle) {
+            state.focused = None;
+        }
+        self.backend.destroy(handle).map_err(|_| WebSurfaceError::Backend(BackendOperation::Destroy))
     }
 
     /// Sets where a surface sits in its window; `None` while it has no layout.
@@ -900,12 +1023,7 @@ impl<B: NativeWebViewBackend> WebSurfaceCarrier for ManagedWebSurfaceCarrier<B> 
     }
 
     fn close(&self, handle: WebSurfaceHandle) -> Result<(), WebSurfaceError> {
-        let mut state = self.lock();
-        state.surfaces.remove(&handle).ok_or(WebSurfaceError::AlreadyClosed)?;
-        if state.focused == Some(handle) {
-            state.focused = None;
-        }
-        self.backend.destroy(handle).map_err(|_| WebSurfaceError::Backend(BackendOperation::Destroy))
+        self.close_in(&mut self.lock(), handle)
     }
 }
 
@@ -936,7 +1054,7 @@ struct ShownPreview {
 /// Holds each window's native preview view to what the preview domain says about it: at most one view
 /// per window, showing the placed target under the identity it was authorised for. A view that is only
 /// covered stays loaded, detached from its window, and comes back with its focus; one whose entry was
-/// refused, replaced or closed is destroyed.
+/// refused, replaced or closed is destroyed, and so is that of a closed window.
 #[derive(Debug)]
 pub struct PreviewSurfaces<B> {
     carrier: Arc<ManagedWebSurfaceCarrier<B>>,
@@ -959,12 +1077,18 @@ impl<B: NativeWebViewBackend> PreviewSurfaces<B> {
     ) -> Result<Option<WebSurfaceHandle>, WebSurfaceError> {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         let wanted = view.placement.as_ref();
-        let stays =
-            |old: &ShownPreview| wanted.is_some_and(|wanted| wanted.target == old.target && wanted.fence == old.fence);
+        // The carrier closes every surface of an account that is left on its own.
+        let stays = |old: &ShownPreview| {
+            wanted.is_some_and(|wanted| wanted.target == old.target && wanted.fence == old.fence)
+                && self.carrier.policy(old.handle).is_some()
+        };
         if shown.get(&window).is_some_and(|old| !stays(old))
             && let Some(old) = shown.remove(&window)
         {
-            self.carrier.close(old.handle)?;
+            self.carrier.close(old.handle).or_else(|error| match error {
+                WebSurfaceError::AlreadyClosed => Ok(()),
+                error => Err(error),
+            })?;
         }
         let Some(wanted) = wanted else { return Ok(None) };
         let handle = match shown.get(&window) {
@@ -985,6 +1109,34 @@ impl<B: NativeWebViewBackend> PreviewSurfaces<B> {
         });
         self.carrier.set_bounds(handle, bounds)?;
         Ok(Some(handle))
+    }
+
+    /// Brings the view of every window to what its pane in `panes` says, as [`Self::follow`] does. The
+    /// views nobody wants any more go first, those of closed windows among them, so an application that
+    /// moved to another window is free there. A view that cannot be shown is named with its window; the
+    /// others are not held up by it.
+    pub fn follow_panes(
+        &self,
+        panes: &Snapshot,
+        binding: impl Fn(&McpAppViewId) -> Option<McpAppBinding>,
+    ) -> Vec<(WindowId, WebSurfaceError)> {
+        let nothing = NativeView { placement: None, occlusion: OcclusionState::Visible };
+        let of = |window: WindowId| panes.panes.iter().find(|pane| pane.window == window).map(|pane| &pane.native);
+        let mut failed = Vec::new();
+        let mut follow = |window, view: &NativeView| {
+            failed.extend(self.follow(window, view, &binding).err().map(|error| (window, error)));
+        };
+        let left: Vec<WindowId> = {
+            let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_left = |old: &ShownPreview, view: Option<&NativeView>| {
+                let wanted = view.and_then(|view| view.placement.as_ref());
+                wanted.is_none_or(|wanted| wanted.target != old.target || wanted.fence != old.fence)
+            };
+            shown.iter().filter(|(window, old)| is_left(old, of(**window))).map(|(window, _)| *window).collect()
+        };
+        left.into_iter().for_each(|window| follow(window, &nothing));
+        panes.panes.iter().for_each(|pane| follow(pane.window, &pane.native));
+        failed
     }
 
     fn open(
@@ -1150,21 +1302,31 @@ mod tests {
     }
 
     #[test]
-    fn an_account_epoch_switch_closes_every_earlier_wallet_at_once_and_wipes_it_afterwards() {
+    fn an_account_epoch_switch_closes_every_earlier_surface_at_once_and_wipes_the_wallet_afterwards() {
         let carrier = carrier();
         let wallet = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
         let storage = carrier.policy(wallet).unwrap().partition;
         let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(1)).unwrap();
+        let app = SurfaceSpec::McpAppSandbox(binding("view-1", "a1", TOKEN));
+        let app = carrier.open_surface(&app, AccountEpoch::new(1)).unwrap();
+        let capture = OffscreenCaptureSpec {
+            css_width: 800,
+            css_height: 600,
+            device_scale_factor_percent: 100,
+            timeout_ms: 1_000,
+        };
+        let capture = carrier.open_surface(&SurfaceSpec::OffscreenHtmlCapture(capture), AccountEpoch::new(1)).unwrap();
         let closed_earlier = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
         assert_eq!(carrier.policy(closed_earlier).unwrap().partition, storage, "one session of one account");
         carrier.close(closed_earlier).unwrap();
         carrier.backend().take();
 
         let report = carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
-        assert_eq!(report, EpochWipeReport { closed: vec![wallet], ..EpochWipeReport::default() });
-        assert_eq!(carrier.backend().take(), [Call::Destroy(wallet)], "the storage is not touched here");
+        let of_the_account = [wallet, preview, app, capture];
+        assert_eq!(report, EpochWipeReport { closed: of_the_account.to_vec(), ..EpochWipeReport::default() });
+        assert_eq!(carrier.backend().take(), of_the_account.map(Call::Destroy), "the storage is not touched here");
         assert_eq!(carrier.navigate(wallet, "https://wallet.example.com/"), Err(WebSurfaceError::AlreadyClosed));
-        assert!(carrier.policy(preview).is_some(), "other profiles are not account-bound");
+        assert!(of_the_account.iter().all(|handle| carrier.policy(*handle).is_none()), "nothing of it stays");
         assert_eq!(
             carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)),
             Err(WebSurfaceError::StaleAccountEpoch)
@@ -1503,11 +1665,13 @@ mod tests {
         assert!(carrier.backend().take().is_empty());
 
         let old = follow(&placed(document(b"a"), 1, OcclusionState::Visible)).unwrap().unwrap();
-        carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
         carrier.backend().take();
+        carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
+        assert_eq!(carrier.backend().take(), [Call::Destroy(old)], "before anybody asks for the next one");
+        let stale = follow(&placed(document(b"a"), 1, OcclusionState::Visible));
+        assert_eq!(stale, Err(WebSurfaceError::StaleAccountEpoch), "it does not come back for who left");
         let new = follow(&placed(document(b"a"), 2, OcclusionState::Visible)).unwrap().unwrap();
         assert_ne!(new, old, "the same document under another account is another view");
-        assert_eq!(carrier.backend().take()[0], Call::Destroy(old));
         let stale = follow(&placed(document(b"b"), 1, OcclusionState::Visible));
         assert_eq!(stale, Err(WebSurfaceError::StaleAccountEpoch));
         assert!(follow(&placed(document(b"a"), 2, OcclusionState::Visible)).unwrap().is_some());

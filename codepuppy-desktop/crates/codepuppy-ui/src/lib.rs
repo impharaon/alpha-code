@@ -279,6 +279,11 @@ pub enum Node {
         height: u32,
         rgba: std::sync::Arc<[u8]>,
     },
+    /// The place of a view the operating system draws: as wide as there is room, and empty here. Where the
+    /// layout has it arrives as [`UiIntent::Placed`], again whenever it moved.
+    NativeRegion {
+        key: &'static str,
+    },
 }
 
 /// Bytes of a `width` by `height` RGBA8 picture; `None` for one without pixels or too large to hold.
@@ -324,7 +329,8 @@ impl Node {
             | Self::VirtualList { key, .. }
             | Self::ActionList { key, .. }
             | Self::Code { key, .. }
-            | Self::RasterImage { key, .. } => key,
+            | Self::RasterImage { key, .. }
+            | Self::NativeRegion { key } => key,
         }
     }
 
@@ -340,7 +346,9 @@ impl Node {
             Self::Switch { .. } => Role::Switch,
             Self::Listbox { .. } => Role::Listbox,
             Self::Textbox { .. } | Self::TextInput { .. } => Role::Textbox,
-            Self::Row { .. } | Self::Section { .. } | Self::ApprovalBanner { .. } => Role::Group,
+            Self::Row { .. } | Self::Section { .. } | Self::ApprovalBanner { .. } | Self::NativeRegion { .. } => {
+                Role::Group
+            }
             Self::Tabs { .. } => Role::TabList,
             Self::Badge { .. } => Role::Status,
             Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
@@ -446,6 +454,7 @@ impl Node {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());
                 if fits { Ok(()) } else { Err(InvalidKey { key, error: IdError::Malformed }) }
             }
+            Self::NativeRegion { .. } => Ok(()),
         }
     }
 }

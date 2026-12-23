@@ -12,7 +12,7 @@ use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{ShortcutReport, ThemeChoice};
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, DocumentHealth, EndpointKind, FeatureAction as SettingsAction,
-    MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ModelOption, SettingsSectionTab,
+    MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ModelOption, SavedRuleView, SettingsSectionTab,
     SettingsTextField, ViewProps as SettingsProps,
 };
 
@@ -113,6 +113,10 @@ pub struct WindowSettings {
     pub last_error: Option<SettingsWriteError>,
     pub memory: MemoryProjectionView,
     pub capability: Option<CapabilityDocumentView>,
+    /// What the user allowed for good where the window works.
+    pub saved_rules: Vec<SavedRuleView>,
+    /// Whether this system confines what the assistant runs.
+    pub os_sandbox: bool,
     pub clearing: bool,
     /// What the window typed into text fields and has not applied.
     pub text_drafts: BTreeMap<SettingsTextField, String>,
@@ -156,6 +160,8 @@ pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: Windo
         endpoints: settings.endpoints.clone(),
         memory: window.memory,
         capability: window.capability,
+        saved_rules: window.saved_rules,
+        os_sandbox: window.os_sandbox,
         clearing: window.clearing,
         needs_credit: models.selected_recovery() == Some(ModelRecoveryAction::ShowExistingBillingEntry),
         theme: window.theme,
@@ -289,6 +295,8 @@ mod tests {
                 last_error: None,
                 memory: memory_view(&WindowMemory::default()),
                 capability: None,
+                saved_rules: Vec::new(),
+                os_sandbox: true,
                 clearing: false,
                 text_drafts: BTreeMap::new(),
                 composing: None,

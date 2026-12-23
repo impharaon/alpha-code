@@ -28,9 +28,9 @@ pub use client::{
     HandshakeError, NotSentReason,
 };
 pub use connection::{
-    ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorSignIn, ConnectorState, DirectoryRefusal,
-    DirectoryTranslator, DisconnectReport, EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError,
-    EngineTraffic, OpenError, SignInState, StopAuthority,
+    ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorSignIn, ConnectorState, ConnectorTimeouts,
+    DirectoryRefusal, DirectoryTranslator, DisconnectReport, EngineConnectionHandle, EngineConnections,
+    EngineConnector, EngineReadError, EngineTraffic, LocalConnector, OpenError, SignInState, StopAuthority,
 };
 pub use instructions::{SessionCapabilities, plan_instructions};
 pub use managed::{
@@ -63,7 +63,7 @@ pub use sidecar_wire::{
     send_reply,
 };
 pub use sse::{
-    ApprovalSource, AskedBy, EngineApproval, EngineEventStream, EngineLiveNotification, EngineSubscription,
-    OversizedEvent, SseFrame, SseParser, SubscriptionEnd,
+    ApprovalSource, AskedBy, EngineApproval, EngineElicitation, EngineEventStream, EngineLiveNotification,
+    EngineSubscription, OversizedEvent, SseFrame, SseParser, SubscriptionEnd,
 };
 pub use storage::{EngineStorageSet, prepare_engine_directory, resolve_engine_storage};

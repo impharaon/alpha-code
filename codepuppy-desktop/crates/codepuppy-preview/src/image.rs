@@ -1,8 +1,153 @@
 //! What the bytes of an image say about it: its real type, its size and, for a drawing, its words.
 //!
-//! The header is all this reads of a raster image; its pixels are decoded where it is drawn.
+//! The header is all [`ImageSummary`] reads of a raster image. Its pixels are decoded by
+//! [`decode_picture`], a pure function of the verified bytes that an adapter runs on any thread but the
+//! one that draws. It takes PNG, JPEG and WebP; anything else, and an image that is cut or altered, has
+//! no pixels.
 
+use std::sync::Arc;
+
+use codepuppy_contracts::entities::WindowId;
+use codepuppy_contracts::primitives::Sha256Digest;
+
+use crate::PreviewRequestId;
 use crate::convert::xml::{Event, Xml};
+use crate::office::CancellationToken;
+
+mod jpeg;
+mod png;
+mod vp8;
+mod vp8_tables;
+mod vp8l;
+mod webp;
+
+/// The most memory one buffer takes: what a decoder holds of an image, and the pixels of a picture. It is
+/// the only bound on the size of an image. A decoder that would hold more reads nothing. A picture has
+/// every pixel of its image, up to 67 108 864 of them (8192 by 8192); of a larger image as few pixels
+/// become one as make it fit. The renderer brings a side that is too long for the graphics card down by
+/// itself.
+const MAX_HELD_BYTES: usize = 256 * 1024 * 1024;
+
+/// The pixels of an image as they are drawn: sRGB red, green, blue and straight alpha, rows from the top.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    /// Four bytes a pixel.
+    pub rgba: Arc<[u8]>,
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Picture").field("width", &self.width).field("height", &self.height).finish_non_exhaustive()
+    }
+}
+
+/// What is there of the pixels of an image that is shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PictureState {
+    /// Images of its type are not decoded; what its bytes say of it is all there is.
+    #[default]
+    NotDecoded,
+    Decoding(PreviewRequestId),
+    Drawn(Picture),
+    /// The bytes are cut or altered, too large, or nothing could decode them now.
+    Unreadable,
+}
+
+/// One image whose pixels the adapter decodes with [`decode_picture`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureJob {
+    pub window: WindowId,
+    pub request: PreviewRequestId,
+    /// Verified digest of the image; exactly these bytes are decoded.
+    pub source_digest: Sha256Digest,
+    pub cancel: CancellationToken,
+}
+
+/// The pixels of `source`, the verified bytes `job` names; `None` when they are no whole image of a type
+/// that is decoded, are too large, or the job was cancelled.
+pub fn decode_picture(job: &PictureJob, source: &[u8]) -> Option<Picture> {
+    match ImageSummary::of(source).media_type? {
+        "image/png" => png::decode(source, &job.cancel),
+        "image/jpeg" => jpeg::decode(source, &job.cancel),
+        "image/webp" => webp::decode(source, &job.cancel),
+        _ => None,
+    }
+}
+
+/// The bytes of a buffer of these factors; `None` when it would take more than [`MAX_HELD_BYTES`].
+fn held<const N: usize>(factors: [usize; N]) -> Option<usize> {
+    let bytes = factors.into_iter().try_fold(1_usize, usize::checked_mul)?;
+    (bytes <= MAX_HELD_BYTES).then_some(bytes)
+}
+
+/// Takes the rows of an image from the top and makes the picture of them, smaller when it has to be.
+struct Canvas<'a> {
+    width: usize,
+    height: usize,
+    /// How many pixels across and down become one.
+    step: usize,
+    /// The sums of the pixels that become one so far, each colour as strong as its alpha.
+    sums: Vec<[u64; 4]>,
+    taken: usize,
+    rgba: Vec<u8>,
+    cancel: &'a CancellationToken,
+}
+
+impl<'a> Canvas<'a> {
+    /// `None` for an image without pixels.
+    fn new(width: usize, height: usize, cancel: &'a CancellationToken) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let fits = |step: &usize| held([width.div_ceil(*step), height.div_ceil(*step), 4]).is_some();
+        let step = (1..=width.max(height)).find(fits)?;
+        let sums = if step > 1 { vec![[0; 4]; width.div_ceil(step)] } else { Vec::new() };
+        Some(Self { width, height, step, sums, taken: 0, rgba: Vec::new(), cancel })
+    }
+
+    /// The next row; `None` when nobody waits for the picture any more.
+    fn push(&mut self, row: &[u8]) -> Option<()> {
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+        if self.taken == 0 {
+            // Only now: an image may say any size and have no pixels.
+            self.rgba.reserve_exact(self.width.div_ceil(self.step) * self.height.div_ceil(self.step) * 4);
+        }
+        self.taken += 1;
+        if self.step == 1 {
+            self.rgba.extend_from_slice(row);
+            return Some(());
+        }
+        for (sums, pixels) in self.sums.iter_mut().zip(row.chunks(self.step * 4)) {
+            for pixel in pixels.as_chunks::<4>().0.iter() {
+                let alpha = u64::from(pixel[3]);
+                (0..3).for_each(|channel| sums[channel] += u64::from(pixel[channel]) * alpha);
+                sums[3] += alpha;
+            }
+        }
+        if self.taken.is_multiple_of(self.step) || self.taken == self.height {
+            let rows = (self.taken - 1) % self.step + 1;
+            for (at, sums) in self.sums.iter_mut().enumerate() {
+                let pixels = (rows * self.step.min(self.width - at * self.step)) as u64;
+                let [red, green, blue, alpha] = std::mem::take(sums);
+                let colours = [red, green, blue].map(|sum| ((sum + alpha / 2) / alpha.max(1)) as u8);
+                self.rgba.extend_from_slice(&colours);
+                self.rgba.push(((alpha + pixels / 2) / pixels) as u8);
+            }
+        }
+        Some(())
+    }
+
+    fn finish(self) -> Option<Picture> {
+        let side = |side: usize| u32::try_from(side.div_ceil(self.step)).ok();
+        let (width, height) = (side(self.width)?, side(self.height)?);
+        let is_whole = self.rgba.len() == width as usize * height as usize * 4;
+        is_whole.then(|| Picture { width, height, rgba: Arc::from(self.rgba) })
+    }
+}
 
 /// How much of a drawing is read for its size and words, and how much of its words is kept.
 const MAX_DRAWING_BYTES: usize = 1024 * 1024;
@@ -22,6 +167,11 @@ pub struct ImageSummary {
 }
 
 impl ImageSummary {
+    /// Whether [`decode_picture`] takes images of this type.
+    pub(crate) fn is_decoded(&self) -> bool {
+        matches!(self.media_type, Some("image/png" | "image/jpeg" | "image/webp"))
+    }
+
     pub(crate) fn of(bytes: &[u8]) -> Self {
         let raster = |media_type, size| Self { media_type: Some(media_type), size, ..Self::default() };
         match bytes {
@@ -131,7 +281,7 @@ fn svg(bytes: &[u8]) -> Option<ImageSummary> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -146,6 +296,22 @@ mod tests {
     const ALPHA_WEBP: &str = "524946466c00000057454250565038580a000000100000002f00001f0000414c50480a000000010750ad8808 \
          4444ff03565038203c0000007003009d012a300020003ed166ac512825a422a56801001a096700c506800037 \
          b9df230000fed0cafd7c014f547fdc199f57607645ee989adcce0000";
+
+    /// A part of the disc of `samples/README.md`, 20 by 14 pixels, from the same producer.
+    const LOSSLESS_DISC: &str = "52494646c6000000574542505650384cb90000002f13400310896588e87fe48b100ba63884ce45ff6394c171 \
+         23498a940b2f663061fdb7ea98f9fab7ad250b5a6c22c996d2d14afcd105445f12da10702382556cdb4ace79 \
+         f2f570774f4306a8f13ad185261e414890629a7b9d807e0910d2098c0e0483e98455650b483d1c4784990502 \
+         2035ab3ba09197f38c88b4685b5daed1187bfc7f9ab800467dfe38c59f8bcf351a678ab80156347e004d2466 \
+         808182b84d830f2dd00c189855bbb599d6b8ee6f0402a0a1b88cf3cd0000";
+    const LOSSY_DISC: &str = "524946469600000057454250565038208a0000009004009d012a14000e003e9d3e9a48a5a322a1300800b013 \
+         896c009d3284703795b2bfec92409deb981431e4b800fee9427482bfa3143b0239fc0f14d7b86cb3e43df73e \
+         990ab21760c904632fe9fcd4885f611f011089e602565f85af5bfde29ebf4c4a20f3f41e604327dd600cdf77 \
+         edffe26e48081b7eff5747f161e9dd809fd60f994975cc200000";
+    const ALPHA_DISC: &str = "52494646c800000057454250565038580a000000100000001300000d0000414c50481800000001b92e44f43f \
+         40326032ebdefe877496464c402e4c85c15d565038208a0000005004009d012a14000e003e9d3e9a48a5a322 \
+         a1300800b013896c009d32847015fff64a404ef5cc0a18edd000fee9427482bfa3143b0239fc0f14d7b86cb3 \
+         e43df73e9afbde3200e26a0f20a7e3f9b31c6f41be66beeabd00541bf6b5ec1bfc68ae663c6662461ef9feff \
+         fd2f7fdca71fa9ecffc4eb99cbe8f3fdb8bfd9aff48fa35a4a49815bf3080000";
 
     fn bytes_of(hexadecimal: &str) -> Vec<u8> {
         let digits: Vec<char> = hexadecimal.chars().filter(|digit| !digit.is_whitespace()).collect();
@@ -173,6 +339,226 @@ mod tests {
         }
         assert_eq!(ImageSummary::of(b"not an image"), ImageSummary::default());
         assert_eq!(ImageSummary::of(b"<html><svg/></html>"), ImageSummary::default());
+    }
+
+    fn job() -> PictureJob {
+        PictureJob {
+            window: WindowId::new(1),
+            request: PreviewRequestId::new(1),
+            source_digest: Sha256Digest::hash_bytes(b"image"),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    fn decoded(bytes: &[u8]) -> Option<Picture> {
+        decode_picture(&job(), bytes)
+    }
+
+    /// An image, its size, how many colours it has and the digest of its pixels, as Pillow reads them.
+    type Sample = (Vec<u8>, (u32, u32), usize, &'static str);
+
+    /// Every image of the disc.
+    fn discs() -> Vec<Sample> {
+        vec![
+            (
+                include_bytes!("../samples/pillow-rgb.png").to_vec(),
+                (40, 24),
+                642,
+                "42d01f2c9086081207f92f432ae26506b1204f700b10a55625bea7e788dc1508",
+            ),
+            (
+                include_bytes!("../samples/pillow-palette.png").to_vec(),
+                (40, 24),
+                12,
+                "a04f9a8f1f3c51d8cfa68fa31664b3e255ec0b7253343ad5ecbe2efe7cb44a4a",
+            ),
+            (
+                include_bytes!("../samples/pillow-grey-alpha.png").to_vec(),
+                (40, 24),
+                735,
+                "4d9af85ee1cb1ddd2722236bbc13b6ce61adf63f1e598a36732c2a3e489d88ba",
+            ),
+            (
+                include_bytes!("../samples/ffmpeg-adam7.png").to_vec(),
+                (40, 24),
+                832,
+                "c2ca86bd562eb582c31741ecfbec2f6b356725bb6741a16b501e3618e9d815bd",
+            ),
+            (
+                include_bytes!("../samples/pillow-baseline.jpg").to_vec(),
+                (40, 24),
+                949,
+                "efd4e0039b2c30bb44450b8bf6eb6661e3fd7361e37ac74a666c87e4ef0f4ca4",
+            ),
+            (
+                include_bytes!("../samples/pillow-progressive.jpg").to_vec(),
+                (40, 24),
+                889,
+                "ef31c91887c06921b3d550becad879c8a88853919f7fa4cbe75f4925419b88be",
+            ),
+            (
+                bytes_of(LOSSLESS_DISC),
+                (20, 14),
+                280,
+                "abc8e6735bf7811eaa8b8605ba56c304f726da6014739c44dcd00ea8d13b1327",
+            ),
+            (bytes_of(LOSSY_DISC), (20, 14), 234, "b0554105618130c46b46f7c0df11043fa4da1401962abd0509b6858250104130"),
+            (bytes_of(ALPHA_DISC), (20, 14), 280, "57c1c44ae8ff2c1926c7b1691fff915bb6200e8b62df7470669aa530f0f25646"),
+        ]
+    }
+
+    /// The samples of one colour, or of what a lossy encoder made of it.
+    fn flat() -> Vec<Sample> {
+        let size = (48, 32);
+        let exact = "2f0041abc3dd987bf896e66b61838d4826cb1920f7b20d77e376f323131a0cda";
+        let jpeg = "8d73960a06a44eb2cd17c86ef2f15467c93ba46061646972ab5a83c94342a664";
+        let lossy = "3338768ee14822f2f44eaef200560429d74623ef9895656e6aaffdea58218971";
+        let alpha = "508bb6dafde43f8f660fe935ef57db1f1781aa78407cfa445ec1ca661aa2eccd";
+        vec![
+            (include_bytes!("../samples/pillow.png").to_vec(), size, 1, exact),
+            (include_bytes!("../samples/pillow.jpg").to_vec(), size, 1, jpeg),
+            (bytes_of(LOSSLESS_WEBP), size, 1, exact),
+            (bytes_of(LOSSY_WEBP), size, 5, lossy),
+            (bytes_of(ALPHA_WEBP), size, 5, alpha),
+        ]
+    }
+
+    #[test]
+    fn an_image_of_every_type_is_decoded_to_the_pixels_its_producer_reads() {
+        for (bytes, size, colours, digest) in discs().into_iter().chain(flat()) {
+            let name = format!("{:?}, {} bytes", ImageSummary::of(&bytes).media_type, bytes.len());
+            let picture = decoded(&bytes).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!((picture.width, picture.height), size, "{name}");
+            let seen: std::collections::BTreeSet<&[u8]> = picture.rgba.chunks(4).collect();
+            assert_eq!(seen.len(), colours, "{name}");
+            assert_eq!(Sha256Digest::hash_bytes(&picture.rgba).to_hex(), digest, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_sample_of_sixteen_bits_becomes_the_nearest_of_eight() {
+        let picture = decoded(include_bytes!("../samples/pillow-grey16.png")).unwrap();
+        let meant = (0..24_u32).flat_map(|y| (0..40_u32).map(move |x| (x * 1365 + y * 521) & 0xffff));
+        let meant = meant.map(|sample| ((sample * 255 + 32_767) / 65_535) as u8);
+        let meant: Vec<u8> = meant.flat_map(|grey| [grey, grey, grey, 255]).collect();
+        assert_eq!((picture.width, picture.height, picture.rgba.as_ref()), (40, 24, meant.as_slice()));
+    }
+
+    #[test]
+    fn an_image_that_is_cut_or_altered_is_drawn_whole_or_not_at_all() {
+        for (bytes, ..) in discs() {
+            let whole = decoded(&bytes).unwrap();
+            for end in 0..bytes.len() {
+                let cut = decoded(&bytes[..end]);
+                // Only what follows the last pixel may be missing.
+                let ends = end + 12 >= bytes.len();
+                assert!(cut.as_ref().is_none_or(|cut| ends && *cut == whole), "{end} of {} bytes", bytes.len());
+            }
+            for at in 0..bytes.len() {
+                for value in [0x00, 0xff, bytes[at] ^ 0x10] {
+                    let mut altered = bytes.clone();
+                    altered[at] = value;
+                    // No failure of the application, whatever it says now.
+                    if let Some(picture) = decoded(&altered) {
+                        assert_eq!(picture.rgba.len(), picture.width as usize * picture.height as usize * 4);
+                    }
+                }
+            }
+        }
+        // What is altered in a PNG is found by its sums.
+        let mut altered = include_bytes!("../samples/pillow-rgb.png").to_vec();
+        altered[200] ^= 1;
+        assert_eq!(decoded(&altered), None);
+        assert_eq!(decoded(b"not an image"), None);
+        assert_eq!(decoded(&bytes_of(GIF)), None, "no pixels are read of a type that is not decoded");
+        let stopped = job();
+        stopped.cancel.cancel();
+        assert_eq!(decode_picture(&stopped, include_bytes!("../samples/pillow-rgb.png")), None);
+    }
+
+    /// A black and white PNG with these rows, its pixels packed eight to a byte and not compressed.
+    fn stored_png(width: u32, rows: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |name: &[u8; 4], data: &[u8]| {
+            let named = [name.as_slice(), data].concat();
+            bytes.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+            bytes.extend_from_slice(&named);
+            bytes.extend_from_slice(&png::crc32(&named).to_be_bytes());
+        };
+        let height = u32::try_from(rows.len()).unwrap();
+        chunk(b"IHDR", &[&width.to_be_bytes()[..], &height.to_be_bytes(), &[1, 0, 0, 0, 0]].concat());
+        let raw: Vec<u8> = rows.iter().flat_map(|row| [&[0][..], row].concat()).collect();
+        let length = u16::try_from(raw.len()).unwrap();
+        let block = [&[0x78, 0x01, 1][..], &length.to_le_bytes(), &(!length).to_le_bytes(), &raw].concat();
+        let (low, high) = raw.iter().fold((1_u32, 0_u32), |(low, high), byte| {
+            let low = (low + u32::from(*byte)) % 65_521;
+            (low, (high + low) % 65_521)
+        });
+        chunk(b"IDAT", &[block, (high << 16 | low).to_be_bytes().to_vec()].concat());
+        chunk(b"IEND", &[]);
+        bytes
+    }
+
+    #[test]
+    fn a_large_image_keeps_every_pixel_it_has() {
+        // Wider than any screen: a plan or a long chart is read by its single pixels.
+        let width = 10_000_u32;
+        let rows: Vec<Vec<u8>> = [0b1010_1010, 0b0101_0101].map(|bits| vec![bits; width as usize / 8]).into();
+        let picture = decoded(&stored_png(width, &rows)).unwrap();
+        assert_eq!((picture.width, picture.height), (width, 2));
+        for (at, pixel) in picture.rgba.chunks(4).enumerate() {
+            let (x, y) = (at % width as usize, at / width as usize);
+            let level = if (x + y) % 2 == 0 { 255 } else { 0 };
+            assert_eq!(pixel, [level, level, level, 255], "{x}, {y}");
+        }
+    }
+
+    #[test]
+    fn an_image_that_says_it_is_huge_takes_no_memory() {
+        let sized = |width: u32, height: u32| {
+            let mut bytes = include_bytes!("../samples/pillow-rgb.png").to_vec();
+            bytes[16..20].copy_from_slice(&width.to_be_bytes());
+            bytes[20..24].copy_from_slice(&height.to_be_bytes());
+            let sum = png::crc32(&bytes[12..29]);
+            bytes[29..33].copy_from_slice(&sum.to_be_bytes());
+            bytes
+        };
+        assert!(decoded(&sized(40, 24)).is_some(), "the sample itself");
+        for (width, height) in [(0, 24), (u32::MAX, u32::MAX), (1, u32::MAX), (100_000, 100_000), (9_000, 9_000)] {
+            assert_eq!(decoded(&sized(width, height)), None, "{width} x {height}");
+        }
+        // The largest a WebP can say of itself, in either of its kinds: 16384 by 16384 pixels.
+        let mut lossless = bytes_of(LOSSLESS_WEBP);
+        lossless[21..25].copy_from_slice(&[0xff, 0xff, 0xff, 0x0f]);
+        let mut lossy = bytes_of(LOSSY_WEBP);
+        lossy[26..30].copy_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
+        for bytes in [lossless, lossy] {
+            assert!(ImageSummary::of(&bytes).size.is_some_and(|(width, _)| width >= 16_383));
+            assert_eq!(decoded(&bytes), None);
+        }
+    }
+
+    #[test]
+    fn only_a_picture_that_would_not_fit_its_buffer_is_scaled_down_and_by_as_little_as_makes_it_fit() {
+        let cancel = CancellationToken::new();
+        let most = MAX_HELD_BYTES / 4;
+        let step = |width, height| Canvas::new(width, height, &cancel).map(|canvas| canvas.step);
+        assert_eq!([step(8_192, 8_192), step(most, 1), step(1, most)], [Some(1); 3]);
+        assert_eq!([step(8_193, 8_192), step(most + 1, 1), step(16_384, 16_384)], [Some(2); 3]);
+        assert_eq!([step(0, 1), step(1, 0)], [None; 2]);
+
+        // Two rows and columns become one, each colour as strong as its alpha.
+        let (width, height) = (5, 3);
+        let mut canvas = Canvas { step: 2, sums: vec![[0; 4]; 3], ..Canvas::new(width, height, &cancel).unwrap() };
+        for row in 0..height {
+            let pixel: [u8; 4] = if row == 0 { [200, 100, 0, 255] } else { [0, 0, 90, 0] };
+            canvas.push(&pixel.repeat(width)).unwrap();
+        }
+        let picture = canvas.finish().unwrap();
+        assert_eq!((picture.width, picture.height), (3, 2));
+        let (first, second) = picture.rgba.split_at(picture.width as usize * 4);
+        assert!(first.chunks(4).all(|pixel| pixel == [200, 100, 0, 128]), "{:?}", &first[..4]);
+        assert!(second.iter().all(|value| *value == 0));
     }
 
     #[test]

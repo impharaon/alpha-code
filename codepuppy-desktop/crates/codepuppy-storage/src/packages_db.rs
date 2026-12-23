@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use codepuppy_contracts::entities::{CanonicalDirectory, ContentDigest, InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
-use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -33,13 +33,13 @@ use rusqlite::{
 pub use records::{
     ChannelStateRecord, ChannelTarget, ChannelUpdate, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState,
     GrantRecord, HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponent,
-    LedgerComponentKind, LedgerPackage, LedgerScope, Materialization, PackageInstall, PackageKey, ProjectTrustRecord,
-    QuarantinedPackage, SkillConsentKey, TrustDecision,
+    LedgerComponentKind, LedgerPackage, LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey,
+    ProjectTrustRecord, QuarantinedPackage, SkillConsentKey, TrustDecision,
 };
 pub use schema::PACKAGES_TABLES;
 pub use snapshot::{EntryKey, RuntimeSnapshotInputs};
 
-use crate::io::{WriteHardening, classify};
+use crate::io::{WriteHardening, classify, write_durable};
 use records::scope_columns;
 use schema::{PACKAGES_DB_VERSION, PACKAGES_SCHEMA};
 
@@ -479,6 +479,14 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>, PackagesDbError> {
     listing.map(|entry| entry.map(|entry| entry.path()).map_err(|error| io_error(&error))).collect()
 }
 
+/// The name of the file the credential `id` is kept in, as the published store names it
+/// (`encodeURIComponent`, and no dot).
+fn credential_file(id: &str) -> String {
+    let kept = |byte: u8| byte.is_ascii_alphanumeric() || b"-_!~*'()".contains(&byte);
+    let named = |byte: u8| if kept(byte) { char::from(byte).to_string() } else { format!("%{byte:02X}") };
+    id.bytes().map(named).collect()
+}
+
 impl PackagesDb {
     /// Opens (creating owner-only when absent) the ledger of `layout`, checks an existing database's
     /// version and integrity before changing it, switches it to WAL with full synchronous commits and
@@ -701,7 +709,105 @@ impl PackagesDb {
         if changed == 0 {
             return Err(PackagesDbError::TransactionState);
         }
+        for dir in self.prepared_secrets(&prepared.tx_id)? {
+            remove_tree(&dir, &mut cleanup);
+        }
         Ok(cleanup)
+    }
+
+    /// The folders `tx` was going to write credentials to. One that is not the packages' own is none.
+    fn prepared_secrets(&self, tx: &TxId) -> Result<Vec<PathBuf>, PackagesDbError> {
+        let named: String = self.lock().query_row(
+            "SELECT prepared_secret_dirs_json FROM tx_log WHERE tx_id = ?1",
+            params![tx.as_str()],
+            |row| row.get(0),
+        )?;
+        let named: Vec<PathBuf> = serde_json::from_str(&named).map_err(|_| PackagesDbError::Integrity)?;
+        let own = |dir: &PathBuf| {
+            dir.parent().and_then(Path::parent) == Some(&self.package_secrets) && dir.ends_with(tx.as_str())
+        };
+        Ok(named.into_iter().filter(own).collect())
+    }
+
+    /// Saves what the user set for an installed package, all of it or nothing. What `config` does not name
+    /// stays as it is. Its credentials go into a folder of their own, which the journal names before the
+    /// first is written: a save that did not commit leaves none behind, and those a save replaced go when
+    /// it is [finished](Self::finish).
+    pub fn save_package_config(
+        &self,
+        package: &PackageKey,
+        config: &PackageConfig,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        config.options.values().try_for_each(|value| require_json(value))?;
+        config.options.keys().chain(config.secrets.keys()).try_for_each(|name| require_text(name))?;
+        let prepared = self.begin(TxOp::SaveConfig, at)?;
+        let saved = self.save_prepared_config(&prepared, package, config, at);
+        if saved.is_err() {
+            self.abort(&prepared, at)?;
+        }
+        saved
+    }
+
+    fn save_prepared_config(
+        &self,
+        prepared: &PreparedTx,
+        package: &PackageKey,
+        config: &PackageConfig,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        let tx = prepared.tx_id.as_str();
+        let (scope, scope_key) = scope_columns(&package.scope);
+        let own = self.package_secrets.join(snapshot::package_key(scope, scope_key, package.id.as_str())).join(tx);
+        if !config.secrets.is_empty() {
+            let dirs = serde_json::to_string(&[path_text(&own)?]).map_err(|_| PackagesDbError::InvalidInput)?;
+            self.immediate(|transaction| {
+                transaction
+                    .execute("UPDATE tx_log SET prepared_secret_dirs_json = ?2 WHERE tx_id = ?1", params![tx, dirs])?;
+                Ok(())
+            })?;
+        }
+        let mut written = Vec::new();
+        for (id, value) in &config.secrets {
+            let file = own.join(credential_file(id));
+            let content = value.expose_secret().as_bytes();
+            write_durable(&file, content, Confidentiality::OwnerOnly, self.hardening.as_ref()).map_err(|failure| {
+                PackagesDbError::Storage(match failure {
+                    MutationFailure::Definite { error } => error,
+                    // Nothing names the file yet, so it is written anew under the next save.
+                    MutationFailure::Ambiguous { .. } => StorageFailure::Other,
+                })
+            })?;
+            written.push((id, path_text(&file)?.to_owned()));
+        }
+        let after = AfterCommit::PACKAGE_CHANGE;
+        let after_json = after.encode()?;
+        self.immediate(|transaction| {
+            let pkg = require_package(transaction, package)?;
+            for (key, value) in &config.options {
+                transaction.execute(
+                    "INSERT INTO package_options (pkg, key, value_json) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (pkg, key) DO UPDATE SET value_json = excluded.value_json",
+                    params![pkg, key, value],
+                )?;
+            }
+            for (id, path) in &written {
+                transaction
+                    .execute("DELETE FROM package_secrets WHERE pkg = ?1 AND secret_id = ?2", params![pkg, id])?;
+                transaction.execute(
+                    "INSERT INTO package_secrets (pkg, secret_id, credential_path, tx_id) VALUES (?1, ?2, ?3, ?4)",
+                    params![pkg, id, path, tx],
+                )?;
+            }
+            transaction.execute("UPDATE packages SET updated_at = ?2 WHERE pkg = ?1", params![pkg, iso_utc(at)])?;
+            let changed = transaction.execute(
+                "UPDATE tx_log SET state = 'committed', after_commit_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
+                params![tx, after_json],
+            )?;
+            if changed == 0 { Err(PackagesDbError::TransactionState) } else { Ok(()) }
+        })?;
+        let (tx_id, staging) = (prepared.tx_id.clone(), Some(prepared.staging.clone()));
+        Ok(CommittedTx { tx_id, staging, after, proof: LedgerCommit(()) })
     }
 
     /// Marks a committed transaction `done` once its projections are published, removes its staging
@@ -768,7 +874,7 @@ impl PackagesDb {
         Ok(RecoveryReport { aborted, pending, cleanup, proof: LedgerCommit(()) })
     }
 
-    /// Removes staging directories of no live transaction and content trees no committed row
+    /// Removes staging directories of no live transaction, and content trees and credentials no committed row
     /// references. Skipped while any transaction is prepared, because its staged content is not yet
     /// referenced by a committed row.
     fn collect_garbage(&self) -> Result<Cleanup, PackagesDbError> {
@@ -804,6 +910,20 @@ impl PackagesDb {
             for entry in entries(root)? {
                 let name = entry.file_name().and_then(|name| name.to_str()).unwrap_or_default();
                 if !live_hex.iter().any(|hex| hex == name) {
+                    remove_tree(&entry, &mut cleanup);
+                }
+            }
+        }
+        let live_secrets: Vec<String> = connection
+            .prepare("SELECT credential_path FROM package_secrets")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for package in entries(&self.package_secrets)? {
+            if !fs::symlink_metadata(&package).is_ok_and(|found| found.is_dir()) {
+                continue;
+            }
+            for entry in entries(&package)? {
+                if !live_secrets.iter().any(|path| Path::new(path).starts_with(&entry)) {
                     remove_tree(&entry, &mut cleanup);
                 }
             }

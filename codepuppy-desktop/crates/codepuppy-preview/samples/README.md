@@ -12,6 +12,11 @@ written for these tests. Nothing here is copied from a user or a third party.
 | `python-pptx.pptx` | python-pptx 1.0.2 | title slide, content slide with a table |
 | `reportlab.pdf` | ReportLab 5.0.0 | two pages, ASCII85 and Flate, WinAnsi text |
 | `quartz.pdf` | Apple Quartz PDFContext (`cupsfilter`) | subset fonts, `ToUnicode`, `ActualText` |
-| `pillow.png` `pillow.jpg` | Pillow 12.2.0 | 48×32 pixels |
+| `pillow.png` `pillow.jpg` | Pillow 12.2.0 | 48×32 pixels of one colour |
+| `pillow-rgb.png` `pillow-palette.png` `pillow-grey-alpha.png` | Pillow 12.2.0 | 40×24 pixels: a disc on a ramp next to a checkerboard, as RGB, as 12 colours with transparency and as grey with alpha |
+| `pillow-grey16.png` | Pillow 12.2.0 | 40×24 pixels of 16 bits, `(1365x + 521y) mod 65536` |
+| `ffmpeg-adam7.png` | FFmpeg 8.1 | the same disc with alpha, interlaced |
+| `pillow-baseline.jpg` `pillow-progressive.jpg` | Pillow 12.2.0 | the same disc at quality 80, with 4:2:0 and 4:4:4 colours |
 
-The GIF and WebP samples of the same producer stand in `src/image.rs` as hexadecimal text.
+The GIF and WebP samples of the same producer stand in `src/image.rs` as hexadecimal text. The digests the
+tests compare decoded pixels with are those of Pillow's own `convert("RGBA").tobytes()`.

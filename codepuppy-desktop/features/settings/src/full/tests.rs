@@ -59,6 +59,10 @@ fn inverted() -> CodePuppySettings {
     ui
 }
 
+fn rule(action: &str, resource: &str) -> SavedRuleView {
+    SavedRuleView { action: action.to_owned(), resource: resource.to_owned() }
+}
+
 fn props(section: SettingsSectionTab) -> ViewProps {
     let ui = settings();
     let shortcuts = ShortcutReport::new(&ui.keybinds, KeyPlatform::Mac);
@@ -79,6 +83,8 @@ fn props(section: SettingsSectionTab) -> ViewProps {
             status: CapabilityDocumentStatus::Edited,
             text: String::from("{\n  // 我的服务\n  \"permission\": \"ask\"\n}\n"),
         }),
+        saved_rules: vec![rule("shell", "cargo test"), rule("external_directory", "/Users/a/图/*")],
+        os_sandbox: false,
         clearing: false,
         needs_credit: true,
         theme: ThemeChoice::Dark,
@@ -176,7 +182,6 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         A::ResetFonts => return Some(vec!["appearance.mono", "appearance.sans", "appearance.terminal"]),
         A::SetFont(FontSlot::Terminal, _) => "appearance.terminal",
         A::ResetKeybinds => "keybinds",
-        A::SetAutoApprove(_) => "permissions.auto_approve",
         A::SetMemoryInject(_) => "memory.inject",
         A::SetMemoryMaxItems(_) => "memory.max_items",
         A::SetNewChatModel(_) => "models.new_chat",
@@ -213,6 +218,7 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         | A::SetEndpoint(..)
         | A::ResetEndpoints
         | A::SaveCapability(_)
+        | A::RevokeRule(_)
         | A::OpenAccount
         | A::ClearCredentials
         | A::ClearData
@@ -369,8 +375,8 @@ fn every_enabled_control_dispatches_an_action_that_edits_only_its_own_field() {
     let groups: Vec<&str> = seen_groups.iter().map(String::as_str).collect();
     assert_eq!(
         groups,
-        ["appearance", "general", "keybinds", "memory", "models", "notifications", "permissions", "sounds"],
-        "every preference group has a control"
+        ["appearance", "general", "keybinds", "memory", "models", "notifications", "sounds"],
+        "every preference group but the permissions, which each chat has of its own (U-27), has a control"
     );
 }
 
@@ -632,7 +638,7 @@ fn endpoints_show_manual_overrides_and_edit_only_the_named_one() {
     assert_eq!(edited.platform, None, "a blank override means the default");
     assert!(FeatureAction::ResetEndpoints.edit_endpoints(&mut edited));
     assert_eq!(edited, EndpointOverridesV1::default());
-    assert!(!FeatureAction::SetAutoApprove(true).edit_endpoints(&mut edited));
+    assert!(!FeatureAction::SetMemoryInject(true).edit_endpoints(&mut edited));
     assert!(!FeatureAction::ResetEndpoints.edit_ui(&mut CodePuppySettings::default()));
     props.endpoints = Some(EndpointOverridesV1::default());
     let tree = view(&props);
@@ -661,7 +667,8 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
             tree.find("settings/error"),
             Some(Node::Alert { message: "settings.error.write-failed", .. })
         ));
-        for id in ["settings.auto-save", "settings.auto-approve", "settings.keybinds.reset", "settings.endpoints.reset"]
+        for id in
+            ["settings.auto-save", "settings.memory.inject", "settings.keybinds.reset", "settings.endpoints.reset"]
         {
             assert_eq!(intent_action(&props, UiIntent::Command(id)), None, "{health:?} {id}");
         }
@@ -670,7 +677,7 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         assert_eq!(intent_action(&props, UiIntent::Command("settings.clear.data")), Some(FeatureAction::ClearData));
         props.section = SettingsSectionTab::Permissions;
         let tree = view(&props);
-        assert!(tree.find("settings/auto-approve").is_none());
+        assert!(tree.find(SAVED_RULES).is_some(), "what was allowed can be taken back all the same");
         assert!(tree.find("settings/capability-text").is_some());
         props.section = SettingsSectionTab::Appearance;
         let tree = view(&props);
@@ -930,4 +937,47 @@ fn a_section_that_is_not_shown_is_neither_drawn_nor_read_nor_reached_by_keyboard
         // Every section can be used without a pointer.
         assert!(focused.iter().any(|key| own.contains(key)), "{tab:?} has no control Tab reaches: {focused:?}");
     }
+}
+
+/// What a chat may do without asking is its own tier; the switch that approved everything is gone (U-27).
+#[test]
+fn the_permissions_section_has_no_switch_that_approves_everything() {
+    let mut props = props(SettingsSectionTab::Permissions);
+    for on in [false, true] {
+        props.settings.as_mut().unwrap().permissions.auto_approve = on;
+        let mut found = Vec::new();
+        intents(&view(&props), &mut found);
+        let switches = found.iter().filter(|(intent, _)| *intent == UiIntent::Command("settings.auto-approve"));
+        assert_eq!(switches.count(), 0);
+        assert_eq!(intent_action(&props, UiIntent::Command("settings.auto-approve")), None);
+    }
+}
+
+#[test]
+fn what_was_allowed_for_good_is_listed_in_the_users_words_and_each_can_be_taken_back() {
+    let mut props = props(SettingsSectionTab::Permissions);
+    props.saved_rules.extend([rule("shell", "git *"), rule("edit", "*"), rule("webfetch", "https://a.test/*")]);
+    let tree = view(&props);
+    let Some(Node::ActionList { entries, buttons, enabled: true, .. }) = tree.find(SAVED_RULES) else {
+        panic!("no rules")
+    };
+    assert_eq!(entries, &["cargo test", "/Users/a/图", "git", "edit", "webfetch · https://a.test/*"]);
+    assert_eq!(buttons.len(), 1);
+    let revoke = |props: &ViewProps, index| intent_action(props, UiIntent::Choose { listbox: SAVED_RULES, index });
+    for (index, saved) in props.saved_rules.iter().enumerate() {
+        assert_eq!(revoke(&props, index), Some(FeatureAction::RevokeRule(saved.clone())));
+    }
+    assert_eq!(revoke(&props, props.saved_rules.len()), None);
+    props.saved_rules.clear();
+    assert!(view(&props).find(SAVED_RULES).is_none());
+}
+
+#[test]
+fn the_permissions_section_says_when_the_system_has_no_sandbox() {
+    let mut props = props(SettingsSectionTab::Permissions);
+    assert!(
+        matches!(view(&props).find(NO_OS_SANDBOX), Some(Node::Notice { message, .. }) if *message == Message::PermissionNoOsSandbox.key())
+    );
+    props.os_sandbox = true;
+    assert!(view(&props).find(NO_OS_SANDBOX).is_none());
 }

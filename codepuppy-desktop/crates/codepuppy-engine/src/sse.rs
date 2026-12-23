@@ -12,9 +12,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, CanonicalDirectory, CanonicalToolId, MessageId, SessionId, ToolOrigin,
+    ApprovalRequestId, CanonicalDirectory, CanonicalToolId, ElicitationRequestId, MessageId, SessionId, ToolOrigin,
 };
 use codepuppy_contracts::primitives::EpochFence;
+use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt};
 use codepuppy_session::timeline::LiveEvent;
 
 use crate::client::wire::lock;
@@ -209,6 +210,14 @@ pub struct ApprovalSource {
     pub call: String,
 }
 
+/// A question of a connector or a hook that the engine waits for an answer to (`form.*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineElicitation {
+    pub prompt: ElicitationPrompt,
+    /// Where it was asked, in this host's terms.
+    pub directory: Result<CanonicalDirectory, DirectoryRefusal>,
+}
+
 /// Why a subscription ended for good.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubscriptionEnd {
@@ -244,6 +253,28 @@ pub enum EngineLiveNotification {
     ApprovalSettled {
         request: ApprovalRequestId,
         session: SessionId,
+    },
+    ElicitationAsked(EngineElicitation),
+    /// Nobody waits for the answer any more: it was given, here or by another client, or the question was
+    /// taken back.
+    ElicitationSettled {
+        id: ElicitationRequestId,
+        owner: ElicitationOwner,
+    },
+    /// Questions may wait in this folder that no event of here says: they are to be read.
+    ElicitationsRequired {
+        directory: CanonicalDirectory,
+    },
+    /// The engine has opened this folder and takes the connectors of the packages there.
+    FolderReady {
+        directory: CanonicalDirectory,
+    },
+    /// Something made, changed or removed the file at the absolute path `file` in a folder the engine has
+    /// open. `event` is the identity of the report.
+    FolderChanged {
+        event: String,
+        directory: CanonicalDirectory,
+        file: String,
     },
     /// The registered models may have changed.
     ModelsChanged,

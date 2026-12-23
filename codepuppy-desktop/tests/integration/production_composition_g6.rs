@@ -44,18 +44,18 @@ use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, EngineStorageRoo
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Redacted, ResourceLease, Sha256Digest};
-use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening, WayOut};
-use codepuppy_desktop::composition::engine::EngineStart;
+use codepuppy_desktop::composition::engine::{EngineDemand, EngineStart};
 use codepuppy_desktop::composition::local::LexicalWorkspaces;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::composition::production::{Wired, production_ports};
 use codepuppy_desktop::composition::{CompositionError, DenyPreviews};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
-use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics};
+use codepuppy_desktop::runtime::{AcquireError, ResourceKind, RuntimeDiagnostics};
 use codepuppy_desktop::{
     AccountEpochSink, AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError,
     HostSeams, LinkOutcome, ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile,
@@ -71,12 +71,13 @@ use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
 use codepuppy_platform::web_surface::{
-    BackendOperation, EpochWipeReport, McpAppBinding, OffscreenCaptureSpec, SurfaceSpec, WalletOwner,
-    preview_document_url,
+    BackendOperation, EpochWipeReport, McpAppBinding, OffscreenCaptureSpec, SurfaceBounds, SurfacePlacement,
+    SurfaceSpec, WalletOwner, preview_document_url,
 };
 use codepuppy_platform::{
     EgressProxyHost, EgressTarget, HostTarget, ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend,
-    PreviewDocumentSource, ProxyFence, PtySessionSpec, PtySize, WebSurfaceError, directory_identity, host_target,
+    PreviewDocumentSource, ProxyFence, PtySessionSpec, PtySize, WebSurfaceError, WebSurfaceHandle, directory_identity,
+    host_target,
 };
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
@@ -90,6 +91,7 @@ use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
+use feature_workspace::FeatureAction as WorkspaceAction;
 use fixtures::endpoint;
 use packages::{PLUGIN_ENTRY, definition, host_code, install, pid, prefixed};
 use production::*;
@@ -188,11 +190,23 @@ impl Run {
     }
 
     fn send(&self, text: &str) {
+        save_own_key(&self.host, "sk-own");
         let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
         self.host.models_action(self.window, ModelsAction::Select(model)).unwrap();
         press_send(&self.host, self.window, text);
         self.host.flush_background();
     }
+}
+
+/// Saves the user's own key of the provider whose models the engine of these tests registers: without one
+/// nothing is sent to it.
+fn save_own_key(host: &DesktopHost, key: &str) {
+    let (provider, api_key) = (ProviderId::new("deepseek").unwrap(), Redacted::new(key.to_owned()));
+    let account = host.account_service().unwrap();
+    // Off the thread that draws, as the page saves it.
+    let save = move || account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
+    std::thread::spawn(save).join().unwrap();
+    host.account_changed();
 }
 
 fn settings_save(run: &Run) -> Acquired {
@@ -273,6 +287,7 @@ fn conversation_approval(run: &Run) -> Acquired {
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        last_agent: None,
     };
     host.session_history(session.clone(), history).map_err(failed("the history was refused"))?;
     host.open_chat_session(run.window, Some(session.clone())).map_err(failed("no chat"))?;
@@ -395,8 +410,8 @@ fn automation_run(run: &Run) -> Acquired {
     let due = run.host.tick_automations().map_err(failed("the due slot did not start"))?;
     let scheduled = running().ok_or_else(|| run.not("the due slot does not run"))?;
     ensure(due == 1, format!("{due} slots started"))?;
-    let starts = run.outside.engine.starts_for(EnginePurpose::Automation);
-    ensure(starts == 1, format!("{starts} engines started for it"))?;
+    let starts = EnginePurpose::ALL.map(|purpose| run.outside.engine.starts_for(purpose));
+    ensure(starts == [1, 0], format!("not on the primary engine alone: {starts:?}"))?;
     let separate = run.host.runtime_diagnostics().separate_activations();
     ensure(separate.get(&ActivationReason::ScheduledTask) == Some(&1), format!("started for {separate:?}"))?;
     // A minute later the user runs it again by hand, on the same engine.
@@ -648,6 +663,56 @@ fn every_web_surface_profile_opens_on_the_production_carrier() {
         assert_eq!(frame, shown.slot.is_none().then_some((1600, 1200)));
     }
     assert!(stored(&root), "the wallet session has its storage");
+}
+
+/// `web.surface`, EP-13: a web page of the workspace that is opened in a window is loaded by the
+/// carrier Production wires, from the bytes the host was let read, where the layout has its region. The
+/// polls the windows make bring it there, take it off another page and close it, without the thread that
+/// draws using the disk.
+#[test]
+fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_window_draws_it() {
+    const PAGE: &str = "<!doctype html><h1>季度报告</h1>";
+    let root = TempRoot::new("g6-preview", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let folder = PathBuf::from(outside.config().workspace.unwrap().as_str());
+    std::fs::write(folder.join("report.html"), PAGE).unwrap();
+    let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    host.set_surface(window, Surface::Workspace);
+    let step = |rt: &mut Runtime<WindowShell>| {
+        for _ in 0..2 {
+            host.flush_background();
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+            rt.settle_all();
+        }
+        host.poll_background();
+    };
+    step(&mut rt);
+    let used = host.runtime_diagnostics().frame().blocking_io();
+    let page = WebSurfaceHandle(1);
+    assert!(carrier.backend().surface(page).is_none(), "a start opens no web view");
+
+    host.workspace_action(window, WorkspaceAction::OpenFile { path: "report.html".to_owned() }).unwrap();
+    step(&mut rt);
+    let shown = carrier.backend().surface(page).expect("web.surface: nobody opened the view of the page");
+    assert_eq!(shown.document.unwrap().body.as_deref(), Some(PAGE.as_bytes()));
+    let key = Some(feature_workspace::PREVIEW_SURFACE_KEY);
+    let region = rt.elements().into_iter().find(|info| info.key.as_deref() == key).unwrap();
+    let [x, y, width, height] = region.rect.map(f32::round);
+    let bounds = SurfaceBounds { x: x as i32, y: y as i32, width: width as u32, height: height as u32 };
+    let placed = Some(SurfacePlacement::Attached { bounds, focused: false });
+    assert_eq!(carrier.placement(page), placed);
+
+    host.set_surface(window, Surface::Settings);
+    step(&mut rt);
+    assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached), "it covers no other page");
+    host.set_surface(window, Surface::Workspace);
+    step(&mut rt);
+    assert_eq!(carrier.placement(page), placed);
+    host.workspace_action(window, WorkspaceAction::CloseWorkspace).unwrap();
+    step(&mut rt);
+    assert!(carrier.backend().surface(page).is_none(), "closed with its folder");
+    assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "nothing of it is the UI thread's");
 }
 
 /// The directories below `Partitions/` of `root`.
@@ -962,6 +1027,7 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
         dormant(StartupPhase::L2);
 
         // The installation is not there yet: nothing is sent, nothing runs and nothing is final.
+        save_own_key(&host, "sk-own");
         let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
         host.models_action(window, ModelsAction::Select(model)).unwrap();
         press_send(&host, window, "hello engine");
@@ -1134,6 +1200,7 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     sign_in(&host, &outside, window, SUBJECT);
     outside.http.answer(200, &json!({ "results": [{ "title": "found" }] }));
 
+    save_own_key(&host, "sk-own");
     host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
     press_send(&host, window, "hello engine");
     // Nothing is polled: the thread of the host only waits for the engine it started.
@@ -1263,11 +1330,6 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
     let host = composed.desktop_host(outside.config());
     let ((first, _rt), (second, _other)) = (open_drawn(&host, Surface::Models), open_drawn(&host, Surface::Models));
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-    let store = |key: &str| {
-        let (provider, api_key) = (ProviderId::new(BYOK).unwrap(), Redacted::new(key.to_owned()));
-        host.account_service().unwrap().apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
-        host.account_changed();
-    };
     let process = || activator.process(EnginePurpose::Interactive).unwrap();
     let keys = || -> Vec<String> {
         process()
@@ -1284,7 +1346,7 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
         Some((timeline.generation()?, timeline.status().clone()))
     };
 
-    store("sk-one-first");
+    save_own_key(&host, "sk-one-first");
     for window in [first, second] {
         let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
         host.models_action(window, ModelsAction::Select(model)).unwrap();
@@ -1295,7 +1357,7 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
     let (earlier, pid) = (running(&host).unwrap().0, process().pid());
     assert_eq!(keys(), ["first"]);
 
-    store("sk-two-later");
+    save_own_key(&host, "sk-two-later");
     press_send(&host, second, "hello engine");
     poll_until(&host, "the key in the running engine", |_| keys() == ["first", "later"]);
     for _ in 0..50 {
@@ -1440,8 +1502,18 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
     let egress = composed.environment.egress.clone().unwrap();
     assert!(listener.0.lock().unwrap().is_empty(), "composing opens no port");
 
-    let start = |purpose, epoch, generation| EngineStart {
-        purpose,
+    // U-28: there is one engine and one proxy, whatever the engine is needed for.
+    let primary = egress.proxy(EnginePurpose::Interactive);
+    assert!(Arc::ptr_eq(primary, egress.proxy(EnginePurpose::Automation)), "a second engine has a proxy");
+    let engine = composed.environment.engine.clone().unwrap();
+    let second = EngineDemand { purpose: EnginePurpose::Automation, ..EngineDemand::user("test") };
+    let refused = engine.request_blocking(LeaseOwner::Application, second).unwrap_err();
+    assert!(matches!(&refused, AcquireError::StartFailed(why) if why.code.as_str() == "engine-not-primary"));
+    let run = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+    assert_eq!(run.purpose, EnginePurpose::Interactive);
+
+    let start = |epoch, generation| EngineStart {
+        purpose: EnginePurpose::Interactive,
         account_epoch: AccountEpoch::new(epoch),
         generation: EngineGeneration::new(generation),
         cancel: CancelFlag::default(),
@@ -1451,8 +1523,9 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         Some(lines.map(str::to_owned).collect())
     };
     let (mut ports, mut credentials) = (Vec::new(), Vec::new());
-    for (purpose, generation) in [(EnginePurpose::Interactive, 2), (EnginePurpose::Automation, 3)] {
-        let spec = activator.spec(&start(purpose, 1, generation)).unwrap();
+    // The engine and the one that takes its place.
+    for generation in [2, 3] {
+        let spec = activator.spec(&start(1, generation)).unwrap();
         let port = spec.bootstrap.egress_proxy_port.expect("the engine is told where its proxy is");
         TcpStream::connect(("127.0.0.1", port)).expect("the proxy accepts before the engine starts");
         // The temporary folder of macOS is reached through a link; the engine is told the folder it
@@ -1464,22 +1537,18 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
             let only = format!("(allow network-outbound (remote ip \"localhost:{port}\"))");
             assert_eq!(ways_out(&spec), Some(vec![only]), "the fence opens that port and no other");
         }
-        assert_eq!(egress.proxy(purpose).current_fence().engine_generation, EngineGeneration::new(generation));
+        assert_eq!(primary.current_fence().engine_generation, EngineGeneration::new(generation));
         ports.push(port);
         credentials.push(spec.egress_credential.expect("the engine is given what its proxy asks for"));
     }
-    assert_ne!(ports[0], ports[1], "each engine has a proxy of its own");
-    assert_ne!(credentials[0], credentials[1], "and a credential of its own");
-    let interactive = egress.proxy(EnginePurpose::Interactive);
-    assert_eq!(interactive.current_fence().engine_generation, EngineGeneration::new(2), "the automation left it alone");
+    assert_eq!(ports[0], ports[1], "the next engine finds the same port");
+    assert_ne!(credentials[0], credentials[1], "each engine has a credential of its own");
 
-    // The next engine finds the same port; a start the account left behind takes nothing back.
-    let next = activator.spec(&start(EnginePurpose::Interactive, 1, 4)).unwrap();
-    assert_eq!(next.bootstrap.egress_proxy_port, Some(ports[0]));
+    // A start the account left behind takes nothing back.
     egress.account_changed(AccountEpoch::new(2));
-    let late = activator.spec(&start(EnginePurpose::Interactive, 1, 5)).unwrap_err();
+    let late = activator.spec(&start(1, 5)).unwrap_err();
     assert_eq!(late.code.as_str(), "engine-start-superseded");
-    assert_eq!(interactive.current_fence().account_epoch, AccountEpoch::new(2));
+    assert_eq!(primary.current_fence().account_epoch, AccountEpoch::new(2));
 }
 
 /// Every destination is the server of the test: nothing leaves this computer.

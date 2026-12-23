@@ -272,11 +272,6 @@ messages! {
     SettingsOpenFilesWithReset = "settings.open-files-with.reset" { zh: "改用系统默认", en: "Use the system default" }
     SettingsOpenFilesWithApply = "settings.open-files-with.apply" { zh: "应用编辑器", en: "Apply editor" }
     SettingsFontsApply = "settings.fonts.apply" { zh: "应用字体", en: "Apply fonts" }
-    SettingsAutoApprove = "settings.auto-approve" { zh: "自动批准工具请求", en: "Approve tool requests automatically" }
-    SettingsAutoApproveHint = "settings.auto-approve.hint" {
-        zh: "开启后，工具请求不再逐次询问",
-        en: "When on, tool requests aren’t asked one by one."
-    }
     SettingsMemoryInject = "settings.memory.inject" { zh: "在对话中带入记忆", en: "Bring memory into conversations" }
     SettingsMemoryMaxItems = "settings.memory.max-items" { zh: "每次最多带入条数", en: "Most memory items per conversation" }
     SettingsMemoryText = "settings.memory.text" { zh: "记忆内容", en: "Memory" }
@@ -457,6 +452,14 @@ messages! {
     CustomizationConnectorFailed = "customization.connector.failed" { zh: "连接失败", en: "Connection failed" }
     CustomizationCatalogLabel = "customization.catalog.label" { zh: "可安装的扩展", en: "Extensions you can install" }
     CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
+    CustomizationImportPath = "customization.import.path" {
+        zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",
+        en: "Path of an MCP configuration, a SKILL.md or an agent’s Markdown file"
+    }
+    CustomizationImportFailed = "customization.import.failed" {
+        zh: "没有导入：这个文件读不了，或者里面没有 MCP 服务器、技能或助手",
+        en: "Nothing was imported: the file can’t be read, or has no MCP server, skill or agent in it."
+    }
     CustomizationOptionsLabel = "customization.options.label" { zh: "扩展选项", en: "Extension options" }
     CustomizationOptionsSave = "customization.options.save" { zh: "保存选项", en: "Save options" }
     CustomizationInstallConfirm = "customization.install.confirm" { zh: "确认安装", en: "Confirm install" }
@@ -569,6 +572,7 @@ messages! {
     ConversationNew = "conversation.new" { zh: "新建对话", en: "New chat" }
     ConversationSessionsLabel = "conversation.sessions.label" { zh: "历史对话", en: "Past chats" }
     ConversationSessionsSearch = "conversation.sessions.search" { zh: "搜索对话", en: "Search chats" }
+    ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }
     ElicitationSubmit = "conversation.elicitation.submit" { zh: "提交回答", en: "Submit answer" }
     ElicitationCancel = "conversation.elicitation.cancel" { zh: "取消提问", en: "Cancel question" }
     ElicitationTimedOut = "conversation.elicitation.timed-out" { zh: "提问已超时", en: "The question timed out" }
@@ -868,6 +872,7 @@ impl I18nCatalog {
             | Node::Text { .. }
             | Node::Code { .. }
             | Node::RasterImage { .. }
+            | Node::NativeRegion { .. }
             | Node::ApprovalBanner { .. } => {}
             Node::Heading { message, .. }
             | Node::Notice { message, .. }
@@ -963,6 +968,7 @@ mod tests {
             (Message::ConversationNew, "新建对话", "New chat"),
             (Message::ConversationSessionsLabel, "历史对话", "Past chats"),
             (Message::ConversationSessionsSearch, "搜索对话", "Search chats"),
+            (Message::ConversationUntitled, "未命名对话", "Untitled chat"),
             (Message::ElicitationSubmit, "提交回答", "Submit answer"),
             (Message::ElicitationCancel, "取消提问", "Cancel question"),
             (Message::ElicitationTimedOut, "提问已超时", "The question timed out"),

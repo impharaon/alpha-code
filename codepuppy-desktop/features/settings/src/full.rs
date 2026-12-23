@@ -31,7 +31,6 @@ const MEMORY_LIMIT_KEY: &str = "settings/memory-max-items";
 const KEYBINDS_RESET: &str = "settings.keybinds.reset";
 const FONTS_RESET: &str = "settings.fonts.reset";
 const OPEN_FILES_WITH_RESET: &str = "settings.open-files-with.reset";
-const AUTO_APPROVE_COMMAND: &str = "settings.auto-approve";
 const MEMORY_INJECT_COMMAND: &str = "settings.memory.inject";
 const MEMORY_SAVE: &str = "settings.memory.save";
 const MEMORY_RELOAD: &str = "settings.memory.reload";
@@ -41,6 +40,12 @@ const MEMORY_CANDIDATE_BUTTONS: [ActionListButton; 2] = [
     ActionListButton { part: "confirm", message: Message::SettingsMemoryCandidateConfirm.key() },
     ActionListButton { part: "dismiss", message: Message::SettingsMemoryCandidateDismiss.key() },
 ];
+/// What the user allowed for good, each with its button to take it back.
+pub const SAVED_RULES: &str = "settings/saved-rules";
+const SAVED_RULES_SECTION: &str = "settings/saved-rules-section";
+const REVOKE_BUTTON: ActionListButton = ActionListButton { part: "revoke", message: Message::ModelsCustomRemove.key() };
+/// Says that this system has no sandbox, whatever tier a chat is in.
+pub const NO_OS_SANDBOX: &str = "settings/no-os-sandbox";
 const ENDPOINTS_RESET: &str = "settings.endpoints.reset";
 const OPEN_FILES_WITH_APPLY: &str = "settings.open-files-with.apply";
 const FONTS_APPLY: &str = "settings.fonts.apply";
@@ -637,6 +642,29 @@ impl std::fmt::Debug for CapabilityDocumentView {
     }
 }
 
+/// One call the user allowed for good: an engine permission action and what it is allowed for.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SavedRuleView {
+    pub action: String,
+    pub resource: String,
+}
+
+impl SavedRuleView {
+    /// The rule in the user's words where it has some: a folder or a command as it is, anything else with
+    /// the action it allows (`capabilityContent` of `settings-tools.tsx`).
+    fn label(&self) -> String {
+        let resource = self.resource.as_str();
+        match self.action.as_str() {
+            "external_directory" => resource.strip_suffix("/*").or_else(|| resource.strip_suffix("\\*")),
+            "shell" | "bash" => resource.strip_suffix(" *"),
+            action if resource == "*" => Some(action),
+            action => return format!("{action} · {resource}"),
+        }
+        .unwrap_or(resource)
+        .to_owned()
+    }
+}
+
 /// Everything the full page shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
@@ -649,6 +677,10 @@ pub struct ViewProps {
     pub memory: MemoryProjectionView,
     /// The capability document; `None` until it was read, or where no editor of it is connected.
     pub capability: Option<CapabilityDocumentView>,
+    /// What the user allowed for good where the window works, for the account that is signed in.
+    pub saved_rules: Vec<SavedRuleView>,
+    /// Whether this system confines what the assistant runs.
+    pub os_sandbox: bool,
     /// A clear of stored data runs; no other can start.
     pub clearing: bool,
     /// The model this window would send on waits for a membership or wallet balance.
@@ -737,7 +769,6 @@ pub enum FeatureAction {
     SetTheme(ThemeChoice),
     /// Drops the overrides of every listed command; overrides of other surfaces are kept.
     ResetKeybinds,
-    SetAutoApprove(bool),
     SetMemoryInject(bool),
     SetMemoryMaxItems(u32),
     /// Write the shown memory text.
@@ -760,6 +791,8 @@ pub enum FeatureAction {
     ResetEndpoints,
     /// Store this text as the capability document.
     SaveCapability(String),
+    /// Take back a call the user allowed for good: it is asked about again from now on.
+    RevokeRule(SavedRuleView),
     /// Open the Code Puppy account page, where a membership or balance is topped up.
     OpenAccount,
     /// Sign out and forget every stored credential.
@@ -784,7 +817,6 @@ impl FeatureAction {
             Self::SetFont(slot, family) => slot.slot(ui).clone_from(family),
             Self::ResetFonts => FontSlot::ALL.into_iter().for_each(|slot| slot.slot(ui).clear()),
             Self::ResetKeybinds => ui.keybinds.retain(|id, _| Command::from_id_str(id).is_none()),
-            Self::SetAutoApprove(on) => ui.permissions.auto_approve = *on,
             Self::SetMemoryInject(on) => ui.memory.inject = *on,
             Self::SetMemoryMaxItems(limit) if MEMORY_MAX_ITEMS.contains(limit) => ui.memory.max_items = *limit,
             Self::ApplyText(fields) => {
@@ -833,6 +865,7 @@ impl FeatureAction {
             | Self::SetEndpoint(..)
             | Self::ResetEndpoints
             | Self::SaveCapability(_)
+            | Self::RevokeRule(_)
             | Self::OpenAccount
             | Self::ClearCredentials
             | Self::ClearData
@@ -1138,16 +1171,26 @@ fn keybinds(shortcuts: &ShortcutReport) -> Vec<Node> {
     nodes
 }
 
-fn permissions(ui: &CodePuppySettings) -> Vec<Node> {
-    vec![
-        Node::Switch {
-            key: "settings/auto-approve",
-            message: Message::SettingsAutoApprove.key(),
-            on: ui.permissions.auto_approve,
-            command: AUTO_APPROVE_COMMAND,
-        },
-        Node::Notice { key: "settings/auto-approve-hint", message: Message::SettingsAutoApproveHint.key() },
-    ]
+/// What holds for every chat. What one may do without asking is its own tier, chosen in the chat (U-27).
+fn permissions(props: &ViewProps) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    if !props.os_sandbox {
+        nodes.push(Node::Notice { key: NO_OS_SANDBOX, message: Message::PermissionNoOsSandbox.key() });
+    }
+    if !props.saved_rules.is_empty() {
+        nodes.push(Node::Section {
+            key: SAVED_RULES_SECTION,
+            title_message: Message::ApprovalAllowAlways.key(),
+            children: vec![Node::ActionList {
+                key: SAVED_RULES,
+                label_message: Message::ApprovalAllowAlways.key(),
+                buttons: vec![REVOKE_BUTTON],
+                entries: props.saved_rules.iter().map(SavedRuleView::label).collect(),
+                enabled: true,
+            }],
+        });
+    }
+    nodes
 }
 
 /// The capability document as text and its save button. A refused save shows where every refused edit
@@ -1374,8 +1417,8 @@ fn section_body(props: &ViewProps) -> Vec<Node> {
         SettingsSectionTab::Appearance => appearance(props, ui, props.theme),
         SettingsSectionTab::Keybinds => ui.map(|_| keybinds(&props.shortcuts)).unwrap_or_default(),
         SettingsSectionTab::Permissions => {
-            let mut nodes = ui.map(permissions).unwrap_or_default();
-            // The document is not a preference: it stays editable when those cannot be read.
+            // None of this is a preference: it stays when those cannot be read.
+            let mut nodes = permissions(props);
             nodes.extend(props.capability.iter().flat_map(|document| capability(props, document)));
             nodes
         }
@@ -1475,7 +1518,6 @@ fn command_action(props: &ViewProps, id: &str) -> Option<FeatureAction> {
         return Some(FeatureAction::SetSoundEnabled(kind, !kind.sound_enabled(&ui.sounds)));
     }
     match id {
-        AUTO_APPROVE_COMMAND => Some(FeatureAction::SetAutoApprove(!ui.permissions.auto_approve)),
         MEMORY_INJECT_COMMAND => Some(FeatureAction::SetMemoryInject(!ui.memory.inject)),
         KEYBINDS_RESET => props.shortcuts.has_overrides().then_some(FeatureAction::ResetKeybinds),
         FONTS_RESET => {
@@ -1510,6 +1552,7 @@ fn choose_action(props: &ViewProps, listbox: &str, index: usize) -> Option<Featu
         TABS_KEY => return SettingsSectionTab::ALL.get(index).copied().map(FeatureAction::SelectSection),
         THEME_KEY => return ThemeChoice::ALL.get(index).copied().map(FeatureAction::SetTheme),
         MEMORY_CANDIDATES_KEY => return candidate_action(props, index),
+        SAVED_RULES => return props.saved_rules.get(index).cloned().map(FeatureAction::RevokeRule),
         _ => {}
     }
     let ui = props.settings.as_ref()?;
@@ -1546,6 +1589,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     match intent {
         UiIntent::Command(id) => command_action(props, id),
         UiIntent::Choose { listbox, index } => choose_action(props, listbox, index),
+        UiIntent::Placed { .. } => None,
     }
 }
 

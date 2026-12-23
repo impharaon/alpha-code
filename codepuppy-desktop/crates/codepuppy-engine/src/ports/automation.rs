@@ -3,7 +3,9 @@
 //! mark after it, once nothing the turn left in the background can wake the session again: each such
 //! wake goes on with the same turn and ends it with an idle mark of its own.
 
-use codepuppy_automation::{AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe, TurnOutcome};
+use codepuppy_automation::{
+    AUTOMATIC_AGENT, AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe, TurnOutcome,
+};
 use codepuppy_contracts::entities::{MessageId, PartId, PreviewResourceRef, StagedPromptRef, TurnId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::session::PromptDelivery;
@@ -15,9 +17,9 @@ use crate::connection::EngineConnectionHandle;
 use crate::connection::history::{EngineReadError, read_active, read_background, read_messages};
 use crate::session_shapes::{delivery_name, delivery_of, text};
 
-/// Marks a prompt as the start of an automation run; the desktop's session list and the engine's
-/// extension read it (docs/specs/desktop-execution-feedback/design.md).
-const RUN_METADATA_KEY: &str = "codepuppyAutomationRunId";
+/// Marks a prompt as the start of an automation run, and the session it runs in; the desktop's session
+/// list and the engine's extension read it (docs/specs/desktop-execution-feedback/design.md).
+pub(crate) const RUN_METADATA_KEY: &str = "codepuppyAutomationRunId";
 /// Marks a prompt the engine sent itself to go on.
 const CONTINUE_METADATA_KEY: &str = "codepuppyContinue";
 /// Messages read per page when a turn is looked for; an automation's own turn is recent.
@@ -159,10 +161,13 @@ impl EngineConnectionHandle {
 impl AutomationEnginePort for EngineConnectionHandle {
     fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
         let staged = &request.staged;
-        // The run minted its session's id, and a repeated create returns the same session.
-        let directory = self.default_directory().map(|directory| self.directories().to_engine(directory)).transpose();
+        // The run minted its session's id, and a repeated create returns the same session. Everything the
+        // engine does for a session it does in the folder that was named here.
+        let directory = request.workspace_directory.as_ref().or_else(|| self.default_directory());
+        let directory = directory.map(|directory| self.directories().to_engine(directory)).transpose();
         let directory = directory.map_err(|_| MutationFailure::definite(EngineRefusal::InvalidRequest))?;
-        self.create_session(&staged.session_id, directory.as_deref()).map_err(|refusal| {
+        let run = Some(staged.run_id.as_str());
+        self.create_session(&staged.session_id, directory.as_deref(), run).map_err(|refusal| {
             MutationFailure::definite(match refusal {
                 SessionRefusal::Invalid => EngineRefusal::InvalidRequest,
                 SessionRefusal::Missing | SessionRefusal::Unavailable | SessionRefusal::Unanswered(_) => {
@@ -176,6 +181,8 @@ impl AutomationEnginePort for EngineConnectionHandle {
             "delivery": delivery_name(request.delivery),
             "resume": request.resume,
             "metadata": { RUN_METADATA_KEY: staged.run_id.as_str() },
+            // The engine goes by the agent of the session; this one says that the prompt is for no other.
+            "agent": AUTOMATIC_AGENT,
         });
         self.post_prompt(&staged.session_id, &body).map_err(|failure| match failure {
             MutationFailure::Definite { error } => MutationFailure::definite(error.into()),

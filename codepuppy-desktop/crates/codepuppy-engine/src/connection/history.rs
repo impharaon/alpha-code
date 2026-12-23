@@ -1,23 +1,27 @@
 //! Read-only views of a session: its whole history with what is queued and running, and the
-//! approvals it waits for.
+//! approvals it waits for; and of a folder: its sessions, and the questions that wait there.
 //!
 //! The read order makes the history safe to merge: the place in the event stream is taken first,
 //! then the inbox is read before the messages. A prompt delivered in between is found in both and
 //! kept once, as a message; one that arrives later is on the live stream.
 
-use codepuppy_contracts::entities::SessionId;
-use codepuppy_session::HistorySnapshot;
+use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
+use codepuppy_session::{HistorySnapshot, LastAgent, ListedChat};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, ExchangeFailure};
-use crate::session_shapes::{project_history, queued_prompt, text};
-use crate::sse::EngineApproval;
+use crate::ports::RUN_METADATA_KEY;
+use crate::session_shapes::{last_prompt, project_history, queued_prompt, text};
+use crate::sse::{EngineApproval, EngineElicitation};
 
-/// Messages read per request; the engine allows no more.
+/// Entries read per request; the engine allows no more messages.
 const PAGE: &str = "200";
+/// What the shipped application begins the name of a session with that nobody attends
+/// (`packages/ui-mac/src/main/automation-scheduler.ts`); its list leaves them out by it.
+const UNATTENDED_TITLE: &str = "⏱ 自动化";
 /// Most pages read before the listing is taken for one that never ends.
 const MAX_PAGES: usize = 5_000;
 
@@ -117,6 +121,55 @@ fn read_all_messages(connection: &EngineConnectionHandle, session: &SessionId) -
     Err(EngineReadError::Malformed)
 }
 
+/// What the engine keeps about a session besides its messages.
+fn read_info(connection: &EngineConnectionHandle, session: &SessionId) -> Result<Value, EngineReadError> {
+    let mut answer = read(connection, &EngineRequest::get(&["api", "session", session.as_str()]))?;
+    answer.get_mut("data").map(Value::take).ok_or(EngineReadError::Malformed)
+}
+
+/// The conversations of `directory`, the latest first: no subagent's session, none the user archived, none
+/// an automation ran in, and none in which nothing was ever said.
+pub(super) fn list(
+    connection: &EngineConnectionHandle,
+    directory: &CanonicalDirectory,
+) -> Result<Vec<ListedChat>, EngineReadError> {
+    let directory = connection.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
+    let mut chats = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let request = EngineRequest::get(&["api", "session"])
+            .query("directory", &directory)
+            .query("parentID", "null")
+            .query("archived", "false")
+            .query("order", "desc")
+            .query("limit", PAGE);
+        let request = match &cursor {
+            Some(cursor) => request.query("cursor", cursor),
+            None => request,
+        };
+        let page = read(connection, &request)?;
+        let sessions = page.get("data").and_then(Value::as_array).ok_or(EngineReadError::Malformed)?;
+        chats.extend(sessions.iter().filter_map(listed_chat));
+        cursor = page.get("cursor").and_then(|cursor| text(cursor, "next")).map(str::to_owned);
+        if cursor.is_none() || sessions.is_empty() {
+            return Ok(chats);
+        }
+    }
+    Err(EngineReadError::Malformed)
+}
+
+fn listed_chat(info: &Value) -> Option<ListedChat> {
+    let time = info.get("time")?;
+    let title = text(info, "title").filter(|title| !title.trim().is_empty());
+    let of_a_run = info.get("metadata").is_some_and(|metadata| metadata.get(RUN_METADATA_KEY).is_some());
+    let ever_ran = time.get("busy").or_else(|| time.get("idle")).is_some();
+    if of_a_run || title.is_some_and(|title| title.starts_with(UNATTENDED_TITLE)) || (title.is_none() && !ever_ran) {
+        return None;
+    }
+    let updated_ms = time.get("updated").and_then(Value::as_u64)?;
+    Some(ListedChat { session: SessionId::new(text(info, "id")?).ok()?, title: title.map(str::to_owned), updated_ms })
+}
+
 pub(super) fn fetch(
     connection: &EngineConnectionHandle,
     session: &SessionId,
@@ -125,6 +178,14 @@ pub(super) fn fetch(
     let running = read_active(connection, session)?;
     let inbox = read_inbox(connection, session)?;
     let stored = read_all_messages(connection, session)?;
+    let last_agent = last_prompt(&stored, &inbox).and_then(|(message_id, agent)| {
+        // What the messages do not say the session does. Unread, it is unknown, and the history stays good.
+        let agent = match agent {
+            None => text(&read_info(connection, session).ok()?, "agent").map(str::to_owned),
+            named => named,
+        };
+        Some(LastAgent { message_id, agent })
+    });
 
     let mut projector = lock(connection.projector());
     let (messages, turns) = project_history(&stored, projector.displays());
@@ -138,7 +199,19 @@ pub(super) fn fetch(
         .filter(|item| !delivered(item.id.as_str()))
         .collect();
     let execution = if running { HistoryExecution::Running { turn_id } } else { HistoryExecution::Idle };
-    Ok(HistorySnapshot { generation: connection.generation(), seq, messages, execution, inbox })
+    Ok(HistorySnapshot { generation: connection.generation(), seq, messages, execution, inbox, last_agent })
+}
+
+/// The questions that wait for an answer in `directory`, those of its sessions and those of none.
+pub(super) fn fetch_elicitations(
+    connection: &EngineConnectionHandle,
+    directory: &CanonicalDirectory,
+) -> Result<Vec<EngineElicitation>, EngineReadError> {
+    let directory = connection.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
+    let request = EngineRequest::get(&["api", "form"]).query("location[directory]", &directory);
+    let forms = read_list(connection, &request)?;
+    let mut projector = lock(connection.projector());
+    Ok(forms.iter().filter_map(|form| projector.adopt_elicitation(form, Some(&directory))).collect())
 }
 
 pub(super) fn fetch_approvals(
@@ -149,9 +222,8 @@ pub(super) fn fetch_approvals(
     if requests.is_empty() {
         return Ok(Vec::new());
     }
-    let info = read(connection, &EngineRequest::get(&["api", "session", session.as_str()]))?;
-    let directory =
-        info.get("data").and_then(|session| session.get("location")).and_then(|location| text(location, "directory"));
+    let info = read_info(connection, session)?;
+    let directory = info.get("location").and_then(|location| text(location, "directory"));
     let mut projector = lock(connection.projector());
     Ok(requests.iter().filter_map(|request| projector.adopt_approval(request, directory)).collect())
 }

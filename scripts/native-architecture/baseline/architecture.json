@@ -237,7 +237,7 @@
         "writer": "engine-config-projection",
         "resolver": "packages/ui-mac/src/main/engine-config-inputs.ts",
         "purposeType": "packages/schema/src/codepuppy-runtime-plugins.ts",
-        "purposes": ["interactive", "automation"]
+        "purposes": ["interactive"]
       },
       "credentials": {"mode": "isolated"},
       "packagesDb": {"mode": "transaction", "writer": "packages-ledger"},

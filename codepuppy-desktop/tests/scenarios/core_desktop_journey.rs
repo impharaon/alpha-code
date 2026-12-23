@@ -514,6 +514,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         ],
         execution: HistoryExecution::Running { turn_id: Some(turn.clone()) },
         inbox: Vec::new(),
+        last_agent: None,
     };
     let report = host_of(&rt).session_history(session.clone(), history).unwrap();
     assert_eq!(report.user_messages, vec![user_message.clone()]);

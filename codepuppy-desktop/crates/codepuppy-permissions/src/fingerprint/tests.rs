@@ -7,7 +7,7 @@ use codepuppy_contracts::entities::{RiskClassification, ToolOrigin};
 
 use super::*;
 use crate::egress_cua::EgressDestination;
-use crate::tests::support::{WORKSPACE, digest, dir, facts, mcp_facts, target, tool, write_facts};
+use crate::tests::support::{WORKSPACE, digest, dir, facts, mcp_facts, target, tool, write_facts, writes_facts};
 
 fn destination(host: &str, port: u16) -> EgressDestination {
     EgressDestination::new(host, port).unwrap()
@@ -30,6 +30,18 @@ fn identical_facts_give_one_canonical_text_and_fingerprint() {
     let write = write_facts(target("/work/repo/out", "/work/repo/out", u64::MAX, 7));
     let text = canonical_approval_json(&write);
     assert!(text.contains(r#""deviceId":"18446744073709551615","inodeId":"7""#), "{text}");
+    // One target reads as it always has; several are their list, in the order of the card.
+    let one = |inode: u64, path: &str| {
+        format!(
+            r#"{{"canonicalDir":"{path}","deviceId":"1","inodeId":"{inode}","isProtectedSubpath":false,"requestedPath":"{path}"}}"#
+        )
+    };
+    let targets = [target("/a", "/a", 1, 1), target("/b", "/b", 1, 2)];
+    let [first, second] = [one(1, "/a"), one(2, "/b")];
+    let single = canonical_approval_json(&write_facts(targets[0].clone()));
+    assert!(single.contains(&format!(r#""targetIdentity":{first},"#)), "{single}");
+    let several = canonical_approval_json(&writes_facts(targets.to_vec()));
+    assert!(several.contains(&format!(r#""targetIdentity":[{first},{second}],"#)), "{several}");
 }
 
 #[test]
@@ -43,12 +55,23 @@ fn every_fact_that_changes_the_call_changes_the_fingerprint() {
     };
     vary(&|f| f.normalized_resources.push(String::from("--force")));
     vary(&|f| f.normalized_resources = vec![String::from("/work/repo/out/other.txt")]);
-    vary(&|f| f.target_identity.as_mut().unwrap().inode_id = 101);
-    vary(&|f| f.target_identity.as_mut().unwrap().device_id = 2);
-    vary(&|f| f.target_identity.as_mut().unwrap().canonical_dir = dir("/etc"));
-    vary(&|f| f.target_identity.as_mut().unwrap().requested_path = String::from("/work/repo/link"));
-    vary(&|f| f.target_identity.as_mut().unwrap().is_protected_subpath = true);
-    vary(&|f| f.target_identity = None);
+    let shown = target("/work/repo/out", "/work/repo/out", 1, 100);
+    let other = target("/work/other", "/work/other", 1, 200);
+    for targets in [
+        vec![DirectoryTargetIdentity { inode_id: 101, ..shown.clone() }],
+        vec![DirectoryTargetIdentity { device_id: 2, ..shown.clone() }],
+        vec![DirectoryTargetIdentity { canonical_dir: dir("/etc"), ..shown.clone() }],
+        vec![DirectoryTargetIdentity { requested_path: String::from("/work/repo/link"), ..shown.clone() }],
+        vec![DirectoryTargetIdentity { is_protected_subpath: true, ..shown.clone() }],
+        vec![],
+        // One more, the same ones in another order, and a change of the last alone.
+        vec![shown.clone(), other.clone()],
+        vec![other.clone(), shown.clone()],
+        vec![shown.clone(), DirectoryTargetIdentity { inode_id: 201, ..other }],
+        vec![shown.clone(), shown],
+    ] {
+        vary(&|f| f.target_identity = DirectoryTargets::new(targets.clone()));
+    }
     vary(&|f| f.binding_evidence_digest = Some(digest(1)));
     vary(&|f| f.canonical_tool_id = tool("builtin::edit"));
     vary(&|f| f.origin = ToolOrigin::Plugin);

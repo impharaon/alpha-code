@@ -2,11 +2,13 @@
 //!
 //! The converter is a pure function of the verified bytes and the bounds of its job, so an adapter
 //! can run it on any thread. It reads and runs nothing else: no macro, link, embedded object or
-//! external entity. It carries the text in reading order and neither the layout nor the pictures,
-//! which every rendition says of itself ([`OfficeAdvisory::TextOnly`]). Bytes that are not a document
+//! external entity. It carries the text in reading order with its headings and tables set apart, and
+//! neither how it looks nor the pictures, which every rendition says of itself
+//! ([`OfficeAdvisory::TextOnly`]). Bytes that are not a document
 //! of the job's format convert to nothing.
 
-mod inflate;
+pub(crate) mod inflate;
+mod layout;
 mod ooxml;
 mod pdf;
 pub(crate) mod xml;

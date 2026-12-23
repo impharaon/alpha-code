@@ -5,7 +5,7 @@
 use codepuppy_contracts::entities::{CloudJobId, InboxItemId, SessionId, TurnId};
 use codepuppy_contracts::session::PromptDelivery;
 
-use crate::{DockEffect, MediaKind, PrefetchEffect, PrefetchKey, SessionEffect};
+use crate::{DockEffect, ElicitationReply, MediaKind, PrefetchEffect, PrefetchKey, SessionEffect};
 
 /// One engine control the session domain or the page asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +36,11 @@ pub enum ControlFailure {
 /// The engine controls a session needs besides sending.
 pub trait EngineControlPort: Send + Sync {
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure>;
+    /// Tells the engine what the user made of a question it asked, once. An engine that asks none takes
+    /// no answer.
+    fn settle_elicitation(&self, _reply: &ElicitationReply) -> Result<(), ControlFailure> {
+        Err(ControlFailure::Refused)
+    }
 }
 
 /// The engine control for each piece of work the session domain handed back, in order.

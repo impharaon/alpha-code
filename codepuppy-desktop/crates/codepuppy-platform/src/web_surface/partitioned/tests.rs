@@ -7,9 +7,10 @@ use std::time::Duration;
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId};
 use codepuppy_contracts::primitives::Redacted;
 
+use super::super::EpochWipeReport;
 use super::super::{
     BackendOperation, HTML_PREVIEW_CSP, ManagedWebSurfaceCarrier, McpAppBinding, SurfaceBounds, SurfaceSpec,
-    WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError, policy_for, preview_document_url,
+    WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError, WebsiteSession, policy_for, preview_document_url,
 };
 use super::*;
 use crate::hardening::owner_only_effective;
@@ -258,11 +259,11 @@ fn a_wipe_that_waits_for_the_disk_holds_up_no_surface() {
     let root = DataRoot::new();
     let carrier = Arc::new(root.run(1));
     open_wallet(&carrier, 1);
-    let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(1)).unwrap();
     let (reached, at_the_disk) = mpsc::channel();
     let (answer, answered) = mpsc::channel::<()>();
     let answered = Mutex::new(answered);
     carrier.begin_account_epoch(AccountEpoch::new(2), WalletOwner::Nobody);
+    let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(2)).unwrap();
     carrier.backend().watch_disk(move || {
         reached.send(()).ok();
         answered.lock().unwrap().recv_timeout(Duration::from_secs(5)).ok();
@@ -494,4 +495,90 @@ fn a_wallet_that_cannot_be_stored_is_not_open() {
     let refused = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1));
     assert_eq!(refused, Err(WebSurfaceError::Backend(BackendOperation::Create)));
     assert_eq!(fs::read(root.partitions()).unwrap(), b"a file");
+}
+
+const WALLET_URL: &str = "https://wallet.example.com/wallet";
+
+fn session(name: &str, ticket: &str) -> WebsiteSession {
+    let expires_at = UtcTimestamp::from_epoch_millis(1_800_000_000_000);
+    WebsiteSession { account: account(name), ticket: Redacted::new(ticket.to_owned()), expires_at }
+}
+
+#[test]
+fn a_wallet_is_signed_in_with_a_cookie_of_its_partition_that_no_file_and_no_script_gives_away() {
+    let root = DataRoot::new();
+    let carrier = root.run(1);
+    let epoch = AccountEpoch::new(2);
+    carrier.begin_account_epoch(epoch, WalletOwner::SignedIn(account("b")));
+    let handle = carrier.open_wallet(epoch, WALLET_URL, session("b", "ticket-of-b")).unwrap();
+    let shown = carrier.backend().surface(handle).unwrap();
+    assert_eq!(shown.document.unwrap().url, WALLET_URL);
+    let cookie = carrier.backend().session_cookie(handle).unwrap();
+    let header = "alpha_session=ticket-of-b; Path=/; HttpOnly; SameSite=Lax; Secure";
+    assert_eq!((cookie.header().expose_secret().as_str(), cookie.origin()), (header, &wallet_origin()));
+    assert_eq!(cookie.expires_at(), session("b", "").expires_at);
+    assert!(!format!("{cookie:?}").contains("ticket-of-b"));
+
+    let file = shown.storage.unwrap().join(SESSION_FILE);
+    let sealed = fs::read(&file).unwrap();
+    assert!(!sealed.windows(6).any(|bytes| bytes == b"ticket"));
+    assert_ne!(owner_only_effective(&file).unwrap(), Some(false));
+    // Only the process that sealed it can open it, and only as long as nobody changed it.
+    fs::write(&file, &sealed[..sealed.len() - 1]).unwrap();
+    assert_eq!(carrier.backend().session_cookie(handle), None);
+    fs::write(&file, &sealed).unwrap();
+    assert!(carrier.backend().session_cookie(handle).is_some());
+    let later = root.run(1);
+    later.begin_account_epoch(epoch, WalletOwner::Restored(account("b")));
+    let restored = later.open_surface(&SurfaceSpec::WalletSession, epoch).unwrap();
+    assert_eq!(later.backend().surface(restored).unwrap().storage.as_deref(), file.parent());
+    assert_eq!(later.backend().session_cookie(restored), None);
+
+    // Asked for again it goes on in the same partition, with the newer session.
+    assert_eq!(carrier.open_wallet(epoch, WALLET_URL, session("b", "newer")), Ok(handle));
+    let newer = carrier.backend().session_cookie(handle).unwrap().header();
+    assert!(newer.expose_secret().starts_with("alpha_session=newer;"));
+    // On this computer itself there is no https to ask for.
+    let local = carrier.open_wallet(epoch, "http://127.0.0.1:5173/wallet", session("b", "local")).unwrap();
+    assert_eq!(carrier.policy(handle), None, "one wallet of the account is open at a time");
+    let header = carrier.backend().session_cookie(local).unwrap().header();
+    assert_eq!(header.expose_secret(), "alpha_session=local; Path=/; HttpOnly; SameSite=Lax");
+
+    let ended = carrier.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
+    assert_eq!((ended.closed, carrier.backend().session_cookie(local)), (vec![local], None));
+    carrier.wipe_ended_wallets();
+    assert!(!file.exists() && root.holds() == ["Partitions"]);
+}
+
+#[test]
+fn a_session_of_an_account_that_is_gone_or_that_cannot_be_kept_opens_no_wallet() {
+    let root = DataRoot::new();
+    let carrier = root.run(1);
+    let epoch = AccountEpoch::new(2);
+    let vouched = |name| WalletOwner::Vouched(session(name, "late"));
+    // Nobody is signed in, then somebody else is, and the epoch is over.
+    assert_eq!(carrier.begin_account_epoch(epoch, vouched("a")), EpochWipeReport::default());
+    let stale = Err(WebSurfaceError::StaleAccountEpoch);
+    assert_eq!(carrier.open_wallet(epoch, WALLET_URL, session("a", "late")), stale);
+    carrier.begin_account_epoch(epoch, WalletOwner::SignedIn(account("b")));
+    assert_eq!(carrier.begin_account_epoch(epoch, vouched("a")), EpochWipeReport::default());
+    assert_eq!(carrier.open_wallet(epoch, WALLET_URL, session("a", "late")), stale);
+    assert_eq!(carrier.open_wallet(AccountEpoch::new(1), WALLET_URL, session("b", "late")), stale);
+    // A ticket that would say more than itself, and an address no wallet can have.
+    for ticket in ["", "a; Domain=example.com", "a\r\nSet-Cookie: b=c", "a b", "\"a\""] {
+        let refused = carrier.open_wallet(epoch, WALLET_URL, session("b", ticket));
+        assert_eq!(refused, Err(WebSurfaceError::InvalidSession), "{ticket:?}");
+    }
+    for url in ["http://wallet.example.com/wallet", "", "file:///etc/passwd"] {
+        assert_eq!(carrier.open_wallet(epoch, url, session("b", "ticket")), Err(WebSurfaceError::InvalidOrigin));
+    }
+    assert_eq!(root.holds(), [] as [&str; 0]);
+
+    // The disk has something in the way of the cookie: the surface does not stay open without it.
+    let storage = open_wallet(&carrier, 2);
+    fs::create_dir(storage.join(SESSION_FILE)).unwrap();
+    let refused = carrier.open_wallet(epoch, WALLET_URL, session("b", "ticket"));
+    assert_eq!(refused, Err(WebSurfaceError::Backend(BackendOperation::StoreCookie)));
+    let report = carrier.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
+    assert_eq!(report.closed, [], "nothing was left open");
 }

@@ -35,11 +35,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
-use codepuppy_account::Command as AccountCommand;
 use codepuppy_contracts::entities::{EnginePurpose, MessageId, SessionId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
-use codepuppy_contracts::models::ProviderId;
-use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::runtime::StartupPhase;
 use codepuppy_desktop::composition::PlatformWriteHardening;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
@@ -211,11 +208,12 @@ fn an_account_and_models(run: &mut Run) {
     }
     press(&mut run.rt, "models/custom-save");
     run.wait("the own model", |rt| offers(rt, "models/picker-option-custom", LARGE).is_some());
-    // The native settings have no page for the key of a built-in provider yet; this is what one calls.
-    let (provider, api_key) = (ProviderId::new("deepseek").unwrap(), Redacted::new("sk-own".to_owned()));
-    let (account, key) = (run.host.account_service().unwrap(), AccountCommand::SetByokKey { provider, api_key });
-    // Sealing it takes the key store, which no frame waits for.
-    std::thread::spawn(move || account.apply(key).unwrap()).join().unwrap();
+    // The key of a built-in provider, on its page.
+    let row = offers(&run.rt, "models/byok-missing", "deepseek").unwrap();
+    press(&mut run.rt, &format!("{row}:edit"));
+    fill(&mut run.rt, "models/custom-key", "sk-own");
+    press(&mut run.rt, "models/byok-save");
+    run.wait("the key", |rt| offers(rt, "models/byok-configured", "deepseek").is_some());
     choose(&mut run.rt, "models/picker-option-platform", FLASH);
     assert_eq!(run.host.models_snapshot().send_block, None);
 }

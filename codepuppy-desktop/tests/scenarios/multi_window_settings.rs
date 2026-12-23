@@ -300,6 +300,7 @@ fn the_committed_reasoning_preference_shows_and_hides_summaries_in_every_convers
         }],
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        last_agent: None,
     };
     let session = SessionId::new("ses_reasoning").unwrap();
     let chat = |host: &DesktopHost| {

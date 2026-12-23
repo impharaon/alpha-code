@@ -2,17 +2,21 @@
 
 use std::path::{Path, PathBuf};
 
+use codepuppy_contracts::entities::ElicitationRequestId;
+use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::session::{ElicitationPrompt, ElicitationResolution};
 use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, resolve_contained_file};
 use codepuppy_platform::release_manifest::observe_file;
-use codepuppy_session::classify_attachment;
 use codepuppy_session::timeline::ExecutionStatus;
+use codepuppy_session::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, classify_attachment};
 use codepuppy_ui::Message;
 
 use super::engine_use::TurnChange;
 use super::*;
 use crate::composition::engine::{EngineDemand, EngineHold};
 use crate::shell::DropTarget;
+use crate::windows::PageTextField;
 
 /// A file that was attached and is being read.
 #[derive(Clone)]
@@ -347,29 +351,53 @@ impl HostCore {
     /// before. The engine holds it: one that does not run is started for it, off the frame. `window`
     /// is told when it cannot be read.
     pub(super) fn open_history(&mut self, window: WindowId, session: &SessionId) -> Result<(), HostError> {
+        if let Some(chat) = self.windows.get(&window).and_then(|state| state.chat.as_ref()) {
+            let opened =
+                codepuppy_session::Command::ChatOpened { session: session.clone(), directory: chat.directory.clone() };
+            // Opening a chat cannot fail.
+            self.session.apply(opened).ok();
+        }
         let shown = self.session.snapshot().timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot())
             && !self.server.news.is_awaited(session);
-        let Some(engine) = self.server.engine.clone().filter(|_| !shown) else { return Ok(()) };
+        if shown || self.server.engine.is_none() {
+            return Ok(());
+        }
         if self.engine_reachable() {
             self.read_for(window, session.clone());
             return Ok(());
         }
         let asked = session.clone();
+        let owner = LeaseOwner::Session { id: asked.clone() };
+        self.start_engine_for(window, owner, "conversation.open", move |core, runs| {
+            if runs {
+                core.read_for(window, asked);
+            }
+        })
+    }
+
+    /// Starts the engine for what `window` asked for, off the frame. `then` hears whether it runs, before
+    /// what is due is read from it; the window is told when it does not.
+    pub(super) fn start_engine_for(
+        &mut self,
+        window: WindowId,
+        owner: LeaseOwner,
+        subject: &'static str,
+        then: impl FnOnce(&mut HostCore, bool) + Send + 'static,
+    ) -> Result<(), HostError> {
+        let Some(engine) = self.server.engine.clone() else { return Ok(()) };
         let work = move || -> HostApply {
-            let owner = LeaseOwner::Session { id: asked.clone() };
-            let started = engine.request_blocking(owner, EngineDemand::user("conversation.open"));
+            let started = engine.request_blocking(owner, EngineDemand::user(subject));
             let started = started.map(|held| drop(EngineHold::new(engine, held)));
-            Box::new(move |core, tag, _| match started {
-                Ok(()) => {
-                    core.read_for(window, asked);
+            Box::new(move |core, tag, _| {
+                then(core, started.is_ok());
+                core.generation += 1;
+                if started.is_ok() {
                     // Takes over the engine that started, and reads what is due from it.
                     core.follow_engine();
-                    None
+                    return None;
                 }
-                Err(_) => {
-                    let same_account = tag.fence.account_epoch == core.fence().account_epoch;
-                    same_account.then(|| ControlFailure::EngineOffline.into())
-                }
+                let same_account = tag.fence.account_epoch == core.fence().account_epoch;
+                same_account.then(|| ControlFailure::EngineOffline.into())
             })
         };
         Ok(self.submit_lane_work(Some(window), LaneName::Engine, work)?)
@@ -381,9 +409,12 @@ impl HostCore {
         let approval = self.approvals.view.shown_in(state);
         let snapshot = self.session.snapshot();
         // The committed preference, which every frame reads again: an edit applies once it landed.
-        let show_reasoning = ui_value(&self.settings.shared_snapshot()).general.show_reasoning_summaries;
+        let general = ui_value(&self.settings.shared_snapshot()).general;
+        let show_reasoning = general.show_reasoning_summaries;
         let mut props =
             conversation_binding::props(snapshot, key.as_ref(), approval, state.preedit.clone(), show_reasoning);
+        props.choosing_tier = state.choosing_tier;
+        props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
         if let Some(card) = props.approval.as_mut()
             && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
         {
@@ -399,12 +430,106 @@ impl HostCore {
             props.approval = self.upload_card(window).map(|(_, card)| card);
         }
         props.attachment_input.clone_from(&state.attachment_input);
+        props.chats = self.past_chats(state);
+        props.chats_loading = state.chat.as_ref().is_some_and(|chat| self.server.news.lists_chats_of(&chat.directory));
+        props.chat_query = state.chat_search.clone().unwrap_or_default();
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
             let viewport = ViewportKey { window, session: session.clone() };
             props.anchor = conversation_binding::page_anchor(snapshot, session, &snapshot.scroll_anchor(&viewport));
+            let folds = conversation_binding::ToolCardFolds {
+                shell_expanded: general.shell_tool_parts_expanded,
+                edit_expanded: general.edit_tool_parts_expanded,
+                turned: &state.turned_cards,
+            };
+            conversation_binding::fold_cards(&mut props, snapshot, session, folds);
         }
         props
+    }
+
+    /// The past chats of the folder of a window that match what it searches for; `None` while it lists none.
+    pub(super) fn past_chats(&self, state: &WindowState) -> Option<Vec<feature_conversation::ChatView>> {
+        let query = state.chat_search.as_ref()?;
+        let untitled = codepuppy_ui::I18nCatalog::new(self.locale).text(Message::ConversationUntitled);
+        let listed = |chat: &ChatSlot| {
+            conversation_binding::past_chats(self.session.snapshot(), &chat.directory, query, untitled)
+        };
+        Some(state.chat.as_ref().map(listed).unwrap_or_default())
+    }
+
+    /// The question `window` shows on its conversation page.
+    pub(super) fn elicitation_in(&self, window: WindowId) -> Option<&Elicitation> {
+        self.session.snapshot().elicitation_in(self.chat_session(window).as_ref())
+    }
+
+    /// The text field of the question on the page of `window` that is keyed `key`, with its text.
+    pub(super) fn elicitation_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
+        let field = feature_conversation::elicitation_field(key)?;
+        self.windows.get(&window).filter(|state| state.summary.surface == Surface::Conversation)?;
+        let asked = self.elicitation_in(window).filter(|asked| asked.is_open())?;
+        let (_, asked_for) = asked.active().into_iter().find(|(index, _)| *index == field)?;
+        Some((PageTextField::Elicitation(field), asked.typed(&asked_for.key).to_owned()))
+    }
+
+    /// Fills in the field at index `field` of the question `window` shows.
+    pub(super) fn fill_elicitation(&mut self, window: WindowId, field: usize, edit: ElicitationEdit) {
+        let Some(id) = self.pressed_elicitation(window) else { return };
+        // An edit of a question that is over changes nothing.
+        self.session.apply(codepuppy_session::Command::EditElicitation { id, field, edit }).ok();
+        self.generation += 1;
+    }
+
+    /// The question a press in `window` is about: the one it shows, unless its last frame drew another.
+    fn pressed_elicitation(&self, window: WindowId) -> Option<ElicitationRequestId> {
+        let shown = self.elicitation_in(window)?.prompt.id.clone();
+        let drawn = self.windows.get(&window)?.presented.as_ref();
+        drawn.is_none_or(|drawn| drawn.elicitation.as_ref() == Some(&shown)).then_some(shown)
+    }
+
+    /// Tells the engine what the user made of the question `window` shows, once and off this thread. The
+    /// card stays until it took that.
+    fn settle_elicitation(&mut self, window: WindowId, verdict: ElicitationVerdict) -> Result<(), HostError> {
+        let Some(id) = self.pressed_elicitation(window) else { return Ok(()) };
+        let Some(reply) = self.session.settle_elicitation(&id, verdict) else { return Ok(()) };
+        self.generation += 1;
+        let engine = match (&self.server.engine, &self.server.engine_control) {
+            (Some(engine), _) => Arc::clone(engine) as Arc<dyn EngineControlPort>,
+            (None, Some(engine)) => Arc::clone(engine),
+            (None, None) => {
+                return self.elicitation_replied(reply, Err(ControlFailure::EngineOffline)).map_or(Ok(()), Err);
+            }
+        };
+        let (unsent, unheard) = (reply.clone(), reply.clone());
+        let abandoned = move |core: &mut Self, _: &ReceiptTag| {
+            core.elicitation_replied(unheard, Err(ControlFailure::Unconfirmed));
+        };
+        let tell = move || -> HostApply {
+            let result = engine.settle_elicitation(&reply);
+            Box::new(move |core, _, _| core.elicitation_replied(reply, result))
+        };
+        self.submit_lane_work_or(Some(window), LaneName::Control, abandoned, tell).map_err(|busy| {
+            self.elicitation_replied(unsent, Err(ControlFailure::Unconfirmed));
+            busy.into()
+        })
+    }
+
+    /// What became of `reply`. The card says itself that an answer was not taken; that there was no engine
+    /// to take it is told besides. One that may have arrived is not sent again by itself: the engine is asked
+    /// whether it still waits.
+    fn elicitation_replied(
+        &mut self,
+        reply: ElicitationReply,
+        result: Result<(), ControlFailure>,
+    ) -> Option<HostError> {
+        let id = reply.id.clone();
+        if result == Err(ControlFailure::Unconfirmed) {
+            self.server.news.question_uncertain(&id);
+        }
+        // Hearing back cannot fail.
+        self.session.apply(codepuppy_session::Command::ElicitationReplied { reply, result }).ok();
+        self.generation += 1;
+        let waits = self.session.snapshot().elicitations.contains_key(&id);
+        result.err().filter(|failure| waits && *failure == ControlFailure::EngineOffline).map(HostError::from)
     }
 }
 
@@ -414,7 +539,11 @@ impl DesktopHost {
         let (scroll, action) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let props = core.conversation_props(window, state);
+            let mut props = core.conversation_props(window, state);
+            if let Some(drawn) = &state.presented {
+                // The press was made on the list as it was drawn.
+                props.chats.clone_from(&drawn.chats);
+            }
             let scroll = feature_conversation::scroll_intent(&props, intent);
             (scroll, feature_conversation::intent_action(&props, intent))
         };
@@ -490,8 +619,72 @@ impl DesktopHost {
             ConversationAction::RemoveAttachment(index) => {
                 return self.core.borrow_mut().remove_attachment(window, index);
             }
+            ConversationAction::ToggleTiers => {
+                let mut core = self.core.borrow_mut();
+                let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+                state.choosing_tier = !state.choosing_tier;
+                core.generation += 1;
+                return Ok(());
+            }
+            ConversationAction::SelectTier(tier) => return self.select_tier(window, tier),
+            ConversationAction::ToggleChats => {
+                let mut core = self.core.borrow_mut();
+                let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+                let opens = state.chat_search.is_none();
+                state.chat_search = opens.then(String::new);
+                core.generation += 1;
+                return if opens { core.look_for_chats(window) } else { Ok(()) };
+            }
+            ConversationAction::NewChat => return self.go_to_chat(window, None),
+            ConversationAction::OpenChat(session) => return self.go_to_chat(window, Some(session)),
+            ConversationAction::PickElicitation { field, option } => {
+                self.core.borrow_mut().fill_elicitation(window, field, ElicitationEdit::Pick(option));
+                return Ok(());
+            }
+            ConversationAction::SubmitElicitation => {
+                return self.core.borrow_mut().settle_elicitation(window, ElicitationVerdict::Submit);
+            }
+            ConversationAction::CancelElicitation => {
+                return self.core.borrow_mut().settle_elicitation(window, ElicitationVerdict::Cancel);
+            }
+            ConversationAction::ToggleToolCard(item) => {
+                let mut core = self.core.borrow_mut();
+                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                let Some(card) = conversation_binding::tool_call_at(core.session.snapshot(), &session, item) else {
+                    return Ok(());
+                };
+                let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+                if !state.turned_cards.remove(&card) {
+                    state.turned_cards.insert(card);
+                }
+                core.generation += 1;
+                return Ok(());
+            }
         };
         self.models_action(window, models_action)
+    }
+
+    /// The next prompts of the chat `window` shows go out in `tier`. A prompt that was sent keeps the one
+    /// it named, with the turn and the subagents it drives, and so does every other chat; no engine is
+    /// started again for it (EP-08).
+    fn select_tier(&self, window: WindowId, tier: PermissionTier) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        let key = core.draft_key(window).ok_or(HostError::NoWorkspace)?;
+        core.session.apply(codepuppy_session::Command::SelectTier { key, tier })?;
+        if let Some(state) = core.windows.get_mut(&window) {
+            state.choosing_tier = false;
+        }
+        core.generation += 1;
+        Ok(())
+    }
+
+    /// Shows the chat `session` in `window`, or a new one, and closes the list it was picked from. What was
+    /// typed and attached in either chat stays with it, and so does where the window scrolled.
+    fn go_to_chat(&self, window: WindowId, session: Option<SessionId>) -> Result<(), HostError> {
+        if let Some(state) = self.core.borrow_mut().windows.get_mut(&window) {
+            state.chat_search = None;
+        }
+        self.open_chat_session(window, session)
     }
 
     /// Engine controls sent so far, with their outcome, oldest first.
@@ -513,6 +706,17 @@ impl DesktopHost {
     /// One event of the engine's live stream for `session`.
     pub fn session_live_event(&self, session: SessionId, event: LiveEvent) -> LiveOutcome {
         self.core.borrow_mut().live_event(session, event)
+    }
+
+    /// The running engine asks the user something for a connector or a hook (`form.created`).
+    pub fn elicitation_asked(&self, prompt: ElicitationPrompt) {
+        self.core.borrow_mut().elicitation_asked(prompt);
+    }
+
+    /// The engine no longer waits for the answer of `id` (`form.replied`, `form.cancelled`): it was
+    /// answered here or by another client, taken back, or waited too long.
+    pub fn elicitation_settled(&self, id: ElicitationRequestId, resolution: ElicitationResolution) {
+        self.core.borrow_mut().elicitation_settled(id, resolution);
     }
 
     /// The history snapshot the engine returned for `session` (after a reconnect, or on open).

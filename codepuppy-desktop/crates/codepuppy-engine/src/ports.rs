@@ -2,17 +2,20 @@
 //! an effect: it is written at most once. A refusal the engine stated is definite, as is a request
 //! that never left; anything else is ambiguous and is only ever looked up, never sent again.
 
+use codepuppy_automation::AUTOMATIC_AGENT;
 use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalDirectory, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure};
 use codepuppy_contracts::session::{
-    DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot, SendFailure,
+    DefiniteSendError, ElicitationOwner, ElicitationResolution, PromptAdmission, PromptDelivery, PromptPartSnapshotV1,
+    PromptSubmissionSnapshot, SendFailure,
 };
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
 use codepuppy_session::{
-    ControlFailure, EngineControl, EngineControlPort, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
+    ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort, PromptTransportPort,
+    ReconcileOutcome,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,6 +29,8 @@ use crate::connection::{ConnectionPhase, EngineConnectionHandle};
 use crate::session_shapes::{delivery_name, text};
 
 mod automation;
+
+pub(crate) use self::automation::RUN_METADATA_KEY;
 
 /// What became of one request with an effect.
 #[derive(Debug)]
@@ -44,6 +49,23 @@ enum Effect {
 impl Effect {
     fn session_missing(status: u16, tag: Option<&str>) -> bool {
         status == 404 && tag == Some("SessionNotFoundError")
+    }
+
+    /// Whether the engine said that a question waits no longer: it has none under that id, its session is
+    /// gone, or somebody settled it.
+    fn question_over(status: u16, tag: Option<&str>) -> bool {
+        Self::session_missing(status, tag)
+            || matches!((status, tag), (404, Some("FormNotFoundError")) | (409, Some("FormAlreadySettledError")))
+    }
+
+    /// What it means for a control, whose answer has nothing to say but that it was done.
+    fn controlled(self) -> Result<(), ControlFailure> {
+        match self {
+            Self::Done(_) => Ok(()),
+            Self::Refused { .. } | Self::NotSent(NotSentReason::Unencodable) => Err(ControlFailure::Refused),
+            Self::NotSent(_) => Err(ControlFailure::EngineOffline),
+            Self::Unconfirmed(_) => Err(ControlFailure::Unconfirmed),
+        }
     }
 }
 
@@ -148,10 +170,22 @@ impl EngineConnectionHandle {
 
     /// Creates a session under an id minted here, in a directory as the engine names it. The engine
     /// returns the existing one for an id it already has, so this can be repeated.
-    fn create_session(&self, session: &SessionId, directory: Option<&str>) -> Result<Value, SessionRefusal> {
+    /// An automation run says so in `run`, which keeps its session off the lists of conversations, and works
+    /// as [`AUTOMATIC_AGENT`]: nobody is there to pick another, and the agent a user picked for new
+    /// conversations is none of its business.
+    fn create_session(
+        &self,
+        session: &SessionId,
+        directory: Option<&str>,
+        run: Option<&str>,
+    ) -> Result<Value, SessionRefusal> {
         let mut body = json!({ "id": session.as_str() });
         if let Some(directory) = directory {
             body["location"] = json!({ "directory": directory });
+        }
+        if let Some(run) = run {
+            body["metadata"] = json!({ RUN_METADATA_KEY: run });
+            body["agent"] = json!(AUTOMATIC_AGENT);
         }
         match self.effect(&EngineRequest::post(&["api", "session"], &body)) {
             Effect::Done(answer) => {
@@ -178,7 +212,7 @@ impl EngineConnectionHandle {
             Err(EngineReadError::SessionNotFound) if lock(self.projector()).has_seen(session) => {
                 return Err(SessionRefusal::Missing);
             }
-            Err(EngineReadError::SessionNotFound) => self.create_session(session, Some(directory))?,
+            Err(EngineReadError::SessionNotFound) => self.create_session(session, Some(directory), None)?,
             Err(EngineReadError::Refused) => return Err(SessionRefusal::Invalid),
             Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(cause))) => {
                 return Err(SessionRefusal::Unanswered(cause));
@@ -395,11 +429,35 @@ impl EngineControlPort for EngineConnectionHandle {
                 });
             }
         };
-        match effect {
-            Effect::Done(_) => Ok(()),
-            Effect::Refused { .. } | Effect::NotSent(NotSentReason::Unencodable) => Err(ControlFailure::Refused),
-            Effect::NotSent(_) => Err(ControlFailure::EngineOffline),
-            Effect::Unconfirmed(_) => Err(ControlFailure::Unconfirmed),
+        effect.controlled()
+    }
+
+    fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
+        let owner = String::from(reply.owner.clone());
+        let route = ["api", "session", &owner, "form", reply.id.as_str(), "reply"];
+        let request = match &reply.resolution {
+            ElicitationResolution::Submitted { answer } => EngineRequest::post(&route, &json!({ "answer": answer })),
+            ElicitationResolution::Cancelled { message } => {
+                let cancel = EngineRequest::delete(&route[..5]);
+                message.iter().fold(cancel, |cancel, message| cancel.query("message", message))
+            }
+            // That it waited too long is for the engine to say.
+            ElicitationResolution::TimedOut => return Err(ControlFailure::Refused),
+        };
+        // One that belongs to no session is found by its folder.
+        let folder = match &reply.owner {
+            ElicitationOwner::Global => lock(self.projector()).folder_of_elicitation(&reply.id),
+            ElicitationOwner::Session(_) => None,
+        };
+        let request = folder.iter().fold(request, |request, folder| request.query("location[directory]", folder));
+        match (self.effect(&request), &reply.resolution) {
+            // Nobody waits for the answer any more, which is all that taking the question back is for.
+            (Effect::Refused { status, tag }, ElicitationResolution::Cancelled { .. })
+                if Effect::question_over(status, tag.as_deref()) =>
+            {
+                Ok(())
+            }
+            (effect, _) => effect.controlled(),
         }
     }
 }

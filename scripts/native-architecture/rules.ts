@@ -146,7 +146,8 @@ export function checkPolicy(policy: Policy, contracts: Record<string, { writer: 
   assert.equal(writers[resources.engineConfig.writer], "codepuppy-engine", "G1 projection owner")
   assert.equal(writers[resources.packagesDb.writer], "codepuppy-extensions", "G1 packages ledger owner")
   assert.equal(resources.engineConfig.mode, "derived", "G1 engine input must be derived")
-  assert(new Set(resources.engineConfig.purposes).size >= 2, "G1 shared engine projection")
+  // U-28: interactive and unattended sessions share the single primary engine and its one projection.
+  assert.deepEqual(resources.engineConfig.purposes, ["interactive"], "G1 single primary engine projection")
   assert.equal(contracts.UserSettingsV1.writer, resources.settings.writer, "G1 document owner")
   assert.equal(contracts.SettingsWriteResult.writer, resources.settings.writer, "G1 submission owner")
 

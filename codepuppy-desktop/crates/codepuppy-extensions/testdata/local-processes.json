@@ -1,0 +1,3377 @@
+{
+  "source": "generate-local-processes.ts",
+  "package": {
+    "id": "local:0123",
+    "root": "/packages/one",
+    "dataHome": "/data",
+    "project": "/work/site"
+  },
+  "cases": {
+    "recorded opencode configuration: chrome-devtools": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:chrome-devtools",
+        "sourcePath": "opencode.json",
+        "sourceName": "chrome-devtools",
+        "transport": "stdio",
+        "command": [
+          [
+            "npx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "chrome-devtools-mcp@latest"
+          ],
+          [
+            "--no-usage-statistics"
+          ],
+          [
+            "--headless"
+          ],
+          [
+            "true"
+          ]
+        ],
+        "environment": {},
+        "forwardEnvironment": [],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "chrome-devtools-mcp@latest"
+        }
+      },
+      "secrets": [
+        {
+          "id": "need_7379e25207741b00",
+          "componentId": "mcp:web-reader",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/web-reader/headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_99edf61d4fe4ecc1",
+          "componentId": "mcp:web-search-prime",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/web-search-prime/headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_c69feaad3e684140",
+          "componentId": "mcp:zai-mcp-server",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/zai-mcp-server/environment/Z_AI_API_KEY"
+            }
+          ]
+        },
+        {
+          "id": "need_63635cf44fe6adb4",
+          "componentId": "mcp:zread",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/zread/headers/Authorization"
+            }
+          ]
+        }
+      ],
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "credentials": {
+        "need_7379e25207741b00": "FAKE-need_7379e25207741b00",
+        "need_99edf61d4fe4ecc1": "FAKE-need_99edf61d4fe4ecc1",
+        "need_c69feaad3e684140": "FAKE-need_c69feaad3e684140",
+        "need_63635cf44fe6adb4": "FAKE-need_63635cf44fe6adb4"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "chrome-devtools-mcp@latest",
+          "--no-usage-statistics",
+          "--headless",
+          "true"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "recorded opencode configuration: context7": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:context7",
+        "sourcePath": "opencode.json",
+        "sourceName": "context7",
+        "transport": "stdio",
+        "command": [
+          [
+            "npx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "@upstash/context7-mcp"
+          ],
+          [
+            "--api-key"
+          ],
+          [
+            "{env:CONTEXT7_API_KEY}"
+          ]
+        ],
+        "environment": {},
+        "forwardEnvironment": [],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "@upstash/context7-mcp"
+        }
+      },
+      "secrets": [
+        {
+          "id": "need_7379e25207741b00",
+          "componentId": "mcp:web-reader",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/web-reader/headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_99edf61d4fe4ecc1",
+          "componentId": "mcp:web-search-prime",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/web-search-prime/headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_c69feaad3e684140",
+          "componentId": "mcp:zai-mcp-server",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/zai-mcp-server/environment/Z_AI_API_KEY"
+            }
+          ]
+        },
+        {
+          "id": "need_63635cf44fe6adb4",
+          "componentId": "mcp:zread",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/zread/headers/Authorization"
+            }
+          ]
+        }
+      ],
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "credentials": {
+        "need_7379e25207741b00": "FAKE-need_7379e25207741b00",
+        "need_99edf61d4fe4ecc1": "FAKE-need_99edf61d4fe4ecc1",
+        "need_c69feaad3e684140": "FAKE-need_c69feaad3e684140",
+        "need_63635cf44fe6adb4": "FAKE-need_63635cf44fe6adb4"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@upstash/context7-mcp",
+          "--api-key",
+          "{env:CONTEXT7_API_KEY}"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "recorded opencode configuration: playwright": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:playwright",
+        "sourcePath": "opencode.json",
+        "sourceName": "playwright",
+        "transport": "stdio",
+        "command": [
+          [
+            "npx"
+          ],
+          [
+            "@playwright/mcp@latest"
+          ]
+        ],
+        "environment": {},
+        "forwardEnvironment": [],
+        "floatingVersion": {
+          "commandIndex": 1,
+          "token": "@playwright/mcp@latest"
+        }
+      },
+      "secrets": [
+        {
+          "id": "need_7379e25207741b00",
+          "componentId": "mcp:web-reader",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/web-reader/headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_99edf61d4fe4ecc1",
+          "componentId": "mcp:web-search-prime",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/web-search-prime/headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_c69feaad3e684140",
+          "componentId": "mcp:zai-mcp-server",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/zai-mcp-server/environment/Z_AI_API_KEY"
+            }
+          ]
+        },
+        {
+          "id": "need_63635cf44fe6adb4",
+          "componentId": "mcp:zread",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/zread/headers/Authorization"
+            }
+          ]
+        }
+      ],
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "credentials": {
+        "need_7379e25207741b00": "FAKE-need_7379e25207741b00",
+        "need_99edf61d4fe4ecc1": "FAKE-need_99edf61d4fe4ecc1",
+        "need_c69feaad3e684140": "FAKE-need_c69feaad3e684140",
+        "need_63635cf44fe6adb4": "FAKE-need_63635cf44fe6adb4"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "npx",
+          "@playwright/mcp@latest"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "recorded opencode configuration: zai-mcp-server": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:zai-mcp-server",
+        "sourcePath": "opencode.json",
+        "sourceName": "zai-mcp-server",
+        "transport": "stdio",
+        "command": [
+          [
+            "npx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "@z_ai/mcp-server"
+          ]
+        ],
+        "environment": {
+          "Z_AI_API_KEY": [
+            {
+              "secret": "need_c69feaad3e684140"
+            }
+          ],
+          "Z_AI_MODE": [
+            "ZHIPU"
+          ]
+        },
+        "forwardEnvironment": [],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "@z_ai/mcp-server"
+        }
+      },
+      "secrets": [
+        {
+          "id": "need_7379e25207741b00",
+          "componentId": "mcp:web-reader",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/web-reader/headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_99edf61d4fe4ecc1",
+          "componentId": "mcp:web-search-prime",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/web-search-prime/headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_c69feaad3e684140",
+          "componentId": "mcp:zai-mcp-server",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/zai-mcp-server/environment/Z_AI_API_KEY"
+            }
+          ]
+        },
+        {
+          "id": "need_63635cf44fe6adb4",
+          "componentId": "mcp:zread",
+          "label": "Z_AI_API_KEY",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/zread/headers/Authorization"
+            }
+          ]
+        }
+      ],
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "credentials": {
+        "need_7379e25207741b00": "FAKE-need_7379e25207741b00",
+        "need_99edf61d4fe4ecc1": "FAKE-need_99edf61d4fe4ecc1",
+        "need_c69feaad3e684140": "FAKE-need_c69feaad3e684140",
+        "need_63635cf44fe6adb4": "FAKE-need_63635cf44fe6adb4"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@z_ai/mcp-server"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376",
+          "Z_AI_API_KEY": "FAKE-need_c69feaad3e684140",
+          "Z_AI_MODE": "ZHIPU"
+        }
+      }
+    },
+    "every form of a server: notes/a~b": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:notes/a~b",
+        "display": {
+          "displayName": "Notes",
+          "shortDescription": "Keeps notes"
+        },
+        "sourcePath": "mcp.json",
+        "sourceName": "notes/a~b",
+        "timeoutMs": 5000,
+        "transport": "stdio",
+        "command": [
+          [
+            "npx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "@notes/server"
+          ],
+          [
+            "--root"
+          ],
+          [
+            {
+              "binding": "projectDir"
+            },
+            "/x"
+          ],
+          [
+            {
+              "environment": {
+                "name": "HOME",
+                "default": [
+                  "/tmp/",
+                  {
+                    "environment": {
+                      "name": "USER"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        ],
+        "environment": {
+          "API_KEY": [
+            {
+              "environment": {
+                "name": "NOTES_KEY",
+                "default": [
+                  {
+                    "secret": "need_f33a0dcf4d09153f"
+                  }
+                ]
+              }
+            }
+          ],
+          "EMPTY_TOKEN": [
+            ""
+          ],
+          "MIXED_SECRET": [
+            {
+              "environment": {
+                "name": "A",
+                "default": [
+                  {
+                    "environment": {
+                      "name": "B",
+                      "default": [
+                        {
+                          "secret": "need_2a614e4642959c30"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "secret": "need_7504dae461b1dfa9"
+                  }
+                ]
+              }
+            }
+          ],
+          "MODE": [
+            "$plain"
+          ],
+          "NOTES_TOKEN": [
+            {
+              "secret": "need_2ae39a76ff841b0b"
+            }
+          ],
+          "PASSWORD": [
+            {
+              "secret": "need_a6855e6ece9d09d7"
+            }
+          ]
+        },
+        "forwardEnvironment": [],
+        "cwd": [
+          {
+            "binding": "pluginRoot"
+          },
+          "/run"
+        ],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "@notes/server"
+        }
+      },
+      "secrets": [
+        {
+          "id": "need_d767f2e392fe8346",
+          "componentId": "mcp:account",
+          "label": "client_secret",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/account/oauth/client_secret"
+            }
+          ]
+        },
+        {
+          "id": "need_911d8c5a120f6065",
+          "componentId": "mcp:bearer",
+          "label": "Authorization",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/bearer/http_headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_f33a0dcf4d09153f",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_KEY",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/API_KEY"
+            }
+          ]
+        },
+        {
+          "id": "need_2a614e4642959c30",
+          "componentId": "mcp:notes/a~b",
+          "label": "B",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/MIXED_SECRET"
+            }
+          ]
+        },
+        {
+          "id": "need_7504dae461b1dfa9",
+          "componentId": "mcp:notes/a~b",
+          "label": "A:1",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/MIXED_SECRET"
+            }
+          ]
+        },
+        {
+          "id": "need_2ae39a76ff841b0b",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_TOKEN",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/NOTES_TOKEN"
+            }
+          ]
+        },
+        {
+          "id": "need_a6855e6ece9d09d7",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_PASSWORD",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/PASSWORD"
+            }
+          ]
+        },
+        {
+          "id": "need_760b02f909456db0",
+          "componentId": "mcp:open",
+          "label": "E_COOKIE",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/open/headers/Cookie"
+            }
+          ]
+        },
+        {
+          "id": "need_88fd1611ed83d147",
+          "componentId": "mcp:open",
+          "label": "OTHER",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/open/headers/Cookie"
+            }
+          ]
+        }
+      ],
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "credentials": {
+        "need_d767f2e392fe8346": "FAKE-need_d767f2e392fe8346",
+        "need_911d8c5a120f6065": "FAKE-need_911d8c5a120f6065",
+        "need_f33a0dcf4d09153f": "FAKE-need_f33a0dcf4d09153f",
+        "need_2a614e4642959c30": "FAKE-need_2a614e4642959c30",
+        "need_7504dae461b1dfa9": "FAKE-need_7504dae461b1dfa9",
+        "need_2ae39a76ff841b0b": "FAKE-need_2ae39a76ff841b0b",
+        "need_a6855e6ece9d09d7": "FAKE-need_a6855e6ece9d09d7",
+        "need_760b02f909456db0": "FAKE-need_760b02f909456db0",
+        "need_88fd1611ed83d147": "FAKE-need_88fd1611ed83d147"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@notes/server",
+          "--root",
+          "/work/site/x",
+          "/home/me"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376",
+          "API_KEY": "FAKE-need_f33a0dcf4d09153f",
+          "EMPTY_TOKEN": "",
+          "MIXED_SECRET": "FAKE-need_2a614e4642959c30FAKE-need_7504dae461b1dfa9",
+          "MODE": "$plain",
+          "NOTES_TOKEN": "FAKE-need_2ae39a76ff841b0b",
+          "PASSWORD": "FAKE-need_a6855e6ece9d09d7"
+        },
+        "cwd": "/packages/one/run",
+        "timeout": {
+          "startup": 5000,
+          "catalog": 5000,
+          "execution": 5000
+        }
+      }
+    },
+    "every form of a server: pinned": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:pinned",
+        "display": {
+          "shortDescription": "by its note"
+        },
+        "sourcePath": "mcp.json",
+        "sourceName": "pinned",
+        "timeouts": {
+          "startupMs": 1500,
+          "executionMs": 60000
+        },
+        "transport": "stdio",
+        "command": [
+          [
+            "uvx"
+          ],
+          [
+            "--quiet"
+          ],
+          [
+            "mcp-server@1.2.3"
+          ]
+        ],
+        "environment": {},
+        "forwardEnvironment": [
+          {
+            "name": "HOME",
+            "source": "local"
+          },
+          {
+            "name": "SSH_AUTH_SOCK",
+            "source": "remote"
+          }
+        ]
+      },
+      "secrets": [
+        {
+          "id": "need_d767f2e392fe8346",
+          "componentId": "mcp:account",
+          "label": "client_secret",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/account/oauth/client_secret"
+            }
+          ]
+        },
+        {
+          "id": "need_911d8c5a120f6065",
+          "componentId": "mcp:bearer",
+          "label": "Authorization",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/bearer/http_headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_f33a0dcf4d09153f",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_KEY",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/API_KEY"
+            }
+          ]
+        },
+        {
+          "id": "need_2a614e4642959c30",
+          "componentId": "mcp:notes/a~b",
+          "label": "B",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/MIXED_SECRET"
+            }
+          ]
+        },
+        {
+          "id": "need_7504dae461b1dfa9",
+          "componentId": "mcp:notes/a~b",
+          "label": "A:1",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/MIXED_SECRET"
+            }
+          ]
+        },
+        {
+          "id": "need_2ae39a76ff841b0b",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_TOKEN",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/NOTES_TOKEN"
+            }
+          ]
+        },
+        {
+          "id": "need_a6855e6ece9d09d7",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_PASSWORD",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/PASSWORD"
+            }
+          ]
+        },
+        {
+          "id": "need_760b02f909456db0",
+          "componentId": "mcp:open",
+          "label": "E_COOKIE",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/open/headers/Cookie"
+            }
+          ]
+        },
+        {
+          "id": "need_88fd1611ed83d147",
+          "componentId": "mcp:open",
+          "label": "OTHER",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/open/headers/Cookie"
+            }
+          ]
+        }
+      ],
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "credentials": {
+        "need_d767f2e392fe8346": "FAKE-need_d767f2e392fe8346",
+        "need_911d8c5a120f6065": "FAKE-need_911d8c5a120f6065",
+        "need_f33a0dcf4d09153f": "FAKE-need_f33a0dcf4d09153f",
+        "need_2a614e4642959c30": "FAKE-need_2a614e4642959c30",
+        "need_7504dae461b1dfa9": "FAKE-need_7504dae461b1dfa9",
+        "need_2ae39a76ff841b0b": "FAKE-need_2ae39a76ff841b0b",
+        "need_a6855e6ece9d09d7": "FAKE-need_a6855e6ece9d09d7",
+        "need_760b02f909456db0": "FAKE-need_760b02f909456db0",
+        "need_88fd1611ed83d147": "FAKE-need_88fd1611ed83d147"
+      },
+      "refused": "dependency-missing: SSH_AUTH_SOCK"
+    },
+    "every form of a server: notes/a~b, nothing entered": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:notes/a~b",
+        "display": {
+          "displayName": "Notes",
+          "shortDescription": "Keeps notes"
+        },
+        "sourcePath": "mcp.json",
+        "sourceName": "notes/a~b",
+        "timeoutMs": 5000,
+        "transport": "stdio",
+        "command": [
+          [
+            "npx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "@notes/server"
+          ],
+          [
+            "--root"
+          ],
+          [
+            {
+              "binding": "projectDir"
+            },
+            "/x"
+          ],
+          [
+            {
+              "environment": {
+                "name": "HOME",
+                "default": [
+                  "/tmp/",
+                  {
+                    "environment": {
+                      "name": "USER"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        ],
+        "environment": {
+          "API_KEY": [
+            {
+              "environment": {
+                "name": "NOTES_KEY",
+                "default": [
+                  {
+                    "secret": "need_f33a0dcf4d09153f"
+                  }
+                ]
+              }
+            }
+          ],
+          "EMPTY_TOKEN": [
+            ""
+          ],
+          "MIXED_SECRET": [
+            {
+              "environment": {
+                "name": "A",
+                "default": [
+                  {
+                    "environment": {
+                      "name": "B",
+                      "default": [
+                        {
+                          "secret": "need_2a614e4642959c30"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "secret": "need_7504dae461b1dfa9"
+                  }
+                ]
+              }
+            }
+          ],
+          "MODE": [
+            "$plain"
+          ],
+          "NOTES_TOKEN": [
+            {
+              "secret": "need_2ae39a76ff841b0b"
+            }
+          ],
+          "PASSWORD": [
+            {
+              "secret": "need_a6855e6ece9d09d7"
+            }
+          ]
+        },
+        "forwardEnvironment": [],
+        "cwd": [
+          {
+            "binding": "pluginRoot"
+          },
+          "/run"
+        ],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "@notes/server"
+        }
+      },
+      "secrets": [
+        {
+          "id": "need_d767f2e392fe8346",
+          "componentId": "mcp:account",
+          "label": "client_secret",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/account/oauth/client_secret"
+            }
+          ]
+        },
+        {
+          "id": "need_911d8c5a120f6065",
+          "componentId": "mcp:bearer",
+          "label": "Authorization",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/bearer/http_headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_f33a0dcf4d09153f",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_KEY",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/API_KEY"
+            }
+          ]
+        },
+        {
+          "id": "need_2a614e4642959c30",
+          "componentId": "mcp:notes/a~b",
+          "label": "B",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/MIXED_SECRET"
+            }
+          ]
+        },
+        {
+          "id": "need_7504dae461b1dfa9",
+          "componentId": "mcp:notes/a~b",
+          "label": "A:1",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/MIXED_SECRET"
+            }
+          ]
+        },
+        {
+          "id": "need_2ae39a76ff841b0b",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_TOKEN",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/NOTES_TOKEN"
+            }
+          ]
+        },
+        {
+          "id": "need_a6855e6ece9d09d7",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_PASSWORD",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/PASSWORD"
+            }
+          ]
+        },
+        {
+          "id": "need_760b02f909456db0",
+          "componentId": "mcp:open",
+          "label": "E_COOKIE",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/open/headers/Cookie"
+            }
+          ]
+        },
+        {
+          "id": "need_88fd1611ed83d147",
+          "componentId": "mcp:open",
+          "label": "OTHER",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/open/headers/Cookie"
+            }
+          ]
+        }
+      ],
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "credentials": {},
+      "refused": "dependency-missing: NOTES_KEY"
+    },
+    "every form of a server: pinned, nothing entered": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:pinned",
+        "display": {
+          "shortDescription": "by its note"
+        },
+        "sourcePath": "mcp.json",
+        "sourceName": "pinned",
+        "timeouts": {
+          "startupMs": 1500,
+          "executionMs": 60000
+        },
+        "transport": "stdio",
+        "command": [
+          [
+            "uvx"
+          ],
+          [
+            "--quiet"
+          ],
+          [
+            "mcp-server@1.2.3"
+          ]
+        ],
+        "environment": {},
+        "forwardEnvironment": [
+          {
+            "name": "HOME",
+            "source": "local"
+          },
+          {
+            "name": "SSH_AUTH_SOCK",
+            "source": "remote"
+          }
+        ]
+      },
+      "secrets": [
+        {
+          "id": "need_d767f2e392fe8346",
+          "componentId": "mcp:account",
+          "label": "client_secret",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/account/oauth/client_secret"
+            }
+          ]
+        },
+        {
+          "id": "need_911d8c5a120f6065",
+          "componentId": "mcp:bearer",
+          "label": "Authorization",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/bearer/http_headers/Authorization"
+            }
+          ]
+        },
+        {
+          "id": "need_f33a0dcf4d09153f",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_KEY",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/API_KEY"
+            }
+          ]
+        },
+        {
+          "id": "need_2a614e4642959c30",
+          "componentId": "mcp:notes/a~b",
+          "label": "B",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/MIXED_SECRET"
+            }
+          ]
+        },
+        {
+          "id": "need_7504dae461b1dfa9",
+          "componentId": "mcp:notes/a~b",
+          "label": "A:1",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/MIXED_SECRET"
+            }
+          ]
+        },
+        {
+          "id": "need_2ae39a76ff841b0b",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_TOKEN",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/NOTES_TOKEN"
+            }
+          ]
+        },
+        {
+          "id": "need_a6855e6ece9d09d7",
+          "componentId": "mcp:notes/a~b",
+          "label": "NOTES_PASSWORD",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/notes~1a~0b/env/PASSWORD"
+            }
+          ]
+        },
+        {
+          "id": "need_760b02f909456db0",
+          "componentId": "mcp:open",
+          "label": "E_COOKIE",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/open/headers/Cookie"
+            }
+          ]
+        },
+        {
+          "id": "need_88fd1611ed83d147",
+          "componentId": "mcp:open",
+          "label": "OTHER",
+          "targets": [
+            {
+              "file": "mcp.json",
+              "pointer": "/mcpServers/open/headers/Cookie"
+            }
+          ]
+        }
+      ],
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "credentials": {},
+      "refused": "dependency-missing: SSH_AUTH_SOCK"
+    },
+    "servers without a name around them: local, nothing entered": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:local",
+        "sourcePath": "mcp.json",
+        "sourceName": "local",
+        "transport": "stdio",
+        "command": [
+          [
+            "./server"
+          ]
+        ],
+        "environment": {},
+        "forwardEnvironment": []
+      },
+      "secrets": [],
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "credentials": {},
+      "config": {
+        "type": "local",
+        "command": [
+          "./server"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "two ways to nest servers: a": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:a",
+        "sourcePath": "opencode.json",
+        "sourceName": "a",
+        "transport": "stdio",
+        "command": [
+          [
+            "new"
+          ],
+          [
+            {
+              "option": "key"
+            }
+          ]
+        ],
+        "environment": {
+          "TOKEN": [
+            "Bearer ",
+            {
+              "secret": "need_69e5d8a01fe099aa"
+            }
+          ]
+        },
+        "forwardEnvironment": []
+      },
+      "secrets": [
+        {
+          "id": "need_69e5d8a01fe099aa",
+          "componentId": "mcp:a",
+          "label": "TOKEN",
+          "targets": [
+            {
+              "file": "opencode.json",
+              "pointer": "/mcp/a/environment/TOKEN"
+            }
+          ]
+        }
+      ],
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "credentials": {
+        "need_69e5d8a01fe099aa": "FAKE-need_69e5d8a01fe099aa"
+      },
+      "refused": "missing-config: key"
+    },
+    "everything a definition can name": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "PROJECT": [
+            {
+              "binding": "projectDir"
+            }
+          ],
+          "QUIET": [
+            {
+              "option": "quiet"
+            }
+          ],
+          "CLAUDE_PLUGIN_ROOT": [
+            "its own"
+          ]
+        },
+        "command": [
+          [
+            {
+              "executable": "serve"
+            }
+          ],
+          [
+            "--data=",
+            {
+              "binding": "pluginData"
+            }
+          ],
+          [
+            {
+              "binding": "pluginRoot"
+            },
+            "/x"
+          ],
+          [
+            {
+              "option": "folder"
+            }
+          ],
+          [
+            {
+              "option": "Rows"
+            }
+          ],
+          [
+            {
+              "option": "key"
+            }
+          ]
+        ],
+        "cwd": [
+          {
+            "binding": "pluginRoot"
+          },
+          "/run"
+        ],
+        "timeoutMs": 1500,
+        "timeouts": {
+          "startupMs": 90000
+        }
+      },
+      "executables": {
+        "serve": "bin/darwin/serve"
+      },
+      "optionDefs": {
+        "folder": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": true,
+          "sensitive": false
+        },
+        "Rows": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false,
+          "default": 20
+        },
+        "part": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "quiet": {
+          "type": "boolean",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "key": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "key"
+          }
+        },
+        "limit": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "limit"
+          }
+        },
+        "a": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "A": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        }
+      },
+      "options": {
+        "folder": "/tmp/a",
+        "Rows": 50,
+        "part": 1.5,
+        "quiet": true,
+        "a": "1",
+        "A": "2"
+      },
+      "secrets": [
+        {
+          "id": "key",
+          "componentId": "mcp:one",
+          "label": "key",
+          "targets": []
+        },
+        {
+          "id": "limit",
+          "componentId": "mcp:one",
+          "label": "limit",
+          "targets": []
+        }
+      ],
+      "credentials": {
+        "key": "FAKE-key",
+        "limit": "7"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "/packages/one/bin/darwin/serve",
+          "--data=/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376",
+          "/packages/one/x",
+          "/tmp/a",
+          "50",
+          "FAKE-key"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "its own",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376",
+          "CLAUDE_PLUGIN_OPTION_FOLDER": "/tmp/a",
+          "CLAUDE_PLUGIN_OPTION_ROWS": "50",
+          "CLAUDE_PLUGIN_OPTION_PART": "1.5",
+          "CLAUDE_PLUGIN_OPTION_QUIET": "true",
+          "CLAUDE_PLUGIN_OPTION_KEY": "FAKE-key",
+          "CLAUDE_PLUGIN_OPTION_LIMIT": "7",
+          "PROJECT": "/work/site",
+          "QUIET": "true"
+        },
+        "cwd": "/packages/one/run",
+        "timeout": {
+          "startup": 90000,
+          "catalog": 1500,
+          "execution": 1500
+        }
+      }
+    },
+    "what the package brings itself": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "PROJECT": [
+            {
+              "binding": "projectDir"
+            }
+          ],
+          "QUIET": [
+            {
+              "option": "quiet"
+            }
+          ],
+          "CLAUDE_PLUGIN_ROOT": [
+            "its own"
+          ]
+        },
+        "command": [
+          [
+            {
+              "executable": "serve"
+            }
+          ],
+          [
+            "--data=",
+            {
+              "binding": "pluginData"
+            }
+          ],
+          [
+            {
+              "binding": "pluginRoot"
+            },
+            "/x"
+          ],
+          [
+            {
+              "option": "folder"
+            }
+          ],
+          [
+            {
+              "option": "Rows"
+            }
+          ],
+          [
+            {
+              "option": "key"
+            }
+          ]
+        ],
+        "cwd": [
+          {
+            "binding": "pluginRoot"
+          },
+          "/run"
+        ],
+        "timeoutMs": 1500,
+        "timeouts": {
+          "startupMs": 90000
+        }
+      },
+      "executables": {
+        "serve": "bin/darwin/serve"
+      },
+      "optionDefs": {
+        "folder": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": true,
+          "sensitive": false
+        },
+        "Rows": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false,
+          "default": 20
+        },
+        "part": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "quiet": {
+          "type": "boolean",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "key": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "key"
+          }
+        },
+        "limit": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "limit"
+          }
+        },
+        "a": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "A": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        }
+      },
+      "options": {
+        "folder": "/tmp/a",
+        "quiet": false
+      },
+      "secrets": [
+        {
+          "id": "key",
+          "componentId": "mcp:one",
+          "label": "key",
+          "targets": []
+        },
+        {
+          "id": "limit",
+          "componentId": "mcp:one",
+          "label": "limit",
+          "targets": []
+        }
+      ],
+      "credentials": {
+        "key": "FAKE-key",
+        "limit": "7"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "/packages/one/bin/darwin/serve",
+          "--data=/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376",
+          "/packages/one/x",
+          "/tmp/a",
+          "20",
+          "FAKE-key"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "its own",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376",
+          "CLAUDE_PLUGIN_OPTION_FOLDER": "/tmp/a",
+          "CLAUDE_PLUGIN_OPTION_ROWS": "20",
+          "CLAUDE_PLUGIN_OPTION_QUIET": "false",
+          "CLAUDE_PLUGIN_OPTION_KEY": "FAKE-key",
+          "CLAUDE_PLUGIN_OPTION_LIMIT": "7",
+          "PROJECT": "/work/site",
+          "QUIET": "false"
+        },
+        "cwd": "/packages/one/run",
+        "timeout": {
+          "startup": 90000,
+          "catalog": 1500,
+          "execution": 1500
+        }
+      }
+    },
+    "an option that must be set": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "PROJECT": [
+            {
+              "binding": "projectDir"
+            }
+          ],
+          "QUIET": [
+            {
+              "option": "quiet"
+            }
+          ],
+          "CLAUDE_PLUGIN_ROOT": [
+            "its own"
+          ]
+        },
+        "command": [
+          [
+            {
+              "executable": "serve"
+            }
+          ],
+          [
+            "--data=",
+            {
+              "binding": "pluginData"
+            }
+          ],
+          [
+            {
+              "binding": "pluginRoot"
+            },
+            "/x"
+          ],
+          [
+            {
+              "option": "folder"
+            }
+          ],
+          [
+            {
+              "option": "Rows"
+            }
+          ],
+          [
+            {
+              "option": "key"
+            }
+          ]
+        ],
+        "cwd": [
+          {
+            "binding": "pluginRoot"
+          },
+          "/run"
+        ],
+        "timeoutMs": 1500,
+        "timeouts": {
+          "startupMs": 90000
+        }
+      },
+      "executables": {
+        "serve": "bin/darwin/serve"
+      },
+      "optionDefs": {
+        "folder": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": true,
+          "sensitive": false
+        },
+        "Rows": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false,
+          "default": 20
+        },
+        "part": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "quiet": {
+          "type": "boolean",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "key": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "key"
+          }
+        },
+        "limit": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "limit"
+          }
+        },
+        "a": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "A": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        }
+      },
+      "options": {
+        "quiet": true
+      },
+      "secrets": [
+        {
+          "id": "key",
+          "componentId": "mcp:one",
+          "label": "key",
+          "targets": []
+        },
+        {
+          "id": "limit",
+          "componentId": "mcp:one",
+          "label": "limit",
+          "targets": []
+        }
+      ],
+      "credentials": {
+        "key": "FAKE-key",
+        "limit": "7"
+      },
+      "refused": "missing-config: folder"
+    },
+    "an option that is not set": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "PROJECT": [
+            {
+              "binding": "projectDir"
+            }
+          ],
+          "QUIET": [
+            {
+              "option": "quiet"
+            }
+          ],
+          "CLAUDE_PLUGIN_ROOT": [
+            "its own"
+          ]
+        },
+        "command": [
+          [
+            {
+              "executable": "serve"
+            }
+          ],
+          [
+            "--data=",
+            {
+              "binding": "pluginData"
+            }
+          ],
+          [
+            {
+              "binding": "pluginRoot"
+            },
+            "/x"
+          ],
+          [
+            {
+              "option": "folder"
+            }
+          ],
+          [
+            {
+              "option": "Rows"
+            }
+          ],
+          [
+            {
+              "option": "key"
+            }
+          ]
+        ],
+        "cwd": [
+          {
+            "binding": "pluginRoot"
+          },
+          "/run"
+        ],
+        "timeoutMs": 1500,
+        "timeouts": {
+          "startupMs": 90000
+        }
+      },
+      "executables": {
+        "serve": "bin/darwin/serve"
+      },
+      "optionDefs": {
+        "folder": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": true,
+          "sensitive": false
+        },
+        "Rows": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false,
+          "default": 20
+        },
+        "part": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "quiet": {
+          "type": "boolean",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "key": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "key"
+          }
+        },
+        "limit": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "limit"
+          }
+        },
+        "a": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "A": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        }
+      },
+      "options": {
+        "folder": "/tmp/a"
+      },
+      "secrets": [
+        {
+          "id": "key",
+          "componentId": "mcp:one",
+          "label": "key",
+          "targets": []
+        },
+        {
+          "id": "limit",
+          "componentId": "mcp:one",
+          "label": "limit",
+          "targets": []
+        }
+      ],
+      "credentials": {
+        "key": "FAKE-key",
+        "limit": "7"
+      },
+      "refused": "missing-config: quiet"
+    },
+    "an option of another kind": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "PROJECT": [
+            {
+              "binding": "projectDir"
+            }
+          ],
+          "QUIET": [
+            {
+              "option": "quiet"
+            }
+          ],
+          "CLAUDE_PLUGIN_ROOT": [
+            "its own"
+          ]
+        },
+        "command": [
+          [
+            {
+              "executable": "serve"
+            }
+          ],
+          [
+            "--data=",
+            {
+              "binding": "pluginData"
+            }
+          ],
+          [
+            {
+              "binding": "pluginRoot"
+            },
+            "/x"
+          ],
+          [
+            {
+              "option": "folder"
+            }
+          ],
+          [
+            {
+              "option": "Rows"
+            }
+          ],
+          [
+            {
+              "option": "key"
+            }
+          ]
+        ],
+        "cwd": [
+          {
+            "binding": "pluginRoot"
+          },
+          "/run"
+        ],
+        "timeoutMs": 1500,
+        "timeouts": {
+          "startupMs": 90000
+        }
+      },
+      "executables": {
+        "serve": "bin/darwin/serve"
+      },
+      "optionDefs": {
+        "folder": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": true,
+          "sensitive": false
+        },
+        "Rows": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false,
+          "default": 20
+        },
+        "part": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "quiet": {
+          "type": "boolean",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "key": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "key"
+          }
+        },
+        "limit": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "limit"
+          }
+        },
+        "a": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "A": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        }
+      },
+      "options": {
+        "folder": "/tmp/a",
+        "quiet": "yes"
+      },
+      "secrets": [
+        {
+          "id": "key",
+          "componentId": "mcp:one",
+          "label": "key",
+          "targets": []
+        },
+        {
+          "id": "limit",
+          "componentId": "mcp:one",
+          "label": "limit",
+          "targets": []
+        }
+      ],
+      "credentials": {
+        "key": "FAKE-key",
+        "limit": "7"
+      },
+      "refused": "missing-config: quiet"
+    },
+    "a credential that is no number": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "PROJECT": [
+            {
+              "binding": "projectDir"
+            }
+          ],
+          "QUIET": [
+            {
+              "option": "quiet"
+            }
+          ],
+          "CLAUDE_PLUGIN_ROOT": [
+            "its own"
+          ]
+        },
+        "command": [
+          [
+            {
+              "executable": "serve"
+            }
+          ],
+          [
+            "--data=",
+            {
+              "binding": "pluginData"
+            }
+          ],
+          [
+            {
+              "binding": "pluginRoot"
+            },
+            "/x"
+          ],
+          [
+            {
+              "option": "folder"
+            }
+          ],
+          [
+            {
+              "option": "Rows"
+            }
+          ],
+          [
+            {
+              "option": "key"
+            }
+          ]
+        ],
+        "cwd": [
+          {
+            "binding": "pluginRoot"
+          },
+          "/run"
+        ],
+        "timeoutMs": 1500,
+        "timeouts": {
+          "startupMs": 90000
+        }
+      },
+      "executables": {
+        "serve": "bin/darwin/serve"
+      },
+      "optionDefs": {
+        "folder": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": true,
+          "sensitive": false
+        },
+        "Rows": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false,
+          "default": 20
+        },
+        "part": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "quiet": {
+          "type": "boolean",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "key": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "key"
+          }
+        },
+        "limit": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "limit"
+          }
+        },
+        "a": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "A": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        }
+      },
+      "options": {
+        "folder": "/tmp/a",
+        "Rows": 50,
+        "part": 1.5,
+        "quiet": true,
+        "a": "1",
+        "A": "2"
+      },
+      "secrets": [
+        {
+          "id": "key",
+          "componentId": "mcp:one",
+          "label": "key",
+          "targets": []
+        },
+        {
+          "id": "limit",
+          "componentId": "mcp:one",
+          "label": "limit",
+          "targets": []
+        }
+      ],
+      "credentials": {
+        "key": "FAKE-key",
+        "limit": "many"
+      },
+      "refused": "missing-config: limit"
+    },
+    "no executable for this computer": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "PROJECT": [
+            {
+              "binding": "projectDir"
+            }
+          ],
+          "QUIET": [
+            {
+              "option": "quiet"
+            }
+          ],
+          "CLAUDE_PLUGIN_ROOT": [
+            "its own"
+          ]
+        },
+        "command": [
+          [
+            {
+              "executable": "serve"
+            }
+          ],
+          [
+            "--data=",
+            {
+              "binding": "pluginData"
+            }
+          ],
+          [
+            {
+              "binding": "pluginRoot"
+            },
+            "/x"
+          ],
+          [
+            {
+              "option": "folder"
+            }
+          ],
+          [
+            {
+              "option": "Rows"
+            }
+          ],
+          [
+            {
+              "option": "key"
+            }
+          ]
+        ],
+        "cwd": [
+          {
+            "binding": "pluginRoot"
+          },
+          "/run"
+        ],
+        "timeoutMs": 1500,
+        "timeouts": {
+          "startupMs": 90000
+        }
+      },
+      "executables": {},
+      "optionDefs": {
+        "folder": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": true,
+          "sensitive": false
+        },
+        "Rows": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false,
+          "default": 20
+        },
+        "part": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "quiet": {
+          "type": "boolean",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "key": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "key"
+          }
+        },
+        "limit": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "limit"
+          }
+        },
+        "a": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "A": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        }
+      },
+      "options": {
+        "folder": "/tmp/a",
+        "Rows": 50,
+        "part": 1.5,
+        "quiet": true,
+        "a": "1",
+        "A": "2"
+      },
+      "secrets": [
+        {
+          "id": "key",
+          "componentId": "mcp:one",
+          "label": "key",
+          "targets": []
+        },
+        {
+          "id": "limit",
+          "componentId": "mcp:one",
+          "label": "limit",
+          "targets": []
+        }
+      ],
+      "credentials": {
+        "key": "FAKE-key",
+        "limit": "7"
+      },
+      "refused": "dependency-missing: executable:serve"
+    },
+    "a package of the app": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "PROJECT": [
+            {
+              "binding": "projectDir"
+            }
+          ],
+          "QUIET": [
+            {
+              "option": "quiet"
+            }
+          ],
+          "CLAUDE_PLUGIN_ROOT": [
+            "its own"
+          ]
+        },
+        "command": [
+          [
+            {
+              "executable": "serve"
+            }
+          ],
+          [
+            "--data=",
+            {
+              "binding": "pluginData"
+            }
+          ],
+          [
+            {
+              "binding": "pluginRoot"
+            },
+            "/x"
+          ],
+          [
+            {
+              "option": "folder"
+            }
+          ],
+          [
+            {
+              "option": "Rows"
+            }
+          ],
+          [
+            {
+              "option": "key"
+            }
+          ]
+        ],
+        "cwd": [
+          {
+            "binding": "pluginRoot"
+          },
+          "/run"
+        ],
+        "timeoutMs": 1500,
+        "timeouts": {
+          "startupMs": 90000
+        }
+      },
+      "executables": {
+        "serve": "bin/darwin/serve"
+      },
+      "optionDefs": {
+        "folder": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": true,
+          "sensitive": false
+        },
+        "Rows": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false,
+          "default": 20
+        },
+        "part": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "quiet": {
+          "type": "boolean",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "key": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "key"
+          }
+        },
+        "limit": {
+          "type": "number",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": true,
+          "default": {
+            "secret": "limit"
+          }
+        },
+        "a": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        },
+        "A": {
+          "type": "string",
+          "title": "T",
+          "description": "D",
+          "required": false,
+          "sensitive": false
+        }
+      },
+      "options": {
+        "folder": "/tmp/a",
+        "Rows": 50,
+        "part": 1.5,
+        "quiet": true,
+        "a": "1",
+        "A": "2"
+      },
+      "secrets": [
+        {
+          "id": "key",
+          "componentId": "mcp:one",
+          "label": "key",
+          "targets": []
+        },
+        {
+          "id": "limit",
+          "componentId": "mcp:one",
+          "label": "limit",
+          "targets": []
+        }
+      ],
+      "credentials": {
+        "key": "FAKE-key",
+        "limit": "7"
+      },
+      "provider": "bundled",
+      "config": {
+        "type": "local",
+        "command": [
+          "/packages/one/bin/darwin/serve",
+          "--data=/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376",
+          "/packages/one/x",
+          "/tmp/a",
+          "50",
+          "FAKE-key"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_OPTION_FOLDER": "/tmp/a",
+          "CLAUDE_PLUGIN_OPTION_ROWS": "50",
+          "CLAUDE_PLUGIN_OPTION_PART": "1.5",
+          "CLAUDE_PLUGIN_OPTION_QUIET": "true",
+          "CLAUDE_PLUGIN_OPTION_KEY": "FAKE-key",
+          "CLAUDE_PLUGIN_OPTION_LIMIT": "7",
+          "PROJECT": "/work/site",
+          "QUIET": "true",
+          "CLAUDE_PLUGIN_ROOT": "its own"
+        },
+        "cwd": "/packages/one/run",
+        "timeout": {
+          "startup": 90000,
+          "catalog": 1500,
+          "execution": 1500
+        }
+      }
+    },
+    "what only the app has: bundledNode": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            {
+              "binding": "bundledNode"
+            }
+          ]
+        ]
+      },
+      "provider": "bundled",
+      "refused": "dependency-missing: bundledNode"
+    },
+    "what only the app has: bundledOfficePython": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            {
+              "binding": "bundledOfficePython"
+            }
+          ]
+        ]
+      },
+      "provider": "bundled",
+      "refused": "dependency-missing: bundledOfficePython"
+    },
+    "what only the app has: appResources": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            {
+              "binding": "appResources"
+            }
+          ]
+        ]
+      },
+      "provider": "bundled",
+      "refused": "dependency-missing: appResources"
+    },
+    "what only the app has: firstPartyCacheRoot": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            {
+              "binding": "firstPartyCacheRoot"
+            }
+          ]
+        ]
+      },
+      "provider": "bundled",
+      "refused": "dependency-missing: firstPartyCacheRoot"
+    },
+    "what only the app has: skillDir": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            {
+              "binding": "skillDir"
+            }
+          ]
+        ]
+      },
+      "provider": "bundled",
+      "refused": "dependency-missing: skillDir"
+    },
+    "a variable that can be done without": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "MAYBE": [
+            {
+              "secret": "maybe"
+            }
+          ],
+          "BEARER": [
+            "Bearer ",
+            {
+              "environment": {
+                "name": "TOKEN",
+                "default": [
+                  {
+                    "secret": "maybe"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "command": [
+          [
+            "one"
+          ]
+        ]
+      },
+      "secrets": [
+        {
+          "id": "maybe",
+          "componentId": "mcp:one",
+          "label": "maybe",
+          "targets": [],
+          "optional": true
+        },
+        {
+          "id": "must",
+          "componentId": "mcp:one",
+          "label": "must",
+          "targets": []
+        }
+      ],
+      "config": {
+        "type": "local",
+        "command": [
+          "one"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "a variable that cannot": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "MUST": [
+            {
+              "secret": "must"
+            }
+          ]
+        },
+        "command": [
+          [
+            "one"
+          ]
+        ]
+      },
+      "secrets": [
+        {
+          "id": "maybe",
+          "componentId": "mcp:one",
+          "label": "maybe",
+          "targets": [],
+          "optional": true
+        },
+        {
+          "id": "must",
+          "componentId": "mcp:one",
+          "label": "must",
+          "targets": []
+        }
+      ],
+      "refused": "missing-config: must"
+    },
+    "a replaced variable nobody entered": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "MUST": [
+            {
+              "environment": {
+                "name": "TOKEN",
+                "default": [
+                  {
+                    "secret": "must"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "command": [
+          [
+            "one"
+          ]
+        ]
+      },
+      "secrets": [
+        {
+          "id": "maybe",
+          "componentId": "mcp:one",
+          "label": "maybe",
+          "targets": [],
+          "optional": true
+        },
+        {
+          "id": "must",
+          "componentId": "mcp:one",
+          "label": "must",
+          "targets": []
+        }
+      ],
+      "refused": "dependency-missing: TOKEN"
+    },
+    "a replaced variable this computer has": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "MUST": [
+            {
+              "environment": {
+                "name": "TOKEN",
+                "default": [
+                  {
+                    "secret": "must"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "command": [
+          [
+            "one"
+          ]
+        ]
+      },
+      "secrets": [
+        {
+          "id": "maybe",
+          "componentId": "mcp:one",
+          "label": "maybe",
+          "targets": [],
+          "optional": true
+        },
+        {
+          "id": "must",
+          "componentId": "mcp:one",
+          "label": "must",
+          "targets": []
+        }
+      ],
+      "variables": {
+        "TOKEN": "FAKE-own"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "one"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376",
+          "MUST": "FAKE-own"
+        }
+      }
+    },
+    "an argument that can never be left out": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "one"
+          ],
+          [
+            {
+              "secret": "maybe"
+            }
+          ]
+        ]
+      },
+      "secrets": [
+        {
+          "id": "maybe",
+          "componentId": "mcp:one",
+          "label": "maybe",
+          "targets": [],
+          "optional": true
+        },
+        {
+          "id": "must",
+          "componentId": "mcp:one",
+          "label": "must",
+          "targets": []
+        }
+      ],
+      "refused": "missing-config: maybe"
+    },
+    "a variable without a default": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "one"
+          ],
+          [
+            {
+              "environment": {
+                "name": "NOWHERE"
+              }
+            }
+          ]
+        ]
+      },
+      "refused": "dependency-missing: NOWHERE"
+    },
+    "variables that are passed on": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "HOME": [
+            "/its/own"
+          ]
+        },
+        "command": [
+          [
+            "one"
+          ]
+        ],
+        "forwardEnvironment": [
+          {
+            "name": "HOME",
+            "source": "local"
+          },
+          {
+            "name": "NOWHERE",
+            "source": "local"
+          }
+        ]
+      },
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "one"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376",
+          "HOME": "/its/own"
+        }
+      }
+    },
+    "variables of another computer": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "one"
+          ]
+        ],
+        "forwardEnvironment": [
+          {
+            "name": "HOME",
+            "source": "remote"
+          }
+        ]
+      },
+      "variables": {
+        "HOME": "/home/me"
+      },
+      "refused": "dependency-missing: HOME"
+    },
+    "a chosen version: npx @notes/server": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "npx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "@notes/server"
+          ]
+        ],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "@notes/server"
+        }
+      },
+      "version": "2.0.1",
+      "config": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@notes/server@2.0.1"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "a chosen version: npx @notes/server@latest": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "npx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "@notes/server@latest"
+          ]
+        ],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "@notes/server@latest"
+        }
+      },
+      "version": "2.0.1",
+      "config": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@notes/server@2.0.1"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "a chosen version: npx server@1.x": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "npx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "server@1.x"
+          ]
+        ],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "server@1.x"
+        }
+      },
+      "version": "2.0.1",
+      "config": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "server@2.0.1"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "a chosen version: npx server": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "npx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "server"
+          ]
+        ],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "server"
+        }
+      },
+      "version": "2.0.1",
+      "config": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "server@2.0.1"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "a chosen version: uvx server==1": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "uvx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "server==1"
+          ]
+        ],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "server==1"
+        }
+      },
+      "version": "2.0.1",
+      "config": {
+        "type": "local",
+        "command": [
+          "uvx",
+          "-y",
+          "server==2.0.1"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "a chosen version: uvx server": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "uvx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "server"
+          ]
+        ],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "server"
+        }
+      },
+      "version": "2.0.1",
+      "config": {
+        "type": "local",
+        "command": [
+          "uvx",
+          "-y",
+          "server==2.0.1"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "no version chosen": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "npx"
+          ],
+          [
+            "-y"
+          ],
+          [
+            "server@latest"
+          ]
+        ],
+        "floatingVersion": {
+          "commandIndex": 2,
+          "token": "server@latest"
+        }
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "server@latest"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "a runner that fetches first": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "/opt/bin/bunx"
+          ],
+          [
+            "server"
+          ]
+        ]
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "/opt/bin/bunx",
+          "server"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        },
+        "timeout": {
+          "startup": 300000
+        }
+      }
+    },
+    "a runner with a limit of its own": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "pnpx"
+          ],
+          [
+            "server"
+          ]
+        ],
+        "timeouts": {
+          "executionMs": 5
+        }
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "pnpx",
+          "server"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        },
+        "timeout": {
+          "execution": 5
+        }
+      }
+    }
+  }
+}

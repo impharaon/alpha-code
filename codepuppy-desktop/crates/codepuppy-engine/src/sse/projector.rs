@@ -4,17 +4,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, PartId, SessionId,
+    AccountEpoch, ApprovalRequestId, CanonicalDirectory, ElicitationRequestId, EngineGeneration, InboxItemId,
+    MessageId, PartId, SessionId,
 };
 use codepuppy_contracts::primitives::EpochFence;
+use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt};
 use codepuppy_session::InboxEvent;
 use codepuppy_session::timeline::{
     CompactionSummaryPart, EventSeq, HistoryMessage, LiveEvent, MessageRole, PartPayload, TimelineEvent,
 };
 use codepuppy_session::tool_display::ToolCallStatus;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApprovalSource, EngineApproval, EngineLiveNotification};
+use super::{ApprovalSource, EngineApproval, EngineElicitation, EngineLiveNotification};
 use crate::connection::{DirectoryRefusal, DirectoryTranslator};
 use crate::session_shapes::{
     ToolDisplay, ToolDisplays, TurnTracker, delivered_message, delivery_of, error_part_id, error_payload,
@@ -22,8 +25,8 @@ use crate::session_shapes::{
     tool_payload,
 };
 
-/// Most approvals whose session is remembered while they wait.
-const MAX_OPEN_APPROVALS: usize = 4096;
+/// Most approvals whose session is remembered while they wait, and as many questions with their folder.
+const MAX_OPEN_REQUESTS: usize = 4096;
 
 /// A tool call between its start and its end.
 #[derive(Debug)]
@@ -59,6 +62,9 @@ pub(crate) struct EventProjector {
     displays: ToolDisplays,
     /// The session each waiting approval belongs to; a reply must name both.
     approvals: BTreeMap<ApprovalRequestId, SessionId>,
+    /// The folder each waiting question that belongs to no session was asked in, as the engine names it; an
+    /// answer must name both.
+    elicitations: BTreeMap<ElicitationRequestId, String>,
 }
 
 fn message_events(messages: Vec<HistoryMessage>) -> impl Iterator<Item = TimelineEvent> {
@@ -92,6 +98,7 @@ impl EventProjector {
             seen: BTreeSet::new(),
             displays: ToolDisplays::default(),
             approvals: BTreeMap::new(),
+            elicitations: BTreeMap::new(),
         }
     }
 
@@ -159,11 +166,28 @@ impl EventProjector {
             metadata: request.get("metadata").cloned().unwrap_or_default(),
             message: text(request, "message").map(str::to_owned),
         };
-        while self.approvals.len() >= MAX_OPEN_APPROVALS {
+        while self.approvals.len() >= MAX_OPEN_REQUESTS {
             self.approvals.pop_first();
         }
         self.approvals.insert(approval.request.clone(), approval.session.clone());
         Some(approval)
+    }
+
+    /// The question a `Form.Info` describes. `None` for one this build cannot read.
+    pub fn adopt_elicitation(&mut self, form: &Value, directory: Option<&str>) -> Option<EngineElicitation> {
+        let prompt = ElicitationPrompt::deserialize(form).ok()?;
+        if let (ElicitationOwner::Global, Some(directory)) = (&prompt.owner, directory) {
+            while self.elicitations.len() >= MAX_OPEN_REQUESTS {
+                self.elicitations.pop_first();
+            }
+            self.elicitations.insert(prompt.id.clone(), directory.to_owned());
+        }
+        Some(EngineElicitation { prompt, directory: self.directory(directory) })
+    }
+
+    /// The folder the question `id` was asked in, for one that belongs to no session.
+    pub fn folder_of_elicitation(&self, id: &ElicitationRequestId) -> Option<String> {
+        self.elicitations.get(id).cloned()
     }
 
     fn directory(&self, stated: Option<&str>) -> Result<CanonicalDirectory, DirectoryRefusal> {
@@ -186,6 +210,24 @@ impl EventProjector {
                 let (Some(request), Some(session)) = (request, session) else { return Vec::new() };
                 self.approval_settled(&request);
                 vec![EngineLiveNotification::ApprovalSettled { request, session }]
+            }
+            "form.created" => {
+                let asked = data.get("form").and_then(|form| self.adopt_elicitation(form, stated));
+                asked.map(EngineLiveNotification::ElicitationAsked).into_iter().collect()
+            }
+            "form.replied" | "form.cancelled" => {
+                let id = text(data, "id").and_then(|id| ElicitationRequestId::new(id).ok());
+                let owner = text(data, "sessionID").and_then(|id| ElicitationOwner::try_from(id.to_owned()).ok());
+                let (Some(id), Some(owner)) = (id, owner) else { return Vec::new() };
+                self.elicitations.remove(&id);
+                vec![EngineLiveNotification::ElicitationSettled { id, owner }]
+            }
+            "filesystem.changed" => {
+                let named = (text(event, "id"), text(data, "file"), self.directory(stated));
+                let (Some(event), Some(file), Ok(directory)) = named else { return Vec::new() };
+                // One that has no name here still says that something in its folder changed.
+                let file = self.directories.to_host(file).map_or_else(|_| file.to_owned(), String::from);
+                vec![EngineLiveNotification::FolderChanged { event: event.to_owned(), directory, file }]
             }
             "model.updated" | "provider.updated" | "integration.updated" | "models-dev.refreshed" => {
                 vec![EngineLiveNotification::ModelsChanged]

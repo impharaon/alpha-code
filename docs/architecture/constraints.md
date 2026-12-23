@@ -21,7 +21,7 @@ review_after: 2027-06-22
 | 设置与状态 | 渠道隔离、读取无副作用、写入和决定权唯一。新原生数据根不回读旧用户数据 | G1、G2 与设置保存重开场景。已持有的旧端恢复义务限原范围 |
 | 契约和依赖 | 共享类型无 I/O，端口由消费领域定义。生产者维护版本与样本 | G3、G4 和受影响的契约两端验证 |
 | 宿主收敛 | ADR-060 的装配、协调、裁决和适配职责分离。绑定只翻译，功能模块保持公开接口 | G5 对应用协调层补充按引用检查。基线已有适配器记录和端口转发，不能按导入名称一刀切。重复业务判断需在成功和恢复路径核对 |
-| 执行与权限 | ADR-051#sandbox、ADR-033#permissions 对应执行时判定只在引擎内策略闸，围栏内容由 permissions 决定、platform 渲染，解除沙盒按单次调用授权 | 缺口清单见 [ADR-051 适用说明](../decisions/ADR-051-scheme-b-subprocess-sandbox.md#适用说明2026-12-23原生桌面沿用同一条款)所指的共享架构。原生端的同源受保护清单、四档、解除沙盒和围栏修订在主线 `5ecc903e40` 未见接通，实施状态以该文为准，现有门禁不检查这些 |
+| 执行与权限 | ADR-051#sandbox、ADR-033#permissions 对应执行时判定都在引擎进程内：ext 策略闸判产品策略，Core 判资源级权限，桌面不重复判定，围栏内容由 permissions 决定、platform 渲染，解除沙盒按单次调用授权 | 缺口清单见 [ADR-051 适用说明](../decisions/ADR-051-scheme-b-subprocess-sandbox.md#适用说明2026-12-23原生桌面沿用同一条款)所指的共享架构。原生端的同源受保护清单、四档、解除沙盒和围栏修订在主线 `5ecc903e40` 未见接通，实施状态以该文为准，现有门禁不检查这些 |
 | 生命周期 | ADR-059 对应需求激活、复用、取消和回收 | G6 验证唯一 `Production` 装配根与 10 项能力真实适配器接线，G7 验证 24 条状态转换、15 类资源租约、10 条失效轴与 13 项每轮硬零值；[受控输入](../../scripts/native-architecture/baseline)与正式运行证据分开 |
 | 产品入口与可访问性 | ADR-057、ADR-060、ADR-063 对应七大功能面真实动作派发、中文输入法与读屏语义角色 | G8 逐段核对 `view` → `intent_action` → `application` 执行分支、文本框 `TextInput` 无障碍角色、IME 组合/上屏及 7 个独立入口与 `hc05_full_journey` 非提前返回证明 |
 | 上游、SDK 与候选包 | 沿官方接缝复用 Agent，新增 HTTP 入口按 ADR-002，接管按 ADR-048#sovereignty，Rust 清单归属按 ADR-061，模型协议换代按 ADR-037 | [上游守卫](../../scripts/north-star-guard.sh)、[上游集成](upstream-integration.md)；G9 校验固定上游清单、桌面 23 包零 `opencode-ai` 传递闭包、零桌面模型直发与 [T12 隔离回执](../verification/2026-12-22-t12-rust-ai-sdk-g9/README.md)；G10 校验候选包零 Electron/开发路径泄漏、签名发布清单与 SBOM 及按平台诚实举证（见 [T26 评估](../verification/2026-12-22-c6-t24-t25-t26-readiness/README.md)） |

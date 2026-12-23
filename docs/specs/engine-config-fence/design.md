@@ -16,7 +16,7 @@ last_reviewed: 2026-12-15
 
 # DESIGN-engine-config-fence｜对话改不了决定程序、放行与凭据去向的引擎配置 技术设计
 
-> **规格 v3 → v4 差量（2026-12-23 登记）**　差量：「全部批准」改称「自动」，内核边界从引擎进程树改为受围栏执行单元。承接：[四档设计](../../design/safety-4tier-scheme-b.md) §4.6、§4.7、§4.9。实现：`4ea3f8e21b`（#1872）。旧端场景：`engine-config-fence.engine.cases.ts`。§4.1 清单、§4.6 读取规则不变。下文「被围栏的进程树」读作受围栏执行单元。本次只登记对应关系，没有重跑场景。
+> **规格 v3 → v4 差量（2026-12-23 登记）**　差量：「全部批准」改称「自动」，内核边界从引擎进程树改为受围栏执行单元。承接：[四档设计](../../design/safety-4tier-scheme-b.md) §4.6、§4.7、§4.9。实现：`4ea3f8e21b`（#1872）。旧端场景：`engine-config-fence.engine.cases.ts`，由 `a0d9250dc0`（#1874）接入方案 B。§4.1 清单、§4.6 读取规则不变。下文「被围栏的进程树」读作受围栏执行单元。本次只登记对应关系，没有重跑场景。
 >
 > **原生端**　共用边界、哪些条款仍有约束、还缺什么，见[原生执行与权限](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md)。下文 Electron 路径和行号是旧端实现证据。
 

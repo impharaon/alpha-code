@@ -10,7 +10,7 @@
 //! platform) is written before the process exists. The connection that comes back is every engine port
 //! at once.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -43,6 +43,7 @@ use codepuppy_engine::{
     StartError, StartedEngine, UnattendedDelivery, plan_instructions, prepare_engine_directory,
     project_user_engine_config, resolve_engine_storage,
 };
+use codepuppy_extensions::decoder::{KernelError, KernelErrorCode, decode_package};
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{applied_platform_catalog, byok_adapter, decode_model_catalog_v4};
@@ -53,7 +54,7 @@ use codepuppy_platform::{
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable};
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::account_link::AccountLink;
 use super::egress::EngineEgress;
@@ -88,6 +89,10 @@ const CUSTOM_PROVIDER_CREDENTIAL: &str = "custom-provider--";
 /// (`computer-use-service.ts`).
 const COMPUTER_USE_PACKAGE: &str = "package:computer-use";
 const COMPUTER_USE_CONNECTOR: &str = "codepuppy-computer-use";
+
+/// Where a project keeps skills of its own (`PROJECT_SKILLS_ENTRY` of `engine-explicit-config.ts`). The
+/// engine looks a relative folder up in the project a session works in, so each project has its own.
+const PROJECT_SKILLS: &str = "./.codepuppy/skills";
 
 /// What the operator of this computer sets to keep every engine from taking memories along, whatever
 /// the user's settings say (engine:ADR-045#injection).
@@ -433,34 +438,159 @@ struct AppliedCatalog<P> {
 }
 
 /// What the installed packages mean for an engine that starts now, read from the same snapshot the
-/// extension goes by.
+/// extension goes by and as it reads it (`buildIndex` of `extension-runtime-snapshot-read.ts`): a broken
+/// file means nothing at all, and a package it would not trust brings nothing here either.
 #[derive(Debug, Default)]
 struct LivePackages {
-    /// The folder of every skill that is installed and not switched off.
-    skills: Vec<String>,
+    /// The folder of every skill that is installed, switched on and not quarantined.
+    skills: BTreeSet<String>,
     /// The computer-use package that comes with the application is enabled.
     computer_use: bool,
 }
 
 impl LivePackages {
     fn of(snapshot: &Value) -> Self {
-        fn items<'a>(of: &'a Value, name: &str) -> impl Iterator<Item = &'a Value> {
-            of.get(name).and_then(Value::as_array).into_iter().flatten()
-        }
-        let is = |of: &Value, at: &str, expected: Value| of.pointer(at) == Some(&expected);
-        let skills = items(snapshot, "enabledSkillDirs").filter_map(|skill| skill.get("dir")?.as_str());
-        let computer_use = items(snapshot, "packages").any(|package| {
-            is(package, "/packageId", COMPUTER_USE_PACKAGE.into())
-                && is(package, "/provider", "bundled".into())
-                && items(package, "entries").any(|entry| {
-                    is(entry, "/enabled", true.into())
-                        && is(entry, "/tripped", false.into())
-                        && is(entry, "/entry/kind", "mcp".into())
-                        && is(entry, "/entry/sourceName", COMPUTER_USE_CONNECTOR.into())
-                })
+        let list = |name: &str| snapshot.get(name).and_then(Value::as_array);
+        let revision =
+            snapshot.get("revision").and_then(Value::as_u64).filter(|revision| *revision <= MAX_SAFE_INTEGER);
+        let (Some(1), Some(_), Some(packages), Some(_), Some(folders)) = (
+            snapshot.get("v").and_then(Value::as_u64),
+            revision,
+            list("packages"),
+            list("projectTrust"),
+            list("enabledSkillDirs"),
+        ) else {
+            return Self::default();
+        };
+        let whole = packages.iter().filter(|package| is_whole(package));
+        let whole: Vec<_> = whole.map(|package| (package_key(package), package)).collect();
+        // Of several that claim to be the same package none is taken, nor one that names a skill file twice.
+        let claims = |key: &str| whole.iter().filter(|(known, _)| known == key).count();
+        let distinct = |package: &Value| {
+            let mut files = BTreeSet::new();
+            live_entries(package, "skill").all(|skill| files.insert(string_at(skill, "/sourcePath")))
+        };
+        let trusted: Vec<_> = whole.iter().filter(|(key, package)| claims(key) == 1 && distinct(package)).collect();
+        let projected: BTreeSet<_> = trusted
+            .iter()
+            .flat_map(|(key, package)| {
+                live_entries(package, "skill").map(move |skill| (key.as_str(), short_hash(string_at(skill, "/id"))))
+            })
+            .collect();
+        let live = |folder: &&str| {
+            let folder = Path::new(folder);
+            let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(str::to_owned);
+            let package = folder.parent().and_then(name);
+            package.zip(name(folder)).is_some_and(|(package, skill)| projected.contains(&(package.as_str(), skill)))
+        };
+        let scoped = |folder: &&Value| {
+            folder
+                .get("scope")
+                .is_some_and(|scope| scope == "global" || scope.get("scopeKey").is_some_and(Value::is_string))
+        };
+        let folders = folders.iter().filter(scoped).filter_map(|folder| folder.get("dir")?.as_str());
+        let computer_use = trusted.iter().any(|(_, package)| {
+            string_at(package, "/packageId") == COMPUTER_USE_PACKAGE
+                && string_at(package, "/provider") == "bundled"
+                && live_entries(package, "mcp").any(|entry| string_at(entry, "/sourceName") == COMPUTER_USE_CONNECTOR)
         });
-        Self { skills: skills.map(str::to_owned).collect(), computer_use }
+        Self { skills: folders.filter(live).map(str::to_owned).collect(), computer_use }
     }
+}
+
+/// `Number.MAX_SAFE_INTEGER`.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// The text at `at`; nothing of a package that [`is_whole`] is read as empty when it is not.
+fn string_at<'a>(of: &'a Value, at: &str) -> &'a str {
+    of.pointer(at).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// The entries of `package` of this kind that are switched on and not quarantined.
+fn live_entries<'a>(package: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+    let is = |item: &Value, field: &str, expected: bool| item.get(field) == Some(&Value::Bool(expected));
+    let entries = package.get("entries").and_then(Value::as_array).into_iter().flatten();
+    let live = entries.filter(move |item| is(item, "enabled", true) && is(item, "tripped", false));
+    live.filter_map(|item| item.get("entry")).filter(move |entry| string_at(entry, "/kind") == kind)
+}
+
+/// `sha256` hex of `text`, cut to what the layout names folders with (`packageKey`,
+/// `skillProjectionLeaf`).
+fn short_hash(text: &str) -> String {
+    let mut hex = Sha256Digest::hash_bytes(text.as_bytes()).to_hex();
+    hex.truncate(32);
+    hex
+}
+
+fn package_key(package: &Value) -> String {
+    let scope = package.pointer("/scope/scopeKey").map_or("global", |_| "project");
+    short_hash(&format!("{scope}\n{}\n{}", string_at(package, "/scope/scopeKey"), string_at(package, "/packageId")))
+}
+
+/// Whether `package` is a whole record of an installed package (`validPackage` of the same reader).
+fn is_whole(package: &Value) -> bool {
+    let texts = |of: &Value, names: &[&str]| names.iter().all(|name| of.get(name).is_some_and(Value::is_string));
+    let record = |name: &str| package.get(name).and_then(Value::as_object);
+    let list = |name: &str| package.get(name).and_then(Value::as_array);
+    // What may be absent; `null` is not.
+    let maybe = |name: &str, valid: &dyn Fn(&Map<String, Value>) -> bool| match package.get(name) {
+        None => true,
+        Some(value) => value.as_object().is_some_and(valid),
+    };
+    let reference = |value: &Value| {
+        let file = value.as_str().and_then(|value| value.strip_prefix("{file:")?.strip_suffix('}'));
+        file.is_some_and(|file| !file.is_empty() && !file.contains('}'))
+    };
+    let (Some(entries), Some(grants), Some(host_code)) =
+        (list("entries"), list("grants"), package.get("hostCode").and_then(Value::as_bool))
+    else {
+        return false;
+    };
+    let switches =
+        |item: &Value| ["enabled", "tripped"].iter().all(|name| item.get(name).is_some_and(Value::is_boolean));
+    let entry = |item: &Value| switches(item) && item.get("hostName").is_none_or(Value::is_string);
+    let scope = package.get("scope");
+    texts(package, &["packageId", "name", "provider", "packageRoot", "pluginData", "manifestDigest"])
+        && scope.is_some_and(|scope| scope == "global" || texts(scope, &["scopeKey", "projectPath"]))
+        && entries.iter().all(entry)
+        && entries_have_a_known_shape(entries)
+        && list("secrets").is_some()
+        && record("options").is_some()
+        && record("secretRefs").is_some_and(|references| references.values().all(reference))
+        && grants.iter().all(Value::is_string)
+        && (!host_code || grants.iter().any(|grant| grant == "host-code"))
+        && maybe("mcpVersions", &|versions| versions.values().all(Value::is_string))
+        && maybe("defaults", &|defaults| defaults.get("agent").is_none_or(Value::is_string))
+        && maybe("executables", &|files| {
+            files.iter().all(|(name, path)| is_executable_name(name) && path.as_str().is_some_and(is_below_a_package))
+        })
+}
+
+/// Whether the package grammar knows the shape of every entry. What the grammar says of a whole
+/// definition is not asked: the snapshot carries its entries only.
+fn entries_have_a_known_shape(entries: &[Value]) -> bool {
+    let definitions = entries.iter().map(|item| item.get("entry").cloned().unwrap_or_default());
+    let of_an_entry = |error: &KernelError| {
+        error.path.strip_prefix("/entries/").is_some_and(|place| match error.code {
+            KernelErrorCode::UnknownField => true,
+            KernelErrorCode::Schema => !place.contains('/'),
+            _ => false,
+        })
+    };
+    let judged = decode_package(&json!({ "entries": definitions.collect::<Vec<_>>() }));
+    judged.err().is_none_or(|errors| !errors.iter().any(of_an_entry))
+}
+
+/// `pluginExecutableName` of the kernel.
+fn is_executable_name(name: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    name.len() <= 63 && name.starts_with(|first: char| first.is_ascii_lowercase()) && name.bytes().all(plain)
+}
+
+/// `pluginRelativePath` of the kernel.
+fn is_below_a_package(path: &str) -> bool {
+    let drive = path.as_bytes().get(1) == Some(&b':') && path.starts_with(|first: char| first.is_ascii_alphabetic());
+    !drive && !path.contains(['\0', '\\']) && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 /// The directories one engine works in, as they really are.
@@ -606,11 +736,11 @@ impl ManagedEngineActivator {
     }
 
     /// Hands the user's own configuration to the engine of `purpose`, which reads a copy of it that names
-    /// `skills` too. Without one the copy is an empty configuration; one that is broken leaves the copy of
-    /// the last one that was not.
+    /// `skills` too. Without one the copy names nothing else; one that is broken leaves the copy of the
+    /// last one that was not.
     fn hand_over_user_config(&self, purpose: EnginePurpose, skills: Vec<String>) -> Result<(), StartFailure> {
-        let overlay = (!skills.is_empty()).then(|| Map::from_iter([(String::from("skills"), Value::from(skills))]));
-        match project_user_engine_config(&self.user_config, purpose, overlay.as_ref()).outcome {
+        let overlay = Map::from_iter([(String::from("skills"), Value::from(skills))]);
+        match project_user_engine_config(&self.user_config, purpose, Some(&overlay)).outcome {
             ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
             ProjectionOutcome::Written | ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => {
                 Ok(())
@@ -889,7 +1019,8 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let Plan { spec, given, fence, pinned } = self.plan(start)?;
         let engine = AskingEngine { generation: start.generation, account_epoch: start.account_epoch, fence };
         let LivePackages { skills, computer_use } = self.live_packages();
-        let skills = spec.bootstrap.factory_skill_dirs.iter().cloned().chain(skills).collect();
+        let factory = spec.bootstrap.factory_skill_dirs.iter().cloned();
+        let skills = factory.chain(skills).chain([PROJECT_SKILLS.to_owned()]).collect();
         self.hand_over_user_config(start.purpose, skills)?;
         self.write_instructions(SessionCapabilities {
             web_search_killed: spec.bootstrap.web_search_kill_switch,

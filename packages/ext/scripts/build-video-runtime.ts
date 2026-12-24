@@ -243,8 +243,11 @@ async function compileVideoRuntimeOnce(target: VideoTarget, root: string, direct
   const headers = path.join(path.dirname(require.resolve("node-api-headers/package.json")), "include")
   const build = path.join(root, target === "darwin-arm64" ? "build-whisper" : "build-whisper-win32-x64")
   await clearStale(build) // no stale .o / index.node from an earlier configure under a caller-supplied root
+  // The checks of whisper.cpp write the place of their source into the module; that is a temporary folder of whoever builds it.
+  const places = [...new Set([root, await realpath(root)])].map((place) => `-ffile-prefix-map=${place}=/build`).join(" ")
+  const unnamed = ["C", "CXX", "OBJC", "ASM"].map((language) => `-DCMAKE_${language}_FLAGS=${places}`)
   await runVideoBuild(
-    [tools.cmake, "-S", wrapper, "-B", build, ...tools.flags, ...WHISPER_CMAKE_FLAGS.common, ...WHISPER_CMAKE_FLAGS[target], `-DCMAKE_JS_INC=${headers};${addon}`],
+    [tools.cmake, "-S", wrapper, "-B", build, ...tools.flags, ...WHISPER_CMAKE_FLAGS.common, ...WHISPER_CMAKE_FLAGS[target], ...unnamed, `-DCMAKE_JS_INC=${headers};${addon}`],
     root,
     tools.env,
   )

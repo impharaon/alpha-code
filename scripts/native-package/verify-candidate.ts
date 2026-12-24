@@ -14,10 +14,11 @@ import { Database } from "bun:sqlite"
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { release } from "node:os"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, join, posix, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { homeVariables } from "../test-isolation/home"
-import { filesBelow } from "./build-candidate"
+import { filesBelow, programsOf } from "./bundle-files"
+import { checkServices } from "./services"
 import {
   APP_IDS,
   DATA_ROOTS,
@@ -46,21 +47,29 @@ const run = (command: string, args: string[], cwd = "/") => execFileSync(command
 export const problems: string[] = []
 export const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
 
-/** Every library a Mach-O file of the bundle loads. */
+/** Every library a Mach-O file of the bundle loads, and those that are neither of macOS nor in the bundle. */
 export function linked(files: readonly BundleFile[], bundle: string) {
-  const programs = files.filter((file) => processors(file.bytes).length > 0)
+  const programs = programsOf(files)
+  const own = new Set(files.map((file) => file.path))
+  /** Whether `name`, as the file at `path` spells it, is a file of the bundle. Such a file says from where it looks for others. */
+  const inside = (path: string, name: string) => {
+    const from = (spelled: string) => spelled.match(/^@(?:loader|executable)_path(\/.*)?$/) && posix.join(dirname(path), spelled.replace(/^@\w+\/?/, ""))
+    const searched = () => [...run("otool", ["-arch", "all", "-l", join(bundle, path)]).matchAll(/cmd LC_RPATH\n.*\n\s*path (.*) \(offset/g)].map((found) => from(found[1]!))
+    const places = name.startsWith("@rpath/") ? searched().map((folder) => folder && posix.join(folder, name.slice("@rpath/".length))) : [from(name)]
+    return places.some((place) => place && own.has(place))
+  }
   const libraries = programs.flatMap((file) => {
     // A line of its own names the file and, where there are several, the processor. What it is called and what it loads follow it.
     const said = (what: string) => run("otool", ["-arch", "all", what, join(bundle, file.path)]).split("\n").filter((line) => line && !line.endsWith(":"))
-    const own = said("-D")
+    const names = said("-D")
     const loaded = said("-L").map((line) => line.trim().split(" (")[0]!)
-    return loaded.filter((name) => !own.includes(name)).map((name) => ({ file: file.path, name }))
+    return loaded.filter((name) => !names.includes(name)).map((name) => ({ file: file.path, name }))
   })
-  const outside = libraries.filter(({ name }) => !/^(\/usr\/lib|\/System\/Library)\//.test(name))
+  const outside = libraries.filter(({ file, name }) => !/^(\/usr\/lib|\/System\/Library)\//.test(name) && !inside(file, name))
   return {
     programs: programs.map((file) => file.path),
     libraries: [...new Set(libraries.map((library) => library.name))].sort(),
-    problems: [...new Set(outside.map(({ file, name }) => `${file} loads ${name}, which is no part of macOS`))],
+    problems: [...new Set(outside.map(({ file, name }) => `${file} loads ${name}, which is neither a part of macOS nor of the application`))],
   }
 }
 
@@ -191,6 +200,7 @@ async function main() {
   const { channel } = candidate
   const developer = developerFolders()
   run("codesign", ["--verify", "--deep", "--strict", bundle])
+  await checkServices(engineDirectory(bundle))
   const links = linked(files, bundle)
   problems.push(...links.problems)
   if (problems.length > 0) throw new Error(`the candidate is not run:\n${problems.join("\n")}`)

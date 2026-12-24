@@ -8,7 +8,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { cpus, loadavg, release, tmpdir, totalmem } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { homeVariables } from "../test-isolation/home"
-import { bundleFiles, machineFolders, ownFolders, runtimeManifest } from "./build-candidate"
+import { machineFolders, ownFolders, runtimeManifest } from "./build-candidate"
+import { bundleFiles } from "./bundle-files"
 import { manifestProblems, type BuildId, type SdkMode } from "./builds"
 import { BILL_NAME, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
@@ -84,14 +85,15 @@ export function openCandidate(path: string) {
     bill: JSON.parse(readFileSync(join(published, SBOM_FILE), "utf8")).metadata.component.version as string,
     candidate: candidate.version,
   }
-  const locks = billedLocks(runtime, (path) => run("git", ["show", `${runtime.sourceCommit}:${path}`], repository))
+  const source = (path: string) => run("git", ["show", `${runtime.sourceCommit}:${path}`], repository)
+  const locks = billedLocks(runtime, source)
   const { cargoLock } = locks
   const archive = manifest.artifacts.find((file: { kind: string; platform: string; arch: string }) => file.kind === "updater-archive" && file.platform === "darwin" && file.arch === "arm64")
   refuse([
     ...(archive ? [] : ["the release has no archive for macOS arm64"]),
     ...(readFileSync(join(published, SBOM_FILE), "utf8") === sbom ? [] : ["the release and the application carry different bills"]),
     ...checkSbom(readFileSync(join(published, SBOM_FILE), "utf8"), { name: BILL_NAME, version, channel: manifest.channel, timestamp: manifest.publishedAt, ...locks, runtime }),
-    ...(Bun.deepEquals(runtime, runtimeManifest(engineDirectory(bundle), runtime)) ? [] : ["the runtime manifest does not name the files that are there"]),
+    ...(Bun.deepEquals(runtime, runtimeManifest(engineDirectory(bundle), runtime, source)) ? [] : ["the runtime manifest does not name the files that are there"]),
     ...(bundleDigest(files) === candidate.bundleSha256 ? [] : ["the bundle is not the one that was built"]),
     ...identityProblems(manifest.channel, bundle, said.plist),
     ...versionProblems(version, said),

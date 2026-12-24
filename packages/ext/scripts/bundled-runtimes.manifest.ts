@@ -10,7 +10,6 @@ import { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR } from "../host/shar
 import { CUA_DRIVER_RESOURCE_DIR, CUA_MCP_RESOURCE_DIR, CUA_MCP_SERVER_FILE, CUA_MCP_TOOLS_FILE, cuaDriverRuntimeFiles } from "../host/shared/computer-use-service.ts"
 import type { DesktopTarget } from "../host/shared/desktop-target.ts"
 
-
 /** 本期出包的两个目标(§4.1),定义在纯类型叶 packages/ext/host/shared/desktop-target.ts;构建契约与资源解析都向下 type import 它。 */
 export type { DesktopTarget }
 export type DesktopTargetKey = `${DesktopTarget["platform"]}-${DesktopTarget["arch"]}`

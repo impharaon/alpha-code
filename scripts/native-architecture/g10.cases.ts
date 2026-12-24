@@ -2,7 +2,7 @@
 // it is `scripts/native-architecture/gates.fast.test.ts`. It needs no candidate: what a candidate showed is in the evidence.
 import { expect, test } from "bun:test"
 import { join, resolve } from "node:path"
-import { ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, forbiddenContents, missingContents } from "../native-package/candidate"
+import { ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, SERVICE_PROGRAMS, forbiddenContents, missingContents } from "../native-package/candidate"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, UPGRADE_FILE, feedBridgeProblems } from "../native-package/release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
 import { checkG10, collectG10Violations, G10_EVIDENCE, G10_GATE, readG10Inputs, type G10Inputs } from "./g10"
@@ -124,7 +124,19 @@ test("a candidate holds nothing of Electron, of the TypeScript desktop or of a d
     [engine(ENGINE_FILES.engine), "https://user:${password}@example.org and https://example.org/a:b@c"],
   ]
   for (const [path, text] of allowed) expect(forbiddenContents(at(path, text), machine), text).toEqual([])
-  expect(missingContents(new Set(), "prod").length).toBe(Object.keys(ENGINE_FILES).length + 9)
+  // Of others too, a link to Electron or a folder of this machine is none.
+  expect(forbiddenContents(at(engine("document-assets/node_modules/some-package/some.js.map"), "/Users/runner/work"), machine)).toEqual([])
+  expect(forbiddenContents(at(engine("office-runtime/lib/some.py"), "/work/checkout/build"), machine)).toEqual([expect.stringContaining("/work/checkout")])
+  expect(forbiddenContents(at(engine("office-runtime/lib/some.py"), secrets.map(([, text]) => text).join("\n")), machine).length).toBe(new Set(secrets.map(([why]) => why)).size - 1)
+  // What this repository built for a service is not the word of a publisher.
+  expect(forbiddenContents(at(engine("video-mcp/node_modules/@fugood/node-whisper-darwin-arm64/index.node"), "/Users/somebody/whisper"), machine)).toEqual([expect.stringContaining("/Users/somebody/")])
+  // The driver knows the name of what other applications are made of.
+  expect(forbiddenContents(at(engine(SERVICE_PROGRAMS.computerDriver), "Contents/Frameworks/Electron Framework.framework"), machine)).toEqual([])
+  expect(forbiddenContents(at(engine(SERVICE_PROGRAMS.search), "Contents/Frameworks/Electron Framework.framework"), machine)).toEqual([expect.stringContaining("a link to Electron")])
+  const missing = missingContents(new Set(), "prod")
+  expect(new Set(missing).size).toBe(missing.length)
+  for (const part of [...Object.values(ENGINE_FILES), ...Object.values(SERVICE_PROGRAMS), "video-mcp/server.js", "cua-mcp/server.js", "office-mcp/server.py", "document-runtime", "catalog-v2", "pinned-files.json"]) expect(missing).toContain(`${engine(part)}: missing`)
+  expect(missing).toContain("Contents/Resources/NOTICE.txt: missing")
   // The program of another channel is not the one a package of this channel starts.
   expect(missingContents(new Set([`Contents/MacOS/${PRODUCT_NAMES.beta}`]), "prod")).toContain(`Contents/MacOS/${PRODUCT_NAMES.prod}: missing`)
 })
@@ -232,7 +244,7 @@ test("the bill names every crate and file, and depends on them alone", () => {
   expect(checkSbom(bill, input)).toEqual([])
   const crates = (Bun.TOML.parse(input.cargoLock) as { package: unknown[] }).package.length
   const { bomFormat, specVersion, components } = JSON.parse(bill)
-  expect([bomFormat, specVersion, components.length]).toEqual(["CycloneDX", "1.6", crates + runtime.files.length + 2])
+  expect([bomFormat, specVersion, components.length]).toEqual(["CycloneDX", "1.6", crates + runtime.files.filter((file) => !("link" in file)).length + (runtime.components?.length ?? 0) + 2])
   expect(checkSbom(bill.replace(`"1.6"`, `"1.5"`), input)).toHaveLength(2)
   // Where a crate comes from is written into the bill: an address with an account or a folder of the builder's is not.
   for (const source of [["git+https://robot:", "hunter2", "@example.org/repo#abc"].join(""), "git+https://token@example.org/repo?branch=main#abc", "git+file:///srv/repo#abc", "registry+file:///srv/index"]) {

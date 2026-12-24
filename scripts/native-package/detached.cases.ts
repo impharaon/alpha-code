@@ -7,9 +7,10 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { buildFenceAddon } from "../../packages/ext/scripts/build-fence-addon"
-import { bundleFiles, changedFiles, filesBelow, infoPlist, machineFolders, runtimeManifest, spellings } from "./build-candidate"
+import { changedFiles, infoPlist, machineFolders, runtimeManifest, spellings } from "./build-candidate"
+import { bundleFiles, filesBelow } from "./bundle-files"
 import { BUILDS, ENGINE_VERSION, type BuildId, type SdkMode } from "./builds"
-import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, appBundle, bundleDigest, engineDirectory, executable, identityProblems, processors, releaseFile, tellingProblems } from "./candidate"
+import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, NOTICE_FILE, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, SERVICES, SERVICE_PROGRAMS, appBundle, bundleDigest, engineDirectory, executable, identityProblems, processors, releaseFile, tellingProblems } from "./candidate"
 import { detachedEnvironment, detachedFolder, developerFolders, openCandidate, unpack as unpackOpened } from "./detached"
 import { repository } from "./engine-runtime"
 import { NODE_VERSION } from "./node-runtime"
@@ -65,7 +66,7 @@ interface Other {
   runtime?: string
   bill?: string
   written?: string
-  /** Changes the application before the manifest of its engine is made, and right before it is signed. */
+  /** Changes the application before the manifest of its engine is made, and right before it is signed. After that no digest of it is made. */
   made?: (bundle: string) => void
   last?: (bundle: string) => void
   /** Changes the folder that is archived, which holds a copy of the application. */
@@ -88,14 +89,20 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   write(join(bundle, "Contents/Info.plist"), (other.identity ?? ((plist: string) => plist))(infoPlist(CHANNEL, other.plist ?? VERSION)))
   // The engines of two builds are not the same files.
   for (const file of [...Object.values(ENGINE_FILES), "node/LICENSE", "assets/web-tree-sitter/tree-sitter.wasm"]) write(engine(file), `${file} of ${buildId}\n`)
-  for (const file of [ENGINE_FILES.node, ENGINE_FILES.fence, ...(BUILDS[buildId] === "rust" ? [RUST_SDK_MODULE] : [])]) cpSync(program("arm64"), engine(file))
+  for (const { destination, requiredFiles } of SERVICES) for (const file of requiredFiles.length > 0 ? requiredFiles : ["a file"]) write(engine(/\.\w+$/.test(destination) ? destination : join(destination, file)), `${destination}\n`)
+  renameSync(engine(NOTICE_FILE), join(bundle, "Contents/Resources", NOTICE_FILE))
+  // As the Python of the Office service names itself.
+  rmSync(engine("office-runtime/bin/python3"))
+  symlinkSync("python3.11", engine("office-runtime/bin/python3"))
+  for (const file of [ENGINE_FILES.node, ENGINE_FILES.fence, ...Object.values(SERVICE_PROGRAMS), ...(BUILDS[buildId] === "rust" ? [RUST_SDK_MODULE] : [])]) cpSync(program("arm64"), engine(file), { recursive: true })
   other.made?.(bundle)
   const sourceCommit = git("rev-parse", "HEAD").trim()
-  const made = runtimeManifest(engineDirectory(bundle), { version: other.runtime ?? VERSION, buildId, sourceCommit, node: NODE_VERSION, engine: ENGINE_VERSION })
+  const source = (path: string) => git("show", `${sourceCommit}:${path}`)
+  const made = runtimeManifest(engineDirectory(bundle), { version: other.runtime ?? VERSION, buildId, sourceCommit, node: NODE_VERSION, engine: ENGINE_VERSION }, source)
   const runtime = (other.manifest?.(made) ?? made) as RuntimeManifest
   write(engine(RUNTIME_MANIFEST), JSON.stringify(runtime))
   const timestamp = new Date(git("show", "-s", "--format=%cI", sourceCommit).trim()).toISOString()
-  const { cargoLock, ...locks } = billedLocks(other.crates ?? runtime, (path) => git("show", `${sourceCommit}:${path}`))
+  const { cargoLock, ...locks } = billedLocks(other.crates ?? runtime, source)
   const billed = { ...locks, cargoLock: other.billed?.(cargoLock) ?? cargoLock }
   const sbom = buildSbom({ name: BILL_NAME, version: other.bill ?? VERSION, channel: CHANNEL, timestamp, ...billed, runtime })
   write(join(bundle, "Contents/Resources", SBOM_FILE), sbom)
@@ -108,7 +115,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   const archive = join(release, releaseFile("zip"))
   if (other.archived) {
     const packed = join(folder, `${name} packed`)
-    cpSync(bundle, join(packed, appBundle(CHANNEL)), { recursive: true })
+    cpSync(bundle, join(packed, appBundle(CHANNEL)), { recursive: true, verbatimSymlinks: true })
     other.archived(packed)
     execFileSync("ditto", ["-c", "-k", "--sequesterRsrc", packed, archive])
   } else execFileSync("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", bundle, archive])
@@ -118,7 +125,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   const macSigning = { signed: false, identity: null, teamId: null, notarized: false, stapled: false }
   writeRelease({ out: release, channel: CHANNEL, version: other.release ?? VERSION, publishedAt: timestamp, artifacts: [artifact(image, "darwin", "arm64", "installer"), artifact(archive, "darwin", "arm64", "updater-archive")], sbom, macSigning, privateKey })
   write(join(release, TRUST_FILE), JSON.stringify(testTrust(privateKey, timestamp)))
-  write(join(out, "candidate.json"), JSON.stringify({ platform: "macOS-arm64", channel: CHANNEL, version: other.written ?? VERSION, buildId: other.asked ?? buildId, sdkMode: BUILDS[other.asked ?? buildId], sourceCommit, modified: [], node: runtime.node, engine: runtime.engine, bundleSha256: bundleDigest(filesBelow(bundle)), ...other.noted }))
+  write(join(out, "candidate.json"), JSON.stringify({ platform: "macOS-arm64", channel: CHANNEL, version: other.written ?? VERSION, buildId: other.asked ?? buildId, sdkMode: BUILDS[other.asked ?? buildId], sourceCommit, modified: [], node: runtime.node, engine: runtime.engine, bundleSha256: bundleDigest((other.last ? filesBelow : bundleFiles)(bundle)), ...other.noted }))
   return bundle
 }
 
@@ -132,6 +139,11 @@ const TAMPERED: [name: string, reason: RegExp, change: (bundle: string) => void]
   ["bill of the application", /carry different bills/, (bundle) => edit(join(bundle, "Contents/Resources", SBOM_FILE), (text) => `${text}\n`)],
   ["program", /the bundle is not the one that was built/, (bundle) => edit(executable(bundle), (text) => `${text}echo more\n`)],
   ["file of the engine", /the runtime manifest does not name the files that are there/, (bundle) => edit(join(engineDirectory(bundle), ENGINE_FILES.entry), (text) => `${text}echo more\n`)],
+  ["link of the engine", /the runtime manifest does not name the files that are there/, (bundle) => {
+    const link = join(engineDirectory(bundle), "office-runtime/bin/python3")
+    rmSync(link)
+    symlinkSync("../../ripgrep/rg", link)
+  }],
   ["missing signature", /codepuppy-release-manifest\.json\.sig/, (bundle) => rmSync(released(bundle, `${MANIFEST_FILE}.sig`))],
 ]
 
@@ -143,7 +155,7 @@ onMac("a candidate is opened when its release, its bill and its files hold, and 
   expect(existsSync(executable(unpack(good, join(folder, "good unpacked"))))).toBe(true)
   for (const [name, reason, change] of TAMPERED) {
     const bundle = join(folder, name, appBundle(CHANNEL))
-    cpSync(dirname(good), dirname(bundle), { recursive: true })
+    cpSync(dirname(good), dirname(bundle), { recursive: true, verbatimSymlinks: true })
     change(bundle)
     expect(() => openCandidate(bundle), name).toThrow(reason)
     const into = join(folder, `${name} unpacked`)
@@ -172,6 +184,7 @@ onMac("a candidate whose parts say another build or another version is refused, 
     ["the engine of the Rust build", "native267RustAi", { asked: "native267" }, ["native267 (ts) was asked for, and the engine is that of native267RustAi (rust)"]],
     ["the engine of the TypeScript build", "native267", { asked: "native267RustAi" }, ["native267RustAi (rust) was asked for, and the engine is that of native267 (ts)"]],
     ["no build", "native267", { manifest: ({ buildId: _, ...manifest }) => manifest }, ["the runtime manifest names the build undefined"]],
+    ["no word of the services", "native267", { manifest: ({ components: _, ...manifest }) => manifest }, ["the runtime manifest does not say what the services beside the engine are made of"]],
     ["no mode", "native267", { manifest: ({ sdkMode: _, ...manifest }) => manifest }, ["the runtime manifest says that native267 asks models through undefined"]],
     ["the other mode", "native267", { manifest: (manifest) => ({ ...manifest, sdkMode: "rust" }) }, ["the runtime manifest says that native267 asks models through rust"]],
     ["an older manifest", "native267", { manifest: (manifest) => ({ ...manifest, schemaVersion: 1 }) }, ["the runtime manifest has the version 1, and only version 2 names its build"]],
@@ -201,8 +214,12 @@ const inEngine = (file: string) => `Contents/Resources/runtimes/engine/${file}`
 onMac("a candidate that does not run here or is not all there is refused by name, though every signature and digest holds", () => {
   const node = engineFile(ENGINE_FILES.node)
   const wrong: [string, Other, string[]][] = [
-    ["a link in the engine", { last: (bundle) => symlinkSync("/etc/hosts", engineFile("assets/hosts")(bundle)) }, [`${inEngine("assets/hosts")}: is a link, and an application has files only`]],
-    ["a link beside the engine", { made: (bundle) => symlinkSync("runtimes", join(bundle, "Contents/Resources/also")) }, ["Contents/Resources/also: is a link, and an application has files only"]],
+    ["a link out of the application", { last: (bundle) => symlinkSync("/etc/hosts", engineFile("assets/hosts")(bundle)) }, [`${inEngine("assets/hosts")}: is a link, and leads to no file of the application: /etc/hosts`]],
+    ["a link to a folder", { last: (bundle) => symlinkSync("runtimes", join(bundle, "Contents/Resources/also")) }, ["Contents/Resources/also: is a link, and leads to no file of the application: runtimes"]],
+    ["a link to nothing", { last: (bundle) => symlinkSync("../rg-14", engineFile("assets/rg")(bundle)) }, [`${inEngine("assets/rg")}: is a link, and leads to no file of the application: ../rg-14`]],
+    ["a service less", { made: (bundle) => rmSync(engineFile("video-mcp/server.js")(bundle)) }, [`${inEngine("video-mcp/server.js")}: missing`]],
+    ["no document scripts", { made: (bundle) => rmSync(engineFile("document-runtime")(bundle), { recursive: true }) }, [`${inEngine("document-runtime")}: missing`]],
+    ["a driver of Intel", { made: (bundle) => cpSync(program("x86_64"), engineFile(SERVICE_PROGRAMS.computerDriver)(bundle)) }, [`${inEngine(SERVICE_PROGRAMS.computerDriver)}: is for x86_64, and not for arm64`]],
     ["a Node of Intel", { made: (bundle) => cpSync(program("x86_64"), node(bundle)) }, [`${inEngine(ENGINE_FILES.node)}: is for x86_64, and not for arm64`]],
     ["a library of Intel", { made: (bundle) => cpSync(program("x86_64"), engineFile("assets/some-package/some.node")(bundle), { recursive: true }) }, [`${inEngine("assets/some-package/some.node")}: is for x86_64, and not for arm64`]],
     ["a Node that is a script", { made: (bundle) => write(node(bundle), "#!/bin/sh\n", 0o755) }, [`${inEngine(ENGINE_FILES.node)}: is no program`]],
@@ -227,7 +244,7 @@ onMac("an archive that holds anything but the application is refused, and nothin
   const app = appBundle(CHANNEL)
   const wrong: [string, (folder: string) => void, string][] = [
     ["a file beside it", (packed) => write(join(packed, "Read me.txt"), ""), "the archive holds Read me.txt beside the application"],
-    ["another application beside it", (packed) => cpSync(join(packed, app), join(packed, "Another.app"), { recursive: true }), "the archive holds Another.app beside the application"],
+    ["another application beside it", (packed) => cpSync(join(packed, app), join(packed, "Another.app"), { recursive: true, verbatimSymlinks: true }), "the archive holds Another.app beside the application"],
     ["a link beside it", (packed) => symlinkSync("/Applications", join(packed, "Applications")), "the archive holds Applications beside the application"],
     ["a link in it", (packed) => symlinkSync("/etc/hosts", join(packed, app, "Contents/Resources/hosts")), "Contents/Resources/hosts: is a link"],
     ["a file more", (packed) => write(join(packed, app, "Contents/Resources/more.txt"), ""), "the archive holds another application than the bundle"],
@@ -283,10 +300,22 @@ onMac("what a program loads is read for every processor it is for", () => {
   for (const half of ["x86_64", "arm64"]) rmSync(at(`three-${half}`))
   const files = filesBelow(join(folder, "libraries"))
   expect(files.filter((file) => processors(file.bytes).length > 0).map((file) => [file.path, processors(file.bytes)])).toEqual(["one.dylib", "three.dylib", "two.dylib"].map((name) => [name, ["x86_64", "arm64"]]))
+  // One that is found from the file that loads it, by its folder or by the folders it searches.
+  execFileSync("clang", ["-arch", "arm64", "-dynamiclib", "-install_name", "@rpath/kept/four.dylib", "-o", at("four.dylib"), at("one.c")])
+  mkdirSync(at("kept"))
+  renameSync(at("four.dylib"), at("kept/four.dylib"))
+  for (const [name, search] of [["five", ["-Wl,-rpath,@loader_path"]], ["six", ["-Wl,-rpath,@loader_path/kept"]]] as const)
+    execFileSync("clang", ["-arch", "arm64", "-dynamiclib", "-install_name", `@rpath/${name}.dylib`, ...search, "-o", at(`${name}.dylib`), at("two.c"), at("kept/four.dylib")])
+  const inside = filesBelow(join(folder, "libraries")).filter((file) => /(four|five|six)\.dylib$/.test(file.path))
+  expect(linked(inside, join(folder, "libraries"))).toEqual({
+    programs: ["five.dylib", "kept/four.dylib", "six.dylib"],
+    libraries: ["/usr/lib/libSystem.B.dylib", "@rpath/kept/four.dylib"],
+    problems: ["six.dylib loads @rpath/kept/four.dylib, which is neither a part of macOS nor of the application"],
+  })
   expect(linked(files, join(folder, "libraries"))).toEqual({
     programs: ["one.dylib", "three.dylib", "two.dylib"],
     libraries: ["/opt/somewhere/one.dylib", "/usr/lib/libSystem.B.dylib"],
-    problems: ["three.dylib", "two.dylib"].map((name) => `${name} loads /opt/somewhere/one.dylib, which is no part of macOS`),
+    problems: ["three.dylib", "two.dylib"].map((name) => `${name} loads /opt/somewhere/one.dylib, which is neither a part of macOS nor of the application`),
   })
   // A Java class begins like a library for several processors.
   expect(processors(Buffer.from("cafebabe0000003400290a0008001a09", "hex"))).toEqual([])

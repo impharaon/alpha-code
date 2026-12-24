@@ -3,6 +3,7 @@ import { Glob } from "../../util/src/glob"
 import type { Schema } from "effect"
 import type { Plugin } from "@opencode/plugin"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
+import type { SessionRequestMessage } from "@opencode/plugin/promise/session"
 import type { Info, ToolContext } from "@opencode/plugin/promise/tool"
 import type { PackageHookRuntime } from "./plugin-package-hooks"
 // Package specifier, as document-render.ts: a runtime relative import pulls schema/src/tool.ts in as a second module, whose
@@ -25,10 +26,19 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { PACKAGE_MEMORY_ID, PACKAGE_PARTIAL_ID, renderTemplate, renderWrapper } from "./context-injection"
 import { engineToolInput } from "./engine-tool-input"
 
-// The engine's own wrap-up message (`MAX_STEPS_PROMPT` in core/src/session/runner/llm.ts, private there since 2.6.7). The
-// "native turn limits" case in plugin-host.test.ts runs the real runner and fails when this drifts.
-export const ENGINE_LAST_STEP_PROMPT =
-  "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next."
+/** How a turn of a subagent ended. */
+type Turn = { sessionID: string; error?: string; is_interrupted: boolean }
+const NO_TEXT = "Subagent completed without a text response."
+/** What the engine's `subagent` tool returns, and what a package agent that runs in the foreground returns in its place. */
+const SUBAGENT_OUTPUT = {
+  type: "object",
+  properties: { sessionID: { type: "string" }, status: { enum: ["running", "completed"] }, output: { type: "string" } },
+  required: ["sessionID", "status", "output"],
+  additionalProperties: false,
+} as const
+/** Every text in a value the engine handed over. */
+const texts = (value: unknown): string[] =>
+  typeof value === "string" ? [value] : value && typeof value === "object" ? Object.values(value).flatMap(texts) : []
 
 type Instruction = ReturnType<typeof allInstalledPluginInstructions>[number]
 type Scope = {
@@ -59,6 +69,50 @@ export async function registerPackageInvocations(
   /** The session that delegated each child, and the note for a child whose package turn limit cut it short. */
   const parents = new Map<string, string>()
   const partial = new Map<string, string>()
+  /** Subagents whose own background work can still wake them: they went idle, but are not done. */
+  const working = new Set<string>()
+  const followers = new Set<(turn: Turn) => void>()
+  const events = new AbortController()
+  const follow = (child: string) => {
+    const turns: Turn[] = []
+    let arrived = () => {}
+    const follower = (turn: Turn) => {
+      if (turn.sessionID !== child) return
+      turns.push(turn)
+      arrived()
+    }
+    followers.add(follower)
+    return {
+      next: (signal: AbortSignal) =>
+        new Promise<Turn>((resolve, reject) => {
+          const stop = () => reject(signal.reason)
+          arrived = () => {
+            const turn = turns.shift()
+            if (!turn) return
+            signal.removeEventListener("abort", stop)
+            resolve(turn)
+          }
+          signal.addEventListener("abort", stop, { once: true })
+          if (signal.aborted) stop()
+          arrived()
+        }),
+      stop: () => void followers.delete(follower),
+    }
+  }
+  void (async () => {
+    for await (const event of context.event.subscribe({
+      types: ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"],
+      signal: events.signal,
+    }))
+      for (const follower of followers)
+        follower({
+          sessionID: event.data.sessionID,
+          is_interrupted: event.type === "session.execution.interrupted",
+          ...(event.type === "session.execution.failed" ? { error: event.data.error.message } : {}),
+        })
+  })().catch((error) => {
+    if (!events.signal.aborted) input.log("runtime-failed: package invocation events: " + String(error))
+  })
   const instructions = () => {
     const items = allInstalledPluginInstructions(input.root)
     for (const item of items) known.set(item.entry.kind + ":" + item.name, item)
@@ -299,11 +353,22 @@ export async function registerPackageInvocations(
     }
     const { arguments: _arguments, ...forwardedInput } = forwarded
     let childScope: Scope | undefined
-    return original.execute(forwardedInput, {
+    // A command has no call whose result could carry the answer: there the report of the subagent does.
+    const isForeground = item.entry.invocation.background === false && via === "tool"
+    let child = ""
+    let before: string | undefined
+    let turns: ReturnType<typeof follow> | undefined
+    const execution = original.execute(forwardedInput, {
       ...toolContext,
       progress: async (update) => {
         if (typeof update.sessionID === "string" && !childScope) {
           childScope = bind(update.sessionID, item, text, "task")
+          child = update.sessionID
+          working.delete(child)
+          if (isForeground) {
+            before = (await context.session.context({ sessionID: update.sessionID as ToolContext["sessionID"] })).at(-1)?.id
+            turns = follow(child)
+          }
           partial.delete(update.sessionID)
           parents.set(update.sessionID, parent.id)
           await memory(
@@ -318,6 +383,69 @@ export async function registerPackageInvocations(
         }
         await toolContext.progress(update)
       },
+    })
+    try {
+      const started = await execution
+      if (!turns || !record(started.output) || started.output.status !== "running") return started
+      const answer = await finished(child as ToolContext["sessionID"], before, turns, toolContext.signal)
+      const note = partial.get(child)
+      partial.delete(child)
+      return {
+        output: { sessionID: child, status: "completed", output: answer },
+        content:
+          (note ? note + "\n" : "") + `<subagent sessionID="${child}" state="completed">\n${answer}\n</subagent>`,
+        metadata: { sessionID: child, status: "completed", ...(note ? { partial: true } : {}) },
+      }
+    } finally {
+      turns?.stop()
+    }
+  }
+  /**
+   * OpenCode 2.6.7 starts every subagent in the background. A package agent that declares `background: false` answers in the call
+   * itself: waits until the subagent and what it started are done, and returns what it said at the end of each turn.
+   */
+  const finished = async (
+    child: ToolContext["sessionID"],
+    before: string | undefined,
+    turns: ReturnType<typeof follow>,
+    signal: AbortSignal,
+  ) => {
+    for (;;) {
+      const turn = await turns.next(signal).catch((error) => {
+        // Nobody waits for it any more; its own stop is not waited for either, the call has little time left.
+        void context.session
+          .interrupt({ sessionID: child })
+          .catch((cause) => input.log("runtime-failed: package subagent stop: " + String(cause)))
+        throw error
+      })
+      // The engine hands the report of this turn to the parent before the subagent counts as idle; see `isAnswered`.
+      await context.session.wait({ sessionID: child })
+      if (turn.is_interrupted) throw new Error(`Subagent cancelled (sessionID: ${child})`)
+      if (turn.error !== undefined) throw new Error(`Subagent failed (sessionID: ${child}): ${turn.error}`)
+      if (!working.has(child)) break
+    }
+    const messages = await context.session.context({ sessionID: child })
+    const said = messages
+      .slice(messages.findIndex((message) => message.id === before) + 1)
+      .flatMap((message) => (message.type === "assistant" ? [message.content] : []))
+    // A step that calls no tool ends its turn; the last step may be cut short with a call that was refused.
+    const ends = said.filter((content, index) => index === said.length - 1 || !content.some((part) => part.type === "tool"))
+    const answer = ends.flatMap((content) => content.flatMap((part) => (part.type === "text" && part.text ? [part.text] : [])))
+    return answer.join("\n\n") || NO_TEXT
+  }
+  /** Whether `message` is the engine's report of a subagent whose call, further up, already returned what the report says. */
+  const isAnswered = (message: SessionRequestMessage, before: readonly SessionRequestMessage[]) => {
+    const { source, childID } = message.metadata ?? {}
+    if (source !== "subagent" || typeof childID !== "string") return false
+    const report = texts(message.content).join("\n")
+    const body = report
+      .slice(report.indexOf('">\n') + 3, report.lastIndexOf("\n</background-result>"))
+      .split("\n\nBackground work still running:\n")[0]!
+    const answers = [`<subagent sessionID="${childID}" state="completed">`, `Subagent failed (sessionID: ${childID})`, `Subagent cancelled (sessionID: ${childID})`]
+    return before.some((earlier) => {
+      if (earlier.role !== "tool") return false
+      const result = texts(earlier.content).join("\n")
+      return answers.some((answer) => result.includes(answer)) && result.includes(body)
     })
   }
   // BR-25 / S-11: the enabled package agent named by its package settings.json; the last one in store-key order wins.
@@ -432,6 +560,7 @@ export async function registerPackageInvocations(
           input.log("runtime-failed: native " + name + " input schema unavailable")
           return
         }
+        if (name === "subagent") tool.output = SUBAGENT_OUTPUT
         tool.input = engineToolInput(
           Schema.Struct({
             ...(tool.input.fields as Record<string, Schema.Top>),
@@ -475,16 +604,20 @@ export async function registerPackageInvocations(
           )
             throw new Error("runtime-failed: skill requires an explicit invocation: " + item.entry.sourceName)
           const loaded = await original({ ...data, id: selected?.id ?? "skill--" + item.name }, frame)
-          if (item.entry.invocation.fork || item.entry.invocation.agent)
-            return delegate(item, rawArguments, "", frame, "tool")
+          if (item.entry.invocation.fork || item.entry.invocation.agent) {
+            const result = await delegate(item, rawArguments, "", frame, "tool")
+            // The result of a `skill` call is one of the skill tool's own.
+            const content = texts(result.content).join("\n")
+            return { ...result, output: { directory: textBindings(item).skillDir, content } }
+          }
           const text = await prepared(item, rawArguments, frame.sessionID, frame.signal)
           bind(frame.sessionID, item, text, "tool")
           const body = selected?.content.trim()
           const replace = (content: string) => (body ? content.replace(body, () => text) : text)
           return {
             ...loaded,
-            ...(record(loaded.output) && typeof loaded.output.output === "string"
-              ? { output: { ...loaded.output, output: replace(loaded.output.output) } }
+            ...(record(loaded.output) && typeof loaded.output.content === "string"
+              ? { output: { ...loaded.output, content: replace(loaded.output.content) } }
               : {}),
             ...(typeof loaded.content === "string" ? { content: replace(loaded.content) } : {}),
           }
@@ -540,14 +673,14 @@ export async function registerPackageInvocations(
     // A subagent reports in the background, after its call returned: the parent learns here that a child ran out of turns.
     for (const [child, note] of partial)
       if (parents.get(child) === event.sessionID) event.system.push({ type: "text", text: note })
+    event.messages = event.messages.filter((message, index) => !isAnswered(message, event.messages.slice(0, index)))
     const active = [...(scopes.get(event.sessionID)?.values() ?? [])]
     for (const scope of active) {
       requireActive(scope.item)
       const last = event.messages.at(-1)
       if (
         scope.item.entry.invocation.maxTurns !== undefined &&
-        last?.role === "assistant" &&
-        last.content.some((part) => part.type === "text" && part.text === ENGINE_LAST_STEP_PROMPT)
+        last?.metadata?.codepuppyRole === "last-step"
       )
         partial.set(
           event.sessionID,
@@ -597,7 +730,11 @@ export async function registerPackageInvocations(
     event.request = new Request(event.request, { body: JSON.stringify(body) })
   })
   await context.session.hook("experimental.idle", (event) => {
-    if (!input.hooks.continuesTask(event.sessionID)) clear(event.sessionID)
+    // What it started in the background wakes it again, and it goes on with the same instructions and rules.
+    const goesOn = event.background.some((work) => work.kind !== "shell")
+    if (goesOn) working.add(event.sessionID)
+    else working.delete(event.sessionID)
+    if (!goesOn && !input.hooks.continuesTask(event.sessionID)) clear(event.sessionID)
   })
   await context.tool.hook("execute.after", async (event, call) => {
     if (event.status !== "completed" || !["read", "edit", "write"].includes(event.tool) || !record(event.input)) return
@@ -644,6 +781,7 @@ export async function registerPackageInvocations(
     transformAgents,
     dispose: async () => {
       disposed = true
+      events.abort()
       releasePrompt()
       stopSnapshot()
       await revoke()

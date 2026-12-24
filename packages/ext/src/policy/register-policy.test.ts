@@ -2499,6 +2499,7 @@ describe("safe file tools", () => {
     const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
     const result = yield* snapshot.execute({ sessionID: session.id, agent: "codepuppy-readonly", messageID: "msg_alias", call: { type: "tool-call", id: "alias", name: "read", input: { path: alias, offset: 2, limit: 4 } } } as never)
     expect(result.output).toMatchObject({ type: "text", offset: 2 })
+    expect(result.output).not.toHaveProperty("next") // 2.6.7: what `truncated: false` said
     expect(JSON.stringify(result).includes(value)).toBe(false)
     expect(JSON.stringify(result).includes("x".repeat(8))).toBe(false)
     expect(JSON.stringify(result)).toContain("2: [REDACTED]")

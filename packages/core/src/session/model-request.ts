@@ -481,6 +481,13 @@ export const layer = Layer.effect(
     const app = yield* App.Service
     const flags = Option.getOrUndefined(yield* Effect.serviceOption(Flag.Service))
     const mediaLimits = Option.getOrUndefined(yield* Effect.serviceOption(MediaLimit.Service))
+    // codepuppy(T06): at the turn limit the runner ends the request with a wrap-up message of its own, the only one without a
+    // stored message behind it. Marked, so that a hook knows the last step by a fact and not by the wording.
+    const markLastStep = (kind: SessionRequestKind, messages: Input["messages"]): Input["messages"] => {
+      const last = messages.at(-1)
+      if (kind !== "primary" || last?.role !== "assistant" || last.id !== undefined) return messages
+      return [...messages.slice(0, -1), { ...last, metadata: { codepuppyRole: "last-step" } }]
+    }
     const prepare = Effect.fn("SessionModelRequest.prepare")(function* <
       S extends SessionRequest & { tools?: Definitions },
     >(kind: SessionRequestKind, input: Input, shape: (draft: SessionRequest, tools: Definitions) => Effect.Effect<S>) {
@@ -509,7 +516,7 @@ export const layer = Layer.effect(
           sessionID: session.id,
           model: model.ref,
           system: input.system,
-          messages: converted ? input.messages.map(SessionHookMessage.toHook) : input.messages,
+          messages: converted ? markLastStep(kind, input.messages).map(SessionHookMessage.toHook) : input.messages,
           options:
             kind === "primary"
               ? { maxTokens: outputLimit(model.limit, input.inputTokens, WINDOW_HEADROOM) }

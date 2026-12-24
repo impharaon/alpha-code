@@ -2027,27 +2027,118 @@ packageIt.live("package invocation applies preload memory effort and native turn
   const parent = yield* sessions.create({ location: { directory: location.directory }, title: "Package invocation", agent: "build", model: { providerID: "test", id: "picked" } } as never)
   const snapshot = yield* (yield* Tool.Service).snapshot()
   const result = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_controls" as never, call: { type: "tool-call", name: "subagent", id: "call_controls", input: { agent: target, description: "Review", prompt: "review" } } })
-  expect(result.metadata).toMatchObject({ status: "running" })
-  expect(yield* subagentReports(parent.id)).toContain("Bounded review")
+  expect(result.metadata).toMatchObject({ status: "completed", partial: true })
+  expect(JSON.stringify(result)).toContain("Bounded review")
+  yield* subagentReports(parent.id)
   const requests = yield* llm.requests()
   expect(JSON.stringify(requests[0]?.system)).toContain("REVIEW_MEMORY_FROM_EXISTING_FILE")
   expect(JSON.stringify(requests)).toContain("Plugin Structure for Claude Code")
   expect(JSON.stringify(requests)).toContain("This is your last step")
   const bounded = (yield* sessions.list({ parentID: parent.id })).data[0]!.id
   const note = "Partial task: source maxTurns=2, sessionID=" + bounded
+  expect(JSON.stringify(result.content)).toContain(note)
+  // The call said it already; the parent, which here answers a report without having made the call, is not told again.
   expect(requests).toHaveLength(3)
-  expect(JSON.stringify(requests[2]!.system)).toContain(note)
-  expect(JSON.stringify(requests.slice(0, 2))).not.toContain(note)
+  expect(JSON.stringify(requests)).not.toContain(note)
   expect(JSON.stringify(requests[0]?.native)).toContain("high")
   expect((yield* sessions.list({ parentID: parent.id })).data).toHaveLength(1)
-  yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_explicit_effort" as never, call: { type: "tool-call", name: "subagent", id: "call_explicit_effort", input: { agent: target, description: "Explicit low", prompt: "review", model: "test/picked#low" } } })
-  const explicitChild = (yield* sessions.list({ parentID: parent.id })).data.find(child => child.id !== bounded)!.id
-  yield* subagentReports(parent.id)
-  expect(JSON.stringify((yield* llm.requests()).at(-1)!.system)).not.toContain("sessionID=" + explicitChild)
+  const explicit = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_explicit_effort" as never, call: { type: "tool-call", name: "subagent", id: "call_explicit_effort", input: { agent: target, description: "Explicit low", prompt: "review", model: "test/picked#low" } } })
+  expect(explicit.metadata).toMatchObject({ status: "completed" })
+  expect(JSON.stringify(explicit)).not.toContain('"partial":true')
   const latest = (yield* llm.requests()).at(3)!
   expect(JSON.stringify(latest.native ?? {})).not.toContain("high")
   expect((yield* sessions.list({ parentID: parent.id })).data.some(child => child.model?.variant === "low")).toBe(true)
 })))
+
+{
+  // What the child in the "nested" journey still has running each time it goes idle.
+  const idles: { sessionID: string; background: number }[] = []
+  packageIt.live("a package agent that declares background: false answers in the call itself", () => packageJourney(Effect.gen(function* () {
+    idles.length = 0
+    const capture = yield* Effect.promise(() => captureStandardFixture("claude:plugin-dev"))
+    const [agentPath, skillPath] = ["agents/skill-reviewer.md", "skills/plugin-structure/SKILL.md"]
+    const sourceOf = (path: string) => Effect.promise(() => capture.readFile(path)).pipe(Effect.map(bytes => new TextDecoder().decode(bytes)))
+    const sample = yield* invocationSample("claude:plugin-dev", {
+      [agentPath]: (yield* sourceOf(agentPath)).replace(/^tools:.*\n/m, "").replace("\n---\n", "\nbackground: false\n---\nREVIEWER_RULES\n"),
+      [skillPath]: (yield* sourceOf(skillPath)).replace("\n---\n", "\ncontext: fork\nbackground: false\n---\nFORK-GO\n"),
+    })
+    yield* invocationNativeServices
+    const ext = yield* activateExtUntilFinished
+    const target = sample.hostNames["agent:" + agentPath]!
+    yield* ext.finish((yield* Agent.Service).get(target as never).pipe(Effect.map(Boolean)))
+    const llm = yield* TestLLM.Test
+    const sessions = yield* Sessions.Service
+    const location = yield* Location.Service
+    const { AIError, InvalidRequest } = yield* Effect.promise(() => import("../../ai/src/schema/errors"))
+    const { Stream } = yield* Effect.promise(() => import("effect"))
+    const until = (is: () => boolean) => Effect.sleep("5 millis").pipe(Effect.repeat({ while: () => !is() }), Effect.timeout("10 seconds"), Effect.orDie)
+    const seen = (request: { messages: unknown }) => JSON.stringify(request.messages)
+    // Every session answers for itself, whatever order they ask in.
+    yield* llm.serve((request) => {
+      const said = seen(request)
+      if (said.includes("PARENT-"))
+        return said.includes("call_review")
+          ? TestLLM.text("Parent done", "parent")
+          : TestLLM.toolCall("call_review", "subagent", { agent: target, description: "Review", prompt: said.match(/PARENT-([A-Z]+)/)![1]! + "-GO" })
+      if (said.includes("NESTED-GO")) {
+        if (!said.includes("call_nested")) return TestLLM.toolCall("call_nested", "subagent", { agent: "general", description: "Look", prompt: "LOOK-UP" })
+        return said.includes("The fact") ? TestLLM.text("Reviewed with the looked-up fact", "child-two") : TestLLM.text("Waiting for the look-up", "child-one")
+      }
+      // Answers only after the subagent that asked has gone idle once.
+      if (said.includes("LOOK-UP")) return Stream.unwrap(until(() => idles.some(idle => idle.background > 0)).pipe(Effect.as(Stream.fromIterable(TestLLM.text("The fact", "nested")))))
+      if (said.includes("FAIL-GO")) return TestLLM.failAfter(new AIError({ reason: new InvalidRequest({ message: "fixture provider rejection" }) }))
+      if (said.includes("STOP-GO")) return TestLLM.hangAfter()
+      return TestLLM.text("Forked answer", "fork")
+    })
+    const run = (word: string) => Effect.gen(function* () {
+      const parent = yield* sessions.create({ location: { directory: location.directory }, title: word, agent: "build", model: { providerID: "test", id: "picked" } } as never)
+      yield* sessions.prompt({ sessionID: parent.id, text: "PARENT-" + word })
+      return parent
+    })
+    const callOf = (parentID: string) => sessions.context(parentID as never).pipe(Effect.map(messages => messages.flatMap(message => message.type === "assistant" ? message.content : []).find(part => part.type === "tool")))
+    const askedBy = (word: string) => llm.requests().pipe(Effect.map(requests => requests.filter(request => seen(request).includes(word))))
+
+    const nested = yield* run("NESTED")
+    yield* sessions.wait(nested.id)
+    const child = (yield* sessions.list({ parentID: nested.id })).data[0]!
+    expect(yield* callOf(nested.id)).toMatchObject({ state: { status: "completed", metadata: { sessionID: child.id, status: "completed" } } })
+    expect(idles.filter(idle => idle.sessionID === child.id).map(idle => idle.background > 0)).toEqual([true, false])
+    // Asked once for the call and once with its answer: both turns of the subagent, and no report that repeats them.
+    const parentAsked = yield* askedBy("PARENT-NESTED")
+    expect(parentAsked).toHaveLength(2)
+    expect(seen(parentAsked[1]!)).toContain("Waiting for the look-up")
+    expect(seen(parentAsked[1]!)).toContain("Reviewed with the looked-up fact")
+    expect(seen(parentAsked[1]!)).not.toContain("<background-result")
+    // Woken again, the subagent still works by what its package says.
+    const childAsked = (yield* askedBy("NESTED-GO")).filter(request => !seen(request).includes("PARENT-"))
+    expect(childAsked).toHaveLength(3)
+    expect(childAsked.map(request => JSON.stringify(request.system).includes("REVIEWER_RULES"))).toEqual([true, true, true])
+
+    const failing = yield* run("FAIL")
+    yield* sessions.wait(failing.id)
+    const failed = yield* askedBy("PARENT-FAIL")
+    expect(failed).toHaveLength(2)
+    expect(seen(failed[1]!)).toMatch(/Subagent failed \(sessionID: ses_\w+\): [^"]*fixture provider rejection/)
+    expect(seen(failed[1]!)).not.toContain("<background-result")
+
+    const stopping = yield* run("STOP")
+    yield* until(() => Effect.runSync(askedBy("STOP-GO")).length > 0)
+    yield* sessions.interrupt(stopping.id)
+    yield* sessions.wait(stopping.id)
+    const stopped = (yield* sessions.list({ parentID: stopping.id })).data[0]!
+    yield* sessions.wait(stopped.id)
+    expect((yield* sessions.active).has(stopped.id)).toBe(false)
+    expect(yield* callOf(stopping.id)).toMatchObject({ state: { status: "error" } })
+
+    const skill = (yield* (yield* Skill.Service).list()).find(item => item.name === sample.hostNames["skill:" + skillPath]!)!
+    const owner = yield* sessions.create({ location: { directory: location.directory }, title: "Fork", agent: "build", model: { providerID: "test", id: "picked" } } as never)
+    const snapshot = yield* (yield* Tool.Service).snapshot()
+    const forked = yield* snapshot.execute({ sessionID: owner.id, agent: "build" as never, messageID: "msg_fork" as never, call: { type: "tool-call", name: "skill", id: "call_fork", input: { id: skill.id } } })
+    expect(forked).toMatchObject({ metadata: { status: "completed" }, output: { content: expect.stringContaining("Forked answer") } })
+  }), { id: "package-test-idles", setup: async context => {
+    await context.session.hook("experimental.idle", event => { idles.push({ sessionID: event.sessionID, background: event.background.length }) })
+  } }))
+}
 
 packageIt.live("package paths activate on real file access while Temporal manual skills stay explicit", () => packageJourney(Effect.gen(function* () {
   const capture = yield* Effect.promise(() => captureStandardFixture("codex:temporal"))
@@ -2228,7 +2319,11 @@ packageIt.live("package skill arguments and denies expire at the next user promp
   const file = join(location.directory, "scope-output.txt")
   expect(Exit.isFailure(yield* execute("write", { path: file, content: "not yet" }, "call_skill_denied").pipe(Effect.exit))).toBe(true)
   expect(yield* Effect.promise(() => Bun.file(file).exists())).toBe(false)
-  yield* (yield* PluginHooks.Service).trigger("session", "experimental.idle", { sessionID: parent.id, background: [] })
+  const idle = (yield* PluginHooks.Service).trigger
+  // A subagent it started wakes it again: it is still the same turn's work, under the same rules.
+  yield* idle("session", "experimental.idle", { sessionID: parent.id, background: [{ kind: "subagent", sessionID: parent.id, childSessionID: parent.id, agent: "general", description: "Look" }] })
+  expect(Exit.isFailure(yield* execute("write", { path: file, content: "too early" }, "call_skill_working").pipe(Effect.exit))).toBe(true)
+  yield* idle("session", "experimental.idle", { sessionID: parent.id, background: [] })
   yield* execute("write", { path: file, content: "after idle" }, "call_skill_idle")
   expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("after idle")
   yield* execute("skill", { id: skill!.id, arguments: "again" }, "call_skill_again")

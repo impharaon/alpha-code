@@ -62,7 +62,7 @@ use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use codepuppy_platform::{
     HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
-    prepare_channel_root, user_proxy, xdg_environment,
+    prepare_channel_root, user_home, user_proxy,
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
@@ -77,6 +77,7 @@ use super::engine::{
     ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
     EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
 };
+use super::free_places::tool_variables;
 use super::local::data_root_fence_of;
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening, owned};
@@ -850,24 +851,21 @@ impl FenceInputs {
     /// The Seatbelt profile of the engine: it writes its own storage, its scratch folder, the user's
     /// working folder, the folders the user granted and those of `opened`. The rest of the data root stays
     /// read-only and the credential files are out of reach (ADR-051#sandbox). With it comes what the engine
-    /// is told of where it may write. A folder that is open in `in_force` stays open and is not looked at:
-    /// its drive may not answer, and the others do not wait for it.
-    fn compile(&self, opened: &[CanonicalDirectory], in_force: &[CanonicalDirectory]) -> Option<(String, WriteFence)> {
+    /// is told of where it may write. Every folder is looked at each time, those that are open already
+    /// included: what is no longer what the user opened is closed.
+    fn compile(&self, opened: &[CanonicalDirectory]) -> Option<(String, WriteFence)> {
         let Self { layout, folders, prepared, proxy_port } = self;
-        let mut folders = [folders, opened].concat();
-        let open: Vec<_> = in_force.iter().filter(|open| folders.contains(open)).cloned().collect();
-        folders.retain(|folder| !open.contains(folder));
+        let folders = [folders, opened].concat();
         let (data_root, scratch) = (prepared.data_root.clone(), prepared.scratch.clone());
         let (home, data) = (Some(prepared.home.as_path()), Some(&prepared.data));
         let mut spec = data_root_fence_of(layout, &folders, data_root, scratch, home, data)?;
-        spec.writable_roots.extend(open);
         spec.writable_roots.push(prepared.workspace.clone());
-        spec.engine_storage.clone_from(&prepared.storage);
+        spec.engine_storage.extend_from_slice(&prepared.storage);
         spec.loopback_egress_proxy_port = *proxy_port;
         let profile = compile_seatbelt_profile(&spec).ok()?;
         let own = spec.engine_storage.into_iter().chain([spec.scratch]);
         let writable = spec.writable_roots.into_iter().chain(own).collect();
-        Some((profile.text, WriteFence { revision: 0, writable }))
+        Some((profile.text, WriteFence { revision: 0, writable, free: spec.free_places }))
     }
 }
 
@@ -895,8 +893,7 @@ impl LiveFence {
                 directories.push(directory.clone());
             }
         }
-        let open = lock(in_force).as_ref().map_or_else(Vec::new, |fence| fence.writable.clone());
-        let Some((profile, writes)) = self.inputs.compile(&directories, &open) else { return DirectoryOpened::Refused };
+        let Some((profile, writes)) = self.inputs.compile(&directories) else { return DirectoryOpened::Refused };
         if !wanted.iter().all(|directory| writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
@@ -912,7 +909,9 @@ impl LiveFence {
         // Each attempt has a number of its own, so that a late answer to one says nothing about the next.
         opened.revision = opened.revision.saturating_add(1);
         let revision = opened.revision;
-        match revise(FenceRevision { revision, profile, granted: directories.clone() }) {
+        // One that is not there now is kept, and open again in the next fence that finds it.
+        let granted = directories.iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
+        match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
                 opened.directories = directories;
                 *lock(in_force) = Some(WriteFence { revision, ..writes });
@@ -1221,7 +1220,7 @@ impl ManagedEngineActivator {
     fn prepare(&self) -> Result<Prepared, StartFailure> {
         let home = match &self.config.home {
             Some(home) => home.clone(),
-            None => xdg_environment().map_err(|_| StartFailure::clean("engine-home-unknown"))?.home,
+            None => user_home().map_err(|_| StartFailure::clean("engine-home-unknown"))?,
         };
         prepare_channel_root(self.layout.layout()).map_err(|_| StartFailure::clean("engine-data-root-refused"))?;
         let directory = |path: &Path| {
@@ -1387,10 +1386,13 @@ impl ManagedEngineActivator {
             Some(_) => Some(FenceRuntime::new(&text(&install.fence_addon)?, BTreeMap::new()).map_err(|_| refused())?),
             None => None,
         };
-        let compiled = fence.as_ref().map(|fence| fence.compile(&[], &[]).ok_or_else(refused)).transpose()?;
+        let compiled = fence.as_ref().map(|fence| fence.compile(&[]).ok_or_else(refused)).transpose()?;
         let (seatbelt_profile, writes) = compiled.unzip();
         let models = self.models_of(start.account_epoch)?;
         let provider_keys = told_apart(&models);
+        // Without a fence every tool writes where it always did.
+        let tools = fence.as_ref().map(|_| tool_variables(&prepared.data_root, &prepared.home)).unwrap_or_default();
+        let tools = PackageManagerEnvironment::new(tools.into_iter().collect()).map_err(|_| refused())?;
         let bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &models, &account)?;
         // Without those of the connectors it starts all the same: a chat needs none of them, and they
         // follow as soon as they can be told.
@@ -1425,7 +1427,7 @@ impl ManagedEngineActivator {
             account_epoch: start.account_epoch,
             bootstrap,
             egress_credential: way_out.map(|way_out| way_out.credential),
-            package_manager_environment: PackageManagerEnvironment::default(),
+            package_manager_environment: tools,
             credentials,
             fence_required: true,
             seatbelt_profile,
@@ -1751,12 +1753,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::io::Read;
-
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome};
-    use codepuppy_platform::{ManagedChild, ProcessSpec};
 
+    use super::super::terminals::tests::sh;
     use super::*;
 
     /// The folder `name` of `root`, made and by its real path.
@@ -1790,7 +1790,7 @@ mod tests {
         let fence = fence_below(&root);
         let parent = folder(&root, "work");
         let [one, two, three] = ["work/one", "work/two", "work/three"].map(|name| folder(&root, name));
-        let in_force = Mutex::new(Some(WriteFence { revision: 0, writable: Vec::new() }));
+        let in_force = Mutex::new(Some(WriteFence::default()));
         let sent = Mutex::new(Vec::new());
         let open = |wanted: &[&CanonicalDirectory], answer: RevisionDelivery| {
             let wanted: Vec<_> = wanted.iter().map(|wanted| (*wanted).clone()).collect();
@@ -1812,18 +1812,17 @@ mod tests {
         let both = vec![one.clone(), two.clone()];
         let first: Vec<(u64, Vec<CanonicalDirectory>)> = sent_so_far();
         assert_eq!(first, [(1, both.clone()), (2, both.clone()), (3, both)]);
-        // The drive of one that is open may be gone. The others do not ask for it: it stays open.
-        let away = format!("{}/away", parent.as_str());
-        let moved = |from: &str, to: &str| {
-            let mut mv = ManagedChild::spawn(&ProcessSpec::new("/bin/mv", &root).arg(from).arg(to)).unwrap();
-            // Its output ends once it has.
-            mv.take_stdout().unwrap().read_to_end(&mut Vec::new()).unwrap();
-        };
-        moved(one.as_str(), &away);
-        let four = folder(&root, "work/four");
-        assert_eq!(open(&[&four], RevisionDelivery::Applied), DirectoryOpened::Opened);
-        assert!(writes(&one) && writes(&four), "a folder that is open was looked at for another one");
-        moved(&away, one.as_str());
+        // Each new fence looks again at those that are open. One that is gone, or leads elsewhere, is closed in
+        // it, and open again in the next one once it is what it was.
+        let changes = [("mv one away", "four"), ("ln -s away one", "five"), ("rm one && mv away one", "six")];
+        let changed = changes.map(|(change, name)| {
+            sh(&format!("cd \"$1\" && {change}"), Path::new(parent.as_str()));
+            let next = folder(&root, &format!("work/{name}"));
+            assert_eq!(open(&[&next], RevisionDelivery::Applied), DirectoryOpened::Opened, "{change}");
+            assert!(writes(&two) && writes(&next), "{change}");
+            (next, writes(&one))
+        });
+        assert_eq!(changed.each_ref().map(|(_, one)| *one), [false, false, true]);
         for (_, granted, profile) in lock(&sent).iter() {
             assert!(granted.iter().all(|folder| profile.contains(&format!("\"{}\"", folder.as_str()))), "{profile}");
             assert!(!profile.contains(&format!("\"{}\"", parent.as_str())), "never the folder they share: {profile}");
@@ -1839,8 +1838,14 @@ mod tests {
         assert_eq!(open(&[&two, &one], RevisionDelivery::Refused), DirectoryOpened::Opened);
         assert_eq!(open(&[&one, &three], RevisionDelivery::Applied), DirectoryOpened::Opened);
         let revisions: Vec<(u64, Vec<CanonicalDirectory>)> = sent_so_far();
-        let before = vec![one, two, four];
-        assert_eq!(revisions[3..], [(4, before.clone()), (5, [before, vec![three]].concat())]);
+        let [four, five, six] = changed.map(|(next, _)| next);
+        let after = [
+            vec![two.clone(), four.clone()],
+            vec![two.clone(), four.clone(), five.clone()],
+            vec![one.clone(), two.clone(), four.clone(), five.clone(), six.clone()],
+            vec![one, two, four, five, six, three],
+        ];
+        assert_eq!(revisions[3..], [4, 5, 6, 7].into_iter().zip(after).collect::<Vec<_>>());
     }
 
     /// A late word of an engine that was let go, or of one that never was, measures nothing.

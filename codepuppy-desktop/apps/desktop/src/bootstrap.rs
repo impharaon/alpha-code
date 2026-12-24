@@ -362,7 +362,7 @@ pub fn production_host(workspace: Option<&Path>, instance: RunningInstance) -> R
 /// names another place.
 fn user_folder(variable: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let named = variable("CODEPUPPY_USER_WORKSPACE_DIR").filter(|path| !path.is_empty()).map(PathBuf::from);
-    named.or_else(|| Some(codepuppy_platform::xdg_environment().ok()?.home.join("code-puppy")))
+    named.or_else(|| Some(codepuppy_platform::user_home().ok()?.join("code-puppy")))
 }
 
 /// The application of a real window, for this process as the one of its data root: the host with the folder

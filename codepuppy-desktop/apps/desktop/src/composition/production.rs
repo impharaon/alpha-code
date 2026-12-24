@@ -24,7 +24,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
-use codepuppy_platform::proxy::DirectDialer;
+use codepuppy_platform::proxy::UserProxyDialer;
 use codepuppy_platform::system::SystemFailure;
 use codepuppy_platform::system::files::{Handed, SystemFiles, SystemFilesPort};
 use codepuppy_platform::web_surface::{
@@ -109,7 +109,8 @@ impl HostSeams {
         let mut run = [0_u8; 16];
         OsSecretSource.fill(&mut run).ok();
         let documents = PolicyJsonStores::new(&resolved, Arc::new(PlatformWriteHardening));
-        let egress = EgressDesk::new(documents, Arc::clone(&clock), Arc::clone(&ids), Arc::new(DirectDialer), run);
+        let egress =
+            EgressDesk::new(documents, Arc::clone(&clock), Arc::clone(&ids), Arc::new(UserProxyDialer::default()), run);
         Ok(HostSeams {
             ids,
             clock,

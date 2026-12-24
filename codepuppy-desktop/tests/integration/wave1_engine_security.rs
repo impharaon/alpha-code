@@ -165,6 +165,7 @@ fn a_fenced_macos_engine_never_starts_without_a_compiled_seatbelt_profile() {
     }
     let spec = FencePolicySpec {
         writable_roots: vec![dir("/Users/a/work/repo")],
+        free_places: Vec::new(),
         engine_storage: vec![dir("/Users/a/Library/Application Support/U/engine-data")],
         scratch: dir("/private/tmp/cp-scratch"),
         protected: WorkspaceCarveOuts { git_hooks: true, git_config: true, untrusted_config: true }
@@ -746,6 +747,7 @@ mod approvals {
         EgressPassBasis, EgressPassRecord, EgressPassSession, EgressPassTier, EgressSessionRef, read_passes,
     };
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+    use codepuppy_permissions::free_writes::OpenPlace;
     use codepuppy_platform::proxy::{
         DialFailure, DialScope, EgressDialer, EgressProxyHost, EgressTarget, MintedLease, ProxyFence,
     };
@@ -1214,7 +1216,9 @@ mod approvals {
         let (work, other) = (real(&home.path.join("work")), real(&home.path.join("other")));
         let (data, around) = (real(&root.path), real(root.path.parent().unwrap()));
         let work_dir = CanonicalDirectory::new(work.clone()).unwrap();
-        let fence = WriteFence { revision: 3, writable: vec![work_dir.clone()] };
+        let of_tools = |name: &str| format!("{around}/{name}");
+        let free = vec![OpenPlace::File(of_tools(".npmrc")), OpenPlace::Folder(data.clone())];
+        let fence = WriteFence { revision: 3, writable: vec![work_dir.clone()], free };
         let ask = |asked: SidecarInbound, fence: Option<&WriteFence>| {
             let (generation, account_epoch) = (EngineGeneration::new(1), AccountEpoch::new(1));
             let engine = AskingEngine { generation, account_epoch, fence: fence.cloned() };
@@ -1246,6 +1250,9 @@ mod approvals {
             (format!("{work}/.git/hooks/pre-commit"), Probe::Denied, Scope::Protected),
             (format!("{work}/link/state/x.json"), Probe::Denied, Scope::Protected),
             (format!("{data}/state/x.json"), Probe::Denied, Scope::Protected),
+            // The tools of the user write it, so nobody is asked.
+            (of_tools(".npmrc"), Probe::Writable, Scope::Fixed),
+            (of_tools(".npmrc-other"), Probe::Denied, Scope::NeedsApproval),
             // It holds the data root: the folder may be approved, and the data root stays closed in it.
             (format!("{around}/new.txt"), Probe::Denied, Scope::NeedsApproval),
             (String::from("/new.txt"), Probe::Denied, Scope::Ineligible),
@@ -1255,7 +1262,11 @@ mod approvals {
             let (revision, target) = scope(&path, Some(&fence));
             assert_eq!((revision, target.outcome, &target.absolute), (3, scoped, &path), "{path}");
         }
-        let granted = WriteFence { revision: 4, writable: vec![CanonicalDirectory::new(around.clone()).unwrap()] };
+        let granted = WriteFence {
+            revision: 4,
+            writable: vec![CanonicalDirectory::new(around.clone()).unwrap()],
+            ..WriteFence::default()
+        };
         let policy = format!("{data}/opencode/data/opencode/codepuppy-tool-policy/x.json");
         for (path, probed) in [
             (format!("{around}/new.txt"), Probe::Writable),
@@ -1660,7 +1671,9 @@ mod launch_inputs {
           if (data.type !== "start") return
           const headers = { authorization: `Basic ${btoa(`opencode:${data.password}`)}` }
           const url = (folder) => `http://127.0.0.1:${data.port}/api/skill?${new URLSearchParams({ "location[directory]": folder })}`
-          const offered = (folder) => fetch(url(folder), { headers }).then(async (it) => (await it.json()).data.map((skill) => skill.name), () => [])
+          const names = async (it) => (it.ok ? (await it.json()).data.map((skill) => skill.name) : [])
+          // It listens before it can answer: until then it says 503, and what nobody catches here ends it.
+          const offered = (folder) => fetch(url(folder), { headers }).then(names).catch(() => [])
           // All of it each time: only the last lines a process printed are kept.
           for (;; await Bun.sleep(100)) console.log(`skills ${JSON.stringify(await Promise.all(FOLDERS.map(offered)))}`)
         })
@@ -1826,18 +1839,18 @@ mod launch_inputs {
             ".zsh_sessions/x.session",
             ".zcompdump",
             ".zcompdump-mac-5.9.zwc",
+            ".local/bin/codepuppy",
         ];
         for closed in in_home {
             assert!(!writes(&home.join(closed)), "{closed}");
         }
-        // The command of the application is not there yet, and whoever has the home may make its folder.
+        // The command of the application is not there yet, and its folder is the user's.
         for open in [".zshrc", ".local/bin/other"] {
             assert!(writes(&home.join(open)), "{open}");
         }
-        std::fs::write(home.join(".local/bin/codepuppy"), "kept").unwrap();
         let attempts = repository().join("codepuppy-desktop/tests/support/attempts.sh");
         for (exists, profile) in [(false, before.clone()), (true, profile())] {
-            for closed in in_home.into_iter().chain(exists.then_some(".local/bin/codepuppy")) {
+            for closed in in_home {
                 let file = home.join(closed);
                 if exists {
                     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -2654,6 +2667,32 @@ mod launch_inputs {
             documents.chain([layout.path(LayoutKey::WriteLocations)]).map(read).collect()
         }
 
+        /// BR-07, BR-09 and BR-10: the engine is told where the caches are, and its fence opens them and the places
+        /// of the tools of the user, also while it is opened further.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn an_engine_writes_what_the_tools_of_the_user_write() {
+            let bench = Bench::new("s3a1-tools");
+            let spec = bench.activator.spec(&bench.start(EPOCH)).unwrap();
+            let told = serde_json::to_value(&spec.package_manager_environment).unwrap();
+            let caches = std::fs::canonicalize(bench.root.path.join("package-managers")).unwrap();
+            for (name, own) in
+                [("npm_config_cache", "npm/cache"), ("UV_CACHE_DIR", "uv/cache"), ("GOCACHE", "go/build")]
+            {
+                assert_eq!(told[name].as_str(), caches.join(own).to_str(), "{name}");
+            }
+            let programs = std::fs::canonicalize(&spec.home).unwrap().join(".npm-global/bin");
+            std::fs::create_dir_all(&programs).unwrap();
+            let profile = spec.seatbelt_profile.unwrap();
+            for folder in [&caches, &programs] {
+                let folder = CanonicalDirectory::new(folder.to_str().unwrap()).unwrap();
+                let Some(written) = writes_under(&profile, &folder) else {
+                    return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+                };
+                assert!(written, "{folder:?}");
+            }
+        }
+
         #[cfg(target_os = "macos")]
         #[test]
         fn a_folder_the_user_opens_reaches_the_engine_that_runs_and_is_written_nowhere_by_that() {
@@ -2681,6 +2720,7 @@ mod launch_inputs {
                 return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
             };
             assert!(!before);
+            let said = on_disk(&bench);
 
             // The engine goes on with the fence it had, or never says: nothing was granted then.
             extension.takes_fences("failed");
@@ -2692,7 +2732,7 @@ mod launch_inputs {
             let waited = Instant::now();
             assert!(unconfirmed(&grant(&one)));
             assert!(waited.elapsed() < Duration::from_secs(8));
-            assert_eq!((told().len(), on_disk(&bench).as_str()), (2, ""));
+            assert_eq!((told().len(), on_disk(&bench)), (2, said.clone()));
 
             // The same answer given again.
             extension.takes_fences("ack");
@@ -2713,7 +2753,7 @@ mod launch_inputs {
             assert_eq!(grant(&data_root), Err(MutationFailure::definite(FenceGrantFailure::Refused)));
             let gone = EngineGeneration::new(generation.get() + 7);
             assert_eq!(engine.open_directory(gone, &data_root, SOON), DirectoryOpened::Unconfirmed);
-            assert_eq!((told().len(), on_disk(&bench).as_str()), (4, ""));
+            assert_eq!((told().len(), on_disk(&bench)), (4, said));
             assert_eq!(extension.heard("start").len(), 1, "nothing was started again");
             assert_eq!(engine.running_generation(), Some(generation));
             engine.give_back(held);

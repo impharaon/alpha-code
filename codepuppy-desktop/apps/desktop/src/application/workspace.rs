@@ -1709,7 +1709,7 @@ fn attach_typed(
 ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
     let below_home = typed.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']));
     let home = below_home.and_then(|rest| {
-        let home = codepuppy_platform::xdg_environment().ok()?.home;
+        let home = codepuppy_platform::user_home().ok()?;
         Some(home.join(rest.trim_start_matches(['/', '\\'])).to_string_lossy().into_owned())
     });
     let path = home.unwrap_or_else(|| typed.to_owned());

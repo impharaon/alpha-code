@@ -43,6 +43,7 @@ use codepuppy_permissions::egress_documents::{
     append_passes,
 };
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
+use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::partitions::partitions_of;
 use codepuppy_permissions::rules::{ExecutionContext, RuleEffect, SavedAt, persistable_rules_for_call};
 use codepuppy_permissions::{
@@ -860,10 +861,19 @@ impl ComputerUseGrants {
 // ── writes outside the workspace, as a running engine asks about them ────────────────────────────
 
 /// The fence a running engine writes under: the roots its profile opens, and how often that changed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteFence {
     pub revision: u64,
     pub writable: Vec<CanonicalDirectory>,
+    /// What it writes beside them without a question.
+    pub free: Vec<OpenPlace>,
+}
+
+impl WriteFence {
+    /// Whether `real` is one of the places nobody is asked about.
+    fn is_free(&self, real: &str) -> bool {
+        self.free.iter().any(|place| place.holds(real))
+    }
 }
 
 /// Answers what a running engine asks about writing somewhere. The answer is what its fence and the
@@ -908,7 +918,12 @@ impl SidecarWrites {
     /// without one only the write itself can tell.
     pub fn write_probe(&self, probe: &WorkspaceWriteProbe, fence: Option<&WriteFence>) -> WorkspaceWriteProbeReply {
         let known = fence.zip(planned_path(&probe.target_path));
-        let (outcome, detail) = match known.map(|(fence, real)| (self.protected)().standing(&real, &fence.writable)) {
+        let standing = known.map(|(fence, real)| match (self.protected)().standing(&real, &fence.writable) {
+            WriteStanding::Protected => WriteStanding::Protected,
+            _ if fence.is_free(&real) => WriteStanding::Writable,
+            other => other,
+        });
+        let (outcome, detail) = match standing {
             Some(WriteStanding::Writable) => (WriteProbeOutcome::Writable, None),
             Some(WriteStanding::Protected) => (WriteProbeOutcome::Denied, Some("a protected location")),
             Some(WriteStanding::AroundProtected | WriteStanding::Outside) => {
@@ -927,8 +942,9 @@ impl SidecarWrites {
             let outcome = match (fence, planned_path(&target.absolute), &directory) {
                 (None, ..) => WriteScopeOutcome::NoFence,
                 (Some(fence), Some(real), Some(directory)) => match protected.standing(&real, &fence.writable) {
-                    WriteStanding::Writable => WriteScopeOutcome::Writable,
                     WriteStanding::Protected => WriteScopeOutcome::Protected,
+                    _ if fence.is_free(&real) => WriteScopeOutcome::Fixed,
+                    WriteStanding::Writable => WriteScopeOutcome::Writable,
                     // The card opens the folder. One that holds a protected location opens without it.
                     WriteStanding::AroundProtected | WriteStanding::Outside if protected.may_open(directory) => {
                         WriteScopeOutcome::NeedsApproval

@@ -2590,10 +2590,11 @@ mod tests {
         disk.waits();
         ask_from(&host, &engine, ("ses_2", &folder), "per_1", list(), None);
         until(&host, "nobody looks", || looks(&host) == 1);
-        until(&host, "the engine is held for as long as the folder does not answer", || slot().occupancy.is_idle());
+        // What else goes on may still take it for a moment.
+        let ends = || lazy.registry().expire_idle(&key, slot().generation).is_ok();
+        until(&host, "the engine is held for as long as the folder does not answer", ends);
         assert_eq!((looks(&host), waits(&host)), (1, Vec::new()), "the folder has not answered yet");
 
-        lazy.registry().expire_idle(&key, slot().generation).unwrap();
         let another = lazy.request_blocking(LeaseOwner::Window { id: window }, EngineDemand::user("test"));
         drop(EngineHold::new(Arc::clone(&lazy), another.unwrap()));
         host.poll_background();

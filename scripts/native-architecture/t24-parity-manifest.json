@@ -906,7 +906,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/production_composition_g6.rs::an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_asked_about_the_rest",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "连接会等用户在卡片上决定，记住的网站重启后仍有效。没有页面列出或收回已允许的网站，只有清除数据会忘掉它们。权限档位不会传给网络出口。只有 macOS 的引擎经过策略代理。用户或系统设置的上游代理还没有传给「全部批准（无沙盒）」档位下不受围栏限制的子进程：旧端随启动命令交出 `originalProxyEnvironment`（`EgressProxyEnvV1`），原生总是交空表。只能经上游代理上网时，这些子进程连不出去。",
+      "gap": "连接会等用户在卡片上决定，记住的网站重启后仍有效。没有页面列出或收回已允许的网站，只有清除数据会忘掉它们。权限档位不会传给网络出口。只有 macOS 的引擎经过策略代理。用户的网络代理本身要用 TLS 连接时（`https://` 代理）不支持：连接失败并说明原因，不会绕过它直连。",
       "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接，状态直接从领域快照取。"
     },
     {

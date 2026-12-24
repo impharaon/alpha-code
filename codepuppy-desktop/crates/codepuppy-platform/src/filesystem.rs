@@ -151,6 +151,12 @@ pub fn restat_directory(requested_path: &str) -> Result<DirectoryStat, Directory
     }
 }
 
+mod looks;
+mod places;
+
+pub use looks::restat_within;
+pub use places::{FoundPlace, PlacesSought, own_folder};
+
 /// Reads granted workspace files in chunks, never more than its ceiling.
 #[derive(Clone, Copy, Debug)]
 pub struct PlatformPreviewReader {

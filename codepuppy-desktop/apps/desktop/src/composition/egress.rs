@@ -268,6 +268,7 @@ mod tests {
         let at = |host, port| Some(EgressDestination::new(host, port).unwrap());
         assert_eq!(destination("https://API.deepseek.com/v1"), at("api.deepseek.com", 443));
         assert_eq!(destination("https://models.example:8443?x=1"), at("models.example", 8443));
+        assert_eq!(destination("https://192.168.1.50:8443/v1"), at("192.168.1.50", 8443));
         for refused in ["http://models.example/v1", "https://localhost:8443", "https://[::1]/v1", "models.example", ""]
         {
             assert_eq!(destination(refused), None, "{refused}");

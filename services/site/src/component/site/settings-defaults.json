@@ -8,8 +8,8 @@
   "heroTitleSize": "fitted",
   "heroText": "static",
   "heroInstall": "off",
-  "homeAnnouncement": "off",
-  "announcementStyle": "text",
+  "homeAnnouncement": "on",
+  "announcementStyle": "chip",
   "bannerLabel": "badge",
   "providerLogos": "none",
   "subsStyle": "grid",
@@ -48,7 +48,7 @@
   "consoleClearing": 65,
   "sidebar": "fifth column",
   "bodyWeight": "400",
-  "monoFont": "OpenTUI Mono",
+  "monoFont": "OpenMono",
   "wordmarkHatch": 1,
   "wordmarkNodes": "on",
   "footerWordmark": "on",
@@ -110,9 +110,10 @@
   "navVersion": "default",
   "productsOrder": [
     "desktop",
-    "mobile",
     "terminal",
-    "sdk"
+    "mobile",
+    "sdk",
+    "ai"
   ],
   "linkBlue": "console",
   "darkBlue": "6b8fff",
@@ -312,7 +313,6 @@
     "byos",
     "tools",
     "openSource",
-    "faq",
     "console"
   ],
   "toolTiles": "logo",
@@ -346,7 +346,6 @@
   "whatColumns": "2 columns",
   "toolsColumns": "2 columns",
   "openSourceColumns": "2 columns",
-  "faqColumns": "2 columns",
   "consoleColumns": "2 columns",
   "whatCopyColumns": "2 columns",
   "toolsCopyColumns": "2 columns",
@@ -354,8 +353,8 @@
   "consoleCopyColumns": "2 columns",
   "docsSwitcher": "lockup",
   "docsSubmenu": "flyout",
-  "docsNav": "split",
-  "docsVersionNotice": "frosted top",
+  "docsNav": "combined",
+  "docsVersionNotice": "inverted",
   "terminalInstall": "button",
   "carouselPreset": "four across",
   "carousel": {
@@ -368,7 +367,7 @@
   "arcadeVersion": "3D",
   "arcadeMode": "layers",
   "arcadeModeRevision": 2,
-  "monoFontRevision": 2,
+  "monoFontRevision": 3,
   "docsChoicesApplied": {
     "typography": "4",
     "lists": "3",

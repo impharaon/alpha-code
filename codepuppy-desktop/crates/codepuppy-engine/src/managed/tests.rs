@@ -32,11 +32,11 @@ use crate::multiplexer::{MuxError, RequestOutcome, SettleReason};
 use crate::ports::LiveEngineRegistrationSource;
 use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
-    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
-    CredentialsSnapshot, EgressProxyEnv, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView,
+    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot,
+    EgressProxyEnv, EngineReload, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView,
     HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerReply,
-    PermissionCache, PermissionOutcome, SidecarInbound, SkillConsentCommand, SkillConsentFailure, SkillConsentReply,
-    UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
+    PermissionCache, PermissionOutcome, ReloadOutcome, ReloadReport, SidecarInbound, SkillConsentCommand,
+    SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -688,6 +688,8 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
            const bytes = data.result?.lease?.shellPrivateInput.data
            const told = JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data)
            if (data.type === 'egress-proxy') console.log(told)
+           if (data.type === 'codepuppy.reload.request') port.postMessage({ type: 'codepuppy.reload.report',
+             generation: data.generation, scope: data.scope, outcome: 'reloaded', directories: [] })
            console.log('said', told.replaceAll('@', ' at '))
          })
          const session = { generation: 1, sessionID: 'ses_1', directory: '/work/repo' }
@@ -731,7 +733,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     assert_eq!(observation.skill_md_bytes.map(|bytes| bytes.0), Some(vec![0, 255, 65]));
 
     process.notify(&HostNotice::NetworkAttached).unwrap();
-    process.notify(&HostNotice::Reload(CredentialReload { generation: 9 })).unwrap();
+    process.notify(&HostNotice::Reload(EngineReload::Packages { change: 4 })).unwrap();
     let proxy = "http://me:t22@127.0.0.1:3128";
     let set_up = EgressProxyEnv::new(Redacted::new(proxy.to_owned()), vec![String::from("intranet.example")]);
     process.notify(&HostNotice::EgressProxy(set_up.unwrap())).unwrap();
@@ -740,7 +742,10 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     let notices = said(&process).split_off(7);
     // Exactly these members: the extension drops a notice with one more.
     assert_eq!(notices[0], json!({ "type": "codepuppy.network.attached", "generation": 1 }));
-    assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!(9), &json!("credential-recovery")));
+    assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!((1u64 << 32) + 4), &json!("ledger-commit")));
+    let request = EngineReload::Packages { change: 4 };
+    let report = SidecarInbound::Reloaded(ReloadReport { request, outcome: ReloadOutcome::Reloaded });
+    eventually("the report", || lock(&bench.host.received).contains(&report));
     // The proxy of the user, for programs that read its name either way; then the user has none any more. What
     // the engine prints of it is kept out of its output.
     assert!(!process.output().iter().any(|line| line.contains("t22@")));

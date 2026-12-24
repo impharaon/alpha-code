@@ -31,6 +31,7 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
+use serde_json::{Map, Value};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
 use super::cloud::{EngineCloudCall, EngineVideoAnswer, JobNews};
@@ -407,10 +408,18 @@ impl SidecarAnswers {
         self.credentials.watch(moved);
     }
 
-    /// Opens the ledger of the packages for an engine that starts before the host needed it. Reads the
-    /// disk, so never on the UI thread.
-    pub fn read_packages(&self, admitted: &AdmittedAnswer) {
-        self.extensions(admitted, |_| ());
+    /// What the user changed about the abilities the engine brings itself, as its configuration says it. Opens
+    /// the ledger of the packages for an engine that starts before the host needed it. Reads the disk, so never
+    /// on the UI thread.
+    pub fn builtin_config(&self, admitted: &AdmittedAnswer) -> Map<String, Value> {
+        self.extensions(admitted, |host| host.builtin().engine_config()).unwrap_or_default()
+    }
+
+    /// Every engine that runs works by the packages as they were with `change`, or none runs.
+    pub fn packages_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
+        if self.extensions(admitted, |host| host.engine_loaded(change)) == Some(true) {
+            self.notes.extensions.store(true, Ordering::SeqCst);
+        }
     }
 
     /// The leave to answer a question that arrives now; `None` while the data root is cleared.
@@ -492,6 +501,7 @@ impl SidecarAnswers {
             | SidecarInbound::UnattendedAck(_)
             | SidecarInbound::CredentialsUnavailable
             | SidecarInbound::CredentialsPublished(_)
+            | SidecarInbound::Reloaded(_)
             | SidecarInbound::FenceRevised(_)
             | SidecarInbound::FolderReady(_) => return None,
         })

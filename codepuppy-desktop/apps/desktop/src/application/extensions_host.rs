@@ -65,6 +65,7 @@ use codepuppy_extensions::admission::{
     PackageAdmissionInput,
 };
 use codepuppy_extensions::archive::{ArchiveRefusal, read_package_archive};
+use codepuppy_extensions::builtin::{BuiltinEdit, BuiltinPolicy};
 use codepuppy_extensions::catalog::{CatalogPackage, CatalogRefusal, PluginCatalog};
 use codepuppy_extensions::catalog_trust::{
     BUILTIN_CATALOG_KEY, CatalogAdvisoriesV1, CatalogCandidate, CatalogStorePort, CatalogTrustError, CatalogTrustState,
@@ -117,7 +118,7 @@ use codepuppy_storage::{
     read_raw, relative_path, resolve_data_layout, resolve_engine_storage_paths, write_durable,
 };
 use feature_customization::{ConnectorTransport, OptionKind, OptionRow, OptionValue};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::composition::PlatformWriteHardening;
 use crate::runtime::resource_registry::{DataRootKey, KeyBase, KeyPart, ScopeField};
@@ -304,6 +305,8 @@ pub struct ExtensionsView {
     pub skills: Vec<AskedSkill>,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
+    /// What the user changed about the abilities the engine brings itself.
+    pub builtin: BuiltinPolicy,
     /// The ledger cannot be read: the packages are those read last, or none.
     pub is_unreadable: bool,
 }
@@ -451,6 +454,13 @@ pub trait ConnectorLauncher: Send + Sync {
     /// that are not settled everywhere, to be told of again; a folder that fails holds up no other.
     fn follow(&self, _turned: &[ConnectorTurn], _on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
         Vec::new()
+    }
+
+    /// Has whatever runs the packages load them again, with `builtin` as what the user changed about its own
+    /// abilities. Returns the number [`ExtensionsHost::engine_loaded`] hears once it did, or `None` when nothing
+    /// runs that has loaded any. Waits for nothing.
+    fn load_packages(&self, _builtin: Map<String, Value>) -> Option<u64> {
+        None
     }
 
     /// Whether what runs in `folder` under the name of `turn` is that connector, and not one of the user's own
@@ -1213,8 +1223,11 @@ pub struct ExtensionsHost {
     unsaved: Vec<HostCodeQuarantine>,
     /// The latest time this host was told, for changes asked for without one.
     last_seen: UtcTimestamp,
-    /// Content each package's committed row had when the current engine generation loaded it.
-    loaded: HashMap<PackageKey, ContentDigest>,
+    /// The packages an engine that runs works by an earlier content of, by the number of the change that
+    /// [asked it](ConnectorLauncher::load_packages) to load them again.
+    unloaded: HashMap<PackageKey, u64>,
+    /// Those that changed so in the ledger and are not published yet; `None` when nothing did.
+    to_load: Option<Vec<PackageKey>>,
     connectors: BTreeMap<PackageId, ConnectorFacts>,
     /// Health the engine adapter reported, apart from what a test here found since.
     reported: BTreeMap<PackageId, ConnectorHealth>,
@@ -1270,6 +1283,21 @@ struct Committed {
     /// package was removed.
     connections: Vec<(Option<PackageKey>, ConnectionRecordV1)>,
     snapshot: Option<ExtensionRuntimeSnapshotV1>,
+    builtin: BuiltinPolicy,
+}
+
+/// Whether a package that was `was` and is `now` has an engine that runs load its configuration again.
+fn loads_again(was: Option<&LedgerPackage>, now: Option<&LedgerPackage>) -> bool {
+    let content = |package: Option<&LedgerPackage>| package.map(content_of);
+    let parts = |package: Option<&LedgerPackage>, kind| -> BTreeSet<String> {
+        let on = package.filter(|package| package.enabled).into_iter().flat_map(|package| &package.components);
+        on.filter(|part| part.enabled && part.kind == kind).map(|part| part.entry_id.clone()).collect()
+    };
+    let of = |kind| (parts(was, kind), parts(now, kind));
+    let is_changed = content(was) != content(now);
+    let (had, has) = of(LedgerComponentKind::Cloud);
+    let (skilled, skills) = of(LedgerComponentKind::Skill);
+    had != has || is_changed && (!has.is_empty() || !skilled.is_disjoint(&skills))
 }
 
 /// The ledger key of a package as the runtime snapshot names it.
@@ -1484,7 +1512,8 @@ impl ExtensionsHost {
             manifest_scans: Cell::new(0),
             looks: 0,
             last_seen: now,
-            loaded: HashMap::new(),
+            unloaded: HashMap::new(),
+            to_load: None,
             connectors: BTreeMap::new(),
             reported: BTreeMap::new(),
             instances: BTreeMap::new(),
@@ -1552,16 +1581,44 @@ impl ExtensionsHost {
             .into_iter()
             .filter_map(|row| Some((row.package, ConnectionRecordV1::read(&row.record_json).ok()?)))
             .collect();
-        Ok(Committed { packages, trust, host_code_granted, connections, snapshot: Some(snapshot) })
+        let builtin = db.builtin_policy()?.and_then(|document| serde_json::from_str(&document).ok());
+        let builtin = builtin.unwrap_or_default();
+        Ok(Committed { packages, trust, host_code_granted, connections, snapshot: Some(snapshot), builtin })
     }
 
     /// Reads the committed rows again. A ledger that cannot be read is reported and the rows read
     /// before stay: a read failure is never shown, or published, as an empty ledger.
     fn reload(&mut self) -> Result<(), CustomizationError> {
         let Ledger::Open(db) = &self.ledger else { return Ok(()) };
-        self.committed = self.read_committed(db)?;
+        let committed = self.read_committed(db)?;
+        let before = std::mem::replace(&mut self.committed, committed);
+        self.note_to_load(&before.packages);
         self.note_turned();
         Ok(())
+    }
+
+    /// Notes what an engine that runs takes up only by loading its configuration again: another content of a
+    /// skill it has, and whatever a cloud part says. The rest of a change its extension follows by itself
+    /// (`ledgerDelta` of the released client).
+    fn note_to_load(&mut self, before: &[LedgerPackage]) {
+        let was = |key: &PackageKey| before.iter().find(|row| row.key == *key);
+        let packages = &self.committed.packages;
+        let changed = packages.iter().filter(|is| loads_again(was(&is.key), Some(is)));
+        let changed: Vec<_> = changed.map(|package| package.key.clone()).collect();
+        let mut gone = before.iter().filter(|was| packages.iter().all(|is| is.key != was.key));
+        if !changed.is_empty() || gone.any(|was| loads_again(Some(was), None)) {
+            self.to_load.get_or_insert_default().extend(changed);
+        }
+    }
+
+    /// Has the engines that run load what is noted, now that it is published.
+    fn load_noted(&mut self) {
+        let Some(packages) = self.to_load.take() else { return };
+        let builtin = self.committed.builtin.engine_config();
+        match self.services.launcher.as_ref().and_then(|launcher| launcher.load_packages(builtin)) {
+            Some(change) => self.unloaded.extend(packages.into_iter().map(|package| (package, change))),
+            None => self.unloaded.clear(),
+        }
     }
 
     /// Decides anew which packages may run, and hands out their credentials. Returns the connectors that were on.
@@ -1848,7 +1905,7 @@ impl ExtensionsHost {
             consent: self.consent_of(package),
             quarantine: self.supervisor.quarantine_state(&package.key.id),
             connector,
-            loaded: self.loaded.get(&package.key).copied(),
+            loaded: (!self.unloaded.contains_key(&package.key)).then(|| content_of(package)),
         }
     }
 
@@ -1909,6 +1966,7 @@ impl ExtensionsHost {
             requested: requested.collect(),
             skills: self.asked_skills.clone(),
             turned: self.turned.clone(),
+            builtin: self.committed.builtin.clone(),
             is_unreadable: matches!(self.ledger, Ledger::Unavailable(_)),
         }
     }
@@ -1927,6 +1985,7 @@ impl ExtensionsHost {
     fn settle(&mut self, committed: CommittedTx, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.reload()?;
         self.publish(committed.proof())?;
+        self.load_noted();
         self.db(at)?.finish(committed, at)?;
         Ok(())
     }
@@ -2170,9 +2229,32 @@ impl ExtensionsHost {
         Ok(())
     }
 
-    /// What the current engine generation loaded, by package.
-    pub fn engine_loaded(&mut self, loaded: HashMap<PackageKey, ContentDigest>) {
-        self.loaded = loaded;
+    /// Every engine that runs works by the packages as they were with `change`. Returns whether one waited for
+    /// that.
+    pub fn engine_loaded(&mut self, change: u64) -> bool {
+        let waited = self.unloaded.len();
+        self.unloaded.retain(|_, wanted| *wanted > change);
+        self.unloaded.len() < waited
+    }
+
+    /// What the user changed about the abilities the engine brings itself.
+    pub fn builtin(&self) -> &BuiltinPolicy {
+        &self.committed.builtin
+    }
+
+    /// Changes them once more, for the next message of every chat.
+    pub fn edit_builtin(&mut self, edit: &BuiltinEdit, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        self.observe(at);
+        let policy = self.committed.builtin.with(edit);
+        if policy == self.committed.builtin {
+            return Ok(());
+        }
+        let document = serde_json::to_string(&policy).map_err(|_| PackagesDbError::Integrity)?;
+        self.db(at)?.save_builtin_policy_tx(&document, at)?;
+        self.committed.builtin = policy;
+        self.to_load.get_or_insert_default();
+        self.load_noted();
+        Ok(())
     }
 
     pub fn report_connector(&mut self, id: PackageId, facts: ConnectorFacts) {

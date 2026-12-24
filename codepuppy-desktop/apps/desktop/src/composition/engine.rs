@@ -269,6 +269,13 @@ pub trait EngineActivatorPort: Send + Sync {
     fn refresh_models(&self, _instance: EngineInstanceId) -> bool {
         true
     }
+    /// The packages changed in a way an engine that runs takes only by loading its configuration again, which
+    /// says `builtin` of its own abilities too. Each is asked to, and does as soon as nothing runs in it.
+    /// Returns the number of the change, which [`SidecarAnswers::packages_loaded`] hears once every one of them
+    /// did; `None` when none runs, as one that starts later reads what there is by then.
+    fn load_packages(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+        None
+    }
     /// A folder the user had opened for good is no longer. No fence in force can give one up, so an engine
     /// that runs or starts now is not up to date from here on ([`Self::refresh_models`]). An activator that
     /// does not fence its engines has nothing to give up.
@@ -956,6 +963,12 @@ impl LazyEngine {
         for engine in running {
             self.activator.refresh_models(engine);
         }
+    }
+
+    /// Has every engine that runs take up what changed about the packages
+    /// ([`EngineActivatorPort::load_packages`]).
+    pub fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+        self.activator.load_packages(builtin)
     }
 
     /// The user took a folder back that was open for good. An engine that has work keeps its fence and goes on;

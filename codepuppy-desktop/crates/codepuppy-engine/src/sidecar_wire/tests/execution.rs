@@ -130,17 +130,34 @@ fn a_question_for_credentials_is_answered_with_a_table_or_with_none() {
 fn the_extension_reads_the_generation_and_the_reload_it_is_sent() {
     let mut mux = mux();
     let attached = body(&HostNotice::NetworkAttached.encode(&mut mux).unwrap());
-    let reload = body(&HostNotice::Reload(CredentialReload { generation: 5 }).encode(&mut mux).unwrap());
+    let mut reload = |asked: EngineReload| body(&HostNotice::Reload(asked).encode(&mut mux).unwrap());
     // Whole: their `generation` is not the one of the envelope.
     assert_eq!(attached["message"], json!({ "type": "codepuppy.network.attached", "generation": 1 }));
-    assert_eq!((&reload["generation"], &reload["message"]["generation"]), (&json!(1), &json!(5)));
+    let credentials = EngineReload::Credentials { revision: 5 };
+    let packages = EngineReload::Packages { change: 5 };
+    let [credentials, packages] = [credentials, packages].map(|asked| {
+        let sent = reload(asked);
+        assert_eq!(sent["generation"], json!(1));
+        // The extension names the request by its number, which no other kind of request has.
+        let report = json!({
+            "type": "codepuppy.reload.report", "generation": sent["message"]["generation"], "scope": "global",
+            "outcome": "reloaded", "directories": ["/work/repo"],
+        });
+        assert_eq!(parsed_by(&[("parseCodePuppySidecarInbound", report.clone())]), [report.clone()]);
+        let heard = SidecarInbound::Reloaded(ReloadReport { request: asked, outcome: ReloadOutcome::Reloaded });
+        assert_eq!(taken("codepuppy.reload.report", json!({ "message": report })), Ok(heard.clone()));
+        assert!(heard.method().is_none(), "a report asks for nothing");
+        sent["message"].clone()
+    });
+    assert_eq!((&credentials["origin"], &packages["origin"]), (&json!("credential-recovery"), &json!("ledger-commit")));
     let open = PackageLanguageOpen::new("/work/repo", "file:///work/repo/a.rs").unwrap();
     let open = ts_body(&HostNotice::PackageLanguageOpen(open).encode(&mut mux).unwrap());
-    let sent = [attached["message"].clone(), reload["message"].clone(), open];
-    let [attached, reload, open] = sent.clone();
+    let sent = [attached["message"].clone(), credentials, packages, open];
+    let [attached, credentials, packages, open] = sent.clone();
     let read = parsed_by(&[
         ("parseNetworkOutbound", attached),
-        ("parseReloadRequest", reload),
+        ("parseReloadRequest", credentials),
+        ("parseReloadRequest", packages),
         ("parsePackageLanguageOpen", open),
     ]);
     assert_eq!(read, sent);

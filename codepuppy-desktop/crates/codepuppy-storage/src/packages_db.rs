@@ -1065,6 +1065,19 @@ impl PackagesDb {
         })
     }
 
+    /// Saves what the user changed about the abilities of the engine, a JSON document of the extensions domain.
+    pub fn save_builtin_policy_tx(&self, policy_json: &str, at: UtcTimestamp) -> Result<(), PackagesDbError> {
+        require_json(policy_json)?;
+        self.commit_done(TxOp::SaveConfig, at, |transaction| {
+            transaction.execute(
+                "INSERT INTO builtin_governance (id, policy_json, updated_at) VALUES (1, ?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET policy_json = excluded.policy_json, updated_at = excluded.updated_at",
+                params![policy_json, iso_utc(at)],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Records one host-code attempt or its next phase.
     pub fn record_host_code_attempt_tx(&self, attempt: &HostCodeAttemptRecord) -> Result<(), PackagesDbError> {
         require_text(&attempt.entry_id)?;
@@ -1285,6 +1298,14 @@ impl PackagesDb {
             })
         })
         .transpose()
+    }
+
+    /// What was saved last with [`Self::save_builtin_policy_tx`].
+    pub fn builtin_policy(&self) -> Result<Option<String>, PackagesDbError> {
+        let connection = self.lock();
+        let read =
+            connection.query_row("SELECT policy_json FROM builtin_governance WHERE id = 1", [], |row| row.get(0));
+        Ok(read.optional()?)
     }
 
     /// The content digest the user consented to for a remote skill.

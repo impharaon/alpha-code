@@ -8,6 +8,7 @@
 //! * [`catalog_trust`]: TUF-lite signed catalog verification with anti-rollback.
 //! * [`definition`], [`catalog`], [`archive`]: what an installer reads of a package, of the
 //!   published catalog and of a package's ZIP payload.
+//! * [`builtin`]: what the user changed about the abilities the engine brings itself.
 //! * [`kept_catalog`]: the publication that is there without the network.
 //! * [`facts`]: what a page tells of a package and its parts.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
@@ -26,6 +27,7 @@
 
 pub mod admission;
 pub mod archive;
+pub mod builtin;
 pub mod catalog;
 pub mod catalog_trust;
 pub mod connection;

@@ -1554,11 +1554,6 @@ impl DesktopHost {
         self.core.borrow_mut().extensions_inline(|host, clock| host.host_code_crashed(report, clock))
     }
 
-    /// What the current engine generation loaded, by package.
-    pub fn extensions_loaded(&self, loaded: std::collections::HashMap<PackageKey, ContentDigest>) {
-        self.core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(loaded));
-    }
-
     /// How many package manifests were read from the ledger so far. A send reads none.
     pub fn manifest_scans(&self) -> u64 {
         self.core.borrow().extensions.lock().manifest_scans()
@@ -1599,6 +1594,7 @@ mod tests {
     };
     use codepuppy_engine::{HostReply, SidecarInbound};
     use codepuppy_extensions::archive::read_package_archive;
+    use codepuppy_extensions::builtin::BuiltinEdit;
     use codepuppy_extensions::catalog_trust::{BUILTIN_CATALOG_KEY, TrustRoot};
     use codepuppy_extensions::connection::{
         AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
@@ -2002,6 +1998,10 @@ mod tests {
         keeps: std::sync::atomic::AtomicBool,
         /// The folders where the user has a connector of their own under every name.
         own: Mutex<Vec<CanonicalDirectory>>,
+        /// An engine runs that has loaded the packages.
+        has_loaded: std::sync::atomic::AtomicBool,
+        /// What it was asked to load them again with.
+        loads: Mutex<Vec<Value>>,
     }
 
     struct Instance(Arc<AtomicUsize>);
@@ -2040,6 +2040,14 @@ mod tests {
             self.turned.lock().unwrap().extend(turned.iter().map(|turn| (turn.name.clone(), turn.is_on)));
             let left = turned.iter().filter(|turn| !turn.is_on && self.keeps.load(Ordering::SeqCst));
             left.cloned().collect()
+        }
+
+        fn load_packages(&self, builtin: serde_json::Map<String, Value>) -> Option<u64> {
+            let mut loads = self.loads.lock().unwrap();
+            self.has_loaded.load(Ordering::SeqCst).then(|| {
+                loads.push(Value::Object(builtin));
+                loads.len() as u64
+            })
         }
 
         fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
@@ -2348,7 +2356,7 @@ mod tests {
         desk.user.closes.store(false, Ordering::SeqCst);
         press(&mut rt, "customization/detail:authorize");
         assert_eq!((error(&rt), notice(&rt)), (None, None));
-        assert_eq!(status(&rt), says(Message::CustomizationWordApplies));
+        assert_eq!(status(&rt), says(Message::CustomizationWordReady));
         assert!(rt.find("customization/detail:authorize").is_none(), "nothing is left to authorize");
         let [connection] = &desk.connections()[..] else { panic!("one authorization") };
         assert_eq!(connection.package.as_ref(), Some(&key));
@@ -2375,7 +2383,7 @@ mod tests {
         assert_eq!(host(&rt).ledger_recovery(), LedgerRecovery::default(), "every change was finished");
         // The tombstone keeps the app from bringing it back; the user may, and need not sign in again.
         install_connector(&mut rt);
-        assert_eq!(state(&rt, &key), Some(PackageRuntimeState::PendingReload));
+        assert_eq!(state(&rt, &key), Some(PackageRuntimeState::Active));
         assert_eq!(desk.user.asked.load(Ordering::SeqCst), 2);
     }
 
@@ -2680,7 +2688,7 @@ mod tests {
         host.core.borrow_mut().extensions_inline(|host, clock| {
             host.grant_project_trust(project_id, folder, clock.now_utc()).unwrap();
         });
-        assert_eq!((state(&rt, &key), held()), (Some(PackageRuntimeState::PendingReload), vec!["FAKE-a".to_owned()]));
+        assert_eq!((state(&rt, &key), held()), (Some(PackageRuntimeState::Active), vec!["FAKE-a".to_owned()]));
     }
 
     /// Two projects each have the connector `notes`: what one of them does with it is not the other's.
@@ -2853,7 +2861,7 @@ mod tests {
         drop(rt);
 
         let rt = desk.start();
-        assert_eq!(state(&rt, &key), Some(PackageRuntimeState::PendingReload), "nor after a restart");
+        assert_eq!(state(&rt, &key), Some(PackageRuntimeState::Active), "nor after a restart");
     }
 
     /// The engine that asks the host in these tests.
@@ -2926,7 +2934,7 @@ mod tests {
         let refused = host(&rt).core.borrow().extensions_host().allow_consent((window, ACCOUNT), &other).err();
         assert_eq!((refused, state(&rt, &key)), (Some(CustomizationError::ConsentChanged), None));
         press(&mut rt, "customization/consent:allow");
-        assert_eq!((self::error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::PendingReload)));
+        assert_eq!((self::error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::Active)));
         assert_eq!(plugin_entry(&desk, &key)["enabled"], json!(true));
 
         let begin = |rt: &Runtime<WindowShell>, request: &HostCodeBeginRequest| match ask(
@@ -2977,7 +2985,7 @@ mod tests {
         assert_eq!(status(&rt), says(Message::CustomizationWordCrashed));
 
         press(&mut rt, "customization/detail:reset");
-        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordApplies)));
+        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordReady)));
         assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(false));
         assert!(matches!(begin(&rt, &load), HostCodeBeginReply::Admitted(_)), "it loads again");
     }
@@ -3005,7 +3013,7 @@ mod tests {
         assert!(!trusted(&rt, &directory));
 
         press(&mut rt, "customization/project-trust-allow");
-        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordApplies)));
+        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordReady)));
         assert!(trusted(&rt, &directory));
         assert!(!trusted(&rt, &CanonicalDirectory::new("/tmp/cp-hub-elsewhere").unwrap()), "only this project");
     }
@@ -3817,7 +3825,7 @@ mod tests {
         type_text(&mut rt, option_input(0), "FAKE-typed");
         assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••••••"));
         press(&mut rt, OPTIONS_SAVE);
-        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::PendingReload)));
+        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::Active)));
         press(&mut rt, "customization/detail-options");
         assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"), "it only says that there is one");
         let on = || desk.launcher.on.lock().unwrap().clone();
@@ -3872,7 +3880,7 @@ mod tests {
             assert_eq!(error(&rt), None);
             let new: Vec<PackageKey> = imported(&desk).into_iter().filter(|key| !before.contains(key)).collect();
             let [key] = &new[..] else { panic!("{new:?}") };
-            assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload));
+            assert_eq!(state(&rt, key), Some(PackageRuntimeState::Active));
             let package = desk.published_package(key).unwrap();
             let root = PathBuf::from(package["packageRoot"].as_str().unwrap());
             if path.ends_with("SKILL.md") {
@@ -3885,6 +3893,54 @@ mod tests {
                 assert_eq!(read(&root.join("agents/code-reviewer.md")), bytes(content));
             }
         }
+    }
+
+    /// The extension of an engine follows most of a change by itself. For the rest the engine loads its
+    /// configuration again (`ledgerDelta` of the released client).
+    #[test]
+    fn another_content_of_a_skill_counts_once_every_engine_that_runs_has_loaded_it() {
+        let desk = Desk::new("load-again");
+        let mut rt = desk.start();
+        desk.launcher.has_loaded.store(true, Ordering::SeqCst);
+        let asked = || desk.launcher.loads.lock().unwrap().clone();
+        let loaded = |rt: &Runtime<WindowShell>, change| {
+            host(rt).core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(change));
+        };
+        let path = desk.root.join("other-tool/skills/notes/SKILL.md");
+        let imports = |rt: &mut Runtime<WindowShell>, says: &str| {
+            press(rt, "customization/tab-skills");
+            import_file(rt, &path, format!("---\nname: notes\ndescription: Takes notes\n---\n\n{says}\n").as_bytes());
+            press(rt, "customization/consent:allow");
+            assert_eq!(error(rt), None);
+        };
+        imports(&mut rt, "Write it down.");
+        let [key] = &imported(&desk)[..] else { panic!("one package") };
+        assert_eq!(
+            (state(&rt, key), asked()),
+            (Some(PackageRuntimeState::Active), vec![]),
+            "a new one is there at once"
+        );
+
+        imports(&mut rt, "Write it down twice.");
+        assert_eq!((state(&rt, key), asked()), (Some(PackageRuntimeState::PendingReload), vec![json!({})]));
+        let edit = BuiltinEdit::Hide { agent: String::from("plan"), is_hidden: true };
+        host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.edit_builtin(&edit, clock.now_utc())).unwrap();
+        assert_eq!(asked()[1..], [json!({ "agents": { "plan": { "hidden": true } } })]);
+        loaded(&rt, 0);
+        assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload), "of an earlier change");
+        loaded(&rt, 1);
+        assert_eq!(state(&rt, key), Some(PackageRuntimeState::Active));
+
+        // Without an engine there is nothing to wait for: the next one reads what is there.
+        imports(&mut rt, "Write it down three times.");
+        assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload));
+        desk.launcher.has_loaded.store(false, Ordering::SeqCst);
+        imports(&mut rt, "Never mind.");
+        assert_eq!((state(&rt, key), asked().len()), (Some(PackageRuntimeState::Active), 3));
+        drop(rt);
+        let rt = desk.start();
+        let builtin = host(&rt).core.borrow().extensions.view.builtin.engine_config();
+        assert_eq!(Value::Object(builtin), json!({ "agents": { "plan": { "hidden": true } } }), "it is kept");
     }
 
     #[test]

@@ -529,6 +529,17 @@ fn a_committed_change_whose_snapshot_was_not_published_is_replayed() {
 }
 
 #[test]
+fn what_the_user_changed_about_the_engines_abilities_is_one_document_that_is_kept() {
+    let (_root, layout, hardening, db) = open("builtin-policy");
+    assert_eq!(db.builtin_policy().unwrap(), None);
+    db.save_builtin_policy_tx("{\"hidden\":[\"plan\"]}", AT).unwrap();
+    db.save_builtin_policy_tx("{}", AT).unwrap();
+    assert!(db.save_builtin_policy_tx("{", AT).is_err());
+    drop(db);
+    assert_eq!(reopen(&layout, &hardening).builtin_policy().unwrap().as_deref(), Some("{}"));
+}
+
+#[test]
 fn trust_consents_connections_and_attempts_round_trip() {
     let (_root, _layout, _hardening, db) = open("db-rows");
     let ProjectScope { project, path } = project_scope();

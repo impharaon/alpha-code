@@ -46,7 +46,7 @@ mod packages;
 #[path = "../support/production.rs"]
 mod production;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::process::Command;
 use std::sync::Arc;
@@ -224,11 +224,9 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert!(ledger.exists());
     assert_eq!(
         host_of(&rt).package_state(&office.id, &office.scope),
-        Some(PackageRuntimeState::PendingReload),
-        "committed, not yet loaded by the engine"
+        Some(PackageRuntimeState::Active),
+        "no engine runs that has loaded another"
     );
-    host_of(&rt).extensions_loaded(HashMap::from([(office.clone(), content(&definition("office")))]));
-    assert_eq!(host_of(&rt).package_state(&office.id, &office.scope), Some(PackageRuntimeState::Active));
     let all = vec![
         String::from("skill:skills/conventional-commits/SKILL.md"),
         String::from("skill:skills/safe-refactor/SKILL.md"),
@@ -273,7 +271,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(host_of(&rt).package_state(&guard_key.id, &guard_key.scope), Some(PackageRuntimeState::NeedsConsent));
     assert_eq!(live_entries(&published(&composition), "acme:guard"), None, "ungranted host code is not published");
     host_of(&rt).install_package(&install(&guard, false, true)).unwrap();
-    assert_eq!(host_of(&rt).package_state(&guard_key.id, &guard_key.scope), Some(PackageRuntimeState::PendingReload));
+    assert_eq!(host_of(&rt).package_state(&guard_key.id, &guard_key.scope), Some(PackageRuntimeState::Active));
     let snapshot = published(&composition);
     let published_guard =
         snapshot["packages"].as_array().unwrap().iter().find(|package| package["packageId"] == "acme:guard").unwrap();
@@ -299,8 +297,8 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     }
     let host = start_host(&composition, config(), &world);
     assert_eq!(host.ledger_recovery(), LedgerRecovery { aborted: 1, republished: 0 });
-    // The committed package is still there; the new engine generation has not loaded it yet.
-    assert_eq!(host.package_state(&office.id, &office.scope), Some(PackageRuntimeState::PendingReload));
+    // The committed package is still there.
+    assert_eq!(host.package_state(&office.id, &office.scope), Some(PackageRuntimeState::Active));
     assert_eq!(host.package_state(&pid("acme:never"), &InstallScope::Global), None);
     drop(host);
     {
@@ -318,10 +316,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     );
     let host = start_host(&composition, config(), &world);
     assert_eq!(host.ledger_recovery(), LedgerRecovery { aborted: 0, republished: 1 });
-    assert_eq!(
-        host.package_state(&pid("acme:sheets"), &InstallScope::Global),
-        Some(PackageRuntimeState::PendingReload)
-    );
+    assert_eq!(host.package_state(&pid("acme:sheets"), &InstallScope::Global), Some(PackageRuntimeState::Active));
     assert_eq!(live_entries(&published(&composition), "acme:sheets"), Some(Vec::new()), "the start republished it");
     assert_typed_snapshot(&composition);
     assert!(host.package_tombstoned(&pid("acme:seed")).unwrap(), "the tombstone survived every restart");
@@ -347,7 +342,6 @@ fn a_customization_press_changes_the_ledger_off_the_frame_and_in_order() {
     let office = PackageKey { id: pid("acme:office"), scope: InstallScope::Global };
     let host = start_host(&composition, config(), &world);
     host.install_package(&install(&definition("office"), false, false)).unwrap();
-    host.extensions_loaded(HashMap::from([(office.clone(), content(&definition("office")))]));
     let mut rt = runtime(host.open_window(Surface::Customization), false);
     open_installed(&mut rt, &office.id);
     let state = |host: &DesktopHost| host.package_state(&office.id, &office.scope);
@@ -406,7 +400,6 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
 
     let host = start_host(&composition, config(), &world);
     host.install_package(&install(&guard, false, true)).unwrap();
-    host.extensions_loaded(HashMap::from([(key.clone(), content(&guard))]));
     assert_eq!(host.package_state(&key.id, &key.scope), Some(PackageRuntimeState::Active));
     let mut rt = runtime(host.open_window(Surface::Customization), false);
 
@@ -467,14 +460,14 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
 
     // Let back in: the ledger clears the trip and the plugin is live in the snapshot again.
     press(&mut rt, "customization/detail:reset");
-    assert_eq!(host_of(&rt).package_state(&key.id, &key.scope), Some(PackageRuntimeState::PendingReload));
+    assert_eq!(host_of(&rt).package_state(&key.id, &key.scope), Some(PackageRuntimeState::Active));
     assert!(element(&rt, "customization/detail-crashed").is_none());
     assert_eq!(live_entries(&published(&composition), "acme:guard"), Some(vec![PLUGIN_ENTRY.to_owned()]));
     assert_eq!(real_reader(&composition)["live"]["acme:guard"], json!([PLUGIN_ENTRY]));
     drop((rt, host));
 
     let host = start_host(&composition, config(), &world);
-    assert_eq!(host.package_state(&key.id, &key.scope), Some(PackageRuntimeState::PendingReload));
+    assert_eq!(host.package_state(&key.id, &key.scope), Some(PackageRuntimeState::Active));
     assert_eq!(live_entries(&published(&composition), "acme:guard"), Some(vec![PLUGIN_ENTRY.to_owned()]));
 }
 
@@ -487,7 +480,6 @@ fn a_ledger_that_cannot_be_read_after_a_commit_keeps_the_last_good_snapshot_and_
 
     let host = start_host(&composition, config(), &world);
     host.install_package(&install(&definition("office"), false, false)).unwrap();
-    host.extensions_loaded(HashMap::from([(office.clone(), content(&definition("office")))]));
     let last_good = fs::read(composition.runtime_snapshot.path()).unwrap();
 
     // Another writer leaves a row whose definition no snapshot can be derived from.

@@ -599,7 +599,7 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     let video = pid("package:video");
     let state_of = |host: &DesktopHost, id: &PackageId| host.package_state(id, &InstallScope::Global);
     install_offered(&mut rt, "Audio and video", &video);
-    assert_eq!(state_of(&host, &video), Some(PackageRuntimeState::PendingReload));
+    assert_eq!(state_of(&host, &video), Some(PackageRuntimeState::Active));
 
     // A catalog whose signature does not fit is refused, and the last good one stays.
     show_packages(&mut rt);
@@ -659,7 +659,7 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     press(&mut rt, "customization/detail:authorize");
     assert_eq!(host.job_error(id_of(&rt)), None);
     assert_eq!(world.browser.opened(), ["https://supabase.example.test/authorize?state=s"]);
-    assert_eq!(status(&rt), Message::CustomizationWordApplies.key());
+    assert_eq!(status(&rt), Message::CustomizationWordReady.key());
     try_it(&mut rt);
     assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy.clone()));
 
@@ -674,7 +674,7 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
         stopped() == 3
     });
     assert_eq!(world.engine.asked("POST /api/experimental/mcp/supabase/disconnect"), 0, "that would sign it out");
-    assert_eq!(status(&rt), Message::CustomizationWordApplies.key(), "never back to the sign-in");
+    assert_eq!(status(&rt), Message::CustomizationWordReady.key(), "never back to the sign-in");
     assert!(element(&rt, "customization/detail:authorize").is_none());
     try_it(&mut rt);
     assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy));
@@ -716,12 +716,12 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     let mut rt = window(&host, Surface::Customization);
     assert!(host.package_tombstoned(&video).unwrap(), "what the user removed is not brought back");
     assert_eq!(state_of(&host, &video), None);
-    assert_eq!(state_of(&host, &supabase), Some(PackageRuntimeState::PendingReload), "still signed in");
+    assert_eq!(state_of(&host, &supabase), Some(PackageRuntimeState::Active), "still signed in");
     open_installed(&mut rt, &guard_id);
     assert_eq!(status(&rt), Message::CustomizationWordCrashed.key());
     assert!(element(&rt, "customization/detail-crashed").is_some());
     press(&mut rt, "customization/detail:reset");
-    assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::PendingReload));
+    assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::Active));
     assert!(element(&rt, "customization/detail-crashed").is_none());
     assert_eq!(host.job_error(id_of(&rt)), None);
     world.nothing_left_this_computer();

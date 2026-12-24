@@ -26,7 +26,6 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -36,7 +35,7 @@ use codepuppy_contracts::entities::{AutomationId, InstallScope};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_storage::packages_db::{DesiredState, PackageKey};
+use codepuppy_storage::packages_db::DesiredState;
 use codepuppy_ui::Locale;
 use codepuppy_ui::components::open_key;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime, write_png};
@@ -282,7 +281,6 @@ impl App<'_> {
 
     /// The packages of [`HAS`], as they are after they were installed from the catalog.
     fn installs(&mut self) {
-        let mut loaded = HashMap::new();
         for (id, version, is_on) in HAS {
             let published = self.catalog["packages"].as_array().unwrap().iter().find(|package| package["id"] == id);
             let mut manifest = published.unwrap()["manifest"].clone();
@@ -294,10 +292,7 @@ impl App<'_> {
                 install.desired_state = DesiredState::Disabled;
             }
             self.host().install_package(&install).unwrap();
-            let key = PackageKey { id: install.package_id, scope: InstallScope::Global };
-            loaded.insert(key, packages::content(&manifest));
         }
-        self.host().extensions_loaded(loaded);
     }
 
     /// Two automations, one of them paused, and a run of the other that has ended.

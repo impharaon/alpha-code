@@ -379,6 +379,7 @@ pub fn production_host(
         if let Some(notices) = Notices::installed(&layout) {
             host.notify_by(notices);
         }
+        host.start_at_login_by(Arc::new(codepuppy_ui::system::SystemLoginItem));
     }
     Ok(host)
 }

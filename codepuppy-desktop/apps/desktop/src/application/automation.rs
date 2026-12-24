@@ -909,8 +909,10 @@ mod tests {
     use codepuppy_session::timeline::{EventSeq, TimelineEvent};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
+    use codepuppy_ui::system::{LoginItemPort, LoginItemState};
 
     use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER, ZONE_EVERY};
+    use super::automation_login::tests::Entry;
     use super::automation_wakes::tests::Jobs;
     use super::notices::tests::Center;
     use super::startup::GIVES_UP_AFTER;
@@ -2431,6 +2433,74 @@ mod tests {
             assert!(!has(&mut rt, "automation/remark"));
             host.shutdown(PATIENCE);
         }
+    }
+
+    const LOGIN: &str = "automation/login";
+    const ALLOW: &str = "automation/login-allow";
+
+    /// The switch at the foot of the list says what the system has, also when the user changes it there.
+    #[test]
+    fn starting_at_login_is_what_the_system_says_and_what_it_refuses_is_said() {
+        let world = World::new("login");
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        rest(&host);
+        assert!(!has(&mut rt, LOGIN), "a program that lies in no application has none");
+        let entry = Arc::new(Entry::default());
+        host.start_at_login_by(Arc::clone(&entry) as Arc<dyn LoginItemPort>);
+        let shown = || host.core.borrow().automation.login.as_ref().unwrap().shown();
+        rest(&host);
+        assert!(has(&mut rt, LOGIN) && !has(&mut rt, ALLOW));
+        assert_eq!((shown(), entry.is()), (Some((false, false)), LoginItemState::Off));
+        press(&mut rt, LOGIN);
+        rest(&host);
+        assert_eq!((shown(), entry.is()), (Some((true, false)), LoginItemState::On));
+
+        entry.refuses(true);
+        press(&mut rt, LOGIN);
+        rest(&host);
+        assert_eq!((shown(), entry.is()), (Some((true, false)), LoginItemState::On), "it stays as it is");
+        assert!(host.job_error(window).is_some());
+        assert_eq!(
+            said(crate::bindings::status::window_error(&host.job_error(window).unwrap())),
+            said(Message::AutomationLoginNotOff)
+        );
+        entry.refuses(false);
+        press(&mut rt, LOGIN);
+        rest(&host);
+        assert_eq!((shown(), entry.is()), (Some((false, false)), LoginItemState::Off));
+
+        // Switched on in the settings of the system, which the page finds out by itself. No page, no question.
+        entry.becomes(LoginItemState::On);
+        world.clock.advance_millis(11_000);
+        rest(&host);
+        assert_eq!(shown(), Some((true, false)));
+        press(&mut rt, Surface::Conversation.tab_key());
+        let asked = entry.asked();
+        world.clock.advance_millis(60_000);
+        rest(&host);
+        assert_eq!(entry.asked(), asked, "nobody sees it");
+    }
+
+    #[test]
+    fn one_the_user_has_to_allow_first_leads_to_where_that_is_done() {
+        let world = World::new("login-allowed");
+        let host = world.start();
+        let entry = Arc::new(Entry::default());
+        entry.is_guarded();
+        host.start_at_login_by(Arc::clone(&entry) as Arc<dyn LoginItemPort>);
+        let (_, mut rt) = open(&host);
+        rest(&host);
+        press(&mut rt, LOGIN);
+        rest(&host);
+        assert!(has(&mut rt, "automation/login-waits"));
+        press(&mut rt, ALLOW);
+        rest(&host);
+        assert_eq!(entry.opened(), 1);
+        entry.becomes(LoginItemState::On);
+        world.clock.advance_millis(11_000);
+        rest(&host);
+        assert!(has(&mut rt, LOGIN) && !has(&mut rt, ALLOW), "it is allowed now");
     }
 
     /// Clears the data as the settings page does, and what the system still has when that is over.

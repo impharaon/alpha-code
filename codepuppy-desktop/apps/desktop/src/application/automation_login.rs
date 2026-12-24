@@ -104,3 +104,85 @@ impl DesktopHost {
         self.core.borrow_mut().own::<AutomationScope>().login = Some(LoginSwitch { port, state: None, asked: None });
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub(super) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use codepuppy_contracts::system::SystemFailure;
+
+    use super::*;
+
+    /// The entry as the system keeps it.
+    pub(in crate::application) struct Entry {
+        state: Mutex<LoginItemState>,
+        /// Whether the system does what it is asked.
+        obeys: Mutex<Result<(), SystemFailure>>,
+        /// Whether the user has to allow it before it is on.
+        guarded: Mutex<bool>,
+        asked: AtomicUsize,
+        opened: AtomicUsize,
+    }
+
+    impl Default for Entry {
+        fn default() -> Self {
+            Self {
+                state: Mutex::new(LoginItemState::Off),
+                obeys: Mutex::new(Ok(())),
+                guarded: Mutex::default(),
+                asked: AtomicUsize::default(),
+                opened: AtomicUsize::default(),
+            }
+        }
+    }
+
+    impl Entry {
+        pub(in crate::application) fn is(&self) -> LoginItemState {
+            *self.state.lock().unwrap()
+        }
+
+        /// The user changes it in the settings of the system.
+        pub(in crate::application) fn becomes(&self, state: LoginItemState) {
+            *self.state.lock().unwrap() = state;
+        }
+
+        pub(in crate::application) fn refuses(&self, refuses: bool) {
+            *self.obeys.lock().unwrap() = if refuses { Err(SystemFailure::Unknown) } else { Ok(()) };
+        }
+
+        pub(in crate::application) fn is_guarded(&self) {
+            *self.guarded.lock().unwrap() = true;
+        }
+
+        pub(in crate::application) fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+
+        pub(in crate::application) fn opened(&self) -> usize {
+            self.opened.load(Ordering::SeqCst)
+        }
+    }
+
+    impl LoginItemPort for Entry {
+        fn state(&self) -> Result<LoginItemState, SystemFailure> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(self.is())
+        }
+
+        fn turn(&self, on: bool) -> Result<LoginItemState, SystemFailure> {
+            (*self.obeys.lock().unwrap())?;
+            self.becomes(match (on, *self.guarded.lock().unwrap()) {
+                (false, _) => LoginItemState::Off,
+                (true, false) => LoginItemState::On,
+                (true, true) => LoginItemState::WaitsForApproval,
+            });
+            Ok(self.is())
+        }
+
+        fn open_settings(&self) -> Result<(), SystemFailure> {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+}

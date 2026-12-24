@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId};
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
@@ -20,6 +21,7 @@ use codepuppy_models::{
     AccountFacts, ByokCatalogProvider, ByokModelMeta, CatalogError, CatalogFacts, CatalogModel, EngineModelsSnapshot,
     ModelCatalog, RegistrationSource,
 };
+use codepuppy_platform::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
 use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
@@ -68,6 +70,22 @@ impl TempRoot {
             &codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot,
         )
         .unwrap()
+    }
+}
+
+impl TempRoot {
+    /// [`claim`] of this data root.
+    pub fn claim(&self) -> RunningInstance {
+        claim(&self.path)
+    }
+}
+
+/// This process as the one of the data root at `path`, once whoever had it before has let go of it.
+pub fn claim(path: &Path) -> RunningInstance {
+    fs::create_dir_all(path).unwrap();
+    match claim_instance(path, &HandedLaunch::default(), Duration::from_secs(20)).unwrap() {
+        InstanceClaim::First(instance) => instance,
+        taken => panic!("another host has {}: {taken:?}", path.display()),
     }
 }
 

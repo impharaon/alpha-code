@@ -291,7 +291,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(live_entries(&snapshot, "acme:guard"), Some(vec![PLUGIN_ENTRY.to_owned()]));
     assert_eq!(real_reader(&composition)["live"]["acme:guard"], json!([PLUGIN_ENTRY]));
     assert_typed_snapshot(&composition);
-    drop(rt);
+    drop((rt, host));
 
     // The process dies twice mid-change: once before commit, once after commit but before the
     // runtime snapshot was published.
@@ -449,7 +449,7 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
     assert_typed_snapshot(&composition);
     refresh(&mut rt);
     assert!(element(&rt, "customization/quarantined").is_some(), "the quarantine banner is drawn");
-    drop(rt);
+    drop((rt, host));
 
     // After a restart the ledger's quarantine is restored before anything is republished: the
     // package is still quarantined, still not live, and a new load attempt is refused.
@@ -481,7 +481,7 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
     assert!(element(&rt, "customization/quarantined").is_none());
     assert_eq!(live_entries(&published(&composition), "acme:guard"), Some(vec![PLUGIN_ENTRY.to_owned()]));
     assert_eq!(real_reader(&composition)["live"]["acme:guard"], json!([PLUGIN_ENTRY]));
-    drop(rt);
+    drop((rt, host));
 
     let host = start_host(&composition, config(), &world);
     assert_eq!(host.package_state(&key.id, &key.scope), Some(PackageRuntimeState::PendingReload));
@@ -850,6 +850,7 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
 /// `crates/codepuppy-engine/src/managed`, whose extension side writes down what its host tells it.
 mod on_a_managed_engine {
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
@@ -862,6 +863,7 @@ mod on_a_managed_engine {
     use codepuppy_desktop::runtime::resource_registry::CancelFlag;
     use codepuppy_desktop::{CompositionProfile, HostSeams, compose_for_profile};
     use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
+    use codepuppy_platform::RunningInstance;
     use codepuppy_preview::PreviewStatus;
     use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
     use feature_customization::CustomizationChannel;
@@ -891,6 +893,8 @@ mod on_a_managed_engine {
         root: TempRoot,
         app: PathBuf,
         activator: Arc<ManagedEngineActivator>,
+        /// The claim it was made for, until there is a host.
+        instance: Mutex<Option<RunningInstance>>,
         generation: AtomicU64,
     }
 
@@ -923,14 +927,19 @@ mod on_a_managed_engine {
             let config =
                 ManagedEngineConfig { install, home: Some(app.join("home")), limits, memory_inject_disabled: false };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-            let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
-            Self { root, app, activator, generation: AtomicU64::new(1) }
+            let instance = root.claim();
+            let activator =
+                Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+            let instance = Mutex::new(Some(instance));
+            Self { root, app, activator, instance, generation: AtomicU64::new(1) }
         }
 
         fn host(&self, outside: &Outside) -> DesktopHost {
             let seams = HostSeams { engine: Some(self.activator.clone()), ..outside.seams() };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-            let composed = compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams);
+            let instance = self.instance.lock().unwrap().take().expect("this activator has its host");
+            let layout = self.root.layout();
+            let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance);
             composed.unwrap().desktop_host(outside.config())
         }
 

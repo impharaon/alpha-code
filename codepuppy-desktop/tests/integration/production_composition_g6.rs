@@ -159,6 +159,15 @@ impl Run {
         self.root.compose().layout.path(key).to_path_buf()
     }
 
+    /// The host of the next start, over what is on disk now. This one still runs and has its data root to
+    /// itself, so it is a copy that is started on.
+    fn next_start(&self) -> (TempRoot, DesktopHost) {
+        let disk = TempRoot::new("g6-next", BuildChannel::Dev);
+        copy_folder(&self.root.path, &disk.path);
+        let next = self.outside.start(&disk);
+        (disk, next)
+    }
+
     /// Draws the window again, as it is after a change.
     fn redraw(&self) {
         let mut rt = self.rt.borrow_mut();
@@ -209,13 +218,25 @@ fn save_own_key(host: &DesktopHost, key: &str) {
     host.account_changed();
 }
 
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let (from, to) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+}
+
 fn settings_save(run: &Run) -> Acquired {
     let action = SettingsAction::SetFontSize(17);
     run.host.settings_action(run.window, action).map_err(failed("the font size was refused"))?;
     run.host.flush_settings();
     let saved = std::fs::read(run.at(LayoutKey::Settings)).map_err(failed("no settings file"))?;
     ensure(String::from_utf8_lossy(&saved).contains("17"), "the settings file does not hold the font size")?;
-    let next = run.outside.start(&run.root);
+    let (_disk, next) = run.next_start();
     ensure(next.settings_snapshot() == run.host.settings_snapshot(), "the next start does not know it")
 }
 
@@ -380,7 +401,7 @@ fn customization_install(run: &Run) -> Acquired {
     let kit = definition("kit");
     run.host.install_package(&install(&kit, false, false)).map_err(failed("the install failed"))?;
     ensure(run.at(LayoutKey::PackagesDb).is_file(), "there is no ledger file")?;
-    let next = run.outside.start(&run.root);
+    let (_disk, next) = run.next_start();
     let (_, _rt) = open_drawn(&next, Surface::Customization);
     poll_until(&next, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     ensure(next.package_state(&pid("acme:kit"), &InstallScope::Global).is_some(), "the next start does not know it")
@@ -613,7 +634,13 @@ fn production_refuses_a_port_without_its_adapter_by_capability() {
     // Nothing that could ever start an engine: the application does not start pretending otherwise.
     let seams = codepuppy_desktop::HostSeams { engine: None, ..outside.seams() };
     let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
-    let refused = codepuppy_desktop::compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams);
+    let refused = codepuppy_desktop::compose_for_profile(
+        CompositionProfile::Production,
+        &root.layout(),
+        &roots,
+        seams,
+        root.claim(),
+    );
     assert!(matches!(refused.err(), Some(CompositionError::MissingProvider { .. })));
 }
 
@@ -887,6 +914,20 @@ fn a_restored_account_goes_on_with_its_own_wallet_session() {
 
 // ── the profiles ────────────────────────────────────────────────────────────────────────────
 
+/// Whoever has one data root writes no other: neither a host nor what starts its engines can be made there.
+#[test]
+fn a_host_is_made_only_on_the_data_root_its_process_has() {
+    let (own, other) = (TempRoot::new("g6-own", BuildChannel::Dev), TempRoot::new("g6-other", BuildChannel::Dev));
+    let outside = Outside::new(CountingEngine::managed());
+    let instance = own.claim();
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let engine = ManagedEngineActivator::bundled(&other.layout(), &roots, |_| None, instance.ownership());
+    assert_eq!(engine.err(), Some(CompositionError::OtherDataRoot));
+    let seams = outside.seams();
+    let host = compose_for_profile(CompositionProfile::Production, &other.layout(), &roots, seams, instance);
+    assert_eq!(host.err(), Some(CompositionError::OtherDataRoot));
+}
+
 #[test]
 fn no_profile_starts_anything_on_demand_by_starting() {
     let profiles = [
@@ -1011,9 +1052,12 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
             memory_inject_disabled: false,
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-        let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+        let instance = root.claim();
+        let activator =
+            Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
         let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
-        let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+        let composed =
+            compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
         let host = composed.desktop_host(outside.config());
 
         let dormant = |phase: StartupPhase| {
@@ -1186,9 +1230,12 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         memory_inject_disabled: false,
     };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
     let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
     let host = composed.desktop_host(outside.config());
     let (window, _rt) = open_drawn(&host, Surface::Models);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
@@ -1326,9 +1373,12 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
         memory_inject_disabled: false,
     };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
     let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
     let host = composed.desktop_host(outside.config());
     let ((first, _rt), (second, _other)) = (open_drawn(&host, Surface::Models), open_drawn(&host, Surface::Models));
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
@@ -1496,11 +1546,14 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         memory_inject_disabled: false,
     };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
     let listener = Arc::new(LoopbackPorts::default());
     let seams =
         HostSeams { engine: Some(activator.clone()), egress_listener: Some(listener.clone()), ..outside.seams() };
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
     let egress = composed.environment.egress.clone().unwrap();
     assert!(listener.0.lock().unwrap().is_empty(), "composing opens no port");
 
@@ -1596,7 +1649,8 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     };
     let seams = HostSeams { egress_listener: Some(desk), process_endpoints, ..outside.seams() };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
     let egress = composed.environment.egress.clone().unwrap();
     let custom = json!({ "v": 1, "providers": [
         { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": "https://relay.example.test:8443/v1",
@@ -1661,7 +1715,8 @@ fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
     let desk = EgressDesk::new(policy, outside.clock.clone(), ids, dialer.clone(), [1; 16]);
     let seams = HostSeams { egress_listener: Some(desk.clone()), ..outside.seams() };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
     let egress = composed.environment.egress.clone().unwrap();
     let host = composed.desktop_host(outside.config());
     let (window, mut rt) = open_drawn(&host, Surface::Conversation);
@@ -1738,6 +1793,8 @@ fn a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws() {
     poll_until(&host, "what the pages read again", |host| host.pending_background_jobs() == 0);
     assert_eq!(on_frame(), before, "the thread that draws did none of it");
     assert_eq!(entries(), 0);
+    let taken = codepuppy_platform::claim_root(&root.path).unwrap();
+    assert!(taken.is_none(), "another process may have the data root since it was cleared");
     assert_eq!(host.package_state(&pid("acme:guard"), &InstallScope::Global), None);
     assert!(host.settings_snapshot().ui.is_none_or(|ui| ui.value.appearance.font_size != 17));
     assert_eq!(account_of(&host), None);
@@ -1757,7 +1814,8 @@ fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_
     let desk = EgressDesk::new(policy, outside.clock.clone(), ids, dialer.clone(), [1; 16]);
     let seams = HostSeams { egress_listener: Some(desk), ..outside.seams() };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
     let pty = composed.environment.pty.clone().expect("Production runs terminals");
     let layout = &composed.composition.layout;
     let secret = layout.path(LayoutKey::Credentials).join("kept.json");
@@ -1815,7 +1873,8 @@ fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
     let (root, outside) = (TempRoot::new("g6-catalog", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let composed =
-        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, outside.seams()).unwrap();
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, outside.seams(), root.claim())
+            .unwrap();
     let services = composed.environment.customization.clone().expect("Production serves the Customization Center");
     assert!(services.authorizer.is_some() && services.launcher.is_some());
     let host = composed.desktop_host(outside.config());
@@ -1860,11 +1919,14 @@ fn an_engine_is_started_with_the_model_route_and_credentials_of_its_account() {
         memory_inject_disabled: false,
     };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
     let process_endpoints =
         ProcessEndpointOverrides { platform: Some("http://127.0.0.1:9".into()), ..ProcessEndpointOverrides::default() };
     let seams = HostSeams { engine: Some(activator.clone()), process_endpoints, ..outside.seams() };
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
     let host = composed.desktop_host(outside.config());
     let (window, _rt) = open_drawn(&host, Surface::Settings);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
@@ -1971,10 +2033,11 @@ fn the_application_itself_starts_on_the_production_profile() {
     let root = TempRoot::new("g6-application", BuildChannel::Dev);
     // The real seams of this computer. Building the host reads no key and opens no connection, and
     // nothing is written before a window is drawn.
-    let host = production_host(Some(&root.path), None).unwrap();
+    let host = production_host(Some(&root.path), None, root.claim()).unwrap();
     assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L0);
     for kind in ResourceKind::ALL {
         assert_eq!(host.resource_states(kind), []);
     }
-    assert!(!root.path.exists(), "building the host wrote into the data root");
+    let written = std::fs::read_dir(&root.path).unwrap().count();
+    assert_eq!(written, 0, "building the host wrote into the data root");
 }

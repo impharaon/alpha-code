@@ -57,7 +57,7 @@ use codepuppy_models::{applied_platform_catalog, byok_adapter, decode_model_cata
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use codepuppy_platform::{
-    HostTarget, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
+    HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
     prepare_channel_root, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
@@ -75,7 +75,7 @@ use super::engine::{
 };
 use super::local::{data_root_fence_of, policy_account};
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
-use super::{CompositionError, PlatformWriteHardening};
+use super::{CompositionError, PlatformWriteHardening, owned};
 use crate::application::approval_desk::WriteFence;
 use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 use crate::runtime::{StartFailure, StopReport};
@@ -491,6 +491,8 @@ impl KnownEngine {
 /// answer (before the host took over, or once it is gone) is told so in its own words at once, so the
 /// engine never waits for an answer that will not come, and nothing is reported as done.
 struct EngineDesk {
+    /// This process as the one of the data root the engines run on. It goes with the last of them.
+    ownership: RootOwnership,
     watcher: Mutex<Option<Arc<dyn EngineLossWatcher>>>,
     /// The host's answers, once the composition handed them over.
     answers: OnceLock<SidecarAnswers>,
@@ -677,6 +679,11 @@ impl EngineDesk {
 }
 
 impl SidecarHost for EngineDesk {
+    /// An engine must not run beside the one the next process starts, however this one ends.
+    fn process_started(&self, pid: u32) {
+        self.ownership.child_started(pid);
+    }
+
     /// The thread that reads the engine's pipe only takes the question: an answer may need the disk
     /// or the cloud.
     fn receive(&self, call: SidecarCall) {
@@ -1053,18 +1060,22 @@ impl ManagedEngineActivator {
         layout: &DataRootLayout,
         roots: &EngineStorageRoots,
         read_variable: impl Fn(&str) -> Option<String>,
+        ownership: &RootOwnership,
     ) -> Result<Self, CompositionError> {
         let config = ManagedEngineConfig::bundled(&resolve_data_layout(layout)?).switched_by(read_variable);
         let packaged = own_executable().and_then(|program| EngineInstall::packaged(&program));
-        Ok(Self { packaged, ..Self::new(layout, roots, config)? })
+        Ok(Self { packaged, ..Self::new(layout, roots, config, ownership)? })
     }
 
-    /// The activator of an explicitly configured installation, and of no other.
+    /// The activator of an explicitly configured installation, and of no other. Only the one process of
+    /// the data root starts engines on it, which `ownership` proves.
     pub fn new(
         layout: &DataRootLayout,
         roots: &EngineStorageRoots,
         config: ManagedEngineConfig,
+        ownership: &RootOwnership,
     ) -> Result<Self, CompositionError> {
+        owned(layout, ownership)?;
         let layout = resolve_data_layout(layout)?;
         let credentials = CredentialSources {
             secrets: layout.path(LayoutKey::Secrets).to_path_buf(),
@@ -1072,6 +1083,7 @@ impl ManagedEngineActivator {
             connectors: OnceLock::new(),
         };
         let desk = Arc::new(EngineDesk {
+            ownership: ownership.clone(),
             watcher: Mutex::default(),
             answers: OnceLock::new(),
             credentials: Arc::new(credentials),
@@ -1463,6 +1475,9 @@ impl EngineActivatorPort for ManagedEngineActivator {
         // The first start may come before the host needed its packages, and this one needs their credentials.
         if let Some((answers, admitted)) = self.desk.admitted() {
             answers.read_packages(&admitted);
+        }
+        if !self.desk.ownership.end_left_behind(self.config.limits.drain) {
+            return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
         }
         let Plan { spec, known, fence } = self.plan(start)?;
         let LivePackages { skills, computer_use } = self.live_packages();

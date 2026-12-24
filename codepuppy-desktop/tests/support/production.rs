@@ -481,7 +481,8 @@ impl Outside {
     }
 
     pub fn compose(&self, root: &TempRoot, profile: CompositionProfile) -> Result<ComposedHost, CompositionError> {
-        compose_for_profile(profile, &root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, self.seams())
+        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+        compose_for_profile(profile, &root.layout(), &roots, self.seams(), root.claim())
     }
 
     /// The Production host of `root`, as the application starts it. No window is open yet.

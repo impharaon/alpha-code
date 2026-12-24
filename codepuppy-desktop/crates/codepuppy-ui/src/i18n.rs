@@ -98,6 +98,11 @@ messages! {
     NavWorkspace = "nav.workspace" { zh: "工作区", en: "Workspace" }
     NavAccount = "nav.account" { zh: "账户", en: "Account" }
     NavLabel = "nav.label" { zh: "主导航", en: "Main navigation" }
+    AppNotResponding = "app.not-responding" {
+        zh: "Code Puppy 已在运行，但没有响应",
+        en: "Code Puppy is already running but isn’t responding"
+    }
+    AppQuit = "app.quit" { zh: "退出", en: "Quit" }
     CommonLoading = "common.loading" { zh: "正在载入…", en: "Loading…" }
     StatusReady = "app.status.ready" { zh: "已就绪", en: "Ready" }
     StatusFollowupQueue = "app.status.followup-queue" {

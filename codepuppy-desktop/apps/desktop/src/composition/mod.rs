@@ -26,7 +26,7 @@ use codepuppy_engine::{
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
 use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend, WalletOwner};
 use codepuppy_platform::{
-    OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, SecretSource, SystemClock,
+    OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, RootOwnership, SecretSource, SystemClock,
 };
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
@@ -95,6 +95,14 @@ pub enum CompositionError {
     MissingProvider { capability: &'static str, port: &'static str },
     #[error("{capability}: {adapter} is not the production adapter of {port}")]
     NotAProductionAdapter { capability: &'static str, port: &'static str, adapter: &'static str },
+    /// This process claimed another data root than the one it is about to write.
+    #[error("the data root is not the one this process holds")]
+    OtherDataRoot,
+}
+
+/// Whether `ownership` is about the data root of `layout`: only its one process writes it.
+fn owned(layout: &DataRootLayout, ownership: &RootOwnership) -> Result<(), CompositionError> {
+    ownership.is_of(layout.root.as_path()).then_some(()).ok_or(CompositionError::OtherDataRoot)
 }
 
 /// Adapters composed for one data root.

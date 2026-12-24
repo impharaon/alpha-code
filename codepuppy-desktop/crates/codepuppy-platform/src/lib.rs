@@ -61,7 +61,7 @@ pub use packaging::{
     LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, own_executable, packaged_resources,
 };
 pub use process::{
-    ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
+    ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
 };
 pub use proxy::{
     EgressDecision, EgressDecisionPort, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict, LoopbackEndpoint,
@@ -72,7 +72,9 @@ pub use release_manifest::{
     ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError, verify_release_manifest,
 };
 pub use signature::{CatalogSignatureVerifier, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES, ed25519_spki_der};
-pub use single_instance::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
+pub use single_instance::{
+    HandedLaunch, InstanceClaim, PendingLaunch, RootOwnership, RunningInstance, claim_instance, claim_root,
+};
 pub use wake::{DEFAULT_WAKE_THRESHOLD, WakeDetector};
 pub use web_surface::{
     ManagedWebSurfaceCarrier, NativeWebViewBackend, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfacePolicy,

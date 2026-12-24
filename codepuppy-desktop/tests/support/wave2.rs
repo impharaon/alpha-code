@@ -33,7 +33,7 @@ use codepuppy_preview::{
 use codepuppy_storage::PolicyDocument;
 
 use crate::fixtures::{CountingSecrets, ScriptedGateway};
-use crate::support::{StepGate, environment};
+use crate::support::{StepGate, claim, environment};
 
 // ── engine session controls ─────────────────────────────────────────────────────────────────
 
@@ -492,5 +492,7 @@ pub fn start_host(composition: &Composition, config: HostConfig, world: &World) 
     environment.cloud_transport = world.cloud.clone().map(|port| port as Arc<dyn CloudTransportPort>);
     environment.preview_reader = world.reader.clone();
     environment.customization = world.customization.clone();
-    composition.desktop_host(config, environment)
+    let host = composition.desktop_host(config, environment);
+    host.answer_launches(claim(composition.layout.root()));
+    host
 }

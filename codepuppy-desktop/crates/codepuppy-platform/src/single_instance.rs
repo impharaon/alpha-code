@@ -1,27 +1,35 @@
 //! One process per data root, wherever its program lies and however the root is spelled.
 //!
 //! The first process holds a lock that belongs to the directory itself and that the system lets go of
-//! when the process ends, so what a process that died left behind is never taken for a running one. A
-//! later one finds it held, brings its launch through a door only this user can open, and waits until
-//! the first has taken it. A launch that arrives while the first one quits is not lost with it: it
-//! waits until the place is free and is the first process then.
+//! when the process ends, so what a process that died left behind is never taken for a running one. Only
+//! that process has a [`RootOwnership`], which everything that writes the root or starts something on it
+//! asks for. The lock is free once the last copy of it has gone.
+//!
+//! A later process finds the lock held, brings its launch through a door only this user can open, and
+//! waits until the first has taken it. A launch that arrives while the first one quits is not lost with
+//! it: it waits until the place is free and is the first process then. One the first process does not
+//! answer in time stays with whoever brought it ([`PendingLaunch`]), under the id it had from the start:
+//! it is acted on once, however late the answer comes.
 //!
 //! The door is a socket in a folder of this user, outside the data root: clearing the data empties the
 //! root, and a socket's path is short. Systems without such sockets have one on the loopback interface,
-//! which only a launch that can read this user's note about it gets through.
+//! which only a launch that can read this user's note about it gets through. Beside it the first process
+//! notes what it starts on the root, so that the next one ends what it left if it died.
 
 use std::collections::VecDeque;
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{constant_time_eq, sha256};
-use crate::fs_identity::directory_identity;
+use crate::fs_identity::{DirectoryIdentity, directory_identity};
+use crate::process::{StartedProcess, end_left_behind};
 
 #[cfg(any(not(unix), test))]
 mod loopback;
@@ -36,10 +44,7 @@ use loopback::LoopbackDoor as SystemDoor;
 use unix_socket::UnixSocketDoor as SystemDoor;
 
 /// What a launch starts with: the application, and the version of what follows.
-const GREETING: &[u8; 8] = b"cp-inst1";
-
-/// The first process has the launch, though nothing acted on it yet.
-const RECEIVED: u8 = b'R';
+const GREETING: &[u8; 8] = b"cp-inst2";
 
 /// The first process acts on the launch.
 const TAKEN: u8 = b'T';
@@ -50,8 +55,16 @@ const MAX_LAUNCH_BYTES: u32 = 8 * 1024 * 1024;
 /// How long the first process waits for a launch to say what it wants, and to hear the answer.
 const SPEAKS_WITHIN: Duration = Duration::from_secs(2);
 
-/// How long a launch waits before it looks again whether the place is free.
+/// How long a launch waits before it looks again whether the place is free, at first and at most.
 const LOOK_AGAIN: Duration = Duration::from_millis(25);
+const LOOK_AGAIN_AT_MOST: Duration = Duration::from_millis(400);
+
+/// How long it listens for an answer before it looks for that. The end of a process closes its way to it,
+/// unless one that process started has it open too.
+const LISTENS_FOR: Duration = Duration::from_secs(1);
+
+/// How many launches the first process remembers to have taken.
+const REMEMBERED: usize = 256;
 
 /// What a later launch asks of the process that runs already.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,27 +76,60 @@ pub struct HandedLaunch {
     pub deep_links: Vec<String>,
 }
 
+/// A launch as it is brought: the same one is told by its id, however often it is.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Brought {
+    id: String,
+    launch: HandedLaunch,
+}
+
+/// An id no other launch on this computer has.
+fn launch_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{}-{now}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 /// What became of a launch.
 #[derive(Debug)]
 pub enum InstanceClaim {
     /// No other process runs on the data root.
     First(RunningInstance),
-    /// The process that runs on it has the launch.
+    /// The process that runs on it acts on the launch.
     HandedOver,
-    /// One runs on it and does not answer, or this system cannot tell.
-    Unanswered,
+    /// One runs on it and has not said yet that it acts on the launch.
+    Unanswered(PendingLaunch),
 }
 
 /// Makes this process the one of the data root at `root`, or brings `launch` to the one that is. It
-/// waits at most `within`: for a process that quits, or for one that is busy to take the launch.
-pub fn claim_instance(root: &Path, launch: &HandedLaunch, within: Duration) -> InstanceClaim {
-    let claimed = directory_identity(root).and_then(|identity| {
-        // One directory has one name here, whichever path led to it.
-        let name = sha256(format!("{}:{}", identity.device, identity.inode).as_bytes()).to_hex();
-        let door = SystemDoor::of(&identity.canonical, name.get(..32).unwrap_or(&name))?;
-        claim_through(door, launch, within)
-    });
-    claimed.unwrap_or(InstanceClaim::Unanswered)
+/// waits at most `within`: for a process that quits, or for one that is busy to take the launch. An error
+/// says why the root cannot be told from another.
+pub fn claim_instance(root: &Path, launch: &HandedLaunch, within: Duration) -> io::Result<InstanceClaim> {
+    let (root, door) = door_of(root)?;
+    let brought = serde_json::to_vec(&Brought { id: launch_id(), launch: launch.clone() })?;
+    if u32::try_from(brought.len()).is_ok_and(|bytes| bytes <= MAX_LAUNCH_BYTES) {
+        Bringing { door, root, brought, stream: None, pause: LOOK_AGAIN }.go_on(within)
+    } else {
+        Err(io::ErrorKind::InvalidInput.into())
+    }
+}
+
+/// Makes this process the one of the data root at `root` without taking launches, or says that another
+/// one is. It brings that one nothing and does not wait.
+pub fn claim_root(root: &Path) -> io::Result<Option<RootOwnership>> {
+    let (root, door) = door_of(root)?;
+    Ok(match place(&door)? {
+        Place::Free(lock) => Some(RootOwnership::new(&door, &root, lock)),
+        Place::Held => None,
+    })
+}
+
+fn door_of(root: &Path) -> io::Result<(DirectoryIdentity, SystemDoor)> {
+    let root = directory_identity(root)?;
+    // One directory has one name here, whichever path led to it.
+    let name = sha256(format!("{}:{}", root.device, root.inode).as_bytes()).to_hex();
+    let door = SystemDoor::of(&root.canonical, name.get(..32).unwrap_or(&name))?;
+    Ok((root, door))
 }
 
 /// How the processes of one data root find each other.
@@ -91,8 +137,9 @@ trait Door: Send + 'static {
     type Listener: Send + 'static;
     type Stream: Read + Write + Send + 'static;
 
-    /// What the first process locks.
-    fn lock_target(&self) -> io::Result<File>;
+    /// What the first process locks. `None`: there is nowhere to keep a lock, as on a file system
+    /// without any.
+    fn lock_target(&self) -> io::Result<Option<File>>;
     /// Opens the door, in the place of one that a process that died left. Returns what a launch has to
     /// know to get through it.
     fn open(&self) -> io::Result<(Self::Listener, Vec<u8>)>;
@@ -103,6 +150,8 @@ trait Door: Send + 'static {
     fn limit(stream: &Self::Stream, within: Duration) -> io::Result<()>;
     /// Takes the door away.
     fn remove(&self);
+    /// Where the first process notes what it starts, a file only this user reads.
+    fn notes(&self) -> io::Result<PathBuf>;
 }
 
 /// Whether the place of a data root is free.
@@ -114,64 +163,227 @@ enum Place {
 
 fn place(door: &impl Door) -> io::Result<Place> {
     let target = door.lock_target()?;
-    Ok(match target.try_lock() {
-        Ok(()) => Place::Free(Some(target)),
-        Err(TryLockError::WouldBlock) => Place::Held,
-        Err(TryLockError::Error(_)) if door.knock().is_ok() => Place::Held,
-        Err(TryLockError::Error(_)) => Place::Free(None),
+    let locked = target.as_ref().map(File::try_lock);
+    Ok(match locked {
+        Some(Ok(())) => Place::Free(target),
+        Some(Err(TryLockError::WouldBlock)) => Place::Held,
+        Some(Err(TryLockError::Error(_))) | None if door.knock().is_ok() => Place::Held,
+        Some(Err(TryLockError::Error(_))) | None => Place::Free(None),
     })
 }
 
-fn claim_through<D: Door>(door: D, launch: &HandedLaunch, within: Duration) -> io::Result<InstanceClaim> {
-    let deadline = Instant::now() + within;
-    loop {
-        if let Place::Free(held) = place(&door)? {
-            return RunningInstance::open(door, held).map(InstanceClaim::First);
-        }
-        if hand_over(&door, launch, deadline) {
-            return Ok(InstanceClaim::HandedOver);
-        }
-        if Instant::now() >= deadline {
-            return Ok(InstanceClaim::Unanswered);
-        }
-        std::thread::sleep(LOOK_AGAIN);
+// ── what only the first process has ─────────────────────────────────────────────────────────────
+
+/// Proof that this process is the one of a data root. Only [`claim_instance`] and [`claim_root`] make one,
+/// for the process that has the lock, and no other process gets it before the last copy has gone.
+#[derive(Clone)]
+pub struct RootOwnership(Arc<Owned>);
+
+struct Owned {
+    root: DirectoryIdentity,
+    notes: Option<PathBuf>,
+    children: Mutex<Children>,
+    /// The lock, which the system lets go of with it.
+    _lock: Option<File>,
+}
+
+/// The processes noted beside the door.
+#[derive(Default)]
+struct Children {
+    /// Of a process that had this place before. Nobody saw them end.
+    left: Vec<StartedProcess>,
+    own: Vec<StartedProcess>,
+}
+
+impl std::fmt::Debug for RootOwnership {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RootOwnership").field(&self.0.root.canonical).finish()
     }
 }
 
-/// Brings `launch` to the process behind `door`, and says whether it has it. One that ends before it acted
-/// on the launch does not have it. One that is still busy at `deadline` keeps it and acts on it then.
-fn hand_over<D: Door>(door: &D, launch: &HandedLaunch, deadline: Instant) -> bool {
-    let brought = || -> io::Result<D::Stream> {
-        let (mut stream, secret) = door.knock()?;
-        D::limit(&stream, SPEAKS_WITHIN)?;
-        let said = serde_json::to_vec(launch)?;
-        let bytes = u32::try_from(said.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        stream.write_all(&[GREETING.as_slice(), &secret, &bytes.to_be_bytes(), &said].concat())?;
-        (answer(&mut stream)? == RECEIVED).then_some(stream).ok_or_else(|| io::ErrorKind::InvalidData.into())
-    };
-    let Ok(mut stream) = brought() else { return false };
-    // macOS refuses this for a stream whose other end has gone; reading from one does not wait anyway.
-    D::limit(&stream, deadline.saturating_duration_since(Instant::now()).max(LOOK_AGAIN)).ok();
-    match answer(&mut stream) {
-        Ok(answer) => answer == TAKEN,
-        Err(error) => matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+impl RootOwnership {
+    fn new(door: &impl Door, root: &DirectoryIdentity, lock: Option<File>) -> Self {
+        let notes = door.notes().ok();
+        let noted = notes.as_deref().and_then(|notes| std::fs::read(notes).ok());
+        let left = noted.and_then(|noted| serde_json::from_slice(&noted).ok()).unwrap_or_default();
+        let children = Mutex::new(Children { left, own: Vec::new() });
+        Self(Arc::new(Owned { root: root.clone(), notes, children, _lock: lock }))
+    }
+
+    /// Whether `path` leads to the data root this is about.
+    pub fn is_of(&self, path: &Path) -> bool {
+        let Owned { root, .. } = &*self.0;
+        directory_identity(path).is_ok_and(|other| (other.device, other.inode) == (root.device, root.inode))
+    }
+
+    /// Notes that this process started `pid` on the data root, as the leader of a tree of its own, so that
+    /// the next process ends it should this one die before.
+    pub fn child_started(&self, pid: u32) {
+        let mut children = lock(&self.0.children);
+        children.own.push(StartedProcess::now(pid));
+        self.note(&children);
+    }
+
+    /// Ends what a process that had this place before left running: each is asked to, and killed after
+    /// `grace`. `false` when one may still run.
+    pub fn end_left_behind(&self, grace: Duration) -> bool {
+        // Whoever asks meanwhile waits: until they have gone nothing may start in their place.
+        let mut children = lock(&self.0.children);
+        if children.left.is_empty() {
+            return true;
+        }
+        if !end_left_behind(&children.left, grace) {
+            return false;
+        }
+        children.left.clear();
+        self.note(&children);
+        true
+    }
+
+    /// Without the note a child still ends by itself, as it finds out that nobody runs it any more.
+    fn note(&self, Children { left, own }: &Children) {
+        let Some(notes) = &self.0.notes else { return };
+        let noted: Vec<_> = left.iter().chain(own).collect();
+        let Ok(noted) = serde_json::to_vec(&noted) else { return };
+        // In one step, so that a process that dies meanwhile leaves the note it had.
+        let next = notes.with_extension("next");
+        if std::fs::write(&next, noted).is_ok() {
+            std::fs::rename(&next, notes).ok();
+        }
     }
 }
 
-fn answer(stream: &mut impl Read) -> io::Result<u8> {
-    let mut answer = [0];
-    stream.read_exact(&mut answer)?;
-    Ok(answer[0])
+// ── bringing a launch ───────────────────────────────────────────────────────────────────────────
+
+/// A launch whose data root another process holds that has not said yet that it acts on it.
+pub struct PendingLaunch(Box<dyn Pending>);
+
+trait Pending: Send {
+    fn go_on(self: Box<Self>, within: Duration) -> io::Result<InstanceClaim>;
 }
 
-/// The place of this process as the one of its data root. It is held until this is dropped or the process
-/// ends, also once no launch is taken any more.
+impl std::fmt::Debug for PendingLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingLaunch")
+    }
+}
+
+impl PendingLaunch {
+    /// Goes on with the same launch for at most `within`: until the process that runs says that it acts on
+    /// it, or has let go of the place, which is this process's then.
+    pub fn go_on(self, within: Duration) -> io::Result<InstanceClaim> {
+        self.0.go_on(within)
+    }
+}
+
+/// A launch on its way to the process that has the place.
+struct Bringing<D: Door> {
+    door: D,
+    root: DirectoryIdentity,
+    /// What it says once it is through the door.
+    brought: Vec<u8>,
+    /// Its way to the process, while there is one. It stays open however long the answer takes.
+    stream: Option<Speaking<D::Stream>>,
+    /// How long it waits before the next look.
+    pause: Duration,
+}
+
+/// A launch that got through the door.
+struct Speaking<S> {
+    stream: S,
+    says: Vec<u8>,
+    said: usize,
+}
+
+/// What a launch heard.
+enum Heard {
+    Taken,
+    Nothing,
+    /// The process does not listen any more. It has not acted on the launch.
+    Gone,
+}
+
+impl<D: Door> Pending for Bringing<D> {
+    fn go_on(self: Box<Self>, within: Duration) -> io::Result<InstanceClaim> {
+        (*self).go_on(within)
+    }
+}
+
+impl<D: Door> Bringing<D> {
+    fn go_on(mut self, within: Duration) -> io::Result<InstanceClaim> {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Place::Free(lock) = place(&self.door)? {
+                // The process that had it may have acted on the launch just before it went.
+                let answered = self.stream.as_mut().map(|speaking| speaking.hear::<D>(Instant::now()));
+                if matches!(answered, Some(Heard::Taken)) {
+                    return Ok(InstanceClaim::HandedOver);
+                }
+                let ownership = RootOwnership::new(&self.door, &self.root, lock);
+                return Ok(InstanceClaim::First(RunningInstance::open(self.door, ownership)));
+            }
+            if self.stream.is_none() {
+                self.stream = self.knock().ok();
+            }
+            let listens_until = deadline.min(Instant::now() + LISTENS_FOR);
+            let heard = self.stream.as_mut().map(|speaking| speaking.hear::<D>(listens_until));
+            match heard {
+                Some(Heard::Taken) => return Ok(InstanceClaim::HandedOver),
+                Some(Heard::Gone) => self.stream = None,
+                Some(Heard::Nothing) | None => {}
+            }
+            if Instant::now() >= deadline {
+                return Ok(InstanceClaim::Unanswered(PendingLaunch(Box::new(self))));
+            }
+            if self.stream.is_none() {
+                std::thread::sleep(self.pause);
+                self.pause = (self.pause * 2).min(LOOK_AGAIN_AT_MOST);
+            }
+        }
+    }
+
+    fn knock(&self) -> io::Result<Speaking<D::Stream>> {
+        let (stream, secret) = self.door.knock()?;
+        let bytes = u32::try_from(self.brought.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let says = [GREETING.as_slice(), &secret, &bytes.to_be_bytes(), &self.brought].concat();
+        Ok(Speaking { stream, says, said: 0 })
+    }
+}
+
+impl<S: Read + Write> Speaking<S> {
+    /// Says what is not said yet and waits for the answer, until `deadline`.
+    fn hear<D: Door<Stream = S>>(&mut self, deadline: Instant) -> Heard {
+        // macOS refuses this for a stream whose other end has gone; neither waits there anyway.
+        D::limit(&self.stream, deadline.saturating_duration_since(Instant::now()).max(LOOK_AGAIN)).ok();
+        loop {
+            // A process that stands still lets only as much in as the system keeps for it.
+            let left = self.says.get(self.said..).unwrap_or_default();
+            let (speaks, mut answer) = (!left.is_empty(), [0]);
+            let moved = if speaks { self.stream.write(left) } else { self.stream.read(&mut answer) };
+            match moved {
+                Ok(0) => return Heard::Gone,
+                Ok(said) if speaks => self.said += said,
+                Ok(_) => return if answer == [TAKEN] { Heard::Taken } else { Heard::Gone },
+                Err(error) => match error.kind() {
+                    io::ErrorKind::Interrupted => {}
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => return Heard::Nothing,
+                    _ => return Heard::Gone,
+                },
+            }
+        }
+    }
+}
+
+// ── the first process ───────────────────────────────────────────────────────────────────────────
+
+/// The place of this process as the one of its data root, and the launches that reach it there. There is
+/// one for each claim. The place is held until this and every copy of its [`RootOwnership`] is dropped or
+/// the process ends, also once no launch is taken any more.
 pub struct RunningInstance {
+    ownership: RootOwnership,
     inbox: Arc<Inbox>,
     /// Shuts the door; gone once that was done.
     shut: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// The lock, which the system lets go of with it.
-    _place: Option<File>,
 }
 
 impl std::fmt::Debug for RunningInstance {
@@ -181,23 +393,35 @@ impl std::fmt::Debug for RunningInstance {
 }
 
 impl RunningInstance {
-    fn open<D: Door>(door: D, place: Option<File>) -> io::Result<Self> {
-        let (listener, secret) = door.open()?;
+    /// The place is this process's, whether it can open a door or not. Without one a later launch waits
+    /// for the end of this process.
+    fn open<D: Door>(door: D, ownership: RootOwnership) -> Self {
         let inbox = Arc::new(Inbox::default());
-        let reached = Arc::clone(&inbox);
+        let shut = Self::let_in(door, &inbox).ok();
+        Self { ownership, inbox, shut: Mutex::new(shut) }
+    }
+
+    /// Opens `door` for the launches of `inbox`. Returns what shuts it.
+    fn let_in<D: Door>(door: D, inbox: &Arc<Inbox>) -> io::Result<Box<dyn FnOnce() + Send>> {
+        let (listener, secret) = door.open()?;
+        let reached = Arc::clone(inbox);
         let answering = std::thread::Builder::new()
             .name(String::from("later-launches"))
             .spawn(move || answer_launches::<D>(&listener, &Arc::from(secret), &reached))
             .inspect_err(|_| door.remove())?;
-        let shut = move || {
+        Ok(Box::new(move || {
             // The thread waits for a launch; this is the last one. Nobody waits for a thread that cannot
             // be reached: it holds nothing the next process needs.
             if door.knock().is_ok() {
                 answering.join().ok();
             }
             door.remove();
-        };
-        Ok(Self { inbox, shut: Mutex::new(Some(Box::new(shut))), _place: place })
+        }))
+    }
+
+    /// The proof that this process is the one of its data root.
+    pub const fn ownership(&self) -> &RootOwnership {
+        &self.ownership
     }
 
     /// Has `wake` called, on any thread, when launches wait to be taken.
@@ -217,12 +441,15 @@ impl RunningInstance {
     pub fn take_launches(&self) -> Vec<HandedLaunch> {
         let mut inbox = self.inbox.lock();
         let waiting = std::mem::take(&mut inbox.waiting);
-        inbox.answering += waiting.len();
-        let told = waiting.into_iter().map(|Waiting { launch, taken }| {
-            taken.send(()).ok();
+        let took = waiting.into_iter().map(|Waiting { id, launch, bringers }| {
+            inbox.answering += bringers.len();
+            bringers.iter().for_each(|bringer| {
+                bringer.send(()).ok();
+            });
+            inbox.remember(id);
             launch
         });
-        told.collect()
+        took.collect()
     }
 
     /// Takes no launch from now on, and takes the door away. The place stays held, so a launch waits for
@@ -242,19 +469,31 @@ impl Drop for RunningInstance {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// A launch nobody acted on yet, and how to tell the thread that answers for it.
+/// A launch nobody acted on yet, and how to tell the threads that answer for it.
 struct Waiting {
+    id: String,
     launch: HandedLaunch,
-    taken: Sender<()>,
+    bringers: Vec<Sender<()>>,
 }
 
 #[derive(Default)]
 struct Launches {
     waiting: VecDeque<Waiting>,
+    /// The ids of the launches that were taken last, oldest first.
+    taken: VecDeque<String>,
     /// Launches that were taken and whose bringer does not know yet.
     answering: usize,
     closed: bool,
     wake: Option<Wake>,
+}
+
+impl Launches {
+    fn remember(&mut self, id: String) {
+        if self.taken.len() == REMEMBERED {
+            self.taken.pop_front();
+        }
+        self.taken.push_back(id);
+    }
 }
 
 /// Where launches wait between the threads that receive them and the one that acts on them.
@@ -269,14 +508,23 @@ impl Inbox {
         lock(&self.launches)
     }
 
-    /// Leaves `launch` here. `None`: it is not taken here any more.
-    fn offer(&self, launch: HandedLaunch) -> Option<(Receiver<()>, Option<Wake>)> {
+    /// Leaves a launch here unless it is here already or was taken, and returns what hears that it was.
+    /// `None`: none is taken here any more.
+    fn offer(&self, Brought { id, launch }: Brought) -> Option<(Receiver<()>, Option<Wake>)> {
         let mut launches = self.lock();
         if launches.closed {
             return None;
         }
-        let (taken, told) = mpsc::channel();
-        launches.waiting.push_back(Waiting { launch, taken });
+        let (bringer, told) = mpsc::channel();
+        if launches.taken.contains(&id) {
+            launches.answering += 1;
+            bringer.send(()).ok()?;
+            return Some((told, None));
+        }
+        match launches.waiting.iter_mut().find(|waiting| waiting.id == id) {
+            Some(waiting) => waiting.bringers.push(bringer),
+            None => launches.waiting.push_back(Waiting { id, launch, bringers: vec![bringer] }),
+        }
         Some((told, launches.wake.clone()))
     }
 
@@ -320,11 +568,11 @@ fn answer_launches<D: Door>(listener: &D::Listener, secret: &Arc<[u8]>, inbox: &
 }
 
 fn answer_launch<D: Door>(mut stream: D::Stream, secret: &[u8], inbox: &Inbox) -> Option<()> {
-    D::limit(&stream, SPEAKS_WITHIN).ok()?;
-    let launch = read_launch(&mut stream, secret).ok()?;
-    let (told, wake) = inbox.offer(launch)?;
-    // From here on it is this process that acts on the launch, whether its bringer still listens or not.
-    stream.write_all(&[RECEIVED]).ok();
+    // macOS refuses this for a stream whose other end has gone. What it said is still there, and reading it
+    // does not wait.
+    D::limit(&stream, SPEAKS_WITHIN).ok();
+    let brought = read_launch(&mut stream, secret).ok()?;
+    let (told, wake) = inbox.offer(brought)?;
     if let Some(wake) = wake {
         wake();
     }
@@ -334,7 +582,7 @@ fn answer_launch<D: Door>(mut stream: D::Stream, secret: &[u8], inbox: &Inbox) -
     Some(())
 }
 
-fn read_launch(stream: &mut impl Read, secret: &[u8]) -> io::Result<HandedLaunch> {
+fn read_launch(stream: &mut impl Read, secret: &[u8]) -> io::Result<Brought> {
     let refused = || io::Error::from(io::ErrorKind::InvalidData);
     let mut greeting = vec![0; GREETING.len() + secret.len()];
     stream.read_exact(&mut greeting)?;

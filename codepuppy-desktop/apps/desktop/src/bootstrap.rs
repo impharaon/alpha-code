@@ -3,6 +3,7 @@
 //! workspace comes only from an explicit choice: `--workspace <absolute dir>`, a `codepuppy://chat`
 //! link or a later choice in a window.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,11 +14,11 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_platform::{
-    DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, claim_instance, directory_identity, host_target,
-    prepare_channel_root,
+    DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, RootOwnership, RunningInstance, claim_instance,
+    claim_root, directory_identity, host_target, prepare_channel_root,
 };
 use codepuppy_ui::Locale;
-use codepuppy_ui::host::{Env, single_instance, url_schemes};
+use codepuppy_ui::host::{App, Env, single_instance, url_schemes};
 use feature_settings::SettingsSectionTab;
 
 use crate::application::DesktopHost;
@@ -29,6 +30,8 @@ use crate::composition::{Composition, CompositionError, HostConfig, HostEnvironm
 use crate::navigation::Surface;
 use crate::runtime::resource_registry::CancelFlag;
 use crate::runtime::{StartFailure, StopReport};
+use crate::shell::WindowShell;
+use crate::waiting::WaitingWindow;
 use crate::windows::WINDOW_SIZE;
 
 /// The channel the build was told to be, `dev` unless `CODEPUPPY_NATIVE_CHANNEL` named another. A
@@ -71,7 +74,8 @@ const APPLICATION_ID: &str = match BUILD_CHANNEL {
     BuildChannel::Prod => "com.tide.codepuppy.native",
 };
 
-/// How long a launch waits for the process that runs already: longer than that one takes to quit.
+/// How long a launch waits for the process that runs already before it says so: longer than that one takes
+/// to quit.
 const HANDED_OVER_WITHIN: Duration = Duration::from_secs(15);
 
 /// How the process runs its window.
@@ -102,6 +106,23 @@ pub enum LaunchError {
     EngineLeft,
     #[error("{0}")]
     Arguments(#[from] ArgumentError),
+    /// The directory cannot be told from another, so nobody knows whether another process runs on it.
+    #[error("the data root cannot be used: {0}")]
+    DataRoot(String),
+    /// A run without a window waits for nobody and hands nothing over.
+    #[error("the data root is in use by another process")]
+    DataRootInUse,
+}
+
+impl LaunchError {
+    /// What the process ends with. Whoever starts one without a window tells by it that the run may be
+    /// repeated once the application has quit (`EX_TEMPFAIL` of `sysexits.h`).
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::DataRootInUse => 75,
+            _ => 1,
+        }
+    }
 }
 
 /// A command line the desktop does not accept.
@@ -233,20 +254,18 @@ fn chosen_folder(path: &Path) -> Result<CanonicalDirectory, IdError> {
 }
 
 /// Makes this process the only one of its data root, however that is spelled and wherever the program
-/// lies. When another one runs already, this launch's links and folder are with it. Copies on data roots of
-/// their own run side by side. A root that cannot be prepared is nobody's; starting on it says why.
+/// lies. When another one runs already, this launch's links and folder are with it, or on their way as long
+/// as it does not answer. Copies on data roots of their own run side by side. A root that cannot be told
+/// from another is an error that says why.
 pub fn claim_data_root(options: &LaunchOptions) -> Result<InstanceClaim, LaunchError> {
     // Every argument is read here. The window toolkit would hand on the links among them a second time,
     // so it is told that none is one. Links the system opens in a running application do not come as
     // arguments and are not affected.
     url_schemes(std::iter::empty::<&str>());
     let layout = channel_layout(options.data_root.as_deref())?;
-    if prepare_channel_root(&layout).is_err() {
-        return Ok(InstanceClaim::Unanswered);
-    }
-    let claim = claim_instance(layout.root.as_path(), &handed_launch(options), HANDED_OVER_WITHIN);
+    let claim = on_prepared_root(&layout, |root| claim_instance(root, &handed_launch(options), HANDED_OVER_WITHIN))?;
     if host_target() != HostTarget::MacOs
-        && !matches!(claim, InstanceClaim::Unanswered)
+        && !matches!(claim, InstanceClaim::Unanswered(_))
         && let Ok(root) = directory_identity(layout.root.as_path())
     {
         // Windows and Linux let a window come forward only when the process the user just started passes
@@ -254,6 +273,22 @@ pub fn claim_data_root(options: &LaunchOptions) -> Result<InstanceClaim, LaunchE
         single_instance(&instance_id(&root));
     }
     Ok(claim)
+}
+
+/// Runs `claim` on the data root of `layout`, which is there from now on where it can be.
+fn on_prepared_root<T>(layout: &DataRootLayout, claim: impl FnOnce(&Path) -> io::Result<T>) -> Result<T, LaunchError> {
+    let prepared = prepare_channel_root(layout);
+    claim(layout.root.as_path()).map_err(|error| {
+        let reason = prepared.map_or_else(|refused| refused.to_string(), |()| error.to_string());
+        LaunchError::DataRoot(reason)
+    })
+}
+
+/// Makes this process the one of the data root of `options` for a run without a window. Another process that
+/// has it keeps it, whether it answers or not.
+fn own_data_root(options: &LaunchOptions) -> Result<RootOwnership, LaunchError> {
+    let layout = channel_layout(options.data_root.as_deref())?;
+    on_prepared_root(&layout, claim_root)?.ok_or(LaunchError::DataRootInUse)
 }
 
 /// The name under which the window toolkit finds the process of `root`.
@@ -292,18 +327,42 @@ fn process_variable(name: &str) -> Option<String> {
 fn engine_activator(
     layout: &DataRootLayout,
     roots: &EngineStorageRoots,
+    ownership: &RootOwnership,
 ) -> Result<Arc<dyn EngineActivatorPort>, CompositionError> {
-    Ok(Arc::new(ManagedEngineActivator::bundled(layout, roots, process_variable)?))
+    Ok(Arc::new(ManagedEngineActivator::bundled(layout, roots, process_variable, ownership)?))
 }
 
 /// Builds the desktop host of a real window: the Production profile on this computer's key store,
-/// browser and network. Nothing of them is used before the first frame.
-pub fn production_host(data_root: Option<&Path>, workspace: Option<&Path>) -> Result<DesktopHost, LaunchError> {
+/// browser and network, for `instance`, this process as the one of the data root. Nothing of them is used
+/// before the first frame.
+pub fn production_host(
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
+    instance: RunningInstance,
+) -> Result<DesktopHost, LaunchError> {
     let layout = channel_layout(data_root)?;
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let seams = HostSeams::system(&layout, engine_activator(&layout, &roots)?, |_| None)?;
-    let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams)?;
+    let engine = engine_activator(&layout, &roots, instance.ownership())?;
+    let seams = HostSeams::system(&layout, engine, |_| None)?;
+    let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance)?;
     Ok(composed.desktop_host(launch_config(workspace)?))
+}
+
+/// The application of a real window, for this process as the one of its data root: the host with the folder
+/// of `options`, the links it was started with and those that came `later`.
+pub(crate) fn application(
+    options: &LaunchOptions,
+    later: &[String],
+    instance: RunningInstance,
+) -> Result<App<WindowShell>, LaunchError> {
+    // Quitting leaves behind what does not end in time, and that may still write. The place is free when
+    // this process has ended, not before.
+    std::mem::forget(instance.ownership().clone());
+    let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;
+    // A refused link changes nothing; the window still opens.
+    hand_over_links(&host, &options.deep_links);
+    hand_over_links(&host, later);
+    Ok(host.open_window(Surface::Models).app(WINDOW_TITLE))
 }
 
 /// The facts this build starts with: the chosen workspace (none unless `workspace` names one; the
@@ -357,7 +416,9 @@ fn hand_over_links(host: &DesktopHost, links: &[String]) -> usize {
 }
 
 /// Runs one headless frame of this build at the options' data root, with the options' links.
+/// It writes there, so it runs only while no other process does.
 pub fn headless_smoke(options: &LaunchOptions) -> Result<HeadlessSummary, LaunchError> {
+    let _owned = own_data_root(options)?;
     let composition = run_at(options.data_root.as_deref())?;
     let host = desktop_host(&composition, options.workspace.as_deref())?;
     let refused_links = hand_over_links(&host, &options.deep_links);
@@ -404,11 +465,13 @@ impl std::fmt::Display for EngineSummary {
 }
 
 /// Starts the engine a window of this build would start, at the options' data root, and ends it. It is
-/// the same activator, installation, bootstrap and fence, for an account that is signed out.
+/// the same activator, installation, bootstrap and fence, for an account that is signed out. No engine is
+/// started beside the one of another process.
 pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchError> {
+    let ownership = own_data_root(options)?;
     let layout = channel_layout(options.data_root.as_deref())?;
-    let activator =
-        ManagedEngineActivator::bundled(&layout, &EngineStorageRoots::IsolatedUnderDataRoot, process_variable)?;
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator = ManagedEngineActivator::bundled(&layout, &roots, process_variable, &ownership)?;
     let start = EngineStart {
         purpose: EnginePurpose::Interactive,
         account_epoch: AccountEpoch::new(1),
@@ -429,23 +492,21 @@ pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchErro
 }
 
 /// Runs the desktop: a real window, one headless frame for `--headless-smoke`, or one start of the
-/// engine for `--engine-smoke`.
+/// engine for `--engine-smoke`. While another process that does not answer has the data root, the window
+/// says so and nothing else is composed.
 pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
     match options.mode {
         LaunchMode::Window => {
-            let instance = match claim_data_root(options)? {
-                InstanceClaim::First(instance) => Some(instance),
-                InstanceClaim::HandedOver => return Ok(()),
-                // The user asked for a window: a process nobody can reach does not keep it from them.
-                InstanceClaim::Unanswered => None,
-            };
-            let host = production_host(options.data_root.as_deref(), options.workspace.as_deref())?;
-            if let Some(instance) = instance {
-                host.answer_launches(instance);
+            match claim_data_root(options)? {
+                InstanceClaim::First(instance) => application(options, &[], instance)?.run(),
+                InstanceClaim::HandedOver => {}
+                InstanceClaim::Unanswered(pending) => {
+                    let data_root = channel_layout(options.data_root.as_deref())?.root.as_path().to_path_buf();
+                    let options = options.clone();
+                    let opens = move |instance, later: Vec<String>| application(&options, &later, instance);
+                    WaitingWindow::new(data_root, pending, Box::new(opens)).run(WINDOW_TITLE)?;
+                }
             }
-            // A refused link changes nothing; the window still opens.
-            hand_over_links(&host, &options.deep_links);
-            host.open_window(Surface::Models).app(WINDOW_TITLE).run();
             Ok(())
         }
         LaunchMode::HeadlessSmoke => headless_smoke(options).map(|summary| println!("{summary}")),

@@ -30,6 +30,12 @@ use codepuppy_contracts::entities::ServerOwner;
 
 use crate::subprocess::{ToolRun, run, windows_system_tool};
 
+mod left_behind;
+
+pub(crate) use left_behind::{StartedProcess, end_left_behind};
+/// What the process of the desktop itself ends with, for whoever started it.
+pub use std::process::ExitCode;
+
 /// Interval between exit checks while draining.
 const DRAIN_POLL: Duration = Duration::from_millis(10);
 /// Deadline of one signalling tool run.

@@ -1301,8 +1301,10 @@ fn an_engine_process_that_asks_for_one_kind_of_item_gets_no_other() {
         memory_inject_disabled: false,
     };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let activator = Arc::new(ManagedEngineActivator::new(&world.root.layout(), &roots, config).unwrap());
-    let host = world.compose_with(activator.clone()).desktop_host(world.config(Some(world.directory())));
+    let instance = world.root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&world.root.layout(), &roots, config, instance.ownership()).unwrap());
+    let host = world.compose_on(activator.clone(), instance).desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Models);
     install_plugin(&world, &host, &guard);
     press(&mut rt, "models/picker");

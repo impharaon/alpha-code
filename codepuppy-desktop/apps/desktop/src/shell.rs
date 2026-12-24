@@ -691,6 +691,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
     for launch in shell.host.later_launches() {
         shell.take_launch(launch);
     }
+    shell.host.settle_composition(shell.window);
     shell.host.run_due_work();
     shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);

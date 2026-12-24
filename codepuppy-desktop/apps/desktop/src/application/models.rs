@@ -1221,7 +1221,7 @@ impl HostCore {
             key.as_ref(),
             followup(settings),
             state.summary.picker_open,
-            state.parts.conversation().preedit().map(str::to_owned),
+            state.parts.conversation().preedit(key.as_ref()).map(str::to_owned),
             if self.waits_to_send(window) { Some(SendNotice::Held) } else { self.stopped_send(window, models) },
         );
         // The picker searches with the window's query.

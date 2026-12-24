@@ -46,7 +46,7 @@ use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeInvariantReport, ZeroPerRun};
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_engine::sidecar_wire::PermissionOutcome;
+use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome};
 use codepuppy_engine::{ConnectorState, EngineTraffic, ManagedEngineProcess};
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::host::{Env, Runtime};
@@ -468,7 +468,7 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let mut rt = host.open_window(Surface::Models).headless(VIEWPORT, Env::new(false, 2.0));
     rt.frame(0.0);
     let first_frame = Instant::now();
-    let scans_at_first_frame = host.capability_counters().manifest_scans;
+    let scans_at_first_frame = host.manifest_scans();
     // The first press in the window a start opens, and the frame that shows the page it asked for. What the
     // start still brings back in the background is not waited for: a user does not either.
     press_only(&mut rt, Surface::Settings.tab_key());
@@ -476,6 +476,7 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     assert_eq!(host.window(id_of(&rt)).unwrap().surface, Surface::Settings);
     until(&mut rt, "the restore", |rt| host_of(rt).schedule_l2_restore() && host_of(rt).pending_background_jobs() == 0);
     let restored = Instant::now();
+    let scans_at_restore = host.manifest_scans();
 
     let mut counted = Counted { report: RuntimeInvariantReport::default(), seen: Map::new() };
     let watched = Instant::now();
@@ -557,7 +558,7 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let started = std::fs::read_to_string(started_file(order)).unwrap_or_default().lines().count();
     let diagnostics = host.runtime_diagnostics();
     let engines = diagnostics.activations().iter().filter(|entry| entry.kind == Some(ResourceKind::Engine)).count();
-    let counters = host.capability_counters();
+    let manifest_scans = host.manifest_scans();
     let dialled = machine.world.upstream.dialled.lock().unwrap().clone();
     {
         use ZeroPerRun as Z;
@@ -573,9 +574,8 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
         counted.add(Z::DuplicateSharedConnections, "streams open at once beyond the first", live.saturating_sub(1));
         let streams = engine_seen.opened.event_streams;
         counted.add(Z::DuplicateSharedConnections, "streams ever opened beyond the first", streams.saturating_sub(1));
-        counted.add(Z::FullManifestScansPerSend, "full scans in sends", counters.full_scans_in_sends);
-        let read_by_sends = counters.manifest_scans - count(order.plugins + order.connectors);
-        counted.add(Z::FullManifestScansPerSend, "manifests read more than once", read_by_sends);
+        let read_since = manifest_scans - scans_at_restore;
+        counted.add(Z::FullManifestScansPerSend, "manifests read after the start", read_since);
     }
 
     // Nobody uses the engine for longer than its limit.
@@ -614,11 +614,6 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     counted.add(ZeroPerRun::OwnedChildrenAfterExit, "reported", count(report.owned_children_remaining));
     counted.add(ZeroPerRun::OwnedChildrenAfterExit, "listed by the system", count(left));
 
-    let contexts: Vec<f64> = diagnostics
-        .permission_contexts()
-        .iter()
-        .map(|nanos| Duration::from_nanos(*nanos).as_secs_f64() * 1e3)
-        .collect();
     let model = machine.gateway.turns();
     // Said by the engine, by its own clock; a step it was not whole on is no measurement.
     let steps = diagnostics.engine_permissions();
@@ -662,7 +657,6 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
             "extensionActivated": extension.1,
             "modelsOffered": offered.duration_since(picker).as_secs_f64() * 1_000.0,
             "admission": admitted.1,
-            "permissionContext": contexts[0],
             "shutdown": ended,
         },
         // Begins or ends where the engine is: seen by the model server when it had read a request, or said by
@@ -674,12 +668,12 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
             "repeatModelRequestToToolProcessObservedMs": tools[1].0,
             "repeatToolProcessToNextModelObservedMs": tools[1].1,
         },
-        "permissionContextsMs": contexts,
         "enginePermission": engine_permission,
         "resources": { "settled": settled, "working": working, "idle": reclaimed },
         "counters": {
-            "snapshotHits": counters.snapshot_hits,
-            "manifestScans": counters.manifest_scans,
+            // Steps the engine took with its tools as it had them.
+            "snapshotHits": whole().filter(|step| step.cache == PermissionCache::Hit).count(),
+            "manifestScans": manifest_scans,
             "releases": releases,
         },
         "requests": { "untilSettled": asked_settled, "all": asked_all, "model": machine.gateway.calls() },
@@ -826,7 +820,7 @@ fn a_run_measures_every_duration_and_counts_every_invariant_as_zero() {
     assert_eq!(measured["connections"]["engine"]["eventStreams"], json!(1));
     assert_eq!(measured["counters"]["manifestScans"], json!(5), "each package is read once");
     let engine = &measured["enginePermission"];
-    println!("engine.permission.v1: {engine}; the host's own lookup: {}", measured["permissionContextsMs"]);
+    println!("engine.permission.v1: {engine}");
     let steps = engine["stepsMs"].as_array().unwrap();
     assert_eq!((json!(steps.len()), &engine["contested"]), (engine["modelSteps"].clone(), &json!(0)), "{engine}");
     assert!(steps.iter().all(|took| took.as_f64().is_some_and(|took| took > 0.0)), "{engine}");

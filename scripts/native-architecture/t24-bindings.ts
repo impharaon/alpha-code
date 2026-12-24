@@ -1846,7 +1846,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
         'counted.add(Z::UnusedPluginProcesses, "connector programs that ran", count(started));',
       ],
     },
-    seen: ["EngineConnectors", "capability_counters"],
+    seen: ["EngineConnectors", "manifest_scans"],
     crate: "codepuppy-desktop",
   },
   "location-viewed-not-idle": {

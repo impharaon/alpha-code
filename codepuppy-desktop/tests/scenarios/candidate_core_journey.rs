@@ -687,6 +687,7 @@ fn a_stream_is_shown_and_stopped(run: &mut Run) {
 fn a_broken_stream_is_caught_up(run: &mut Run) {
     let port = port_of(&run.activator.process(EnginePurpose::Interactive).unwrap());
     let held = run.machine.gateway.holds_next();
+    let scans = run.host.manifest_scans();
     run.send("and the end of it");
     held.say("they lived");
     run.wait("the first piece", |rt| shows(rt, "they lived"));
@@ -699,6 +700,7 @@ fn a_broken_stream_is_caught_up(run: &mut Run) {
         let after = connections_to(port);
         after.len() == 1 && after.keys().all(|socket| !before.contains_key(socket))
     });
+    assert_eq!(run.host.manifest_scans(), scans, "a prompt reads none of the installed packages again");
     run.follow("a prompt over a broken stream", None, "");
 }
 
@@ -755,7 +757,6 @@ fn the_application_ends(run: Run) {
     let session = run.session();
     let diagnostics = run.host.runtime_diagnostics();
     assert_eq!((diagnostics.frame().sync_network(), diagnostics.frame().blocking_io()), (0, 0));
-    assert_eq!(run.host.capability_counters().full_scans_in_sends, 0);
     let report = run.host.shutdown(END);
     assert_eq!((report.stopped, report.owned_children_remaining, report.unconfirmed_work), (1, 0, 0), "{report:?}");
     assert_eq!(run.machine.engine_processes(), Vec::<String>::new());

@@ -30,6 +30,7 @@
 //! - A connector's authorization is a committed ledger row. Whether an instance of it runs is the
 //!   resource registry's business: reclaiming an idle one never touches the row (ADR-059#runtime).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -1233,6 +1234,8 @@ pub struct ExtensionsHost {
     /// Pages and projections read this copy, so drawing a frame never queries the database (R5).
     committed: Committed,
     recovery: LedgerRecovery,
+    /// How many manifests [`Self::read_committed`] read so far.
+    manifest_scans: Cell<u64>,
     /// How often [`Self::look`] was asked.
     looks: u64,
 }
@@ -1459,6 +1462,7 @@ impl ExtensionsHost {
             roots,
             supervisor,
             unsaved: Vec::new(),
+            manifest_scans: Cell::new(0),
             looks: 0,
             last_seen: now,
             loaded: HashMap::new(),
@@ -1499,6 +1503,7 @@ impl ExtensionsHost {
     /// Reads the committed rows and the runtime snapshot they derive.
     fn read_committed(&self, db: &PackagesDb) -> Result<Committed, PackagesDbError> {
         let packages = db.installed_packages()?;
+        self.manifest_scans.set(self.manifest_scans.get() + packages.len() as u64);
         let mut trust = BTreeMap::new();
         for package in &packages {
             if let InstallScope::Project { project_id } = &package.key.scope
@@ -1740,6 +1745,11 @@ impl ExtensionsHost {
 
     pub const fn recovery(&self) -> LedgerRecovery {
         self.recovery
+    }
+
+    /// How many package manifests were read from the ledger so far.
+    pub const fn manifest_scans(&self) -> u64 {
+        self.manifest_scans.get()
     }
 
     /// The open ledger, or `None` when this data root has none yet.

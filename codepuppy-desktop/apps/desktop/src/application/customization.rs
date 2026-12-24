@@ -27,10 +27,7 @@ use super::extensions_host::{
 use super::local_import::read_import;
 use super::receipts::nothing;
 use super::*;
-use crate::runtime::CacheCounters;
 use crate::windows::PageTextField;
-
-mod capabilities;
 
 /// The extensions ledger and where it opens from; page presses change it on the background lane.
 pub(super) struct ExtensionsScope {
@@ -51,8 +48,6 @@ pub(super) struct ExtensionsScope {
     fetching: usize,
     /// The presses that wait for an install another one began.
     joined: Vec<(Press, AwaitedInstall)>,
-    /// What the installed packages offer, for sends.
-    capabilities: CapabilityCache,
     /// How often a window pressed for something that is answered later.
     presses: u64,
 }
@@ -204,7 +199,6 @@ impl ExtensionsScope {
             swept: None,
             fetching: 0,
             joined: Vec::new(),
-            capabilities: CapabilityCache::default(),
             presses: 0,
         }
     }
@@ -240,6 +234,14 @@ impl ExtensionsScope {
     fn look_again(&mut self) {
         let look = self.lock().look();
         self.show(look);
+    }
+
+    /// Shows what a look at the host found, unless a later one is shown already.
+    fn show(&mut self, look: ExtensionsLook) {
+        let ExtensionsLook { number, view } = look;
+        if number > self.seen {
+            (self.seen, self.view) = (number, view);
+        }
     }
 
     /// The lane for what a plugin needs of the outside besides its files: theirs, or `beside` while those of
@@ -1140,9 +1142,9 @@ impl DesktopHost {
         self.core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(loaded));
     }
 
-    /// What reading and reusing the capability snapshot cost so far.
-    pub fn capability_counters(&self) -> CacheCounters {
-        self.core.borrow().extensions.capabilities.counters()
+    /// How many package manifests were read from the ledger so far. A send reads none.
+    pub fn manifest_scans(&self) -> u64 {
+        self.core.borrow().extensions.lock().manifest_scans()
     }
 
     /// What the engine adapter knows about a connector.

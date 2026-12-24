@@ -23,6 +23,9 @@ pub(super) struct SettingsScope {
     /// Memory reads and writes run on this lane, off the frame and input path.
     memory: MemoryWorker,
     memory_scope: MemoryScope,
+    /// What a test has happen right behind each read of the settings.
+    #[cfg(test)]
+    after_read: std::cell::RefCell<Option<Box<dyn FnMut()>>>,
 }
 
 /// What a window keeps of the settings page.
@@ -162,7 +165,15 @@ impl SettingsScope {
         let memory = MemoryWorker::start(memory, Arc::clone(writes));
         diagnostics.watch_lane("settings", writer.gauge());
         diagnostics.watch_lane("memory", memory.gauge());
-        Self { store, writer, app_state, memory, memory_scope: MemoryScope::UserPrivate }
+        Self {
+            store,
+            writer,
+            app_state,
+            memory,
+            memory_scope: MemoryScope::UserPrivate,
+            #[cfg(test)]
+            after_read: std::cell::RefCell::default(),
+        }
     }
 
     pub(super) fn store(&self) -> Arc<DesktopSettings> {
@@ -174,7 +185,18 @@ impl SettingsScope {
     }
 
     pub(super) fn shared_snapshot(&self) -> Arc<SettingsSnapshot> {
-        self.store.shared_snapshot()
+        let read = self.store.shared_snapshot();
+        #[cfg(test)]
+        if let Some(after) = self.after_read.borrow_mut().as_mut() {
+            after();
+        }
+        read
+    }
+
+    /// Has `after` happen right behind each read of the settings.
+    #[cfg(test)]
+    pub(super) fn after_each_read(&self, after: impl FnMut() + 'static) {
+        *self.after_read.borrow_mut() = Some(Box::new(after));
     }
 
     /// The writes and memory jobs whose end nobody took back.

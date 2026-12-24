@@ -2,10 +2,13 @@
 //! frame reads.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use codepuppy_contracts::entities::{
     CanonicalToolId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_session::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, ReasoningPart, TextPart,
     TimelineEvent,
@@ -125,7 +128,7 @@ fn visits(host: &DesktopHost, id: &str) -> u64 {
 /// The rows of the page of `window` with their text: what the frame copied.
 fn copied(host: &DesktopHost, window: WindowId) -> usize {
     let core = host.core.borrow();
-    core.conversation_props(window, core.windows.get(&window).unwrap()).timeline.len()
+    core.conversation_props(window, core.windows.get(&window).unwrap(), &core.settings.shared_snapshot()).timeline.len()
 }
 
 #[test]
@@ -306,6 +309,40 @@ fn a_chat_that_gets_its_name_is_named_in_every_window_that_lists_it() {
     settle(&host, &[chat, beside]);
     live(&host, "ses_1", 10, grows(1));
     assert_eq!(stale(&host, &[chat, beside]), [true, false], "its answer goes on where it is shown");
+}
+
+/// What a frame draws and what the window remembers of it are of one revision of the settings, however soon the
+/// next one is saved: a press is taken for what was drawn. Every page is drawn by the one read of the frame.
+#[test]
+fn a_frame_reads_the_settings_once_whatever_page_it_draws() {
+    let host = host("one-read");
+    let window = window_on(&host, "ses_1");
+    host.session_history(session("ses_1"), history(1, (0..4).map(message).collect())).unwrap();
+    host.show_column(window, codepuppy_ui::Column::Rail, true);
+    settle(&host, &[window]);
+    let followup = |page: &Node| format!("{:?}", page.find("settings/followup").unwrap());
+    host.set_surface(window, Surface::Settings);
+    let queued = followup(&draw(&host, window));
+
+    for surface in Surface::ALL {
+        host.set_surface(window, surface);
+        let (reads, store) = (Arc::new(AtomicUsize::new(0)), host.settings_service());
+        let counted = Arc::clone(&reads);
+        host.core.borrow().settings.after_each_read(move || {
+            // Somebody saves right behind it.
+            let read = counted.fetch_add(1, Ordering::SeqCst);
+            let next = if read.is_multiple_of(2) { PromptDelivery::Steer } else { PromptDelivery::Queue };
+            settings_binding::apply(&store, None, &SettingsAction::SetFollowup(next));
+        });
+        let page = draw(&host, window);
+        host.core.borrow().settings.after_each_read(|| {});
+        let remembered = host.presented(window).unwrap();
+        if surface == Surface::Settings {
+            assert_eq!(followup(&page) == queued, remembered.followup == PromptDelivery::Queue, "drawn as remembered");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "{surface:?}: read by the frame and by nothing it draws");
+        settings_binding::apply(&host.settings_service(), None, &SettingsAction::SetFollowup(PromptDelivery::Queue));
+    }
 }
 
 // ── the rows in view ────────────────────────────────────────────────────────────────────────────

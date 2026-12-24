@@ -1514,7 +1514,7 @@ mod tests {
         host.scroll_conversation(window, TimelineScroll::Older).unwrap();
         let anchor = |host: &DesktopHost| {
             let core = host.core.borrow();
-            core.conversation_props(window, core.windows.get(&window).unwrap()).anchor
+            core.conversation_props(window, core.windows.get(&window).unwrap(), &core.settings.shared_snapshot()).anchor
         };
         let scrolled = anchor(&host);
         assert_ne!(scrolled, feature_conversation::TimelineAnchor::FollowTail);
@@ -1537,7 +1537,8 @@ mod tests {
         assert_eq!(host.chat(window).unwrap().session, Some(first.clone()));
         assert_eq!((anchor(&host), host.draft(window).as_str()), (scrolled, "还有"));
         let core = host.core.borrow();
-        let page = core.conversation_props(window, core.windows.get(&window).unwrap());
+        let page =
+            core.conversation_props(window, core.windows.get(&window).unwrap(), &core.settings.shared_snapshot());
         assert_eq!(page.attachments.iter().map(|chip| chip.name.as_str()).collect::<Vec<_>>(), ["报价.csv"]);
         assert_eq!((page.total_rows, page.timeline.len()), (41, feature_conversation::VIEWPORT_ROWS));
         drop(core);
@@ -1984,7 +1985,7 @@ mod tests {
         let open = |window: WindowId| -> Vec<Option<bool>> {
             let core = host.core.borrow();
             let state = core.windows.get(&window).unwrap();
-            let cards = core.conversation_props(window, state).timeline;
+            let cards = core.conversation_props(window, state, &core.settings.shared_snapshot()).timeline;
             let card = |item| match item {
                 feature_conversation::TimelineItemView::ToolCard(card) => Some(card.expanded),
                 _ => None,

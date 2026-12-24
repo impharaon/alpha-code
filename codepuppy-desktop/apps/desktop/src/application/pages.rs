@@ -30,7 +30,6 @@ impl Place {
 pub(super) struct Drawing<'a> {
     pub(super) window: WindowId,
     pub(super) state: &'a WindowState,
-    pub(super) settings: &'a SettingsSnapshot,
     /// The models as this window resolves them ([`HostCore::window_models`]).
     pub(super) models: &'a ModelsSnapshot,
     /// What the rail is drawn from, while it is open.
@@ -40,11 +39,11 @@ pub(super) struct Drawing<'a> {
 }
 
 impl HostCore {
-    /// What `place` shows; `None` leaves it out of the window.
-    pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>) -> Option<Node> {
+    /// What `place` shows under `settings`; `None` leaves it out of the window.
+    pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
         match place {
-            Place::Page => self.draw_page(drawing.state.summary.surface, drawing),
-            Place::Rail => self.draw_page(Surface::Workspace, drawing),
+            Place::Page => self.draw_page(drawing.state.summary.surface, drawing, settings),
+            Place::Rail => self.draw_page(Surface::Workspace, drawing, settings),
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
             Place::Notices => {
                 let state = drawing.state;
@@ -56,10 +55,10 @@ impl HostCore {
     }
 
     /// The page `surface`.
-    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>) -> Option<Node> {
-        let Drawing { window, state, settings, models, .. } = *drawing;
+    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
+        let Drawing { window, state, models, .. } = *drawing;
         Some(match surface {
-            Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state)),
+            Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state, settings)),
             Surface::Models => feature_models::view(&self.models_props(window, state, settings, models)),
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
             Surface::Customization => feature_customization::view(&self.customization_props(window, state)),

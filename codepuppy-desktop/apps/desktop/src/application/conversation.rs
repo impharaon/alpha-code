@@ -739,13 +739,18 @@ impl HostCore {
         self.start_engine_for(window, owner, "conversation.open", Wanted::History(session.clone()))
     }
 
-    pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
+    pub(super) fn conversation_props(
+        &self,
+        window: WindowId,
+        state: &WindowState,
+        settings: &SettingsSnapshot,
+    ) -> feature_conversation::ViewProps {
         let (key, part) = (self.draft_key(window), state.parts.conversation());
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
         let approval = self.approvals.view().shown_in(state);
         let snapshot = self.conversation.snapshot();
-        // The committed preference, which every frame reads again: an edit applies once it landed.
-        let general = ui_value(&self.settings.shared_snapshot()).general;
+        // The committed preference: an edit applies once it landed.
+        let general = ui_value(settings).general;
         let show_reasoning = general.show_reasoning_summaries;
         let preedit = part.preedit(key.as_ref()).map(str::to_owned);
         let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit, show_reasoning);
@@ -915,7 +920,7 @@ impl DesktopHost {
         let (scroll, action) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let mut props = core.conversation_props(window, state);
+            let mut props = core.conversation_props(window, state, &core.settings.shared_snapshot());
             if let Some(drawn) = &state.presented {
                 // The press was made on the list as it was drawn.
                 props.chats.clone_from(&drawn.chats);
@@ -939,7 +944,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
         let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let page = core.conversation_props(window, state);
+        let page = core.conversation_props(window, state, &core.settings.shared_snapshot());
         let anchor = conversation_binding::anchor_after(&page, core.conversation.snapshot(), &session, scroll);
         let viewport = ViewportKey { window, session };
         core.conversation.session.apply(codepuppy_session::Command::SetScrollAnchor { viewport, anchor })?;

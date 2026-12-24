@@ -174,6 +174,11 @@ impl RegistrationSource for Watched<dyn RegistrationSource> {
         self.diagnostics.frame().note_blocking();
         self.seam.snapshot()
     }
+
+    fn keep(&self) -> Result<(), CatalogError> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.keep()
+    }
 }
 
 // ── the ports and what provides them ─────────────────────────────────────────────────────────
@@ -527,8 +532,10 @@ pub fn production_ports(
         Arc::new(engine.with_models_at_rest(Arc::clone(&link), composition.layout.clone()))
     });
     let registration = engine.clone().map(|engine| {
+        let (account, layout) = (Arc::clone(&link), composition.layout.clone());
+        let now = Arc::new(move || account.registers_for(&layout));
         let file: Arc<dyn RegistrationSource> =
-            Arc::new(FileRegistrationSource::new(&composition.layout, FIRST_GENERATION));
+            Arc::new(FileRegistrationSource::new(&composition.layout, FIRST_GENERATION).fitting(now));
         let at_rest = Watched { seam: file, diagnostics: Arc::clone(&diagnostics) };
         Wired::<dyn RegistrationSource>::of(Arc::new(LazyRegistration::new(engine, Box::new(at_rest))))
     });

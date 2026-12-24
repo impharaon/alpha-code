@@ -72,7 +72,7 @@ pub(super) enum PaletteEffect {
 impl HostCore {
     pub(super) fn palette_effect(&mut self, effect: PaletteEffect) -> Result<(), HostError> {
         let PaletteEffect::FilesLooked(window) = effect;
-        self.look_for_files(window);
+        self.look_for_palette_files(window);
         self.fill_palette(window);
         Ok(())
     }
@@ -101,7 +101,7 @@ impl HostCore {
             open.files.has_failed = false;
         }
         open.query = query;
-        self.look_for_files(window);
+        self.look_for_palette_files(window);
         self.fill_palette(window);
     }
 
@@ -153,7 +153,7 @@ impl HostCore {
     }
 
     /// Has the engine look for the files `window` searches for now, unless it looks already.
-    fn look_for_files(&mut self, window: WindowId) {
+    fn look_for_palette_files(&mut self, window: WindowId) {
         let folder = self.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| chat.directory.clone());
         let engine = self.server.engine().cloned();
         let mut own = self.own::<PaletteScope>();
@@ -243,7 +243,7 @@ impl DesktopHost {
                 }
                 PalettePress::Retry => {
                     open.files.of = None;
-                    core.look_for_files(window);
+                    core.look_for_palette_files(window);
                     None
                 }
                 PalettePress::Close => {

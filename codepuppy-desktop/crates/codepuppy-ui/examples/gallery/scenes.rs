@@ -10,16 +10,19 @@ use codepuppy_ui::components::{
 };
 use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
 
+#[path = "chat.rs"]
+mod chat;
 #[path = "patterns.rs"]
 mod patterns;
 #[path = "rail.rs"]
 mod rail;
 
 /// The names of the pages.
-pub const SCENES: [&str; 32] = [
+pub const SCENES: [&str; 42] = [
     "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet", "notices",
     "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges", "written", "data",
-    "pictures", "nodes", "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty",
+    "pictures", "nodes", "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty", "composer", "add",
+    "tiers", "models", "offers", "first", "chat", "running", "waiting", "begins",
 ];
 
 /// A picture of stripes in a frame.
@@ -59,6 +62,13 @@ impl Gallery {
     pub fn page(&self) -> Node {
         // What stands in the right rail goes to its edges.
         let rows = match self.scene {
+            "composer" => return chat::states(self.chosen),
+            "add" | "tiers" | "models" => return chat::panel(self.scene, self.chosen),
+            "offers" => return chat::offers(self.chosen),
+            "first" => return chat::first(self.chosen),
+            "chat" => return chat::over(self.chosen),
+            "running" | "waiting" => return chat::goes_on(self.scene == "waiting", self.chosen),
+            "begins" => return chat::begins(self.chosen),
             "changes" => return rail::changes(false),
             "split" => return rail::changes(true),
             "tree" => return rail::tree(self.chosen),

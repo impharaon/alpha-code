@@ -216,6 +216,7 @@ pub struct AlertDialog {
     pub cancel: Option<UiIntent>,
     pub is_danger: bool,
     pub is_busy: bool,
+    pub is_asked: bool,
     pub error: Option<ChoiceLabel>,
 }
 
@@ -235,6 +236,7 @@ impl AlertDialog {
             cancel: None,
             is_danger: false,
             is_busy: false,
+            is_asked: false,
             error: None,
         }
     }
@@ -255,6 +257,9 @@ impl AlertDialog {
         fn danger() => is_danger = true;
         /// It is being done: the button turns.
         fn busy(is_busy: bool) => is_busy = is_busy;
+        /// It is in the page all the time. It opens when a [`super::ChoiceRow`] that asks for it is pressed,
+        /// and closes with the answer.
+        fn asked() => is_asked = true;
         /// Why it could not be done. The dialog stays open.
         fn error(words: impl Into<OptionalLabel>) => error = words.into().0;
     }
@@ -285,6 +290,16 @@ impl Part for AlertDialog {
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
+        match (self.is_asked, draw.memory.is_open(&self.key)) {
+            (false, _) => self.drawn(draw),
+            (true, false) => over_window(&self.key, []),
+            (true, true) => draw.forgets(&self.key, self.drawn(&draw.closing(&self.key))),
+        }
+    }
+}
+
+impl AlertDialog {
+    fn drawn(&self, draw: &Draw<'_>) -> El {
         let described = draw.say(&self.description);
         let over = Over {
             key: &self.key,

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use rune::StateAccess;
 
+use super::ChatScroll;
 use super::changes::Changes;
 use super::code::Document;
 use crate::DiffRow;
@@ -42,6 +43,8 @@ struct Held {
     documents: BTreeMap<String, Rc<Document>>,
     /// The changed files that are shown, made ready row by row.
     changes: BTreeMap<String, Rc<Changes>>,
+    /// How the chats are scrolled, by the page they stand on.
+    chats: BTreeMap<String, Rc<RefCell<ChatScroll>>>,
     /// The way a press leaves the page, for what stays while the page is made again. What stays holds it: the
     /// way out of a popup holds this memory.
     senders: BTreeMap<String, Weak<RefCell<Send>>>,
@@ -168,6 +171,11 @@ impl Memory {
 
     pub fn forget_changes(&self, key: &str) {
         self.0.borrow_mut().changes.remove(key);
+    }
+
+    /// How the chat on the page `key` is scrolled.
+    pub(in crate::components) fn chat(&self, key: &str) -> Rc<RefCell<ChatScroll>> {
+        Rc::clone(self.0.borrow_mut().chats.entry(key.to_owned()).or_default())
     }
 
     /// Sends as `newest` does, also from what was made when the page sent another way.

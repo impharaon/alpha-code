@@ -94,7 +94,9 @@ fn every_control_is_named_and_reached_by_its_key() {
         for info in rt.elements().into_iter().filter(|info| is_control(info.role)) {
             let name = info.label.clone().unwrap_or_default();
             assert!(info.key.is_some() && !name.is_empty(), "{scene}: {info:?}");
-            assert!(info.focusable || info.disabled || info.role == "button", "{scene}: {info:?}");
+            // The keys move among the offers of the composer while the keyboard stays in its text.
+            let is_reached = info.focusable || info.disabled || info.role == "button";
+            assert!(is_reached || (scene == "offers" && info.role == "option"), "{scene}: {info:?}");
         }
     }
 }

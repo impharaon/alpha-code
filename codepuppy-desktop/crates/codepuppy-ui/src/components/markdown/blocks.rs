@@ -16,10 +16,11 @@ use super::pictures::{Drawn, Pictures};
 use super::{WIDEST, link_key};
 use crate::components::code::code_block;
 use crate::components::draw::{Draw, empty_cell, outlined, ringed};
+use crate::components::layout::{TextSize, Weight};
 use crate::components::{InlineNotice, Part};
 use crate::i18n::Message;
 use crate::render::UiIntent;
-use crate::theme::Tone;
+use crate::theme::{Swatch, Tone};
 use crate::tokens::{focus, leading, radius, tracking};
 
 /// How far a quote stands in, and a list whose marks have room there.
@@ -53,9 +54,16 @@ const CODE_SIDE: f32 = 5.0;
 pub(super) struct Page<'a> {
     pub draw: &'a Draw<'a>,
     /// The key of the text.
-    pub key: &'static str,
+    pub key: &'a str,
+    /// The name the text sends under, and what is added to the numbers it sends.
+    pub list: &'static str,
+    pub first: usize,
     /// The pictures, if the page loads any.
     pub pictures: Option<Pictures<'a>>,
+    /// The size of its text, the height of a line and the colour.
+    em: f32,
+    line: f32,
+    ink: Swatch,
     /// Sends the number of a pressed link.
     press: LinkHandler,
     /// What copying puts before the next words: the mark of the item they begin.
@@ -72,17 +80,28 @@ fn size_of(level: u8) -> (f32, f32) {
 }
 
 impl<'a> Page<'a> {
-    pub fn new(draw: &'a Draw<'a>, key: &'static str, press: LinkHandler, pictures: Option<Pictures<'a>>) -> Page<'a> {
-        Page { draw, key, pictures, press, mark: RefCell::default() }
+    pub fn new(
+        draw: &'a Draw<'a>,
+        (key, list, first): (&'a str, &'static str, usize),
+        press: LinkHandler,
+        pictures: Option<Pictures<'a>>,
+        is_quiet: bool,
+    ) -> Page<'a> {
+        let (size, line, ink) = match is_quiet {
+            true => (TextSize::Small, leading::NORMAL, draw.palette().text_secondary),
+            false => (TextSize::Body, LINE, draw.palette().text_primary),
+        };
+        let em = draw.style(size, Weight::Regular).size;
+        Page { draw, key, list, first, pictures, em, line: em * line, ink, press, mark: RefCell::default() }
     }
 
     fn em(&self) -> f32 {
-        self.draw.theme.typography.body
+        self.em
     }
 
     /// The height of a line of an answer.
     pub fn line(&self) -> f32 {
-        self.em() * LINE
+        self.line
     }
 
     /// The room `block` asks for above and under it. The first and the last block in a list or a quote ask
@@ -197,7 +216,7 @@ impl<'a> Page<'a> {
         let of =
             |wanted: Look| words.looks.iter().filter(move |(_, look)| *look == wanted).map(|(place, _)| place.clone());
 
-        let drawn = rich(&*words.text, spans).font(style).color(palette.text_primary.color());
+        let drawn = rich(&*words.text, spans).font(style).color(self.ink.color());
         let drawn = drawn.wrap_anywhere().selectable(true).copy_prefix(self.mark.take()).span_styles(families);
         let drawn = drawn.span_boxes(of(Look::Code).map(|place| (place, ground)));
         let mut drawn = drawn.strikes(of(Look::Struck).map(|place| (place.start, place.end, None)));
@@ -227,7 +246,7 @@ impl<'a> Page<'a> {
             let link = words.links.iter().find(|link| Some(link.number) == image.link);
             let el = match link {
                 Some(Link { number, .. }) => {
-                    el.on_press(self.draw.press(UiIntent::Choose { listbox: self.key, index: *number }))
+                    el.on_press(self.draw.press(UiIntent::Choose { listbox: self.list, index: self.first + *number }))
                 }
                 None => el,
             };
@@ -282,7 +301,7 @@ impl<'a> Page<'a> {
 
     /// The number of an item, at the right of the `room` before its words.
     fn number(&self, number: u64, room: f32) -> El {
-        let ink = self.draw.palette().text_primary.color();
+        let ink = self.ink.color();
         let words = text(numbered(number)).font(self.number_style()).color(ink).nowrap().role("list-marker");
         row().w(room).shrink_by(0.0).justify_end().child(words)
     }
@@ -291,7 +310,7 @@ impl<'a> Page<'a> {
     /// further in.
     fn bullet(&self, depth: usize, room: f32) -> El {
         let em = self.em();
-        let ink = self.draw.palette().text_primary.color();
+        let ink = self.ink.color();
         let [before, size] = BULLET.map(|share| em * share);
         let mark = el().absolute(room - before, em * 10.4 / 14.0).size(size, size);
         let mark = match depth {

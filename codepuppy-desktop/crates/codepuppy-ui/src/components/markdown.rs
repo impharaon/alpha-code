@@ -9,7 +9,7 @@ use rune::{Beat, Easing, El, LinkHandler, LoopSpec, Sequence, col, el, memo, row
 
 use super::draw::{Draw, Picture, copied_words};
 use super::layout::{TextSize, Weight};
-use super::{Fact, Part};
+use super::{Fact, NodeKey, Part};
 use crate::Role;
 use crate::i18n::Message;
 use crate::render::UiIntent;
@@ -49,25 +49,47 @@ const BLINK: &[Beat] = &[
 /// [`DataTable`](super::DataTable) once all of it is there.
 ///
 /// A press on a link arrives as [`UiIntent::Choose`] with the key of the text and the number of the link;
-/// [`markdown_link`] tells its address. [`markdown_pictures`] tells which pictures the page loads.
+/// [`markdown_link`] tells its address. [`markdown_pictures`] tells which pictures the page loads. Many texts on
+/// one page send under one name and are told apart by their numbers: [`Markdown::among`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Markdown {
-    pub key: &'static str,
+    pub key: NodeKey,
+    pub list: &'static str,
+    pub first: usize,
     pub text: String,
     pub is_streaming: bool,
+    pub is_quiet: bool,
     pub export: Option<&'static str>,
     pub pictures: Option<(&'static str, Known)>,
 }
 
 impl Markdown {
     pub fn new(key: &'static str, text: impl Into<String>) -> Markdown {
-        Markdown { key, text: text.into(), is_streaming: false, export: None, pictures: None }
+        Markdown {
+            key: key.into(),
+            list: key,
+            first: 0,
+            text: text.into(),
+            is_streaming: false,
+            is_quiet: false,
+            export: None,
+            pictures: None,
+        }
+    }
+
+    /// One of many that send as this one does: `key` is its own, and `first` is added to the numbers it sends,
+    /// which are below 2^32.
+    #[must_use]
+    pub fn among(self, key: impl Into<NodeKey>, first: usize) -> Markdown {
+        Markdown { key: key.into(), first, ..self }
     }
 
     with! {
         /// Whether it is still being written: a cursor stands under it.
         fn streaming(is_streaming: bool) => is_streaming = is_streaming;
+        /// It stands back behind an answer: what was said between two steps, what a shortened history keeps.
+        fn quiet() => is_quiet = true;
         /// The tables written as data have a button that saves them. A press on it arrives as
         /// [`UiIntent::Choose`] with `list` and a number; [`markdown_table`] tells what the file holds.
         fn export(list: &'static str) => export = Some(list);
@@ -148,7 +170,7 @@ fn look(draw: &Draw<'_>) -> impl Hash + use<> {
 
 impl Part for Markdown {
     fn key(&self) -> &str {
-        self.key
+        &self.key
     }
 
     fn role(&self) -> Role {
@@ -156,37 +178,44 @@ impl Part for Markdown {
     }
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
-        tell(Fact::Sends(Some(UiIntent::Choose { listbox: self.key, index: 0 })));
+        tell(Fact::Sends(Some(UiIntent::Choose { listbox: self.list, index: 0 })));
         for list in [self.export, self.pictures.as_ref().map(|(list, _)| *list)] {
             tell(Fact::Sends(list.map(|listbox| UiIntent::Choose { listbox, index: 0 })));
         }
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
-        let (key, export) = (self.key, self.export);
+        let (key, export) = (&*self.key, self.export);
         let later = draw.lasting(key);
-        let version = (&self.text, self.is_streaming, export, self.seen(), look(draw), draw.memory.digest_in(key));
-        memo(key, version, || later.draw(|draw| self.page(draw)))
+        let version = (
+            (&self.text, self.list, self.first),
+            (self.is_streaming, self.is_quiet),
+            export,
+            self.seen(),
+            look(draw),
+            draw.memory.digest_in(key),
+        );
+        memo(key.to_owned(), version, || later.draw(|draw| self.page(draw)))
     }
 }
 
 impl Markdown {
     /// All of the text, on a page that lasts.
     fn page(&self, draw: &Draw<'_>) -> El {
-        let (key, export) = (self.key, self.export);
+        let (key, export, list, first) = (&*self.key, self.export, self.list, self.first);
         let text = shown(&self.text);
         let is_cut = text.len() < self.text.len();
         let is_growing = self.is_streaming && !is_cut;
         let send = Rc::clone(&draw.send);
         let press = LinkHandler::from_erased(move |state, link, _| {
-            if let Some(index) = number_of(link) {
-                send(state, UiIntent::Choose { listbox: key, index });
+            if let Some(number) = number_of(link) {
+                send(state, UiIntent::Choose { listbox: list, index: first + number });
             }
         });
         let blocks = blocks(text);
         let pictures = self.pictures.as_ref();
         let pictures = pictures.map(|(list, known)| Pictures { list, known, addresses: addresses(&blocks) });
-        let page = Page::new(draw, key, press, pictures);
+        let page = Page::new(draw, (key, list, first), press, pictures, self.is_quiet);
         let seen = self.seen();
         let mut last: Option<f32> = None;
         let drawn = blocks.iter().enumerate().map(|(index, block)| {
@@ -194,10 +223,19 @@ impl Markdown {
             let gap = last.replace(under).map_or(above, |last| last.max(above));
             let key = format!("{key}:block{index}");
             let data = block.data().filter(|_| !(is_growing && block.is_open()));
-            let version =
-                (block, data.is_some(), export, &seen, gap.to_bits(), look(draw), draw.memory.digest_in(&key));
+            let version = (
+                block,
+                data.is_some(),
+                self.is_quiet,
+                export,
+                &seen,
+                gap.to_bits(),
+                look(draw),
+                draw.memory.digest_in(&key),
+            );
             memo(key.clone(), version, || {
-                let send = |sorted| Some(UiIntent::Choose { listbox: export?, index: table_number(index, sorted) });
+                let send =
+                    |sorted| Some(UiIntent::Choose { listbox: export?, index: first + table_number(index, sorted) });
                 let drawn = match data {
                     Some(source) => page.data(&key, source, send),
                     None => page.block(&key, block, 0),

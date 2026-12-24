@@ -1,0 +1,499 @@
+//! What stands in a chat besides the answers themselves: the questions, the line under an answer, how a turn
+//! ended when it did not end well, what a shortened history keeps, and the files that were made.
+
+use rune::{El, Icon, col, el, row};
+
+use super::super::code::copy_button;
+use super::super::draw::{Draw, dot, outlined};
+use super::super::layout::{TextSize, Weight};
+use super::super::markdown::Markdown;
+use super::super::{
+    Button, ChoiceLabel, Fact, IconButton, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent, Width,
+};
+use super::composer::TierLook;
+use super::steps::{arrow, fold, step_ring};
+use crate::i18n::Message;
+use crate::icons::{IconName, stroked};
+use crate::tokens::{focus, leading, radius};
+
+/// How much of the chat a question takes at most.
+const WIDEST: f32 = 0.82;
+
+/// The widest line under an answer, and the widest card in its place.
+const ANSWER: f32 = 760.0;
+
+/// What the user said, at the right, with the files that went with it. Under the pointer or the keyboard the
+/// line under it shows: how it was sent, a button that copies it and one that edits it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QuestionBubble {
+    pub key: NodeKey,
+    pub text: String,
+    pub meta: Option<ChoiceLabel>,
+    pub tier: Option<TierLook>,
+    /// The key of the button that edits it, its name and what it sends.
+    pub edit: Option<(NodeKey, ChoiceLabel, UiIntent)>,
+    pub places: Places<1>,
+}
+
+impl QuestionBubble {
+    pub fn new(key: impl Into<NodeKey>, text: impl Into<String>) -> QuestionBubble {
+        let key = key.into();
+        let places = Places::new(&key);
+        QuestionBubble { key, text: text.into(), meta: None, tier: None, edit: None, places }
+    }
+
+    with! {
+        /// How it was sent: the mode, the model, when.
+        fn meta(words: impl Into<OptionalLabel>) => meta = words.into().0;
+        /// The permission level it was sent with, as a dot in its colour.
+        fn tier(tier: Option<TierLook>) => tier = tier;
+    }
+
+    /// The button that changes it and sends it again.
+    #[must_use]
+    pub fn edit(
+        mut self,
+        key: impl Into<NodeKey>,
+        words: impl Into<ChoiceLabel>,
+        press: impl Into<UiIntent>,
+    ) -> QuestionBubble {
+        self.edit = Some((key.into(), words.into(), press.into()));
+        self
+    }
+
+    places! {
+        /// The files that went with it: [`super::AttachmentChip`]s in the look of a message.
+        fn files => 0;
+    }
+}
+
+impl Part for QuestionBubble {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::Group
+    }
+
+    fn nodes(&self) -> &[Node] {
+        &self.places.0
+    }
+
+    fn nodes_mut(&mut self) -> &mut [Node] {
+        &mut self.places.0
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(self.meta.as_ref()));
+        if let Some((_, words, press)) = &self.edit {
+            tell(Fact::Words(Some(words)));
+            tell(Fact::Sends(Some(*press)));
+        }
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let files = self.places.at(0);
+        let files = (!files.is_empty()).then(|| {
+            let files = draw.nodes(files);
+            row().flex_wrap().justify_end().gap(6.0).max_w_frac(WIDEST).children(files)
+        });
+        let bubble = (!self.text.is_empty()).then(|| {
+            let style = draw.style(TextSize::Body, Weight::Regular);
+            let words = rune::text(self.text.clone()).font(style.lh(style.size * leading::NORMAL)).wrap_anywhere();
+            let words =
+                words.color(palette.user_bubble_text.color()).selectable(true).key(format!("{}:body", self.key));
+            let bubble = col().max_w_frac(WIDEST).px(14.0).py(9.0).radius(radius::XL);
+            bubble.fill(palette.user_bubble.color()).child(words)
+        });
+        let dot = self.tier.map(|tier| {
+            el().size(6.0, 6.0).shrink_by(0.0).radius(radius::FULL).fill(tier.ink(palette).color()).a11y_hidden()
+        });
+        let meta = self.meta.as_ref().map(|words| {
+            let line = draw.line(draw.say(words), TextSize::Micro, Weight::Regular, palette.text_disabled);
+            row().shrink().min_w(0.0).items_center().gap(5.0).children(dot).child(line)
+        });
+        let copy = (!self.text.is_empty())
+            .then(|| copy_button(draw, format!("{}:copy", self.key), Message::ConversationCopyMessage, &self.text));
+        let edit = self.edit.as_ref().map(|(key, words, press)| {
+            let edit = IconButton::new(key.clone(), IconName::Pencil, words.clone()).sm();
+            edit.drawn(draw, Some(draw.press(*press)))
+        });
+        let line = row().max_w_full().min_h(24.0).items_center().justify_end().gap(7.0).pr(2.0);
+        let line = line.children(meta).child(row().shrink_by(0.0).gap(1.0).children(copy).children(edit));
+        let line = line.group_opacity(0.0, 1.0);
+        col()
+            .key(&*self.key)
+            .role("article")
+            .w_full()
+            .items_end()
+            .gap(6.0)
+            .hover_group()
+            .children(files)
+            .children(bubble)
+            .child(line)
+    }
+}
+
+/// The line under an answer that is complete: who wrote it, and a button that copies all of it, which shows
+/// under the pointer and while the keyboard is on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AnswerFoot {
+    pub key: NodeKey,
+    pub text: String,
+    pub provider: Option<String>,
+    pub agent: Option<ChoiceLabel>,
+    pub facts: Vec<ChoiceLabel>,
+}
+
+impl AnswerFoot {
+    /// `text` is all of the answer, for the button that copies it.
+    pub fn new(key: impl Into<NodeKey>, text: impl Into<String>) -> AnswerFoot {
+        AnswerFoot { key: key.into(), text: text.into(), provider: None, agent: None, facts: Vec::new() }
+    }
+
+    with! {
+        /// The provider, shown by its first letter.
+        fn provider(name: impl Into<String>) => provider = Some(name.into()).filter(|name| !name.is_empty());
+        /// The mode or the agent it was written in.
+        fn agent(words: impl Into<OptionalLabel>) => agent = words.into().0;
+        /// What else there is to say, each with a dot before it: the model, how much it was.
+        fn facts(facts: Vec<ChoiceLabel>) => facts = facts;
+    }
+}
+
+impl Part for AnswerFoot {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::Group
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(self.agent.as_ref()));
+        self.facts.iter().for_each(|words| tell(Fact::Words(Some(words))));
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let badge = self.provider.as_ref().map(|name| {
+            let first: String = name.trim().chars().next().into_iter().flat_map(char::to_uppercase).collect();
+            let letter =
+                rune::text(first).font(draw.theme.typography.strong(8.0)).color(palette.text_on_accent.color());
+            let ground = row().size(14.0, 14.0).shrink_by(0.0).center().radius(radius::XS);
+            ground.fill(palette.accent.color()).a11y_hidden().child(letter)
+        });
+        let agent = self
+            .agent
+            .as_ref()
+            .map(|words| draw.words(draw.say(words), TextSize::Caption, Weight::Medium, palette.text_secondary));
+        let who =
+            (badge.is_some() || agent.is_some()).then(|| row().items_center().gap(8.0).children(badge).children(agent));
+        let facts = self
+            .facts
+            .iter()
+            .map(|words| draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted));
+        let mut items = Vec::new();
+        for item in who.into_iter().chain(facts) {
+            if !items.is_empty() {
+                items.push(dot(palette));
+            }
+            items.push(item);
+        }
+        let copy = (!self.text.is_empty()).then(|| {
+            let copy = copy_button(draw, format!("{}:copy", self.key), Message::ConversationCopyAnswer, &self.text);
+            row().grow(1.0).justify_end().child(row().group_opacity(0.0, 1.0).child(copy))
+        });
+        let foot = row().key(&*self.key).role("none").w_full().max_w(ANSWER).min_h(24.0).items_center().gap(8.0);
+        foot.hover_group().children(items).children(copy)
+    }
+}
+
+static STOPPED: Icon = stroked!("turn-stopped", "1.7", r#"<rect x="7" y="7" width="10" height="10" rx="2"/>"#);
+static WRONG: Icon = stroked!("turn-wrong", "1.7", r#"<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/>"#);
+
+/// How a turn ended that has no answer, or not all of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TurnEnd {
+    /// The user stopped it, or it was cut off: a quiet line.
+    Stopped,
+    /// It did not work.
+    Failed,
+    /// The model wrote nothing.
+    Empty,
+}
+
+/// What is said when a turn did not end with an answer, and what helps then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TurnNotice {
+    pub key: NodeKey,
+    pub end: TurnEnd,
+    pub words: ChoiceLabel,
+    pub detail: Option<ChoiceLabel>,
+    pub code: Option<String>,
+    /// The ways on: the key of each, its words and what it sends.
+    pub ways: Vec<(NodeKey, ChoiceLabel, UiIntent)>,
+}
+
+impl TurnNotice {
+    pub fn new(key: impl Into<NodeKey>, end: TurnEnd, words: impl Into<ChoiceLabel>) -> TurnNotice {
+        TurnNotice { key: key.into(), end, words: words.into(), detail: None, code: None, ways: Vec::new() }
+    }
+
+    with! {
+        /// Why, as far as it is known.
+        fn detail(words: impl Into<OptionalLabel>) => detail = words.into().0;
+        /// The name programs have for it.
+        fn code(code: impl Into<String>) => code = Some(code.into());
+    }
+
+    /// Something that helps.
+    #[must_use]
+    pub fn way(
+        mut self,
+        key: impl Into<NodeKey>,
+        words: impl Into<ChoiceLabel>,
+        press: impl Into<UiIntent>,
+    ) -> TurnNotice {
+        self.ways.push((key.into(), words.into(), press.into()));
+        self
+    }
+
+    /// The ways on as words that can be pressed.
+    fn links(&self, draw: &Draw<'_>, size: TextSize) -> Vec<El> {
+        let palette = draw.palette();
+        let ways = self.ways.iter().map(|(key, words, press)| {
+            let words = draw.say(words);
+            let link = row().key(&**key).role(Role::Button.aria()).label(words.clone()).focusable(true);
+            let link = link.radius(radius::XS).focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color());
+            let words = draw.line(words, size, Weight::Medium, palette.accent);
+            link.child(words).press_on_return().on_press(draw.press(*press))
+        });
+        ways.collect()
+    }
+}
+
+impl Part for TurnNotice {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        if self.end == TurnEnd::Failed { Role::Alert } else { Role::Status }
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(Some(&self.words)));
+        tell(Fact::Words(self.detail.as_ref()));
+        for (_, words, press) in &self.ways {
+            tell(Fact::Words(Some(words)));
+            tell(Fact::Sends(Some(*press)));
+        }
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let sign = |drawing, size, ink: crate::theme::Swatch| {
+            rune::icon(drawing, size).color(ink.color()).shrink_by(0.0).a11y_hidden()
+        };
+        let notice = row().key(&*self.key).role(self.role().aria()).w_full();
+        match self.end {
+            TurnEnd::Stopped => {
+                let words = draw.words(draw.say(&self.words), TextSize::Caption, Weight::Regular, palette.text_muted);
+                let mut line = notice.items_center().gap(8.0);
+                line = line.child(sign(&STOPPED, 12.0, palette.warning.foreground)).child(words);
+                for link in self.links(draw, TextSize::Caption) {
+                    line = line.child(dot(palette)).child(link);
+                }
+                line
+            }
+            TurnEnd::Failed => {
+                let words = draw.words(draw.say(&self.words), TextSize::Small, Weight::Strong, palette.text_primary);
+                let detail = self.detail.as_ref().map(|words| {
+                    let words = draw.say(words);
+                    draw.words(words, TextSize::Small, Weight::Regular, palette.text_secondary).selectable(true).mt(2.0)
+                });
+                let code = self.code.as_ref().map(|code| {
+                    let style = draw.theme.typography.as_code(draw.style(TextSize::Micro, Weight::Regular));
+                    rune::text(code.clone())
+                        .font(style.lh(style.size * leading::NORMAL))
+                        .wrap()
+                        .selectable(true)
+                        .mt(4.0)
+                        .color(palette.text_muted.color())
+                });
+                let ways = (!self.ways.is_empty()).then(|| {
+                    row().flex_wrap().items_center().gap(12.0).mt(6.0).children(self.links(draw, TextSize::Small))
+                });
+                let inside = col().shrink().min_w(0.0).child(words).children(detail).children(code).children(ways);
+                let card = notice.max_w(ANSWER).items_start().gap(10.0).px(14.0).py(11.0).radius(radius::LG);
+                let card = card.fill(palette.danger.surface.color()).border(1.0, palette.danger.foreground.color());
+                card.child(sign(&WRONG, 13.0, palette.danger.foreground).mt(3.0)).child(inside)
+            }
+            TurnEnd::Empty => {
+                let fact =
+                    draw.words(draw.say(&self.words), TextSize::Label, Weight::Medium, palette.danger.on_surface);
+                let why = self.detail.as_ref().map(|words| {
+                    draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_secondary)
+                });
+                let ways = self.ways.iter().map(|(key, words, press)| {
+                    Button::new(key.clone(), words.clone()).xs().drawn(draw, Some(draw.press(*press))).shrink_by(0.0)
+                });
+                let words = col().grow(1.0).shrink().min_w(200.0).gap(2.0).child(fact).children(why);
+                let card = notice.max_w(ANSWER).flex_wrap().items_center().gaps(6.0, 12.0).px(12.0).py(8.0);
+                let card = card.radius(radius::MD).fill(palette.danger.surface.color());
+                outlined(card, palette.border_faint)
+                    .child(sign(&WRONG, 14.0, palette.danger.on_surface))
+                    .child(words)
+                    .children(ways)
+            }
+        }
+    }
+}
+
+static COMPACTED: Icon = stroked!(
+    "history-compacted",
+    "1.7",
+    r#"<path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M8 12h8"/>"#
+);
+
+/// Where the history before was shortened. A press shows what was kept of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompactionNote {
+    pub key: NodeKey,
+    pub label: ChoiceLabel,
+    pub more: ChoiceLabel,
+    /// What was kept, a [`Markdown`].
+    pub kept: Vec<Node>,
+}
+
+impl CompactionNote {
+    /// `label` says that it was shortened, `more` what a press shows. Without anything `kept` there is nothing
+    /// to press.
+    pub fn new(
+        key: impl Into<NodeKey>,
+        label: impl Into<ChoiceLabel>,
+        more: impl Into<ChoiceLabel>,
+        kept: Option<Markdown>,
+    ) -> CompactionNote {
+        let kept = kept.into_iter().map(|kept| kept.quiet().into()).collect();
+        CompactionNote { key: key.into(), label: label.into(), more: more.into(), kept }
+    }
+}
+
+impl Part for CompactionNote {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::Button
+    }
+
+    fn nodes(&self) -> &[Node] {
+        &self.kept
+    }
+
+    fn nodes_mut(&mut self) -> &mut [Node] {
+        &mut self.kept
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(Some(&self.label)));
+        tell(Fact::Words(Some(&self.more)));
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let key = &*self.key;
+        let is_open = !self.kept.is_empty() && draw.memory.is_unfolded(key, false);
+        let quiet = |words: &ChoiceLabel| {
+            draw.line(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted).shrink_by(0.0)
+        };
+        let sign = rune::icon(&COMPACTED, 16.0).color(palette.text_muted.color()).a11y_hidden();
+        let pill = row().key(key).items_center().gap(8.0).px(13.0).py(5.0).radius(radius::FULL);
+        let pill = pill.fill(palette.muted_background.color()).border(1.0, palette.border_faint.color());
+        let pill = pill.child(sign).child(quiet(&self.label));
+        let pill = if self.kept.is_empty() {
+            pill.role("note").label(draw.say(&self.label))
+        } else {
+            let said = format!("{} · {}", draw.say(&self.label), draw.say(&self.more));
+            let dot = draw.line("·", TextSize::Caption, Weight::Regular, palette.text_muted).shrink_by(0.0);
+            let pill = pill.child(dot).child(quiet(&self.more)).child(arrow(is_open, 12.0, palette.text_muted));
+            let pill = pill.role(Role::Button.aria()).label(said).focusable(true).expanded(is_open);
+            step_ring(pill, palette).press_on_return().on_press(fold(draw, key, !is_open))
+        };
+        let kept = is_open.then(|| {
+            let body = col().w_full().max_w(720.0).mt(8.0).px(12.0).py(10.0).radius(radius::MD);
+            let body = body.fill(palette.subtle_background.color()).border(1.0, palette.border_faint.color());
+            col().w_full().items_center().px(12.0).child(body.children(draw.nodes(&self.kept)))
+        });
+        col().w_full().items_center().child(pill).children(kept)
+    }
+}
+
+static PRODUCED: Icon = stroked!(
+    "produced-file",
+    "1.7",
+    r#"<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>"#
+);
+
+/// A file that was made in a turn, under its answer. A press opens it beside the chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProducedFile {
+    pub key: NodeKey,
+    pub name: String,
+    pub press: Option<UiIntent>,
+}
+
+impl ProducedFile {
+    pub fn new(key: impl Into<NodeKey>, name: impl Into<String>) -> ProducedFile {
+        ProducedFile { key: key.into(), name: name.into(), press: None }
+    }
+
+    with! {
+        /// What a press sends. Without one the file only is named.
+        fn press(intent: impl Into<UiIntent>) => press = Some(intent.into());
+    }
+}
+
+impl Part for ProducedFile {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::Button
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Sends(self.press));
+    }
+
+    fn width(&self) -> Width {
+        Width::Own
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let (ink, weight) = match self.press {
+            Some(_) => (palette.accent, Weight::Medium),
+            None => (palette.text_secondary, Weight::Regular),
+        };
+        let file = row().key(&*self.key).max_w_full().items_center().gap(7.0).py(5.0).pr(10.0).pl(8.0);
+        let file = file.radius(radius::MD).label(self.name.clone());
+        let file = file.child(rune::icon(&PRODUCED, 14.0).color(ink.color()).shrink_by(0.0).a11y_hidden());
+        let file = file.child(draw.line(self.name.clone(), TextSize::Small, weight, ink));
+        let Some(press) = self.press else { return file.role("none") };
+        let file = file.role(Role::Button.aria()).focusable(true).hover_fill(palette.accent_subtle.color());
+        step_ring(file, palette).press_on_return().on_press(draw.press(press))
+    }
+}

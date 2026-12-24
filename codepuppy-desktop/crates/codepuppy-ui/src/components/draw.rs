@@ -5,8 +5,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rune::{
-    Curve, El, Icon, LoopSpec, OverlayTarget, Span, TextSelection, TextStyle, Transition, TxHandler, el, rich, row,
-    spacer, text,
+    Curve, El, Icon, LoopSpec, OverlayTarget, Span, StateAccess, TextSelection, TextStyle, Transition, TxHandler, el,
+    rich, row, spacer, text,
 };
 
 use super::layout::{TextSize, Weight};
@@ -207,6 +207,16 @@ impl Draw<'_> {
         TxHandler::from_erased(move |state, _| send(state, intent))
     }
 
+    /// As this one, but a press closes what is open under `key` before it leaves the page.
+    pub fn closing(&self, key: &str) -> Draw<'_> {
+        let (memory, key, send) = (self.memory.clone(), key.to_owned(), Rc::clone(&self.send));
+        let send = Rc::new(move |state: StateAccess<'_>, intent| {
+            memory.close(&key);
+            send(state, intent);
+        });
+        Draw { send, memory: self.memory.clone(), ..*self }
+    }
+
     pub fn nodes(&self, nodes: &[Node]) -> Vec<El> {
         nodes.iter().map(|node| self.host.node(node)).collect()
     }
@@ -254,7 +264,7 @@ impl Draw<'_> {
     /// Words of the page itself: they wrap, and are read.
     pub fn words(&self, words: impl Into<String>, size: TextSize, weight: Weight, ink: Swatch) -> El {
         let style = self.style(size, weight);
-        text(words.into()).font(style.lh(style.size * leading::NORMAL)).color(ink.color()).shrink().wrap()
+        text(words.into()).font(style.lh(style.size * leading::NORMAL)).color(ink.color()).shrink().wrap_anywhere()
     }
 
     /// Words of a control. Its name already says them, so they are not read again; what is wider than the
@@ -377,9 +387,19 @@ pub(crate) fn soft(control: El) -> El {
 
 /// The surface of a popup: rounded, with the deep shadow and a line around it. It is there at once.
 pub(crate) fn popup_surface(surface: El, theme: &DesktopTheme) -> El {
-    let palette = theme.palette;
-    let surface = surface.radius(radius::LG).fill(palette.raised_background.color());
-    outlined(raised(surface, theme.shadows.overlay), palette.border).transition(Transition::none()).instant_changes()
+    popup_ground(surface, theme, theme.shadows.overlay, theme.palette.border)
+}
+
+/// [`popup_surface`] over the shadow made of `layers` and with `line` around it.
+pub(crate) fn popup_ground(surface: El, theme: &DesktopTheme, layers: &[ShadowLayer], line: Swatch) -> El {
+    let surface = surface.radius(radius::LG).fill(theme.palette.raised_background.color());
+    outlined(raised(surface, layers), line).transition(Transition::none()).instant_changes()
+}
+
+/// The small dot between two things that are said on one line.
+pub(crate) fn dot(palette: &Palette) -> El {
+    let dot = el().size(3.0, 3.0).shrink_by(0.0).radius(radius::FULL);
+    dot.fill(palette.text_disabled.color()).a11y_hidden()
 }
 
 /// The room a row leaves between two of its parts, which are `gap` points apart at least.

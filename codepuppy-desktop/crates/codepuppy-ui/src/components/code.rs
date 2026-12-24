@@ -97,7 +97,7 @@ pub(crate) fn tabs(code: &str, style: TextStyle, columns: f32) -> Vec<SpanStyle>
 
 /// The button that puts `words` on the clipboard, and says so for a moment. When the clipboard does not take
 /// them it says nothing.
-fn copy_button(draw: &Draw<'_>, key: String, label: Message, words: &str) -> El {
+pub(super) fn copy_button(draw: &Draw<'_>, key: String, label: Message, words: &str) -> El {
     let digest = digest_of(words);
     let is_copied = draw.memory.is_copied(&key, digest);
     let copy = {

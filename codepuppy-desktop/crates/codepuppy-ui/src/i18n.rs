@@ -987,6 +987,189 @@ messages! {
         zh: "浏览连接器 / 技能 / 插件",
         en: "Browse connectors, skills, and plugins"
     }
+
+    // The composer and what is chosen in it, in the words of the released client.
+    ComposerPlaceholderPlan = "composer.placeholder.plan" {
+        zh: "描述任务，先生成计划再执行…（Shift+Tab 切回）",
+        en: "Describe the task; create a plan before execution… (Shift+Tab to switch back)"
+    }
+    ComposerPlaceholderContinue = "composer.placeholder.continue" { zh: "继续输入…", en: "Keep typing…" }
+    ComposerPlaceholderDecision = "composer.placeholder.decision" {
+        zh: "等待你的决定…",
+        en: "Waiting for your decision…"
+    }
+    ComposerDisclaimer = "composer.disclaimer" {
+        zh: "内容由AI生成,仅供参考",
+        en: "AI-generated content — double-check anything important."
+    }
+    ComposerNoMatchesHint = "composer.offers.none.hint" {
+        zh: "试试更短的关键词，或按 Esc 关闭",
+        en: "Try a shorter query, or press Esc to close"
+    }
+    ComposerKeysMove = "composer.offers.keys.move" { zh: "↑↓ 选择", en: "↑↓ Select" }
+    ComposerKeysPick = "composer.offers.keys.pick" { zh: "↵ 确认", en: "↵ Confirm" }
+    ComposerKeysClose = "composer.offers.keys.close" { zh: "Esc 关闭", en: "Esc Close" }
+    ComposerMentionHint = "composer.offers.mention" { zh: "@ 引用 Agent / 文件", en: "@ Reference agent / file" }
+    ComposerCommandHint = "composer.offers.command" { zh: "/ 执行命令 · 技能", en: "/ Run command · skill" }
+    ComposerCount = "composer.offers.count" { zh: "{} 项", en: "{} items" }
+    ComposerAssemble = "composer.assemble" {
+        zh: "添加附件、计划模式或助手",
+        en: "Add an attachment, plan mode or an assistant"
+    }
+    ComposerPlugins = "composer.plugins" { zh: "插件", en: "Plugins" }
+    ComposerPlanChip = "composer.plan" { zh: "计划", en: "Plan" }
+    ComposerPlanOn = "composer.plan.on" {
+        zh: "计划模式开启 · 点击关闭（Shift+Tab 切换）",
+        en: "Plan mode is on · click to close (Shift+Tab)"
+    }
+    ComposerPlanLocked = "composer.plan.locked" {
+        zh: "「{}」权限档下模式不生效",
+        en: "Mode is inactive under the “{}” permission profile"
+    }
+    ComposerPlanNone = "composer.plan.none" { zh: "计划关", en: "Plan off" }
+    ComposerMore = "composer.more" { zh: "更多", en: "More" }
+    ComposerDefault = "composer.default" { zh: "默认", en: "Default" }
+    ComposerEffort = "composer.effort" { zh: "推理强度", en: "Reasoning effort" }
+    ComposerEffortOf = "composer.effort.of" { zh: "推理强度 · {}", en: "Reasoning effort · {}" }
+    ComposerEffortByModel = "composer.effort.by-model" { zh: "由模型决定", en: "Chosen by the model" }
+    ComposerEffortNone = "composer.effort.none" {
+        zh: "当前模型不支持推理档",
+        en: "The current model has no reasoning variants"
+    }
+    ComposerEffortNoneHint = "composer.effort.none.hint" {
+        zh: "「{}」未提供推理档位；请换用带档位的模型。",
+        en: "“{}” has no reasoning variants. Choose a model that provides them."
+    }
+    ComposerEffortNeedsModel = "composer.effort.needs-model" {
+        zh: "推理强度 · 选择模型后可用",
+        en: "Reasoning effort · choose a model first"
+    }
+    ComposerEffortLoading = "composer.effort.loading" {
+        zh: "推理强度 · 当前会话模型加载中",
+        en: "Reasoning effort · session model loading"
+    }
+    ComposerModelLoading = "composer.model.loading" { zh: "正在读取模型…", en: "Reading model…" }
+    ComposerModelFailed = "composer.model.failed" { zh: "模型读取失败", en: "Model read failed" }
+    ComposerStop = "composer.stop" { zh: "停止生成", en: "Stop generating" }
+    ComposerStopping = "composer.stopping" { zh: "正在停止", en: "Stopping" }
+    ComposerVerifying = "composer.verifying" { zh: "正在核实", en: "Checking" }
+    ComposerContextUsage = "composer.context" { zh: "上下文用量 {}%", en: "Context usage {}%" }
+    ComposerFolderTitle = "composer.folder.title" { zh: "工作区", en: "Workspace" }
+    ComposerFolderChoose = "composer.folder.choose" { zh: "选择工作区", en: "Choose a workspace" }
+    ComposerFolderDefault = "composer.folder.default" { zh: "默认工作区", en: "Default workspace" }
+    ComposerFolderOpen = "composer.folder.open" { zh: "打开项目…", en: "Open project…" }
+    ComposerTierAuto = "composer.tier.auto" { zh: "自动（项目内沙盒）", en: "Auto (project sandbox)" }
+    ComposerTierUnsandboxed = "composer.tier.unsandboxed" { zh: "全部批准", en: "Approve all" }
+    ComposerTierAsk = "composer.tier.unsandboxed.ask" { zh: "开启全部批准？", en: "Turn on approve all?" }
+    ComposerTierAskBody = "composer.tier.unsandboxed.body" {
+        zh: "本次会话的命令和文件修改将直接在你的 Mac 上执行，不再询问，也不受项目沙盒保护。终端、连接器和扩展启动的程序仍受沙盒限制，联网工具规则不变。",
+        en: "Commands and file changes in this session will run directly on your Mac, without asking or project sandbox protection. Programs launched by terminals, connectors and extensions remain sandboxed. Network tool rules stay the same."
+    }
+    ConversationQueuedLabel = "conversation.queued.label" { zh: "排队的输入", en: "Queued messages" }
+    ConversationQueuedMenu = "conversation.queued.menu" { zh: "排队消息操作", en: "Actions for the queued message" }
+    ConversationQueuedSteering = "conversation.queued.steering" { zh: "正在插入", en: "Being inserted" }
+    ConversationQueuedNow = "conversation.queued.now" { zh: "立即发送", en: "Send now" }
+    ConversationQueuedRemove = "conversation.queued.remove" { zh: "移除", en: "Remove" }
+    ModelsListSearch = "models.list.search" { zh: "搜索模型 / 供应商", en: "Search models / providers" }
+    ModelsListNone = "models.list.none" { zh: "无匹配模型", en: "No matching models" }
+    ModelsListLoading = "models.list.loading" { zh: "正在加载模型目录…", en: "Loading model catalog…" }
+    ModelsListAdd = "models.list.add" { zh: "添加供应商 / 接入其它服务", en: "Add a provider / connect another service" }
+    ModelsListKeyMissing = "models.list.key-missing" { zh: "填写 API 密钥后可用", en: "No key configured · click to configure" }
+
+    // What stands in a chat, in the words of the released client.
+    ConversationToEnd = "conversation.to-end" { zh: "回到底部", en: "Back to bottom" }
+    ConversationReading = "conversation.reading" { zh: "正在读取对话…", en: "Loading conversation…" }
+    ConversationEmptyHint = "conversation.empty.hint" {
+        zh: "这个会话还没有内容 —— 在下方输入框说点什么，或用 / 调用命令开始。",
+        en: "Nothing here yet — say something in the composer below, or start with a / command."
+    }
+    ConversationCopyMessage = "conversation.copy.message" { zh: "复制消息", en: "Copy message" }
+    ConversationCopyAnswer = "conversation.copy.answer" { zh: "复制回复", en: "Copy response" }
+    ConversationTurnFailed = "conversation.turn.failed" { zh: "这轮回复没有完成", en: "This reply didn't finish" }
+    ConversationTurnEmpty = "conversation.turn.empty" { zh: "模型没有返回内容", en: "The model returned no reply" }
+    ConversationTurnEmptyWhy = "conversation.turn.empty.why" {
+        zh: "可能未通过内容安全审核，也可能是模型或网络异常",
+        en: "It may not have passed content safety review, or the model or network may have failed"
+    }
+    ConversationTurnAgain = "conversation.turn.again" { zh: "修改后再试", en: "Edit and retry" }
+    ConversationCompacted = "conversation.compacted" { zh: "上下文已压缩", en: "Context compacted" }
+    ConversationCompactedKept = "conversation.compacted.kept" { zh: "保留要点", en: "Highlights retained" }
+    ConversationSteps = "conversation.steps" { zh: "思考与操作", en: "Thinking and actions" }
+    ConversationStepsDone = "conversation.steps.done" { zh: "已处理 {} 步", en: "Handled {} steps" }
+    ConversationStepsFailed = "conversation.steps.failed" { zh: "{} 步没成功", en: "{} steps didn't succeed" }
+    ConversationStepsEarlier = "conversation.steps.earlier" { zh: "前面还有 {} 步", en: "{} earlier steps" }
+    ConversationStepsAt = "conversation.steps.at" { zh: "第 {} 步", en: "Step {}" }
+    ConversationTurnRunning = "conversation.turn.running" { zh: "正在生成", en: "Generating" }
+    ConversationWaitsDecision = "conversation.waits.decision" { zh: "等待你的决定", en: "Waiting for your decision" }
+    ConversationWaitsDecisionHint = "conversation.waits.decision.hint" {
+        zh: "生成已暂停，到审批窗口里选择",
+        en: "Generation is paused — choose in the approval window"
+    }
+    ConversationWaitsAnswer = "conversation.waits.answer" { zh: "等你回答", en: "Waiting for your answer" }
+    ConversationWaitsAnswerHint = "conversation.waits.answer.hint" {
+        zh: "生成已暂停，到输入框上方的提问卡回答",
+        en: "Generation is paused — answer in the question card above the composer"
+    }
+    StepNowThinking = "step.now.thinking" { zh: "正在思考", en: "Thinking" }
+    StepNowSearching = "step.now.searching" { zh: "正在搜索", en: "Searching" }
+    StepNowCommand = "step.now.command" { zh: "正在运行命令", en: "Running a command" }
+    StepNowPage = "step.now.page" { zh: "正在打开网页", en: "Opening a web page" }
+    StepNow = "step.now" { zh: "正在{}", en: "{} in progress" }
+    StepNowCalling = "step.now.calling" { zh: "正在调用 {}", en: "Calling {}" }
+    StepThought = "step.thought" { zh: "思考", en: "Reasoning" }
+    StepThinking = "step.thinking" { zh: "正在思考…", en: "Thinking…" }
+    StepRunning = "step.running" { zh: "运行中", en: "Running" }
+    StepWaits = "step.waits" { zh: "等你批准", en: "Awaiting your approval" }
+    StepFailed = "step.failed" { zh: "没成功", en: "Didn't succeed" }
+    StepAllFailed = "step.failed.all" { zh: "都没成功", en: "None succeeded" }
+    StepSomeFailed = "step.failed.some" { zh: "{} 次没成功", en: "{} didn't succeed" }
+    StepTimes = "step.times" { zh: "{} 次", en: "×{}" }
+    StepRead = "step.read" { zh: "读取", en: "Read" }
+    StepReadFiles = "step.read.files" { zh: "读取 {} 个文件", en: "Read {} files" }
+    StepList = "step.list" { zh: "列出目录", en: "List directory" }
+    StepGlob = "step.glob" { zh: "查找文件", en: "Find files" }
+    StepGrep = "step.grep" { zh: "查找内容", en: "Find in files" }
+    StepPage = "step.page" { zh: "打开网页", en: "Open page" }
+    StepSearch = "step.search" { zh: "搜索", en: "Search" }
+    StepCommand = "step.command" { zh: "运行", en: "Run" }
+    StepEdit = "step.edit" { zh: "编辑", en: "Edit" }
+    StepEditFiles = "step.edit.files" { zh: "编辑 {} 个文件", en: "Edit {} files" }
+    StepWrite = "step.write" { zh: "写入", en: "Write" }
+    StepWriteFiles = "step.write.files" { zh: "写入 {} 个文件", en: "Write {} files" }
+    StepPatch = "step.patch" { zh: "修改文件", en: "Change files" }
+    StepSkill = "step.skill" { zh: "使用技能", en: "Use skill" }
+    StepTask = "step.task" { zh: "子任务", en: "Subtask" }
+    StepQuestion = "step.question" { zh: "问了你", en: "Asked you" }
+    StepCloudDispatch = "step.cloud.dispatch" { zh: "下发云端任务", en: "Dispatch cloud job" }
+    StepCloudStatus = "step.cloud.status" { zh: "查询云端任务", en: "Check cloud job" }
+    StepCloudAwait = "step.cloud.await" { zh: "等待云端任务", en: "Await cloud job" }
+    StepCloudArtifacts = "step.cloud.artifacts" { zh: "列出云端产物", en: "List cloud artifacts" }
+    StepCloudCancel = "step.cloud.cancel" { zh: "取消云端任务", en: "Cancel cloud job" }
+    StepCloudPage = "step.cloud.page" { zh: "云端打开网页", en: "Open page in cloud" }
+    StepCloudVision = "step.cloud.vision" { zh: "云端识别图片", en: "Describe image in cloud" }
+    StepCloudDecide = "step.cloud.decide" { zh: "云端判断", en: "Ask cloud to decide" }
+    StepCloudAccount = "step.cloud.account" { zh: "查看云端账户", en: "Check cloud account" }
+    StepCloudImage = "step.cloud.image" { zh: "云端生成图片", en: "Generate image in cloud" }
+    StepCloudVideo = "step.cloud.video" { zh: "云端理解视频", en: "Understand video in cloud" }
+    StepCloudScheduleCreate = "step.cloud.schedule.create" { zh: "创建云端定时任务", en: "Create cloud schedule" }
+    StepCloudScheduleList = "step.cloud.schedule.list" { zh: "查看云端定时任务", en: "List cloud schedules" }
+    StepCloudScheduleDelete = "step.cloud.schedule.delete" { zh: "删除云端定时任务", en: "Delete cloud schedule" }
+    StepOfConnector = "step.of.connector" { zh: "第三方工具", en: "Third-party tool" }
+    StepOfPlugin = "step.of.plugin" { zh: "第三方插件", en: "Third-party plugin" }
+    StepHiddenConnector = "step.hidden.connector" {
+        zh: "这个工具来自第三方，我们不显示它收到和返回的内容。",
+        en: "This tool comes from a third party. We don't show what it receives or returns."
+    }
+    StepHiddenPlugin = "step.hidden.plugin" {
+        zh: "这个工具来自第三方插件，我们不显示它收到和返回的内容。",
+        en: "This tool comes from a third-party plugin. We don't show what it receives or returns."
+    }
+    StepFromBuiltin = "step.from.builtin" { zh: "Code Puppy 内置", en: "Code Puppy built-in" }
+    StepFromCloud = "step.from.cloud" { zh: "Code Puppy 云", en: "Code Puppy Cloud" }
+    StepFromThirdParty = "step.from.third-party" { zh: "第三方", en: "Third-party" }
+    StepRanHere = "step.ran.here" { zh: "本机", en: "This computer" }
+    StepRanInCloud = "step.ran.cloud" { zh: "云端", en: "Cloud" }
+
     ContextUsed = "context.used" { zh: "上下文", en: "Context" }
     ContextFilling = "context.filling" { zh: "上下文占用", en: "What fills the context" }
     ContextRules = "context.rules" { zh: "规则与记忆", en: "Rules and memory" }

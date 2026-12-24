@@ -160,6 +160,9 @@ pub(crate) struct TextBox<'a> {
     pub placeholder: &'a str,
     /// What a reader hears after the name: a hint, or what is wrong.
     pub described: Option<&'a str>,
+    /// The key of the entry of a list the text searches that Return picks; a reader hears it while the
+    /// keyboard stays here.
+    pub active: Option<&'a str>,
     /// All of the text is selected.
     pub is_selected: bool,
     pub is_editable: bool,
@@ -219,7 +222,7 @@ fn drawn_text(shown: &TextBox<'_>, is_composing: bool, palette: &Palette) -> El 
         .font(shown.font)
         .color(paint(ink))
         .shrink()
-        .wrap()
+        .wrap_anywhere()
         .a11y_hidden()
 }
 
@@ -243,7 +246,7 @@ fn with_caret(shown: &TextBox<'_>, words: El, composing: Option<&str>, caret: El
         let behind = row().items_center().child(composed.nowrap()).child(caret_at(width));
         return row().child(words.inline(end, place(width), behind));
     }
-    let composed = composed.shrink().wrap().inline(composition.len(), place(0.0), el().child(caret_at(0.0)));
+    let composed = composed.shrink().wrap_anywhere().inline(composition.len(), place(0.0), el().child(caret_at(0.0)));
     row().items_end().flex_wrap().child(words).child(composed)
 }
 
@@ -306,7 +309,7 @@ pub(crate) fn text_box<S: 'static>(
         .focusable(true)
         .autofocus()
         .no_focus_ring()
-        .active_descendant(key)
+        .active_descendant(shown.active.unwrap_or(key))
         .cursor(Cursor::Text)
         .w_full()
         .min_h(shown.least)
@@ -356,6 +359,7 @@ fn plain_box<'a>(key: &'a str, label: &'a str, content: &'a str, theme: &Desktop
         preedit: None,
         placeholder: "",
         described: None,
+        active: None,
         is_selected: false,
         is_editable: true,
         is_enabled: true,

@@ -83,6 +83,7 @@ mod badge;
 mod button;
 mod catalog;
 mod changes;
+mod chat;
 mod code;
 mod dialog;
 mod field;
@@ -111,6 +112,14 @@ pub use badge::{Badge, BadgeLook, Risk, RiskTag};
 pub use button::{Button, ButtonLook, IconButton, Pressable, Size};
 pub use catalog::{CatalogCard, DirectoryRow, EntityDetailHeader, KeyValueCard, KeyValueList, KeyValues, open_key};
 pub use changes::{ChangesHead, all_files_key};
+use chat::ChatScroll;
+pub use chat::{
+    AnswerFoot, AttachmentChip, AttachmentState, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow,
+    CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface,
+    ComposerTray, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, PanelSide, ProducedFile,
+    QuestionBubble, QueuedInput, QueuedInputsBar, SendButton, SendState, StepDetail, StepIcon, StepsNow, TierLook,
+    TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps, offer_row_key, queued_menu_key,
+};
 pub use code::CodeView;
 pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, Sheet};
 pub use draw::{Mark, Picture, overlay_layer};
@@ -344,14 +353,7 @@ macro_rules! components {
 pub struct OtherNode;
 
 components! {
-    AlertDialog, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Badge, Banner, Breadcrumb, Button, CatalogCard,
-    ChangesHead, Checkbox, CodeView, CollapsibleGroup, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow,
-    Divider, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph,
-    IconButton, InlineEdit, InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Markdown, Menu, Meter,
-    NumberStepper, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame, PreviewLoading, PreviewPicture,
-    RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SettingGroup, SettingRow, Sheet, ShortcutField,
-    Skeleton, Slider, Spacer, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, Tabs, Text, TextArea, TextField,
-    Toasts, Tooltip, Tree, UploadRing,
+    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, AttachmentChip, Badge, Banner, Breadcrumb, Button, CatalogCard, ChangesHead, ChatNotice, ChatPage, Checkbox, ChoiceMenu, CodeView, CollapsibleGroup, CompactionNote, ComposerChip, ComposerFold, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow, Divider, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, InlineEdit, InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Markdown, Menu, Meter, NumberStepper, OfferList, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QueuedInputsBar, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SendButton, SettingGroup, SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, Tabs, Text, TextArea, TextField, Toasts, Tooltip, Tree, TurnNotice, TurnStep, TurnSteps, UploadRing,
 }
 
 /// Nodes of a page from components and nodes alike: `nodes![Text::new(..), Button::new(..)]`.

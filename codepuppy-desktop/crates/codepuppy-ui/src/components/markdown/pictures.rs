@@ -101,7 +101,8 @@ impl Page<'_> {
             None => self.words_of(image, style, room),
         };
         if let Some((pictures, index)) = loaded {
-            drawn.el = self.with_menu(drawn.el, picture, UiIntent::Choose { listbox: pictures.list, index });
+            let save = UiIntent::Choose { listbox: pictures.list, index: self.first + index };
+            drawn.el = self.with_menu(drawn.el, picture, save);
         }
         drawn.el = drawn.el.key(format!("{}:image{}", self.key, image.number));
         if !image.title.is_empty() {

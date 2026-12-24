@@ -188,6 +188,41 @@ assert_eq!(link(text, &pressed).as_deref(), Some("src/theme.rs"));
 
 Other than in the released client, on purpose: links have the colour they have in documents and not the blue of the browser; code has colours and a button that copies it; the boxes of tasks (`[x]`) and what a footnote says are shown as they were written, where the released client loses them. A picture wider than the answer is made as wide as the answer, where the released client cuts it at the edge of the window; what `align="center"` says of one is not followed. Tab goes to the links among the words of a paragraph before the pictures in it that are links. A table written as data looks as `DataTable` does; there it stands in the frame of a plain table as well, and does not fill its card. A copied row that begins with an empty cell keeps it; there it moves to the left. Missing: see the end.
 
+### The composer
+
+One block with the text, what goes along with it, and its controls. The page gives every part; what a control opens hangs on the block, so each panel gets the key of the composer.
+
+| Component | Use |
+| --- | --- |
+| `ComposerSurface::new(key, label, text)` | The text and what stands around it: `.placeholder(..) .preedit(..) .queue(..) .attachments(..) .notice(..) .tools(..) .tools_end(..) .tray(..) .list(..)`. `.active(offer_row_key(LIST, 2))` names the row the keys are on while the keyboard stays in the text. `.first()` on the first page. |
+| `ComposerTray::new(key, children)` | The strip under it: `ComposerChip`s `.in_tray()`. |
+| `ComposerChip::new(key, label)` | A control of the bar: `.icon(ComposerIcon::Folder) .vendor(mark) .name(..) .tip(..) .arrow() .muted(..) .press(..)`; `ComposerChip::tier(key, TierLook::Ask, label)` for the permission, `::icon_only(..)` for the plus. |
+| `SendButton::new(key, label, SendState::Ready)` | The round button that sends, or stops while an answer is written. |
+| `ComposerFold::wide(key, composer, children)`, `::narrow(..)` | What is there only while the composer is wide, or only while it is narrow. |
+| `ComposerPanel::new(chip, composer)` | What a chip opens: `.head(..) .children(..) .foot(..) .side(PanelSide::End) .least(360) .under(is_first_page)`, `.open(is_open, toggle)` when the page keeps that itself. |
+| `ChoiceMenu::new(key, label, entries, chosen)` | Rows of which one is chosen, in a panel: `ChoiceRow::new(label).mark(..).detail(..).note(..).aside(..)`, `ChoiceEntry::Title(..)`, `::Separator`, `::Note(..)`. A row `.asks(dialog)` opens an `AlertDialog` first. |
+| `OfferList::new(key, label, composer, groups, marked)` | What a `/` or an `@` offers: `OfferGroup::new(title, rows)`, `OfferRow::new(OfferIcon::File, name, OfferLook::Path).detail(..).tag(..)`. |
+| `AttachmentChip::new(key, name)` | A file that goes along: `.state(AttachmentState::Busy) .detail(..) .remove(key, label, press)`; `.sent()` in a message. |
+| `QueuedInputsBar::new(key, label, rows)` | What waits for its turn: `QueuedInput::new(text).steering(..).items(menu).removes(item)`. |
+| `ComposerNotice::new(key, words)` | What became of a message: `.look(NoticeLook::Failed) .detail(..) .busy() .action(key, label, press)`. |
+
+### A chat
+
+`ChatPage::chat(key, id, label)` is the whole page of a chat and `ChatPage::first(key, greeting)` the page a chat begins on. The composer keeps its text and the keyboard from one to the other. The page takes the whole place of a page, and its messages scroll in it.
+
+It is given the turns around those in sight, not a whole long chat: `.more(before, after)` says what is left out. When it needs others, `.around(TURNS)` sends the number of the turn that is first in sight, and what the reader sees stays where it is; `.latest(press)` is sent when the reader is at the end again. At the end it follows what is written. `.newest(question)` takes it there when another question was asked.
+
+| Component | Use |
+| --- | --- |
+| `QuestionBubble::new(key, text)` | What the user wrote: `.files(..) .meta(..) .tier(..) .edit(key, label, press)`. |
+| `TurnSteps::new(key, words)` | What was done for an answer, folded behind one line: `.failed(..)`, and while it goes on `.running(StepsNow::Doing { .. }, status)` and `.answering(is_answering)`. |
+| `TurnStep::new(key)` | One of them: `.icon(StepIcon::Read) .verb(..) .object(..) .code(..) .state(..) .end(..) .detail(vec![StepDetail::Output(..)]) .steps(..)`. |
+| `AnswerFoot::new(key, answer)` | The line under a finished answer, with the button that copies it: `.provider(..) .agent(..) .facts(..)`. |
+| `TurnNotice::new(key, TurnEnd::Failed, words)` | How a turn ended without an answer: `.detail(..) .code(..) .way(key, label, press)`. |
+| `CompactionNote::new(key, label, more, summary)` | Where a chat was summed up. |
+| `ProducedFile::new(key, name).press(..)` | A document the answer made. |
+| `ChatNotice::new(key, words)` | A chat that is read, cannot be read or is empty: `.busy() .hint(..) .retry(..)`. |
+
 ### Files
 
 | Component | Use |
@@ -220,6 +255,9 @@ The preview has no bar for its size, its pages or a search, as in the released c
 | `{key}:block{n}`, `{key}:block{n}:copy`, `{key}:link{n}`, `{key}:image{n}` | A block of a `Markdown`, the button that copies its code, a link and a picture by their numbers. A picture that is all there is of a link has the key of the link. A table written as data has the key of its block; `{key}:block{n}:export` saves it. |
 | `tree_row_key(key, "src/lib.rs")` | A row of a `Tree`. |
 | `{key}#{row}`, `diff_part_key(key, row, press)` | A row of a `Node::Diff`, and what is pressed on it. |
+| `offer_row_key(key, index)`, `queued_menu_key(key, index)` | A row of an `OfferList`; the button of a row of a `QueuedInputsBar` that opens its menu. |
+| `{key}:log`, `{key}:log:jump`, `{key}:greeting` | The messages of a `ChatPage`, the button that goes to their end, the words of the first page. |
+| `{key}:all`, `{key}:copy`, `{key}:body` | The line of `TurnSteps` that shows the earlier ones; the button that copies a question or an answer; the words of a question. |
 | `all_files_key(key)`, `cancel_key(key)`, `{key}:copy` | The button for all files of a `ChangesHead`, the one that gives up a `PreviewLoading`, the one that copies a `CodeView`. |
 
 ## Colours and sizes
@@ -252,7 +290,7 @@ cargo build -p codepuppy-ui --example gallery --features rune/tooling --locked -
 "$CARGO_TARGET_DIR/debug/examples/gallery" --snap out.png --scene settings --settle --size 760x1000 --scale 2 --theme dark
 ```
 
-No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `answer`, `edges`, `written`, `data`, `pictures`, `nodes`, `changes`, `split`, `tree`, `code`, `excerpt`, `cards`, `picture`, `empty`.
+No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `answer`, `edges`, `written`, `data`, `pictures`, `nodes`, `changes`, `split`, `tree`, `code`, `excerpt`, `cards`, `picture`, `empty`, `composer`, `add`, `tiers`, `models`, `offers`, `first`, `chat`, `running`, `waiting`, `begins`.
 
 ## Not here
 
@@ -265,7 +303,7 @@ No window opens. Build it anew after `cargo test`, which leaves one without the 
 | Of a table written as data: the button that opens it in the preview | Missing. |
 | Of an answer: lines of a paragraph evened out (`text-wrap: pretty`) | Missing. Rune evens out all texts of a window or none. |
 | The letters of `codepuppy-ui/base.css`: digits of one width, straight sixes and nines, PingFang's slanted comma | Only in answers. The released client has them on all its older pages: chat, home, composer, extensions. |
-| `ToolCallCard`, `TerminalView`, `ProvenanceBadge`, `ComposerSurface`, `AttachmentChip`, `QueuedInputsBar`, `ComposerTray` | The timeline and the composer. |
+| `ToolCallCard`, `TerminalView`, `ProvenanceBadge` | Missing. A chat of the released client says it in `TurnStep`s. |
 | `AppShell`, `Avatar`, `ContextualSidebar`, `ResizableRail`, `SplitPane`, `StartupScreen` | The frame of the window. |
 | `MediaPlayer` | Missing. The preview of sound and film uses it. |
 | `Chart`, `Sparkline`, `DiagramFrame` | Missing. The account's usage page, the menu of the rail and rich blocks of the chat use them. |

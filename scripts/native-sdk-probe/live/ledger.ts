@@ -14,9 +14,18 @@ export class Ledger {
     mkdirSync(dirname(file), { recursive: true })
   }
 
-  /** Every line is a round, one that nobody can read as well. */
+  /** The most rounds this run has seen in it. */
+  private seen = 0
+
+  /**
+   * How many rounds its entries say. They are numbered from 1 without a gap, so a ledger that was cut, edited or taken away gives no
+   * round back: nobody goes on with it.
+   */
   used() {
-    return existsSync(this.file) ? readFileSync(this.file, "utf8").split("\n").filter((line) => line.trim()).length : 0
+    const lines = existsSync(this.file) ? readFileSync(this.file, "utf8").replace(/\n$/, "").split("\n") : [""]
+    const rounds = lines.length === 1 && lines[0] === "" ? [] : lines.map((line) => { try { return JSON.parse(line)?.round as unknown } catch { return undefined } })
+    if (rounds.length < this.seen || rounds.some((round, index) => round !== index + 1)) throw new Error(`the ledger ${this.file} was cut or edited, so nobody knows how many rounds are used. Nothing was sent.`)
+    return (this.seen = rounds.length)
   }
 
   /** Counts one more round and returns its number, or nothing once the total is reached. */
@@ -32,7 +41,9 @@ export class Ledger {
     try {
       const round = this.used() + 1
       if (round > this.total) return undefined
-      appendFileSync(this.file, JSON.stringify({ round, at: new Date().toISOString(), ...entry }) + "\n", { flush: true })
+      const text = existsSync(this.file) ? readFileSync(this.file, "utf8") : ""
+      appendFileSync(this.file, (text && !text.endsWith("\n") ? "\n" : "") + JSON.stringify({ round, at: new Date().toISOString(), ...entry }) + "\n", { flush: true })
+      this.seen = round
       return round
     } finally {
       closeSync(held)

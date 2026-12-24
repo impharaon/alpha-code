@@ -1,5 +1,6 @@
 // The only way from the engine to a real provider. The engine is given this address and a placeholder for the key; the relay counts a
 // request, puts the key in and sends it once. It keeps of an exchange what the report says and nothing of its content.
+import { once } from "node:events"
 import http from "node:http"
 import type { AddressInfo } from "node:net"
 import { homedir, userInfo } from "node:os"
@@ -138,7 +139,8 @@ export async function startRelay({ target, credential, placeholder, limit, maxOu
       for await (const chunk of answer.body ?? []) {
         round.firstByteMs ??= since()
         usage.read(chunk)
-        response.write(chunk)
+        // Reads on when the engine has read. A hang-up ends the wait.
+        if (!response.write(chunk)) await once(response, "drain", { signal: hangUp.signal })
       }
       response.end()
     } catch (error) {

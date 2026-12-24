@@ -64,11 +64,33 @@ test("all routes and runs share the total, and nothing is sent past it", async (
   for (const relay of relays) expect(await whyNot(await ask(relay))).toContain("all 4 rounds are used")
   expect(seen).toHaveLength(4)
   expect(readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)).map(({ round, route }) => [round, route])).toEqual([[1, "platform"], [2, "byok"], [3, "custom"], [4, "platform"]])
-  // A line that nobody can read was a round as well.
-  writeFileSync(file, "{broken\n\n{}\n")
-  expect(new Ledger(file).used()).toBe(2)
   expect(TOTAL).toBe(100)
   for (const total of [101, -1, 1.5, Number.NaN]) expect(() => new Ledger(file, total)).toThrow("up to 100")
+})
+
+test("a ledger says how many rounds were used, and one that was cut or edited gives none back", async () => {
+  const file = join(folder(), "rounds.jsonl")
+  const entry = { run: "test", route: "platform", build: "native267RustAi", model: "m" }
+  // The last line break is not a round. The next entry gets a line of its own.
+  writeFileSync(file, '{"round":1}')
+  expect([new Ledger(file, 2).take(entry), new Ledger(file, 2).take(entry)]).toEqual([2, undefined])
+  expect(readFileSync(file, "utf8").split("\n").map((line) => line && JSON.parse(line).round)).toEqual([1, 2, ""])
+  const { seen, target } = await provider()
+  for (const text of ['{"round":2}\n', '{"round":1}\n{"round":3}\n', '{"round":1}\n{"round":1}\n', '{"round":1}\n\n{"round":2}\n', '{"round":1}\n{"rou', "{broken\n", "{}\n", '{"round":"1"}\n']) {
+    writeFileSync(file, text)
+    expect(() => new Ledger(file).used(), text).toThrow("was cut or edited")
+    expect(await whyNot(await ask(await relayTo(target, new Ledger(file)))), text).toContain("was cut or edited")
+    expect(readFileSync(file, "utf8")).toBe(text)
+  }
+  // It went away, or got shorter, while a run used it.
+  writeFileSync(file, '{"round":1}\n')
+  const ledger = new Ledger(file)
+  expect(ledger.take(entry)).toBe(2)
+  writeFileSync(file, '{"round":1}\n')
+  expect(() => ledger.take(entry)).toThrow("was cut or edited")
+  rmSync(file)
+  expect(() => ledger.take(entry)).toThrow("was cut or edited")
+  expect(seen).toHaveLength(0)
 })
 
 test("a request that fails, breaks off or is sent again is a round each time", async () => {
@@ -120,4 +142,32 @@ test("when the engine hangs up, so does the relay", async () => {
   for (let tries = 0; tries < 200 && !(gone && relay.rounds[0]!.totalMs !== undefined); tries++) await Bun.sleep(10)
   expect(gone).toBe(true)
   expect(relay.rounds).toMatchObject([{ round: 1, status: 200, hungUp: true }])
+})
+
+test("the relay reads no faster than the engine, and a hang-up ends its wait", async () => {
+  const MB = Buffer.alloc(1 << 20, "x")
+  let given = 0
+  let gone = 0
+  const { target } = await provider((response) => {
+    response.once("close", () => gone++)
+    const more = (left: number): void => { if (left && !response.destroyed) response.write(MB, () => { given++; more(left - 1) }); else response.end() }
+    more(64)
+  })
+  const relay = await relayTo(target, new Ledger(join(folder(), "rounds.jsonl")))
+  const { port } = new URL(relay.origin)
+  const open = () => new Promise<http.IncomingMessage>((ready, failed) => {
+    http.request({ port, method: "POST", path: "/v1/chat/completions", headers: { authorization: `Bearer ${PLACEHOLDER}` } }, (response) => ready(response.pause())).once("error", failed).end('{"max_tokens":1}')
+  })
+  const slow = await open()
+  await Bun.sleep(500)
+  // What the sockets hold is on its way. The rest stays with the provider until somebody reads.
+  expect(given).toBeLessThan(32)
+  let read = 0
+  for await (const chunk of slow) read += (chunk as Buffer).length
+  expect([read, relay.rounds[0]!.hungUp]).toEqual([64 << 20, false])
+  const left = await open()
+  await Bun.sleep(200)
+  left.destroy()
+  for (let tries = 0; tries < 200 && !(gone === 2 && relay.rounds[1]!.totalMs !== undefined); tries++) await Bun.sleep(10)
+  expect([gone, relay.rounds[1]!.hungUp, relay.rounds[1]!.totalMs !== undefined]).toEqual([2, true, true])
 })

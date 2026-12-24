@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync,
 import { createHash } from "node:crypto"
 import { spawnSync } from "node:child_process"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { BYOK_ADAPTERS, byokAdapter } from "../../../packages/ui-mac/src/main/byok-adapters"
 import { buildEngine, hostFiles, managedEngine, PLATFORM_KEY, repo, sandbox, type ManagedEngine, type Options } from "../managed-engine"
@@ -32,8 +32,10 @@ const TURNS = {
   cancel: { needs: 1, prompt: () => "Count from 1 to 200, one number on each line, and nothing else." },
 } as const
 type TurnName = keyof typeof TURNS
-/** Longer than the engine tries by itself. A turn that is not over by then is cancelled. */
+/** The one lifetime of a turn: longer than the engine tries by itself. A turn that is not over by then is cancelled. */
 const PATIENCE = 180_000
+/** What a cancelled turn has to end in. */
+const GRACE = 20_000
 
 /** Marks each request with a number and says when a hook ran. It sees no more of it than its status. */
 const PLUGIN = `let count = 0
@@ -51,10 +53,12 @@ export default { id: "probe.user-plugin", setup: async (ctx) => {
 
 function options(args: string[]) {
   const text = { type: "string" } as const
-  const { values } = parseArgs({ args, options: {
+  // A key may stand where another argument belongs, so no error says what one was.
+  const quietly = <T>(why: string, read: () => T) => { try { return read() } catch { throw new Error(why) } }
+  const { values } = quietly("an argument is none of this command, or stands without its option", () => parseArgs({ args, options: {
     route: text, model: text, rounds: text, profile: text, ledger: text, report: text, "credential-file": text, "credential-env": text,
     "base-url": text, provider: text, wire: text, turns: text, build: text, "max-output": text, total: text,
-  } })
+  } }))
   const need = (name: keyof typeof values) => { const value = values[name]; if (!value) throw new Error(`--${name} is needed`); return value }
   const oneOf = <T extends string>(name: keyof typeof values, value: string, known: readonly T[]) => {
     if (!known.includes(value as T)) throw new Error(`--${name} is one of ${known.join(", ")}`)
@@ -65,24 +69,32 @@ function options(args: string[]) {
     if (!/^[1-9]\d*$/.test(value) || number > most) throw new Error(`--${name} is a whole number from 1 to ${most}`)
     return number
   }
+  const [profile, ledger, report] = [resolve(need("profile")), resolve(need("ledger")), resolve(need("report"))]
+  // The profile is removed after the run, and nothing that has to stay with it.
+  for (const [name, path] of Object.entries({ ledger, report })) if (inside(path, profile)) throw new Error(`--${name} is outside of --profile, for the profile goes away after the run`)
   const route = oneOf("route", need("route"), ["platform", "byok", "custom"])
   const adapter = route === "byok" ? byokAdapter(oneOf("provider", need("provider"), BYOK_ADAPTERS.map(({ id }) => id))) : undefined
   return {
     route, adapter, model: need("model"), rounds: whole("rounds", need("rounds"), TOTAL), total: whole("total", values.total ?? String(TOTAL), TOTAL),
-    target: new URL(adapter && !values["base-url"] ? adapter.baseURL : need("base-url")),
+    target: quietly("--base-url is an address", () => new URL(adapter && !values["base-url"] ? adapter.baseURL : need("base-url"))),
     wire: oneOf("wire", values.wire ?? "chat", ["chat", "messages"]),
     turns: (values.turns ?? "text,tool,cancel").split(",").map((name) => oneOf("turns", name, Object.keys(TURNS) as TurnName[])),
     build: oneOf("build", values.build ?? "native267RustAi", ["native267RustAi", "native267"]), maxOutput: whole("max-output", values["max-output"] ?? "256", 4096),
-    profile: resolve(need("profile")), ledger: resolve(need("ledger")), report: resolve(need("report")), credential: credentialOf(values["credential-file"], values["credential-env"]),
+    profile, ledger, report, credential: credentialOf(values["credential-file"], values["credential-env"]),
   }
 }
 
+/** Where a path leads once what is there of it is followed: a link into the profile is in the profile. */
+const real = (path: string): string => { try { return realpathSync(path) } catch { return dirname(path) === path ? path : join(real(dirname(path)), basename(path)) } }
+const inside = (path: string, folder: string) => (real(path) + "/").toLowerCase().startsWith(real(folder).toLowerCase() + "/")
+
 function credentialOf(file: string | undefined, name: string | undefined) {
   if ((file === undefined) === (name === undefined)) throw new Error("the key comes from --credential-file or from --credential-env")
-  const value = (file === undefined ? process.env[name!] : readFileSync(resolve(file), "utf8"))?.trim()
+  let value: string | undefined
+  try { value = (file === undefined ? process.env[name!] : readFileSync(resolve(file), "utf8"))?.trim() } catch {}
   // Nothing this command starts is to find it in its environment.
   if (name !== undefined) delete process.env[name]
-  if (!value) throw new Error(file === undefined ? `${name} is not set` : `${file} holds no key`)
+  if (!value) throw new Error(file === undefined ? "--credential-env names a variable that holds no key" : "--credential-file names a file that cannot be read or holds no key")
   return () => value
 }
 
@@ -98,22 +110,22 @@ function routeOf({ route, adapter, model, wire, maxOutput, target }: Asked, orig
   return setup("live-custom", { custom: [{ id: "live-custom", name: "Custom", compat: wire === "messages" ? "anthropic" : "openai", baseURL, models: [model], key: PLATFORM_KEY }] })
 }
 
-async function turn(engine: ManagedEngine, name: TurnName, model: { providerID: string; id: string }) {
+async function turn(engine: ManagedEngine, name: TurnName, model: { providerID: string; id: string }, patient: number) {
   const id = await engine.session(model, "live")
   await engine.prompt(id, TURNS[name].prompt(join(engine.workspace, "note.txt")))
-  const over = engine.settled(id, "reject")
+  const over = engine.settled(id, "reject", patient + GRACE)
   let cancelled: "asked" | "too late" | undefined
   const interrupt = () => engine.call("POST", `/api/session/${id}/interrupt`)
-  const patience = setTimeout(() => { cancelled = "too late"; void interrupt() }, PATIENCE)
+  const patience = setTimeout(() => { cancelled = "too late"; interrupt().catch(() => {}) }, patient)
+  over.catch(() => {}).finally(() => clearTimeout(patience))
   if (name === "cancel") {
     let resting = false
-    void over.then(() => (resting = true))
+    over.then(() => (resting = true), () => (resting = true))
     const answering = () => engine.events.some((event) => /\.delta$/.test(event.type) && event.data?.sessionID === id)
     while (!resting && !answering()) await Bun.sleep(10)
     if (!resting) { cancelled = "asked"; await interrupt() }
   }
   await over
-  clearTimeout(patience)
   await Bun.sleep(200)
   const messages = await engine.messages(id)
   const steps = messages.filter((message) => message.type === "assistant")
@@ -123,14 +135,15 @@ async function turn(engine: ManagedEngine, name: TurnName, model: { providerID: 
 
 const files = (folder: string): string[] => readdirSync(folder, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name))
 
-export async function live(args: string[]) {
+export async function live(args: string[], { patience = PATIENCE } = {}) {
   const asked = options(args)
   const { profile, report, credential } = asked
-  if (existsSync(profile)) throw new Error(`${profile} is there already, and a run has a profile of its own`)
-  mkdirSync(profile, { recursive: true })
-  const root = realpathSync(profile)
+  if (existsSync(profile)) throw new Error("--profile is there already, and a run has a profile of its own")
   const run = `${asked.route}-${new Date().toISOString().replace(/[:.]/g, "-")}`
   const ledger = new Ledger(asked.ledger, asked.total)
+  ledger.used()
+  mkdirSync(profile, { recursive: true })
+  const root = realpathSync(profile)
   const box = sandbox()
   try {
     // A provider is not told where the user of this machine keeps things.
@@ -144,17 +157,25 @@ export async function live(args: string[]) {
     const engine = await managedEngine({ host, root, plugin: PLUGIN, ...setup })
     const turns: Array<{ name: TurnName; from: number; to: number } & Awaited<ReturnType<typeof turn>>> = []
     const skipped: TurnName[] = []
-    let sdk: Awaited<ReturnType<ManagedEngine["sdk"]>>
+    // A turn that breaks ends the run, and so does a ledger that is not what it was. The rounds are counted, so they are reported too.
+    let broken: string | undefined
+    const used = () => { try { return ledger.used() } catch (error) { broken ??= (error as Error).message; return null } }
+    let sdk: Partial<Awaited<ReturnType<ManagedEngine["sdk"]>>> = {}
     try {
       writeFileSync(join(engine.workspace, "note.txt"), "lantern\n")
       for (const name of asked.turns) {
-        const left = Math.min(asked.rounds - relay.rounds.filter(({ round }) => round !== undefined).length, asked.total - ledger.used())
+        const left = Math.min(asked.rounds - relay.rounds.filter(({ round }) => round !== undefined).length, asked.total - (used() ?? asked.total))
+        if (broken) break
         if (left < TURNS[name].needs) { skipped.push(name); continue }
         const from = relay.rounds.length
-        const result = await turn(engine, name, { providerID, id: asked.model })
+        const result = await turn(engine, name, { providerID, id: asked.model }, patience).catch((error: Error) => {
+          broken = `the turn ${name} broke: ${error.name}`
+          return { cancelled: undefined, tokens: [], tools: [], outcome: null, error: broken }
+        })
         turns.push({ name, from, to: relay.rounds.length, ...result })
+        if (broken) break
       }
-      sdk = await engine.sdk()
+      sdk = (await engine.sdk()) ?? {}
     } finally {
       await engine.stop()
       relay.close()
@@ -179,19 +200,16 @@ export async function live(args: string[]) {
         }
       })
     })
+    const written = reports.map((item, index) => [join(report, `${run}-${String(index + 1).padStart(2, "0")}.json`), JSON.stringify(item, null, 2) + "\n"] as const)
+    // Looked at before anything is written, and what the run left behind too.
+    const leaks = [...files(root), ...[asked.ledger].filter(existsSync)].filter((file) => readFileSync(file).includes(credential()))
+    if (written.some(([, text]) => text.includes(credential()))) leaks.push("a report, which was not written")
+    if (engine.log.some((line) => line.includes(credential()))) leaks.push("the log of the engine")
+    if (leaks.length) throw new Error(`the key is in ${leaks.join(", ")}`)
     mkdirSync(report, { recursive: true })
-    const written = reports.map((item, index) => {
-      const file = join(report, `${run}-${String(index + 1).padStart(2, "0")}.json`)
-      writeFileSync(file, JSON.stringify(item, null, 2) + "\n")
-      return file
-    })
-    // What was written is looked at once more, the profile and the log of the engine too.
-    const leaks = [...files(root), ...written, asked.ledger].filter((file) => readFileSync(file).includes(credential()))
-    if (leaks.length || engine.log.some((line) => line.includes(credential()))) {
-      for (const file of written) rmSync(file)
-      throw new Error(`the key is in ${leaks.join(", ") || "the log of the engine"}`)
-    }
-    return { run, sdkMode: common.sdkMode, stepsAskedThroughTheModule: sdk.opened ?? null, sent: reports.filter(({ sent }) => sent).length, refused: reports.filter(({ sent }) => !sent).length, skipped, elsewhere: engine.elsewhere, used: ledger.used(), total: asked.total, reports: written, rounds: reports }
+    for (const [file, text] of written) writeFileSync(file, text)
+    const total = { used: used(), total: asked.total, ...(broken ? { broken } : {}) }
+    return { run, sdkMode: common.sdkMode, stepsAskedThroughTheModule: sdk.opened ?? null, sent: reports.filter(({ sent }) => sent).length, refused: reports.filter(({ sent }) => !sent).length, skipped, elsewhere: engine.elsewhere, ...total, reports: written.map(([file]) => file), rounds: reports }
   } finally {
     if (!process.env.PROBE_BOX) box.remove()
     rmSync(root, { recursive: true, force: true })
@@ -203,6 +221,7 @@ if (import.meta.main) {
     const { rounds, ...result } = await live(process.argv.slice(2))
     for (const { round, turn: name, status, failed, refused, hungUp, finalState } of rounds) console.log([round === undefined ? "not sent" : `round ${round}`, name, refused ?? failed ?? status, hungUp ? "hung up" : "", finalState.outcome ?? finalState.error].filter(Boolean).join(", "))
     console.log(JSON.stringify(result, null, 1))
+    if ("broken" in result) process.exitCode = 1
   } catch (error) {
     console.error((error as Error).message)
     process.exitCode = 1

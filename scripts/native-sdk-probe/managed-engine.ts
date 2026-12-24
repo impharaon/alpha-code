@@ -3,10 +3,11 @@
 import "./isolation"
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import { normalizeEngineConfigDocument } from "../../packages/core/src/config/codepuppy-document-check"
 import { publishRuntimeTrust } from "../../packages/ext/test/runtime-fixture"
 import { packageManagerScannerCode } from "../../packages/ui-mac/scripts/package-manager-build"
@@ -26,7 +27,7 @@ import { layoutPaths } from "../../packages/ui-mac/src/main/user-data-layout"
 import { testBootstrap } from "../../packages/ui-mac/test-component/codepuppy-bootstrap-fixture"
 import { writeScopeReplyWithoutFence } from "../../packages/ui-mac/test-component/codepuppy-engine"
 import { packageStoreFixture } from "../../packages/ui-mac/test-component/package-store-fixture"
-import type { DriverInput } from "./driver"
+import type { DriverInput, ModuleCall } from "./driver"
 
 export const repo = resolve(import.meta.dir, "../..")
 const mac = join(repo, "packages/ui-mac")
@@ -37,7 +38,7 @@ export const NODE = process.env.NODE24 ?? join(homedir(), ".cache/cp-native-u30/
 
 /**
  * A folder for one run, inside node_modules because the bundled driver finds `jsonc-parser` from there. `PROBE_BOX` names
- * one that stays, whose engines are not built again.
+ * one that stays, whose engines are not built again while they are those of this checkout.
  */
 export function sandbox() {
   const cache = join(mac, "node_modules/.cache")
@@ -48,12 +49,33 @@ export function sandbox() {
   return { path, remove: () => rmSync(path, { recursive: true, force: true }) }
 }
 
+const sha256 = (...parts: (string | Uint8Array)[]) => parts.reduce((hash, part) => hash.update(String(part.length)).update(part), createHash("sha256")).digest("hex")
+/** Everything a build of this checkout reads: what is committed, what is changed and what is new. */
+export function buildInputs(plugin = "", checkout = repo) {
+  const git = (...args: string[]) => {
+    const { status, stdout, stderr } = spawnSync("git", args, { cwd: checkout, encoding: "utf8", maxBuffer: 1 << 28 })
+    if (status !== 0) throw new Error(`git ${args[0]} failed: ${stderr}`)
+    return stdout
+  }
+  const read = ["packages", "scripts", "bun.lock", "package.json"]
+  const added = git("ls-files", "--others", "--exclude-standard", "-z", "--", ...read).split("\0").filter(Boolean)
+  return sha256(plugin && relative(checkout, plugin), git("ls-tree", "HEAD", ...read), git("diff", "--no-ext-diff", "--binary", "HEAD", "--", ...read), ...added.flatMap((file) => [file, readFileSync(join(checkout, file))]))
+}
+const outputOf = (out: string) => sha256(...(readdirSync(out, { recursive: true }) as string[]).sort().filter((file) => statSync(join(out, file)).isFile()).flatMap((file) => [file, readFileSync(join(out, file))]))
+const stampOf = (out: string) => `${out}.stamp.json`
+/** An engine that was built from these inputs and is still as it was built. */
+export const isKept = (out: string, inputs: string) => {
+  try { return isDeepStrictEqual(JSON.parse(readFileSync(stampOf(out), "utf8")), { inputs, output: outputOf(out) }) } catch { return false }
+}
+export const keep = (out: string, inputs: string) => writeFileSync(stampOf(out), JSON.stringify({ inputs, output: outputOf(out) }))
+
 /**
  * Builds the engine with the product's own script into `out`. `plugin` is a module whose default export makes one Vite
  * plugin for that folder; it is added in front of the script's own, by the two lines a build of this kind needs there.
  */
 export function buildEngine(out: string, plugin?: string, env: Record<string, string> = {}) {
-  if (process.env.PROBE_BOX && existsSync(join(out, "engine.mjs"))) return { ok: true, output: "kept" }
+  const inputs = buildInputs(plugin)
+  if (process.env.PROBE_BOX && isKept(out, inputs)) return { ok: true, output: "kept" }
   const script = join(mac, "scripts/build-engine.ts")
   const preload = join(out, "..", `build-${randomUUID()}.ts`)
   mkdirSync(dirname(preload), { recursive: true })
@@ -73,6 +95,7 @@ export function buildEngine(out: string, plugin?: string, env: Record<string, st
   } })\n`)
   const built = spawnSync(process.execPath, ["--preload", preload, script], { cwd: mac, env: { ...process.env, ...env }, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
   rmSync(preload)
+  if (built.status === 0) keep(out, inputs)
   return { ok: built.status === 0, output: built.stdout + built.stderr }
 }
 
@@ -114,6 +137,8 @@ export type Options = {
   keys?: Record<string, { key: string; provider: string; baseURL: string }>
   /** Servers the user added, each with its key if there is one. */
   custom?: Array<CustomProviderRecord & { key?: string }>
+  /** The client certificate a provider asks for. */
+  certificates?: DriverInput["certificates"]
   /** The source of a plugin of the user's. */
   plugin?: string
   /** More environment for the engine's process. */
@@ -187,7 +212,7 @@ async function prepare({ host, root, ...options }: Options) {
   const input: DriverInput = {
     bootstrap, profile: plan.profile, worker: join(host, "driver/execution-file-worker.js"), password: PASSWORD, plugin,
     models: options.models ?? { codepuppy: { m: { name: "m" } } },
-    addresses: Object.fromEntries(Object.values(keys).map(({ provider, baseURL }) => [provider, baseURL])),
+    addresses: Object.fromEntries(Object.values(keys).map(({ provider, baseURL }) => [provider, baseURL])), certificates: options.certificates,
   }
   const file = at("input.json")
   writeFileSync(file, JSON.stringify(input), { mode: 0o600 })
@@ -238,10 +263,10 @@ export async function managedEngine(options: Options) {
 
   const url = ready.url as string
   const authorization = engineAuthorization(PASSWORD)
-  const call = async (method: string, path: string, body?: unknown) => {
+  const call = async (method: string, path: string, body?: unknown, ms = 30_000) => {
     const response = await fetch(new URL(path, url), {
       method, headers: { authorization, "content-type": "application/json", "x-opencode-directory": encodeURIComponent(workspace) },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(30_000),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(ms),
     })
     const text = await response.text()
     try { return { status: response.status, json: JSON.parse(text) } } catch { return { status: response.status, json: text as any } }
@@ -277,11 +302,13 @@ export async function managedEngine(options: Options) {
       return created.json.data.id as string
     },
     prompt: (id: string, text: string) => call("POST", `/api/session/${id}/prompt`, { text }),
-    /** Waits for the session to rest and answers every question it asks on the way. */
-    settled: async (id: string, decision: "once" | "reject" = "once") => {
+    /** Waits for the session to rest, `ms` at most, and answers every question it asks on the way. */
+    settled: async (id: string, decision: "once" | "reject" = "once", ms = 180_000) => {
       let resting = false
       const asked: string[] = []
-      const waiting = call("POST", `/api/experimental/session/${id}/wait`).finally(() => (resting = true))
+      const waiting = call("POST", `/api/experimental/session/${id}/wait`, undefined, ms).finally(() => (resting = true))
+      // It is awaited below. Until then a wait that breaks ends the loop.
+      waiting.catch(() => {})
       while (!resting) {
         for (const request of ((await call("GET", `/api/session/${id}/permission`)).json?.data ?? []) as Array<{ id: string; action: string }>) {
           asked.push(request.action)
@@ -294,7 +321,14 @@ export async function managedEngine(options: Options) {
     },
     messages: async (id: string) => ((await call("GET", `/api/session/${id}/message?order=asc&limit=200`)).json?.data ?? []) as Message[],
     /** The native files the process has loaded, and what the module of the Rust AI SDK counted if it is one of them. */
-    sdk: async () => { marks.delete("sdk"); child.kill("SIGUSR2"); return (await marked("sdk")) as { libraries: string[]; file?: string; opened?: number; held?: number } },
+    sdk: async () => { marks.delete("sdk"); child.kill("SIGUSR2"); return (await marked("sdk")) as { libraries: string[]; file?: string; opened?: number; held?: number; calls: ModuleCall[] } },
+    /** Main gets another key for the platform and hands it to the engine while it runs. */
+    renewPlatformKey: async (key: string) => {
+      writeFileSync(secretFilePath(join(options.root, "userData"), "CODEPUPPY_API_KEY"), key, { mode: 0o600 })
+      marks.delete("credentials")
+      child.kill("SIGHUP")
+      if (!(await marked("credentials"))) throw new Error("the engine did not take the new key")
+    },
     stop: async () => {
       listening.abort()
       child.kill("SIGTERM")

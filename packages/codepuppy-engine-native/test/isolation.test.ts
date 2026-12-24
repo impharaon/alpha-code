@@ -30,5 +30,5 @@ test("no entry of the harness starts without a home of its own", () => {
   }
   for (const [env, why] of wrong) expect(start(ENTRIES[2]!, env).stderr).toContain(why)
   // With one it starts, and asks for its arguments.
-  expect(start(ENTRIES[2]!, isolated).stderr).toContain("--route is needed")
+  expect(start(ENTRIES[2]!, isolated).stderr).toContain("--profile is needed")
 })

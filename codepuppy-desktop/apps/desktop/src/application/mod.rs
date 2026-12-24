@@ -109,6 +109,7 @@ use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, 
 use self::kernel::{Kernel, LaneName};
 use self::models::{ModelsEffect, ModelsScope, ModelsStart, ModelsWindow};
 use self::pages::{Drawing, Place};
+use self::palette::{PaletteEffect, PaletteScope, PaletteWindow};
 use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::shell::{ShellEffect, ShellScope, ShellWindow};
@@ -138,6 +139,7 @@ mod look_ups;
 pub(crate) mod memory_worker;
 mod models;
 pub(crate) mod pages;
+mod palette;
 mod receipts;
 mod settings;
 pub(crate) mod settings_writer;
@@ -300,6 +302,7 @@ struct HostCore {
     cloud: CloudScope,
     workspace: WorkspaceScope,
     shell: ShellScope,
+    palette: PaletteScope,
     data_clear: ClearScope,
 }
 
@@ -469,6 +472,7 @@ impl DesktopHost {
             cloud,
             workspace: WorkspaceScope::start(workspace, &fence),
             shell,
+            palette: PaletteScope::default(),
             data_clear: ClearScope::start(wiper),
         };
         if !is_staged {

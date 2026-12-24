@@ -51,6 +51,18 @@ pub fn skill_ref(asked: &AskedSkill) -> Option<SkillRef> {
 
 /// The Customization Center of `window`, for the project open in its chat and what the window was
 /// `asked` to agree to. Package texts are shown in `language`.
+/// The page of the Customization Center that has `package`: the first of those it has something for.
+pub fn channel_of(package: &LedgerPackage) -> CustomizationChannel {
+    let has = |kind| package.components.iter().any(|component| component.kind == kind);
+    let pages = [
+        (LedgerComponentKind::Mcp, CustomizationChannel::Connectors),
+        (LedgerComponentKind::Skill, CustomizationChannel::Skills),
+        (LedgerComponentKind::Agent, CustomizationChannel::Agents),
+    ];
+    let page = pages.into_iter().find(|(kind, _)| has(*kind));
+    page.map_or(CustomizationChannel::Packages, |(_, channel)| channel)
+}
+
 pub fn props(
     view: &ExtensionsView,
     window: &CustomizationWindow,

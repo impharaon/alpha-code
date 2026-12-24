@@ -194,6 +194,7 @@ impl DesktopHost {
         changed |= core.forget_copied();
         changed |= core.follow_engine();
         changed |= core.follow_shell();
+        core.follow_palette();
         core.follow_preview_views();
         core.store_unsent();
         changed

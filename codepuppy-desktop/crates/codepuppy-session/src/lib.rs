@@ -43,7 +43,7 @@ pub use media_prefetch::{
     AttachmentClass, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey, TranscriptBinding,
     TranscriptPrefetchState, classify_attachment,
 };
-pub use projects::{ChatAge, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
+pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 pub use service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome, probe_submission, send_prepared};
@@ -402,6 +402,9 @@ pub enum Command {
     ChatGone {
         session: SessionId,
     },
+    /// Another account is signed in, or none. What was read of the chats was read for the one before; the chats
+    /// themselves, and what the user wrote and did not send yet, are this computer's.
+    AccountChanged,
     /// A window opened the chat `session` in `directory`.
     ChatOpened {
         session: SessionId,

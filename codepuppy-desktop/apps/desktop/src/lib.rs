@@ -31,7 +31,9 @@ pub mod bindings {
     pub mod conversation;
     pub mod customization;
     pub mod dialog;
+    pub mod gone;
     pub mod models;
+    pub mod palette;
     pub mod review;
     pub mod settings;
     pub mod sidebar;

@@ -61,7 +61,6 @@ impl HostCore {
             return false;
         };
         let is_shown = |failure: HostError| status_binding::view(&failure) == *shown;
-        let is_done = state.parts.shell().notice().map(status_binding::done).as_ref() == Some(shown);
         let chat = picture.and_then(|drawn| drawn.draft.clone());
         if state.job_error.clone().is_some_and(is_shown) {
             if let Some(state) = self.windows.get_mut(&window) {
@@ -71,8 +70,6 @@ impl HostCore {
             && self.conversation.unsent(&chat).and_then(Unsent::notice).is_some_and(is_shown)
         {
             self.conversation.unsent_read(&chat);
-        } else if is_done {
-            self.notice_read(window);
         }
         self.windows.redraw(window);
         true
@@ -203,7 +200,6 @@ impl DesktopHost {
             FrameIntent::NoticeClosed => {
                 self.close_notice(window);
             }
-            FrameIntent::DialogLeft => drop(self.core.borrow_mut().leave_dialog(window)),
         }
     }
 
@@ -237,17 +233,6 @@ impl DesktopHost {
         }
     }
 
-    /// Goes to the chat of `window` and there to the search of the past ones.
-    fn search_chats(&self, window: WindowId) -> Result<(), HostError> {
-        self.set_surface(window, Surface::Conversation);
-        let is_open = {
-            let mut core = self.core.borrow_mut();
-            core.windows.ask_system(window, SystemAsk::Focus(feature_conversation::CHAT_SEARCH));
-            core.windows.get(&window).is_some_and(|state| state.parts.conversation().chat_search().is_some())
-        };
-        if is_open { Ok(()) } else { self.conversation_action(window, ConversationAction::ToggleChats) }
-    }
-
     /// Whether `window` shows the page `surface` now.
     pub fn shows(&self, window: WindowId, surface: Surface) -> bool {
         self.core.borrow().windows.get(&window).is_some_and(|state| state.shows(surface))
@@ -262,7 +247,7 @@ impl DesktopHost {
         match command_route(command) {
             CommandRoute::Navigate(surface) => self.set_surface(window, surface),
             CommandRoute::ToggleColumn(column) => self.toggle_column(window, column),
-            CommandRoute::SearchChats => return self.search_chats(window),
+            CommandRoute::Search => return self.core.borrow_mut().open_palette(window),
             CommandRoute::Conversation(action) => return self.conversation_action(window, action),
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),
@@ -306,10 +291,10 @@ impl DesktopHost {
                 let opened = self.open_window_with(FIRST_PAGE, locale, None).window();
                 self.core.borrow_mut().keep_unsaved_scheme(window, opened);
             }
-            CommandRoute::NewChat => {
-                self.set_surface(window, Surface::Conversation);
-                return self.go_to_chat_in(window, None, None);
-            }
+            CommandRoute::NewChat => return self.go_to_new_chat(window),
+            CommandRoute::Trail(step) => return self.go_along(window, step),
+            CommandRoute::Zoom(step) => self.core.borrow_mut().zoom(step),
+            CommandRoute::FullScreen => self.core.borrow_mut().windows.ask_system(window, SystemAsk::FullScreen),
         }
         Ok(())
     }

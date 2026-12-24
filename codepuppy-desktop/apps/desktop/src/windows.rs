@@ -22,8 +22,8 @@ use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
 use crate::application::{HostError, WindowParts, WorkspacePart};
-use crate::bindings::dialog;
 use crate::bindings::sidebar::Sidebar;
+use crate::bindings::{dialog, palette};
 use crate::navigation::Surface;
 use crate::shell::SystemAsk;
 
@@ -170,6 +170,8 @@ pub(crate) enum PageTextField {
     },
     /// What the chat is to be called that the dialog asks about.
     ChatName,
+    /// The search over everything.
+    Palette,
 }
 
 impl PageTextField {
@@ -185,6 +187,7 @@ impl PageTextField {
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
             Self::ChatName => dialog::NAME_KEY,
+            Self::Palette => palette::PALETTE,
         }
     }
 
@@ -276,6 +279,9 @@ impl WindowState {
         if key == dialog::NAME_KEY {
             return self.parts.shell().typed_name().map(|name| (PageTextField::ChatName, name));
         }
+        if key == palette::PALETTE {
+            return self.parts.palette().query().map(|query| (PageTextField::Palette, query));
+        }
         Surface::ALL.into_iter().filter(|page| self.shows(*page)).find_map(|page| self.text_on(page, key))
     }
 
@@ -334,6 +340,11 @@ impl WindowState {
         if let Some(chat) = self.chat.as_mut().filter(|chat| stayed && !writes && chat.session.is_none()) {
             chat.session = was.and_then(|chat| chat.session);
         }
+    }
+
+    /// Whether the window went to a chat the engine does not have.
+    pub(crate) fn misses_chat(&self) -> bool {
+        self.parts.shell().misses(self.chat.as_ref().and_then(|chat| chat.session.as_ref()))
     }
 
     /// The chat of the window returns to the new-chat slot.

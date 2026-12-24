@@ -697,9 +697,14 @@ pub fn assert_accessible(rt: &Runtime<WindowShell>) {
         let name = info.label.as_ref().or(info.accessible_name.as_ref());
         name.is_none_or(|name| name.trim().is_empty())
     };
-    let asked = |info: &ElementInfo| info.focusable || INTERACTIVE.contains(&info.role);
-    let nameless = rt.elements().into_iter().filter(|info| asked(info) && nameless(info));
-    let nameless: Vec<_> = nameless.map(|info| (info.key, info.role)).collect();
+    let elements = rt.elements();
+    // The box of a text has the keyboard and puts the reader on the text itself, which has its key.
+    let is_text = |info: &ElementInfo| info.role == "textbox" && !nameless(info);
+    let texts: Vec<_> = elements.iter().filter(|info| is_text(info)).filter_map(|info| info.key.clone()).collect();
+    let is_box = |info: &ElementInfo| info.role == "group" && info.key.as_ref().is_some_and(|key| texts.contains(key));
+    let asked = |info: &ElementInfo| (info.focusable && !is_box(info)) || INTERACTIVE.contains(&info.role);
+    let nameless = elements.iter().filter(|info| asked(info) && nameless(info));
+    let nameless: Vec<_> = nameless.map(|info| (&info.key, info.role)).collect();
     assert_eq!(nameless, [], "without an accessible name");
 }
 

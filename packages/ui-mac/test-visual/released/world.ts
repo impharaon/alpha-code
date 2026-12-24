@@ -334,6 +334,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const connected = new TextEncoder().encode(`data: ${JSON.stringify({ type: "server.connected", data: {} })}\n\n`)
     return new Response(new ReadableStream({ start: (controller) => controller.enqueue(connected) }), { headers: { "content-type": "text/event-stream" } })
   }
+  // 左栏还列着、引擎里已经没有了的那段对话。
+  if (page === "gone" && url.pathname.startsWith("/api/session/ses_2")) {
+    return Response.json({ _tag: "SessionNotFoundError", sessionID: "ses_2", message: "Session not found: ses_2" }, { status: 404 })
+  }
   for (const [verb, pattern, answer] of routes) {
     const match = url.pathname.match(pattern)
     if (verb === method && match) return Response.json(answer(url, match))

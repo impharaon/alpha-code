@@ -55,11 +55,17 @@ impl HostCore {
             surface => surface.label(),
         });
         match surface.mode() {
+            SurfaceMode::Chat if shows_no_chat(state) => String::new(),
             SurfaceMode::Settings => format!("{} › {page}", catalog.text(Message::SettingsTitle)),
             SurfaceMode::Chat => self.chat_title(state).unwrap_or_else(|| page.to_owned()),
             SurfaceMode::Extensions | SurfaceMode::Automations => page.to_owned(),
         }
     }
+}
+
+/// Whether the page of `state` stands for a chat that is gone.
+fn shows_no_chat(state: &WindowState) -> bool {
+    state.summary.surface == Surface::Conversation && state.misses_chat()
 }
 
 /// The trees of one window by the place each stands in.
@@ -105,6 +111,8 @@ pub(crate) struct OpenFrame {
     pub(crate) summary: WindowSummary,
     pub(crate) theme: DesktopTheme,
     pub(crate) title: String,
+    /// The page has the whole place beside the columns.
+    pub(crate) is_whole: bool,
     pub(crate) columns: Columns,
     pub(crate) places: BTreeMap<Place, Node>,
     pub(crate) account_epoch: AccountEpoch,
@@ -134,6 +142,7 @@ impl DesktopHost {
         let ui = ui_value(&settings);
         let places = core.places(window, &settings);
         let title = core.windows.get(&window).map(|state| core.title(state));
+        let is_whole = core.windows.get(&window).is_some_and(shows_no_chat);
         let generation = core.kernel.generation;
         let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
         let published_epoch = core.account.epoch();
@@ -175,7 +184,7 @@ impl DesktopHost {
         state.rendered_generation = generation;
         state.is_changed = false;
         let (title, columns, places) = (title.unwrap_or_default(), state.columns, places.nodes);
-        Frame::Open(Box::new(OpenFrame { summary, theme, title, columns, places, account_epoch }))
+        Frame::Open(Box::new(OpenFrame { summary, theme, title, is_whole, columns, places, account_epoch }))
     }
 }
 

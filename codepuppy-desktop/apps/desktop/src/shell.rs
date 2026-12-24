@@ -19,10 +19,10 @@ use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{DIALOG_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent,
-    KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
+    AboutPanel, App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key,
+    KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
 use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
 use codepuppy_ui::{
@@ -56,6 +56,8 @@ pub(crate) enum SystemAsk {
     Focus(&'static str),
     /// What is keyed so is scrolled into view.
     Reveal(String),
+    /// The window goes full screen, or comes back.
+    FullScreen,
     /// The picture goes on the clipboard, as the PNG it is.
     CopyPicture(Vec<u8>),
     /// The user chooses a folder, beginning in `start`.
@@ -500,6 +502,7 @@ impl WindowShell {
         let (x, y) = TRAFFIC_LIGHTS;
         dress_app(spec.with_state(self))
             .titlebar(Titlebar::new(TITLE_BAR_HEIGHT).traffic_lights(x, y))
+            .on_key_capture(typed_key)
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
                 quits(&shell.host, shell.screen.as_ref(), || finished.finish());
@@ -518,7 +521,7 @@ impl WindowShell {
     fn menu(&self) -> Vec<MenuItem<WindowShell>> {
         let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
         let registry = CommandRegistry::from_overrides(&self.menu_keybinds);
-        DesktopMenu::items(&registry, KeyPlatform::current(), &I18nCatalog::new(locale), window_menu)
+        DesktopMenu::items(&registry, KeyPlatform::current(), &I18nCatalog::new(locale), window_menu, window_about)
     }
 
     /// The buttons of the narrow bar while the window shows `surface`.
@@ -628,6 +631,21 @@ fn window_menu(shell: &mut WindowShell, command: Command, _tx: &mut Tx) {
     shell.take_menu(command);
 }
 
+/// What this application is, in the panel of the operating system.
+fn about_panel() -> AboutPanel {
+    AboutPanel::new()
+        .name("Code Puppy")
+        .version(env!("CARGO_PKG_VERSION"))
+        .build("")
+        .copyright("© 2025 opencode (MIT). Code Puppy fork build.")
+        .credits("Built on OpenCode (MIT) — https://github.com/anomalyco/opencode")
+}
+
+fn window_about(_: &mut WindowShell, _: &mut Tx) {
+    // Only a platform that has no such panel, and there is no such entry, refuses.
+    about_panel().show().ok();
+}
+
 /// The Dock icon was clicked, or the application opened again. Rune brings the window forward itself; one
 /// that is on its way out stays.
 fn window_reopen(shell: &mut WindowShell, _shows_a_window: bool, _tx: &mut Tx) -> bool {
@@ -693,6 +711,7 @@ const MODES: [(SurfaceMode, Surface, Command, IconName, Message); 4] = [
 /// The view function every window runs: the frame the application projected, drawn with the
 /// window's own locale and theme.
 pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
+    cx.zoom(shell.host.zoom());
     shell.full_screen.set(cx.is_full_screen());
     shell.drawn.set(true);
     match shell.host.present(shell.window, cx.env(), cx.window_size().0) {
@@ -702,7 +721,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             render_node(&closed, RenderContext { catalog: &catalog, theme: &theme }, ignore)
         }
         Frame::Open(open) => {
-            let OpenFrame { summary, theme, title, columns, places, account_epoch } = *open;
+            let OpenFrame { summary, theme, title, is_whole, columns, places, account_epoch } = *open;
             let theme = match shell.host.settings_snapshot().ui {
                 Some(ui) => theme.with_fonts(&ui.value.appearance),
                 None => theme,
@@ -762,6 +781,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     key: surface.tab_key(),
                     body: page,
                     is_subtle: surface.mode() == SurfaceMode::Settings,
+                    is_whole,
                 },
                 rail,
                 notice: drawn.remove(&Place::Notices).map(|body| NoticeSlot {
@@ -769,12 +789,14 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     close_label: catalog.text(Message::FrameNoticeClose),
                     focus_return: shell.writes_beside(Place::Notices, &places),
                 }),
-                dialog: drawn.remove(&Place::Dialog),
+                over: [Place::Dialog, Place::Palette, Place::Toasts]
+                    .iter()
+                    .filter_map(|place| drawn.remove(place))
+                    .collect(),
             };
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
                 shell.host.frame_intent(shell.window, intent);
             })
-            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| shell.handle_key(event, tx))
             .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
                 if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
                     return;
@@ -850,6 +872,7 @@ impl WindowShell {
             // A terminal says by its cursor that it has the keyboard.
             SystemAsk::Focus(key) => tx.focus_when_shown(key, key != feature_workspace::TERMINAL_SCREEN_KEY),
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
+            SystemAsk::FullScreen => tx.toggle_full_screen(),
             SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } | SystemAsk::SaveText { .. }
                 if self.has_dialog => {}
             SystemAsk::ChooseFolder { start } => {
@@ -954,6 +977,12 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     taken
 }
 
+/// The text that has the focus hears a key before anything else, on the page and in a dialog over it: Rune
+/// makes a press of the space bar and Return on what has the focus.
+fn typed_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
+    shell.handle_key(event, tx)
+}
+
 /// What a key does that no focused control and no text took, or any key while nothing has the focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
     // Escape never answers a waiting request: it returns to the composer, and there collapses the card. Then
@@ -972,10 +1001,6 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
             None if shell.host.close_notice(shell.window) => return true,
             None => {}
         }
-    }
-    // A dialog keeps its keys from the page behind it, where a text would have heard them.
-    if tx.focus_within(DIALOG_KEY) && shell.handle_key(event, tx) {
-        return true;
     }
     let taken = shell.host.run_key(shell.window, event);
     shell.host.edit_done(shell.window, tx.focused(), EditOrigin::Typed, &mut shell.editing);
@@ -1062,6 +1087,17 @@ mod tests {
         assert_eq!(gone, [], "a window that was brought back stays");
         let hidden = (host_target() == HostTarget::MacOs).then(|| String::from("Hide"));
         assert_eq!(tick(&mut left_closed), hidden, "one nobody brought back is hidden");
+    }
+
+    /// The panel says which version this is and whose work it is built on, as the released one does.
+    #[test]
+    fn the_about_panel_names_the_version_and_the_engine() {
+        let shown = about_panel();
+        assert_eq!(shown.name.as_deref(), Some("Code Puppy"));
+        assert_eq!(shown.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(shown.build.as_deref(), Some(""), "no second number beside it");
+        assert!(shown.copyright.unwrap().contains("opencode (MIT)"));
+        assert!(shown.credits.unwrap().contains("https://github.com/anomalyco/opencode"));
     }
 
     /// What waits for the first frame holds nobody up: it runs after that, once and on a thread of its own.

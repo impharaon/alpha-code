@@ -42,11 +42,17 @@ pub enum Command {
     ModelsCustomAdd,
     WindowNew,
     SessionNew,
+    GoBack,
+    GoForward,
+    ZoomReset,
+    ZoomIn,
+    ZoomOut,
+    FullScreen,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 29] = [
+    pub const ALL: [Command; 35] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -76,6 +82,12 @@ impl Command {
         Command::ModelsCustomAdd,
         Command::WindowNew,
         Command::SessionNew,
+        Command::GoBack,
+        Command::GoForward,
+        Command::ZoomReset,
+        Command::ZoomIn,
+        Command::ZoomOut,
+        Command::FullScreen,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -110,6 +122,12 @@ impl Command {
             Self::ModelsCustomAdd => "models.custom.add",
             Self::WindowNew => "window.new",
             Self::SessionNew => "session.new",
+            Self::GoBack => "common.goBack",
+            Self::GoForward => "common.goForward",
+            Self::ZoomReset => "view.resetZoom",
+            Self::ZoomIn => "view.zoomIn",
+            Self::ZoomOut => "view.zoomOut",
+            Self::FullScreen => "view.toggleFullscreen",
         }
     }
 
@@ -148,6 +166,11 @@ impl Command {
             Self::WindowNew => "mod+shift+n",
             // The first is the one of the released client; the other is what a user tries first.
             Self::SessionNew => "mod+shift+s, mod+n",
+            Self::ZoomReset => "mod+0",
+            // The second is the same key without Shift.
+            Self::ZoomIn => "mod+plus, mod+=",
+            Self::ZoomOut => "mod+minus",
+            Self::FullScreen => "ctrl+super+f",
             // The modes have the numbers; the models are a page of the settings.
             Self::SurfaceModels
             | Self::AccountSignIn
@@ -159,7 +182,9 @@ impl Command {
             | Self::AutomationRunNow
             | Self::CustomizationRefresh
             | Self::AccountSignOut
-            | Self::ModelsCustomAdd => "",
+            | Self::ModelsCustomAdd
+            | Self::GoBack
+            | Self::GoForward => "",
         }
     }
 
@@ -180,7 +205,7 @@ impl Command {
             Self::AccountSignIn => Message::AccountSignIn,
             Self::SurfaceCustomization => Message::NavCustomization,
             Self::SurfaceAutomations => Message::NavAutomations,
-            Self::ChatSearch => Message::ConversationSessionsSearch,
+            Self::ChatSearch => Message::PaletteTitle,
             Self::SidebarToggle => Message::CommandSidebarToggle,
             Self::RailToggle => Message::CommandRailToggle,
             Self::SurfaceAccount => Message::NavAccount,
@@ -195,6 +220,12 @@ impl Command {
             Self::ModelsCustomAdd => Message::ModelsCustomAdd,
             Self::WindowNew => Message::CommandWindowNew,
             Self::SessionNew => Message::ConversationNew,
+            Self::GoBack => Message::CommandGoBack,
+            Self::GoForward => Message::CommandGoForward,
+            Self::ZoomReset => Message::CommandZoomReset,
+            Self::ZoomIn => Message::CommandZoomIn,
+            Self::ZoomOut => Message::CommandZoomOut,
+            Self::FullScreen => Message::CommandFullScreen,
         }
     }
 }
@@ -391,6 +422,10 @@ impl DesktopMenu {
                 Command::SidebarToggle,
                 Command::RailToggle,
                 Command::ThemeToggle,
+                Command::ZoomReset,
+                Command::ZoomIn,
+                Command::ZoomOut,
+                Command::FullScreen,
             ],
             (Self::View, KeyPlatform::Windows | KeyPlatform::Linux) => &[
                 Command::SurfaceConversation,
@@ -402,6 +437,10 @@ impl DesktopMenu {
                 Command::RailToggle,
                 Command::SurfaceSettings,
                 Command::ThemeToggle,
+                Command::ZoomReset,
+                Command::ZoomIn,
+                Command::ZoomOut,
+                Command::FullScreen,
             ],
         }
     }
@@ -417,22 +456,27 @@ impl DesktopMenu {
     }
 
     /// Every entry of the menu bar on `platform`, in the language of `catalog` and with the chords
-    /// `registry` has in effect. An entry hands its command to `run`. The window sees a chord before
-    /// the menu does, so one press runs one command, and the menu runs it when no window is there.
+    /// `registry` has in effect. An entry hands its command to `run`, and `about` shows what this application
+    /// is. The window sees a chord before the menu does, so one press runs one command, and the menu runs it
+    /// when no window is there.
     pub fn items<S: 'static>(
         registry: &CommandRegistry,
         platform: KeyPlatform,
         catalog: &I18nCatalog,
         run: fn(&mut S, Command, &mut Tx),
+        about: fn(&mut S, &mut Tx),
     ) -> Vec<MenuItem<S>> {
         let mut items = Vec::new();
+        if platform == KeyPlatform::Mac {
+            items.push(MenuItem::about(catalog.text(Message::MenuAbout), about).id("app.about"));
+        }
         for menu in Self::ALL {
             let place = |item: MenuItem<S>| match menu.name() {
                 Some(name) => item.menu(name),
                 None => item,
             };
             for command in menu.commands(platform) {
-                if *command == Command::ThemeToggle {
+                if matches!(command, Command::ThemeToggle | Command::ZoomReset | Command::FullScreen) {
                     items.push(place(MenuItem::separator()));
                 }
                 let entry = MenuItem::with_action(catalog.text(command.label()), move |state, tx| {
@@ -464,7 +508,15 @@ const fn menu_label(label: Label<'_>) -> Option<Message> {
         Label::OpenLink => Some(Message::LinkOpen),
         Label::CopyLink => Some(Message::LinkCopy),
         Label::Minimize => Some(Message::WindowMinimize),
+        Label::Zoom => Some(Message::WindowMaximize),
+        Label::BringAllToFront => Some(Message::WindowAllToFront),
         Label::Close => Some(Message::WindowClose),
+        Label::About(_) => Some(Message::MenuAbout),
+        Label::Services => Some(Message::MenuServices),
+        Label::Hide(_) => Some(Message::MenuHide),
+        Label::HideOthers => Some(Message::MenuHideOthers),
+        Label::ShowAll => Some(Message::MenuShowAll),
+        Label::Quit(_) => Some(Message::MenuQuit),
         Label::Menu(name) => match name.as_bytes() {
             b"File" => Some(Message::MenuFile),
             b"Edit" => Some(Message::MenuEdit),
@@ -531,7 +583,7 @@ mod tests {
         for command in Command::ALL {
             assert!(ids.insert(command.id_str()), "{command:?} reuses an id");
         }
-        assert_eq!(ids.len(), 29);
+        assert_eq!(ids.len(), Command::ALL.len());
         for (id, command) in [
             ("mode.extensions", Command::SurfaceCustomization),
             ("account.open", Command::SurfaceAccount),
@@ -662,11 +714,18 @@ mod tests {
         assert_eq!(registry.lookup(&one, KeyPlatform::Mac), Some(Command::SurfaceConversation));
     }
 
-    /// What the menu ran, in the order it ran it.
-    type Ran = Vec<Command>;
+    /// What the menu ran, in the order it ran it, and `None` for the about panel.
+    type Ran = Vec<Option<Command>>;
 
     fn menu(registry: &CommandRegistry, platform: KeyPlatform, locale: Locale) -> Vec<MenuItem<Ran>> {
-        DesktopMenu::items(registry, platform, &I18nCatalog::new(locale), |ran, command, _| ran.push(command))
+        let catalog = I18nCatalog::new(locale);
+        DesktopMenu::items(
+            registry,
+            platform,
+            &catalog,
+            |ran, command, _| ran.push(Some(command)),
+            |ran, _| ran.push(None),
+        )
     }
 
     #[test]
@@ -674,12 +733,20 @@ mod tests {
         for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
             let items = menu(&CommandRegistry::default(), platform, Locale::ZhCn);
             let mut offered = Vec::new();
-            for item in items.iter().filter(|item| !item.is_separator()) {
+            let (about, entries): (Vec<_>, Vec<_>) =
+                items.iter().filter(|item| !item.is_separator()).partition(|item| item.is_about());
+            assert_eq!(about.len(), usize::from(platform == KeyPlatform::Mac), "only macOS has a menu for it");
+            for item in about {
+                let mut ran = Ran::new();
+                assert!(item.invoke(&mut ran, &mut Tx::default()));
+                assert_eq!((item.title(), ran), ("关于 Code Puppy", vec![None]));
+            }
+            for item in entries {
                 let command = Command::from_id_str(item.item_id()).expect("an entry that is no command");
                 assert_eq!(item.title(), I18nCatalog::new(Locale::ZhCn).text(command.label()));
                 let mut ran = Ran::new();
                 assert!(item.invoke(&mut ran, &mut Tx::default()), "{command:?}");
-                assert_eq!(ran, [command], "{platform:?}");
+                assert_eq!(ran, [Some(command)], "{platform:?}");
                 offered.push(command);
             }
             let unique: std::collections::BTreeSet<Command> = offered.iter().copied().collect();
@@ -690,6 +757,10 @@ mod tests {
                 Command::WorkspaceChoose,
                 Command::SurfaceSettings,
                 Command::ThemeToggle,
+                Command::ZoomReset,
+                Command::ZoomIn,
+                Command::ZoomOut,
+                Command::FullScreen,
             ] {
                 assert!(unique.contains(&command), "{command:?} is missing on {platform:?}");
             }
@@ -741,7 +812,13 @@ mod tests {
         let edit = [Label::Undo, Label::Redo, Label::Cut, Label::Copy, Label::Paste, Label::SelectAll].map(named);
         assert_eq!(edit, [Some("撤销"), Some("重做"), Some("剪切"), Some("复制"), Some("粘贴"), Some("全选")]);
         assert_eq!([Label::OpenLink, Label::CopyLink].map(named), [Some("打开链接"), Some("复制链接")]);
-        assert_eq!([Label::Minimize, Label::Close].map(named), [Some("最小化"), Some("关闭窗口")]);
+        let window = [Label::Minimize, Label::Zoom, Label::BringAllToFront, Label::Close].map(named);
+        assert_eq!(window, [Some("最小化"), Some("最大化"), Some("前置全部窗口"), Some("关闭窗口")]);
+        let app = "Code Puppy";
+        let own = [Label::About(app), Label::Services, Label::Hide(app), Label::HideOthers, Label::ShowAll];
+        let words = ["关于 Code Puppy", "服务", "隐藏 Code Puppy", "隐藏其他", "全部显示"];
+        assert_eq!(own.map(named), words.map(Some));
+        assert_eq!(named(Label::Quit(app)), Some("退出 Code Puppy"));
         assert_eq!(named(Label::Menu("Help")), None, "a menu that is not ours keeps its name");
         for menu in DesktopMenu::ALL {
             assert!(menu.name().is_none_or(|name| named(Label::Menu(name)).is_some()), "{menu:?} has no name");

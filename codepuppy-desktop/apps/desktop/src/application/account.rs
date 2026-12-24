@@ -513,6 +513,7 @@ impl HostCore {
                 // Nobody is left to say which chats there are.
                 self.warm_up_again();
             }
+            self.read_for_the_next_account();
             // The start an open picker waits for was among them.
             if self.windows.values().any(|state| state.summary.picker_open) {
                 self.models.ask_again();

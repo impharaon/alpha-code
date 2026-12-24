@@ -32,6 +32,7 @@ use crate::sse::{EngineApproval, EngineElicitation, EngineEventStream, EngineSub
 
 pub(crate) mod connectors;
 pub(crate) mod directories;
+mod files;
 pub(crate) mod history;
 mod offers;
 mod records;

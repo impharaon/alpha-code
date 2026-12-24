@@ -6,6 +6,7 @@ use super::*;
 use feature_conversation::SubmissionState;
 
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
+use crate::bindings::gone;
 use crate::windows::PresentedWorkspace;
 
 /// A place of the window frame.
@@ -25,11 +26,24 @@ pub enum Place {
     Notices,
     /// Above everything, until it is answered.
     Dialog,
+    /// The search over everything, above that.
+    Palette,
+    /// Above everything for a moment: something went well.
+    Toasts,
 }
 
 impl Place {
-    pub const ALL: [Place; 7] =
-        [Place::Page, Place::Rail, Place::Sidebar, Place::Account, Place::Tools, Place::Notices, Place::Dialog];
+    pub const ALL: [Place; 9] = [
+        Place::Page,
+        Place::Rail,
+        Place::Sidebar,
+        Place::Account,
+        Place::Tools,
+        Place::Notices,
+        Place::Dialog,
+        Place::Palette,
+        Place::Toasts,
+    ];
 }
 
 /// What the places of one window are drawn from in one frame.
@@ -57,13 +71,14 @@ impl HostCore {
             Place::Notices => {
                 let state = drawing.state;
                 let failure = state.job_error.clone().or_else(|| self.unsent(drawing));
-                let told = || state.parts.shell().notice().map(status_binding::done);
-                failure.map(|failure| status_binding::view(&failure)).or_else(told)
+                failure.map(|failure| status_binding::view(&failure))
             }
+            Place::Toasts => drawing.state.parts.shell().toast().map(status_binding::toasts),
             Place::Dialog => {
                 let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);
                 drawing.state.parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog))
             }
+            Place::Palette => drawing.state.parts.palette().view(),
             Place::Tools => None,
         }
     }
@@ -72,6 +87,7 @@ impl HostCore {
     fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
         let Drawing { window, state, page, .. } = *drawing;
         Some(match surface {
+            Surface::Conversation if state.misses_chat() => gone::view(),
             Surface::Conversation => {
                 let props = self.conversation_props(window, state, settings);
                 let is_home = props.session.is_none()
@@ -146,7 +162,8 @@ impl DesktopHost {
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
                 None => Ok(()),
             },
-            Place::Tools | Place::Notices => Ok(()),
+            Place::Palette => self.palette_intent(window, intent),
+            Place::Tools | Place::Notices | Place::Toasts => Ok(()),
         };
         self.record_intent_result(window, taken);
     }
@@ -154,6 +171,7 @@ impl DesktopHost {
     /// Takes a press on the page `surface`.
     fn take_on_page(&self, window: WindowId, surface: Surface, intent: UiIntent) -> Result<(), HostError> {
         match surface {
+            Surface::Conversation if gone::is_of(&intent) => self.gone_intent(window, intent),
             Surface::Conversation => self.conversation_intent(window, intent),
             Surface::Models => self.models_intent(window, intent),
             Surface::Workspace => self.workspace_intent(window, intent),

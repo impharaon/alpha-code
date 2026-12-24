@@ -58,8 +58,8 @@ pub mod host {
     pub use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
     // The clipboard, dialogs, the share sheet and the events `system` puts into words.
     pub use rune::{
-        ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogKind, FileDialogOptions, PowerEvent,
-        Share,
+        AboutPanel, ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogKind, FileDialogOptions,
+        PowerEvent, Share,
     };
     // What the frame of a window is put together from.
     pub use rune::{Chrome, Titlebar, col};

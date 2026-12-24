@@ -595,8 +595,12 @@ pub struct EngineState {
     pub projects: Vec<Value>,
     /// It does not say which chats it keeps.
     pub unlisted: bool,
+    /// It cannot search a folder.
+    pub unsearched: bool,
     /// It neither renames nor deletes a chat.
     pub obstinate: bool,
+    /// Its answers to a new name for a chat wait here, once it took that.
+    pub renames: Option<Arc<StepGate>>,
 }
 
 /// An engine that speaks its own HTTP protocol, as `protocol-engine.mjs` does, and leaves it to the
@@ -670,7 +674,14 @@ impl Engine {
         let state = EngineState { platform: platform.to_vec(), rules, ..EngineState::default() };
         let state = Arc::new(Mutex::new(state));
         let held = Arc::clone(&state);
-        let url = serve(move |asked| Self::answer(&mut held.lock().unwrap(), asked));
+        let url = serve(move |asked| {
+            let mut state = held.lock().unwrap();
+            let gate = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
+            let reply = Self::answer(&mut state, asked);
+            drop(state);
+            gate.iter().for_each(|gate| gate.pass());
+            reply
+        });
         let endpoints = document(LayoutKey::CustomProviders);
         Arc::new(Engine { url, endpoints, state, egress: Mutex::default(), watcher: Mutex::default() })
     }
@@ -695,6 +706,7 @@ impl Engine {
                 data(state.models.iter().map(row).collect())
             }
             ("GET", ["experimental", "job"]) => data(json!([])),
+            ("GET", ["fs", "find"]) if state.unsearched => refused(500, "UnknownError"),
             ("GET", ["command" | "skill" | "agent"] | ["mcp", "resource"] | ["vcs", "status"]) => {
                 data(state.has.get(path.join("/").as_str()).cloned().unwrap_or_else(|| json!([])))
             }

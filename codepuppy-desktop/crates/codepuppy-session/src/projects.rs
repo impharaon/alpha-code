@@ -278,6 +278,34 @@ impl ChatAge {
     }
 }
 
+/// When a chat went on, in as few letters as a list of all of them has room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatDay {
+    Today { hour: u8, minute: u8 },
+    Yesterday,
+    Date { month: u8, day: u8 },
+}
+
+impl ChatDay {
+    /// The day of what happened at `updated`, on the calendar [`ChatAge::of`] goes by.
+    pub fn of(updated: UtcTimestamp, now: UtcTimestamp, offset_minutes: i16) -> ChatDay {
+        let local = |at: UtcTimestamp| at.epoch_millis() + i64::from(offset_minutes) * MINUTE_MS;
+        let (that_day, today) = (local(updated).div_euclid(DAY_MS), local(now).div_euclid(DAY_MS));
+        match today - that_day {
+            ..=0 => {
+                let minutes = local(updated).rem_euclid(DAY_MS) / MINUTE_MS;
+                let part = |part: i64| u8::try_from(part).unwrap_or_default();
+                Self::Today { hour: part(minutes / 60), minute: part(minutes % 60) }
+            }
+            1 => Self::Yesterday,
+            _ => {
+                let (_, month, day) = date(that_day);
+                Self::Date { month, day }
+            }
+        }
+    }
+}
+
 /// The date that is `days` after 1970-01-01 (the civil calendar, in eras of 400 years from a March).
 fn date(days: i64) -> (i32, u8, u8) {
     let shifted = days + 719_468;
@@ -466,6 +494,20 @@ mod tests {
         assert_eq!(age(3 * DAY_MS), ChatAge::Days(3));
         assert_eq!(age(4 * DAY_MS), ChatAge::Date { month: 12, day: 20 });
         assert_eq!(age(400 * DAY_MS), ChatAge::DateOfYear { year: 2025, month: 11, day: 19 });
+    }
+
+    #[test]
+    fn a_day_is_told_in_a_word_and_today_by_the_clock() {
+        let day = |before_ms: i64| {
+            let at = UtcTimestamp::from_epoch_millis;
+            ChatDay::of(at(NOW - before_ms), at(NOW), AHEAD)
+        };
+        let local = (NOW + i64::from(AHEAD) * MINUTE_MS).rem_euclid(DAY_MS) / MINUTE_MS;
+        let now = ChatDay::Today { hour: (local / 60) as u8, minute: (local % 60) as u8 };
+        assert_eq!((day(0), day(2 * HOUR_MS)), (now, ChatDay::Yesterday));
+        assert!(matches!(day(-HOUR_MS), ChatDay::Today { .. }), "a clock that was set back");
+        assert_eq!(day(4 * DAY_MS), ChatDay::Date { month: 12, day: 20 });
+        assert_eq!(day(400 * DAY_MS), ChatDay::Date { month: 11, day: 19 }, "without the year");
     }
 
     #[test]

@@ -12,6 +12,8 @@ in and needs no change of the shell. The look and the measures are those of the 
 | `Tools` | right end of the title bar | what needs a look or offers an action: an update, open problems |
 | `Notices` | lower right corner | why a press, or the work it started, failed |
 | `Dialog` | above everything | one question that has to be answered first |
+| `Palette` | above that | the search over chats, files, settings, extensions and commands |
+| `Toasts` | above everything, for a moment | that something went well |
 
 ## Hanging a page in
 

@@ -9,11 +9,12 @@
 // has a case proves that somebody wrote it. One that was renamed, is left out or did not run is told from one that held only by what
 // the runners say, so nothing here is read from a source. The cases that do need the candidate have records of their own. The second
 // form runs some of the files and keeps nothing.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { CASES, citedCases } from "../native-architecture/verify-t24-parity"
+import { testsLiveIn } from "../test-isolation/home"
 import { subjectOf } from "./benchmarks"
 import { machineFacts, madeFrom, openCandidate, sourceProblems } from "./detached"
 import { repository } from "./engine-runtime"
@@ -73,11 +74,11 @@ async function ask(command: string[], environment = process.env) {
   return { out, exit }
 }
 
-/** What became of the cases `names` of the Rust source `file`, in the order they are named. */
-async function runRust(metadata: Metadata, file: string, names: string[]) {
+/** What became of the cases `names` of the Rust source `file`, in the order they are named. They live in `home`. */
+async function runRust(metadata: Metadata, home: string, file: string, names: string[]) {
   const target = targetOf(metadata, repository, file)
   if (!target) return { exit: 0, became: names.map(() => NEVER) }
-  const cargo = ["cargo", "test", "--locked", "--offline", "--manifest-path", "codepuppy-desktop/Cargo.toml", "-p", target.package, ...target.chosen, "--"]
+  const cargo = ["cargo", "test", ...testsLiveIn(home), "--locked", "--offline", "--manifest-path", "codepuppy-desktop/Cargo.toml", "-p", target.package, ...target.chosen, "--"]
   const { out, exit } = await ask([...cargo, "--list", "--format", "terse"])
   if (exit !== 0) return { exit, became: names.map(() => NEVER) }
   const listed = [...out.matchAll(/^(\S+): test$/gm)].map((one) => one[1]!)
@@ -112,11 +113,11 @@ async function main() {
   const metadata = JSON.parse((await ask(["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1", "--manifest-path", "codepuppy-desktop/Cargo.toml"])).out) as Metadata
   const cases: Record<string, string> = {}
   const problems: string[] = []
-  const reports = mkdtempSync(join(tmpdir(), "t24-cases-"))
+  const [reports, home] = [mkdtempSync(join(tmpdir(), "t24-cases-")), realpathSync(mkdtempSync(join(tmpdir(), "t24-home-")))]
   try {
     for (const [file, own] of files) {
       const names = own.map((test) => test.slice(file.length + 2))
-      const { exit, became } = await (file.endsWith(".rs") ? runRust(metadata, file, names) : runBun(reports, file, names))
+      const { exit, became } = await (file.endsWith(".rs") ? runRust(metadata, home, file, names) : runBun(reports, file, names))
       for (const [at, test] of own.entries()) {
         cases[test] = became[at]!
         if (became[at] !== "ok") problems.push(`${test}: ${became[at]}`)
@@ -126,7 +127,7 @@ async function main() {
       console.error(`${file}: ${became.filter((one) => one === "ok").length} of ${became.length} held`)
     }
   } finally {
-    rmSync(reports, { recursive: true, force: true })
+    for (const folder of [reports, home]) rmSync(folder, { recursive: true, force: true })
   }
   console.log(JSON.stringify({ files: files.size, cases: Object.keys(cases).length, tookSeconds: Math.round((Date.now() - began) / 1_000) }))
   if (problems.length > 0) throw new Error(`the cases do not hold:\n${problems.join("\n")}`)

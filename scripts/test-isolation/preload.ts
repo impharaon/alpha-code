@@ -18,9 +18,12 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import os from "node:os"
 import { join } from "node:path"
 import { ISOLATED_KEYS, REAL_HOME_KEY, REAL_XDG_KEY, REMOVED_KEYS, TEST_ROOT_KEY, isInside } from "./env"
+import { homeVariables } from "./home"
 
 if (!process.env[TEST_ROOT_KEY] && process.env.OPENCODE_TEST_HOME) {
   process.env[TEST_ROOT_KEY] = process.env.OPENCODE_TEST_HOME
+  // 入口换了 HOME,没有告诉 macOS。
+  Object.assign(process.env, homeVariables(process.env.HOME ?? process.env.OPENCODE_TEST_HOME))
   process.env[REAL_HOME_KEY] ??= Bun.spawnSync({ cmd: [process.execPath, "-e", "console.log(require('os').userInfo().homedir)"], env: {} })
     .stdout.toString()
     .trim()
@@ -30,7 +33,7 @@ if (!process.env[TEST_ROOT_KEY] && process.env.OPENCODE_TEST_HOME) {
   const root = realpathSync(mkdtempSync(join(os.tmpdir(), "cp-test-")))
   const home = join(root, "home")
   const dirs = {
-    HOME: home,
+    ...homeVariables(home),
     XDG_DATA_HOME: join(home, ".local", "share"),
     XDG_CONFIG_HOME: join(home, ".config"),
     XDG_STATE_HOME: join(home, ".local", "state"),

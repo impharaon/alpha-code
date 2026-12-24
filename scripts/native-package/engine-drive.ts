@@ -7,6 +7,7 @@ import http from "node:http"
 import net from "node:net"
 import { isAbsolute, join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
+import { homeVariables } from "../test-isolation/home"
 import { BUILD_MARK, runningProblems, turnProblems, type RunningEngine, type SeenRequest } from "./builds"
 import { ENGINE_FILES, RUNTIME_MANIFEST, RUST_SDK } from "./candidate"
 import { repository } from "./engine-runtime"
@@ -226,7 +227,7 @@ export async function driveEngine(input: DriveInput) {
 
   const bridge = readFileSync(join(repository, "codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs"), "utf8")
   const loopback = "127.0.0.1,localhost,::1"
-  const env = { HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: at("tmp"), NODE_PATH: "", HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: loopback, no_proxy: loopback }
+  const env = { ...homeVariables(home), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: at("tmp"), NODE_PATH: "", HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: loopback, no_proxy: loopback }
   mkdirSync(env.TMPDIR)
   const report = join(env.TMPDIR, "running.json")
   const probe = `data:text/javascript,${encodeURIComponent(selfReport(report))}`

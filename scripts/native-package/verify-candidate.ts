@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { release } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
+import { homeVariables } from "../test-isolation/home"
 import { filesBelow } from "./build-candidate"
 import {
   APP_IDS,
@@ -204,7 +205,7 @@ async function main() {
     const [home, elsewhere, work, temporary] = ["home", "other-root", "work", "tmp"].map(at) as [string, string, string, string]
     const app = unpack(opened, join(folder, "Applications"))
 
-    const environment = { HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: temporary, NODE_PATH: "" }
+    const environment = { ...homeVariables(home), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: temporary, NODE_PATH: "" }
     const sealed = `(version 1)(allow default)${developer.map((path) => `(deny file-read* file-write* (subpath ${JSON.stringify(path)}))`).join("")}`
     const start = async (command: string[]) => {
       const child = Bun.spawn(command, { cwd: work, env: environment, stdin: "ignore", stdout: "pipe", stderr: "pipe" })

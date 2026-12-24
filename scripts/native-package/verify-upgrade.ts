@@ -29,6 +29,7 @@ import { homedir, tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
+import { homeVariables } from "../test-isolation/home"
 import { archiveApplication, assembleApplication, buildDesktop, cargoTarget, clientVersion, filesBelow } from "./build-candidate"
 import { APP_IDS, DATA_ROOTS, RUNTIME_MANIFEST, appBundle, engineDirectory, executable, identityProblems, releaseFile, type Channel } from "./candidate"
 import { subjectOf } from "./benchmarks"
@@ -99,7 +100,7 @@ function disguise(bundle: string, home: string) {
   const set = (key: string, type: string, value: string) => run("plutil", ["-replace", key, type, value, plist])
   set("CFBundleIdentifier", "-string", TEST_ID)
   set("LSUIElement", "-bool", "YES")
-  set("LSEnvironment", "-json", JSON.stringify({ HOME: home, CFFIXED_USER_HOME: home }))
+  set("LSEnvironment", "-json", JSON.stringify(homeVariables(home)))
   run("plutil", ["-remove", "CFBundleURLTypes", plist])
 }
 const sign = (bundle: string, identifier = TEST_ID) => {
@@ -214,7 +215,7 @@ async function main() {
   }
   const [home, temporary, page] = [at("home"), at("tmp"), at("release")]
   const olderData = at("home/Library/Application Support", APP_IDS[RELEASED])
-  const environment = { HOME: home, CFFIXED_USER_HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: temporary, USER: "upgrade", LOGNAME: "upgrade", LANG: "zh_CN.UTF-8" }
+  const environment = { ...homeVariables(home), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: temporary, USER: "upgrade", LOGNAME: "upgrade", LANG: "zh_CN.UTF-8" }
   // The kernel ends whoever asks for a keychain or for what belongs to whoever runs this. It only refuses servers: Chromium opens a
   // socket to a public address to learn whether there is IPv6, and sends nothing. The one file let through says how that user's text
   // is encoded: Squirrel unpacks with a tool of macOS that it tells of no home, and every such tool reads it.

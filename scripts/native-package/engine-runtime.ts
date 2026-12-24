@@ -109,8 +109,13 @@ async function bundle(entry: string, out: string, name: string, node: { path: st
 function installExtension(built: string, out: string) {
   mkdirSync(out, { recursive: true })
   const server = readFileSync(join(built, "server.js"), "utf8")
-  // Its CommonJS photon looks for its own module beside `__dirname`; the bundler laid that file beside the bundle.
-  const neutral = server.replace(/var __dirname = "[^"\n]*"/g, "var __dirname = import.meta.dirname").replace(/\n\/\/# sourceMappingURL=.*\n?$/, "\n")
+  const neutral = server
+    // Its CommonJS photon looks for its own module beside `__dirname`; the bundler laid that file beside the bundle.
+    .replace(/var __(dirname|filename) = "[^"\n]*"/g, "var __$1 = import.meta.$1")
+    // A file it looked up while it bundled, as npm does for `node-gyp`. It is not there in a package, wherever that is, and the caller
+    // goes on without it.
+    .replaceAll(`__require.resolve("${repository}/`, `__require.resolve("/source/`)
+    .replace(/\n\/\/# sourceMappingURL=.*\n?$/, "\n")
   writeFileSync(join(out, "server.js"), neutral)
   // The engine compares the module it loads with this digest (`packages/ext/scripts/build.ts`).
   const manifest = JSON.parse(readFileSync(join(built, "bundled-tools.json"), "utf8"))

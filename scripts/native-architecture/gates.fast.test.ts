@@ -31,6 +31,7 @@ import "./t08-consumers.cases"
 import "../native-package/benchmarks.cases"
 import "../native-package/builds.cases"
 import "../native-package/prove-candidates.cases"
+import "../native-package/verify-cases.cases"
 import {
   analyzeModule,
   analyzePort,

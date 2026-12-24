@@ -1,9 +1,14 @@
 //! The kernel of the host: its lanes, clock, ids and what counts for every use case alike. A use case
 //! keeps its own state in its own file; nothing here knows any of them.
 
+use super::look_ups::LookUps;
 use super::receipts::Ticket;
 use super::use_cases::HostReceipt;
 use super::*;
+
+/// How many folders are looked at beside each other for the requests of the engine. As many may never answer
+/// before another one has to wait for them.
+pub(super) const LOOK_UPS: usize = 4;
 
 /// The background lanes. Work of one lane runs in order; no lane waits for another. What writes one
 /// document, or moves one generation on, stays in one lane.
@@ -11,9 +16,9 @@ use super::*;
 pub(super) enum LaneName {
     /// Short commits to the stores of this computer.
     Host,
-    /// What a request of the engine is about is looked up here, before the desk has it: a folder that does
-    /// not answer holds up no decision about another one.
-    Request,
+    /// What a request of the engine is about is looked up here, before the desk has it or decides it
+    /// ([`super::look_ups`]): one of [`LaneName::REQUESTS`].
+    Request(u8),
     /// Approvals, the generation the desk decides under and the rules that are kept for good.
     Decision,
     /// The automations ledger. A run that starts may wait here for its engine.
@@ -38,10 +43,9 @@ pub(super) enum LaneName {
 
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
-    /// work, and a request that was looked up the decision lane.
-    pub(super) const ALL: [LaneName; 13] = [
+    /// work. The time that is left goes last to those a folder may keep for ever.
+    pub(super) const ALL: [LaneName; 12 + LOOK_UPS] = [
         Self::Host,
-        Self::Request,
         Self::Decision,
         Self::Automation,
         Self::Prompt,
@@ -53,13 +57,23 @@ impl LaneName {
         Self::Engine,
         Self::ConnectorSignIn,
         Self::ExtensionIo,
+        Self::Request(0),
+        Self::Request(1),
+        Self::Request(2),
+        Self::Request(3),
     ];
+
+    pub(super) const REQUESTS: [LaneName; LOOK_UPS] =
+        [Self::Request(0), Self::Request(1), Self::Request(2), Self::Request(3)];
 
     /// What the lane is called where its load is reported.
     const fn name(self) -> &'static str {
         match self {
             Self::Host => "host",
-            Self::Request => "request",
+            Self::Request(0) => "request",
+            Self::Request(1) => "request-2",
+            Self::Request(2) => "request-3",
+            Self::Request(_) => "request-4",
             Self::Decision => "decision",
             Self::Automation => "automation",
             Self::Prompt => "prompt",
@@ -92,8 +106,8 @@ pub(super) struct Lanes {
     /// Custom endpoint saves and extensions ledger changes run on this lane, off the frame and input
     /// path.
     pub(super) host: HostLane,
-    /// What the requests of the engine are about is looked up on this lane.
-    pub(super) request: HostLane,
+    /// What the requests of the engine are about is looked up on these lanes.
+    pub(super) request: [HostLane; LOOK_UPS],
     /// Approval decisions, the fence advances of the desk and the changes of its saved rules.
     pub(super) decision: HostLane,
     /// Automation ledger changes, the start of a run among them.
@@ -129,7 +143,7 @@ impl Lanes {
     fn start(diagnostics: &RuntimeDiagnostics) -> Self {
         Self {
             host: LaneName::Host.start(diagnostics),
-            request: LaneName::Request.start(diagnostics),
+            request: LaneName::REQUESTS.map(|lane| lane.start(diagnostics)),
             decision: LaneName::Decision.start(diagnostics),
             automation: LaneName::Automation.start(diagnostics),
             prompt: LaneName::Prompt.start(diagnostics),
@@ -148,6 +162,7 @@ impl Lanes {
 /// What the host has for every use case and none of them owns.
 pub(super) struct Kernel {
     pub(super) lanes: Lanes,
+    pub(super) look_ups: LookUps,
     /// How much work the lanes were ever given; a data clear tells by it whether anything ran beside
     /// its last wipe.
     pub(super) submitted: u64,
@@ -184,6 +199,7 @@ impl Kernel {
     ) -> Self {
         Self {
             lanes: Lanes::start(&diagnostics),
+            look_ups: LookUps::default(),
             submitted: 0,
             ticker: None,
             instance: None,

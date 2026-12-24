@@ -130,6 +130,7 @@ mod input;
 mod kernel;
 mod links;
 mod local_import;
+mod look_ups;
 pub(crate) mod memory_worker;
 mod models;
 pub(crate) mod pages;

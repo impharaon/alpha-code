@@ -2093,8 +2093,7 @@ mod launch_inputs {
             assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
             String::from_utf8(ran.stdout).unwrap().trim().to_owned()
         };
-        let named =
-            |directory: &CanonicalDirectory| project_of(directory, None).map(|project| project.as_str().to_owned());
+        let named = |directory: &CanonicalDirectory| project_of(directory).map(|project| project.as_str().to_owned());
 
         let plain = folder("plain");
         let sha1 = "console.log(crypto.createHash('sha1').update(process.argv[1]).digest('hex'))";
@@ -2130,7 +2129,7 @@ mod launch_inputs {
         let rule = CapabilityRule { selector, effect: RuleEffect::Allow, binding_evidence_digest: None };
         let approvals = ProjectDirectoryApprovals {
             local: LocalDirectoryApprovals { stores: &stores, account: Some(one.clone()) },
-            engines: project_of(&repository, None),
+            engines: project_of(&repository),
             engine: None,
         };
         approvals.persist_folder_rule(&scope, &rule).unwrap();

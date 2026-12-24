@@ -161,18 +161,19 @@ impl EngineProjects {
         Self(engine)
     }
 
-    /// See [`codepuppy_engine::project_of`]. None is started to say it.
-    pub fn name(&self, directory: &CanonicalDirectory) -> Option<ProjectId> {
+    /// What the engine that has `directory` open calls its project, or the next one to open it will. None is
+    /// started to say it, and none is held while the folder itself is looked at, which may never answer.
+    pub fn name(self, directory: &CanonicalDirectory) -> Option<ProjectId> {
         let demand = EngineDemand {
             policy: ActivationPolicy::OnEvent,
             reason: ActivationReason::RequiredHook,
             ..EngineDemand::user("permissions.project")
         };
-        let running = self.0.as_ref().and_then(|engine| Some((engine, engine.running_generation()?)));
-        let told = running.and_then(|(engine, generation)| {
-            engine.on_connection_of(generation, demand, |engine| codepuppy_engine::project_of(directory, Some(engine)))
+        let told = self.0.and_then(|engine| {
+            let running = engine.running_generation()?;
+            engine.on_connection_of(running, demand, |engine| codepuppy_engine::project_opened_by(engine, directory))?
         });
-        told.unwrap_or_else(|| codepuppy_engine::project_of(directory, None))
+        told.unwrap_or_else(|| codepuppy_engine::project_of(directory))
     }
 }
 

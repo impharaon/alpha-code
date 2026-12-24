@@ -29,6 +29,7 @@ use feature_models::{CustomProviderField, CustomProviderForm, FormProblem};
 
 use super::account::AccountEffect;
 use super::cloud::renewed;
+use super::engine_events::not_started;
 use super::receipts::nothing;
 use super::workspace::store_app_state;
 use super::*;
@@ -984,8 +985,7 @@ impl HostCore {
         let demand = EngineDemand { subject: "models.register", ..DISCOVERY };
         let register = move || -> Settle<ModelsScope> {
             let started = engine.request_blocking(LeaseOwner::Application, demand).map(|held| engine.give_back(held));
-            let offline = started.is_err();
-            Box::new(move |_, _, _| offline.then_some(HostError::Control(ControlFailure::EngineOffline)))
+            Box::new(move |_, _, _| started.err().map(|error| not_started(&error)))
         };
         // A lane that takes nothing now is asked again by the next send on such a model.
         self.submit(Job::on(LaneName::Engine, register).asked_in(window)).ok();

@@ -339,13 +339,16 @@ pub struct HeadlessSummary {
 
 impl std::fmt::Display for HeadlessSummary {
     /// One line for the smoke run's stdout, e.g.
-    /// `headless-smoke surface=Settings section=Memory refused-links=0 elements=42`.
+    /// `headless-smoke surface=Settings section=Memory refused-links=0 version=0.4.0 elements=42`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let section = self.settings_section.map_or_else(|| "-".to_owned(), |section| format!("{section:?}"));
         write!(
             f,
-            "headless-smoke surface={:?} section={section} refused-links={} elements={}",
-            self.surface, self.refused_links, self.elements
+            "headless-smoke surface={:?} section={section} refused-links={} version={} elements={}",
+            self.surface,
+            self.refused_links,
+            env!("CARGO_PKG_VERSION"),
+            self.elements
         )
     }
 }

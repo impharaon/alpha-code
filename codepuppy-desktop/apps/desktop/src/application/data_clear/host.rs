@@ -24,7 +24,7 @@ impl HostCore {
 
     /// Starts the clear `window` pressed for and returns at once.
     pub(in crate::application) fn press_clear(&mut self, window: WindowId, level: ClearLevel) -> Result<(), HostError> {
-        self.lane(LaneName::Engine).has_room()?;
+        self.kernel.lanes.engine.has_room()?;
         let data = level == ClearLevel::Data;
         let running = Running {
             engine: self.server.engine().cloned(),
@@ -115,7 +115,7 @@ impl HostCore {
         self.absorb_settings();
         self.settings.pending() > 0
             || self.conversation.is_starting()
-            || LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0)
+            || self.has_work()
             || self.server.engine().is_some_and(|engine| !engine.registry().is_dormant(ResourceKind::Engine))
     }
 

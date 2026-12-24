@@ -68,6 +68,11 @@ impl HostCore {
         }
     }
 
+    /// Whether a lane has work that did not end.
+    pub(super) fn has_work(&mut self) -> bool {
+        LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0)
+    }
+
     /// Waits for every prompt on its way, then for every other queued job and for what the start
     /// still restores. For a data clear, tests and shutdown: engine events use
     /// [`Self::finish_jobs`], so a slow prompt never holds them up.
@@ -89,7 +94,7 @@ impl HostCore {
         self.finish_jobs();
         self.show_answered();
         // The cloud lane, and what a job that ended handed to another lane.
-        while LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0) {
+        while self.has_work() {
             for lane in LaneName::ALL {
                 let ended = self.lane(lane).finish();
                 self.absorb_jobs(ended);

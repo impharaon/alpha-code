@@ -9,12 +9,13 @@
 use std::rc::Rc;
 
 use rune::{
-    Color, Cursor, Drag, El, Key, KeyEvent, Mods, Phase, ScrollSpec, Shadow, TextStyle, Tx, col, el, icon, row, text,
+    Color, Cursor, Drag, El, Key, KeyEvent, Mods, Phase, ScrollSpec, Shadow, Side, TextStyle, Tx, col, el, icon, row,
+    text,
 };
 
 use crate::Role;
 use crate::columns::{Column, MODE_BAR_WIDTH, RAIL_MIN_WIDTH, SIDEBAR_MIN_WIDTH};
-use crate::components::overlay_layer;
+use crate::components::{keys::caps, overlay_layer};
 use crate::icons::IconName;
 use crate::theme::{ColorMode, DesktopTheme, Swatch};
 use crate::widgets::control_label;
@@ -375,6 +376,7 @@ where
         .role(Role::Button.aria())
         .label(name)
         .help(name)
+        .help_side(Side::Right)
         .focusable(true)
         .press_on_return()
         .size(34.0, 34.0)
@@ -393,16 +395,13 @@ where
 {
     let (colours, palette) = (colours(theme), theme.palette);
     let (on_intent, key) = (Rc::clone(on_intent), mode.key);
-    let help = match &mode.shortcut {
-        Some(shortcut) => format!("{} {shortcut}", mode.label),
-        None => mode.label.to_owned(),
-    };
     let ink = if mode.is_selected { palette.text_primary } else { palette.text_secondary };
     let button = el()
         .key(key)
         .role(Role::Button.aria())
         .label(mode.label)
-        .help(help)
+        .help(mode.label)
+        .help_side(Side::Right)
         .focusable(true)
         .press_on_return()
         .a11y_selected(mode.is_selected)
@@ -411,6 +410,10 @@ where
         .center()
         .child(icon(mode.icon.drawing(18.0), 18.0).color(ink.color()))
         .on_press(move |state: &mut S| on_intent(state, FrameIntent::Pressed(key)));
+    let button = match &mode.shortcut {
+        Some(shortcut) => button.help_keys(caps(shortcut)),
+        None => button,
+    };
     let button = if mode.is_selected {
         button.fill(palette.canvas.color()).border(1.0, colours.divider.color())
     } else {

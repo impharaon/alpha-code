@@ -134,6 +134,27 @@ fn tab_to(rt: &mut Runtime<Window>, target: &str) {
     panic!("{target} is not reachable with Tab");
 }
 
+/// What a button of the narrow bar is called stands right of it with its shortcut, as in the released client:
+/// over the first one macOS has the buttons that close, minimise and zoom the window.
+#[test]
+fn what_a_button_of_the_narrow_bar_is_called_stands_right_of_it() {
+    let mut rt = runtime(Window::new());
+    for (key, name) in MODES.map(|(key, name, _)| (key, name)).into_iter().chain([(ACCOUNT_KEY, "user")]) {
+        rt.pointer_move(900.0, 400.0);
+        settle(&mut rt);
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_move(x, y);
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (words, place) = rt.help_tooltip().unwrap_or_else(|| panic!("{key} is not named"));
+        let shortcut = if key == ACCOUNT_KEY { Vec::new() } else { caps("⌘1") };
+        assert_eq!(words, std::iter::once(String::from(name)).chain(shortcut).collect::<Vec<_>>().join(" "));
+        let button = rect(&rt, key);
+        assert!(place[0] >= button[0] + button[2], "{key}: {place:?} is not right of {button:?}");
+    }
+}
+
 /// The measures of the released client: the title bar, the narrow bar, the sidebar, the page and the rail.
 #[test]
 fn the_places_are_where_the_released_client_has_them() {

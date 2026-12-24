@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_account::AuthState;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::{AutomationId, WindowId};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, WindowId};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
@@ -30,6 +30,7 @@ use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionS
 use codepuppy_ui::Message;
 use codepuppy_workspace::{ClearAbortReason, ClearPhase, ClearSubsystem};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
+use feature_conversation::FeatureAction as ConversationAction;
 use feature_settings::{FeatureAction as SettingsAction, FontSlot};
 use production::*;
 use support::*;
@@ -89,6 +90,11 @@ fn start(outside: &Outside, root: &TempRoot, terminals: &Arc<Terminals>) -> (Des
 
 fn is_over(host: &DesktopHost) -> bool {
     matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+}
+
+/// Whether the step that empties the data root has ended while the host has not looked since.
+fn unheard_wipe(host: &DesktopHost) -> bool {
+    host.runtime_diagnostics().lane_loads()["engine"].unread == 1
 }
 
 /// Presses for a data clear in `window` and waits for its end, which it returns.
@@ -152,7 +158,7 @@ fn an_account_that_signs_in_while_the_data_root_is_emptied_is_gone_with_it() {
     poll_until(&host, "the wipe", |host| matches!(host.clear_phase(), ClearPhase::Wiping { .. }));
     // The step that empties the data root ends; the host hears of it once it looks again, which it does
     // not before the account is signed in.
-    std::thread::sleep(Duration::from_millis(100));
+    wait("the end of the wipe", &|| unheard_wipe(&host));
     host.account_action(window, AccountAction::SignIn(AccountEditionChoice::Intl)).unwrap();
     wait("the authorize page", &|| !outside.browser.opened().is_empty());
     outside.http.answer(200, &token_response(SUBJECT));
@@ -167,6 +173,43 @@ fn an_account_that_signs_in_while_the_data_root_is_emptied_is_gone_with_it() {
     drop((rt, host));
     let (reopened, _, _rt) = start(&outside, &root, &Arc::default());
     assert_eq!(reopened.account_snapshot().unwrap().auth_state, AuthState::SignedOut);
+}
+
+/// The files are gone and the host has not heard of it when another window goes on: what it typed until the
+/// wipe goes, and what it types from then on is not of the data root that went. So it is when something was
+/// saved beside, which has the data root emptied once more.
+#[test]
+fn what_is_typed_after_the_data_root_was_emptied_stays() {
+    for saves in [false, true] {
+        let root = TempRoot::new("clear-typing", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let (host, window, _rt) = start(&outside, &root, &Arc::default());
+        let project = TempRoot::new("clear-typing-project", BuildChannel::Dev);
+        fs::create_dir_all(&project.path).unwrap();
+        let project = CanonicalDirectory::new(project.path.to_string_lossy()).unwrap();
+        let shell = host.open_window_in(project);
+        let other = shell.window();
+        let _drawn = runtime(shell, false);
+        poll_until(&host, "the project", |host| host.chat(other).is_some());
+        let type_in = |text: &str| host.conversation_action(other, ConversationAction::EditDraft(text.to_owned()));
+        type_in("before the wipe").unwrap();
+        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        poll_until(&host, "the wipe", |host| matches!(host.clear_phase(), ClearPhase::Wiping { .. }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !unheard_wipe(&host) {
+            assert!(Instant::now() < deadline, "the wipe does not end");
+            std::thread::yield_now();
+        }
+        type_in("after the wipe").unwrap();
+        if saves {
+            host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
+        }
+        poll_until(&host, "the clear", is_over);
+        host.flush_background();
+        assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+        assert_eq!(host.draft(other), "after the wipe", "saves: {saves}");
+        assert!(is_empty(&root));
+    }
 }
 
 /// The computer woke up and a due run is being handed to the engine, which the clear ends. The run is still

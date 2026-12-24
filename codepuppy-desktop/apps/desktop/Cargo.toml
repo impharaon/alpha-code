@@ -94,6 +94,10 @@ name = "appearance"
 path = "../../tests/scenarios/appearance.rs"
 
 [[test]]
+name = "superseded_work"
+path = "../../tests/scenarios/superseded_work.rs"
+
+[[test]]
 name = "data_clear"
 path = "../../tests/scenarios/data_clear.rs"
 

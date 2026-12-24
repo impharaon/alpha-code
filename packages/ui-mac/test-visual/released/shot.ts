@@ -59,6 +59,7 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   settings: { go: button("设置"), sees: ["语言"] },
   account: { go: section("账户与用量"), sees: ["账单", "¥1,000.00"] },
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
+  "extensions-installed": { go: button("定制中心"), sees: ["搜索连接器", "开发工具包"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
   "chat-menu": { go: chatMenu, sees: ["复制对话内容"] },
   rename: { go: inChatMenu("重命名"), sees: ["重命名对话"] },

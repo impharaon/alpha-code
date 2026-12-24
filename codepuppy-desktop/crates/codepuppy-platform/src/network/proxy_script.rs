@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::http::system_curl;
+use super::http::{config_value, system_curl};
 use super::user_proxy::{Route, routes_of_script};
 use crate::subprocess::{ToolRun, run};
 
@@ -109,14 +109,16 @@ impl Fetched {
     }
 }
 
-/// The script at `url`, which is reached without a proxy.
+/// The script at `url`, which is reached without a proxy. Curl reads the address, in which there may be a login:
+/// what a program is started with is for everybody to see.
 fn fetch(url: &str) -> Option<String> {
     let seconds = FETCHED_WITHIN.as_secs().to_string();
     let options = ["--disable", "--silent", "--fail", "--location", "--proto", "=http,https", "--noproxy", "*"];
+    let options = options.into_iter().chain(["--max-time", &seconds, "--config", "-"]);
     let output = run(ToolRun {
         program: &system_curl(),
-        args: options.into_iter().chain(["--max-time", &seconds, "--url", url]).map(Into::into).collect(),
-        stdin: Vec::new(),
+        args: options.map(Into::into).collect(),
+        stdin: format!("url = {}\n", config_value(url)?).into_bytes(),
         timeout: FETCHED_WITHIN + Duration::from_secs(1),
         stdout_cap: SCRIPT_CAP,
     });
@@ -145,6 +147,23 @@ fn run_script(script: &str, address: &str, within: Duration) -> Option<String> {
 mod tests {
     use super::*;
     use crate::network::test_server::{Reply, TestServer};
+
+    /// The address of a script may hold a name and a password, and every program sees how another was started.
+    #[test]
+    fn nobody_sees_the_address_a_script_is_fetched_from() {
+        let server = TestServer::start(vec![Reply::Hang]);
+        let url = format!("http://me:pac-secret-7261@127.0.0.1:{}/a\"b.pac", server.port);
+        let fetching = thread::spawn(move || fetch(&url));
+        let asked = server.next_request();
+        assert!(asked.request_line().starts_with("GET /a"), "{}", asked.request_line());
+        assert_eq!(asked.header("Authorization").as_deref(), Some("Basic bWU6cGFjLXNlY3JldC03MjYx"));
+        let running = std::process::Command::new("/bin/ps").args(["-Awwo", "args="]).output().unwrap();
+        let running = String::from_utf8_lossy(&running.stdout).into_owned();
+        assert!(running.lines().any(|line| line.contains("curl")), "it is being fetched");
+        assert!(!running.contains("pac-secret-7261"), "it stands in the arguments of a program");
+        drop(server);
+        fetching.join().unwrap();
+    }
 
     #[test]
     fn a_script_counts_until_its_server_has_given_a_newer_one() {

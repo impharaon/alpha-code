@@ -2143,6 +2143,32 @@ mod tests {
         Ends(over, Some(std::thread::spawn(ends)))
     }
 
+    /// What becomes of a wake. One that stays more than three times as long as it may, on the clock of
+    /// `world`, is ended as a user would: by opening the application.
+    fn woken(world: &World, host: &DesktopHost) -> Woken {
+        let (clock, over) = (world.clock.clone(), Arc::new(AtomicBool::new(false)));
+        let latest = clock.now_utc().epoch_millis() + 3 * i64::try_from(GIVES_UP_AFTER.as_millis()).unwrap();
+        // Where nothing moves that clock.
+        let until = Instant::now() + Duration::from_secs(60);
+        std::thread::scope(|scope| {
+            scope.spawn({
+                let over = over.clone();
+                move || {
+                    while !over.load(Ordering::SeqCst) {
+                        if clock.now_utc().epoch_millis() > latest || Instant::now() > until {
+                            starts_again(world, crate::LaunchMode::Window);
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            });
+            let woken = host.run_woken();
+            over.store(true, Ordering::SeqCst);
+            woken
+        })
+    }
+
     #[test]
     fn a_process_the_system_starts_does_what_is_due_without_a_window_and_ends() {
         let world = World::new("woken").with_hourly();
@@ -2151,7 +2177,7 @@ mod tests {
         let host = world.start();
         host.wake_by(jobs.wakes());
         let ends = ends_every_turn(&world);
-        assert_eq!(host.run_woken(), Woken::Done);
+        assert_eq!(woken(&world, &host), Woken::Done);
         drop(ends);
         assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
         assert_eq!(world.inbox().counts(), (1, 1, 1));
@@ -2163,11 +2189,12 @@ mod tests {
         // The next one comes when nothing is due.
         let host = world.start();
         let since = Instant::now();
-        assert_eq!(host.run_woken(), Woken::Done);
+        assert_eq!(woken(&world, &host), Woken::Done);
         assert!(since.elapsed() < Duration::from_secs(3), "it stays {:?}", since.elapsed());
         assert_eq!((runs(&host).len(), world.engines.starts().len()), (1, 1));
         // And one without anything to do at all.
-        assert_eq!(World::new("woken-for-nothing").start().run_woken(), Woken::Done);
+        let idle = World::new("woken-for-nothing");
+        assert_eq!(woken(&idle, &idle.start()), Woken::Done);
     }
 
     #[test]
@@ -2180,7 +2207,7 @@ mod tests {
         world.engines.go_offline(true);
         let ends = ends_every_turn(&world);
         let began = world.clock.now_utc().epoch_millis();
-        assert_eq!(host.run_woken(), Woken::Done);
+        assert_eq!(woken(&world, &host), Woken::Done);
         let stayed = Duration::from_millis((world.clock.now_utc().epoch_millis() - began).unsigned_abs());
         assert!(stayed >= GIVES_UP_AFTER && stayed < 2 * GIVES_UP_AFTER, "it stayed {stayed:?}");
         assert!(world.engines.starts().len() > 1, "it tried once only");
@@ -2189,7 +2216,7 @@ mod tests {
         host.shutdown(PATIENCE);
         drop(host);
         let host = world.start();
-        assert_eq!(host.run_woken(), Woken::Done);
+        assert_eq!(woken(&world, &host), Woken::Done);
         drop(ends);
         assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
     }

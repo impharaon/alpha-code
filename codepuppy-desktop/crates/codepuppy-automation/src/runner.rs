@@ -233,6 +233,11 @@ pub struct LinkedCloudJob {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RunFailureReason {
+    /// Its slot came and there was no engine to start it. The slot stays due, and the run that starts for it
+    /// after all takes the place of this one.
+    NotStarted,
+    /// The same with an engine that did not confirm what it has to know before a run is sent to it.
+    NotReady,
     /// The engine definitely refused to stage the prompt.
     EngineRefused,
     /// The staging receipt was lost and the engine has no such item; nothing ran.
@@ -310,6 +315,11 @@ pub struct RunRecord {
 
 impl RunRecord {
     /// Whether a cloud job of this run has not ended. One in `abandoned` is not waited for.
+    /// Whether nothing ever started for its slot.
+    fn is_unstarted(&self) -> bool {
+        matches!(self.phase, RunPhase::Failed { reason: RunFailureReason::NotStarted | RunFailureReason::NotReady })
+    }
+
     fn waits_for_cloud(&self, abandoned: &BTreeSet<CloudJobId>) -> bool {
         self.cloud_jobs.iter().any(|linked| !linked.state.is_terminal() && !abandoned.contains(&linked.job))
     }
@@ -715,13 +725,60 @@ impl AutomationService {
         self.begin(&slot, ctx)
     }
 
+    /// Puts on record that what was due at `at` got no engine because of `reason`. It stays due: the next tick
+    /// starts it, for as long as its task makes up for a slot that late.
+    pub fn record_unstarted(
+        &mut self,
+        at: UtcTimestamp,
+        reason: RunFailureReason,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let mut unstarted = Vec::new();
+        for entry in self.document.tasks.iter().filter(|entry| !entry.asks_for_no_sandbox()) {
+            let (task, busy) = (&entry.task, self.busy(&entry.task.id));
+            let queued = task.queued.as_ref().filter(|_| busy == Busy::Idle);
+            let (slot, catch_up) = match (queued, evaluate(&task.schedule_state(), at, ctx.zone, busy).action) {
+                (Some(queued), _) => (queued.slot, queued.catch_up),
+                (None, DueAction::Fire(slot)) => (slot.slot, slot.catch_up),
+                (None, _) => continue,
+            };
+            let run_id = run_id_for(&task.id, slot)?;
+            if self.run(&run_id).is_some() {
+                continue;
+            }
+            unstarted.push(RunRecord {
+                run_id: run_id.clone(),
+                automation: task.id.clone(),
+                slot,
+                catch_up,
+                staged: StagedPromptRef {
+                    run_id,
+                    session_id: ctx.ids.mint_session_id()?,
+                    message_id: ctx.ids.mint_message_id()?,
+                },
+                phase: RunPhase::Failed { reason },
+                started_at: at,
+                updated_at: at,
+                cloud_jobs: Vec::new(),
+                summary: None,
+            });
+        }
+        if unstarted.is_empty() {
+            return Ok(());
+        }
+        let tasks: BTreeSet<AutomationId> = unstarted.iter().map(|run| run.automation.clone()).collect();
+        self.document.runs.extend(unstarted);
+        tasks.iter().for_each(|task| self.prune_history(task));
+        self.persist(ctx)
+    }
+
     /// Starts the run of `slot` unless the slot already has one. The run is recorded before
     /// staging; if it cannot be recorded, or the engine does not confirm that it is unattended,
     /// nothing is sent and the slot has no run. One of a task that asks for no sandbox is recorded as
     /// refused, and nothing else happens.
     pub fn begin(&mut self, slot: &DueSlot, ctx: &AutomationContext<'_>) -> Result<BeginOutcome, DomainError> {
         let run_id = run_id_for(&slot.automation, slot.slot)?;
-        if let Some(existing) = self.run(&run_id) {
+        if let Some(existing) = self.run(&run_id).filter(|run| !run.is_unstarted()) {
             return Ok(BeginOutcome::Duplicate { run_id, phase: existing.phase.clone() });
         }
         let entry = self.entry(&slot.automation).ok_or(DomainError::UnknownAutomation)?;
@@ -746,6 +803,8 @@ impl AutomationService {
         };
         let now = ctx.clock.now_utc();
         let refusal = RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused };
+        let unstarted = self.document.runs.iter().position(|run| run.run_id == run_id);
+        let unstarted = unstarted.map(|at| self.document.runs.remove(at));
         self.document.runs.push(RunRecord {
             run_id: run_id.clone(),
             automation: slot.automation.clone(),
@@ -760,6 +819,7 @@ impl AutomationService {
         });
         if let Err(error) = self.persist(ctx) {
             self.document.runs.pop();
+            self.document.runs.extend(unstarted);
             self.tell_unattended(ctx);
             return Err(error);
         }
@@ -1068,7 +1128,15 @@ impl AutomationService {
                 report.queued += 1;
             }
             DueAction::SkipOverlap { .. } => report.skipped_overlap += 1,
-            DueAction::SkipMissed { missed } => report.skipped_missed = report.skipped_missed.saturating_add(missed),
+            DueAction::SkipMissed { missed } => {
+                report.skipped_missed = report.skipped_missed.saturating_add(missed);
+                // It is too late now for one that could not start, which is the end of it.
+                if let Some(run) = previous_due.and_then(|due| run_id_for(id, due).ok())
+                    && self.run(&run).is_some_and(RunRecord::is_unstarted)
+                {
+                    self.has_ended(&run);
+                }
+            }
         }
         Ok(())
     }

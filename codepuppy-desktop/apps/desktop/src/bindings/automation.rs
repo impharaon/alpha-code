@@ -9,6 +9,7 @@ use codepuppy_automation::{
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, CloudJobId};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::system::notifications::{Notice, NotificationTarget};
 use codepuppy_ui::components::{SaveStatus, Status};
 use codepuppy_ui::{IconName, Locale, Message, Tone};
@@ -481,8 +482,10 @@ impl Shown<'_> {
                 GONE => Message::AutomationCloudGone,
                 _ => Message::AutomationCloudStopped,
             },
-            None if self.view.may_not_wake() => Message::AutomationWakesRefused,
-            None => return None,
+            None => match self.view.wakes_refused()? {
+                SystemFailure::NotPermitted => Message::AutomationWakesRefused,
+                _ => Message::AutomationWakesFailed,
+            },
         };
         Some(Remark { tone: Tone::Warning, words })
     }
@@ -627,7 +630,7 @@ const fn is_over(run: LastRun<'_>) -> bool {
 /// How long a run took, in milliseconds.
 fn duration(run: &RunRecord) -> Option<i64> {
     let took = run.updated_at.epoch_millis().saturating_sub(run.started_at.epoch_millis());
-    (run.phase.is_terminal() && took >= 0).then_some(took)
+    (run.phase.is_terminal() && was_admitted(&run.phase) && took >= 0).then_some(took)
 }
 
 /// `02:14`, or `1:02:14` from an hour on.
@@ -642,7 +645,9 @@ const fn was_admitted(phase: &RunPhase) -> bool {
     !matches!(
         phase,
         RunPhase::Failed {
-            reason: RunFailureReason::EngineRefused
+            reason: RunFailureReason::NotStarted
+                | RunFailureReason::NotReady
+                | RunFailureReason::EngineRefused
                 | RunFailureReason::NotAdmitted
                 | RunFailureReason::UnsandboxedRefused
         }
@@ -698,6 +703,12 @@ fn result_label(run: &RunRecord, locale: Locale) -> Option<String> {
         RunPhase::Succeeded { .. } => run.summary.clone().or_else(|| said("已完成", "Done")),
         RunPhase::Cancelled => said("你停止了这次运行", "You stopped this run"),
         RunPhase::Failed { reason } => match reason {
+            RunFailureReason::NotStarted => {
+                said("到点时引擎没有启动，这次没有运行", "The engine didn’t start when this was due, so nothing ran")
+            }
+            RunFailureReason::NotReady => {
+                said("到点时引擎没有准备好，这次没有运行", "The engine wasn’t ready when this was due, so nothing ran")
+            }
             RunFailureReason::TooLong => said("超过了单次最长运行时间", "It took longer than one run may"),
             RunFailureReason::BlockedByModeration => said("内容未通过安全审核", "The content was blocked"),
             RunFailureReason::UnsandboxedRefused => Some(unsandboxed_note(locale).to_owned()),

@@ -21,15 +21,16 @@ use std::time::Duration;
 
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
-    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, RecoveredRun, RunPhase,
-    RunRecord, Snapshot, StageRequest, StagedProbe, TaskEdit, TaskOptions, TurnOutcome, UnattendedRun,
-    UnattendedRunsPort,
+    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, RecoveredRun,
+    RunFailureReason, RunPhase, RunRecord, Snapshot, StageRequest, StagedProbe, TaskEdit, TaskOptions, TurnOutcome,
+    UnattendedRun, UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId,
     StagedPromptRef,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::primitives::{AmbiguousCause, LeaseGeneration, LeaseOwner, MutationFailure};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState};
 use codepuppy_contracts::system::SystemFailure;
@@ -297,6 +298,9 @@ struct Watched {
     asked: Option<MonotonicInstant>,
     /// When the time zone was last read.
     zone_read: Option<MonotonicInstant>,
+    /// Since when a run is due that cannot ask for an engine yet, or when it was last put on record that it
+    /// does not start.
+    waits: Option<MonotonicInstant>,
     /// The system is being asked to start the application when something is due.
     registering: bool,
     /// What it was last asked for, and what it said.
@@ -337,6 +341,22 @@ impl ScheduleTurn {
     /// The turn failed: a due slot stays due and is tried again after [`RETRY_AFTER`].
     pub(crate) fn failed(&self, at: MonotonicInstant) {
         self.0.watched().failed = Some(at);
+    }
+
+    /// The run that is due waits for what an engine needs to know. Whether it has for so long that whoever
+    /// looks should read of it.
+    pub(crate) fn waits(&self, at: MonotonicInstant) -> bool {
+        let mut watched = self.0.watched();
+        let is_long = rested(at, Some(*watched.waits.get_or_insert(at)), RETRY_AFTER);
+        if is_long {
+            watched.waits = Some(at);
+        }
+        is_long
+    }
+
+    /// It has all that and asks for its engine.
+    pub(crate) fn asks(&self) {
+        self.0.watched().waits = None;
     }
 }
 
@@ -664,6 +684,17 @@ impl AutomationHost {
         self.tick(owner, ids, clock).map(|_| ())
     }
 
+    /// Puts on record that what was due at `at` got no engine because of `reason`. It stays due.
+    pub(crate) fn record_unstarted(
+        &mut self,
+        at: UtcTimestamp,
+        reason: RunFailureReason,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        self.with(false, ids, clock, |service, ctx| service.record_unstarted(at, reason, ctx))
+    }
+
     /// Records what the cloud reported about a job the run of `session` started.
     pub(crate) fn record_cloud_job(
         &mut self,
@@ -794,10 +825,9 @@ impl AutomationView {
         self.wakes.is_some()
     }
 
-    /// Whether the system does not start the application when something is due, because the user or somebody
-    /// who manages the computer does not let it.
-    pub(crate) fn may_not_wake(&self) -> bool {
-        matches!(&self.watch.watched().registered, Some((_, Err(SystemFailure::NotPermitted))))
+    /// Why the system does not start the application when something is due, if it does not.
+    pub(crate) fn wakes_refused(&self) -> Option<SystemFailure> {
+        self.watch.watched().registered.as_ref().and_then(|(_, said)| said.err())
     }
 
     /// Why nothing can run while the ledger is unreadable.

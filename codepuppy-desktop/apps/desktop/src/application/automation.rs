@@ -10,9 +10,10 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use codepuppy_automation::LinkedCloudJob;
+use codepuppy_automation::{DomainError as LedgerError, LinkedCloudJob, RunFailureReason};
 use codepuppy_cloud::JobStatus;
 use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId, EnginePurpose};
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_session::timeline::PartPayload;
 use feature_automation::{Row, RunRef};
@@ -185,6 +186,8 @@ pub(super) enum AutomationEffect {
     ShowRun { window: WindowId, run: AutomationRunId },
     /// End a schedule of the cloud that no automation has: it was made for one that could not be written.
     EndSchedule(CloudScheduleId),
+    /// Put on record that what was due then got no engine, and why.
+    NotStarted(UtcTimestamp, RunFailureReason),
 }
 
 impl AutomationScope {
@@ -344,6 +347,7 @@ impl HostCore {
             AutomationEffect::ReadBack => self.automation.read_back(),
             AutomationEffect::ShowReport { window, report } => self.show_report(window, report)?,
             AutomationEffect::EndSchedule(schedule) => self.end_schedule(schedule),
+            AutomationEffect::NotStarted(at, reason) => self.record_unstarted(at, reason),
             // One without a report is on the page as it ended.
             AutomationEffect::ShowRun { window, run } => {
                 if self.automation.view.open_report(&run).is_ok() {
@@ -573,14 +577,18 @@ impl HostCore {
             });
             return self.automation_job(look).is_ok();
         }
-        if need != ScheduleNeed::Ledger && !self.start.account_known() {
-            // An engine is not started signed out only because nobody looked who is signed in. What
-            // is due stays due.
-            return self.look_who_is_signed_in();
+        let (starts, at) = (need == ScheduleNeed::Start, self.kernel.clock.now_utc());
+        let knows_the_account = need == ScheduleNeed::Ledger || self.start.account_known();
+        // An engine is not started signed out only because nobody looked who is signed in, and it finds the
+        // models of the user, as one that starts for a chat does. What is due stays due.
+        if !knows_the_account || (starts && !self.models.is_known()) {
+            if starts && turn.waits(self.kernel.clock.monotonic()) {
+                self.record_unstarted(at, RunFailureReason::NotStarted);
+            }
+            return if knows_the_account { self.look_which_models_there_are() } else { self.look_who_is_signed_in() };
         }
-        if need == ScheduleNeed::Start && !self.models.is_known() {
-            // It finds the models of the user, as one that starts for a chat does.
-            return self.look_which_models_there_are();
+        if starts {
+            turn.asks();
         }
         let awaited = self.automation.view.awaited_cloud_jobs().into_iter();
         let abandoned: BTreeSet<CloudJobId> = awaited.filter(|job| !self.cloud_job_followed(job)).collect();
@@ -590,6 +598,15 @@ impl HostCore {
         let settled = move |own: &mut Own<'_, AutomationScope>, effects: &mut Effects, result| {
             if let Err(error) = result {
                 turn.failed(own.clock.monotonic());
+                // What cannot be written now is no news of the engine, and could not be put on record either.
+                if starts
+                    && !matches!(
+                        error,
+                        AutomationError::Domain(LedgerError::Storage(_) | LedgerError::StorageUnconfirmed)
+                    )
+                {
+                    effects.look_again(AutomationEffect::NotStarted(at, unstarted_because(&error)));
+                }
                 // Nobody pressed anything, so every window that shows the automations says why none runs.
                 effects.settle(HostEffect::TellPage {
                     surface: Surface::Automations,
@@ -609,6 +626,13 @@ impl HostCore {
             }
         };
         queued.is_ok()
+    }
+
+    /// Has the ledger say that what was due at `at` got no engine, for whoever looks at it later. A lane that
+    /// cannot take it is offered it again after the next attempt.
+    fn record_unstarted(&mut self, at: UtcTimestamp, reason: RunFailureReason) {
+        let record = AutomationJob::unasked(move |host, ids, clock| host.record_unstarted(at, reason, ids, clock));
+        self.automation_job(record).ok();
     }
 
     /// Queues the restore of the stored sign-in, which a start without a window leaves alone until
@@ -675,6 +699,14 @@ impl HostCore {
             instant: self.kernel.clock.monotonic(),
             locale: state.summary.locale,
         })
+    }
+}
+
+/// What a run that `error` kept from starting is on record with.
+const fn unstarted_because(error: &AutomationError) -> RunFailureReason {
+    match error {
+        AutomationError::Domain(_) => RunFailureReason::NotReady,
+        AutomationError::EngineOffline | AutomationError::LedgerUnreadable(_) => RunFailureReason::NotStarted,
     }
 }
 
@@ -845,8 +877,8 @@ mod tests {
 
     use codepuppy_automation::{
         AutomationEnginePort, AutomationStoragePort, AutomationTask, CatchUpPolicy, CloudJobState, CloudJobSteps,
-        EndedRun, EngineRefusal, LocalZone, OverlapPolicy, RunFailureReason, RunPhase, RunRecord, ScheduleSpec,
-        StageRequest, StagedProbe, TaskEdit, TurnOutcome,
+        EndedRun, EngineRefusal, LocalZone, OverlapPolicy, RunPhase, RunRecord, ScheduleSpec, StageRequest,
+        StagedProbe, TaskEdit, TurnOutcome,
     };
     use codepuppy_cloud::{
         CloudAnswer, CloudFailure, CloudRoute, CloudStoragePorts, CloudToolCall, CloudTransportPort,
@@ -859,7 +891,7 @@ mod tests {
     use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::models::EngineModelFacts;
     use codepuppy_contracts::ports::{ManualClock, MonotonicInstant, SequentialIdMint};
-    use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
+    use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::session::{
         ElicitationResolution, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot,
     };
@@ -1923,11 +1955,13 @@ mod tests {
         assert_eq!(host.job_error(window), Some(AutomationError::EngineOffline.into()));
         assert_eq!(host.job_error(elsewhere), None);
         rest(&host);
-        assert_eq!((runs(&host).len(), world.engines.starts().len()), (0, 1), "nothing is recorded or asked again yet");
+        let not_started = RunPhase::Failed { reason: RunFailureReason::NotStarted };
+        assert_eq!((only_run(&host).phase, world.engines.starts().len()), (not_started, 1), "nobody asks again yet");
 
         world.pass(RETRY_AFTER);
         drive(&host, "the run", runs_now);
         assert_eq!((world.inbox().counts(), world.engines.starts().len()), ((1, 1, 1), 2));
+        assert_eq!(runs(&host).len(), 1, "it takes the place of what was on record");
     }
 
     #[test]
@@ -2286,6 +2320,117 @@ mod tests {
         assert_eq!(world.inbox().counts(), (1, 1, 1));
     }
 
+    const NOT_STARTED: &str = "到点时引擎没有启动，这次没有运行";
+
+    /// A6: whoever opens the application afterwards reads that a run was due, and why there was none.
+    #[test]
+    fn a_due_run_that_could_not_start_in_a_wake_is_on_record_with_its_reason() {
+        let world = World::new("woken-in-vain").with_hourly();
+        let center = Center::with(NotificationPermission::Allowed);
+        world.clock.advance_millis(HOUR);
+        let due = world.clock.now_utc();
+        world.engines.go_offline(true);
+        let host = world.start();
+        host.notify_by(center.notices());
+        let ends = ends_every_turn(&world);
+        assert_eq!(woken(&world, &host), Woken::Done);
+        drop(ends);
+        host.shutdown(PATIENCE);
+        drop(host);
+        let told = center.shown();
+        assert_eq!(told.iter().map(|told| told.body.as_str()).collect::<Vec<_>>(), [NOT_STARTED], "it is told once");
+
+        world.engines.go_offline(false);
+        world.clock.advance_millis(HOUR / 6);
+        let host = world.start();
+        host.notify_by(center.notices());
+        let (_, mut rt) = open(&host);
+        rest(&host);
+        redraw(&mut rt);
+        assert_eq!(drawn(&mut rt, "automation/run-0-result").as_deref(), Some(NOT_STARTED));
+        assert!(!has(&mut rt, "automation/run-chat#0"), "there is no chat of it");
+        let run = only_run(&host);
+        assert!(run.phase.is_terminal() && run.slot <= due, "{run:?}");
+        assert_eq!((world.inbox().counts(), center.shown().len()), ((0, 0, 0), 1));
+
+        // The next slot runs as ever.
+        let next = tasks(&host)[0].next_due.unwrap().epoch_millis() - world.clock.now_utc().epoch_millis();
+        world.clock.advance_millis(u32::try_from(next).unwrap());
+        drive(&host, "the next run", runs_now);
+        assert_eq!((runs(&host).len(), world.inbox().counts()), (2, (1, 1, 1)));
+    }
+
+    /// The same where what a start restores does not come: nobody asked for an engine by then.
+    #[test]
+    fn a_due_run_that_waits_in_vain_for_a_slow_disk_is_on_record_too() {
+        let world = World::new("restored-late").with_hourly();
+        world.clock.advance_millis(HOUR);
+        let host = world.start_for_schedule();
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let slow = Job::<AutomationScope>::on(LaneName::Host, move || {
+            held.recv().ok();
+            Box::new(|_, _, _| None)
+        });
+        host.core.borrow_mut().submit(slow.within(&[])).unwrap();
+        (0..50).for_each(|_| turn(&host));
+        assert_eq!(runs(&host), [], "it is on its way");
+        world.pass(RETRY_AFTER);
+        drive(&host, "the record", has_ended);
+        let_go.send(()).unwrap();
+        // It started late and in time all the same, so that is what is on record.
+        drive(&host, "the run", runs_now);
+        assert_eq!((only_run(&host).catch_up, world.inbox().counts()), (false, (1, 1, 1)));
+    }
+
+    /// An engine that starts at the second attempt is no failure anybody hears of.
+    #[test]
+    fn a_run_that_starts_at_the_second_attempt_is_the_only_one_on_record() {
+        let world = World::new("second-attempt").with_hourly();
+        let center = Center::with(NotificationPermission::Allowed);
+        world.clock.advance_millis(HOUR);
+        let host = world.start_for_schedule();
+        host.notify_by(center.notices());
+        world.engines.fail_next();
+        drive(&host, "the first attempt", |_| world.engines.starts().len() == 1);
+        rest(&host);
+        assert!(has_ended(&host), "until then it is on record: {:?}", runs(&host));
+        world.pass(RETRY_AFTER);
+        drive(&host, "the run", runs_now);
+        world.inbox().finish(&only_run(&host), completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        rest(&host);
+        assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
+        assert_eq!((center.shown().len(), center.shown()[0].body.as_str()), (1, "已完成"));
+    }
+
+    /// A6: a system that does not start the application is no secret.
+    #[test]
+    fn a_registration_the_system_refuses_is_said_on_the_page() {
+        for (refusal, words) in [
+            (SystemFailure::NotPermitted, "系统不允许 Code Puppy 在后台启动，退出应用后不会到点运行"),
+            (SystemFailure::Unknown, "没能让系统到点启动 Code Puppy，退出应用后不会到点运行"),
+        ] {
+            let world = World::new("jobs-refused").with_hourly();
+            let jobs = Arc::new(Jobs::default());
+            jobs.refuse(Some(refusal));
+            let host = world.start();
+            host.wake_by(jobs.wakes());
+            let (_, mut rt) = open(&host);
+            rest(&host);
+            redraw(&mut rt);
+            assert!(rt.elements().iter().any(|element| element.text.as_deref() == Some(words)), "{refusal:?}");
+            // One that is paused is not due by itself, whatever the system does.
+            press(&mut rt, "automation/pause-all");
+            rest(&host);
+            jobs.refuse(None);
+            press(&mut rt, "automation/pause-all");
+            rest(&host);
+            assert!(!has(&mut rt, "automation/remark"));
+            host.shutdown(PATIENCE);
+        }
+    }
+
     #[test]
     fn a_wake_gives_up_when_nothing_starts_and_the_next_one_makes_up_for_it() {
         let world = World::new("woken-offline");
@@ -2300,14 +2445,14 @@ mod tests {
         let stayed = Duration::from_millis((world.clock.now_utc().epoch_millis() - began).unsigned_abs());
         assert!(stayed >= GIVES_UP_AFTER && stayed < 2 * GIVES_UP_AFTER, "it stayed {stayed:?}");
         assert!(world.engines.starts().len() > 1, "it tried once only");
-        assert_eq!(runs(&host), [], "nothing is recorded, so the slot is still due");
+        assert_eq!(only_run(&host).phase, RunPhase::Failed { reason: RunFailureReason::NotStarted });
         world.engines.go_offline(false);
         host.shutdown(PATIENCE);
         drop(host);
         let host = world.start();
         assert_eq!(woken(&world, &host), Woken::Done);
         drop(ends);
-        assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
+        assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() }, "it was still due");
     }
 
     /// Another process of the application starts for `mode` on the data root of `world`, and what became of
@@ -2545,7 +2690,8 @@ mod tests {
             world.clock.advance_millis(HOUR);
             drive(&host, "the refusal", |host| host.job_error(window).is_some());
             rest(&host);
-            assert_eq!((runs(&host).len(), world.inbox().counts()), (0, (0, 0, 0)), "nothing waits for a person");
+            let not_ready = RunPhase::Failed { reason: RunFailureReason::NotReady };
+            assert_eq!((only_run(&host).phase, world.inbox().counts()), (not_ready, (0, 0, 0)));
 
             world.pass(RETRY_AFTER);
             drive(&host, "the run", runs_now);
@@ -2988,7 +3134,8 @@ mod tests {
         world.clock.advance_millis(HOUR);
         drive(&host, "the refusal", |host| host.job_error(window).is_some());
         rest(&host);
-        assert_eq!((runs(&host).len(), world.inbox().counts()), (0, (0, 0, 0)));
+        let not_ready = RunPhase::Failed { reason: RunFailureReason::NotReady };
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (not_ready, (0, 0, 0)));
 
         world.pass(RETRY_AFTER);
         drive(&host, "the run", runs_now);

@@ -797,6 +797,10 @@ messages! {
     AutomationCreateWaits = "automation.create.waits" { zh: "选好时刻后即可创建", en: "Choose a time first" }
     AutomationToggleFailed = "automation.toggle-failed" { zh: "开关没有生效", en: "The switch didn’t take effect" }
     AutomationRemoveFailed = "automation.remove-failed" { zh: "删除失败", en: "It wasn’t deleted" }
+    AutomationWakesFailed = "automation.wakes-failed" {
+        zh: "没能让系统到点启动 Code Puppy，退出应用后不会到点运行",
+        en: "The system couldn’t be told to start Code Puppy when something is due. Nothing runs while the app is closed."
+    }
     AutomationWakesRefused = "automation.wakes-refused" {
         zh: "系统不允许 Code Puppy 在后台启动，退出应用后不会到点运行",
         en: "The system doesn’t let Code Puppy start in the background. Nothing runs while the app is closed."

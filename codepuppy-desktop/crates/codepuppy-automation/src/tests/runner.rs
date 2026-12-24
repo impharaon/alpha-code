@@ -260,6 +260,61 @@ fn a_due_slot_whose_run_cannot_be_recorded_fires_on_the_next_tick() {
     assert!(service.tick(&harness.ctx()).unwrap().started.is_empty(), "the slot fires once");
 }
 
+/// What was due without an engine is on record at once, in the place of nothing else, and until its run starts.
+#[test]
+fn a_slot_that_got_no_engine_is_on_record_until_its_run_starts() {
+    let not_started = RunPhase::Failed { reason: RunFailureReason::NotStarted };
+    let reason = RunFailureReason::NotStarted;
+    for (catch_up, late) in [(CatchUpPolicy::SkipMissed, 60_000), (CatchUpPolicy::RunOnceOnWake, 5 * 60_000)] {
+        let harness = Harness::at(START);
+        let mut service = service_with(&harness, hourly("auto_brief", catch_up, OverlapPolicy::Skip));
+        service.record_unstarted(harness.clock.now_utc(), reason, &harness.ctx()).unwrap();
+        assert!(service.history(&automation("auto_brief")).is_empty(), "nothing is due yet");
+        harness.clock.advance_millis(HOUR);
+        let due = harness.clock.now_utc();
+        // The engine takes long to fail; it was asked for in time.
+        harness.clock.advance_millis(late);
+        (0..2).for_each(|_| service.record_unstarted(due, reason, &harness.ctx()).unwrap());
+        let service = &mut AutomationService::load(&harness.storage).unwrap();
+        let history = service.history(&automation("auto_brief"));
+        assert_eq!((history.len(), history[0].slot, history[0].started_at), (1, due, due));
+        assert_eq!(history[0].phase, not_started);
+        assert_eq!(service.task(&automation("auto_brief")).unwrap().next_due, Some(due), "it stays due");
+
+        // A run that cannot be recorded leaves what is on record.
+        harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
+        assert!(service.tick(&harness.ctx()).is_err());
+        assert_eq!(service.history(&automation("auto_brief"))[0].phase, not_started);
+        assert_eq!(service.tick(&harness.ctx()).unwrap().started.len(), 1);
+        let history = service.history(&automation("auto_brief"));
+        assert_eq!((history.len(), history[0].slot), (1, due));
+        assert!(matches!(history[0].phase, RunPhase::Running { .. }), "{:?}", history[0].phase);
+        assert_eq!((harness.engine.stage_count(), service.take_ended().len()), (1, 0));
+        // Nothing is left to say of a run that has begun.
+        service.record_unstarted(due, reason, &harness.ctx()).unwrap();
+        assert_eq!(service.history(&automation("auto_brief")).len(), 1);
+    }
+}
+
+#[test]
+fn a_slot_that_got_no_engine_is_over_once_its_task_does_not_make_up_for_it() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    harness.clock.advance_millis(HOUR);
+    service.record_unstarted(harness.clock.now_utc(), RunFailureReason::NotReady, &harness.ctx()).unwrap();
+    assert!(service.take_ended().is_empty(), "it may still start");
+    harness.clock.advance_millis(10 * 60_000);
+    for ended in [1, 0] {
+        assert!(service.tick(&harness.ctx()).unwrap().started.is_empty());
+        assert_eq!(service.take_ended().len(), ended, "whoever tells the user hears of it once");
+    }
+    assert_eq!((service.history(&automation("auto_brief")).len(), harness.engine.stage_count()), (1, 0));
+    // One nobody tried to start is no run.
+    harness.clock.advance_millis(HOUR);
+    service.tick(&harness.ctx()).unwrap();
+    assert_eq!((service.history(&automation("auto_brief")).len(), service.take_ended().len()), (1, 0));
+}
+
 #[test]
 fn a_queued_slot_whose_run_cannot_be_recorded_stays_queued() {
     let harness = Harness::at(START);

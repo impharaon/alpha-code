@@ -24,6 +24,7 @@ pub mod release_manifest;
 pub mod signature;
 pub mod single_instance;
 mod subprocess;
+pub mod system;
 pub mod wake;
 pub mod web_surface;
 

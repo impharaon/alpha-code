@@ -1565,9 +1565,9 @@
       ],
       "evidenceLevel": "⑤",
       "status": "partial-with-gap",
-      "gap": "定时任务只在应用运行时触发。没有向 `launchd` 或任务计划程序登记，退出应用后不会运行，错过的时间默认跳过。`run_background_schedule` 只有用例在调用。",
+      "gap": "定时任务只在应用运行时触发。`system/scheduled_wake.rs` 能向 `launchd` 登记到点启动，但还没有页面或服务使用，退出应用后仍不会运行，错过的时间默认跳过。任务计划程序没有接。`run_background_schedule` 只有用例在调用。",
       "justification": "对话和自动化共用一个引擎，由宿主持有，没有另外的连接要交给页面。",
-      "absentInNative": ["SMAppService", "schtasks", "launchctl"]
+      "absentInNative": ["SMAppService", "schtasks"]
     },
     {
       "id": "ipc.settings",
@@ -2421,8 +2421,8 @@
       ],
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "靠时钟跳变发现睡眠，不接收系统的睡眠通知，也没有让真实机器睡眠后验过。定时只在应用运行时有效，退出后没有 `launchd` 或任务计划程序唤醒。",
-      "absentInNative": ["SMAppService", "schtasks", "launchctl"]
+      "gap": "靠时钟跳变发现睡眠，不接收系统的睡眠通知，也没有让真实机器睡眠后验过。定时只在应用运行时有效：`launchd` 的登记已有实现，还没有接上，任务计划程序没有接。",
+      "absentInNative": ["SMAppService", "schtasks"]
     },
     {
       "id": "shutdown-drain",

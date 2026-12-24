@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_workspace::WipeAuthorization;
 
-use super::steps::{ClearedDomains, ClearedRoot, Emptied, Running};
+use super::steps::{ClearedDomains, ClearedRoot, Emptied, Running, forget_account};
 use super::{Around, ClearDone, ClearEffect, ClearReceipt, ClearScope, ClearTicket, Left, StepEnded, TERMINALS_WITHIN};
 use crate::application::*;
 use crate::runtime::ResourceKind;
@@ -328,8 +328,8 @@ impl DesktopHost {
             core.kernel.redraw();
             return Ok(phase?);
         }
-        let credentials_gone =
-            core.account.service().is_some_and(|account| account.forget_all_credentials().persisted.is_ok());
+        let level = authorization.level();
+        let credentials_gone = core.account.service().is_some_and(|account| forget_account(account, level));
         if authorization.level() == ClearLevel::Data {
             if let Some(shut) = &core.data_clear.clear.answers_shut {
                 shut.data_root_emptied();

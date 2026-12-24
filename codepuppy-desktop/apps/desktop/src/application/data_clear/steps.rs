@@ -87,6 +87,17 @@ impl Quiesce {
     }
 }
 
+/// Forgets the credentials of `account`, and for a data clear also what its sign-in announced. Whether the
+/// credentials went.
+pub(super) fn forget_account(account: &AccountService, level: ClearLevel) -> bool {
+    let is_gone = account.forget_all_credentials().persisted.is_ok();
+    if level == ClearLevel::Data {
+        // Nothing the account before still brings is taken any more.
+        account.forget_discovery();
+    }
+    is_gone
+}
+
 impl Wipe {
     /// Ends what was started since, forgets the credentials of `account` and, for a data clear, empties
     /// `root`. Whoever signed in beside an earlier wipe of this clear is forgotten with the rest. Nothing goes
@@ -108,7 +119,7 @@ impl Wipe {
             let domains = self.again.then(|| root.read());
             return ClearReceipt { ticket: self.ticket, ended: StepEnded::Kept { subsystem, domains } };
         }
-        let credentials_gone = account.is_some_and(|account| account.forget_all_credentials().persisted.is_ok());
+        let credentials_gone = account.is_some_and(|account| forget_account(&account, self.level));
         let emptied = match self.held.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             Some(leave) if self.level == ClearLevel::Data => {
                 // The ledger is a database this host holds open; nothing of it may be written back.

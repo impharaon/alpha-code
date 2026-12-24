@@ -85,6 +85,8 @@ pub(super) struct ModelsScope {
     /// Where the platform's own catalog is read from.
     catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
     start_account: AccountFacts,
+    /// The catalog this build came with, which a start has until the platform's is known.
+    start_catalog: CatalogFacts,
     published_preference: Option<Option<EngineModelRef>>,
     custom: CustomEndpoints,
     /// Keeps the model used last for the next run.
@@ -251,9 +253,10 @@ impl ModelsScope {
         Self {
             service,
             registration,
-            catalog,
             catalog_feed,
             start_account: account,
+            start_catalog: catalog.clone(),
+            catalog,
             published_preference: None,
             custom: CustomEndpoints {
                 store: endpoints,
@@ -441,10 +444,11 @@ impl HostCore {
     }
 
     /// The data root was emptied: a fresh domain over the same registrations takes what is stored now, the
-    /// custom endpoint file being gone.
+    /// custom endpoint file and the platform's catalog being gone.
     pub(super) fn models_cleared(&mut self, engine: Registered, custom: StoredCustomProviders) {
         let epoch = self.account.epoch();
         let models = &mut self.models;
+        models.catalog.clone_from(&models.start_catalog);
         models.service = ModelsScope::domain(&models.registration, &models.start_account, &models.catalog, epoch);
         models.published_preference = None;
         models.custom.pending = None;

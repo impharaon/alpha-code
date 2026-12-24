@@ -27,7 +27,9 @@ pub const fn error_message(error: &DomainError) -> Message {
         | DomainError::Identity(IdentityError::Unresolvable(StorageFailure::PermissionDenied)) => {
             Message::WorkspaceAuthorizationRequired
         }
-        DomainError::NotListed(FileFailure::Full | FileFailure::Device) => Message::WorkspaceDiskFailed,
+        DomainError::NotListed(FileFailure::Full | FileFailure::Device | FileFailure::Changed) => {
+            Message::WorkspaceDiskFailed
+        }
         DomainError::NotListed(FileFailure::Missing | FileFailure::Outside | FileFailure::NotAFile)
         | DomainError::Identity(_) => Message::WorkspaceFolderMissing,
         DomainError::Git(GitError::Missing) => Message::WorkspaceGitMissing,

@@ -114,6 +114,9 @@ pub enum FileFailure {
     Full,
     #[error("the disk did not do it")]
     Device,
+    /// Only a write finds this.
+    #[error("the file is not as it was expected")]
+    Changed,
 }
 
 impl From<StorageFailure> for FileFailure {
@@ -144,11 +147,17 @@ pub trait FolderFilesPort: Send + Sync {
 }
 
 /// Puts a file of an open folder in place as one step. One that is there already keeps its permissions,
-/// and one nobody may write is refused.
+/// and one nobody may write is refused, as is one that changed.
 pub trait FileReplacePort: Send + Sync {
-    /// `place` is what [`FolderFilesPort::place`] said.
-    fn replace(&self, root: &CanonicalDirectory, place: &str, bytes: &[u8])
-    -> Result<(), MutationFailure<FileFailure>>;
+    /// `place` is what [`FolderFilesPort::place`] said. The file is compared with `expected`, `None` for
+    /// one that is not there, right before it is replaced; another content is [`FileFailure::Changed`].
+    fn replace(
+        &self,
+        root: &CanonicalDirectory,
+        place: &str,
+        expected: Option<&[u8]>,
+        bytes: &[u8],
+    ) -> Result<(), MutationFailure<FileFailure>>;
 }
 
 /// The version control of an open folder.
@@ -233,6 +242,7 @@ impl From<FileFailure> for FileError {
             FileFailure::NoPermission => Self::NoPermission,
             FileFailure::Full => Self::Full,
             FileFailure::Device => Self::Device,
+            FileFailure::Changed => Self::ChangedOutside,
         }
     }
 }
@@ -371,8 +381,14 @@ impl FolderDisk {
             Ok(now) if now != save.expected => return SaveOutcome::Conflict { now },
             Ok(_) => {}
         }
-        match self.store.replace(&save.file.directory, &place, &save.bytes) {
+        match self.store.replace(&save.file.directory, &place, save.expected.as_deref(), &save.bytes) {
             Ok(()) => SaveOutcome::Saved,
+            // Somebody else came first. Nothing was written.
+            Err(MutationFailure::Definite { error: FileFailure::Changed }) => match self.holds(&save.file) {
+                Ok(Some(now)) if now == save.bytes => SaveOutcome::Saved,
+                Ok(now) => SaveOutcome::Conflict { now },
+                Err(failure) => SaveOutcome::Refused(failure.into()),
+            },
             Err(MutationFailure::Definite { error }) => SaveOutcome::Refused(error.into()),
             Err(MutationFailure::Ambiguous { .. }) => self.look_up(save),
         }

@@ -968,7 +968,7 @@
       ],
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "能浏览、预览、编辑和保存工作区文件。不能用其他应用打开、在访达里显示或另存副本，对话里的链接也打不开。`open_files_with` 只保存，没有功能读取。预览读取上限 16 MiB，不显示文件摘要。编辑和保存只在宿主替身上验过（③）。",
+      "gap": "能浏览、预览、编辑和保存工作区文件。不能用其他应用打开、在访达里显示或另存副本：`system/files.rs` 已能做，没有页面调用。对话里的链接也打不开。`open_files_with` 只保存，没有功能读取。预览读取上限 16 MiB，不显示文件摘要。编辑和保存只在宿主替身上验过（③）。",
       "absentInNative": ["NSWorkspace", "installed_editors", "reveal_file"]
     },
     {

@@ -1,12 +1,16 @@
 //! What only the window toolkit has of the operating system: starting at login, keeping the computer awake,
-//! sleep and lock.
+//! sleep and lock, a picture on the clipboard, and what a refused dialog or share sheet means.
 //!
-//! Everything that needs no window is in `codepuppy_platform::system`, with the same kinds of failure.
-//! [`LoginItemPort`] and [`KeptAwake`] are used on a lane.
+//! The dialogs for files and folders and the share sheet belong to a handler's [`Tx`]: `open_files`,
+//! `open_folder`, `save_file`, `share`. Everything that needs no window is in `codepuppy_platform::system`,
+//! with the same kinds of failure. [`LoginItemPort`] and [`KeptAwake`] are used on a lane.
 
 use codepuppy_contracts::system::SystemFailure;
 use rune::login_item::{self, LoginItemError, LoginItemStatus};
-use rune::{KeepAwakeError, KeepAwakeGuard, PowerEvent};
+use rune::{
+    ClipboardContent, ClipboardImage, CopyError, FileDialogError, KeepAwakeError, KeepAwakeGuard, PowerEvent,
+    ShareError, Tx,
+};
 
 /// The kind of what the window toolkit refused.
 pub trait FailureKind {
@@ -29,6 +33,23 @@ impl FailureKind for KeepAwakeError {
             Self::Unsupported(_) => SystemFailure::Unsupported,
             _ => SystemFailure::Unknown,
         }
+    }
+}
+
+impl FailureKind for ShareError {
+    fn kind(&self) -> SystemFailure {
+        match self {
+            Self::Unsupported(_) => SystemFailure::Unsupported,
+            Self::Empty => SystemFailure::Gone,
+            Self::Busy | Self::Failed(_) => SystemFailure::Unknown,
+        }
+    }
+}
+
+/// A dialog that is closed without a choice is no failure.
+impl FailureKind for FileDialogError {
+    fn kind(&self) -> SystemFailure {
+        SystemFailure::Unknown
     }
 }
 
@@ -112,6 +133,25 @@ pub fn power_change(event: PowerEvent) -> Option<PowerChange> {
         PowerEvent::ScreenUnlocked | PowerEvent::SessionActive => Some(PowerChange::UserIsBack),
         _ => None,
     }
+}
+
+/// Puts a picture on the clipboard. `done` hears on a later frame whether the system took it.
+/// `Unsupported`: `png` is no picture of that kind, or a larger one than a clipboard takes.
+pub fn copy_png<S: 'static>(
+    tx: &mut Tx,
+    png: Vec<u8>,
+    done: impl FnOnce(&mut S, Result<(), SystemFailure>, &mut Tx) + 'static,
+) -> Result<(), SystemFailure> {
+    let picture = ClipboardImage::from_png(png).ok_or(SystemFailure::Unsupported)?;
+    tx.copy_rich_then(ClipboardContent::new("").with_image(picture), |state: &mut S, copied, tx| {
+        let copied = match copied {
+            // The user has copied something else since.
+            Ok(()) | Err(CopyError::Superseded) => Ok(()),
+            Err(_) => Err(SystemFailure::Unknown),
+        };
+        done(state, copied, tx);
+    });
+    Ok(())
 }
 
 #[cfg(test)]

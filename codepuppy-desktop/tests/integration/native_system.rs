@@ -1,5 +1,5 @@
-//! What the system says to an application, asked by one with an identifier of its own: this program in a
-//! bundle in a folder of its own. Nothing here comes before the windows of whoever sits at this
+//! What the system says to an application, asked by one with an identifier of its own: this program, or a
+//! script, in a bundle in a folder of its own. Nothing here comes before the windows of whoever sits at this
 //! computer.
 //!
 //! An application that is turned on at login is announced on the screen and listed in the settings of the
@@ -10,12 +10,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::system::SystemFailure;
+use codepuppy_platform::system::files::{SystemFiles, SystemFilesPort};
 use codepuppy_ui::system::{KeptAwake, LoginItemPort, LoginItemState, SystemLoginItem};
 
 const ROLE: &str = "CODEPUPPY_SYSTEM_CHECK_ROLE";
 const ON_THIS_SCREEN: &str = "CODEPUPPY_LOGIN_ITEM_CHECK";
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A folder with a bundle the system hears of; it forgets it afterwards.
 struct Bundle {
@@ -134,4 +138,38 @@ fn the_computer_stays_awake_as_long_as_work_runs() {
     assert_eq!(is_held(), Some(true), "other work still runs");
     drop(more);
     assert_eq!(is_held(), None);
+}
+
+/// The application writes down what it is asked to open.
+#[test]
+fn a_file_is_opened_with_the_application_that_was_chosen() {
+    const IDENTIFIER: &str = "com.tide.codepuppy.adapter-check.opens";
+    let bundle = Bundle::new("opens");
+    let opened = bundle.root.join("opened");
+    let script = format!(
+        "on open these\ndo shell script \"printf '%s' \" & quoted form of POSIX path of (item 1 of these) & \
+         \" > \" & quoted form of \"{}\"\nend open",
+        opened.display()
+    );
+    let source = bundle.root.join("open.applescript");
+    fs::write(&source, script).unwrap();
+    tool("/usr/bin/osacompile", &["-o"], &[&bundle.app, &source]);
+    let plist = bundle.app.join("Contents/Info.plist");
+    tool("/usr/bin/plutil", &["-replace", "CFBundleIdentifier", "-string", IDENTIFIER], &[&plist]);
+    tool("/usr/bin/plutil", &["-replace", "LSBackgroundOnly", "-bool", "YES"], &[&plist]);
+    // Else the system would offer it for every file.
+    tool("/usr/bin/plutil", &["-remove", "CFBundleDocumentTypes"], &[&plist]);
+    bundle.sign();
+    bundle.register("-f");
+
+    let file = bundle.root.join("报告 1.txt");
+    fs::write(&file, "x").unwrap();
+    SystemFiles::default().open(&file, Some(IDENTIFIER)).unwrap();
+    let until = Instant::now() + PATIENCE;
+    while !opened.exists() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_millis(100));
+    let there = fs::canonicalize(&file).unwrap();
+    assert_eq!(fs::canonicalize(fs::read_to_string(&opened).unwrap()).unwrap(), there);
 }

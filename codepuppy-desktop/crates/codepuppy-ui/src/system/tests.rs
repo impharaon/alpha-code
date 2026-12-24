@@ -2,7 +2,87 @@
 //! application, where a real bundle can be made.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::path::PathBuf;
+
+use rune::{Env, FileDialogOptions, Runtime, Share, el};
+
 use super::*;
+
+#[derive(Default)]
+struct Page {
+    copied: Vec<Result<(), SystemFailure>>,
+    chosen: Vec<Result<Option<PathBuf>, SystemFailure>>,
+    shared: Vec<Result<Option<String>, SystemFailure>>,
+}
+
+fn page() -> Runtime<Page> {
+    let mut rt = Runtime::new(Page::default(), |_, _| el(), (80.0, 40.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+/// The header of a picture; nothing here draws it.
+fn png() -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend([0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+    png
+}
+
+#[test]
+fn a_picture_reaches_the_clipboard_as_it_is_and_what_the_system_says_comes_back() {
+    let mut rt = page();
+    let copy = |rt: &mut Runtime<Page>, png: Vec<u8>| {
+        let mut asked = Ok(());
+        rt.update(|_, tx| asked = copy_png(tx, png, |page: &mut Page, copied, _| page.copied.push(copied)));
+        asked
+    };
+    assert_eq!(copy(&mut rt, b"GIF89a".to_vec()), Err(SystemFailure::Unsupported));
+    assert!(rt.take_copy_request().is_none(), "the clipboard keeps what it had");
+    for (said, heard) in [
+        (Ok(()), Ok(())),
+        (Err(CopyError::Superseded), Ok(())),
+        (Err(CopyError::Failed(String::from("no"))), Err(SystemFailure::Unknown)),
+    ] {
+        copy(&mut rt, png()).unwrap();
+        let asked = rt.take_copy_request().unwrap();
+        assert_eq!(asked.content().image().unwrap().png(), png());
+        assert!(rt.complete_copy(asked.id().unwrap(), said));
+        rt.frame(0.0);
+        assert_eq!(rt.state.copied.pop(), Some(heard));
+    }
+}
+
+#[test]
+fn a_closed_dialog_is_no_failure_and_a_refused_one_says_so() {
+    let mut rt = page();
+    let ask = |rt: &mut Runtime<Page>| {
+        rt.update(|_, tx| {
+            tx.open_folder(FileDialogOptions::new(), |page: &mut Page, answer, _| {
+                page.chosen.push(answer.map_err(|refused| refused.kind()));
+            });
+        });
+        rt.frame(0.0);
+    };
+    ask(&mut rt);
+    ask(&mut rt);
+    rt.frame(0.0);
+    assert_eq!(rt.state.chosen, [Err(SystemFailure::Unknown)], "one is open already");
+    rt.resolve_file_dialog(Some(PathBuf::from("/a"))).unwrap();
+    rt.frame(0.0);
+    ask(&mut rt);
+    rt.resolve_file_dialog(None).unwrap();
+    rt.frame(0.0);
+    assert_eq!(rt.state.chosen[1..], [Ok(Some(PathBuf::from("/a"))), Ok(None)]);
+
+    rt.update(|_, tx| {
+        tx.share(Share::new(), (0.0, 0.0), |page: &mut Page, shared, _| {
+            page.shared.push(shared.map_err(|refused| refused.kind()));
+        });
+    });
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.shared, [Err(SystemFailure::Gone)], "there was nothing to share");
+}
 
 #[test]
 fn a_locked_screen_and_another_user_both_mean_that_the_user_left() {

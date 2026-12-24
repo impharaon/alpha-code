@@ -12,7 +12,7 @@
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
 //! - [`widgets`]: accessible keyed Rune controls; [`render`] turns [`Node`] trees into them.
 //! - [`native_slot`]: where a window has the views the operating system draws.
-//! - [`system`]: starting at login, sleep and lock.
+//! - [`system`]: starting at login, sleep and lock, and what else only Rune has of the system.
 #![forbid(unsafe_code)]
 
 pub mod commands;
@@ -38,8 +38,8 @@ pub mod host {
         AppHandle, CloseResponse, LaunchArgs, MenuItem, MenuItemAction, MenuLocation, NativeView, StandardEditAction,
         WindowHandle, WindowSpec, open_window, run_windows, single_instance, url_schemes,
     };
-    // The events `system` puts into words.
-    pub use rune::PowerEvent;
+    // Dialogs, the share sheet and the events `system` puts into words.
+    pub use rune::{FileDialogOptions, PowerEvent, Share};
 }
 
 pub use commands::{

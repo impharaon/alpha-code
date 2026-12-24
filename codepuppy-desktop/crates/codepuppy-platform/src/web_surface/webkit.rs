@@ -380,6 +380,22 @@ fn leave(stored: StoreId, store: Object, deadline: Instant) {
     }
 }
 
+/// Has the cookies a page set in `store` written to the disk now. The system does that by itself ten seconds
+/// after the last one, its process for the network lives until then, and it would write them where the storage
+/// was removed meanwhile. Nobody waits for the answer, and nothing keeps the storage for it: a process that is
+/// stuck would hold up the removal. A system without the method takes its ten seconds.
+fn write_cookies(store: &Object) {
+    let written = RcBlock::<dyn Fn()>::new(|| ());
+    // SAFETY: the cookie store is the data store's and is asked for the private method before it gets it. It
+    // keeps the block until it called it.
+    unsafe {
+        let cookies: *mut AnyObject = msg_send![store.as_ptr(), httpCookieStore];
+        if msg_send![cookies, respondsToSelector: sel!(_flushCookiesToDiskWithCompletionHandler:)] {
+            msg_send![cookies, _flushCookiesToDiskWithCompletionHandler: written.as_ptr()]
+        }
+    }
+}
+
 /// Removes the storage `store` and waits until it is gone for good: what is there by now at once, and what was
 /// written meanwhile when nobody writes any more. Never from the main thread, which does it. Returns
 /// whether the disk shows nothing of it and nobody can change that: without an application nobody removes what
@@ -834,6 +850,7 @@ fn destroy(handle: WebSurfaceHandle) {
         let (): () = msg_send![closed.view.as_ptr(), removeFromSuperview];
     }
     if let Some(stored) = closed.stored {
+        write_cookies(&closed.store);
         leave(stored, closed.store, Instant::now() + ENDED_WITHIN);
     }
 }

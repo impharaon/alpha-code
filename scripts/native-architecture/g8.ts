@@ -332,9 +332,10 @@ export function collectG8Violations(
     const homeOf = (name: string) => resolve(crate.root.file, 0, [name])?.slice(1, -1).join("::")
     const inModule = (name: string, module: string | undefined) => own.filter(one => one.name === name && !one.owner && one.node.path.join("::") === module)
     const offeredAs = (name: string) => inModule(name, homeOf(name))
-    /** The other places of the page: the modules that draw and take presses themselves. */
-    const places = modules.map(node => node.path.join("::"))
-      .filter(module => module !== homeOf("view") && inModule("view", module).length && inModule("intent_action", module).length)
+    /** The other places of the page: the modules that draw and take presses themselves. One that is not offered to the
+     *  application is a part of the page, which asks it. */
+    const places = modules.map(node => node.path.join("::")).filter(module => module !== homeOf("view") && inModule("view", module).length
+      && inModule("intent_action", module).some(one => one.item.visibility === "pub"))
     const answersWith = (name: string) => places.flatMap(module => inModule("intent_action", module))
       .some(one => one.node.tokens.slice(one.item.head, one.item.body![0]).some(tok => tok.kind === "ident" && tok.value === name))
     /** The actions the page nests in its own (`Picker(PickerAction)`) and those of its other places are held to the same. */

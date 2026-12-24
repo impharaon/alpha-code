@@ -163,7 +163,7 @@ fn composing(typed: &str) -> Ime {
 /// same chat is not drawn for it, and nothing is read for it.
 #[test]
 fn what_one_window_alone_shows_is_drawn_in_no_other() {
-    let acts: [Act; 16] = [
+    let acts: [Act; 18] = [
         ("look", |host, window| host.run_command(window, Command::ThemeToggle).unwrap()),
         ("scroll", |host, window| host.scroll_conversation(window, TimelineScroll::Older).unwrap()),
         ("scroll back", |host, window| host.scroll_conversation(window, TimelineScroll::Latest).unwrap()),
@@ -190,6 +190,8 @@ fn what_one_window_alone_shows_is_drawn_in_no_other() {
         ("past chats", |host, window| host.conversation_action(window, ConversationAction::ToggleChats).unwrap()),
         ("a refused press", |host, window| host.record_intent_result(window, Err(HostError::NoWorkspace))),
         ("another page", |host, window| host.set_surface(window, Surface::Models)),
+        ("the models", |host, window| host.models_action(window, ModelsAction::TogglePicker).unwrap()),
+        ("no more of them", |host, window| host.models_action(window, ModelsAction::TogglePicker).unwrap()),
         ("the settings", |host, window| host.set_surface(window, Surface::Settings)),
         ("the chat again", |host, window| host.set_surface(window, Surface::Conversation)),
     ];

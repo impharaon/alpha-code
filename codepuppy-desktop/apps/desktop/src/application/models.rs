@@ -1387,7 +1387,9 @@ impl DesktopHost {
         }
         core.mark(StartupMilestone::InputReady);
         match action {
-            ModelsAction::AppendDraft(_) | ModelsAction::DeleteBackward => core.windows.redraw(window),
+            ModelsAction::AppendDraft(_) | ModelsAction::DeleteBackward | ModelsAction::TogglePicker => {
+                core.windows.redraw(window);
+            }
             _ => core.kernel.redraw(),
         }
         match action {

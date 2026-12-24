@@ -292,12 +292,12 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
 /// anew under that fence first, and gives up on that within five seconds itself.
 pub(crate) const FENCE_REVISION: Duration = Duration::from_secs(6);
 
-/// [`LocalDirectoryApprovals`] for a request of an engine that runs, which came from the folder
-/// `project`: the directories are opened in the fence of that engine too, and their rules are kept where
+/// [`LocalDirectoryApprovals`] for a request of an engine that runs, which calls the project it came from
+/// `engines`: the directories are opened in the fence of that engine too, and their rules are kept where
 /// its extension looks for them.
 pub struct ProjectDirectoryApprovals<'a> {
     pub local: LocalDirectoryApprovals<'a>,
-    pub project: Option<CanonicalDirectory>,
+    pub engines: Option<ProjectId>,
     /// `None` for a host without engines.
     pub engine: Option<Arc<LazyEngine>>,
 }
@@ -334,9 +334,7 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         scope: &ApprovalScope,
         rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        let projects = EngineProjects::new(self.engine.clone());
-        let engines = self.project.as_ref().and_then(|directory| projects.name(directory));
-        let partitions = partitions_of(scope, self.local.account.as_ref(), engines);
+        let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
         if partitions.is_empty() {
             return Err(MutationFailure::definite(StorageFailure::Other));
         }

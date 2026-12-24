@@ -136,7 +136,8 @@ impl HostCore {
             LaneName::Host => self.restore_extensions(),
             LaneName::Automation => self.restore_schedule(),
             LaneName::Account => self.restore_account(),
-            LaneName::Decision
+            LaneName::Request
+            | LaneName::Decision
             | LaneName::Prompt
             | LaneName::Control
             | LaneName::Cloud

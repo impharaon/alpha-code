@@ -54,6 +54,7 @@ impl HostCore {
     pub(super) const fn lane(&mut self, name: LaneName) -> &mut HostLane {
         match name {
             LaneName::Host => &mut self.kernel.lanes.host,
+            LaneName::Request => &mut self.kernel.lanes.request,
             LaneName::Decision => &mut self.kernel.lanes.decision,
             LaneName::Automation => &mut self.kernel.lanes.automation,
             LaneName::Prompt => &mut self.kernel.lanes.prompt,
@@ -225,6 +226,7 @@ impl DesktopHost {
         let core = self.core.borrow();
         let kept = [
             &core.kernel.lanes.host,
+            &core.kernel.lanes.request,
             &core.kernel.lanes.decision,
             &core.kernel.lanes.automation,
             &core.kernel.lanes.account,

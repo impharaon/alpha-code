@@ -3,7 +3,8 @@
 //! Each poll takes what the event stream of the current engine delivered and applies it on the UI
 //! thread, which waits for nothing: session events go to the timelines, and every read that follows
 //! from a report (a history after a gap, the models an engine offers now) runs on the engine lane.
-//! An approval goes to the desk on the decision lane, after the decisions queued before it.
+//! An approval is looked up on a lane of its own and goes to the desk on the decision lane, after the
+//! decisions queued before it.
 
 use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, EnginePurpose, ToolOrigin};
 use codepuppy_contracts::session::ElicitationResolution;
@@ -74,6 +75,8 @@ pub(super) enum EngineEffect {
     ChatsListed { directory: CanonicalDirectory, listed: Option<Result<Vec<ListedChat>, EngineReadError>> },
     /// The engine that runs registered its models again.
     Registered,
+    /// What a request of the engine is about was looked up.
+    RequestLookedUp(Box<EngineApproval>, LookedUp),
 }
 
 /// Reports applied by one poll. The rest waits for the next one, so a burst never holds up a frame.
@@ -107,21 +110,33 @@ pub(super) struct EngineNews {
     folders_opened: BTreeSet<CanonicalDirectory>,
     /// What the desk has not heard yet, in the order the engine said it.
     approvals: VecDeque<ApprovalNews>,
+    /// The requests that are looked up now.
+    looking_up: BTreeSet<ApprovalRequestId>,
     /// Requests this engine no longer waits for; a read that began before may still list them.
     settled: BTreeSet<ApprovalRequestId>,
 }
 
 enum ApprovalNews {
+    /// What it is about is looked up first.
     Asked(Box<EngineApproval>),
+    LookedUp(Box<EngineApproval>, LookedUp),
     Settled(ApprovalRequestId),
     /// The user stopped computer use: no answer before this one allows it any more.
     ComputerStopped,
+}
+
+/// What the disk and the engine say about a request, before the desk has it.
+pub(super) struct LookedUp {
+    /// The folders it is to write, as they really were then, for the card to be decided about.
+    target_identity: Option<DirectoryTargets>,
+    origin: Option<ApprovalOrigin>,
 }
 
 impl EngineNews {
     /// Another engine answers from now on; it knows nothing of the requests of the one before it.
     fn engine_replaced(&mut self) {
         self.approvals.clear();
+        self.looking_up.clear();
         self.settled.clear();
         self.questions_wanted.clear();
         self.questions.clear();
@@ -234,6 +249,10 @@ impl HostCore {
             EngineEffect::Registered => {
                 self.server.registrations += 1;
                 self.engine_registered();
+            }
+            EngineEffect::RequestLookedUp(asked, looked_up) => {
+                self.server.news.approvals.push_back(ApprovalNews::LookedUp(asked, looked_up));
+                self.tell_desk();
             }
         }
         Ok(())
@@ -654,7 +673,8 @@ impl HostCore {
         }
         for asked in approvals.unwrap_or_default() {
             let shown = self.approvals.view().pending.iter().any(|pending| pending.request == asked.request);
-            if !shown && !self.server.news.settled.contains(&asked.request) {
+            let news = &self.server.news;
+            if !shown && !news.looking_up.contains(&asked.request) && !news.settled.contains(&asked.request) {
                 self.server.news.approvals.push_back(ApprovalNews::Asked(Box::new(asked)));
             }
         }
@@ -697,13 +717,20 @@ impl HostCore {
         self.kernel.redraw();
     }
 
-    /// Hands what the engine said about approvals to the desk, in order, on the decision lane. The desk
-    /// takes nothing while it still has to move on to the current fence.
+    /// Hands what the engine said about approvals to the desk, in order, on the decision lane: a request once
+    /// it was looked up. The desk takes nothing while it still has to move on to the current fence.
     pub(super) fn tell_desk(&mut self) {
         while !self.approvals.is_behind() {
             let Some(news) = self.server.news.approvals.pop_front() else { return };
             let work = match &news {
-                ApprovalNews::Asked(asked) => self.ask_desk(asked),
+                ApprovalNews::Asked(asked) => {
+                    if self.look_up_request(asked).is_err() {
+                        self.server.news.approvals.push_front(news);
+                        return;
+                    }
+                    None
+                }
+                ApprovalNews::LookedUp(asked, looked_up) => self.ask_desk(asked, looked_up),
                 ApprovalNews::Settled(request) => {
                     let request = request.clone();
                     Some(Box::new(move |desk: &mut ApprovalDesk| {
@@ -724,27 +751,63 @@ impl HostCore {
         }
     }
 
-    /// The desk's part of taking `asked`; `None` for a request no window here can decide.
-    fn ask_desk(&self, asked: &EngineApproval) -> Option<DeskWork> {
-        let (facts, title) = presented_facts(self.conversation.snapshot(), asked)?;
-        self.admit_request(asked.fence.engine_generation, &facts).ok()?;
+    /// The facts of the card of `asked` and its title; `None` for a request no window here can decide.
+    fn facts_of(&self, asked: &EngineApproval) -> Option<(ApprovalFacts, String)> {
+        let presented = presented_facts(self.conversation.snapshot(), asked)?;
+        self.admit_request(asked.fence.engine_generation, &presented.0).ok()?;
+        Some(presented)
+    }
+
+    /// Has the folders `asked` is about looked at, and the engine say what it calls the project it came from.
+    /// Either may take long, or for ever where a folder does not answer.
+    fn look_up_request(&mut self, asked: &EngineApproval) -> Result<(), TaskSubmitError> {
+        let Some((facts, _)) = self.facts_of(asked).filter(|_| !self.server.news.looking_up.contains(&asked.request))
+        else {
+            return Ok(());
+        };
         let origin = self.approval_origin(&asked.session, facts.workspace_directory.as_ref());
-        let (request, session) = (asked.request.clone(), asked.session.clone());
+        let request = asked.request.clone();
+        let unseen = (Box::new(asked.clone()), LookedUp { target_identity: None, origin: origin.clone() });
+        let projects = EngineProjects::new(self.server.engine.clone());
+        let (asked, protected) = (Box::new(asked.clone()), Arc::clone(self.approvals.protected()));
+        let look = move || -> Settle<ServerScope> {
+            let target_identity = folders_to_write(&asked).and_then(|folders| {
+                DirectoryTargets::identify(&folders, &protected_for_user(protected()), restat_directory)
+            });
+            let origin = origin.map(|origin| ApprovalOrigin { engines: projects.name(&origin.directory), ..origin });
+            Box::new(move |own, _, effects| {
+                own.news.looking_up.remove(&asked.request);
+                effects.look_again(EngineEffect::RequestLookedUp(asked, LookedUp { target_identity, origin }));
+                None
+            })
+        };
+        // The user is asked all the same when nobody could look.
+        let look = Job::on(LaneName::Request, look).lost_untold().if_lost(move |own, _, effects| {
+            let (asked, looked_up) = unseen;
+            own.news.looking_up.remove(&asked.request);
+            effects.look_again(EngineEffect::RequestLookedUp(asked, looked_up));
+        });
+        self.submit(look)?;
+        self.server.news.looking_up.insert(request);
+        Ok(())
+    }
+
+    /// The desk's part of taking `asked`; `None` for a request that is over, or that no window here can decide
+    /// any more.
+    fn ask_desk(&self, asked: &EngineApproval, LookedUp { target_identity, origin }: &LookedUp) -> Option<DeskWork> {
+        if self.server.news.settled.contains(&asked.request) {
+            return None;
+        }
+        let (facts, title) = self.facts_of(asked)?;
+        let facts = ApprovalFacts { target_identity: target_identity.clone(), ..facts };
+        let (request, session, origin) = (asked.request.clone(), asked.session.clone(), origin.clone());
         let (fence, clock) = (self.fence(), Arc::clone(&self.kernel.clock));
         let account = self.account.signed_in();
         let policy = self.approvals.policy().clone();
-        let projects = EngineProjects::new(self.server.engine.clone());
-        let protected = Arc::clone(self.approvals.protected());
-        let writes_in = folders_to_write(asked);
         Some(Box::new(move |desk| {
-            // As they really are now, for the card to be decided about. It reads the disk.
-            let target_identity = writes_in.and_then(|folders| {
-                DirectoryTargets::identify(&folders, &protected_for_user(protected()), restat_directory)
-            });
-            let facts = ApprovalFacts { target_identity, ..facts };
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
-            desk.look_up_rule(&request, account.as_ref(), &policy, &projects);
+            desk.look_up_rule(&request, account.as_ref(), &policy);
             Ok(())
         }))
     }
@@ -978,6 +1041,7 @@ mod tests {
     use codepuppy_workspace::{DeepLinkRoute, VIEW_RETRY_MS};
 
     use super::*;
+    use crate::application::approvals::tests::SlowRepository;
     use crate::application::input::tests::run_tool;
     use crate::composition::engine::{
         DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
@@ -2187,6 +2251,74 @@ mod tests {
             settle(&host);
             engine.answers.lock().unwrap().pop();
         }
+    }
+
+    /// What a project is called is said by its disk, which may not answer. Whoever answers a request of another
+    /// folder is heard all the same, also while something is allowed for good in the one that does not answer.
+    #[test]
+    fn a_folder_that_does_not_answer_holds_up_the_requests_that_come_from_it_and_no_others() {
+        let (host, engine, window) = chat("slow-folder");
+        let (folder, disk) = SlowRepository::quick("asks");
+        let other = host.open_window(Surface::Conversation).window();
+        let path = folder.as_str().to_owned();
+        host.workspace_action(other, feature_workspace::FeatureAction::OpenDirectory { path }).unwrap();
+        settle(&host);
+        host.open_chat_session(other, Some(session("ses_2"))).unwrap();
+        settle(&host);
+        let asks = |request: &str| {
+            let directory = host.chat(other).unwrap().directory;
+            assert_eq!(directory, folder);
+            engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(EngineApproval {
+                request: ApprovalRequestId::new(request).unwrap(),
+                session: session("ses_2"),
+                fence: host.core.borrow().fence(),
+                directory: Ok(directory),
+                action: String::from("shell"),
+                resources: vec![String::from("cargo test")],
+                source: None,
+                metadata: serde_json::Value::Null,
+                message: None,
+            }));
+        };
+        let answered = || engine.answers.lock().unwrap().iter().map(|(request, _)| request.clone()).collect::<Vec<_>>();
+        let waits = || host.pending_approvals().iter().map(|card| card.request.to_string()).collect::<Vec<_>>();
+        // Whatever was asked before `request` is on its way when it is answered.
+        let is_answered = |request: &str| {
+            host.run_command(window, Command::ApprovalAllowOnce).unwrap();
+            let asked = Instant::now();
+            while !answered().contains(&request.to_owned()) {
+                assert!(
+                    asked.elapsed() < Duration::from_secs(20),
+                    "{request} waits for a folder it has nothing to do with"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+                host.poll_background();
+            }
+        };
+
+        ask_for(&host, &engine, "per_1", ("shell", &["ls"]), None);
+        disk.waits();
+        asks("per_slow");
+        while !engine.says.lock().unwrap().is_empty() {
+            host.poll_background();
+        }
+        is_answered("per_1");
+        assert_eq!(waits(), Vec::<String>::new(), "it is not known yet whether it was allowed for good");
+        disk.answers();
+        settle(&host);
+        assert_eq!(waits(), ["per_slow"]);
+
+        // It is allowed for good while its folder does not answer again.
+        ask_for(&host, &engine, "per_2", ("shell", &["ls"]), None);
+        disk.waits();
+        host.run_command(other, Command::ApprovalAllowAlways).unwrap();
+        is_answered("per_2");
+        disk.answers();
+        settle(&host);
+        assert_eq!(answered(), ["per_1", "per_slow", "per_2"]);
+        asks("per_again");
+        settle(&host);
+        assert_eq!((answered().last().unwrap().as_str(), waits()), ("per_again", Vec::new()), "it is remembered");
     }
 
     /// The engine's parser states `echo hello pwd` as one command and `echo hello && pwd` as two.

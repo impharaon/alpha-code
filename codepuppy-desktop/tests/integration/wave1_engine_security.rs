@@ -2130,7 +2130,7 @@ mod launch_inputs {
         let rule = CapabilityRule { selector, effect: RuleEffect::Allow, binding_evidence_digest: None };
         let approvals = ProjectDirectoryApprovals {
             local: LocalDirectoryApprovals { stores: &stores, account: Some(one.clone()) },
-            project: Some(repository.clone()),
+            engines: project_of(&repository, None),
             engine: None,
         };
         approvals.persist_folder_rule(&scope, &rule).unwrap();
@@ -2664,7 +2664,7 @@ mod launch_inputs {
             let stores = bench.root.compose().policy;
             let approvals = ProjectDirectoryApprovals {
                 local: LocalDirectoryApprovals { stores: &stores, account: None },
-                project: None,
+                engines: None,
                 engine: Some(Arc::clone(&engine)),
             };
             let fence_of =
@@ -2732,7 +2732,7 @@ mod launch_inputs {
             let stores = bench.root.compose().policy;
             let approvals = ProjectDirectoryApprovals {
                 local: LocalDirectoryApprovals { stores: &stores, account: None },
-                project: None,
+                engines: None,
                 engine: Some(Arc::clone(&engine)),
             };
             let fence = EpochFence { account_epoch: EPOCH, engine_generation: gone, workspace_id: None };

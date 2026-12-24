@@ -562,17 +562,15 @@ impl HostCore {
             let protected = protected_for_user(protected());
             let directory = ProjectDirectoryApprovals {
                 local: LocalDirectoryApprovals { stores: &policy, account: account.clone() },
-                project: target.origin.as_ref().map(|origin| origin.directory.clone()),
-                engine: engine.clone(),
+                engines: target.origin.as_ref().and_then(|origin| origin.engines.clone()),
+                engine,
             };
-            let projects = EngineProjects::new(engine);
             let context = DecisionContext { account };
             let stores = DecisionStores {
                 policy: &policy,
                 replies: replies.as_ref(),
                 directory: &directory,
                 protected: &protected,
-                projects: &projects,
             };
             let result = desk.decide(&target, choice, &context, &stores, clock.as_ref(), ids.as_ref());
             if let (Ok(_), Some(project)) = (&result, agreed) {
@@ -604,7 +602,7 @@ impl HostCore {
     }
 
     /// The open workspace a request of `session` came from: the one its facts name, else the one
-    /// every window showing the session agrees on.
+    /// every window showing the session agrees on. What the engine calls its project is not looked up yet.
     pub(super) fn approval_origin(
         &self,
         session: &SessionId,
@@ -627,7 +625,7 @@ impl HostCore {
                 open.into_iter().find(|open| &open.id == workspace)
             }
         }?;
-        Some(ApprovalOrigin { project: from.project, workspace: from.id, directory: from.directory })
+        Some(ApprovalOrigin { project: from.project, workspace: from.id, directory: from.directory, engines: None })
     }
 
     /// The project and workspace an "always" answer to `target` is remembered for: the ones the
@@ -772,7 +770,9 @@ impl DesktopHost {
         core.finish_decisions();
         let fence = core.fence();
         let clock = Arc::clone(&core.kernel.clock);
+        let projects = EngineProjects::new(core.server.engine().cloned());
         let origin = core.approval_origin(&session, facts.workspace_directory.as_ref());
+        let origin = origin.map(|origin| ApprovalOrigin { engines: projects.name(&origin.directory), ..origin });
         {
             let mut desk = core.approvals.lock();
             desk.ask(request.clone(), session, facts, title.to_owned(), fence, clock.as_ref())?;

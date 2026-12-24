@@ -11,6 +11,9 @@ use super::*;
 pub(super) enum LaneName {
     /// Short commits to the stores of this computer.
     Host,
+    /// What a request of the engine is about is looked up here, before the desk has it: a folder that does
+    /// not answer holds up no decision about another one.
+    Request,
     /// Approvals, the generation the desk decides under and the rules that are kept for good.
     Decision,
     /// The automations ledger. A run that starts may wait here for its engine.
@@ -35,9 +38,10 @@ pub(super) enum LaneName {
 
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
-    /// work.
-    pub(super) const ALL: [LaneName; 12] = [
+    /// work, and a request that was looked up the decision lane.
+    pub(super) const ALL: [LaneName; 13] = [
         Self::Host,
+        Self::Request,
         Self::Decision,
         Self::Automation,
         Self::Prompt,
@@ -55,6 +59,7 @@ impl LaneName {
     const fn name(self) -> &'static str {
         match self {
             Self::Host => "host",
+            Self::Request => "request",
             Self::Decision => "decision",
             Self::Automation => "automation",
             Self::Prompt => "prompt",
@@ -87,6 +92,8 @@ pub(super) struct Lanes {
     /// Custom endpoint saves and extensions ledger changes run on this lane, off the frame and input
     /// path.
     pub(super) host: HostLane,
+    /// What the requests of the engine are about is looked up on this lane.
+    pub(super) request: HostLane,
     /// Approval decisions, the fence advances of the desk and the changes of its saved rules.
     pub(super) decision: HostLane,
     /// Automation ledger changes, the start of a run among them.
@@ -122,6 +129,7 @@ impl Lanes {
     fn start(diagnostics: &RuntimeDiagnostics) -> Self {
         Self {
             host: LaneName::Host.start(diagnostics),
+            request: LaneName::Request.start(diagnostics),
             decision: LaneName::Decision.start(diagnostics),
             automation: LaneName::Automation.start(diagnostics),
             prompt: LaneName::Prompt.start(diagnostics),

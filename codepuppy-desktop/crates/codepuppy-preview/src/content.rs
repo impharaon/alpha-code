@@ -8,13 +8,27 @@
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
 
-/// Office and PDF formats the bundled Office preview port converts into pages.
+/// Office and PDF formats, which a web view lays out or the bundled port converts into pages of text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OfficeFormat {
     Docx,
     Xlsx,
     Pptx,
     Pdf,
+}
+
+impl OfficeFormat {
+    pub const ALL: [Self; 4] = [Self::Docx, Self::Xlsx, Self::Pptx, Self::Pdf];
+
+    /// The extension of its files.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Docx => "docx",
+            Self::Xlsx => "xlsx",
+            Self::Pptx => "pptx",
+            Self::Pdf => "pdf",
+        }
+    }
 }
 
 /// Rich blocks of a message that render in the HTML preview sandbox.
@@ -43,7 +57,8 @@ pub enum ContentKind {
 pub enum Carrier {
     /// Drawn by the native UI from verified text or image bytes.
     Native,
-    /// Converted into pages by the bundled Office preview port, then drawn natively.
+    /// Laid out by the HTML preview sandbox where there is one that does. Otherwise converted into pages of
+    /// text by the bundled port, then drawn natively.
     OfficePages,
     /// Hosted in the isolated web surface of this profile.
     Web(WebSurfaceProfile),
@@ -75,6 +90,9 @@ pub struct ContentFacts {
     /// Media type a content sniffer detected; the only verdict when present.
     pub detected_media_type: Option<String>,
 }
+
+/// Those of [`CODE_EXTENSIONS`] that hold words or a table.
+const PROSE_EXTENSIONS: &[&str] = &["txt", "text", "log", "csv", "tsv", "tab"];
 
 const CODE_EXTENSIONS: &[&str] = &[
     "txt", "text", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "jsonc", "toml", "yaml", "yml", "py", "go",
@@ -125,6 +143,17 @@ pub fn opens_in_editor(name: &str) -> bool {
         .rsplit_once('.')
         .is_some_and(|(_, extension)| ["csv", "tsv", "tab"].iter().any(|table| extension.eq_ignore_ascii_case(table)));
     !is_table && kind_of_extension(name).is_some_and(ContentKind::is_text)
+}
+
+/// Whether the file `name` is a document that was made for somebody to read: an office file, a page, a
+/// picture, a table or prose, and no source or setting.
+pub fn is_document(name: &str) -> bool {
+    match kind_of_extension(name) {
+        Some(ContentKind::PlainCodeOrDiff) => name
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| PROSE_EXTENSIONS.iter().any(|prose| extension.eq_ignore_ascii_case(prose))),
+        kind => kind.is_some(),
+    }
 }
 
 /// The kind a file name's extension suggests.

@@ -19,7 +19,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
 use codepuppy_session::{HistorySnapshot, ListedChat};
-use codepuppy_workspace::TurnPatch;
+use codepuppy_workspace::{ToolWrite, TurnPatch};
 use serde_json::json;
 
 use crate::client::wire::lock;
@@ -267,6 +267,11 @@ impl EngineConnectionHandle {
     /// What the last turn of `session` changed in the files of its folder.
     pub fn turn_changes(&self, session: &SessionId) -> Result<Vec<TurnPatch>, EngineReadError> {
         history::turn_changes(self, session)
+    }
+
+    /// What the tools of `session` and of the subagents it sent out wrote.
+    pub fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+        history::tool_writes(self, session)
     }
 
     /// The approvals a session waits for, as after events were missed.

@@ -35,6 +35,7 @@ pub(super) struct UserFolders {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HandOn {
     Open { editor: Option<String> },
+    Look,
     Reveal,
     CopyTo(PathBuf),
 }
@@ -45,6 +46,7 @@ impl HandOn {
             // An editor that is not there any more leaves the file to what the system has for it.
             Self::Open { editor: Some(editor) } => system.open(file, Some(editor)).or_else(|_| system.open(file, None)),
             Self::Open { editor: None } => system.open(file, None),
+            Self::Look => system.look(file),
             Self::Reveal => system.reveal(file),
             Self::CopyTo(place) => system.save_copy(file, place),
         }
@@ -59,9 +61,11 @@ impl HandOn {
                 Message::WorkspaceFileCopyRefused
             }
             (Self::CopyTo(_), _) => Message::WorkspaceFileCopyFailed,
-            (Self::Open { .. } | Self::Reveal, SystemFailure::NotPermitted) => Message::WorkspaceFileNoPermission,
-            (Self::Open { .. } | Self::Reveal, SystemFailure::Gone) => Message::WorkspaceFileGone,
-            (Self::Open { .. } | Self::Reveal, _) => Message::WorkspaceFileOpenFailed,
+            (Self::Open { .. } | Self::Look | Self::Reveal, SystemFailure::NotPermitted) => {
+                Message::WorkspaceFileNoPermission
+            }
+            (Self::Open { .. } | Self::Look | Self::Reveal, SystemFailure::Gone) => Message::WorkspaceFileGone,
+            (Self::Open { .. } | Self::Look | Self::Reveal, _) => Message::WorkspaceFileOpenFailed,
         }
     }
 }
@@ -181,6 +185,10 @@ impl HostCore {
         let editor = ui_value(&self.settings.shared_snapshot()).general.open_files_with;
         let editor = Some(editor).filter(|editor| !editor.is_empty() && opens_in_editor(&path));
         self.hand_on(self.file_in(window, path)?, window, HandOn::Open { editor })
+    }
+
+    pub(super) fn look_at_file(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
+        self.hand_on(self.file_in(window, path)?, window, HandOn::Look)
     }
 
     pub(super) fn reveal_file(&mut self, window: WindowId, path: String) -> Result<(), HostError> {

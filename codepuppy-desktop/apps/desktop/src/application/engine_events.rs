@@ -48,6 +48,8 @@ pub(super) enum Wanted {
     Chats(CanonicalDirectory),
     /// What the last turn of a session changed.
     Changes(SessionId),
+    /// The documents a session wrote.
+    Files(SessionId),
 }
 
 /// What follows from the engine for others, and for its own receipts.
@@ -201,7 +203,8 @@ impl HostCore {
                 match wanted {
                     Wanted::History(session) if runs => self.read_for(window, session),
                     Wanted::Chats(directory) if !runs => drop(self.server.news.chats_wanted.remove(&directory)),
-                    Wanted::Changes(session) => self.reviews_start(session, runs),
+                    Wanted::Changes(session) => self.changes_engine_started(session, runs),
+                    Wanted::Files(session) => self.files_engine_started(session, runs),
                     Wanted::History(_) | Wanted::Chats(_) => {}
                 }
                 self.kernel.redraw();
@@ -240,7 +243,7 @@ impl HostCore {
         // Only the chat that is waited for says that its history cannot be read.
         let within: &[Scope] = match &wanted {
             Wanted::History(_) => &[Scope::Account, Scope::Session],
-            Wanted::Chats(_) | Wanted::Changes(_) => &[Scope::Account],
+            Wanted::Chats(_) | Wanted::Changes(_) | Wanted::Files(_) => &[Scope::Account],
         };
         let start = move || -> Settle<ServerScope> {
             let started = engine.request_blocking(owner, EngineDemand::user(subject));

@@ -442,6 +442,34 @@ messages! {
     WorkspaceDiffOpen = "workspace.diff.open" { zh: "打开", en: "Open" }
     WorkspaceDiffStage = "workspace.diff.stage" { zh: "暂存", en: "Stage" }
     WorkspaceDiffRevert = "workspace.diff.revert" { zh: "撤销改动", en: "Revert" }
+    WorkspacePreviewZoomFit = "workspace.preview.zoom-fit" { zh: "适合宽度", en: "Fit width" }
+    WorkspacePreviewZoomActual = "workspace.preview.zoom-actual" { zh: "原始大小", en: "Actual size" }
+    WorkspacePreviewZoomOut = "workspace.preview.zoom-out" { zh: "缩小", en: "Zoom out" }
+    WorkspacePreviewZoomIn = "workspace.preview.zoom-in" { zh: "放大", en: "Zoom in" }
+    WorkspacePreviewNotLaidOut = "workspace.preview.not-laid-out" {
+        zh: "无法还原原始版式，已改为呈现提取出的文字与表格。",
+        en: "The original layout couldn’t be shown. This is the text and tables of the document."
+    }
+    WorkspaceImageCopy = "workspace.image.copy" { zh: "复制图片", en: "Copy image" }
+    WorkspaceImageNotCopied = "workspace.image.not-copied" {
+        zh: "图片操作未完成，请重试",
+        en: "That didn’t work. Try again."
+    }
+    WorkspaceImageTooLarge = "workspace.image.too-large" {
+        zh: "图片太大，剪贴板放不下，请用“保存到…”",
+        en: "This image is too large for the clipboard. Use “Save to…” instead."
+    }
+    WorkspaceFilesShown = "workspace.files.shown" { zh: "显示哪些文件", en: "Files to show" }
+    WorkspaceFilesAll = "workspace.files.all" { zh: "全部", en: "All" }
+    WorkspaceFilesProduced = "workspace.files.produced" { zh: "本次产出", en: "From this chat" }
+    WorkspaceProducedLabel = "workspace.produced.label" { zh: "本机写成的文件", en: "Files written on this Mac" }
+    WorkspaceProducedEmpty = "workspace.produced.empty" { zh: "这次对话还没有产出文件", en: "This chat hasn’t written any files yet" }
+    WorkspaceProducedFailed = "workspace.produced.failed" {
+        zh: "读不到本次对话写成的文件",
+        en: "Couldn’t read the files this chat wrote"
+    }
+    WorkspaceProducedChecked = "workspace.produced.checked" { zh: "已检查", en: "Checked" }
+    WorkspaceProducedUnchecked = "workspace.produced.unchecked" { zh: "未经结构检查", en: "Structure not checked" }
     WorkspaceTurnLabel = "workspace.turn.label" { zh: "本回合变更", en: "Changes this turn" }
     WorkspaceTurnFiles = "workspace.turn.files" { zh: "{count} 个文件", en: "Files: {count}" }
     WorkspaceTurnLayout = "workspace.turn.layout" { zh: "对照视图", en: "Diff view" }
@@ -534,6 +562,7 @@ messages! {
         zh: "没有应用能打开这个文件",
         en: "No app can open this file."
     }
+    WorkspaceFileQuickLook = "workspace.file.quick-look" { zh: "快速查看", en: "Quick Look" }
     WorkspaceFileRevealInFinder = "workspace.file.reveal-in-finder" { zh: "在访达中显示", en: "Show in Finder" }
     WorkspaceFileReveal = "workspace.file.reveal" { zh: "打开所在目录", en: "Open containing folder" }
     WorkspaceFileSaveCopy = "workspace.file.save-copy" { zh: "保存到…", en: "Save to…" }

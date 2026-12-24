@@ -3,10 +3,11 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_session::ExecutionStatus;
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, SessionTimeline};
 use codepuppy_session::tool_display::TrustedToolBindings;
-use codepuppy_workspace::GitChangeKind;
+use codepuppy_workspace::{GitChangeKind, ToolWrite, WriteKind};
 use serde_json::{Value, json};
 
 use super::*;
@@ -358,6 +359,95 @@ fn the_changes_of_the_last_turn_are_read_whole_and_a_file_without_a_name_is_none
     ];
     assert_eq!(shown, expected.map(|(path, kind, came, went, patch)| (path.to_owned(), kind, came, went, patch)));
     assert_eq!(changed("ses_2"), Err(EngineReadError::SessionNotFound));
+}
+
+/// The calls are as the engine keeps them (`packages/schema/src/session-message.ts`) with the metadata its
+/// tools give (`packages/core/src/tool/plugin/{write,patch,subagent}.ts`), the document tool of the
+/// application (`packages/util/src/codepuppy-document.ts`) and the provenance it adds
+/// (`packages/ext/src/policy/display.ts`).
+#[test]
+fn what_a_chat_and_its_subagents_wrote_is_read_from_the_calls_of_the_application_s_own_tools() {
+    let call = |source: &str, name: &str, authority: Value, at: u32, state: Value| {
+        let mut state = state;
+        // The document tool is the only one the user reads by another name.
+        let readable = (name == "codepuppy_document").then_some("codepuppy:document");
+        state["metadata"]["codepuppyDisplay"] = json!({
+            "identity": { "source": source, "origin": "", "name": name }, "technicalId": name,
+            "authority": authority, "location": { "kind": "local" }, "readable": readable,
+        });
+        let time = json!({ "created": 1, "ran": 2, "completed": at });
+        json!({ "type": "tool", "id": format!("call_{at}"), "name": name, "time": time, "state": state })
+    };
+    let ours = |name: &str, at: u32, state: Value| call("builtin", name, json!({ "kind": "not-asserted" }), at, state);
+    let done = |input: Value, metadata: Value| {
+        let content = json!([{ "type": "text", "text": "ok" }]);
+        json!({ "status": "completed", "input": input, "metadata": metadata, "content": content })
+    };
+    let (source, artifact) = ("a".repeat(64), "b".repeat(64));
+    let of = |kind: &str| json!({ "kind": kind, "bindingId": "b", "evidenceDigest": format!("sha256:{source}") });
+    let (bundled, cloud) = (of("codepuppy-bundled"), of("codepuppy-cloud"));
+    let document = |outcome: &str| {
+        let artifact = json!({
+            "checkId": "check_1", "kind": "docx", "sourcePath": "/work/make.docx", "sourceSha256": source,
+            "artifactPath": "/work/out/plan.docx", "artifactSha256": artifact,
+        });
+        json!({ "codepuppyDocument": { "schemaVersion": 1, "artifact": artifact, "outcome": outcome } })
+    };
+    let changed = json!({ "files": [
+        { "file": "new.md", "status": "added", "additions": 1, "deletions": 0, "patch": "+a" },
+        { "file": "old.md", "status": "modified", "additions": 1, "deletions": 1, "patch": "+a" },
+    ] });
+    let saved = json!({ "saved_path": "/work/.codepuppy/runs/1/artifacts/image.png", "sha256": artifact }).to_string();
+    let mut picture = done(json!({}), json!({}));
+    picture["content"][0]["text"] = json!(saved);
+    let running = json!({ "status": "running", "input": { "path": "half.md" }, "metadata": {} });
+    let failed = json!({ "status": "error", "input": { "path": "none.md" }, "metadata": {}, "content": [] });
+    let sent = |child: &str| done(json!({}), json!({ "sessionID": child }));
+    let messages = json!({
+        "ses_1": [
+            { "id": "msg_1", "type": "user", "text": "write it" },
+            { "id": "msg_2", "type": "assistant", "content": [
+                { "type": "text", "text": "I wrote claims.md" },
+                ours("write", 10, done(json!({ "path": "/work/notes.md", "content": "x" }), json!({}))),
+                ours("write", 11, running), ours("write", 12, failed),
+                call("mcp", "write", json!({ "kind": "not-asserted" }), 13, done(json!({ "path": "mcp.md" }), json!({}))),
+                ours("patch", 20, done(json!({}), changed)),
+                ours("subagent", 30, sent("ses_2")),
+            ] },
+        ],
+        "ses_2": [{ "id": "msg_3", "type": "assistant", "content": [
+            call("plugin", "codepuppy_document", bundled, 40, done(json!({}), document("rendered"))),
+            call("plugin", "image_generate", cloud, 50, picture),
+            // One that names where it came from is read once.
+            ours("subagent", 60, sent("ses_1")),
+        ] }],
+        "ses_3": [{ "id": "msg_4", "type": "assistant", "content": [ours("subagent", 70, sent("ses_gone"))] }],
+    });
+    let server = LoopbackServer::start(move |request| {
+        let path = request.target.split('?').next().unwrap_or_default().to_owned();
+        let session = path.strip_prefix("/api/session/").and_then(|rest| rest.strip_suffix("/message"));
+        match session.and_then(|session| messages.get(session)) {
+            Some(messages) => Reply::Json(200, json!({ "data": messages, "cursor": {} })),
+            None => Reply::Json(404, json!({ "_tag": "SessionNotFoundError", "message": "" })),
+        }
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let mut writes = handle.tool_writes(&session("ses_1")).unwrap();
+    writes.sort_by_key(|write| write.at);
+    let (source, artifact) = (Sha256Digest::parse_hex(&source).unwrap(), Sha256Digest::parse_hex(&artifact).unwrap());
+    let passed = |digest| WriteKind::Document { passed: Some(digest) };
+    let expected = [
+        ("/work/notes.md", 10, WriteKind::Whole),
+        ("new.md", 20, WriteKind::Whole),
+        ("old.md", 20, WriteKind::Changed),
+        ("/work/make.docx", 40, passed(source)),
+        ("/work/out/plan.docx", 40, passed(artifact)),
+        ("/work/.codepuppy/runs/1/artifacts/image.png", 50, passed(artifact)),
+    ];
+    assert_eq!(writes, expected.map(|(path, at, kind)| ToolWrite { path: path.to_owned(), at, kind }));
+    // A subagent whose chat is gone wrote something nobody can name.
+    assert_eq!(handle.tool_writes(&session("ses_3")), Err(EngineReadError::SessionNotFound));
 }
 
 #[test]

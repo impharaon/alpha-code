@@ -135,6 +135,13 @@ pub fn power_change(event: PowerEvent) -> Option<PowerChange> {
     }
 }
 
+/// The PNG with these pixels, four bytes each; `None` when they are not as many as `width` and `height` say, or
+/// more than the 32 MB a clipboard takes: the pixels are not made smaller, so that is a picture of 8 megapixels.
+/// A large picture takes its time, so this is not for the thread that draws.
+pub fn png_of(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    ClipboardImage::from_rgba(width, height, rgba).map(|picture| picture.png().to_vec())
+}
+
 /// Puts a picture on the clipboard. `done` hears on a later frame whether the system took it.
 /// `Unsupported`: `png` is no picture of that kind, or a larger one than a clipboard takes.
 pub fn copy_png<S: 'static>(

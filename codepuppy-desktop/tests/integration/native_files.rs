@@ -19,15 +19,26 @@ mod wave2;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, UserFiles, WindowShell};
 use codepuppy_platform::system::files::{SystemFiles, SystemFilesPort};
-use codepuppy_ui::host::{Env, FileDialogKind, Key, Mods, Runtime};
+use codepuppy_preview::{CancellationToken, PictureJob, PreviewRequestId};
+use codepuppy_ui::host::{CopyError, Env, FileDialogKind, Key, Mods, Runtime};
 use codepuppy_ui::{Message, Node, link_key};
+use serde_json::{Value, json};
 
 use crate::entrypoints::*;
+use crate::packages::repo;
 use crate::support::*;
+
+/// Has the operating system hand over the link to the chat `session` of the open folder.
+fn open_chat(world: &World, rt: &Runtime<WindowShell>, session: &str) {
+    let directory = world.directory().as_str().replace('/', "%2F");
+    host_of(rt).ingest_deep_link(&format!("codepuppy://chat?directory={directory}&session={session}")).unwrap();
+}
 
 const EDITOR: &str = "com.microsoft.VSCode";
 
@@ -53,6 +64,10 @@ impl Applications {
 impl SystemFilesPort for Applications {
     fn open(&self, path: &Path, with: Option<&str>) -> Result<(), SystemFailure> {
         self.take(path, with.unwrap_or("the default one"))
+    }
+
+    fn look(&self, path: &Path) -> Result<(), SystemFailure> {
+        self.take(path, "quick look")
     }
 
     fn reveal(&self, path: &Path) -> Result<(), SystemFailure> {
@@ -242,6 +257,7 @@ fn the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy() 
     until(&mut rt, "the text", |rt| node(rt, "workspace/preview-text").is_some());
     assert_eq!(taken(&mut rt, "workspace/file-open-with"), [by("main.rs", "the default one")]);
     assert_eq!(taken(&mut rt, "workspace/file-reveal"), [by("main.rs", "the file manager")]);
+    assert_eq!(taken(&mut rt, "workspace/file-quick-look"), [by("main.rs", "quick look")]);
 
     // Text goes to the editor of the settings, or to the default application when that one is gone.
     go(&mut rt, Surface::Settings);
@@ -339,4 +355,145 @@ fn a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_els
         says(rt, "workspace/preview-failed") == Some(Message::WorkspaceFileGone.key())
     });
     assert!(desktop.applications.given().is_empty());
+}
+
+/// A picture is copied as a PNG whatever its file is, and a double press hands the file on.
+#[test]
+fn a_picture_goes_on_the_clipboard_and_with_a_double_press_to_its_application() {
+    let desktop = Desktop::new("files-picture");
+    let samples = repo().join("codepuppy-desktop/crates/codepuppy-preview/samples");
+    for name in ["pillow-rgb.png", "pillow.jpg"] {
+        fs::copy(samples.join(name), desktop.world.folder.path.join(name)).unwrap();
+    }
+    let (_host, mut rt) = desktop.start(true, Surface::Workspace);
+    until(&mut rt, "the files", |rt| offers(rt, "workspace/file", "pillow.jpg").is_some());
+    let show = |rt: &mut Runtime<WindowShell>, name: &str| {
+        choose(rt, "workspace/file", name);
+        until(rt, "the picture", |rt| node(rt, feature_workspace::PICTURE_KEY).is_some());
+    };
+    // Copies the picture on screen and answers for the clipboard.
+    let copied = |rt: &mut Runtime<WindowShell>, takes: Result<(), CopyError>| {
+        press(rt, "workspace/image-copy");
+        let since = Instant::now();
+        let asked = loop {
+            refresh(rt);
+            if let Some(asked) = rt.take_copy_request() {
+                break asked;
+            }
+            assert!(since.elapsed() < Duration::from_secs(20), "no picture came for the clipboard");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(rt.complete_copy(asked.id().unwrap(), takes));
+        refresh(rt);
+        asked.content().image().unwrap().png().to_vec()
+    };
+
+    show(&mut rt, "pillow-rgb.png");
+    assert_eq!(copied(&mut rt, Ok(())), fs::read(samples.join("pillow-rgb.png")).unwrap(), "it is that file");
+    assert_eq!(error(&rt), None);
+    show(&mut rt, "pillow.jpg");
+    let png = copied(&mut rt, Err(CopyError::Failed(String::from("no"))));
+    assert_eq!(error(&rt), refused(Message::WorkspaceImageNotCopied));
+    let Some(Node::RasterImage { width, height, rgba, .. }) = node(&rt, feature_workspace::PICTURE_KEY) else {
+        panic!("the picture is gone")
+    };
+    let job = PictureJob {
+        window: id_of(&rt),
+        request: PreviewRequestId::new(1),
+        source_digest: Sha256Digest::hash_bytes(&png),
+        cancel: CancellationToken::default(),
+    };
+    let of_png = codepuppy_preview::decode_picture(&job, &png).unwrap();
+    assert_eq!((of_png.width, of_png.height, &of_png.rgba), (width, height, &rgba), "with the same pixels");
+
+    assert_eq!(desktop.applications.given(), []);
+    let (x, y) = rt.find(feature_workspace::PICTURE_KEY).unwrap();
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+    }
+    refresh(&mut rt);
+    let given = (desktop.real("pillow.jpg"), String::from("the default one"));
+    assert_eq!(desktop.applications.given(), [given]);
+}
+
+/// What the tools of a chat wrote is listed with what is known of its check, opens in the preview, and
+/// loses the mark once it is another file. The calls are as `packages/schema/src/session-message.ts` has
+/// them, with the metadata of `packages/util/src/codepuppy-document.ts`.
+#[test]
+fn the_documents_a_chat_wrote_are_listed_with_their_check_and_open_in_the_preview() {
+    const FILE: &str = "workspace/produced-file";
+    let desktop = Desktop::new("files-produced");
+    let world = &desktop.world;
+    let folder = world.folder.path.clone();
+    fs::create_dir(folder.join("out")).unwrap();
+    fs::write(folder.join("notes.md"), "# notes\n").unwrap();
+    fs::write(folder.join("out/plan.md"), "# plan\n").unwrap();
+    let (_host, mut rt) = desktop.start(true, Surface::Conversation);
+    ready_to_chat(world, &mut rt, "acct_produced");
+    go(&mut rt, Surface::Workspace);
+    let empty = Some(Message::WorkspaceProducedEmpty.key());
+    press(&mut rt, "workspace/files-produced");
+    assert_eq!(says(&rt, "workspace/produced-state"), empty, "nothing was asked yet");
+    go(&mut rt, Surface::Conversation);
+    let session = send(world, &mut rt, "write a plan");
+    go(&mut rt, Surface::Workspace);
+    until(&mut rt, "that nothing was written yet", |rt| says(rt, "workspace/produced-state") == empty);
+
+    let call = |source: &str, name: &str, authority: Value, at: u32, input: Value, mut metadata: Value| {
+        metadata["codepuppyDisplay"] = json!({
+            "identity": { "source": source, "origin": "", "name": name }, "technicalId": name,
+            "authority": authority, "location": { "kind": "local" },
+            "readable": (source == "plugin").then_some("codepuppy:document"),
+        });
+        let state = json!({ "status": "completed", "input": input, "metadata": metadata, "content": [] });
+        let time = json!({ "created": at, "ran": at, "completed": at });
+        json!({ "type": "tool", "id": format!("call_{at}"), "name": name, "time": time, "state": state })
+    };
+    let plan = desktop.real("out/plan.md");
+    let digest = Sha256Digest::hash_bytes(&fs::read(&plan).unwrap()).to_hex();
+    let bundled = json!({
+        "kind": "codepuppy-bundled", "bindingId": "plugin:codepuppy-ext",
+        "evidenceDigest": format!("sha256:{digest}"),
+    });
+    let artifact = json!({
+        "checkId": "check_1", "kind": "html", "sourcePath": plan, "sourceSha256": digest,
+        "artifactPath": plan, "artifactSha256": digest,
+    });
+    let document = json!({ "codepuppyDocument": { "schemaVersion": 1, "artifact": artifact, "outcome": "rendered" } });
+    let own = json!({ "kind": "not-asserted" });
+    let content = json!([
+        call("builtin", "write", own, 10, json!({ "path": desktop.real("notes.md"), "content": "" }), json!({})),
+        call("plugin", "codepuppy_document", bundled, 20, json!({}), document),
+    ]);
+    let said = json!({ "id": "msg_wrote", "type": "assistant", "time": { "created": 20 }, "content": content });
+    world.engine.state().chats.get_mut(&session).unwrap().messages.push(said);
+    world.engine.end_turn(&session);
+    let checked = "plan.md · out/plan.md · Checked";
+    until(&mut rt, "the documents", |rt| offers(rt, FILE, checked).is_some());
+    assert!(offers(&rt, FILE, "notes.md · Structure not checked").is_some());
+    assert_accessible(&rt);
+
+    choose(&mut rt, FILE, checked);
+    until(&mut rt, "the plan", |rt| text_of(rt, "workspace/preview-text").is_some_and(|text| text.contains("plan")));
+    // Somebody else writes over it, and the folder says so.
+    fs::write(&plan, "# another plan\n").unwrap();
+    let changed = json!({ "file": plan, "event": "change" });
+    world.engine.state().publish("filesystem.changed", &changed, &session);
+    until(&mut rt, "the lost mark", |rt| offers(rt, FILE, "plan.md · out/plan.md · Structure not checked").is_some());
+
+    press(&mut rt, "workspace/files-all");
+    until(&mut rt, "all files", |rt| offers(rt, "workspace/file", "notes.md").is_some());
+
+    // What cannot be read is said, and read again when the user wants it.
+    let (_host, mut rt) = (drop((rt, _host)), desktop.start(true, Surface::Conversation)).1;
+    world.engine.state().mute = true;
+    open_chat(world, &rt, &session);
+    go(&mut rt, Surface::Workspace);
+    press(&mut rt, "workspace/files-produced");
+    let failed = Some(Message::WorkspaceProducedFailed.key());
+    until(&mut rt, "the failure", |rt| says(rt, "workspace/produced-state") == failed);
+    world.engine.state().mute = false;
+    press(&mut rt, "workspace/produced-read");
+    until(&mut rt, "the documents", |rt| offers(rt, FILE, "notes.md · Structure not checked").is_some());
 }

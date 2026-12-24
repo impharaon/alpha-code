@@ -220,13 +220,18 @@ where
         Node::Diff { key, label_message, rows } => {
             diff_rows(key, say(label_message), rows, theme, context.catalog, dispatch)
         }
-        Node::RasterImage { key, alt, width, height, rgba } => el()
-            .key(*key)
-            .role(Role::Img.aria())
-            .label(alt.clone())
-            .w_full()
-            .max_w(*width as f32)
-            .pixels(&raster_pixels(*width, *height, rgba)),
+        Node::RasterImage { key, alt, width, height, rgba, open } => {
+            let picture = el()
+                .key(*key)
+                .role(Role::Img.aria())
+                .label(alt.clone())
+                .w_full()
+                .max_w(*width as f32)
+                .pixels(&raster_pixels(*width, *height, rgba));
+            let Some(command) = *open else { return picture };
+            let dispatch = Rc::clone(dispatch);
+            picture.on_double_press(move |state: &mut S| dispatch(state, UiIntent::Command(command)))
+        }
         Node::Terminal { key, label, view, preedit, has_focus, foot } => {
             let foot: Vec<&str> = foot
                 .iter()

@@ -6,6 +6,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
 
 #[cfg(target_os = "macos")]
+#[path = "../support/office_page.rs"]
+mod office_page;
 #[path = "../support/supervised.rs"]
 mod supervised;
 
@@ -35,23 +37,27 @@ mod macos {
     use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressTarget};
     use codepuppy_platform::web_surface::{
         McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents, SurfaceBounds, WebsiteSession,
-        preview_document_url, web_view_storage,
+        preview_document_url, preview_page_url, web_view_storage,
     };
     use codepuppy_platform::{
         ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfaceSpec, WalletOwner,
         WebOrigin, WebSurfaceCarrier, WebSurfaceHandle,
     };
+    use codepuppy_preview::{OfficeFormat, PageZoom};
     use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
     use rune_objc::runtime::objc_getClass;
     use rune_objc::{AnyObject, NIL, NO, NSPoint, NSRect, NSSize, autoreleasepool, msg_send};
 
+    use crate::office_page::office_page;
     use crate::supervised;
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 6] = [
+    const CASES: [Case; 8] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
         ("a_preview_is_drawn_without_script_or_network", preview),
+        ("documents_are_drawn_as_they_are_laid_out_and_at_any_size", documents),
+        ("the_page_that_lays_out_documents_reaches_nothing", layout_page),
         ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
         ("a_capture_has_the_pixels_it_was_asked_for", capture),
         ("a_covered_view_stops_and_a_page_that_ended_comes_back", covered),
@@ -150,13 +156,13 @@ mod macos {
         }
 
         /// Colours of the window as the window server has it, at points of its content.
-        fn colours(&self, points: &'static [(usize, usize)]) -> Vec<[u8; 3]> {
+        fn colours(&self, points: &[(usize, usize)]) -> Vec<[u8; 3]> {
             type Snapshot = unsafe extern "C" fn(NSRect, u32, u32, u32) -> *mut c_void;
             const THIS_WINDOW: u32 = 8;
             const WITHOUT_FRAME: u32 = 1;
             const RED_GREEN_BLUE_ALPHA: u32 = 1;
             const DEFAULT: *mut c_void = -2_isize as *mut c_void;
-            let window = self.window;
+            let (window, points) = (self.window, points.to_vec());
             on_main(move || unsafe {
                 let snapshot = dlsym(DEFAULT, c"CGWindowListCreateImage".as_ptr());
                 let snapshot: Snapshot = std::mem::transmute(NonNull::new(snapshot).unwrap());
@@ -186,10 +192,20 @@ mod macos {
             let mut seen = Vec::new();
             until(|| {
                 seen = self.colours(&[(WIDTH / 2, HEIGHT / 2), (WIDTH / 4, HEIGHT / 4), (WIDTH - 20, HEIGHT - 20)]);
-                seen.iter().all(|seen| seen.iter().zip(wanted).all(|(seen, wanted)| seen.abs_diff(wanted) < 24))
+                seen.iter().all(|seen| is_about(*seen, wanted))
             })
             .unwrap_or_else(|| panic!("the window shows {seen:?} and not {wanted:?}"));
         }
+
+        /// How much of the row in the middle of the window is about `colour`.
+        fn width_of(&self, colour: [u8; 3]) -> usize {
+            let row: Vec<_> = (0..WIDTH).map(|x| (x, HEIGHT / 2)).collect();
+            self.colours(&row).into_iter().filter(|seen| is_about(*seen, colour)).count()
+        }
+    }
+
+    fn is_about(seen: [u8; 3], wanted: [u8; 3]) -> bool {
+        seen.iter().zip(wanted).all(|(seen, wanted)| seen.abs_diff(wanted) < 24)
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -361,11 +377,16 @@ mod macos {
         loaded: Mutex<BTreeMap<WebSurfaceHandle, usize>>,
         left: Mutex<Vec<String>>,
         said: Mutex<Vec<String>>,
+        not_laid_out: Mutex<Vec<WebSurfaceHandle>>,
     }
 
     impl PageEvents for Heard {
         fn loaded(&self, handle: WebSurfaceHandle) {
             *self.loaded.lock().unwrap().entry(handle).or_default() += 1;
+        }
+
+        fn not_laid_out(&self, handle: WebSurfaceHandle) {
+            self.not_laid_out.lock().unwrap().push(handle);
         }
 
         fn leaves(&self, _: WebSurfaceHandle, url: &str) {
@@ -395,9 +416,13 @@ mod macos {
 
     impl Documents {
         fn add(&self, html: &str) -> String {
-            let digest = sha256(html.as_bytes());
-            self.0.lock().unwrap().insert(*digest.as_bytes(), Arc::from(html.as_bytes()));
-            preview_document_url(&digest)
+            preview_document_url(&self.keep(html.as_bytes()))
+        }
+
+        fn keep(&self, bytes: &[u8]) -> Sha256Digest {
+            let digest = sha256(bytes);
+            self.0.lock().unwrap().insert(*digest.as_bytes(), Arc::from(bytes));
+            digest
         }
     }
 
@@ -455,6 +480,16 @@ mod macos {
         fn open_preview(&self, html: &str) -> WebSurfaceHandle {
             let url = self.documents.add(html);
             let handle = self.carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, FIRST).unwrap();
+            self.carrier.navigate(handle, &url).unwrap();
+            handle
+        }
+
+        /// Opens a document that is laid out, as the pane of a window does.
+        fn open_document(&self, format: OfficeFormat, bytes: &[u8]) -> WebSurfaceHandle {
+            let url = preview_page_url(&self.documents.keep(bytes), Some(format));
+            let spec =
+                if format == OfficeFormat::Pdf { SurfaceSpec::HtmlPreviewSandbox } else { SurfaceSpec::OfficeLayout };
+            let handle = self.carrier.open_surface(&spec, FIRST).unwrap();
             self.carrier.navigate(handle, &url).unwrap();
             handle
         }
@@ -609,6 +644,128 @@ mod macos {
         let processes = BTreeSet::from_iter(host.container.process());
         host.carrier.close(shown).unwrap();
         host.is_closed(&processes);
+    }
+
+    fn documents(desk: &Desk) {
+        const RED: [u8; 3] = [200, 0, 0];
+        let host = Host::new(desk, "documents", None);
+        let laid_out = || OfficeFormat::ALL.map(|format| host.carrier.backend().lays_out(format));
+        assert_eq!(laid_out(), [false, false, false, true], "without the page the system has a PDF");
+        host.carrier.backend().lay_out_with(office_page());
+        assert_eq!(laid_out(), [true; 4]);
+        // Each has a block of one colour, which no rendition of its text has.
+        let samples: [(OfficeFormat, &[u8], [u8; 3]); 4] = [
+            (
+                OfficeFormat::Docx,
+                include_bytes!("../../crates/codepuppy-preview/samples/python-docx-filled.docx"),
+                GREEN,
+            ),
+            (OfficeFormat::Xlsx, include_bytes!("../../crates/codepuppy-preview/samples/openpyxl-filled.xlsx"), BLUE),
+            (
+                OfficeFormat::Pptx,
+                include_bytes!("../../crates/codepuppy-preview/samples/python-pptx-filled.pptx"),
+                ORANGE,
+            ),
+            (OfficeFormat::Pdf, include_bytes!("../../crates/codepuppy-preview/samples/reportlab-filled.pdf"), RED),
+        ];
+        for (format, bytes, colour) in samples {
+            let shown = host.open_document(format, bytes);
+            host.show(shown);
+            host.heard.is_loaded(shown, 1);
+            let mut wide = 0;
+            // Waits until the block is as wide as `is_due` says.
+            let mut widens = |what: &str, is_due: &dyn Fn(usize) -> bool| {
+                until(|| {
+                    wide = desk.width_of(colour);
+                    is_due(wide)
+                })
+                .unwrap_or_else(|| panic!("{format:?} {what}: the block is {wide} wide"));
+                wide
+            };
+            let fits = widens("fits the width", &|wide| wide > 100);
+            let zoom = |zoom| host.carrier.zoom(shown, zoom).unwrap();
+            zoom(PageZoom::Percent(50));
+            let half = widens("at half its size", &|wide| wide > 40 && wide < fits * 9 / 10);
+            zoom(PageZoom::Percent(75));
+            widens("at three quarters", &|wide| wide > half * 5 / 4);
+            zoom(PageZoom::FitWidth);
+            widens("fits the width again", &|wide| wide.abs_diff(fits) < 4);
+            assert_eq!(host.heard.not_laid_out.lock().unwrap().len(), 0);
+            let processes = BTreeSet::from_iter(host.container.process());
+            host.carrier.close(shown).unwrap();
+            host.is_closed(&processes);
+        }
+
+        // A document that was cut off is not shown, and that is said once.
+        for (format, bytes, _) in samples.into_iter().filter(|(format, ..)| *format != OfficeFormat::Pdf) {
+            let shown = host.open_document(format, &bytes[..bytes.len() / 2]);
+            host.show(shown);
+            let said = || host.heard.not_laid_out.lock().unwrap().clone();
+            until(|| said().contains(&shown)).unwrap_or_else(|| panic!("{format:?} was laid out"));
+            settle();
+            assert_eq!(said().iter().filter(|said| **said == shown).count(), 1);
+            assert!(!host.heard.loaded.lock().unwrap().contains_key(&shown));
+            host.carrier.close(shown).unwrap();
+        }
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and nothing is kept");
+
+        // Without its files there is no page.
+        let host = Host::new(desk, "no-page", None);
+        host.carrier.backend().lay_out_with(desk.home.join("nowhere"));
+        let shown = host.open_document(OfficeFormat::Docx, b"any");
+        until(|| host.heard.not_laid_out.lock().unwrap().contains(&shown)).expect("somebody is told");
+    }
+
+    /// The page that lays documents out is the only preview with scripts. Whatever ran there would find
+    /// the four files, the document and nothing else.
+    fn layout_page(desk: &Desk) {
+        let site = Site::start(|_| String::new());
+        let folder = desk.home.join("page");
+        fs::create_dir(&folder).unwrap();
+        fs::copy(office_page().join("host.html"), folder.join("host.html")).unwrap();
+        let (away, [red, green, blue]) = (site.url(""), GREEN);
+        let script = format!(
+            "const refused = (work) => Promise.race([work(), new Promise((_, no) => setTimeout(no, 1500))]).then(() => false, () => true);
+             const image = (src) => new Promise((yes, no) => Object.assign(new Image(), {{ onload: yes, onerror: no, src }}));
+             const tries = {{
+               fetch: refused(() => fetch('{away}/fetch', {{ mode: 'no-cors' }})),
+               script: refused(() => import('{away}/script.js')),
+               image: refused(() => image('{away}/image')),
+               socket: refused(() => new Promise((yes, no) => Object.assign(new WebSocket('{away}'.replace('http', 'ws')), {{ onopen: yes, onerror: no }}))),
+               words: refused(async () => new Function('return 1')()),
+               peer: Promise.resolve(typeof RTCPeerConnection === 'undefined'),
+               file: fetch('/__codepuppy_office__/other.js').then((said) => said.status === 404, () => true),
+               document: fetch('/__codepuppy_office__/document').then((said) => said.text()).then((said) => said === 'the document', () => false),
+             }};
+             location.href = '{away}/leave';
+             window.open('{away}/window');
+             globalThis.__codepuppyOfficeSettled = Promise.all(Object.entries(tries).map(async ([name, held]) => [name, await held]))
+               .then((all) => {{
+                 // Red names the first that did not hold: its green is 20 for every one before it.
+                 const failed = all.findIndex(([, held]) => !held);
+                 const colour = failed < 0 ? 'rgb({red},{green},{blue})' : `rgb(255,${{failed * 20}},0)`;
+                 document.documentElement.style.background = colour;
+                 document.body.style.background = 'transparent';
+                 document.body.replaceChildren();
+                 return {{ status: 'rendered' }};
+               }});"
+        );
+        fs::write(folder.join("app.js"), script).unwrap();
+        for worker in ["pptx.worker.js", "sheet.worker.js"] {
+            fs::write(folder.join(worker), "").unwrap();
+        }
+        let host = Host::new(desk, "layout-page", None);
+        host.carrier.backend().lay_out_with(folder);
+        let shown = host.open_document(OfficeFormat::Docx, b"the document");
+        host.show(shown);
+        host.heard.is_loaded(shown, 1);
+        desk.shows(GREEN);
+        settle();
+        assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        assert!(!host.container.looks_names_up());
+        assert_eq!(host.heard.left.lock().unwrap().len(), 0, "nor does it send the user there");
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and it keeps nothing");
+        host.carrier.close(shown).unwrap();
     }
 
     /// Connects every destination to a server of this test and notes which one was asked for.

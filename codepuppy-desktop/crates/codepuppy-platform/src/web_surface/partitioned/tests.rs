@@ -11,6 +11,7 @@ use super::super::EpochWipeReport;
 use super::super::{
     BackendOperation, HTML_PREVIEW_CSP, ManagedWebSurfaceCarrier, McpAppBinding, SurfaceBounds, SurfaceSpec,
     WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError, WebsiteSession, policy_for, preview_document_url,
+    preview_page_url,
 };
 use super::*;
 use crate::hardening::owner_only_effective;
@@ -369,6 +370,7 @@ fn a_policy_wider_than_its_profile_opens_nothing() {
     let wallet = policy(&SurfaceSpec::WalletSession, handle);
     let mcp = policy(&app("a1"), handle);
     let preview = policy(&SurfaceSpec::HtmlPreviewSandbox, handle);
+    let layout = policy(&SurfaceSpec::OfficeLayout, handle);
     let capture = policy(&SurfaceSpec::OffscreenHtmlCapture(CAPTURE), handle);
     let widened = [
         SurfacePolicy { file_urls: true, ..wallet.clone() },
@@ -376,6 +378,8 @@ fn a_policy_wider_than_its_profile_opens_nothing() {
         SurfacePolicy { frame_csp: None, ..mcp.clone() },
         SurfacePolicy { network: NetworkAccess::PinnedOrigin(wallet_origin()), ..mcp },
         SurfacePolicy { document_csp: None, ..preview.clone() },
+        SurfacePolicy { document_csp: Some(OFFICE_LAYOUT_CSP.to_owned()), ..capture.clone() },
+        SurfacePolicy { network: NetworkAccess::PinnedOrigin(wallet_origin()), ..layout },
         SurfacePolicy { credentials: true, ..preview.clone() },
         SurfacePolicy { partition: partition("html-preview-1"), ..preview.clone() },
         SurfacePolicy { network: NetworkAccess::PinnedOrigin(wallet_origin()), ..capture.clone() },
@@ -441,6 +445,45 @@ fn a_preview_shows_exactly_the_registered_bytes_under_its_csp() {
     assert_eq!(document.body.as_deref(), Some(HTML));
     assert_eq!(header(&document.headers, "content-security-policy"), Some(HTML_PREVIEW_CSP));
     assert_eq!((document.frame_headers, shown.capture), (Vec::new(), None));
+}
+
+#[test]
+fn only_the_application_s_own_page_runs_scripts_and_it_gets_the_document_as_data() {
+    let (root, digest) = (DataRoot::new(), sha256(HTML));
+    let backend = root.backend();
+    backend.serve_documents(Arc::new(Always(HTML)));
+    let (sandbox, layout) = (WebSurfaceHandle(1), WebSurfaceHandle(2));
+    for (handle, spec) in [(sandbox, SurfaceSpec::HtmlPreviewSandbox), (layout, SurfaceSpec::OfficeLayout)] {
+        let policy = policy(&spec, handle);
+        assert_eq!(policy.lays_out(), handle == layout);
+        assert_eq!((policy.profile, &policy.network), (WebSurfaceProfile::HtmlPreviewSandbox, &NetworkAccess::None));
+        backend.create(handle, &policy).unwrap();
+    }
+    let office = [OfficeFormat::Docx, OfficeFormat::Xlsx, OfficeFormat::Pptx].map(Some);
+    for format in [None, Some(OfficeFormat::Pdf)] {
+        assert_eq!(backend.load(layout, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
+    }
+    for format in office {
+        assert_eq!(backend.load(sandbox, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
+        // Nobody named the folder of the page, so there is none.
+        assert_eq!(backend.load(layout, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
+    }
+    let pdf = preview_page_url(&digest, Some(OfficeFormat::Pdf));
+    backend.load(sandbox, &pdf).unwrap();
+    let document = backend.surface(sandbox).unwrap().document.unwrap();
+    assert_eq!((document.url.as_str(), document.body.as_deref()), (pdf.as_str(), Some(HTML)));
+    assert_eq!(header(&document.headers, "content-type"), Some("application/pdf"));
+
+    let folder = root.0.join("page");
+    fs::create_dir_all(&folder).unwrap();
+    for (name, _) in OFFICE_FILES {
+        assert!(read_office_page(&folder).is_none(), "a page without {name} is none");
+        fs::write(folder.join(name), name).unwrap();
+    }
+    let files = read_office_page(&folder).unwrap();
+    assert!(files.iter().all(|file| header(&file.headers, "content-security-policy") == Some(OFFICE_LAYOUT_CSP)));
+    assert_eq!(header(&files[1].headers, "content-type"), Some("text/javascript; charset=utf-8"));
+    assert!(files[1].url.ends_with("/__codepuppy_office__/app.js"), "{}", files[1].url);
 }
 
 #[test]

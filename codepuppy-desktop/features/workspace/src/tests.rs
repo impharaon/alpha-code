@@ -121,6 +121,7 @@ fn page() -> ViewProps {
                 integrity: Some(IntegrityBadge::Verified),
                 body: PreviewBodyView::Text { text: String::from("fn main() {}") },
             },
+            ..PreviewPaneView::default()
         },
         ..ViewProps::for_directory(Some(directory()))
     }
@@ -139,7 +140,7 @@ fn preview_states() -> Vec<PreviewPaneState> {
         PreviewPaneState::Ready {
             format: PreviewFormat::Office(OfficeKindView::Docx),
             integrity: Some(IntegrityBadge::Verified),
-            body: PreviewBodyView::Document { pages: vec![DocumentPageView::default()], more: true },
+            body: PreviewBodyView::Document { pages: vec![DocumentPageView::default()], more: true, instead: true },
         },
         PreviewPaneState::Ready {
             format: PreviewFormat::Image,
@@ -499,13 +500,16 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
         |title: Option<&str>, text: &str| DocumentPageView { title: title.map(str::to_owned), text: text.into() };
     let pages = vec![sheet(Some("预算"), "Item │ Cost"), sheet(None, "")];
     let office = PreviewFormat::Office(OfficeKindView::Xlsx);
-    let rt = runtime(view(&ready(office, PreviewBodyView::Document { pages, more: true })), Locale::EnUs);
+    let rt =
+        runtime(view(&ready(office, PreviewBodyView::Document { pages, more: true, instead: true })), Locale::EnUs);
     in_surface(&rt, "workspace/preview-pages");
     assert_eq!(
         a11y(&rt, "workspace/preview-pages").value(),
         Some("━━ 1 · 预算 ━━\n\nItem │ Cost\n\n━━ 2 ━━\n\n—\n\n…")
     );
     assert_eq!(a11y(&rt, "workspace/preview-text-only").label(), Some("TXT"));
+    let said = "The original layout couldn’t be shown. This is the text and tables of the document.";
+    assert_eq!(a11y(&rt, "workspace/preview-not-laid-out").label(), Some(said));
 
     let png = ImageView { media_type: Some("image/png"), size: Some((48, 32)), bytes: 1_587, ..ImageView::default() };
     let facts = "image/png · 48 × 32 · 1.5 KB";
@@ -544,6 +548,129 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
     assert_eq!(a11y(&rt, "workspace/preview-empty").label(), Some("Choose a file to preview it here"));
     assert_eq!(a11y(&rt, "workspace/choose").label(), Some("Open project…"));
     assert!(!has(&rt, TABS_KEY) && !has(&rt, "workspace/terminal-strip"));
+}
+
+#[test]
+fn a_document_offers_the_sizes_there_are_from_where_it_stands() {
+    const COMMANDS: [(&str, &str, ZoomStep); 4] = [
+        ("workspace/preview-zoom-out", ZOOM_OUT_COMMAND, ZoomStep::Smaller),
+        ("workspace/preview-zoom-in", ZOOM_IN_COMMAND, ZoomStep::Larger),
+        ("workspace/preview-zoom-fit", ZOOM_FIT_COMMAND, ZoomStep::FitWidth),
+        ("workspace/preview-zoom-actual", ZOOM_ACTUAL_COMMAND, ZoomStep::ActualSize),
+    ];
+    let shown = |zoom, laying_out| ViewProps {
+        preview: PreviewPaneView {
+            zoom,
+            laying_out,
+            state: PreviewPaneState::Ready {
+                format: PreviewFormat::Office(OfficeKindView::Docx),
+                integrity: Some(IntegrityBadge::Verified),
+                body: PreviewBodyView::NativeSurface,
+            },
+            ..PreviewPaneView::default()
+        },
+        ..page()
+    };
+    let at = |percent, can_shrink, can_grow| Some(ZoomView { percent, can_shrink, can_grow });
+    // The four commands in their order: whether each has something to do.
+    let cases = [
+        (at(None, true, true), "Fit width", [true, true, false, true]),
+        (at(Some(100), true, true), "100%", [true, true, true, false]),
+        (at(Some(50), false, true), "50%", [false, true, true, true]),
+        (at(Some(300), true, false), "300%", [true, false, true, true]),
+    ];
+    for (zoom, size, offered) in cases {
+        let props = shown(zoom, false);
+        let rt = runtime(view(&props), Locale::EnUs);
+        assert_eq!(a11y(&rt, "workspace/preview-size").label(), Some(size));
+        assert!(!has(&rt, "workspace/preview-laying-out"));
+        for ((key, command, step), offered) in COMMANDS.into_iter().zip(offered) {
+            assert_eq!(a11y(&rt, key).is_disabled(), !offered, "{size} {key}");
+            let taken = intent_action(&props, UiIntent::Command(command));
+            assert_eq!(taken, offered.then_some(FeatureAction::Zoom(step)), "{size} {key}");
+        }
+    }
+    let rt = runtime(view(&shown(at(None, true, true), true)), Locale::EnUs);
+    assert_eq!(a11y(&rt, "workspace/preview-laying-out").label(), Some("Loading…"));
+
+    // Text has no size of its own, and neither has a document behind the lines that are typed.
+    let editing = ViewProps { draft: Some(DraftView::default()), ..shown(at(None, true, true), false) };
+    for props in [page(), editing] {
+        assert!(!has(&runtime(view(&props), Locale::EnUs), "workspace/preview-zoom"));
+        for (_, command, _) in COMMANDS {
+            assert_eq!(intent_action(&props, UiIntent::Command(command)), None, "{command}");
+        }
+    }
+}
+
+#[test]
+fn the_list_of_files_has_them_all_or_the_documents_the_chat_wrote() {
+    let listed =
+        |produced| ViewProps { tab: WorkspaceTab::Files, files_shown: FilesShown::Produced, produced, ..page() };
+    let choose = |listbox, index| UiIntent::Choose { listbox, index };
+    let all = ViewProps { tab: WorkspaceTab::Files, ..page() };
+    for (index, shown) in FilesShown::ALL.into_iter().enumerate() {
+        let taken = intent_action(&all, choose(FILES_SHOWN_KEY, index));
+        assert_eq!(taken, Some(FeatureAction::ShowFiles(shown)));
+    }
+    assert_eq!(intent_action(&all, choose(PRODUCED_KEY, 0)), None);
+
+    let file = |path: &str| ProducedFileView { path: path.to_owned(), label: format!("{path} · Checked") };
+    let files = listed(ProducedState::Files(vec![file("out/plan.docx"), file("notes.md")]));
+    let rt = runtime(view(&files), Locale::EnUs);
+    assert_eq!(a11y(&rt, PRODUCED_KEY).label(), Some("Files written on this Mac"));
+    assert!(!has(&rt, FILES_KEY));
+    let opened = |index| intent_action(&files, choose(PRODUCED_KEY, index));
+    assert_eq!(opened(1), Some(FeatureAction::OpenFile { path: String::from("notes.md") }));
+    assert_eq!((opened(2), intent_action(&files, choose(FILES_KEY, 0))), (None, None));
+
+    let states = [
+        (ProducedState::Reading, "Loading…", false),
+        (ProducedState::Files(Vec::new()), "This chat hasn’t written any files yet", false),
+        (ProducedState::Failed, "Couldn’t read the files this chat wrote", true),
+    ];
+    for (state, says, reads_again) in states {
+        let props = listed(state);
+        let page = view(&props);
+        assert_eq!(page.validate(), Ok(()));
+        assert_eq!(a11y(&runtime(page, Locale::EnUs), "workspace/produced-state").label(), Some(says));
+        let taken = intent_action(&props, UiIntent::Command(PRODUCED_READ_COMMAND));
+        assert_eq!(taken, reads_again.then_some(FeatureAction::ReadProduced), "{says}");
+    }
+}
+
+#[test]
+fn a_picture_that_is_drawn_can_be_copied_wherever_it_is_from() {
+    let shown = |picture, file: Option<&str>| ViewProps {
+        preview: PreviewPaneView {
+            file: file.map(str::to_owned),
+            state: PreviewPaneState::Ready {
+                format: PreviewFormat::Image,
+                integrity: Some(IntegrityBadge::Verified),
+                body: PreviewBodyView::Image(ImageView { picture, ..ImageView::default() }),
+            },
+            ..PreviewPaneView::default()
+        },
+        ..page()
+    };
+    let drawn = || PictureView::Drawn { width: 1, height: 1, rgba: [1, 2, 3, 255].into() };
+    // With and without a file, which another program could open, too.
+    for (props, copies, opens) in [
+        (shown(drawn(), Some("a.png")), true, true),
+        (shown(drawn(), None), true, false),
+        (shown(PictureView::Unreadable, Some("a.png")), false, true),
+        (shown(PictureView::Decoding, None), false, false),
+        (page(), false, true),
+    ] {
+        let page = view(&props);
+        assert_eq!(page.find("workspace/image-copy").is_some(), copies);
+        assert_eq!(page.find("workspace/file-open-with").is_some(), opens);
+        let taken = intent_action(&props, UiIntent::Command(COPY_IMAGE_COMMAND));
+        assert_eq!(taken, copies.then_some(FeatureAction::CopyImage));
+        if let Some(Node::RasterImage { open, .. }) = page.find(PICTURE_KEY) {
+            assert_eq!(*open, opens.then_some(OPEN_WITH_COMMAND));
+        }
+    }
 }
 
 #[test]
@@ -656,6 +783,7 @@ fn a_file_is_handed_on_unless_it_may_not_be_shown_or_is_gone() {
     let buttons = [
         ("workspace/file-save-copy", "保存到…", FeatureAction::SaveCopy { path: path() }),
         ("workspace/file-open-with", "用默认应用打开", FeatureAction::OpenWith { path: path() }),
+        ("workspace/file-quick-look", "快速查看", FeatureAction::QuickLook { path: path() }),
         ("workspace/file-reveal", "在访达中显示", FeatureAction::RevealFile { path: path() }),
     ];
     use PreviewPaneState::{Empty, Failed, Gone, IntegrityMismatch, NotAuthorised, TooLarge, Unsupported};

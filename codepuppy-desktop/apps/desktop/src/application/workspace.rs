@@ -22,12 +22,15 @@ use codepuppy_workspace::{
     FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, SaveState, TREE_ROWS, TreeFound, TreeLimits,
     TypedLine, WindowWork,
 };
-use feature_workspace::{ChangeAction, WorkspaceTab};
+use feature_workspace::{ChangeAction, FilesShown, WorkspaceTab};
 
 use super::*;
 use crate::composition::local::protected_for_user;
 use crate::runtime::LeaseBook;
 
+mod chat_reads;
+mod pictures;
+mod produced;
 mod review;
 mod terminals;
 mod user_files;
@@ -66,6 +69,7 @@ pub(super) struct WorkspaceScope {
     folders: user_files::UserFolders,
     previews: PreviewScope,
     reviews: review::TurnReviews,
+    produced: produced::ProducedFiles,
 }
 
 /// The preview domain and the effects its adapters still have to carry out.
@@ -99,6 +103,7 @@ pub(super) struct WorkspaceStart {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceWindow {
     pub tab: feature_workspace::WorkspaceTab,
+    pub files_shown: FilesShown,
     /// Paths of the folders the window expanded in the file tree.
     pub expanded_folders: BTreeSet<String>,
     /// Entries the window asked to list of long folders, by path; the others keep the first batch.
@@ -185,6 +190,14 @@ impl ChangedFiles {
 pub trait PreviewViewsPort: Send + Sync {
     /// Where the views load their documents from, on any thread.
     fn serve_documents(&self, source: Arc<dyn PreviewDocumentSource>);
+    /// The documents the views show as they are laid out.
+    fn laid_out_formats(&self) -> Vec<codepuppy_preview::OfficeFormat> {
+        Vec::new()
+    }
+    /// The documents a view laid out since this was asked last, or could not (`false`).
+    fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
+        Vec::new()
+    }
     /// Opens, places, hides and closes the view of every window as its pane in `panes` says. Returns the
     /// views that could not be shown.
     fn follow_panes(&self, panes: &codepuppy_preview::Snapshot) -> Vec<(WindowId, WebSurfaceError)>;
@@ -269,8 +282,9 @@ impl WorkspaceScope {
             reader,
             views,
         } = parts;
-        let previews = codepuppy_preview::PreviewService::new(fence.account_epoch, fence.engine_generation);
+        let mut previews = codepuppy_preview::PreviewService::new(fence.account_epoch, fence.engine_generation);
         if let Some(views) = &views {
+            previews.lay_out_documents(views.laid_out_formats());
             views.serve_documents(Arc::new(previews.documents()));
         }
         let folders = HostWorkspaces { folders, pty: pty.clone() };
@@ -294,6 +308,7 @@ impl WorkspaceScope {
                 had_views: false,
             },
             reviews: review::TurnReviews::default(),
+            produced: produced::ProducedFiles::default(),
         }
     }
 
@@ -571,6 +586,7 @@ impl HostCore {
             WorkspaceEffect::Preview(command) => return self.preview(command).map(drop),
             WorkspaceEffect::Read { window, request, read } => self.deliver_read(window, request, read),
             WorkspaceEffect::FilesChanged { workspace, changed } => {
+                self.check_produced(&workspace, |path| changed.names(path));
                 self.read_files_again(&workspace, |path| changed.names(path));
             }
         }
@@ -601,6 +617,7 @@ impl HostCore {
         self.workspace.facts.clear();
         self.workspace.folders.forget();
         self.workspace.reviews.clear();
+        self.workspace.produced.clear();
         // Reads and views asked for before the clear are dropped; the closes below are kept so the
         // native views go.
         self.workspace.previews.effects.clear();
@@ -981,7 +998,12 @@ impl HostCore {
         props.terminal = shown.and_then(|lease| self.workspace.terminal_pane(lease, part.has_terminal_focus));
         props.typed.clone_from(&part.typed);
         match props.tab {
-            WorkspaceTab::Files => self.mark_changed(state, &mut props.files),
+            WorkspaceTab::Files => {
+                self.mark_changed(state, &mut props.files);
+                if props.files_shown == FilesShown::Produced {
+                    props.produced = self.produced_state(state);
+                }
+            }
             WorkspaceTab::Changes => {}
             WorkspaceTab::Turn => props.turn = self.turn_state(state),
         }
@@ -1028,8 +1050,17 @@ impl HostCore {
         let Some(views) = self.workspace.previews.views.clone() else { return };
         let has_views = self.workspace.previews.service.has_native_views();
         // The one that is gone is closed too.
+        let mut ended = Vec::new();
         if std::mem::replace(&mut self.workspace.previews.had_views, has_views) || has_views {
-            views.follow_panes(&self.workspace.previews.service.snapshot());
+            let panes = self.workspace.previews.service.snapshot();
+            for (window, _) in views.follow_panes(&panes) {
+                // A document no view opens for is read as text.
+                let document = panes.panes.iter().find(|pane| pane.window == window).and_then(|pane| pane.laying_out);
+                ended.extend(document.map(|document| (window, document, false)));
+            }
+        }
+        for (window, source_digest, is_drawn) in ended.into_iter().chain(views.layouts_ended()) {
+            self.preview(codepuppy_preview::Command::LayoutEnded { window, source_digest, is_drawn }).ok();
         }
     }
 
@@ -1082,7 +1113,7 @@ impl HostCore {
         let mut own = self.own::<WorkspaceScope>();
         let Some((scope, part)) = own.both(window) else { return };
         let view = std::mem::take(&mut part.view);
-        let tab = view.tab;
+        let (tab, files_shown) = (view.tab, view.files_shown);
         let page = scope.service.with_work(window, |work| {
             if let Some(left) = &current {
                 let typed = std::mem::take(&mut part.typed);
@@ -1092,7 +1123,7 @@ impl HostCore {
         });
         part.typed.clone_from(&page.typed);
         let previewed = page.previewed.clone();
-        part.view = unpark_page(page, tab);
+        part.view = unpark_page(page, tab, files_shown);
         self.take_early_pick(window);
         if let Some(left) = current.filter(|left| self.views_of(&left.workspace).next().is_none()) {
             // Whoever comes back looks at the folder as it is then.
@@ -1465,7 +1496,7 @@ impl HostCore {
             }
         }
         self.poll_terminals();
-        self.poll_reviews();
+        self.poll_chat_reads();
     }
 }
 
@@ -1473,6 +1504,7 @@ impl HostCore {
 fn park_page(view: WorkspaceWindow, previewed: Option<String>, typed: String) -> ParkedPage {
     let WorkspaceWindow {
         tab: _,
+        files_shown: _,
         expanded_folders,
         folder_limits,
         tree_row_limit,
@@ -1492,10 +1524,12 @@ fn park_page(view: WorkspaceWindow, previewed: Option<String>, typed: String) ->
     }
 }
 
-/// `page` as the window finds it again. The `tab` is the window's own, whatever folder it is in.
-fn unpark_page(page: ParkedPage, tab: WorkspaceTab) -> WorkspaceWindow {
+/// `page` as the window finds it again. The `tab` and `files_shown` are the window's own, whatever
+/// folder it is in.
+fn unpark_page(page: ParkedPage, tab: WorkspaceTab, files_shown: FilesShown) -> WorkspaceWindow {
     WorkspaceWindow {
         tab,
+        files_shown,
         expanded_folders: page.expanded_folders,
         folder_limits: page.folder_limits,
         tree_row_limit: page.tree_row_limit,
@@ -1648,6 +1682,8 @@ impl DesktopHost {
             return Err(HostError::UnknownWindow);
         }
         core.preview(codepuppy_preview::Command::Open { window, resource })?;
+        // The preview is on that page.
+        core.switch_surface(window, Surface::Workspace);
         Ok(())
     }
 
@@ -1734,6 +1770,8 @@ impl DesktopHost {
                     core.look_again(window)?;
                 }
             }
+            WorkspaceAction::ShowFiles(shown) => view.files_shown = shown,
+            WorkspaceAction::ReadProduced => core.read_produced_again(window)?,
             WorkspaceAction::ToggleFolder { path, expand: false } => {
                 view.expanded_folders.remove(&path);
             }
@@ -1750,6 +1788,7 @@ impl DesktopHost {
             WorkspaceAction::Change { path, action } => core.change_file(window, path, action)?,
             WorkspaceAction::Review(action) => core.act_on_review(window, action)?,
             WorkspaceAction::OpenWith { path } => core.open_with(window, path)?,
+            WorkspaceAction::QuickLook { path } => core.look_at_file(window, path)?,
             WorkspaceAction::RevealFile { path } => core.reveal_file(window, path)?,
             WorkspaceAction::SaveCopy { path } => core.save_copy(window, path)?,
             WorkspaceAction::EditFile => core.edit_file(window)?,
@@ -1773,6 +1812,8 @@ impl DesktopHost {
             WorkspaceAction::PreviewForward => {
                 core.preview(codepuppy_preview::Command::Forward { window })?;
             }
+            WorkspaceAction::Zoom(step) => core.zoom_preview(window, step)?,
+            WorkspaceAction::CopyImage => core.copy_image(window)?,
         }
         core.kernel.redraw();
         Ok(())
@@ -2432,6 +2473,8 @@ mod tests {
         host.run_command(window, Command::WorkspaceChoose).unwrap();
         draw(&mut rt);
         rt.resolve_file_dialog(Some(second.0.clone())).unwrap();
+        // The answer comes with the first of them.
+        draw(&mut rt);
         draw(&mut rt);
         assert_eq!(host.chat(window).unwrap().directory, second.directory());
         assert_eq!(host.window(window).unwrap().surface, Surface::Conversation, "a new chat begins there");
@@ -2444,6 +2487,20 @@ mod tests {
         press(&mut rt, "workspace/open-folder");
         assert_eq!(host.chat(window).unwrap().directory, first.directory());
         assert_eq!((host.job_error(window), props(&host, window).switching), (None, false));
+    }
+
+    #[test]
+    fn a_picture_the_clipboard_cannot_hold_is_to_be_saved_and_any_other_tried_again() {
+        use codepuppy_contracts::system::SystemFailure;
+        let host = real_host(None, |_| {});
+        let window = host.open_window(Surface::Workspace).window();
+        for (failure, message) in [
+            (SystemFailure::Unsupported, Message::WorkspaceImageTooLarge),
+            (SystemFailure::Unknown, Message::WorkspaceImageNotCopied),
+        ] {
+            host.picture_not_copied(window, failure);
+            assert_eq!(host.job_error(window), Some(HostError::OperationRefused(message)));
+        }
     }
 
     /// Lets the start of `host` and what follows from it end.
@@ -3902,6 +3959,110 @@ mod tests {
         assert_eq!(carrier.close(last), Err(WebSurfaceError::AlreadyClosed));
     }
 
+    /// Views that show nothing. They lay out Word documents and say when a test wants them to.
+    #[derive(Default)]
+    struct SilentViews {
+        /// The size of the document on screen; `None` without one.
+        shown: Mutex<Option<codepuppy_preview::PageZoom>>,
+        ended: Mutex<Vec<(WindowId, Sha256Digest, bool)>>,
+        opens_none: AtomicBool,
+    }
+
+    impl PreviewViewsPort for SilentViews {
+        fn serve_documents(&self, _: Arc<dyn PreviewDocumentSource>) {}
+
+        fn laid_out_formats(&self) -> Vec<codepuppy_preview::OfficeFormat> {
+            vec![codepuppy_preview::OfficeFormat::Docx]
+        }
+
+        fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
+            std::mem::take(&mut *self.ended.lock().unwrap())
+        }
+
+        fn follow_panes(&self, panes: &codepuppy_preview::Snapshot) -> Vec<(WindowId, WebSurfaceError)> {
+            let placed = panes.panes.iter().find_map(|pane| Some((pane.window, pane.native.placement.as_ref()?)));
+            *self.shown.lock().unwrap() = placed.as_ref().map(|(_, native)| native.zoom);
+            let fails = self.opens_none.load(Ordering::SeqCst);
+            let failure = WebSurfaceError::Backend(codepuppy_platform::web_surface::BackendOperation::Create);
+            placed.into_iter().filter(|_| fails).map(|(window, _)| (window, failure.clone())).collect()
+        }
+
+        fn draw_in(&self, _: WindowId, _: &dyn ViewContainer) {}
+    }
+
+    #[test]
+    fn a_document_stands_as_large_as_the_user_wants_and_is_read_as_text_when_it_cannot_be_laid_out() {
+        use codepuppy_preview::PageZoom;
+        const LAYING_OUT: &str = "workspace/preview-laying-out";
+        let folder = Folder::new("laid-out", &[("notes.md", "# notes")]);
+        let samples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/codepuppy-preview/samples/");
+        for name in ["python-docx.docx", "textutil.docx", "openpyxl.xlsx"] {
+            run_tool("/bin/cp", &[&format!("{samples}{name}"), "."], &folder.0);
+        }
+        let views = Arc::new(SilentViews::default());
+        let ours = Arc::clone(&views);
+        let host = real_host(Some(&folder), |environment| {
+            environment.preview_views = Some(ours);
+            environment.preview_reader = Some(Arc::new(codepuppy_platform::PlatformPreviewReader::default()));
+        });
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 2400.0), Env::new(false, 2.0));
+        draw(&mut rt);
+        let open = |rt: &mut Runtime<WindowShell>, name: &str| {
+            let index = files(&host, window).iter().position(|path| path == name).unwrap();
+            choose(rt, window, feature_workspace::FILES_KEY, index);
+        };
+        let ends = |rt: &mut Runtime<WindowShell>, is_drawn: bool| {
+            let document = host.preview_pane(window).unwrap().laying_out.unwrap();
+            views.ended.lock().unwrap().push((window, document, is_drawn));
+            draw(rt);
+        };
+        let shown = || *views.shown.lock().unwrap();
+
+        open(&mut rt, "python-docx.docx");
+        // Its place is known once it was drawn.
+        draw(&mut rt);
+        assert_eq!(page_state(&host, window), ready_document(PreviewBodyView::NativeSurface));
+        assert_eq!(shown(), Some(PageZoom::FitWidth));
+        assert!(rt.find(LAYING_OUT).is_some(), "the page says what it waits for");
+        ends(&mut rt, true);
+        assert!(rt.find(LAYING_OUT).is_none());
+        press(&mut rt, "workspace/preview-zoom-in");
+        draw(&mut rt);
+        assert_eq!(shown(), Some(PageZoom::Percent(110)));
+        press(&mut rt, "workspace/preview-zoom-actual");
+        press(&mut rt, "workspace/preview-zoom-out");
+        draw(&mut rt);
+        assert_eq!(shown(), Some(PageZoom::Percent(90)));
+        assert_eq!(props(&host, window).preview.zoom.unwrap().percent, Some(90));
+        press(&mut rt, "workspace/preview-zoom-fit");
+        draw(&mut rt);
+        assert_eq!(shown(), Some(PageZoom::FitWidth));
+
+        // The next one cannot be laid out: what it says is read instead, and the page says why.
+        open(&mut rt, "textutil.docx");
+        ends(&mut rt, false);
+        assert!(rt.find("workspace/preview-pages").is_some() && rt.find("workspace/preview-not-laid-out").is_some());
+        assert!(rt.find("workspace/preview-zoom").is_none() && shown().is_none());
+        // Neither can one no view opens for.
+        views.opens_none.store(true, Ordering::SeqCst);
+        open(&mut rt, "python-docx.docx");
+        draw(&mut rt);
+        assert!(rt.find("workspace/preview-pages").is_some() && rt.find("workspace/preview-not-laid-out").is_some());
+        // What the views do not lay out at all is read as text without a word about it.
+        open(&mut rt, "openpyxl.xlsx");
+        assert!(rt.find("workspace/preview-pages").is_some() && rt.find("workspace/preview-not-laid-out").is_none());
+    }
+
+    fn ready_document(body: PreviewBodyView) -> PreviewPaneState {
+        PreviewPaneState::Ready {
+            format: feature_workspace::PreviewFormat::Office(feature_workspace::OfficeKindView::Docx),
+            integrity: Some(feature_workspace::IntegrityBadge::Unverified),
+            body,
+        }
+    }
+
     #[test]
     fn nothing_of_a_document_or_picture_is_left_once_its_access_is_withdrawn() {
         let folder = Folder::new("withdrawn", &[]);
@@ -3972,7 +4133,9 @@ mod tests {
         host.workspace_action(window, WorkspaceAction::PreviewBack).unwrap();
         host.flush_background();
         let state = page_state(&host, window);
-        let PreviewPaneState::Ready { body: PreviewBodyView::Document { pages, more: false }, .. } = &state else {
+        let PreviewPaneState::Ready { body: PreviewBodyView::Document { pages, more: false, instead: false }, .. } =
+            &state
+        else {
             panic!("{state:?}")
         };
         assert_eq!(pages[0].text, "会议纪要\nAgreed & signed.\n第二段");

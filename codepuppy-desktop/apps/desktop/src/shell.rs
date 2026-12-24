@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{AccountEpoch, SessionId, WindowId};
+use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_preview::NativeBounds;
 use codepuppy_session::DraftKey;
@@ -23,7 +24,7 @@ use codepuppy_ui::host::{
     App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent, KeyPlatform, MenuItem,
     Mods, Runtime, Tx, WindowSpec, open_window,
 };
-use codepuppy_ui::system::FailureKind;
+use codepuppy_ui::system::{FailureKind, copy_png};
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NativeSlots, NavTab, Node,
     RenderContext, UiIntent, WindowParts, app_frame, name_menus, press_scope, render_node, render_node_in,
@@ -47,6 +48,8 @@ pub(crate) enum SystemAsk {
     Focus(&'static str),
     /// What is keyed so is scrolled into view.
     Reveal(String),
+    /// The picture goes on the clipboard, as the PNG it is.
+    CopyPicture(Vec<u8>),
     /// The user chooses a folder, beginning in `start`.
     ChooseFolder { start: Option<PathBuf> },
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
@@ -684,6 +687,16 @@ impl WindowShell {
         let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
         match ask {
             SystemAsk::Copy(text) => tx.copy(text),
+            SystemAsk::CopyPicture(png) => {
+                let copied = |shell: &mut Self, copied: Result<(), SystemFailure>, _: &mut Tx| {
+                    if let Err(failure) = copied {
+                        shell.host.picture_not_copied(shell.window, failure);
+                    }
+                };
+                if let Err(failure) = copy_png(tx, png, copied) {
+                    self.host.picture_not_copied(self.window, failure);
+                }
+            }
             // An address the system may not be given is none.
             SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
             SystemAsk::Focus(key) => tx.focus_when_shown(key, false),

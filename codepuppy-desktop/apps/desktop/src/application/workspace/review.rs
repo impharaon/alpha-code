@@ -4,46 +4,22 @@
 
 use std::cell::RefCell;
 
-use codepuppy_contracts::entities::MessageId;
 use codepuppy_ui::list_item_key;
 use codepuppy_workspace::{REVIEW_SPLIT_WIDTH, ReviewFile, ReviewView, block_row};
 use feature_workspace::{TURN_KEY, TurnAction, TurnChangesView, TurnState};
 
+use super::chat_reads::{ChatFound, ChatReader, ChatReads};
 use super::*;
 use crate::application::engine_events::Wanted;
 use crate::bindings::review as review_binding;
 use crate::shell::SystemAsk;
 
-/// The changes of the chats that windows show, by their session.
-#[derive(Default)]
-pub(super) struct TurnReviews(BTreeMap<SessionId, TurnReview>);
+/// The changes of the last turn of the chats that windows show; `None` under no version control, where
+/// nothing is ever compared.
+pub(super) type TurnReviews = ChatReads<Option<Arc<[ReviewFile]>>>;
 
-#[derive(Default)]
-struct TurnReview {
-    found: TurnFound,
-    /// How far the chat was when they were asked for last.
-    asked: Option<TurnMark>,
-    is_on_its_way: bool,
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-enum TurnFound {
-    #[default]
-    Reading,
-    NoRepository,
-    Failed,
-    Files(Arc<[ReviewFile]>),
-}
-
-/// How far a chat is. Its changes are asked for again once this is another one: with the next prompt, after
-/// a step and at the end of the turn.
-#[derive(Clone, PartialEq, Eq)]
-struct TurnMark {
-    generation: EngineGeneration,
-    messages: usize,
-    last: Option<MessageId>,
-    is_running: bool,
-}
+const CHANGES: ChatReader<Option<Arc<[ReviewFile]>>> =
+    ChatReader { kept: |own| &mut own.reviews, subject: "conversation.changes", wanted: Wanted::Changes };
 
 /// How a window reads the changes of the chat it is in.
 #[derive(Default)]
@@ -99,38 +75,18 @@ impl ReviewPart {
     }
 }
 
-impl TurnReviews {
-    pub(super) fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    /// A read of the changes of `session` ended.
-    fn read(&mut self, session: SessionId, found: Option<TurnFound>) {
-        let review = self.0.entry(session).or_default();
-        review.is_on_its_way = false;
-        match found {
-            // The same ones stay as they are drawn.
-            Some(found) if found != review.found => review.found = found,
-            Some(_) => {}
-            // The engine is gone. What it said before still holds.
-            None if review.found == TurnFound::Reading => review.found = TurnFound::Failed,
-            None => {}
-        }
-    }
-}
-
 impl HostCore {
     /// What `window` shows of the last turn of its chat. A chat without a turn changed nothing.
     pub(super) fn turn_state(&self, state: &WindowState) -> TurnState {
         let Some(session) = state.chat.as_ref().and_then(|chat| chat.session.as_ref()) else {
             return TurnState::Clean;
         };
-        match self.workspace.reviews.0.get(session).map(|review| &review.found) {
-            None | Some(TurnFound::Reading) => TurnState::Reading,
-            Some(TurnFound::NoRepository) => TurnState::NoRepository,
-            Some(TurnFound::Failed) => TurnState::Failed,
-            Some(TurnFound::Files(files)) if files.is_empty() => TurnState::Clean,
-            Some(TurnFound::Files(files)) => {
+        match self.workspace.reviews.of(session) {
+            None | Some(ChatFound::Reading) => TurnState::Reading,
+            Some(ChatFound::Failed) => TurnState::Failed,
+            Some(ChatFound::Is(None)) => TurnState::NoRepository,
+            Some(ChatFound::Is(Some(files))) if files.is_empty() => TurnState::Clean,
+            Some(ChatFound::Is(Some(files))) => {
                 TurnState::Changed(state.parts.workspace().review.compose(session, files, state.summary.locale))
             }
         }
@@ -139,8 +95,8 @@ impl HostCore {
     /// Names in `files`, which `window` lists, what the last turn of its chat did to them.
     pub(super) fn mark_changed(&self, state: &WindowState, files: &mut [feature_workspace::FileTreeItemView]) {
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
-        let review = session.and_then(|session| self.workspace.reviews.0.get(session));
-        let Some(TurnFound::Files(changed)) = review.map(|review| &review.found) else { return };
+        let found = session.and_then(|session| self.workspace.reviews.of(session));
+        let Some(ChatFound::Is(Some(changed))) = found else { return };
         let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
         let kinds: BTreeMap<&str, _> =
             changed.iter().filter(|file| !file.outside).map(|file| (file.path.as_str(), file.kind)).collect();
@@ -150,105 +106,40 @@ impl HostCore {
         }
     }
 
-    /// Asks for the changes of every chat whose window shows them now, or marks its files with them, and
-    /// that has gone on since.
-    pub(super) fn poll_reviews(&mut self) {
-        let chats = self.windows.values().filter_map(|state| state.chat.as_ref()?.session.clone());
-        let chats: BTreeSet<SessionId> = chats.collect();
-        self.workspace.reviews.0.retain(|session, review| review.is_on_its_way || chats.contains(session));
-        for window in self.windows.ids() {
-            let Some(state) = self.windows.get(&window) else { continue };
-            let tab = state.parts.workspace().view.tab;
-            let is_shown = state.summary.surface == Surface::Workspace && tab != WorkspaceTab::Changes;
-            let Some(chat) = state.chat.clone().filter(|_| is_shown) else { continue };
-            if let Some(session) = chat.session {
-                // A mark in the list of files is not worth the start of an engine.
-                self.review_turn(window, session, chat.directory, tab == WorkspaceTab::Turn);
-            }
-        }
-    }
-
-    fn review_turn(&mut self, window: WindowId, session: SessionId, directory: CanonicalDirectory, is_awaited: bool) {
-        let mark = self.turn_mark(&session);
-        let engine = self.server.engine().cloned();
-        let review = self.workspace.reviews.0.entry(session.clone()).or_default();
-        if review.is_on_its_way || review.asked.as_ref() == Some(&mark) {
-            return;
-        }
-        let Some(engine) = engine else {
-            review.asked = Some(mark);
-            review.found = TurnFound::Failed;
-            return self.kernel.redraw();
-        };
-        let submitted = if engine.running_generation() == Some(mark.generation) {
-            let disk = self.workspace.disk.clone();
-            let (asked, unread, generation) = (session.clone(), session.clone(), mark.generation);
-            let read = move || -> Settle<WorkspaceScope> {
-                let changed = engine.turn_changes(&asked, generation);
-                let found = changed.map(|changed| match changed.map(|changed| disk.review(&directory, changed)) {
-                    Ok(Ok(Some(files))) => TurnFound::Files(files.into()),
-                    Ok(Ok(None)) => TurnFound::NoRepository,
-                    Ok(Err(_)) | Err(_) => TurnFound::Failed,
-                });
-                Box::new(move |own, standing, _| {
-                    if standing.is_current() {
-                        own.reviews.read(asked, found);
-                    } else {
-                        own.reviews.0.remove(&asked);
-                    }
-                    None
-                })
-            };
-            let read = Job::on(LaneName::Files, read).lost_untold();
-            self.submit(read.if_lost(move |own, _, _| own.reviews.read(unread, None)))
-                .map(|()| Some(mark))
-                .map_err(drop)
-        } else if is_awaited && review.found == TurnFound::Reading {
-            // Nothing was read yet, and the user waits for it.
-            let (owner, wanted) = (LeaseOwner::Window { id: window }, Wanted::Changes(session.clone()));
-            self.start_engine_for(window, owner, "conversation.changes", wanted).map(|()| None).map_err(drop)
-        } else {
-            return;
-        };
-        // A lane that is full is asked again with the next poll.
-        if let (Ok(asked), Some(review)) = (submitted, self.workspace.reviews.0.get_mut(&session)) {
-            review.is_on_its_way = true;
-            review.asked = asked;
-        }
-    }
-
-    fn turn_mark(&self, session: &SessionId) -> TurnMark {
-        use codepuppy_session::ExecutionStatus::{Running, Stopping};
-        let timeline = self.conversation.snapshot().timeline(session);
-        let messages = timeline.map(|timeline| timeline.messages()).unwrap_or_default();
-        TurnMark {
-            generation: self.server.generation(),
-            messages: messages.len(),
-            last: messages.last().map(|message| message.id.clone()),
-            is_running: timeline.is_some_and(|timeline| matches!(timeline.status(), Running { .. } | Stopping)),
-        }
+    pub(super) fn review_turn(
+        &mut self,
+        window: WindowId,
+        session: SessionId,
+        directory: CanonicalDirectory,
+        is_awaited: bool,
+    ) {
+        let disk = self.workspace.disk.clone();
+        self.read_chat(&CHANGES, window, session, is_awaited, move |engine, session, generation| {
+            let changed = engine.turn_changes(session, generation)?;
+            Some(match changed.map(|changed| disk.review(&directory, changed)) {
+                Ok(Ok(files)) => ChatFound::Is(files.map(Into::into)),
+                Ok(Err(_)) | Err(_) => ChatFound::Failed,
+            })
+        });
     }
 
     /// The engine that was started to say what `session` changed runs, or does not.
-    pub(in crate::application) fn reviews_start(&mut self, session: SessionId, runs: bool) {
-        if !runs {
-            return self.workspace.reviews.read(session, None);
-        }
-        if let Some(review) = self.workspace.reviews.0.get_mut(&session) {
-            review.is_on_its_way = false;
-        }
+    pub(in crate::application) fn changes_engine_started(&mut self, session: SessionId, runs: bool) {
+        self.workspace.reviews.engine_started(session, runs);
     }
 
     pub(super) fn act_on_review(&mut self, window: WindowId, action: TurnAction) -> Result<(), HostError> {
         let Some(session) = self.chat_of(window)?.session else { return Ok(()) };
-        if action == TurnAction::Read {
-            self.workspace.reviews.0.remove(&session);
-            return Ok(());
+        match action {
+            TurnAction::Read => self.workspace.reviews.start_over(&session),
+            action => self.read_on(window, session, action)?,
         }
-        let Some(TurnFound::Files(files)) = self.workspace.reviews.0.get(&session).map(|review| review.found.clone())
-        else {
-            return Ok(());
-        };
+        Ok(())
+    }
+
+    /// Shows the changes of `session` as `action` wants to read them.
+    fn read_on(&mut self, window: WindowId, session: SessionId, action: TurnAction) -> Result<(), HostError> {
+        let Some(ChatFound::Is(Some(files))) = self.workspace.reviews.of(&session).cloned() else { return Ok(()) };
         let place = |path: &str| files.iter().position(|file| file.path == path);
         let mut own = self.own::<WorkspaceScope>();
         let review = &mut own.window(window).ok_or(HostError::UnknownWindow)?.review;

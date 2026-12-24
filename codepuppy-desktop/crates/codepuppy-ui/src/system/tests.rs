@@ -53,6 +53,15 @@ fn a_picture_reaches_the_clipboard_as_it_is_and_what_the_system_says_comes_back(
 }
 
 #[test]
+fn a_picture_too_large_for_the_clipboard_becomes_no_png() {
+    let clear = |width: u32, height: u32| vec![0; (width * height * 4) as usize];
+    assert!(png_of(2, 1, &clear(2, 1)).is_some_and(|png| ClipboardImage::from_png(png).unwrap().size() == (2, 1)));
+    assert!(png_of(2, 1, &clear(1, 1)).is_none(), "these are not its pixels");
+    assert!(png_of(3200, 2500, &clear(3200, 2500)).is_some());
+    assert!(png_of(4032, 3024, &clear(4032, 3024)).is_none());
+}
+
+#[test]
 fn a_closed_dialog_is_no_failure_and_a_refused_one_says_so() {
     let mut rt = page();
     let ask = |rt: &mut Runtime<Page>| {

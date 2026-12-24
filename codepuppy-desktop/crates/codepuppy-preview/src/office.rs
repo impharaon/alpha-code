@@ -107,6 +107,8 @@ pub enum OfficeAdvisory {
     EmbeddedContentOmitted,
     /// The pages carry the text with its headings and tables, and not how it looks.
     TextOnly,
+    /// They stand in for the layout, which the view could not draw.
+    LayoutFailed,
     /// Some of the text is missing: it is beyond the bounds, or the document does not say what it is.
     TextOmitted,
 }

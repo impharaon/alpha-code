@@ -765,7 +765,7 @@ fn raster(width: u32, height: u32) -> std::sync::Arc<[u8]> {
 }
 
 fn raster_node(width: u32, height: u32, rgba: std::sync::Arc<[u8]>) -> Node {
-    Node::RasterImage { key: RASTER, alt: String::from(RASTER_ALT), width, height, rgba }
+    Node::RasterImage { key: RASTER, alt: String::from(RASTER_ALT), width, height, rgba, open: None }
 }
 
 #[test]
@@ -797,7 +797,8 @@ fn a_raster_image_whose_bytes_are_not_its_pixels_is_refused_and_draws_nothing() 
         let rt = runtime(Page::new(node));
         assert_eq!(a11y(&rt, RASTER).label(), Some(RASTER_ALT));
     }
-    let bad_key = Node::RasterImage { key: "page", alt: String::new(), width: 1, height: 1, rgba: raster(1, 1) };
+    let bad_key =
+        Node::RasterImage { open: None, key: "page", alt: String::new(), width: 1, height: 1, rgba: raster(1, 1) };
     assert_eq!(bad_key.validate().unwrap_err().key, "page");
 }
 

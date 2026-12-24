@@ -45,8 +45,8 @@ pub mod host {
         AppHandle, CloseResponse, LaunchArgs, MenuItem, MenuItemAction, MenuLocation, NativeView, StandardEditAction,
         WindowHandle, WindowSpec, open_window, run_windows, single_instance, url_schemes,
     };
-    // Dialogs, the share sheet and the events `system` puts into words.
-    pub use rune::{FileDialogError, FileDialogKind, FileDialogOptions, PowerEvent, Share};
+    // The clipboard, dialogs, the share sheet and the events `system` puts into words.
+    pub use rune::{CopyError, FileDialogError, FileDialogKind, FileDialogOptions, PowerEvent, Share};
 }
 
 pub use commands::{
@@ -308,7 +308,9 @@ pub enum Node {
     /// A picture (`role="img"`) read as `alt`: straight-alpha sRGB RGBA8 pixels, rows top first. It is
     /// drawn a point per pixel, or as wide as there is room, in its own shape. Pass the same `Arc`
     /// while the picture stays the same: its bytes then go to the graphics card once, not every frame.
+    /// `open` is what a double press asks for.
     RasterImage {
+        open: Option<&'static str>,
         key: &'static str,
         alt: String,
         width: u32,

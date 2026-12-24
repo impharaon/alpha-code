@@ -6,7 +6,7 @@
 //! Those happen when a capability is first used, off the UI thread.
 
 use std::any::type_name;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -17,6 +17,7 @@ use codepuppy_cloud::CloudTransportPort;
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::FileRegistrationSource;
@@ -35,11 +36,13 @@ use codepuppy_platform::{
     PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs,
     PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, SignInClient, SystemBrowserOpener,
     SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError,
-    WebSurfaceHandle,
+    WebSurfaceHandle, own_executable, packaged_resources,
 };
-use codepuppy_preview::{PreviewReadPort, Snapshot};
+use codepuppy_preview::{OfficeFormat, PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
-use codepuppy_storage::{CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, resolve_data_layout};
+use codepuppy_storage::{
+    CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, relative_path, resolve_data_layout,
+};
 use codepuppy_workspace::WorkspaceFsPorts;
 
 use super::account_link::{AccountCatalog, AccountLink, CatalogFeedPort, SignInEndpoints};
@@ -165,6 +168,11 @@ impl SystemFilesPort for Watched<dyn SystemFilesPort> {
     fn open(&self, path: &Path, with: Option<&str>) -> Result<(), SystemFailure> {
         self.diagnostics.frame().note_blocking();
         self.seam.open(path, with)
+    }
+
+    fn look(&self, path: &Path) -> Result<(), SystemFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.look(path)
     }
 
     fn reveal(&self, path: &Path) -> Result<(), SystemFailure> {
@@ -363,13 +371,18 @@ impl HostEnvironment {
         let gateway = ports
             .account_gateway
             .ok_or(CompositionError::MissingProvider { capability: "account.sign-in", port: "AccountGateway" })?;
+        let laid_out = Arc::new(LaidOut::default());
         let previews = PaneViews {
             carrier: Arc::clone(&ports.web_surfaces),
             surfaces: PreviewSurfaces::new(Arc::clone(&ports.web_surfaces)),
+            laid_out: laid_out.clone(),
         };
         let website = SignInEndpoints(Arc::clone(&ports.account_link));
         let pages = Arc::new(WalletPages { browser: ports.browser, open: Mutex::default(), changed: false.into() });
-        ports.web_surfaces.backend().report_to(pages.clone());
+        ports
+            .web_surfaces
+            .backend()
+            .report_to(Arc::new(PageNews { wallet: pages.clone(), laid_out: laid_out.clone() }));
         let wallet = Arc::new(WalletSurface { carrier: ports.web_surfaces, website, pages });
         Ok(HostEnvironment {
             clock: ports.clock,
@@ -419,11 +432,56 @@ impl HostEnvironment {
 struct PaneViews {
     carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
     surfaces: PreviewSurfaces<PlatformWebSurfaceBackend>,
+    laid_out: Arc<LaidOut>,
+}
+
+/// The views that finished a page, or gave up on its document, since the previews last asked.
+#[derive(Default)]
+struct LaidOut(Mutex<Vec<(WebSurfaceHandle, bool)>>);
+
+impl LaidOut {
+    fn note(&self, view: WebSurfaceHandle, is_drawn: bool) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push((view, is_drawn));
+    }
+
+    fn take(&self) -> Vec<(WebSurfaceHandle, bool)> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// What the pages of the carrier say, for the wallet and for the previews: each knows its own.
+struct PageNews {
+    wallet: Arc<WalletPages>,
+    laid_out: Arc<LaidOut>,
+}
+
+impl PageEvents for PageNews {
+    fn loaded(&self, handle: WebSurfaceHandle) {
+        self.wallet.loaded(handle);
+        self.laid_out.note(handle, true);
+    }
+
+    fn not_laid_out(&self, handle: WebSurfaceHandle) {
+        self.laid_out.note(handle, false);
+    }
+
+    fn leaves(&self, handle: WebSurfaceHandle, url: &str) {
+        self.wallet.leaves(handle, url);
+    }
 }
 
 impl PreviewViewsPort for PaneViews {
     fn serve_documents(&self, source: Arc<dyn PreviewDocumentSource>) {
         self.carrier.backend().serve_documents(source);
+    }
+
+    fn laid_out_formats(&self) -> Vec<OfficeFormat> {
+        OfficeFormat::ALL.into_iter().filter(|format| self.carrier.backend().lays_out(*format)).collect()
+    }
+
+    fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
+        let of_a_pane = |(view, is_drawn)| self.surfaces.document_in(view).map(|(window, of)| (window, of, is_drawn));
+        self.laid_out.take().into_iter().filter_map(of_a_pane).collect()
     }
 
     fn follow_panes(&self, panes: &Snapshot) -> Vec<(WindowId, WebSurfaceError)> {
@@ -437,6 +495,13 @@ impl PreviewViewsPort for PaneViews {
             self.carrier.host(view, container).ok();
         }
     }
+}
+
+/// The page that lays out Office documents, which is packaged with the application around `executable`. A
+/// package without it shows their text.
+fn office_page(executable: &Path) -> Option<PathBuf> {
+    let page = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes)).join("office-preview");
+    page.join("host.html").is_file().then_some(page)
 }
 
 // ── the wallet ───────────────────────────────────────────────────────────────────────────────
@@ -682,6 +747,9 @@ pub fn production_ports(
     let web_views = PlatformWebSurfaceBackend::new(partitions);
     let watched = Arc::clone(&diagnostics);
     web_views.watch_disk(move || watched.frame().note_blocking());
+    if let Some(page) = own_executable().and_then(|own| office_page(&own)) {
+        web_views.lay_out_with(page);
+    }
     let web_surfaces = ManagedWebSurfaceCarrier::new(web_views, wallet, FIRST_EPOCH);
     ProductionPorts {
         clock,

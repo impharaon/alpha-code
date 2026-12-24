@@ -103,6 +103,7 @@ fn document_body(rendition: &codepuppy_preview::OfficeRendition) -> feature_work
     feature_workspace::PreviewBodyView::Document {
         pages: rendition.pages.iter().map(page).collect(),
         more: rendition.advisories.iter().any(is_cut),
+        instead: rendition.advisories.contains(&OfficeAdvisory::LayoutFailed),
     }
 }
 
@@ -117,6 +118,21 @@ fn picture_view(picture: &codepuppy_preview::PictureState) -> feature_workspace:
         }
         PictureState::Unreadable => PictureView::Unreadable,
     }
+}
+
+/// How large what the native view shows stands there; an application in it has no size to change.
+fn zoom_view(pane: &codepuppy_preview::PaneSnapshot) -> Option<feature_workspace::ZoomView> {
+    use codepuppy_preview::{NativeTarget, PageZoom, PreviewBody, PreviewStatus};
+    let PreviewStatus::Ready(ready) = &pane.status else { return None };
+    let is_document = matches!(&ready.body, PreviewBody::Web { target: NativeTarget::Document { .. }, .. });
+    is_document.then(|| feature_workspace::ZoomView {
+        percent: match pane.zoom {
+            PageZoom::FitWidth => None,
+            PageZoom::Percent(percent) => Some(percent),
+        },
+        can_shrink: pane.zoom.smaller().is_some(),
+        can_grow: pane.zoom.larger().is_some(),
+    })
 }
 
 /// The preview pane of one window, from the preview domain's pane.
@@ -166,7 +182,14 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         PreviewStatus::Failed(PreviewFailure::ConversionFailed) => PreviewPaneState::NotConverted,
         PreviewStatus::Failed(PreviewFailure::FetchFailed | PreviewFailure::Cancelled) => PreviewPaneState::Failed,
     };
-    PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), file, state }
+    PreviewPaneView {
+        can_back: pane.can_go_back(),
+        can_forward: pane.can_go_forward(),
+        file,
+        zoom: zoom_view(pane),
+        laying_out: pane.laying_out.is_some(),
+        state,
+    }
 }
 
 /// The rows a listing found, as the page holds them, with the paths of those that are `protected`.
@@ -263,6 +286,7 @@ pub fn page_props(
     let WorkspaceSources { facts, terminals } = sources;
     let mut props = feature_workspace::ViewProps::for_directory(directory.cloned());
     props.tab = window.tab;
+    props.files_shown = window.files_shown;
     props.selected_file.clone_from(&window.selected_file);
     props.selected_change.clone_from(&window.selected_change);
     if let Some(facts) = facts {

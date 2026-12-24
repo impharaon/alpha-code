@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf, absolute};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use super::SystemFailure;
@@ -22,6 +24,8 @@ pub trait SystemFilesPort: Send + Sync {
     /// Opens `path` with the application of the identifier `with`, or with the one the system has for it.
     /// `Gone`: the file or that application is not there. `Unsupported`: no application opens such a file.
     fn open(&self, path: &Path, with: Option<&str>) -> Result<(), SystemFailure>;
+    /// Shows what `path` holds in the quick look of the system, in the place of the file before it.
+    fn look(&self, path: &Path) -> Result<(), SystemFailure>;
     /// Shows `path` selected in its folder.
     fn reveal(&self, path: &Path) -> Result<(), SystemFailure>;
     /// Copies the file `from` to `to`, in the place of what is there: the dialog of the system has asked.
@@ -29,10 +33,14 @@ pub trait SystemFilesPort: Send + Sync {
 }
 
 /// The file manager and the applications of this system. The Windows side has not run yet.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct SystemFiles {
     /// `None`: this system has none.
     opener: Option<PathBuf>,
+    /// The quick look of macOS.
+    looker: Option<PathBuf>,
+    /// The quick look that is open.
+    shown: Mutex<Option<Child>>,
 }
 
 impl Default for SystemFiles {
@@ -42,7 +50,8 @@ impl Default for SystemFiles {
             HostTarget::Windows => Some(windows_system_tool("..\\explorer.exe")),
             HostTarget::Linux | HostTarget::Other => None,
         };
-        Self { opener }
+        let looker = (host_target() == HostTarget::MacOs).then(|| PathBuf::from("/usr/bin/qlmanage"));
+        Self { opener, looker, shown: Mutex::default() }
     }
 }
 
@@ -68,6 +77,21 @@ impl SystemFiles {
     }
 }
 
+impl Drop for SystemFiles {
+    /// It closes with the application.
+    fn drop(&mut self) {
+        end_look(&mut self.shown.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+/// Closes the quick look that is open, unless the user did.
+fn end_look(look: &mut Option<Child>) {
+    if let Some(mut open) = look.take() {
+        open.kill().ok();
+        open.wait().ok();
+    }
+}
+
 impl SystemFilesPort for SystemFiles {
     fn open(&self, path: &Path, with: Option<&str>) -> Result<(), SystemFailure> {
         let taken = match with {
@@ -78,6 +102,18 @@ impl SystemFilesPort for SystemFiles {
             Some(_) => return Err(SystemFailure::Gone),
         };
         if taken { Ok(()) } else { Err(SystemFailure::Unsupported) }
+    }
+
+    fn look(&self, path: &Path) -> Result<(), SystemFailure> {
+        fs::symlink_metadata(path)?;
+        let looker = self.looker.as_deref().ok_or(SystemFailure::Unsupported)?;
+        let mut look = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        end_look(&mut look);
+        // It runs until the user closes it.
+        let mut show = Command::new(looker);
+        show.arg("-p").arg(absolute(path)?);
+        *look = Some(show.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?);
+        Ok(())
     }
 
     fn reveal(&self, path: &Path) -> Result<(), SystemFailure> {
@@ -174,14 +210,36 @@ mod tests {
         assert_eq!(files.open(&file, Some("com.tide.codepuppy.adapter-check.none")), Err(SystemFailure::Gone));
         assert_eq!(files.open(&folder.join("missing"), None), Err(SystemFailure::Gone));
         assert_eq!(files.reveal(&folder.join("missing")), Err(SystemFailure::Gone));
-        assert_eq!(SystemFiles { opener: None }.reveal(&file), Err(SystemFailure::Unsupported));
+        assert_eq!(files.look(&folder.join("missing")), Err(SystemFailure::Gone));
+        let none = SystemFiles { opener: None, looker: None, shown: Mutex::default() };
+        assert_eq!(none.reveal(&file), Err(SystemFailure::Unsupported));
+        assert_eq!(none.look(&file), Err(SystemFailure::Unsupported));
 
         let said = folder.join("said");
         let opener = folder.join("open");
         fs::write(&opener, format!("#!/bin/sh\nprintf '%s ' \"$@\" > '{}'\n", said.display())).unwrap();
         fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
-        SystemFiles { opener: Some(opener) }.reveal(&file).unwrap();
+        SystemFiles { opener: Some(opener), looker: None, shown: Mutex::default() }.reveal(&file).unwrap();
         assert_eq!(fs::read_to_string(&said).unwrap(), format!("-R {} ", file.display()));
+
+        // One quick look at a time, which ends with the application if the user does not end it.
+        let looker = folder.join("look");
+        fs::write(&looker, "#!/bin/sh\nprintf '%s ' \"$@\" > \"$2.seen\"\nexec /bin/sleep 60\n").unwrap();
+        fs::set_permissions(&looker, fs::Permissions::from_mode(0o700)).unwrap();
+        let files = SystemFiles { opener: None, looker: Some(looker), shown: Mutex::default() };
+        let open = || files.shown.lock().unwrap().as_ref().map(Child::id).unwrap();
+        let runs = |id: u32| Command::new("/bin/ps").args(["-p", &id.to_string()]).output().unwrap().status.success();
+        files.look(&file).unwrap();
+        let (first, seen) = (open(), folder.join("a.codepuppy-opened-by-nothing.seen"));
+        while fs::read_to_string(&seen).unwrap_or_default().is_empty() {
+            assert!(runs(first));
+        }
+        assert_eq!(fs::read_to_string(&seen).unwrap(), format!("-p {} ", file.display()));
+        files.look(&file).unwrap();
+        let second = open();
+        assert!(!runs(first) && runs(second));
+        drop(files);
+        assert!(!runs(second));
         fs::remove_dir_all(&folder).unwrap();
     }
 }

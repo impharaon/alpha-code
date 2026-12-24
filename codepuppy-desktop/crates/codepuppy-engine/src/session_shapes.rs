@@ -23,6 +23,9 @@ use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
 use serde::Deserialize;
 use serde_json::Value;
 
+mod writes;
+pub(crate) use writes::writes_of;
+
 /// The member of a tool call's metadata the shipped extension writes its provenance to.
 pub(crate) const DISPLAY_KEY: &str = "codepuppyDisplay";
 /// Most tool calls whose provenance is remembered while they run.
@@ -245,6 +248,9 @@ struct StoredToolState {
     input: Value,
     #[serde(default)]
     metadata: Value,
+    /// What the call answered.
+    #[serde(default)]
+    content: Vec<Value>,
     #[serde(default)]
     error: Option<Value>,
 }

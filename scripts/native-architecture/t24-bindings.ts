@@ -475,7 +475,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.files": {
     action: "PlatformPreviewReader",
-    unserved: 5,
+    unserved: 4,
     proof: {
       says: [
         'choose(&mut rt, "workspace/file", "main.rs");',
@@ -499,7 +499,7 @@ export const IPC: Record<string, Binding> = {
         '"git has it staged"',
       ],
     },
-    seen: ["porcelain"],
+    seen: ["porcelain", "workspace/turn-state"],
     says: { gap: "Git 改动" },
     published: /\/review-turn-diffs\.ts$/,
   },
@@ -531,7 +531,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.preview": {
     action: "PreviewService",
-    unserved: 2,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
@@ -540,12 +539,12 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["preview_pane", "workspace/preview", "PreviewResourceRef"],
-    says: { gap: "运行产物", justification: "系统网页视图" },
+    says: { gap: "云端运行产物", justification: "系统网页视图" },
     published: /^rail-preview-(?!plan$|open-high-fidelity$)/,
   },
   "ipc.office": {
     action: "OfficeRendition",
-    unserved: 3,
+    unserved: 2,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
@@ -553,13 +552,12 @@ export const IPC: Record<string, Binding> = {
         'assert!(text.contains("First bold & plain text")',
       ],
     },
-    seen: ["convert_office", "docx", "deck.pptx", "workspace/preview-pages"],
-    says: { gap: "PowerPoint" },
+    seen: ["convert_office", "docx", "deck.pptx", "workspace/preview-pages", "OfficeLayout"],
+    says: { gap: "LibreOffice" },
     published: /^(rail-preview-(plan|open-high-fidelity)|ext-office-runtime)$/,
   },
   "ipc.raster": {
     action: "PictureJob",
-    unserved: 2,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
@@ -568,8 +566,7 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["RasterImage", "workspace/preview-picture"],
-    absent: ["write_clipboard", "set_clipboard"],
-    says: { gap: "WebP" },
+    says: { gap: "GIF" },
     published: /^(image-action|write-clipboard)$/,
   },
   "ipc.web-surface": {

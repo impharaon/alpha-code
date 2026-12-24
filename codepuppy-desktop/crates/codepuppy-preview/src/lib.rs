@@ -13,6 +13,10 @@
 //! The domain is pure: it performs no I/O and reads no clock. Adapters answer
 //! [`Ports::authorise`] synchronously and carry out the returned [`Effect`]s, reporting back with
 //! commands that name the request they answer; answers to a superseded request are ignored.
+//!
+//! An Office document or PDF is laid out in the native view where the host has one that does
+//! ([`PreviewService::lay_out_documents`]), and shown as pages of its text everywhere else, after a
+//! layout that failed too.
 #![forbid(unsafe_code)]
 
 mod content;
@@ -25,8 +29,8 @@ mod placement;
 mod service;
 
 pub use content::{
-    Carrier, ContentFacts, ContentKind, OfficeFormat, RichBlockKind, classify, kind_of_extension, kind_of_media_type,
-    opens_in_editor,
+    Carrier, ContentFacts, ContentKind, OfficeFormat, RichBlockKind, classify, is_document, kind_of_extension,
+    kind_of_media_type, opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
 pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_picture};
@@ -40,7 +44,7 @@ pub use office::{
 pub use path::{WorkspaceRelativePath, lies_within};
 pub use placement::{
     ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, OcclusionChange,
-    OverlayKind,
+    OverlayKind, PageZoom,
 };
 pub use service::{MAX_TEXT_PREVIEW_BYTES, PreviewDocuments, PreviewService};
 
@@ -141,6 +145,10 @@ pub struct PaneSnapshot {
     pub cursor: Option<usize>,
     pub status: PreviewStatus,
     pub native: NativeView,
+    /// How large its document stands in the view.
+    pub zoom: PageZoom,
+    /// The document the view still lays out. It shows nothing of it before that is done.
+    pub laying_out: Option<Sha256Digest>,
     /// The identity every entry of this pane is authorised under.
     pub fence: EpochFence,
 }
@@ -220,6 +228,18 @@ pub enum Command {
         window: WindowId,
         request: PreviewRequestId,
     },
+    /// The view of `window` has laid out the document with `source_digest`, or could not: its text is shown
+    /// instead then.
+    LayoutEnded {
+        window: WindowId,
+        source_digest: Sha256Digest,
+        is_drawn: bool,
+    },
+    /// The document in the view of `window` is shown at `zoom`, until another one is opened there.
+    Zoom {
+        window: WindowId,
+        zoom: PageZoom,
+    },
     /// The pixels of the image `request` was made for, decoded from `source_digest`; `None` when its
     /// bytes are no whole image.
     PictureDecoded {
@@ -292,6 +312,8 @@ impl Command {
             | Self::ReadFailed { window, .. }
             | Self::OfficePagesArrived { window, .. }
             | Self::OfficeFailed { window, .. }
+            | Self::LayoutEnded { window, .. }
+            | Self::Zoom { window, .. }
             | Self::PictureDecoded { window, .. }
             | Self::WorkspaceChanged { window, .. }
             | Self::PlaceNative { window, .. }

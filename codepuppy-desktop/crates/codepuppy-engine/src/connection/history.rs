@@ -5,18 +5,20 @@
 //! then the inbox is read before the messages. A prompt delivered in between is found in both and
 //! kept once, as a message; one that arrives later is on the live stream.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
 use codepuppy_session::{HistorySnapshot, LastAgent, LastModel, ListedChat};
-use codepuppy_workspace::{GitChangeKind, TurnPatch};
+use codepuppy_workspace::{GitChangeKind, ToolWrite, TurnPatch};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, ExchangeFailure};
 use crate::ports::RUN_METADATA_KEY;
-use crate::session_shapes::{last_prompt, project_history, queued_prompt, text};
+use crate::session_shapes::{last_prompt, project_history, queued_prompt, text, writes_of};
 use crate::sse::{EngineApproval, EngineElicitation};
 
 /// Entries read per request; the engine allows no more messages.
@@ -26,6 +28,9 @@ const PAGE: &str = "200";
 const UNATTENDED_TITLE: &str = "⏱ 自动化";
 /// Most pages read before the listing is taken for one that never ends.
 const MAX_PAGES: usize = 5_000;
+
+/// How far down the subagents of subagents are followed.
+const SUBAGENT_DEPTH: usize = 16;
 
 /// Why a read has no result. Reads have no effect and can be repeated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -257,6 +262,31 @@ pub(super) fn turn_changes(
         })
     };
     Ok(changed.iter().filter_map(patch).collect())
+}
+
+/// What the tools of `session` wrote, and those of the subagents it sent out, and of theirs. One session
+/// that cannot be read fails them all: half of them would say that the others wrote nothing.
+pub(super) fn tool_writes(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+) -> Result<Vec<ToolWrite>, EngineReadError> {
+    let (mut writes, mut known) = (Vec::new(), BTreeSet::from([session.clone()]));
+    let mut level = vec![session.clone()];
+    for _ in 0..=SUBAGENT_DEPTH {
+        let mut sent = Vec::new();
+        for session in level {
+            for message in read_all_messages(connection, &session)? {
+                let found = writes_of(&message);
+                writes.extend(found.writes);
+                sent.extend(found.children.into_iter().filter(|child| known.insert(child.clone())));
+            }
+        }
+        if sent.is_empty() {
+            break;
+        }
+        level = sent;
+    }
+    Ok(writes)
 }
 
 pub(super) fn fetch_approvals(

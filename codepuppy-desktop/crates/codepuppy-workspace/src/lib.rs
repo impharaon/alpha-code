@@ -11,6 +11,7 @@ mod files;
 mod identity;
 mod links;
 mod memory;
+mod produced;
 mod registry;
 mod review;
 mod sha256;
@@ -48,6 +49,7 @@ pub use memory::{
     MemoryInjection, MemoryPorts, MemoryProjection, MemoryScope, MemoryService, build_injection, decode_memory,
     encode_memory, memory_context_limit, memory_revision,
 };
+pub use produced::{FinishedFile, ToolWrite, WriteKind};
 pub use registry::{Attached, FolderChange, FolderNews, Released, VIEW_RENEW_MS, WorkspaceRegistry};
 pub use review::{
     REVIEW_SPLIT_WIDTH, ReviewBody, ReviewFile, ReviewLine, ReviewRow, ReviewSegment, ReviewShown, ReviewView,

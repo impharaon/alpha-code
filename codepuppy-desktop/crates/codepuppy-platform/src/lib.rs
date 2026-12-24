@@ -20,11 +20,13 @@ pub mod packaging;
 pub mod process;
 pub mod proxy;
 pub mod pty;
+pub mod redaction;
 pub mod release_manifest;
 pub mod repository;
 pub mod signature;
 pub mod single_instance;
 mod subprocess;
+pub mod system;
 pub mod wake;
 pub mod web_surface;
 

@@ -202,7 +202,7 @@ fn words(name: &str) -> Vec<String> {
 
 /// Whether what goes by `name` is a credential. It is the last word that says what a thing is: a `token-file`
 /// is a file, and `max-tokens` a number.
-fn is_credential(name: &str) -> bool {
+pub fn is_credential(name: &str) -> bool {
     const ENDINGS: &[&str] =
         &["token", "secret", "password", "passwd", "passphrase", "apikey", "accesskey", "secretkey", "privatekey"];
     let words = words(name);
@@ -304,7 +304,8 @@ fn by_look(text: &str, flag: Option<&str>, place: &str) -> Vec<Written> {
     found
 }
 
-fn is_issued(run: &str) -> bool {
+/// Whether `run` is a key a service issued, which its look alone says.
+pub fn is_issued(run: &str) -> bool {
     let rest = |prefixes: &[&str]| prefixes.iter().find_map(|prefix| run.strip_prefix(prefix));
     let is_key = |rest: &str| {
         let digits = rest.chars().filter(char::is_ascii_digit).count();

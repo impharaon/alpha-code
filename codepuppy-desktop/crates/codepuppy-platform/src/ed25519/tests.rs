@@ -26,6 +26,19 @@ const RFC_8032: [(&str, &str, &str); 3] = [
     ),
 ];
 
+/// The key whose secret scalar is one, in its SPKI encoding, and its signature of `message`: what a test
+/// signs itself. The commitment is the base point as well, so the response is the challenge and one more.
+pub(crate) fn signed_by_the_key_of_one(message: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let point = BASE.encode();
+    let mut response = Scalar::reduce(&sha512(&[&point, &point, message]));
+    let mut carry = true;
+    for word in &mut response.0 {
+        (*word, carry) = word.overflowing_add(u64::from(carry));
+    }
+    let response = response.0.iter().flat_map(|word| word.to_le_bytes());
+    (ed25519_spki_der(&point), point.iter().copied().chain(response).collect())
+}
+
 fn verify(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     Ed25519Verifier.verify_ed25519(&ed25519_spki_der(key.try_into().unwrap()), message, signature)
 }

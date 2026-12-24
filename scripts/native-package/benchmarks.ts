@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import contract from "../native-architecture/baseline/runtime-benchmarks.json"
-import { APP_BUNDLE, ENGINE_DIRECTORY, ENGINE_FILES } from "./candidate"
+import { APP_BUNDLE, ENGINE_DIRECTORY, ENGINE_FILES, RUNTIME_MANIFEST, bundleDigest, type BundleFile } from "./candidate"
 
 export { contract }
 
@@ -13,21 +13,42 @@ export interface Population {
   connectors: number
   providers: number
 }
-/** What is measured: one package. Another one is another subject, however equal the source of both is. */
-export interface Subject {
-  platform?: string
-  /** Which native build it is, where it says so. */
+/** The engine inside a package, as its runtime manifest names it: the version, the build, and what that build asks models through. */
+export interface Engine {
+  engine: string
   buildId?: string
+  sdkMode?: string
+}
+/** What is measured: one package. Another one is another subject, however equal the source of both is. */
+export interface Subject extends Engine {
+  platform?: string
   sourceCommit: string
   /** The trees of the product at that commit, by folder. A squashed commit is gone, its trees are not. */
   productTrees?: Record<string, string>
   bundleSha256: string
 }
-/** The digests of what one run was given, taken from its own copies before it began. */
-export interface Ran {
+/** What one run was given, taken from its own copies before it began. */
+export interface Ran extends Engine {
   bundleSha256: string
   testProgramSha256: string
   inputSha256: string
+}
+/** What tells one package from another. The trees of its source do not: they are what two packages can share. */
+const IDENTITY = ["platform", "engine", "buildId", "sdkMode", "sourceCommit", "bundleSha256"] as const
+type Named = Partial<Record<(typeof IDENTITY)[number], unknown>>
+/** In what `one` names another package than `other`. Every evidence of a package is held to it by this and nothing else. */
+export const otherPackage = (one: Named | undefined, other: Named | undefined) =>
+  IDENTITY.filter((name) => one?.[name] !== other?.[name]).map((name) => ({ name, is: one?.[name], not: other?.[name] }))
+
+const engineOf = ({ engine, buildId, sdkMode }: Engine): Engine => ({ engine, buildId, sdkMode })
+/** The package at hand: its digests as `candidate` notes them, and its engine as `runtime`, the manifest inside of it, says. */
+export const subjectOf = <T extends Omit<Subject, keyof Engine>>(candidate: T, runtime: Engine, productTrees: Record<string, string>) =>
+  ({ ...candidate, ...engineOf(runtime), productTrees })
+/** What a run is given: `files`, the copy of the application it starts, and the program that drives it. */
+export function ranOf(files: readonly BundleFile[], testProgramSha256: string): Ran {
+  const runtime = files.find((file) => file.path === `${ENGINE_DIRECTORY}/${RUNTIME_MANIFEST}`)
+  if (!runtime) throw new Error(`the copy of the application has no ${RUNTIME_MANIFEST}`)
+  return { bundleSha256: bundleDigest(files), testProgramSha256, inputSha256: INPUT_SHA256, ...engineOf(JSON.parse(runtime.bytes.toString("utf8"))) }
 }
 /** One process: what the test program measured, or why there is nothing. */
 export interface Run {
@@ -175,14 +196,18 @@ const short = (digest: unknown) => (typeof digest === "string" && SHA256.test(di
 function ranProblems({ schemaVersion, machine, candidate, raw = [] }: Report) {
   const problems: string[] = []
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
-  const { bundleSha256, testProgramSha256 } = candidate ?? {}
+  const { bundleSha256, testProgramSha256, engine, buildId, sdkMode } = candidate ?? {}
   expect(schemaVersion === 1 || schemaVersion === 2, `the report has the version ${schemaVersion}`)
   expect(candidate?.platform && machine?.platform === candidate.platform, `a package for ${candidate?.platform} was measured on ${machine?.platform}`)
   expect(candidate?.build === "release", `it was measured on a ${candidate?.build} build`)
   for (const [what, digest] of Object.entries({ package: bundleSha256, "test program": testProgramSha256 })) expect(SHA256.test(digest ?? ""), `the digest of the ${what} is ${digest}`)
+  expect(engine, "the report does not say which engine is in its package")
   if (schemaVersion === 1) return problems
   for (const [what, name, wanted] of [
     ["the package", "bundleSha256", bundleSha256],
+    ["the engine", "engine", engine],
+    ["the build", "buildId", buildId],
+    ["the mode", "sdkMode", sdkMode],
     ["the test program", "testProgramSha256", testProgramSha256],
     ["the input", "inputSha256", INPUT_SHA256],
   ] as const)
@@ -203,9 +228,7 @@ export function standing(report: Report, candidate: Subject): Standing {
   const trees = [measured.productTrees, candidate.productTrees]
   const equal = trees.every((tree) => Object.keys(tree ?? {}).length > 0) && isDeepStrictEqual(trees[0], trees[1])
   const code = measured.bundleSha256 === candidate.bundleSha256 ? "of this package" : equal ? "reused: the product trees are equal" : "none: the product trees differ"
-  const problems = (["platform", "buildId", "sourceCommit", "bundleSha256"] as const)
-    .filter((name) => measured[name] !== candidate[name])
-    .map((name) => `was measured on ${name} ${measured[name]}, and this is ${candidate[name]}`)
+  const problems = otherPackage(measured, candidate).map(({ name, is, not }) => `was measured on ${name} ${is}, and this is ${not}`)
   if (!equal) problems.push(`was measured on the trees ${JSON.stringify(trees[0])}, and these are ${JSON.stringify(trees[1])}`)
   if (report.schemaVersion === 1) problems.push("does not say of its runs which package they ran, so its numbers cannot be carried to one")
   return { problems, code }
@@ -281,4 +304,14 @@ export function reportProblems(report: Report) {
   for (const [place, { samples, n, p50, p95 }] of summaries({ ...report, raw: undefined }, "report"))
     expect(isDeepStrictEqual(plain(summary(samples)), plain({ samples, n, p50, p95 })), `${place} is not what its samples come to`)
   return problems
+}
+
+/** Why the numbers of `report` are not to be shown for `candidate`: they are no record, or one of another package. */
+export function carriedProblems(report: Report, candidate: Subject) {
+  const { problems, code } = standing(report, candidate)
+  return [
+    ...reportProblems(report).map((problem) => `T25: ${problem}`),
+    ...problems.map((problem) => `T25 ${problem}`),
+    ...(problems.length > 0 ? [`T25 has to be measured on this package. Evidence of its code is ${code}`] : []),
+  ]
 }

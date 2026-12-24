@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { reportProblems, standing, type Report } from "./benchmarks"
+import { carriedProblems, subjectOf, type Report } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, openCandidate, place, productTrees, sourceProblems, unpack } from "./detached"
 import { expect, foreign, problems, watch } from "./verify-candidate"
@@ -91,10 +91,13 @@ function followed(trace: Step[]) {
 async function main() {
   const { values } = parseArgs({ options: { bundle: { type: "string" }, benchmarks: { type: "string" }, evidence: { type: "string" } } })
   if (!values.bundle) throw new Error("--bundle names the application to check")
-  const { bundle, candidate } = openCandidate(values.bundle)
+  const { bundle, candidate, runtime } = openCandidate(values.bundle)
+  const subject = subjectOf(candidate, runtime, productTrees(candidate.sourceCommit))
+  // Numbers of another package are none of this one, whatever its journey shows.
+  const foreignNumbers = values.benchmarks ? carriedProblems(JSON.parse(readFileSync(resolve(values.benchmarks), "utf8")) as Report, subject) : []
+  if (foreignNumbers.length > 0) throw new Error(foreignNumbers.join("\n"))
   const foreignSource = sourceProblems(candidate)
   if (foreignSource.length > 0) throw new Error(foreignSource.join("\n"))
-  const subject = { ...candidate, productTrees: productTrees(candidate.sourceCommit) }
   const built = await buildReleaseTest(JOURNEY, candidate.channel)
 
   const folder = detachedFolder("native-journey")
@@ -151,12 +154,6 @@ async function main() {
       ],
     }
     console.log(JSON.stringify(facts, null, 2))
-    if (values.benchmarks) {
-      const report = JSON.parse(readFileSync(resolve(values.benchmarks), "utf8")) as Report
-      const { problems: foreignNumbers, code } = standing(report, subject)
-      problems.push(...reportProblems(report).map((problem) => `T25: ${problem}`), ...foreignNumbers.map((problem) => `T25 ${problem}`))
-      if (foreignNumbers.length > 0) problems.push(`T25 has to be measured on this package. Evidence of its code is ${code}`)
-    }
     if (problems.length > 0) throw new Error(`the journey does not hold:\n${problems.join("\n")}`)
     if (values.evidence) {
       mkdirSync(resolve(values.evidence), { recursive: true })

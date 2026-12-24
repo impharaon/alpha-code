@@ -18,9 +18,9 @@
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { INPUT_SHA256, POPULATIONS, SPANS, cell, cellName, contract, reportProblems, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
+import { POPULATIONS, SPANS, cell, cellName, contract, ranOf, reportProblems, subjectOf, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
 import { buildReleaseTest, bundleFiles } from "./build-candidate"
-import { bundleDigest, executable } from "./candidate"
+import { executable } from "./candidate"
 import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, openCandidate, place, productTrees, sourceProblems, unpack } from "./detached"
 
 const DRIVER = "candidate_runtime_benchmarks"
@@ -59,7 +59,7 @@ async function main() {
   if (!values.bundle) throw new Error("--bundle names the application to measure")
   const runs = Number(values.runs)
   if (!Number.isInteger(runs) || runs < contract.minimumRuns) throw new Error(`--runs is a whole number from ${contract.minimumRuns}`)
-  const { bundle, candidate } = openCandidate(values.bundle)
+  const { bundle, candidate, runtime } = openCandidate(values.bundle)
   const problems = sourceProblems(candidate)
   if (problems.length > 0) throw new Error(problems.join("\n"))
   const built = await buildReleaseTest(DRIVER, candidate.channel)
@@ -101,7 +101,7 @@ async function main() {
         })
         mkdirSync(join(here, "app"), { recursive: true })
         cpSync(unpacked, join(here, "app/CodePuppyNative.app"), { recursive: true })
-        const bundleSha256 = bundleDigest(bundleFiles(join(here, "app/CodePuppyNative.app")))
+        const copy = bundleFiles(join(here, "app/CodePuppyNative.app"))
         const filled = await start([filler.path, "--exact", RUN_TEST], here, order("fill", 0))
         if (filled.code !== 0 || !filled.out.includes(" 1 passed;")) throw new Error(`the data root of ${cellName(population)} was not filled:\n${filled.out}${filled.err}`)
 
@@ -117,7 +117,7 @@ async function main() {
 
         const measuring = place(built, join(here, "run", "driver"))
         driver = measuring.sha256
-        const ran = { bundleSha256, testProgramSha256: measuring.sha256, inputSha256: INPUT_SHA256 }
+        const ran = ranOf(copy, measuring.sha256)
         evicted.push(dropFromMemory(here))
         for (const [starts, begins] of (contract.startup as Start[]).entries()) {
           const { code, out, err, timedOut } = await start([measuring.path, "--exact", RUN_TEST, "--nocapture"], here, order("measure", starts + 1))
@@ -144,7 +144,7 @@ async function main() {
     measuredAt: new Date(began).toISOString(),
     tookSeconds: Math.round((Date.now() - began) / 1_000),
     machine: { ...machine, loadAverageAtTheEnd: machineFacts().loadAverage },
-    candidate: { ...candidate, productTrees: productTrees(candidate.sourceCommit), build: "release", testProgramSha256: driver },
+    candidate: { ...subjectOf(candidate, runtime, productTrees(candidate.sourceCommit)), build: "release", testProgramSha256: driver },
     minimumRuns: contract.minimumRuns,
     runsPerCell: runs,
     timingGate: contract.timingGate,

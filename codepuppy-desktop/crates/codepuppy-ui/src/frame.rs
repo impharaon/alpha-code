@@ -164,6 +164,11 @@ pub struct WindowFrame<'a> {
     pub dialog: Option<El>,
 }
 
+/// A window for one page and nothing beside it. It has the frame of the system.
+pub fn page_window(page: El, theme: &DesktopTheme) -> El {
+    col().w_full().h_full().fill(colours(theme).raised.color()).child(page)
+}
+
 /// Draws the frame. `on_intent` hears what the user did to the frame itself; the trees in the places have
 /// handlers of their own.
 pub fn window_frame<S, F>(frame: WindowFrame<'_>, theme: &DesktopTheme, on_intent: F) -> El

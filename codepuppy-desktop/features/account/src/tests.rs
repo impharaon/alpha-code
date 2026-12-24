@@ -3,9 +3,10 @@
 
 use codepuppy_ui::components::overlay_layer;
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime, col};
-use codepuppy_ui::{DesktopTheme, I18nCatalog, Locale, RenderContext, ThemeChoice, UiIntent, render_node};
+use codepuppy_ui::{DesktopTheme, I18nCatalog, Locale, RenderContext, ThemeChoice, UiIntent, page_window, render_node};
 
 use super::menu::{MenuAccount, MenuAction, MenuProps, MenuSummary, TrendView};
+use super::wallet::{WALLET_VIEW_KEY, WalletProps, WalletTrouble};
 use super::*;
 
 const EPOCH: AccountEpoch = AccountEpoch::new(4);
@@ -49,7 +50,7 @@ fn account() -> SignedInView {
 }
 
 fn props(state: AccountViewState) -> ViewProps {
-    ViewProps { state, wallet: None, edition: AccountEditionChoice::Intl }
+    ViewProps { state, edition: AccountEditionChoice::Intl }
 }
 
 fn signed_in(account: SignedInView) -> ViewProps {
@@ -165,7 +166,11 @@ fn every_state_of_the_page_and_the_menu_has_its_words_in_both_languages() {
         AccountViewState::SignedIn(Box::new(failed)),
         AccountViewState::SignedIn(Box::new(loading)),
     ];
-    let pages = states.map(|state| view(&ViewProps { wallet: Some("example.test".into()), ..props(state) }));
+    let pages = states.map(|state| view(&props(state)));
+    let trouble = [None, Some(WalletTrouble::SignInOver), Some(WalletTrouble::Failed(Message::AccountUnreachable))];
+    let (page, epoch) = (WebPage::TopUp, AccountEpoch::new(1));
+    let shown = WalletProps { page, epoch, trouble: None, has_page: true, needs_sign_in: false };
+    let wallets = trouble.map(|trouble| wallet::view(&WalletProps { trouble, ..shown }));
     let menus = [
         menu(MenuAccount::Reading, None),
         menu(MenuAccount::SignedOut, None),
@@ -173,7 +178,7 @@ fn every_state_of_the_page_and_the_menu_has_its_words_in_both_languages() {
         menu(MenuAccount::SignedIn, Some(plan())),
         MenuProps { is_open: false, summary: None, is_copied: true, ..menu(MenuAccount::SignedIn, None) },
     ];
-    for tree in pages.into_iter().chain(menus.map(|props| menu::view(&props))) {
+    for tree in pages.into_iter().chain(wallets).chain(menus.map(|props| menu::view(&props))) {
         assert_eq!(tree.validate(), Ok(()));
         for locale in Locale::ALL {
             assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{locale:?}");
@@ -316,12 +321,51 @@ fn bills_are_saved_as_numbers_and_never_as_a_formula() {
     assert_eq!(intent_action(&nothing, UiIntent::Command(EXPORT_BILLS_COMMAND)), None);
 }
 
+/// The window of the website's pages is all theirs until one does not come. Then it says so and has the way on,
+/// and a page that was there stays below that.
 #[test]
-fn the_page_of_the_website_that_is_open_can_be_left() {
-    let props = ViewProps { wallet: Some(String::from("codepuppy.example/wallet")), ..signed_in(account()) };
-    assert!(view(&props).find(WALLET_VIEW_KEY).is_some());
-    assert_eq!(asks(&props, "account/wallet-close"), Some(FeatureAction::CloseWallet));
-    assert_eq!(intent_action(&signed_in(account()), UiIntent::Command(CLOSE_WALLET_COMMAND)), None);
+fn the_window_of_the_website_says_when_a_page_did_not_come_and_what_to_do() {
+    const WINDOW: (f32, f32) = (440.0, 728.0);
+    fn drawn(window: &Window, _: &mut Cx<Window>) -> El {
+        let theme = DesktopTheme::resolve(ThemeChoice::Light, false, 14);
+        let context = RenderContext { catalog: &I18nCatalog::new(window.locale), theme: &theme };
+        page_window(render_node(&window.node, context, |window: &mut Window, press| window.intents.push(press)), &theme)
+    }
+    let (page, epoch) = (WebPage::Plans, AccountEpoch::new(7));
+    let shown = WalletProps { page, epoch, trouble: None, has_page: false, needs_sign_in: false };
+    let (again, sign_in) = (FeatureAction::OpenWeb { page, epoch }, FeatureAction::Reauthenticate { epoch });
+    let failed = Some(WalletTrouble::Failed(Message::AccountUnreachable));
+    let over = Some(WalletTrouble::SignInOver);
+    let cases = [
+        (shown, None),
+        (WalletProps { trouble: failed, ..shown }, Some(("wallet/page:retry", again))),
+        (WalletProps { trouble: failed, has_page: true, ..shown }, Some(("wallet/page:retry", again))),
+        (WalletProps { trouble: over, needs_sign_in: true, ..shown }, Some(("wallet/reauth", sign_in))),
+        // The sign-in itself did not work: that is what is tried again.
+        (WalletProps { trouble: failed, needs_sign_in: true, ..shown }, Some(("wallet/page:retry", sign_in))),
+    ];
+    for (props, asks) in cases {
+        let WalletProps { trouble, has_page, .. } = props;
+        let window = Window { node: wallet::view(&props), locale: Locale::ZhCn, intents: Vec::new() };
+        let mut rt = Runtime::new(window, drawn, WINDOW, Env::new(false, 2.0));
+        settle(&mut rt);
+        let rect =
+            |key: &str| rt.elements().iter().find(|drawn| drawn.key.as_deref() == Some(key)).map(|drawn| drawn.rect);
+        let place = rect(WALLET_VIEW_KEY);
+        match (trouble, has_page) {
+            (None, _) => assert_eq!(place, Some([0.0, 0.0, WINDOW.0, WINDOW.1]), "the page has the whole window"),
+            (Some(_), false) => assert_eq!(place, None, "nothing is there"),
+            (Some(_), true) => {
+                let [x, y, width, height] = place.unwrap();
+                let below = rect("wallet/trouble").unwrap();
+                assert_eq!((x, y, width, y + height), (0.0, below[1] + below[3], WINDOW.0, WINDOW.1));
+            }
+        }
+        let Some((button, asked)) = asks else { continue };
+        let pressed = press(&mut rt, button);
+        assert_eq!(wallet::intent_action(&props, pressed), Some(asked));
+        assert_eq!(wallet::intent_action(&shown, pressed), None, "it is not shown any more");
+    }
 }
 
 #[test]

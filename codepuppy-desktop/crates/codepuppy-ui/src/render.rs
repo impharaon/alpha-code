@@ -291,9 +291,13 @@ where
             .w_full()
             .max_w(*width as f32)
             .pixels(&raster_pixels(*width, *height, rgba)),
-        Node::NativeRegion { key } => {
+        Node::NativeRegion { key } | Node::NativePage { key } => {
             let (dispatch, region, slots) = (Rc::clone(dispatch), *key, parts.slots.cloned());
-            let place = el().key(region).role(Role::Group.aria()).w_full().h(NATIVE_REGION_HEIGHT);
+            let place = el().key(region).role(Role::Group.aria()).w_full();
+            let place = match node {
+                Node::NativePage { .. } => place.grow(1.0).min_h(0.0),
+                _ => place.h(NATIVE_REGION_HEIGHT),
+            };
             let place = match &slots {
                 Some(slots) => place.native_view(&slots.container(region)),
                 None => place,

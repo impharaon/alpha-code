@@ -545,7 +545,6 @@ messages! {
         en: "The account changed, so this wasn’t done. Try again."
     }
     AccountReauth = "account.reauth" { zh: "重新登录", en: "Sign in again" }
-    AccountWalletClose = "account.wallet.close" { zh: "关闭钱包", en: "Close wallet" }
     AccountWalletUnavailable = "account.wallet.unavailable" {
         zh: "当前环境暂未启用内置钱包视图，请在浏览器中打开账户页",
         en: "Built-in wallet view is unavailable; open your account in the browser."
@@ -1243,6 +1242,7 @@ impl I18nCatalog {
             | Node::Code { .. }
             | Node::RasterImage { .. }
             | Node::NativeRegion { .. }
+            | Node::NativePage { .. }
             | Node::ApprovalBanner { .. } => {}
             Node::Heading { message, .. }
             | Node::Notice { message, .. }
@@ -1477,7 +1477,6 @@ mod tests {
         let zh = I18nCatalog::new(Locale::ZhCn);
         let en = I18nCatalog::new(Locale::EnUs);
         for (message, chinese, english) in [
-            (Message::AccountWalletClose, "关闭钱包", "Close wallet"),
             (
                 Message::AccountWalletUnavailable,
                 "当前环境暂未启用内置钱包视图，请在浏览器中打开账户页",

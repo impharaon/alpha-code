@@ -1,9 +1,11 @@
-//! The account: the page "账户与用量" and the menu of its picture ([`menu`]). The page shows who is signed in,
+//! The account: the page "账户与用量", the menu of its picture ([`menu`]) and the window of the website's pages
+//! about it ([`wallet`]). The page shows who is signed in,
 //! what is left of the plan and the balance, what the last days cost and the bills; the application gives it
 //! every word and number. It never sees credentials; the account domain signs in, renews and signs out.
 #![forbid(unsafe_code)]
 
 pub mod menu;
+pub mod wallet;
 
 use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_ui::components::{
@@ -23,10 +25,6 @@ pub const READ_OVERVIEW_COMMAND: &str = "account.overview.read";
 pub const READ_LEDGER_COMMAND: &str = "account.ledger.read";
 /// Command id of the button that saves the bills as a table.
 pub const EXPORT_BILLS_COMMAND: &str = "account.bills.export";
-/// Command id of the button that closes the page of the website.
-pub const CLOSE_WALLET_COMMAND: &str = "account.wallet.close";
-/// Key of the place the page of the website is drawn in.
-pub const WALLET_VIEW_KEY: &str = "account/wallet-view";
 
 /// The service region an account belongs to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -159,8 +157,6 @@ pub enum AccountViewState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub state: AccountViewState,
-    /// The address of the page of the website that is open and signed in for this account.
-    pub wallet: Option<String>,
     /// The region the next sign-in uses.
     pub edition: AccountEditionChoice,
 }
@@ -177,8 +173,6 @@ pub enum FeatureAction {
     /// Open the browser sign-in for `edition`. Whoever is signed in stays so until another account is.
     SignIn(AccountEditionChoice),
     CancelSignIn,
-    /// Close the page of the website the window shows.
-    CloseWallet,
     SignOut {
         epoch: AccountEpoch,
     },
@@ -357,23 +351,16 @@ fn hundredths(amount: i64) -> String {
     number.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-/// The page of the website that is open: where it is, and the place it is drawn in.
-fn open_wallet(address: &str) -> Node {
-    let close = Button::new("account/wallet-close", Message::AccountWalletClose).sm().press(CLOSE_WALLET_COMMAND);
-    let address = Text::new("account/wallet-address", address.to_owned()).muted().one_line();
-    let head =
-        Stack::row("account/wallet-actions").children(nodes![address, Spacer::new("account/wallet-rest"), close]);
-    let place = Node::NativeRegion { key: WALLET_VIEW_KEY };
-    Stack::column("account/wallet-session").children(nodes![head, place]).into()
+/// Says that the sign-in is over, with the button `key` that starts another one.
+fn sign_in_over(key: &'static str) -> Node {
+    let again = Button::new(key, Message::AccountReauth).sm().press(REAUTH_COMMAND);
+    InlineNotice::new(format!("{key}-required"), Tone::Danger, Message::AccountReauthRequired)
+        .actions(nodes![again])
+        .into()
 }
 
-fn signed_in(view: &SignedInView, wallet: Option<&str>) -> Vec<Node> {
-    let expired = view.reauth_required.then(|| {
-        let again = Button::new("account/reauth", Message::AccountReauth).sm().press(REAUTH_COMMAND);
-        InlineNotice::new("account/reauth-required", Tone::Danger, Message::AccountReauthRequired)
-            .actions(nodes![again])
-            .into()
-    });
+fn signed_in(view: &SignedInView) -> Vec<Node> {
+    let expired = view.reauth_required.then(|| sign_in_over("account/reauth"));
     // A sign-in that is over gets nothing more: what is not there is no failure of its own.
     fn is_shown<T>(view: &SignedInView, part: &Loaded<T>) -> bool {
         !view.reauth_required || matches!(part, Loaded::Ready(_))
@@ -391,7 +378,7 @@ fn signed_in(view: &SignedInView, wallet: Option<&str>) -> Vec<Node> {
     let ledger: Vec<Node> = spend.into_iter().chain(bills).collect();
     let ledger = (!ledger.is_empty())
         .then(|| Stack::column("account/ledger").gap(if has_bills { 24 } else { 0 }).children(ledger).into());
-    expired.into_iter().chain(wallet.map(open_wallet)).chain(overview).chain(ledger).collect()
+    expired.into_iter().chain(overview).chain(ledger).collect()
 }
 
 pub fn view(props: &ViewProps) -> Node {
@@ -399,7 +386,7 @@ pub fn view(props: &ViewProps) -> Node {
         AccountViewState::Reading => nodes![Skeleton::new("account/reading")],
         AccountViewState::SignedOut => vec![signed_out()],
         AccountViewState::SigningInPkce { state_hint } => vec![signing_in(state_hint)],
-        AccountViewState::SignedIn(view) => signed_in(view, props.wallet.as_deref()),
+        AccountViewState::SignedIn(view) => signed_in(view),
     };
     let parts = Stack::column("account/parts").gap(24).children(parts);
     PageScaffold::new("account/page", Message::NavAccount).centered().children(nodes![parts]).into()
@@ -418,7 +405,6 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         AccountViewState::SignedIn(view) => {
             let epoch = view.epoch;
             match id {
-                CLOSE_WALLET_COMMAND => props.wallet.is_some().then_some(FeatureAction::CloseWallet),
                 REAUTH_COMMAND => view.reauth_required.then_some(FeatureAction::Reauthenticate { epoch }),
                 READ_OVERVIEW_COMMAND => Some(FeatureAction::Read { what: AccountRead::Overview, epoch }),
                 READ_LEDGER_COMMAND => Some(FeatureAction::Read { what: AccountRead::Ledger, epoch }),

@@ -151,7 +151,7 @@ fn whoever_has_no_plan_and_no_bills_sees_a_way_to_a_plan() {
     assert!(element(&rt, "account/week").is_none() && element(&rt, "account/bills-export").is_none());
     press(&mut rt, "account/plans");
     let plans = format!("{}/wallet?tab=subscription", world.platform.url);
-    assert_eq!(text_of(&rt, "account/wallet-address"), Some(plans));
+    assert_eq!(host.epoch_log().pop().unwrap().wiped.wallet, Some(plans));
 }
 
 #[test]

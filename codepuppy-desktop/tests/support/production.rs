@@ -353,7 +353,7 @@ impl HttpExchangePort for ScriptedHttp {
 
 /// The browser: keeps every address it was asked to open.
 #[derive(Default)]
-pub struct RecordingBrowser(pub Mutex<Vec<String>>);
+pub struct RecordingBrowser(pub Mutex<Vec<String>>, pub AtomicBool);
 
 impl RecordingBrowser {
     pub fn opened(&self) -> Vec<String> {
@@ -370,6 +370,9 @@ impl RecordingBrowser {
 
 impl BrowserOpener for RecordingBrowser {
     fn open(&self, url: &HttpUrl) -> Result<(), BrowserError> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err(BrowserError::LaunchFailed);
+        }
         self.0.lock().unwrap().push(url.as_str().to_owned());
         Ok(())
     }

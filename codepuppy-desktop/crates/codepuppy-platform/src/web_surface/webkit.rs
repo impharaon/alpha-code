@@ -57,6 +57,8 @@ const RETRY_REMOVAL: Duration = Duration::from_millis(50);
 const WRITTEN_WITHIN: Duration = Duration::from_millis(1_500);
 /// A page whose process ends again sooner than this stays empty.
 const REVIVE_EVERY: Duration = Duration::from_secs(10);
+/// What a web view calls the name of its page.
+const TITLE: &str = "title";
 /// The size of a view that has no place yet, in points.
 const UNPLACED: NSSize = NSSize { width: 800.0, height: 480.0 };
 
@@ -540,6 +542,12 @@ fn create(policy: &SurfacePolicy) -> Option<(Object, Object)> {
         let (): () = msg_send![view.as_ptr(), setUIDelegate: delegate.as_ptr()];
         // A preview of a link would load a page nobody decided about.
         let (): () = msg_send![view.as_ptr(), setAllowsLinkPreview: NO];
+        if policy.profile == wallet {
+            const ONLY_THAT_IT_CHANGED: usize = 0;
+            let title = text(TITLE);
+            let (): () = msg_send![view.as_ptr(), addObserver: delegate.as_ptr(), forKeyPath: title.as_objc_ptr(),
+                options: ONLY_THAT_IT_CHANGED, context: std::ptr::null_mut::<c_void>()];
+        }
         Some((view, store))
     }
 }
@@ -713,8 +721,14 @@ pub(super) fn host(handle: WebSurfaceHandle, container: &dyn HasWindowHandle) {
 fn destroy(handle: WebSurfaceHandle) {
     CONTAINERS.with_borrow_mut(|containers| containers.remove(&handle));
     let Some(closed) = VIEWS.with_borrow_mut(|views| views.remove(&handle)) else { return };
-    // SAFETY: the view is still kept here. It ends with `closed`, and its process with it.
+    // SAFETY: the view is still kept here. It ends with `closed`, and its process with it. The one delegate
+    // watches the title of every wallet from its first moment on.
     unsafe {
+        if let Some(delegate) = delegate().filter(|_| closed.policy.profile == WebSurfaceProfile::WalletSession) {
+            let title = text(TITLE);
+            let (): () =
+                msg_send![closed.view.as_ptr(), removeObserver: delegate.as_ptr(), forKeyPath: title.as_objc_ptr()];
+        }
         let (): () = msg_send![closed.view.as_ptr(), stopLoading];
         let (): () = msg_send![closed.view.as_ptr(), setNavigationDelegate: NIL];
         let (): () = msg_send![closed.view.as_ptr(), setUIDelegate: NIL];
@@ -756,6 +770,8 @@ fn delegate() -> Option<Object> {
     type One = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
     type Two = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject);
     type Three = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject);
+    type Watching =
+        extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject, *mut c_void);
     type Deciding = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut Answers);
     type Opening = extern "C-unwind" fn(
         *mut AnyObject,
@@ -789,6 +805,8 @@ fn delegate() -> Option<Object> {
             class.add_method(sel!(webView:didFailNavigation:withError:), failed, c"v@:@@@");
             let ended = std::mem::transmute::<One, Imp>(process_ended);
             class.add_method(sel!(webViewWebContentProcessDidTerminate:), ended, c"v@:@");
+            let titled = std::mem::transmute::<Watching, Imp>(titled);
+            class.add_method(sel!(observeValueForKeyPath:ofObject:change:context:), titled, c"v@:@@@^v");
             let decide = std::mem::transmute::<Deciding, Imp>(decide);
             class.add_method(sel!(webView:decidePolicyForNavigationAction:decisionHandler:), decide, c"v@:@@@?");
             let open_window = std::mem::transmute::<Opening, Imp>(open_window);
@@ -956,6 +974,24 @@ extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, n
     }
     if let Some((frame, taken)) = capture {
         capture_page(&view, frame, taken);
+    }
+}
+
+/// The page of the wallet `view` is called something else, whether another page was loaded for that or not.
+/// Between two pages it is called nothing, which is no news.
+extern "C-unwind" fn titled(
+    _: *mut AnyObject,
+    _: Sel,
+    _key: *mut AnyObject,
+    view: *mut AnyObject,
+    _change: *mut AnyObject,
+    _context: *mut c_void,
+) {
+    // SAFETY: only web views are watched. Each has a title, which is a string or null.
+    let title = read(unsafe { msg_send![view, title] });
+    let events = handle_of(view).and_then(|handle| Some((handle, open(handle, |open| open.events.clone())??)));
+    if let Some((handle, events)) = events.filter(|_| !title.is_empty()) {
+        events.titled(handle, &title);
     }
 }
 

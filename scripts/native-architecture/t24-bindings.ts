@@ -279,7 +279,8 @@ export const IPC: Record<string, Binding> = {
     proof: {
       says: [
         'press(&mut rt, "account/top-up");',
-        'assert_eq!(text_of(&rt, "account/wallet-address"), Some(format!("{}/wallet?tab=recharge", world.platform.url)));',
+        'assert_eq!(wallet(), Some(format!("{}/wallet?tab=recharge", world.platform.url)));',
+        'assert!(host.open_wallet().is_some(), "it has a window of its own");',
         "assert_eq!(change.wiped.closed.len(), 1,",
       ],
     },

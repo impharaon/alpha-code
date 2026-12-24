@@ -18,6 +18,8 @@ pub trait PageEvents: Send + Sync {
     fn loaded(&self, _handle: WebSurfaceHandle) {}
     /// A page of `handle` could not be loaded. What it showed before is still there, if anything.
     fn failed(&self, _handle: WebSurfaceHandle) {}
+    /// The page the wallet `handle` shows is called `title` now.
+    fn titled(&self, _handle: WebSurfaceHandle, _title: &str) {}
     /// The wallet `handle` was to go to `url`, another website's page: that one is for the user's browser.
     fn leaves(&self, _handle: WebSurfaceHandle, _url: &str) {}
     /// The MCP App of `handle` sent `message`, as JSON.

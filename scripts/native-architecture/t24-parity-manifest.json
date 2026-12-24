@@ -496,8 +496,10 @@
         "codepuppy-desktop/crates/codepuppy-platform/src/web_surface/webkit.rs",
         "codepuppy-desktop/apps/desktop/src/application/account.rs",
         "codepuppy-desktop/apps/desktop/src/application/account/overview.rs",
-        "codepuppy-desktop/apps/desktop/src/application/web_views.rs",
-        "codepuppy-desktop/features/account/src/lib.rs"
+        "codepuppy-desktop/apps/desktop/src/application/account/wallet.rs",
+        "codepuppy-desktop/apps/desktop/src/shell/wallet.rs",
+        "codepuppy-desktop/features/account/src/lib.rs",
+        "codepuppy-desktop/features/account/src/wallet.rs"
       ],
       "requiredSymbols": [
         "WalletSession",
@@ -506,22 +508,29 @@
         "bills_file",
         "PlatformWebSurfaceBackend",
         "remove_store",
-        "draw_web_views",
+        "draw_wallet",
+        "close_wallet_window",
+        "WALLET_SIZE",
         "open_web",
         "WebPage",
-        "CLOSE_WALLET_COMMAND"
+        "WALLET_VIEW_KEY",
+        "WalletTrouble"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_account_entry_signs_in_renews_once_and_hands_over_to_another_account",
         "codepuppy-desktop/apps/desktop/src/application/account.rs::the_wallet_is_signed_in_for_its_account_in_a_partition_of_its_own_and_in_no_browser",
         "codepuppy-desktop/apps/desktop/src/application/account.rs::signing_out_or_changing_the_account_closes_the_wallet_and_wipes_its_session",
         "codepuppy-desktop/tests/integration/wave1_account_routing.rs::the_wallet_opens_for_the_account_and_says_when_it_cannot_be_shown",
+        "codepuppy-desktop/tests/scenarios/wallet_window.rs::every_page_of_the_website_opens_in_one_window_beside_the_others",
+        "codepuppy-desktop/tests/scenarios/wallet_window.rs::a_page_that_does_not_open_says_so_and_opens_when_it_is_asked_for_again",
+        "codepuppy-desktop/tests/scenarios/wallet_window.rs::a_sign_in_that_is_over_starts_again_from_the_window_and_the_page_comes",
+        "codepuppy-desktop/tests/scenarios/wallet_window.rs::signing_out_takes_the_window_with_it",
         "codepuppy-desktop/tests/scenarios/account_usage.rs::the_page_shows_what_the_account_has_and_paid_for_and_saves_the_bills"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_account_entry_signs_in_renews_once_and_hands_over_to_another_account",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "macOS 14 及以上，`WalletSession` 在窗口里画出钱包网页；macOS 13.5 不能按账号分开存储，仍显示“打不开”。Windows 没有 `WebView2` 视图。没有用真实钱包页面充值验证过。账单和最近 7 日花费由 `LedgerPage` 的前 200 笔算出，更早的不列，与正式版相同。",
+      "gap": "macOS 14 及以上，`WalletSession` 在自己的窗口里画出网站的钱包、套餐和账户网页；macOS 13.5 不能按账号分开存储，仍显示“打不开”。Windows 没有 `WebView2` 视图。没有用真实钱包页面充值验证过。账单和最近 7 日花费由 `LedgerPage` 的前 200 笔算出，更早的不列，与正式版相同。",
       "absentInNative": ["WebView2"]
     },
     {

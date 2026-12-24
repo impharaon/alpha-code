@@ -493,12 +493,12 @@ pub fn refresh(rt: &mut Runtime<WindowShell>) {
     rt.frame(0.0);
 }
 
-pub fn element(rt: &Runtime<WindowShell>, key: &str) -> Option<ElementInfo> {
+pub fn element<S>(rt: &Runtime<S>, key: &str) -> Option<ElementInfo> {
     rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key) && !info.exiting)
 }
 
 /// The text a keyed text element shows.
-pub fn text_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+pub fn text_of<S>(rt: &Runtime<S>, key: &str) -> Option<String> {
     element(rt, key).and_then(|info| info.text)
 }
 
@@ -508,7 +508,7 @@ pub fn label_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
 }
 
 /// Presses `key` and draws the next frames, without waiting for queued settings writes.
-pub fn press_only(rt: &mut Runtime<WindowShell>, key: &str) {
+pub fn press_only<S>(rt: &mut Runtime<S>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);

@@ -2137,7 +2137,7 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
   const cases: Array<[string, Mutation, RegExp]> = [
     ["the bills cannot be asked for again", rewrite(accountPage, /^ *READ_OVERVIEW_COMMAND => Some\(.*\n/m, ""), /the page of feature-account draws a control for READ_OVERVIEW_COMMAND, which its intent_action answers with nothing/],
     ["the way out of the menu is mapped to nothing", rewrite(accountMenu, /MenuAction::Account\(FeatureAction::SignOut \{ epoch \}\)/, "MenuAction::Help"), /no control and no key asks for FeatureAction::SignOut of feature-account/],
-    ["the menu draws what only the page answers", rewrite(accountMenu, /Message::AccountMenuHelp, HELP_COMMAND/, "Message::AccountMenuHelp, crate::CLOSE_WALLET_COMMAND"), /menu\.rs:\d+: feature-action: the page of feature-account draws a control for CLOSE_WALLET_COMMAND, which its intent_action answers with nothing/],
+    ["the menu draws what only the page answers", rewrite(accountMenu, /Message::AccountMenuHelp, HELP_COMMAND/, "Message::AccountMenuHelp, crate::READ_OVERVIEW_COMMAND"), /menu\.rs:\d+: feature-action: the page of feature-account draws a control for READ_OVERVIEW_COMMAND, which its intent_action answers with nothing/],
     ["the help of the menu does nothing", rewrite(HOST_USE_CASES + "/account/menu.rs", /MenuAction::Help => ask\(.*\),/, "MenuAction::Help => Ok(()),"),
       /application\/account\/menu\.rs:\d+: feature-action: MenuAction::Help of feature-account is answered with Ok and nothing is done/],
     ["nobody takes the presses of the menu", rewrite(HOST_USE_CASES + "/account/menu.rs", /feature_account::menu::intent_action\(/, "nothing("), /the application has no use case that takes the presses of menu of feature-account/],

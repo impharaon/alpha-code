@@ -423,6 +423,7 @@ mod macos {
         failed: Mutex<Vec<WebSurfaceHandle>>,
         left: Mutex<Vec<String>>,
         said: Mutex<Vec<String>>,
+        titled: Mutex<Vec<(WebSurfaceHandle, String)>>,
     }
 
     impl PageEvents for Heard {
@@ -432,6 +433,10 @@ mod macos {
 
         fn failed(&self, handle: WebSurfaceHandle) {
             self.failed.lock().unwrap().push(handle);
+        }
+
+        fn titled(&self, handle: WebSurfaceHandle, title: &str) {
+            self.titled.lock().unwrap().push((handle, title.to_owned()));
         }
 
         fn leaves(&self, _: WebSurfaceHandle, url: &str) {
@@ -852,7 +857,10 @@ mod macos {
     fn unreachable(desk: &Desk) {
         let hangs_up = Arc::new(AtomicBool::new(true));
         let hung = Arc::clone(&hangs_up);
-        let site = Site::start(move |_| if hung.load(Relaxed) { HANGS_UP.to_owned() } else { filled(GREEN) });
+        // The page is called something, and something else a moment later.
+        let called = "<title>Wallet</title><script>setTimeout(() => { document.title = 'Paid' }, 50)</script>";
+        let page = move || format!("{}{called}", filled(GREEN));
+        let site = Site::start(move |_| if hung.load(Relaxed) { HANGS_UP.to_owned() } else { page() });
         let host = Host::new(desk, "unreachable", Some(&site));
         host.sign_in(FIRST, "anna");
         let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
@@ -863,6 +871,9 @@ mod macos {
         hangs_up.store(false, Relaxed);
         assert_eq!(host.open_wallet(FIRST, "anna", &site.url("/wallet")), wallet, "it is the same wallet");
         host.heard.is_loaded(wallet, 1);
+        let titled = || host.heard.titled.lock().unwrap().clone();
+        let called = ["Wallet", "Paid"].map(|title| (wallet, title.to_owned()));
+        until(|| titled() == called).unwrap_or_else(|| panic!("the page is called {:?}", titled()));
 
         // Another page of it does not come: the one it shows stays.
         hangs_up.store(true, Relaxed);

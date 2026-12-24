@@ -37,6 +37,10 @@ use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
 use crate::windows::{PageTextField, WINDOW_SIZE};
 
+mod wallet;
+
+pub use self::wallet::{WALLET_SIZE, WalletShell};
+
 /// How long quitting waits for the host's background work and the engines it started.
 const QUIT_WITHIN: Duration = Duration::from_secs(10);
 
@@ -50,6 +54,9 @@ const HEADLESS_TITLE: &str = "Code Puppy (headless)";
 /// leaves that space behind, black and empty.
 const LEAVES_FULL_SCREEN_WITHIN: Duration = Duration::from_secs(1);
 
+/// The window of the website's pages that is on the screen.
+type ShownWallet = (WindowId, AppHandle<WalletShell>);
+
 /// The windows of a live application as the operating system has them, by the window of the host each
 /// one shows. All of them share it. A headless window has none and reaches no operating system.
 #[derive(Clone)]
@@ -58,13 +65,17 @@ struct Screen {
     windows: Arc<Mutex<BTreeMap<WindowId, AppHandle<WindowShell>>>>,
     /// Closed windows that still leave full screen, and when each is hidden.
     leaving: Arc<Mutex<BTreeMap<WindowId, Instant>>>,
+    /// The window of the website's pages about the account. It is beside the others: the last of them is
+    /// closed as if it were not there.
+    wallet: Arc<Mutex<Option<ShownWallet>>>,
     /// A window that quit has shut the host down.
     ended: Arc<AtomicBool>,
 }
 
 impl Screen {
     fn new(title: &'static str) -> Self {
-        Self { title, windows: Arc::default(), leaving: Arc::default(), ended: Arc::default() }
+        let (windows, leaving, wallet, ended) = Default::default();
+        Self { title, windows, leaving, wallet, ended }
     }
 
     fn windows(&self) -> MutexGuard<'_, BTreeMap<WindowId, AppHandle<WindowShell>>> {
@@ -74,6 +85,40 @@ impl Screen {
     /// Runs the poll of every window, a hidden one's too. Any thread may call it; it waits for none.
     fn wake(&self) {
         self.windows().values().for_each(AppHandle::wake);
+        if let Some((_, wallet)) = &*self.wallet() {
+            wallet.wake();
+        }
+    }
+
+    fn wallet(&self) -> MutexGuard<'_, Option<ShownWallet>> {
+        self.wallet.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the window of the website's pages on the screen for as long as `host` has it, and in front of the
+    /// others whenever somebody asked for a page.
+    fn follow_wallet(&self, host: &DesktopHost) {
+        let wanted = host.wallet_window();
+        let mut shown = self.wallet();
+        if let Some((_, gone)) = shown.take_if(|(window, _)| Some(*window) != wanted) {
+            gone.close();
+        }
+        let Some(window) = wanted else { return };
+        let comes_forward = host.take_wallet_forward(window);
+        match &*shown {
+            Some((_, wallet)) if comes_forward => wallet.open(),
+            Some((_, wallet)) if host.is_wallet_stale(window) => wallet.wake(),
+            Some(_) => {}
+            None => {
+                let app = WalletShell::new(host.clone(), window).on_screen(self.clone());
+                *shown = Some((window, app.handle()));
+                open_window(WindowSpec::from_app(format!("wallet-{}", window.get()), app));
+            }
+        }
+    }
+
+    /// The user closed the window of the website's pages, or it was closed here.
+    fn wallet_gone(&self, window: WindowId) {
+        self.wallet().take_if(|(shown, _)| *shown == window);
     }
 
     fn leaving(&self) -> MutexGuard<'_, BTreeMap<WindowId, Instant>> {
@@ -124,6 +169,13 @@ impl Screen {
     /// Whether another window than `window` is shown.
     fn shows_another(&self, window: WindowId) -> bool {
         self.windows().iter().any(|(other, handle)| *other != window && handle.is_visible())
+    }
+}
+
+/// The application quits. Every window of `screen` hears it; the `host` they share ends once.
+fn quits(host: &DesktopHost, screen: Option<&Screen>, finished: impl FnOnce() + 'static) {
+    if screen.is_none_or(|screen| !screen.ended.swap(true, Ordering::AcqRel)) {
+        host.end(QUIT_WITHIN, finished);
     }
 }
 
@@ -420,10 +472,7 @@ impl WindowShell {
             .titlebar(Titlebar::new(TITLE_BAR_HEIGHT).traffic_lights(x, y))
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
-                // Every window hears that the application quits; the host they share ends once.
-                if shell.screen.as_ref().is_none_or(|screen| !screen.ended.swap(true, Ordering::AcqRel)) {
-                    shell.host.end(QUIT_WITHIN, || finished.finish());
-                }
+                quits(&shell.host, shell.screen.as_ref(), || finished.finish());
             })
             .args(Vec::new())
     }
@@ -469,6 +518,7 @@ impl WindowShell {
     /// Puts every window the host opened since on the screen.
     fn show_new_windows(&self) {
         let Some(screen) = &self.screen else { return };
+        screen.follow_wallet(&self.host);
         for shell in self.host.open_windows() {
             let window = shell.window;
             if !screen.windows().contains_key(&window) {

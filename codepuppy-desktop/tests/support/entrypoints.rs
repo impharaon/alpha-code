@@ -229,6 +229,15 @@ pub struct PlatformState {
 /// A page the website ends the connection for instead of sending it.
 pub const LOST_PAGE: &str = "(lost)";
 
+/// How the website refuses a sign-in that is used again, if it does: as [`PlatformState::account_errors`] has
+/// it, or a session because its token is [not taken any more](PlatformState::expired).
+fn refused_sign_in(state: &PlatformState, asked: &Asked) -> Option<u16> {
+    let token = asked.body["refresh_token"].as_str()?;
+    let is_renewal = asked.body["grant_type"] == "refresh_token";
+    let refused = (!is_renewal && state.expired.contains(token)).then_some(401);
+    state.account_errors.get(&asked.line).copied().or(refused)
+}
+
 /// The website, the model gateway, the cloud and the published catalog.
 pub struct Platform {
     pub url: String,
@@ -346,6 +355,9 @@ impl Platform {
         }
         let mut state = state.lock().unwrap();
         match asked.line.as_str() {
+            "POST /auth/token" | "POST /api/auth/desktop-session" if refused_sign_in(&state, asked).is_some() => {
+                Reply::Json(refused_sign_in(&state, asked).unwrap(), json!({ "error": "invalid_grant" }))
+            }
             "POST /auth/token" if asked.body["grant_type"] == "refresh_token" => {
                 let subject = subject_of(asked.body["refresh_token"].as_str().unwrap());
                 Reply::Json(200, state.grant(&subject))

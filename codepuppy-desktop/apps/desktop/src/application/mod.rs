@@ -147,6 +147,7 @@ mod web_views;
 mod window;
 mod workspace;
 
+pub(crate) use account::wallet::WalletFrame;
 pub(crate) use customization::CustomizationWindow;
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;

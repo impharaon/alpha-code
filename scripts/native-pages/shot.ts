@@ -20,7 +20,10 @@ import { join, resolve } from "node:path"
 import { deflateSync, inflateSync } from "node:zlib"
 
 const ACCOUNT = ["account", "account-signed-out", "account-used-up", "account-bills", "account-loading", "account-failed", "account-menu"]
-const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", ...ACCOUNT, "extensions", "automations"]
+// The window of the website's pages about the account. `native_page` has `wallet-sign-in` as well: there the released client shows
+// the page of the website that signs in, which is none of ours.
+const WALLET = ["wallet-loading", "wallet-failed"]
+const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", ...ACCOUNT, ...WALLET, "extensions", "automations"]
 const LOOKS = ["light", "dark"]
 const root = resolve(import.meta.dir, "../..")
 const shots = resolve(process.env.CODEPUPPY_SHOTS ?? join(homedir(), ".cache/cp-native-u30/shots/pages"))

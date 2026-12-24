@@ -84,8 +84,8 @@ use codepuppy_platform::{
     CatalogFetchError, EgressProxyHost, ManagedWebSurfaceCarrier, ProxyFence, SurfaceSpec, WebOrigin, WebSurfaceError,
 };
 use codepuppy_ui::frame::ACCOUNT_KEY;
-use codepuppy_ui::host::Runtime;
-use codepuppy_ui::{Message, format_money};
+use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::{I18nCatalog, Message, format_money};
 use entrypoints::{Platform, Reply, World, access_token};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
@@ -504,6 +504,9 @@ impl CloudTransportPort for Cloud {
     }
 }
 
+/// What the page of the wallet is called.
+const WALLET_TITLE: &str = "Wallet · Code Puppy";
+
 /// The browser sign-in, the issuer that renews it and the website that opens a wallet session.
 #[derive(Default)]
 struct Website {
@@ -529,6 +532,10 @@ impl WalletPagePort for Website {
         let mut pages = self.pages.lock().unwrap();
         *pages = Some(pages.ok_or(GatewayError::Unreachable)? + 1);
         Ok(())
+    }
+
+    fn take_title_in(&self, _: WindowId) -> Option<String> {
+        self.pages.lock().unwrap().filter(|opened| *opened > 0).map(|_| WALLET_TITLE.to_owned())
     }
 }
 
@@ -975,24 +982,38 @@ fn a_job_an_engine_starts_belongs_to_the_run_whose_session_asked_for_it() {
 
 #[test]
 fn the_wallet_opens_for_the_account_and_says_when_it_cannot_be_shown() {
-    let unavailable = Some(Message::AccountWalletUnavailable);
+    let (unavailable, unreachable) = (Message::AccountWalletUnavailable, Message::AccountUnreachable);
     let cases = [
-        // Nothing to show a page with: nothing is exchanged for a page that cannot open.
-        ("no page", false, false, Some(0), 0, Some(0), unavailable),
-        ("the website is offline", true, true, Some(0), 1, Some(0), unavailable),
-        ("the browser does not open", true, false, None, 1, None, unavailable),
-        ("opened", true, false, Some(0), 1, Some(1), None),
+        ("the website is offline", true, Some(0), Some(0), Some(unreachable)),
+        ("there is nothing to draw it", false, None, None, Some(unavailable)),
+        ("opened", false, Some(0), Some(1), None),
     ];
-    for (case, wallet, offline, browser, exchanged, opened, said) in cases {
+    let start = |website: Website, wallet: bool| {
         let root = TempRoot::new("w1-wallet", BuildChannel::Dev);
         let composition = sealed_composition(&root);
-        let website = Arc::new(Website { offline, pages: Mutex::new(browser), ..Website::default() });
+        let website = Arc::new(website);
         let mut rt = signed_in(&composition, &website, wallet);
         press(&mut rt, "account/top-up");
-        assert_eq!(notice(&rt), said.map(HostNotice::Says), "{case}");
-        assert_eq!(*website.wallets.lock().unwrap(), vec![String::from("a-refresh"); exchanged], "{case}");
+        (root, website, rt)
+    };
+    for (case, offline, pages, opened, said) in cases {
+        let (_root, website, rt) = start(Website { offline, pages: Mutex::new(pages), ..Website::default() }, true);
+        assert_eq!(*website.wallets.lock().unwrap(), ["a-refresh"], "{case}");
         assert_eq!(*website.pages.lock().unwrap(), opened, "{case}");
+        assert_eq!(notice(&rt), None, "{case}: it is said in the window of the wallet");
+        let mut wallet = host_of(&rt).open_wallet().unwrap().headless(Env::new(false, 2.0));
+        wallet.frame(0.0);
+        let words = said.map(|said| I18nCatalog::new(codepuppy_ui::Locale::EnUs).text(said).to_owned());
+        let drawn = wallet.elements().into_iter().find_map(|info| info.text);
+        assert_eq!(drawn, words, "{case}");
+        // What its page is called is the name of the window.
+        let title = wallet.host.window_title.current();
+        assert_eq!(title == Some(WALLET_TITLE), said.is_none(), "{case}: {title:?}");
     }
+    // Where no page can be shown at all none is asked for, and no window opens for it.
+    let (_root, website, rt) = start(Website { pages: Mutex::new(Some(0)), ..Website::default() }, false);
+    assert_eq!(notice(&rt), Some(HostNotice::Says(unavailable)));
+    assert_eq!((website.wallets.lock().unwrap().len(), host_of(&rt).open_wallet().is_none()), (0, true));
 }
 
 /// The platform's catalog sample cut to `models`, as `GET /v1/models` answers it.

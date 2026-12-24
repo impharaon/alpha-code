@@ -60,6 +60,6 @@ pub use composition::{
 };
 pub use navigation::Surface;
 pub use runtime::TaskSubmitError;
-pub use shell::WindowShell;
+pub use shell::{WALLET_SIZE, WalletShell, WindowShell};
 pub use waiting::WaitingWindow;
 pub use windows::{ChatSlot, Presented, WINDOW_SIZE, WindowSummary};

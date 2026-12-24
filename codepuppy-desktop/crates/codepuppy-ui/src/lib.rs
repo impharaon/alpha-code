@@ -53,7 +53,7 @@ pub mod host {
     // Dialogs, the share sheet and the events `system` puts into words.
     pub use rune::{FileDialogOptions, PowerEvent, Share};
     // What the frame of a window is put together from.
-    pub use rune::{Titlebar, col};
+    pub use rune::{Chrome, Titlebar, col};
 }
 
 pub use columns::{Column, Columns};
@@ -61,7 +61,7 @@ pub use commands::{
     Command, CommandRegistry, DesktopMenu, EditChord, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow,
     name_menus,
 };
-pub use frame::{FrameIntent, ModeButton, PageSlot, RailToggle, WindowFrame, window_frame};
+pub use frame::{FrameIntent, ModeButton, PageSlot, RailToggle, WindowFrame, page_window, window_frame};
 pub use i18n::{I18nCatalog, Locale, Message, format_change, format_money, grouped, yuan};
 pub use icons::{BrandName, IconName, ProviderMark};
 pub use native_slot::{NativeSlot, NativeSlots};
@@ -369,6 +369,10 @@ pub enum Node {
     NativeRegion {
         key: &'static str,
     },
+    /// A [`Self::NativeRegion`] that is all there is: as high as there is room as well.
+    NativePage {
+        key: &'static str,
+    },
     /// A component of the design system: `Button::new(..).into()`.
     Component(Component),
 }
@@ -439,7 +443,8 @@ impl Node {
             | Self::ActionList { key, .. }
             | Self::Code { key, .. }
             | Self::RasterImage { key, .. }
-            | Self::NativeRegion { key } => key,
+            | Self::NativeRegion { key }
+            | Self::NativePage { key } => key,
             Self::Component(component) => component.part().key(),
         }
     }
@@ -460,6 +465,7 @@ impl Node {
             Self::Row { .. } | Self::Section { .. } | Self::ApprovalBanner { .. } | Self::NativeRegion { .. } => {
                 Role::Group
             }
+            Self::NativePage { .. } => Role::Group,
             Self::Tabs { .. } => Role::TabList,
             Self::Badge { .. } => Role::Status,
             Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
@@ -616,7 +622,7 @@ impl Node {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());
                 if fits { Ok(()) } else { Err(invalid(key, IdError::Malformed)) }
             }
-            Self::NativeRegion { .. } => Ok(()),
+            Self::NativeRegion { .. } | Self::NativePage { .. } => Ok(()),
             Self::Component(component) => {
                 let mut checked = Ok(());
                 component.part().facts(&mut |fact| {

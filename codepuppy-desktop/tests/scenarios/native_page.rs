@@ -35,7 +35,7 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, Schedul
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_ui::Locale;
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime, write_png};
@@ -46,7 +46,7 @@ use production::CountingKeys;
 use serde_json::json;
 use support::*;
 
-const PAGES: [&str; 15] = [
+const PAGES: [&str; 18] = [
     "home",
     "chat",
     "composer",
@@ -60,6 +60,9 @@ const PAGES: [&str; 15] = [
     "account-loading",
     "account-failed",
     "account-menu",
+    "wallet-loading",
+    "wallet-failed",
+    "wallet-sign-in",
     "extensions",
     "automations",
 ];
@@ -125,13 +128,28 @@ fn main() {
     } else {
         refresh(&mut app.rt);
     }
-    let (width, height, rgba) = picture::pixels(&mut app.rt, SIZE, SCALE);
-    write_png(Path::new(out), width, height, &rgba).unwrap();
-    let drawn: Vec<String> = app.rt.elements().iter().filter_map(measured).collect();
-    std::fs::write(Path::new(out).with_extension("txt"), drawn.join("\n") + "\n").unwrap();
+    if page.starts_with("wallet-") {
+        // It has a window of its own.
+        let mut wallet = host.open_wallet().unwrap().headless(Env::new(false, SCALE));
+        for _ in 0..30 {
+            wallet.frame(1.0 / 30.0);
+        }
+        wallet.settle_all();
+        draw(&mut wallet, WALLET_SIZE, Path::new(out));
+    } else {
+        draw(&mut app.rt, SIZE, Path::new(out));
+    }
     machine.world.nothing_left_this_computer();
     host.shutdown(Duration::from_secs(20));
     println!("{out}");
+}
+
+/// Writes what `rt` shows, and beside it where everything of it is.
+fn draw<S: 'static>(rt: &mut Runtime<S>, size: (f32, f32), out: &Path) {
+    let (width, height, rgba) = picture::pixels(rt, size, SCALE);
+    write_png(out, width, height, &rgba).unwrap();
+    let drawn: Vec<String> = rt.elements().iter().filter_map(measured).collect();
+    std::fs::write(out.with_extension("txt"), drawn.join("\n") + "\n").unwrap();
 }
 
 /// What the account service of `world` says of the account `page` is about.
@@ -254,6 +272,19 @@ impl App<'_> {
             }
             "account-menu" => press(&mut self.rt, ACCOUNT_KEY),
             "account-signed-out" | "account-loading" | "account-failed" => self.is_signed_out(page),
+            "wallet-loading" | "wallet-failed" | "wallet-sign-in" => {
+                let (session, renewal) = ("POST /api/auth/desktop-session", "POST /auth/token");
+                let refused: &[(&str, u16)] = match page {
+                    "wallet-failed" => &[(session, 500)],
+                    "wallet-sign-in" => &[(session, 401), (renewal, 400)],
+                    _ => &[],
+                };
+                let refused = refused.iter().map(|(line, status)| ((*line).to_owned(), *status));
+                self.machine.world.platform.state().account_errors.extend(refused);
+                go(&mut self.rt, Surface::Account);
+                self.press("account/top-up");
+                self.until("its answer", |rt| host_of(rt).pending_background_jobs() == 0);
+            }
             "extensions" => {
                 go(&mut self.rt, Surface::Customization);
                 self.press("customization/tab-connectors");

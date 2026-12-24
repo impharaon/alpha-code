@@ -106,11 +106,13 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     // The browser, which may be signed in as somebody else, is not asked for anything.
     let kept = || std::fs::read_dir(&partitions).into_iter().flatten().count();
     let pages = world.browser.opened();
-    assert_eq!((kept(), text_of(&rt, "account/wallet-address")), (0, None));
+    let wallet = || host.epoch_log().pop().unwrap().wiped.wallet;
+    assert_eq!((kept(), wallet()), (0, None));
     press(&mut rt, "account/top-up");
     assert_eq!(world.platform.count("POST /api/auth/desktop-session"), 1);
     assert_eq!(world.browser.opened(), pages, "no page but the one of the sign-in");
-    assert_eq!(text_of(&rt, "account/wallet-address"), Some(format!("{}/wallet?tab=recharge", world.platform.url)));
+    assert_eq!(wallet(), Some(format!("{}/wallet?tab=recharge", world.platform.url)));
+    assert!(host.open_wallet().is_some(), "it has a window of its own");
     assert_eq!(kept(), 1);
 
     // The user's dispatch and three tools of an engine are refused at the same moment. One renewal
@@ -177,7 +179,8 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     assert_eq!(change.wiped.closed.len(), 1, "the wallet of account a is closed: {change:?}");
     assert_eq!(change.wiped.wiped.len(), 1, "the wallet's partition is gone: {change:?}");
     assert_eq!(change.wiped.failures, []);
-    assert_eq!((kept(), text_of(&rt, "account/wallet-address")), (0, None), "account b has opened none");
+    assert_eq!((kept(), wallet()), (0, None), "account b has opened none");
+    assert!(host.open_wallet().is_none(), "and the window of account a is gone with it");
     assert_eq!(change.revoked_tunnels, 1);
     assert_eq!(change.frozen_cloud_runs, 2, "the task it had and the one it asked for");
     assert!(!carries(&mut tunnel), "the tunnel of account a is closed");

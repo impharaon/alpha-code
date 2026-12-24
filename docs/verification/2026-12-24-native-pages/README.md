@@ -21,11 +21,12 @@ bun scripts/native-pages/shot.ts native   <页|all> <light|dark|both>
 bun scripts/native-pages/shot.ts sheet    <页|all>
 ```
 
-页名：`home` `chat` `composer` `model-picker` `approval` `settings` `account` `account-signed-out` `account-used-up` `account-bills` `account-loading` `account-failed` `account-menu` `extensions` `automations`。
+页名：`home` `chat` `composer` `model-picker` `approval` `settings` `account` `account-signed-out` `account-used-up` `account-bills` `account-loading` `account-failed` `account-menu` `wallet-loading` `wallet-failed` `extensions` `automations`。
 
 - 图在仓外：`~/.cache/cp-native-u30/shots/pages/`，用 `CODEPUPPY_SHOTS` 可改。每页有 `<页>-<明暗>-<released|native>.png`，拼图是 `sheet-<页>.png`：左正式版、右原生端，上明下暗。
 - 每张图旁边有同名 `.txt`，写着画出的每个控件和文字的位置与大小；正式版一侧还有字号、字重、颜色、底色和圆角。照着它量，不用在图上数像素。
-- 两侧都是 1280×800 点、两倍像素，时钟定在 2026-12-22 12:00（东八区），用同一个账户、文件夹、对话和同两个自动化。正式版左栏里另有两段旧对话。
+- 两侧都是 1280×800 点、两倍像素；钱包有自己的窗口，扣掉标题栏是 440×728 点，网页没到或没来时正式版是一扇空的白窗。
+- 时钟定在 2026-12-22 12:00（东八区），用同一个账户、文件夹、对话和同两个自动化。正式版左栏里另有两段旧对话。
 - `native` 会编译，不需要别的准备，引擎从仓内源码启动。多条线共用一台机器时，前面加自己的 `lockf`。`released` 不编译。
 
 **图从哪里来**

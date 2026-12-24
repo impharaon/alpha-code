@@ -32,7 +32,7 @@ use crate::environments::{
     DiscoveredEndpoints, Edition, EndpointInputs, EndpointUrl, EnvironmentTier, EnvironmentsV1,
     ProcessEndpointOverrides, RouteSelection,
 };
-use crate::gateway::{AccountGateway, WalletSession};
+use crate::gateway::{AccountGateway, GatewayError, WalletSession};
 use crate::{AuthState, Command, CredentialRecord, CredentialSlot, DomainError, Persisted, Ports, Snapshot};
 
 /// Longest wait for a renewal another caller runs. Its request has a shorter deadline.
@@ -678,22 +678,31 @@ impl AccountService {
         }
     }
 
-    /// A website session of the account of `epoch`, for its wallet. Never called from a frame.
-    /// One that arrives after the account changed is dropped: it is the earlier account's.
+    /// A website session of the account of `epoch`, for its wallet. Never called from a frame. When the
+    /// website refuses the credentials they are renewed, and it is asked once more. A session that arrives
+    /// after the account changed is dropped: it is the earlier account's.
     pub fn wallet_session(
         &self,
         gateway: &dyn AccountGateway,
         epoch: AccountEpoch,
     ) -> Result<WalletSession, DomainError> {
-        let refresh_token = {
-            let state = self.state();
-            if state.epoch != epoch {
-                return Err(DomainError::StaleEpoch);
-            }
-            state.credentials.refresh_token().cloned().ok_or(DomainError::NotSignedIn)?
+        let ask = || {
+            let (refresh_token, held) = {
+                let state = self.state();
+                if state.epoch != epoch {
+                    return Err(DomainError::StaleEpoch);
+                }
+                (state.credentials.refresh_token().cloned().ok_or(DomainError::NotSignedIn)?, state.generation)
+            };
+            let session = gateway.wallet_session(&refresh_token);
+            if self.current_epoch() != epoch { Err(DomainError::StaleEpoch) } else { Ok((session, held)) }
         };
-        let session = gateway.wallet_session(&refresh_token);
-        if self.current_epoch() != epoch { Err(DomainError::StaleEpoch) } else { Ok(session?) }
+        let (session, held) = ask()?;
+        if !matches!(session, Err(GatewayError::Refused)) {
+            return Ok(session?);
+        }
+        self.renew(gateway, epoch, TokenPurpose::platform(PlatformPurposeScope::AccountRead), held)?;
+        Ok(ask()?.0?)
     }
 
     /// Applies a synchronous request. Key and secret edits are persisted first and committed

@@ -220,6 +220,7 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         | A::SetEndpoint(..)
         | A::ResetEndpoints
         | A::SaveCapability(_)
+        | A::OpenCapabilityFile
         | A::RevokeRule(_)
         | A::OpenAccount
         | A::ClearCredentials
@@ -884,6 +885,7 @@ fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with
         assert_eq!(save(&props), saves.then(|| FeatureAction::SaveCapability(typed.clone())), "{status:?}");
         let tree = view(&props);
         assert!(tree.find("settings/capability-problem").is_none(), "{status:?}");
+        assert!(tree.find("settings/capability-open").is_none(), "{status:?}");
         assert!(
             matches!(tree.find("settings/capability-save"), Some(Node::Button { enabled, .. }) if *enabled == saves)
         );
@@ -895,6 +897,9 @@ fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with
     let reason = tree.find("settings/capability-problem");
     assert!(matches!(reason, Some(Node::Alert { message: "settings.capability.no-text", .. })), "{reason:?}");
     assert!(matches!(tree.find("settings/capability-file"), Some(Node::Text { text, .. }) if *text == file));
+    let open = intent_action(&props, UiIntent::Command("settings.capability.open"));
+    assert_eq!(open, Some(FeatureAction::OpenCapabilityFile));
+    assert!(tree.find("settings/capability-open").is_some());
     assert!(!format!("{props:?}").contains("我的服务"), "a printed page shows none of the document");
     // A page without an editor offers none.
     props.capability = None;

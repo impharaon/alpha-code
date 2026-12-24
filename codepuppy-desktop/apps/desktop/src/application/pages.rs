@@ -74,7 +74,11 @@ impl HostCore {
                     && props.total_rows == 0
                     && matches!(props.submission, SubmissionState::Idle | SubmissionState::Refused);
                 let page = feature_conversation::view(&props);
-                if is_home { status_binding::greeted(page) } else { page }
+                if !is_home {
+                    return Some(page);
+                }
+                let page = status_binding::greeted(page);
+                if self.is_configuration_broken() { status_binding::unconfigured(page) } else { page }
             }
             Surface::Models => feature_models::view(page?.models()?),
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
@@ -149,6 +153,9 @@ impl DesktopHost {
     /// Takes a press on the page `surface`.
     fn take_on_page(&self, window: WindowId, surface: Surface, intent: UiIntent) -> Result<(), HostError> {
         match surface {
+            Surface::Conversation if intent == UiIntent::Command(status_binding::OPEN_CONFIGURATION) => {
+                self.core.borrow_mut().open_configuration(window)
+            }
             Surface::Conversation => self.conversation_intent(window, intent),
             Surface::Models => self.models_intent(window, intent),
             Surface::Workspace => self.workspace_intent(window, intent),

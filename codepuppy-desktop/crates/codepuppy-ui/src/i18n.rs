@@ -1161,6 +1161,11 @@ messages! {
     ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }
 
     HomeGreeting = "home.greeting" { zh: "我们要处理什么？", en: "What shall we work on?" }
+    ConfigurationNotInEffect = "configuration.not-in-effect" {
+        zh: "全局配置未生效",
+        en: "Global configuration is not active"
+    }
+    ConfigurationOpen = "configuration.open" { zh: "打开配置", en: "Open configuration" }
 
     // The sidebar with the chats of every project (`shell/chat-sidebar.tsx` of the released client).
     ShellProjects = "shell.projects" { zh: "项目", en: "Projects" }

@@ -196,6 +196,26 @@ impl HostCore {
         self.hand_on(self.file_in(window, path)?, window, HandOn::Open { editor })
     }
 
+    /// Opens a text file of the application itself with the user's editor, or with what the system has for it.
+    /// Where nothing opens it the user sees it in its folder.
+    pub(in crate::application) fn open_own_file(&mut self, window: WindowId, path: PathBuf) -> Result<(), HostError> {
+        let editor = ui_value(&self.settings.shared_snapshot()).general.open_files_with;
+        let open = HandOn::Open { editor: Some(editor).filter(|editor| !editor.is_empty()) };
+        let system = self.workspace.folders.files.system.clone();
+        let hand = move || -> Settle<WorkspaceScope> {
+            let done = system.map_or(Err(SystemFailure::Unsupported), |system| {
+                let file = Handed::Own(&path);
+                match open.run(system.as_ref(), file) {
+                    Err(SystemFailure::Unsupported) => system.reveal(file),
+                    done => done,
+                }
+            });
+            let done = done.map_err(|failure| HostError::OperationRefused(open.refusal(failure)));
+            Box::new(move |_, _, _| done.err())
+        };
+        Ok(self.submit(Job::on(LaneName::Folder, hand).asked_in(window))?)
+    }
+
     pub(super) fn look_at_file(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
         self.hand_on(self.file_in(window, path)?, window, HandOn::Look)
     }

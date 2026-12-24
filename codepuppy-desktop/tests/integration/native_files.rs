@@ -57,10 +57,15 @@ struct Applications {
 }
 
 impl Applications {
-    /// Each is a file of the workspace and handed over as one, so that nothing else in its place goes along.
+    /// Each is a file of the workspace and handed over as one, so that nothing else in its place goes along;
+    /// but for the configuration, which is the application's own.
     fn take(&self, handed: Handed<'_>, by: &str) -> Result<(), SystemFailure> {
-        let Handed::OfWorkspace { workspace, file } = handed else { panic!("{handed:?} goes to {by}") };
-        self.given.lock().unwrap().push((workspace.join(file), by.to_owned()));
+        let file = match handed {
+            Handed::OfWorkspace { workspace, file } => workspace.join(file),
+            Handed::Own(path) if path.ends_with("config.jsonc") => path.to_owned(),
+            Handed::Own(_) => panic!("{handed:?} goes to {by}"),
+        };
+        self.given.lock().unwrap().push((file, by.to_owned()));
         self.refuses.lock().unwrap().pop().map_or(Ok(()), Err)
     }
 
@@ -157,6 +162,40 @@ fn folders(rt: &Runtime<WindowShell>) -> Vec<String> {
 
 fn label(choice: &codepuppy_ui::Choice) -> String {
     codepuppy_ui::render::choice_text(choice, &codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::EnUs))
+}
+
+/// The user broke the configuration by hand: home says that it has no effect, and opens it there and in the
+/// settings with their editor. Mended, home is quiet again.
+#[test]
+fn a_configuration_without_effect_is_named_on_home_and_opened() {
+    use codepuppy_desktop::bindings::status::CONFIGURATION_KEY;
+    let desktop = Desktop::new("files-configuration");
+    let path = desktop.world.root.compose().layout.path(codepuppy_contracts::layout::LayoutKey::Config).to_owned();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, r#"{"mcp":"#).unwrap();
+    let (_host, mut rt) = desktop.start(true, Surface::Conversation);
+    let is_named = |rt: &Runtime<WindowShell>| element(rt, CONFIGURATION_KEY).is_some();
+    until(&mut rt, "the line on home", is_named);
+    let opened = |rt: &mut Runtime<WindowShell>, button: &str, by: &[&str]| {
+        press(rt, button);
+        rt.state.host().flush_background();
+        let given = desktop.applications.given();
+        assert_eq!(given, by.iter().map(|by| (path.clone(), (*by).to_owned())).collect::<Vec<_>>(), "{button}");
+        assert_eq!(error(rt), None);
+    };
+    opened(&mut rt, "home/configuration-open", &["the default one"]);
+    // Nothing opens a file of its kind: the user sees where it is.
+    desktop.applications.refuses.lock().unwrap().push(SystemFailure::Unsupported);
+    opened(&mut rt, "home/configuration-open", &["the default one", "the file manager"]);
+
+    go(&mut rt, Surface::Settings);
+    press(&mut rt, "settings/tab-permissions");
+    until(&mut rt, "the page", |rt| element(rt, "settings/capability-open").is_some());
+    opened(&mut rt, "settings/capability-open", &["the default one"]);
+
+    fs::write(&path, r#"{"mcp":{}}"#).unwrap();
+    go(&mut rt, Surface::Conversation);
+    until(&mut rt, "a quiet home", |rt| !is_named(rt));
 }
 
 /// The key that opens a project asks the system for the folder, a new chat begins in the one that was

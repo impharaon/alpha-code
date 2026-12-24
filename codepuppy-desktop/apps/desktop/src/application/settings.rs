@@ -519,6 +519,28 @@ impl HostCore {
         self.submit(Job::on(LaneName::Host, read).within(&[])).ok();
     }
 
+    /// Reads what home has to say of the capability document, which may be mended by now, while `window` is there.
+    pub(super) fn observe_home(&mut self, window: WindowId) {
+        let is_home = self.windows.get(&window).is_some_and(|state| {
+            state.summary.surface == Surface::Conversation
+                && state.chat.as_ref().is_none_or(|chat| chat.session.is_none())
+        });
+        if is_home {
+            self.observe_capability();
+        }
+    }
+
+    /// Whether what is stored as the capability document, as last read, has no effect.
+    pub(super) fn is_configuration_broken(&self) -> bool {
+        self.settings.writer.capability.is_broken()
+    }
+
+    /// Opens the file of the capability document with the user's editor, for them to mend it.
+    pub(super) fn open_configuration(&mut self, window: WindowId) -> Result<(), HostError> {
+        let Some(service) = self.settings.writer.capability.service() else { return Ok(()) };
+        self.open_own_file(window, service.ports().path().to_owned())
+    }
+
     /// Stores `text` as the capability document, on behalf of `window`. The window keeps its text until
     /// the save lands; a refused one stays as typed and the page says why.
     fn save_capability(&mut self, window: WindowId, text: String) -> Result<(), HostError> {
@@ -728,6 +750,10 @@ impl DesktopHost {
             SettingsAction::SaveCapability(text) => {
                 self.is_open(window)?;
                 return self.core.borrow_mut().save_capability(window, text);
+            }
+            SettingsAction::OpenCapabilityFile => {
+                self.is_open(window)?;
+                return self.core.borrow_mut().open_configuration(window);
             }
             SettingsAction::RevokeRule(rule) => {
                 self.is_open(window)?;

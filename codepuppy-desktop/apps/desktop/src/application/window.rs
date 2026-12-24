@@ -26,6 +26,7 @@ impl HostCore {
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
+            self.observe_home(window);
         }
         self.windows.redraw(window);
         if before.mode() != surface.mode() {
@@ -131,6 +132,7 @@ impl DesktopHost {
         core.preview(codepuppy_preview::Command::WorkspaceChanged { window, workspace }).ok();
         core.preview(codepuppy_preview::Command::SetMode { window, mode: SurfaceMode::Chat, focus: None }).ok();
         core.switch_surface(window, surface);
+        core.observe_home(window);
         WindowShell::new(self.clone(), window)
     }
 

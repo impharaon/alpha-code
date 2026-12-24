@@ -135,6 +135,15 @@ impl CapabilityDesk {
         self.stored.as_ref().map(|stored| capability_view(stored, typed, saving, file))
     }
 
+    /// Whether what was last read has no effect: the engine goes on with the last one it could use.
+    pub fn is_broken(&self) -> bool {
+        match &self.stored {
+            None => false,
+            Some(Ok(stored)) => !stored.is_usable,
+            Some(Err(_)) => true,
+        }
+    }
+
     /// The document was read again. Every window of `typing` has a text of its own: it stays an edit of
     /// what that window showed when it was typed, so saving it over anything newer is a conflict.
     pub fn read(

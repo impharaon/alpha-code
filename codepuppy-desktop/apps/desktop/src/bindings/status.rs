@@ -24,7 +24,8 @@ use codepuppy_preview::{DomainError as PreviewError, PreviewReadError};
 use codepuppy_settings::CapabilityEditError;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
-use codepuppy_ui::{Message, Node};
+use codepuppy_ui::components::{Banner, Button};
+use codepuppy_ui::{Message, Node, Tone};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
 
 use crate::application::HostError;
@@ -46,6 +47,21 @@ pub fn view(failure: &HostError) -> Node {
 // LOOK: `Toast`, which leaves by itself.
 pub fn done(message: Message) -> Node {
     Node::Notice { key: "app/window-notice", message: message.key() }
+}
+
+/// Says on home that the configuration of the user has no effect.
+pub const CONFIGURATION_KEY: &str = "home/configuration";
+/// Opens the file of that configuration.
+pub const OPEN_CONFIGURATION: &str = "home.configuration.open";
+
+/// `page` with a line at its top that says so, and the way to the file.
+pub fn unconfigured(mut page: Node) -> Node {
+    if let Node::Column { children, .. } = &mut page {
+        let open = Button::new("home/configuration-open", Message::ConfigurationOpen).sm().press(OPEN_CONFIGURATION);
+        let said = Banner::new(CONFIGURATION_KEY, Tone::Warning, Message::ConfigurationNotInEffect);
+        children.insert(0, said.actions(vec![open.into()]).into());
+    }
+    page
 }
 
 /// What home asks above the chat nothing was said in yet.

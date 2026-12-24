@@ -26,6 +26,8 @@ use crate::sse::{EngineApproval, EngineElicitation};
 
 /// Entries read per request; the engine allows no more messages.
 const PAGE: &str = "200";
+/// The messages of a turn are read in smaller ones: the one that opened it is mostly near.
+const TURN_PAGE: &str = "20";
 /// What the shipped application begins the name of a session with that nobody attends
 /// (`packages/ui-mac/src/main/automation-scheduler.ts`); its list leaves them out by it.
 const UNATTENDED_TITLE: &str = "⏱ 自动化";
@@ -315,6 +317,35 @@ pub(super) fn fetch_elicitations(
     Ok(forms.iter().filter_map(|form| projector.adopt_elicitation(form, Some(&directory))).collect())
 }
 
+/// The message that opened the last turn of `session`: what the user wrote, or what the engine wrote itself once
+/// the turn before had ended, as when a subagent comes back that went on in the background. What it writes
+/// within a turn opens none. The rule is the released client's (`turnAnchor`,
+/// `packages/ui-mac/src/renderer/services/engine-shapes.ts`); the engine left alone takes the last prompt.
+fn turn_opened(connection: &EngineConnectionHandle, session: &SessionId) -> Result<Option<String>, EngineReadError> {
+    let mut written: Option<String> = None;
+    let mut cursor = None;
+    for _ in 0..MAX_PAGES {
+        let (page, next) = read_messages(connection, session, TURN_PAGE, cursor.as_deref())?;
+        for message in &page {
+            match text(message, "type") {
+                Some("user") => return Ok(text(message, "id").map(str::to_owned)),
+                Some("idle") if written.is_some() => return Ok(written),
+                Some("shell") if written.is_none() => return Ok(None),
+                Some("synthetic") if written.is_none() => {
+                    let is_shown = text(message, "description").is_some_and(|said| !said.trim().is_empty());
+                    written = text(message, "id").filter(|_| is_shown).map(str::to_owned);
+                }
+                _ => {}
+            }
+        }
+        if next.is_none() {
+            return Ok(None);
+        }
+        cursor = next;
+    }
+    Err(EngineReadError::Malformed)
+}
+
 /// The files the last turn of `session` changed, each with the diff of the whole file. The engine compared
 /// the folder before and after it. A file without a path is none, and one it does not say what became of
 /// was modified.
@@ -322,7 +353,9 @@ pub(super) fn turn_changes(
     connection: &EngineConnectionHandle,
     session: &SessionId,
 ) -> Result<Vec<TurnPatch>, EngineReadError> {
-    let changed = read_list(connection, &EngineRequest::get(&["api", "session", session.as_str(), "diff"]))?;
+    let Some(opened) = turn_opened(connection, session)? else { return Ok(Vec::new()) };
+    let request = EngineRequest::get(&["api", "session", session.as_str(), "diff"]).query("from", &opened);
+    let changed = read_list(connection, &request)?;
     let count = |file: &Value, name| {
         file.get(name).and_then(Value::as_u64).and_then(|count| u32::try_from(count).ok()).unwrap_or_default()
     };

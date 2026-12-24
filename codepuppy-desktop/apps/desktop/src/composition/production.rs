@@ -6,6 +6,7 @@
 //! Those happen when a capability is first used, off the UI thread.
 
 use std::any::type_name;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -344,7 +345,12 @@ impl HostEnvironment {
             surfaces: PreviewSurfaces::new(Arc::clone(&ports.web_surfaces)),
         };
         let website = SignInEndpoints(Arc::clone(&ports.account_link));
-        let pages = Arc::new(WalletPages { browser: ports.browser, open: Mutex::default(), changed: false.into() });
+        let pages = Arc::new(WalletPages {
+            browser: ports.browser,
+            open: Mutex::default(),
+            awaited: Mutex::default(),
+            changed: false.into(),
+        });
         ports.web_surfaces.backend().report_to(pages.clone());
         let wallet = Arc::new(WalletSurface { carrier: ports.web_surfaces, website, pages });
         Ok(HostEnvironment {
@@ -434,6 +440,9 @@ struct WalletPages {
     browser: Arc<dyn BrowserOpener>,
     /// The surface that was opened last. The carrier closes it when its account goes.
     open: Mutex<Option<OpenWallet>>,
+    /// The windows that asked for the wallet and closed neither it nor themselves since. The answer of the
+    /// website comes later, and only these get one.
+    awaited: Mutex<BTreeSet<WindowId>>,
     /// Whether a page of the wallet was loaded, or the wallet closed, since a window last asked.
     changed: AtomicBool,
 }
@@ -441,13 +450,17 @@ struct WalletPages {
 #[derive(Clone, Copy)]
 struct OpenWallet {
     surface: WebSurfaceHandle,
-    /// The window that shows it; `None` until that asked for it.
+    /// The window that shows it; `None` until it is given to the one that asked.
     window: Option<WindowId>,
 }
 
 impl WalletPages {
     fn open(&self) -> MutexGuard<'_, Option<OpenWallet>> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn awaited(&self) -> MutexGuard<'_, BTreeSet<WindowId>> {
+        self.awaited.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -477,7 +490,12 @@ impl WalletSurface {
         let website = self.website.endpoints(None).map(|endpoints| endpoints.web.to_string());
         let url = website.map(|web| format!("{}{WALLET_PATH}", web.trim_end_matches('/'))).unwrap_or_default();
         let opened = self.carrier.open_wallet(epoch, &url, session);
-        *self.pages.open() = opened.as_ref().ok().map(|surface| OpenWallet { surface: *surface, window: None });
+        {
+            let mut open = self.pages.open();
+            // One that goes on with the new session stays where it is until it is given to another window.
+            let window = |surface| open.filter(|open| open.surface == surface).and_then(|open| open.window);
+            *open = opened.as_ref().ok().map(|surface| OpenWallet { surface: *surface, window: window(*surface) });
+        }
         let failure = match opened {
             Ok(_) => return EpochWipeReport { wallet: Some(url), ..EpochWipeReport::default() },
             Err(WebSurfaceError::StaleAccountEpoch) => return EpochWipeReport::default(),
@@ -502,10 +520,26 @@ impl AccountEpochSink for WalletSurface {
 }
 
 impl WalletPagePort for WalletSurface {
+    fn await_wallet_page(&self, window: WindowId) {
+        self.pages.awaited().insert(window);
+    }
+
+    fn is_awaited_in(&self, window: WindowId) -> bool {
+        self.pages.awaited().contains(&window)
+    }
+
     /// The page is the one the session was handed over for. Without one there is no page of the account
-    /// to show, here or anywhere else.
+    /// to show, here or anywhere else. A window that closed at the last moment gets none, and nobody else
+    /// loses the one it has.
     fn open_wallet_page(&self, window: WindowId) -> Result<(), GatewayError> {
         let mut open = self.pages.open();
+        // Asked with the wallet held: a window that closes now takes it back afterwards.
+        if !self.is_awaited_in(window) {
+            if let Some(nobodys) = open.take_if(|open| open.window.is_none()) {
+                self.carrier.close(nobodys.surface).ok();
+            }
+            return Ok(());
+        }
         let open = open.as_mut().filter(|open| self.carrier.policy(open.surface).is_some());
         open.ok_or(GatewayError::Unavailable)?.window = Some(window);
         Ok(())
@@ -529,6 +563,7 @@ impl WalletPagePort for WalletSurface {
     }
 
     fn close_wallet_page(&self, window: WindowId) {
+        self.pages.awaited().remove(&window);
         let closed = self.pages.open().take_if(|open| open.window == Some(window));
         if let Some(OpenWallet { surface, .. }) = closed {
             self.carrier.close(surface).ok();

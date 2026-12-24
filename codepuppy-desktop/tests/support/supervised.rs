@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,17 +35,32 @@ pub fn begin_each(names: &[&'static str], program: impl Fn(&str, &Path) -> Comma
     exit(ended.into_iter().max().unwrap_or_default())
 }
 
+fn is_locked() -> bool {
+    let console = Command::new("/usr/sbin/ioreg").args(["-n", "Root", "-d1"]).output().unwrap().stdout;
+    String::from_utf8_lossy(&console).contains("\"IOConsoleLocked\" = Yes")
+}
+
 /// For cases that are about a window somebody can see: ends the run without having tried them while the
 /// screen is locked, and says so of each of `names` it was asked for. Nothing counts them as passed.
 pub fn skip_out_of_sight(names: &[&'static str]) {
-    let console = Command::new("/usr/sbin/ioreg").args(["-n", "Root", "-d1"]).output().unwrap().stdout;
-    if !String::from_utf8_lossy(&console).contains("\"IOConsoleLocked\" = Yes") {
+    if !is_locked() {
         return;
     }
     let (chosen, _) = chosen(names);
     chosen.iter().for_each(|name| println!("test {name} ... ignored, the screen is locked and shows no window"));
     println!("test result: 0 passed; {} ignored", chosen.len());
     exit(0);
+}
+
+/// Whether the case that runs has left out what only a screen shows.
+static LEFT_OUT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the case that asks has to leave out what only a window on a screen shows: that is locked. The
+/// case goes on with the rest and does not count as passed.
+pub fn is_out_of_sight() -> bool {
+    let locked = is_locked();
+    LEFT_OUT.fetch_or(locked, Ordering::Relaxed);
+    locked
 }
 
 /// The cases of `names` the words of the command line ask for, and those words.
@@ -96,7 +111,12 @@ pub fn run_beside(cases: Vec<(&'static str, Work)>) {
         for (name, case) in cases {
             let started = Instant::now();
             let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(case)).is_ok();
-            println!("test {name} ... {} ({} ms)", if passed { "ok" } else { "FAILED" }, started.elapsed().as_millis());
+            let verdict = match (passed, LEFT_OUT.swap(false, Ordering::Relaxed)) {
+                (false, _) => "FAILED",
+                (true, false) => "ok",
+                (true, true) => "ignored, without a fault but for what only a screen shows, and that is locked",
+            };
+            println!("test {name} ... {verdict} ({} ms)", started.elapsed().as_millis());
             if !passed {
                 exit(101);
             }

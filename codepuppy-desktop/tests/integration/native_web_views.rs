@@ -24,6 +24,7 @@ mod macos {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::ptr::NonNull;
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
@@ -49,8 +50,9 @@ mod macos {
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 6] = [
+    const CASES: [Case; 7] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
+        ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
         ("a_preview_is_drawn_without_script_or_network", preview),
         ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
         ("a_capture_has_the_pixels_it_was_asked_for", capture),
@@ -60,9 +62,15 @@ mod macos {
     const TICKET: &str = "ticket-nobody-may-read";
     const KEPT: &str = "kept-by-the-page";
 
+    /// Has this program wipe the partitions in the folder it names, and be no application.
+    const WIPES: &str = "CODEPUPPY_WEB_VIEW_TEST_WIPES";
+
     // ── the process ──────────────────────────────────────────────────────────────────────────
 
     pub fn main() {
+        if let Some(partitions) = std::env::var_os(WIPES) {
+            wipe_without_an_application(partitions.into());
+        }
         let (chosen, home) = supervised::begin(&CASES.map(|(name, _)| name));
         run(home, CASES.into_iter().filter(|(name, _)| chosen.contains(name)).collect());
     }
@@ -183,6 +191,9 @@ mod macos {
 
         /// Waits until the window is about `wanted`: the display has colours of its own.
         fn shows(&self, wanted: [u8; 3]) {
+            if supervised::is_out_of_sight() {
+                return;
+            }
             let mut seen = Vec::new();
             until(|| {
                 seen = self.colours(&[(WIDTH / 2, HEIGHT / 2), (WIDTH / 4, HEIGHT / 4), (WIDTH - 20, HEIGHT - 20)]);
@@ -576,6 +587,40 @@ mod macos {
         assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
     }
 
+    /// The run of a program on the data root that never becomes an application. It says what it wiped.
+    fn wipe_without_an_application(partitions: PathBuf) -> ! {
+        let backend = PlatformWebSurfaceBackend::new(partitions);
+        let wiped = ManagedWebSurfaceCarrier::new(backend, None, FIRST).wipe_ended_wallets();
+        println!("{} wiped, {:?}", wiped.wiped.len(), wiped.failures);
+        std::process::exit(0);
+    }
+
+    /// The directory of a partition is the only trace of the storage the system has for it. A program that
+    /// cannot have that removed says so and leaves the directory for the next one that can.
+    fn not_removed(desk: &Desk) {
+        let site = Site::start(|_| format!("{}<script>localStorage.setItem('kept', '{KEPT}')</script>", filled(GREEN)));
+        let host = Host::new(desk, "not-removed", Some(&site));
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        host.heard.is_loaded(wallet, 1);
+        let kept = || files_with(&desk.home.join("Library"), KEPT).len();
+        until(|| kept() > 0).expect("the page keeps what it stores");
+        host.sign_in(SECOND, "berta");
+
+        let mut other = Command::new(std::env::current_exe().unwrap());
+        let said = other.env(WIPES, &host.partitions).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&said.stdout), "0 wiped, [WipePartition]\n");
+        assert_eq!((storages(&desk.home).len(), fs::read_dir(&host.partitions).unwrap().count()), (1, 1));
+
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!((storages(&desk.home), kept()), (Vec::new(), 0));
+        assert_eq!(fs::read_dir(&host.partitions).unwrap().count(), 0);
+        // Now that nothing is left, that program finds nothing undone either.
+        fs::create_dir(host.partitions.join("wallet-epoch-9-left")).unwrap();
+        let said = other.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&said.stdout), "1 wiped, []\n");
+    }
+
     fn preview(desk: &Desk) {
         let site = Site::start(|_| String::new());
         let asked = |path: &str| site.url(path);
@@ -754,7 +799,8 @@ mod macos {
             let (_, before) = drawn();
             until(|| matches!(drawn(), (true, now) if now > before + 5)).is_some()
         };
-        assert!(is_drawing());
+        let unseen = supervised::is_out_of_sight();
+        assert!(unseen || is_drawing());
         for occlusion in [OcclusionState::Occluded, OcclusionState::Minimized, OcclusionState::Hidden] {
             host.carrier.set_occlusion(occlusion).unwrap();
             until(|| host.container.views() == 0).unwrap();
@@ -764,7 +810,7 @@ mod macos {
             assert_eq!((visible, drawn().1), (false, before), "nothing is drawn while {occlusion:?}");
             host.carrier.set_occlusion(OcclusionState::Visible).unwrap();
             until(|| host.container.process().is_some()).unwrap();
-            assert!(is_drawing(), "the same page goes on after {occlusion:?}");
+            assert!(unseen || is_drawing(), "the same page goes on after {occlusion:?}");
         }
         assert_eq!(site.requests("/wallet").len(), 1, "it was never loaded again");
 

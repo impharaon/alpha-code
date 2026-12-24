@@ -5,7 +5,7 @@
 //! Three rules hold for all of it, and each block says what else it relies on.
 //! - **Main thread.** AppKit and WebKit are used there only. Orders come through the main queue, WebKit
 //!   calls its delegates on the main thread, and [`host`] looks where it is. Only [`draws`], [`storage`],
-//!   [`application_runs`] and [`give`] run elsewhere, and they touch no view.
+//!   [`remove_store`] and [`give`] run elsewhere, and they touch no view.
 //! - **Messages.** Every message goes to an object of the class that documents it, with the argument and
 //!   result types of the macOS 13.3 SDK or newer. What needs a newer system is asked for in [`draws`]
 //!   first, and a missing object ends the function that needs it.
@@ -20,9 +20,11 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, OnceLock, mpsc};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, io, thread};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -42,6 +44,7 @@ use super::{
     CaptureFrame, HTML_PREVIEW_SCHEME, MCP_APP_SCHEME, NetworkAccess, SessionCookie, SurfacePlacement, SurfacePolicy,
     WebSurfaceHandle,
 };
+use crate::crypto::encode_hex;
 use crate::proxy::PROXY_USER;
 
 type Object = Retained<AnyObject>;
@@ -89,6 +92,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     static _dispatch_main_q: c_void;
     fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn dispatch_after_f(when: u64, queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn dispatch_time(from: u64, nanoseconds: i64) -> u64;
     fn pthread_main_np() -> c_int;
 }
 
@@ -194,11 +199,47 @@ pub(super) fn draws(profile: WebSurfaceProfile) -> bool {
     own && class_has(c"WKPreferences", sel!(_features)) && has(c"WKPreferences", sel!(_setEnabled:forFeature:))
 }
 
-/// Whether this process is an application that runs its events. In any other nothing carries out an
-/// order, and nothing was ever drawn.
-fn application_runs() -> bool {
+/// Whether this process is an application that runs its events: in any other nothing carries out an order,
+/// and nothing was ever drawn. The main thread says so; no other one asks the application.
+static APPLICATION: AtomicU8 = AtomicU8::new(NONE);
+const NONE: u8 = 0;
+const RUNS: u8 = 1;
+const ENDED: u8 = 2;
+
+fn is_main_thread() -> bool {
+    // SAFETY: only asks which thread this is.
+    unsafe { pthread_main_np() != 0 }
+}
+
+pub(super) fn application_draws() -> bool {
     // SAFETY: AppKit sets the pointer once and keeps the object; `isRunning` only reads a flag.
-    unsafe { !NSApp.is_null() && msg_send![NSApp, isRunning] }
+    let runs = is_main_thread() && unsafe { !NSApp.is_null() && msg_send![NSApp, isRunning] };
+    if runs {
+        APPLICATION.store(RUNS, Ordering::Release);
+    }
+    runs
+}
+
+pub(super) fn application_ends() {
+    APPLICATION.compare_exchange(RUNS, ENDED, Ordering::AcqRel, Ordering::Acquire).ok();
+}
+
+pub(super) fn between_events<W: FnOnce() + 'static>(delay: Duration, work: W) {
+    extern "C" fn carry_out<W: FnOnce()>(work: *mut c_void) {
+        // SAFETY: the pointer is the box made below, and the queue calls this once for it.
+        let work = unsafe { Box::from_raw(work.cast::<W>()) };
+        autoreleasepool(work);
+    }
+    const NOW: u64 = 0;
+    // Another thread may not hand its work over.
+    if !is_main_thread() {
+        return;
+    }
+    let work = Box::into_raw(Box::new(work)).cast();
+    let delay = i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX);
+    // SAFETY: the main queue lasts as long as the process, and `carry_out` takes the box over. The work was
+    // made on the thread that carries it out.
+    unsafe { dispatch_after_f(dispatch_time(NOW, delay), &raw const _dispatch_main_q, work, carry_out::<W>) }
 }
 
 // ── the orders ───────────────────────────────────────────────────────────────────────────────
@@ -208,6 +249,7 @@ pub(super) fn give(order: Order) {
     extern "C" fn carry_out(order: *mut c_void) {
         // SAFETY: the pointer is the box made below, and the queue calls this once for it.
         let order = unsafe { Box::from_raw(order.cast::<Order>()) };
+        application_draws();
         autoreleasepool(|| execute(*order));
     }
     let order = Box::into_raw(Box::new(order)).cast();
@@ -238,14 +280,15 @@ fn execute(order: Order) {
 }
 
 /// Removes the storage `store`, whose last view closed at `closed` if this run had one, and waits until it
-/// is gone for good. Never from the main thread, which does it.
+/// is gone for good. Never from the main thread, which does it. Returns whether nothing is left: without an
+/// application nobody removes what another run left there.
 pub(super) fn remove_store(store: StoreId, closed: Option<Instant>) -> bool {
-    if !application_runs() {
-        return true;
-    }
-    // SAFETY: only asks which thread this is.
-    if unsafe { pthread_main_np() } != 0 {
-        return false;
+    match APPLICATION.load(Ordering::Acquire) {
+        RUNS if is_main_thread() => return false,
+        RUNS => {}
+        // Nothing this run asked for was ever drawn.
+        NONE => return !is_stored(store),
+        _ => return closed.is_none() && !is_stored(store),
     }
     let late = closed.map(|closed| (closed + WRITTEN_WITHIN).saturating_duration_since(Instant::now()));
     is_removed(store)
@@ -262,11 +305,35 @@ fn is_removed(store: StoreId) -> bool {
     loop {
         let (done, said) = mpsc::channel();
         give(Order::Remove { store, done });
-        match said.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let answer = loop {
+            match said.recv_timeout(RETRY_REMOVAL) {
+                // The main thread may be waiting for this one by now: it is asked no more once it ends.
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline && !has_ended() => {}
+                answer => break answer,
+            }
+        };
+        match answer {
             Ok(true) => return true,
-            Ok(false) if Instant::now() + RETRY_REMOVAL < deadline => thread::sleep(RETRY_REMOVAL),
+            Ok(false) if Instant::now() + RETRY_REMOVAL < deadline && !has_ended() => thread::sleep(RETRY_REMOVAL),
             _ => return false,
         }
+    }
+}
+
+fn has_ended() -> bool {
+    APPLICATION.load(Ordering::Acquire) == ENDED
+}
+
+/// Whether the system has something on the disk under `store`. What cannot be looked at may be there.
+fn is_stored(store: StoreId) -> bool {
+    let Some(storage) = storage() else { return true };
+    let id = encode_hex(&store);
+    match fs::read_dir(storage.join("WebsiteDataStore")) {
+        Ok(mut stores) => stores.any(|found| match found {
+            Ok(found) => found.file_name().to_string_lossy().replace('-', "").eq_ignore_ascii_case(&id),
+            Err(_) => true,
+        }),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
     }
 }
 
@@ -553,8 +620,7 @@ fn settle(handle: WebSurfaceHandle, focus: bool) {
 
 /// Has the view `handle` drawn in `container`, whenever it is placed. Only the thread that draws has one.
 pub(super) fn host(handle: WebSurfaceHandle, container: &dyn HasWindowHandle) {
-    // SAFETY: only asks which thread this is.
-    if unsafe { pthread_main_np() } == 0 {
+    if !is_main_thread() {
         return;
     }
     let Ok(RawWindowHandle::AppKit(container)) = container.window_handle().map(|handle| handle.as_raw()) else {

@@ -39,13 +39,16 @@ use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::{HostTarget, RootOwnership, host_target};
 use codepuppy_preview::Command as PreviewCommand;
 use codepuppy_ui::UiIntent;
-use codepuppy_ui::host::{AppHandle, Env};
+use codepuppy_ui::host::{App, AppHandle, Env};
 use entrypoints::{PATIENCE, World, opened, sign_in};
 use feature_account::{CLOSE_WALLET_COMMAND, FeatureAction, OPEN_WALLET_COMMAND};
 use support::VIEWPORT;
 
 const PREVIEW: &str = "a_preview_is_drawn_in_its_place_while_its_page_is_shown";
 const WALLET: &str = "the_wallet_is_drawn_in_its_place_and_goes_with_its_window_and_its_account";
+const QUITS: &str = "quitting_right_after_the_sign_out_leaves_nothing_of_the_wallet";
+/// Set for the application of [`QUITS`], which ends itself.
+const ENDS_ITSELF: &str = "CODEPUPPY_WEB_VIEW_TEST_ENDS_ITSELF";
 
 /// What the page keeps. Its text does not have it in one piece, so that no copy of the page is taken for it.
 const KEPT: &str = "kept-by-the-wallet";
@@ -66,26 +69,25 @@ fn main() {
     if host_target() != HostTarget::MacOs {
         return;
     }
+    let (mut chosen, home) = supervised::begin(&[QUITS, PREVIEW, WALLET]);
+    if std::env::var_os(ENDS_ITSELF).is_some() {
+        return signs_out_and_quits(&home);
+    }
+    if chosen.contains(&QUITS) {
+        // An application that ended says nothing any more: this run looks at what it left.
+        let program = std::env::current_exe().unwrap();
+        let ended = Command::new(program).env(ENDS_ITSELF, "1").args([QUITS]).status().unwrap();
+        assert!(ended.success(), "{ended}");
+        assert_eq!(storages(&home), Vec::<PathBuf>::new(), "the wallet of an account that is gone");
+        println!("test {QUITS} ... ok");
+        chosen.retain(|case| *case != QUITS);
+    }
+    if chosen.is_empty() {
+        return;
+    }
     // The system draws a page only while its window can be seen.
     supervised::skip_out_of_sight(&[PREVIEW, WALLET]);
-    let (chosen, home) = supervised::begin(&[PREVIEW, WALLET]);
-    let world = World::new("web-view-shell");
-    world.platform.state().wallet_page = PAGE.to_owned();
-    std::fs::write(world.folder.path.join("report.html"), "<!doctype html><h1>Report</h1>").unwrap();
-    let instance = world.root.claim();
-    let ownership = instance.ownership().clone();
-    let composed = world.compose_on(world.engine.clone(), instance);
-    let partitions = composed.composition.layout.path(LayoutKey::Partitions).to_path_buf();
-    let host = composed.desktop_host(world.config(Some(world.directory())));
-    // The first window has the folder of the user.
-    let shell = host.open_window(Surface::Account);
-    let mut headless = opened(host.open_window(Surface::Account).headless(VIEWPORT, Env::new(false, 2.0)));
-    sign_in(&world, &mut headless, "account/sign-in", "acct_a");
-    let other = entrypoints::id_of(&headless);
-    let mut app = shell.app("Code Puppy (test)");
-    // Behind the keyboard: whoever works on this computer goes on typing where they are.
-    (app.accessory, app.open_inactive) = (true, true);
-    let window = Window(app.handle());
+    let Started { world, app, window, other, partitions, ownership } = Started::now();
     supervised::run_beside(vec![(
         if chosen.len() == 1 { chosen[0] } else { "a_preview_and_the_wallet" },
         Box::new(move || {
@@ -98,6 +100,72 @@ fn main() {
         }),
     )]);
     app.run();
+}
+
+/// The application with an account that is signed in, before its window is there.
+struct Started {
+    world: World,
+    app: App<WindowShell>,
+    window: Window,
+    /// A window without a place on the screen.
+    other: WindowId,
+    partitions: PathBuf,
+    ownership: RootOwnership,
+}
+
+impl Started {
+    fn now() -> Self {
+        let world = World::new("web-view-shell");
+        world.platform.state().wallet_page = PAGE.to_owned();
+        std::fs::write(world.folder.path.join("report.html"), "<!doctype html><h1>Report</h1>").unwrap();
+        let instance = world.root.claim();
+        let ownership = instance.ownership().clone();
+        let composed = world.compose_on(world.engine.clone(), instance);
+        let partitions = composed.composition.layout.path(LayoutKey::Partitions).to_path_buf();
+        let host = composed.desktop_host(world.config(Some(world.directory())));
+        // The first window has the folder of the user.
+        let shell = host.open_window(Surface::Account);
+        let mut headless = opened(host.open_window(Surface::Account).headless(VIEWPORT, Env::new(false, 2.0)));
+        sign_in(&world, &mut headless, "account/sign-in", "acct_a");
+        let other = entrypoints::id_of(&headless);
+        let mut app = shell.app("Code Puppy (test)");
+        // Behind the keyboard: whoever works on this computer goes on typing where they are.
+        (app.accessory, app.open_inactive) = (true, true);
+        let window = Window(app.handle());
+        Self { world, app, window, other, partitions, ownership }
+    }
+}
+
+/// The user signs out and quits at once: the last thing this process does.
+fn signs_out_and_quits(home: &Path) {
+    let Started { world, app, window, .. } = Started::now();
+    let home = home.to_path_buf();
+    let watch = move || {
+        window.press(OPEN_WALLET_COMMAND);
+        until("the page was loaded", || !beats(&world).is_empty());
+        until("and keeps something on the disk", || files_with(&home.join("Library"), KEPT) > 0);
+        window.0.update(|shell, tx| {
+            let epoch = shell.host().account_snapshot().unwrap().epoch;
+            shell.host().account_action(shell.window(), FeatureAction::SignOut { epoch }).unwrap();
+            tx.quit();
+        });
+        // The platform of the test answers to the end.
+        thread::sleep(PATIENCE);
+        eprintln!("the application did not end");
+        std::process::exit(101);
+    };
+    thread::spawn(move || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(watch)).is_err() {
+            std::process::exit(101);
+        }
+    });
+    app.run();
+}
+
+/// How many files below `folder` hold `text`.
+fn files_with(folder: &Path, text: &str) -> usize {
+    let found = Command::new("/usr/bin/grep").args(["-rl", text]).arg(folder).output().unwrap().stdout;
+    String::from_utf8_lossy(&found).lines().count()
 }
 
 /// The window, for the thread that watches it.

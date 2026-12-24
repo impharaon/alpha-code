@@ -13,7 +13,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,13 +23,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codepuppy_account::AuthState;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, SessionId, WindowId};
+use codepuppy_contracts::entities::{AccountEpoch, AutomationId, CanonicalDirectory, SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
-use codepuppy_desktop::{CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
+use codepuppy_desktop::{AccountEpochSink, CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
+use codepuppy_platform::web_surface::{BackendOperation, EpochWipeReport, WalletOwner};
 use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 use codepuppy_session::AttachmentRef;
 use codepuppy_ui::Message;
@@ -108,6 +109,39 @@ impl PtySupervisor for Terminals {
             self.left.store(1, Ordering::SeqCst);
         }
         left
+    }
+}
+
+/// What the pages of the wallet store with the system, outside the data root. As in Production those of whoever
+/// is signed in stay.
+struct WalletPages {
+    /// The folder in the data root that is theirs, and whether it was there as they were to be removed.
+    partitions: PathBuf,
+    is_before: AtomicBool,
+    stored: Mutex<BTreeSet<&'static str>>,
+    /// Somebody the pages belong to is signed in.
+    is_owned: AtomicBool,
+    /// The system does not remove them now.
+    refuses: AtomicBool,
+}
+
+impl AccountEpochSink for WalletPages {
+    fn account_epoch_changed(&self, _: AccountEpoch, owner: WalletOwner) -> EpochWipeReport {
+        self.is_owned.store(owner.account().is_some(), Ordering::SeqCst);
+        EpochWipeReport::default()
+    }
+
+    fn wipe_ended_epochs(&self) -> EpochWipeReport {
+        let mut stored = self.stored.lock().unwrap();
+        if stored.is_empty() || self.is_owned.load(Ordering::SeqCst) {
+            return EpochWipeReport::default();
+        }
+        if self.refuses.load(Ordering::SeqCst) {
+            self.is_before.fetch_or(self.partitions.exists(), Ordering::SeqCst);
+            return EpochWipeReport { failures: vec![BackendOperation::WipePartition], ..EpochWipeReport::default() };
+        }
+        stored.clear();
+        EpochWipeReport::default()
     }
 }
 
@@ -813,4 +847,41 @@ fn an_endpoint_saved_while_a_clear_removes_goes_with_it() {
         },
         |host| host.models_snapshot().custom_providers.is_some_and(|list| !list.entries().is_empty()),
     );
+}
+
+/// The sign-in pages of the wallet are not in the data root. They go before it does; when the system keeps one,
+/// the window hears that something is left, and the next clear removes it.
+#[test]
+fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could_not() {
+    let root = TempRoot::new("clear-wallet", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let partitions = root.path.join("Partitions");
+    fs::create_dir_all(partitions.join("wallet-epoch-1-a")).unwrap();
+    let pages = Arc::new(WalletPages {
+        partitions,
+        is_before: false.into(),
+        stored: Mutex::new(BTreeSet::from(["wallet-epoch-1-a"])),
+        is_owned: true.into(),
+        refuses: true.into(),
+    });
+    let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+    composed.environment.pty = Some(Arc::<Terminals>::default());
+    composed.environment.web_surfaces = Some(pages.clone());
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+
+    let kept = clear(&host, window);
+    host.flush_background();
+    assert!(matches!(kept, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{kept:?}");
+    assert_eq!(host.job_error(window), Some(INCOMPLETE));
+    assert!(pages.is_before.load(Ordering::SeqCst), "the data root was emptied first");
+    assert_eq!((pages.stored.lock().unwrap().len(), is_empty(&root)), (1, true), "all that can go is gone");
+
+    pages.refuses.store(false, Ordering::SeqCst);
+    let cleared = clear(&host, window);
+    assert!(matches!(cleared, ClearPhase::Completed { .. }), "{cleared:?}");
+    assert!(pages.stored.lock().unwrap().is_empty(), "nothing is left as it says so");
+    host.flush_background();
+    assert_eq!(host.job_error(window), None);
 }

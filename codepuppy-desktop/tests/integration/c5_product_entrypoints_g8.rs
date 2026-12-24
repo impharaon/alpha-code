@@ -475,6 +475,8 @@ fn told(rt: &mut Runtime<WindowShell>, line: &str, answers: impl Fn(&str) -> boo
     fill(rt, "workspace/folder-input", line);
     press(rt, "workspace/terminal-send");
     let answer = |rt: &Runtime<WindowShell>| {
+        // The page draws the output from the first thing the shell wrote on.
+        node(rt, "workspace/terminal-output")?;
         let output = value(rt, "workspace/terminal-output");
         output.lines().map(str::trim).find(|line| answers(line)).map(str::to_owned)
     };

@@ -104,7 +104,7 @@ fn a_directory_has_one_process_however_it_is_spelled() {
 fn through<D: Door>(door: D, launch: &HandedLaunch, within: Duration) -> InstanceClaim {
     let brought = serde_json::to_vec(&Brought { id: launch_id(), launch: launch.clone() }).unwrap();
     let root = directory_identity(&std::env::temp_dir()).unwrap();
-    Bringing { door, root, brought, stream: None, pause: LOOK_AGAIN }.go_on(within).unwrap()
+    Bringing { door: Arc::new(door), root, brought, stream: None, pause: LOOK_AGAIN }.go_on(within).unwrap()
 }
 
 /// What a process answers on `stream`; an error when it hangs up.
@@ -115,7 +115,7 @@ fn answer(stream: &mut impl Read) -> io::Result<u8> {
 }
 
 /// What holds for a door of either kind. `door` opens the same one each time.
-fn holds_for<D: Door + Sync>(door: impl Fn() -> D + Sync, left_behind: impl Fn(&D)) {
+fn holds_for<D: Door>(door: impl Fn() -> D + Sync, left_behind: impl Fn(&D)) {
     let claim = |launch: &HandedLaunch, within| through(door(), launch, within);
 
     // A process that died took its lock with it and left its door.
@@ -279,8 +279,8 @@ impl<D: Door> Door for Lockless<D> {
     fn lock_target(&self) -> io::Result<Option<File>> {
         Ok(None)
     }
-    fn lock_beside(&self) -> io::Result<File> {
-        self.0.lock_beside()
+    fn alone(&self) -> Option<File> {
+        self.0.alone()
     }
     fn open(&self) -> io::Result<(Self::Listener, Vec<u8>)> {
         self.0.open()
@@ -408,15 +408,17 @@ impl Drop for Owner {
     }
 }
 
-/// Where the file system of the root knows no locks it still has one process, with a window or without one.
+/// Where the file system of the root knows no locks it still has one process, with a window or without one,
+/// until that has given it up.
 #[cfg(unix)]
 #[test]
-fn a_root_without_locks_has_one_process_with_a_window_or_without() {
+fn a_root_without_locks_has_one_process_until_that_gives_it_up() {
     let door = |root: &Path| Lockless(door_of(root).unwrap().1);
-    let held = |root: &Path| matches!(place(&door(root)).unwrap(), Place::Held);
+    let held = |root: &Path| matches!(place(&Arc::new(door(root))).unwrap(), Place::Held);
     if let Ok(root) = std::env::var(PLAYS_OWNER) {
-        // As a run without a window does: it listens to nobody.
-        let Place::Free(_lock) = place(&door(Path::new(&root))).unwrap() else { panic!("another one has it") };
+        // As a run without a window does: it takes no launch.
+        let root = directory_identity(Path::new(&root)).unwrap();
+        let _owned = own(&Arc::new(door(&root.canonical)), &root).unwrap().expect("another one has it");
         println!("{}", Owner::RUNS);
         loop {
             std::thread::park();
@@ -424,19 +426,49 @@ fn a_root_without_locks_has_one_process_with_a_window_or_without() {
     }
     let (scratch, other) = (Scratch::new("no-locks"), Scratch::new("no-locks-other"));
     let root = scratch.root();
-    let owner = Owner::start("a_root_without_locks_has_one_process_with_a_window_or_without", &root);
+    let owner = Owner::start("a_root_without_locks_has_one_process_until_that_gives_it_up", &root);
     assert!(held(&root), "two processes without a window have one data root");
     assert!(!held(&other.root()), "another root is another process's");
-    let pending = unanswered(through(door(&root), &link("codepuppy://window"), SHORT));
+    let window = unanswered(through(door(&root), &link("codepuppy://window"), SHORT));
     drop(owner);
-    let instance = first(pending.go_on(LONG).unwrap());
+    let instance = first(window.go_on(LONG).unwrap());
     assert!(held(&root), "a window has the root as well");
-    // As the system does with a file nobody touched for days.
-    let door = door(&root).0;
-    std::fs::remove_file(door.socket().with_extension("lock")).unwrap();
-    assert!(held(&root), "a window that runs for long loses its root");
+
+    // While it quits it takes no launch, and what it still runs writes there.
+    instance.close();
+    let next = unanswered(through(door(&root), &link("codepuppy://next"), SHORT));
+    let still_runs = instance.ownership().clone();
     drop(instance);
+    assert!(held(&root), "a process that quits loses its root before it has gone");
+    let next = unanswered(next.go_on(SHORT).unwrap());
+    drop(still_runs);
+    drop(first(next.go_on(LONG).unwrap()));
     assert!(!held(&root), "it lets go of it with its end");
+}
+
+/// Of those that start at the same moment, beside the door of one that died, one has the root.
+#[cfg(unix)]
+#[test]
+fn one_of_many_that_start_at_once_has_a_root_without_locks() {
+    let scratch = Scratch::new("at-once");
+    let root = scratch.root();
+    for round in 0..40 {
+        let door = door_of(&root).unwrap().1;
+        door.ready().unwrap();
+        drop(std::os::unix::net::UnixListener::bind(door.socket()).unwrap());
+        let at_once = std::sync::Barrier::new(8);
+        let places: Vec<_> = std::thread::scope(|scope| {
+            let start = || {
+                let door = Arc::new(Lockless(door_of(&root).unwrap().1));
+                at_once.wait();
+                place(&door).unwrap()
+            };
+            let starts: Vec<_> = (0..8).map(|_| scope.spawn(start)).collect();
+            starts.into_iter().map(|start| start.join().unwrap()).collect()
+        });
+        let free = places.iter().filter(|place| matches!(place, Place::Free(_))).count();
+        assert_eq!(free, 1, "in round {round}");
+    }
 }
 
 /// Two shells of one user may name a temporary directory each. The processes started in them find each other,
@@ -446,7 +478,7 @@ fn a_root_without_locks_has_one_process_with_a_window_or_without() {
 fn a_port_is_found_from_every_shell_of_its_user() {
     let door = |root: &str| LoopbackDoor::of(Path::new(root), "test").unwrap();
     if let Ok(root) = std::env::var(PLAYS_OWNER) {
-        let place = place(&door(&root)).unwrap();
+        let place = place(&Arc::new(door(&root))).unwrap();
         println!("{}", Owner::RUNS);
         println!("has it: {}, notes {}", matches!(place, Place::Free(_)), door(&root).notes().unwrap().display());
         loop {

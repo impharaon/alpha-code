@@ -1183,7 +1183,7 @@ mod tests {
 
     fn loses_its_worker_beside(lane: LaneName, stays: bool) {
         let root = Root::new("clear-late");
-        let ((mut tell, told), (hear, heard)) = (channel(), channel::<()>());
+        let ((mut tell, told), (hear, heard), (begin, begun)) = (channel(), channel::<()>(), channel());
         let terminals = Arc::new(Terminals { until_told: Mutex::new([told].into()), ..Terminals::default() });
         let (host, _) = clearing_host(&root, &terminals, &Idle::default());
         let window = host.open_window(Surface::Settings).window();
@@ -1211,11 +1211,14 @@ mod tests {
             tell = next;
         }
         let late = Job::<SettingsScope>::on(lane, move || {
+            begin.send(()).ok();
             heard.recv().ok();
             super::super::receipts::nothing()
         });
         host.core.borrow_mut().submit(late.asked_in(window)).unwrap();
         drop(tell);
+        // The gate opens as the worker goes, and nobody has heard of that yet: what begins now can still write.
+        begun.recv_timeout(Duration::from_secs(10)).unwrap();
         until(&|| matches!(host.clear_phase(), ClearPhase::Aborted { .. }));
         assert_eq!((host.job_error(window), root.is_filled()), (Some(HostError::Interrupted), Some(stays)));
         let left = Some(usize::from(stays));

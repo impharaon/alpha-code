@@ -735,8 +735,9 @@ impl WindowShell {
                     self.host.picture_not_copied(self.window, failure);
                 }
             }
-            // An address the system may not be given is none.
-            SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
+            SystemAsk::OpenLink(link) => {
+                open_page(tx, &link);
+            }
             SystemAsk::Focus(key) => tx.focus_when_shown(key, false),
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } if self.has_dialog => {}

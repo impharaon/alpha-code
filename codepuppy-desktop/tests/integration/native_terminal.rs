@@ -145,9 +145,11 @@ fn long_output_is_kept_up_with_scrolled_copied_and_followed() {
     let (host, mut rt) = page(&world);
     terminal(&mut rt);
     let started = Instant::now();
-    run(&mut rt, "seq 1 300000; echo see https://example.com/a_b?c=1 done=$((40+2)).", |text| {
-        text.lines().any(|line| line.ends_with("done=42."))
-    });
+    run(
+        &mut rt,
+        "seq 1 300000; echo see ssh://example.com/a_b; echo see https://example.com/a_b?c=1 done=$((40+2)).",
+        |text| text.lines().any(|line| line.ends_with("done=42.")),
+    );
     let taken = started.elapsed();
     assert!(taken < Duration::from_secs(8), "300000 lines took {taken:?}");
     assert!(screen(&rt).contains("300000\n"));
@@ -180,11 +182,12 @@ fn long_output_is_kept_up_with_scrolled_copied_and_followed() {
     type_text(&mut rt, "#");
     until(&mut rt, "the end", |rt| screen(rt).ends_with("$ #") && selection(rt).is_empty());
 
-    // An address opens with a key held, and not without.
+    // An address opens with a key held, and not without. One that is no page and no letter never does: the system
+    // would start whatever program is there for it.
     let shown = screen(&rt);
-    let row = shown.lines().position(|line| line.starts_with("see https")).unwrap();
-    let at = (left + cell * 10.5, top + line * (row as f32 + 0.5));
-    let click = |rt: &mut Runtime<WindowShell>, mods: Mods| {
+    let click = |rt: &mut Runtime<WindowShell>, begins: &str, mods: Mods| {
+        let row = shown.lines().position(|line| line.starts_with(begins)).unwrap();
+        let at = (left + cell * 10.5, top + line * (row as f32 + 0.5));
         rt.physical_input(PhysicalInput::Modifiers(mods));
         rt.pointer_down(at.0, at.1);
         rt.pointer_up(at.0, at.1);
@@ -192,9 +195,13 @@ fn long_output_is_kept_up_with_scrolled_copied_and_followed() {
         refresh(rt);
         refresh(rt);
     };
-    click(&mut rt, Mods::NONE);
-    assert_eq!(rt.take_url_requests(), Vec::<String>::new());
-    click(&mut rt, Mods { cmd: true, ..Mods::NONE });
+    let held = Mods { cmd: true, ..Mods::NONE };
+    for (begins, mods) in [("see https", Mods::NONE), ("see ssh", held)] {
+        click(&mut rt, begins, mods);
+        until(&mut rt, "the click", |rt| host_of(rt).pending_background_jobs() == 0);
+        assert_eq!(rt.take_url_requests(), Vec::<String>::new(), "{begins}");
+    }
+    click(&mut rt, "see https", held);
     until(&mut rt, "the link", |rt| host_of(rt).pending_background_jobs() == 0);
     assert_eq!(rt.take_url_requests(), ["https://example.com/a_b?c=1"]);
     assert_eq!(host.shutdown(PATIENCE).owned_children_remaining, 0);

@@ -1732,10 +1732,8 @@ fn attach_path(
     window: WindowId,
 ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
     let command = WorkspaceCommand::Attach { owner: ServerOwner::Managed, endpoint: None, directory, window };
-    let outcome = service.handle(command)?;
-    let attached = outcome.attached.ok_or(HostError::NoWorkspace)?;
-    let open = outcome.snapshot.open.into_iter().find(|open| open.id == attached.workspace);
-    open.map(|open| (open.id, open.directory)).ok_or(HostError::NoWorkspace)
+    let attached = service.handle(command)?.attached.ok_or(HostError::NoWorkspace)?;
+    Ok((attached.workspace, attached.directory))
 }
 
 impl Opening {

@@ -5,6 +5,7 @@
 import catalogJson from "../../../ext/host/main/codepuppy-models.json"
 import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../src/shared/settings-adapters"
+import * as rail from "./rail"
 
 export type Released = { page: string; look: "light" | "dark" }
 declare const window: Window & { __released: Released; __missing: string[]; __unrouted: string[]; api: unknown }
@@ -16,6 +17,7 @@ const unrouted: string[] = (window.__unrouted = [])
 localStorage.setItem("codepuppy.theme.color-scheme", look)
 // CodePuppyOnboarding.tsx 的 DONE_KEY:这个用户已经用过了,首次引导不再出现。
 localStorage.setItem("codepuppy.onboarding.done", "1")
+const isRail = rail.RAIL_PAGES.includes(page)
 
 const HOME = "/Users/me"
 const FOLDER = `${HOME}/weekly-report`
@@ -142,6 +144,7 @@ const api = {
     write: async (input: { value: typeof settings }) => ((settings = input.value), { ok: true, value: settings, revision: `s${++revision}` }),
   },
   installedEditors: async () => [],
+  ...(isRail ? { workspaceFile: rail.workspaceFile } : {}),
   extensionStorage: { snapshot: async () => ({ ok: true }), inspect: async () => ({ ok: true }) },
   // 工作区
   workspaceDefaultDir: async () => DEFAULT_FOLDER,
@@ -249,7 +252,9 @@ const messages = {
 const sessions = [session(CHAT, "看看周报文件夹", 1), session("ses_2", "把周报改成三段", 60 * 5), session("ses_3", "整理上周的会议记录", 60 * 26, DEFAULT_FOLDER)]
 const permissions = waits ? [{ id: "per_1", sessionID: CHAT, action: "shell", resources: [COMMAND], save: ["ls *"], source: { type: "tool", messageID: "msg_02", id: "call_1" }, metadata: { command: COMMAND } }] : []
 const directoryOf = (url: URL) => url.searchParams.get("location[directory]") ?? DEFAULT_FOLDER
-const project = (directory: string) => ({ id: directory === FOLDER ? "prj_1" : "prj_0", canonical: directory, time: { created: NOW, updated: NOW } })
+const project = (directory: string) => ({ id: directory === FOLDER ? "prj_1" : "prj_0", canonical: directory, time: { created: NOW, updated: NOW }, ...(isRail ? { vcs: "git" } : {}) })
+const shells: object[] = []
+if (isRail) rail.serveTerminal(ENGINE)
 const listed = catalog.platformModels.map((item) => ({
   id: item.id,
   modelID: item.id,
@@ -277,7 +282,7 @@ const routes: Array<[string, RegExp, (url: URL, match: RegExpMatchArray) => unkn
   ["GET", /^\/api\/session\/([^/]+)$/, (_, m) => ({ data: sessions.find((item) => item.id === m[1]) })],
   ["GET", /^\/api\/session\/([^/]+)\/message$/, (url, m) => ({ data: url.searchParams.get("order") === "asc" ? (messages[m[1]!] ?? []) : [...(messages[m[1]!] ?? [])].reverse(), cursor: {} })],
   ["GET", /^\/api\/session\/([^/]+)\/inbox$/, () => ({ data: [] })],
-  ["GET", /^\/api\/session\/([^/]+)\/diff$/, () => ({ data: [] })],
+  ["GET", /^\/api\/session\/([^/]+)\/diff$/, () => ({ data: isRail ? rail.CHANGES : [] })],
   ["GET", /^\/api\/session\/([^/]+)\/permission$/, () => ({ data: permissions })],
   ["GET", /^\/api\/permission\/request$/, () => ({ data: permissions })],
   ["GET", /^\/api\/form$/, () => ({ data: [] })],
@@ -291,8 +296,16 @@ const routes: Array<[string, RegExp, (url: URL, match: RegExpMatchArray) => unkn
   ["GET", /^\/api\/model\/default$/, () => ({ data: listed[0] })],
   ["GET", /^\/api\/vcs$/, () => ({ data: { branch: {} } })],
   ["GET", /^\/api\/vcs\/(status|diff)$/, () => ({ data: [] })],
-  ["GET", /^\/api\/fs\/(list|find)$/, () => ({ data: [{ path: "notes.txt", type: "file" }] })],
-  ["GET", /^\/api\/pty$/, () => ({ data: [] })],
+  ["GET", /^\/api\/fs\/(list|find)$/, (url) => ({ data: isRail ? rail.listed(url.searchParams.get("path") ?? "") : [{ path: "notes.txt", type: "file" }] })],
+  ["GET", /^\/api\/pty$/, () => ({ data: shells })],
+  ["POST", /^\/api\/pty$/, (url) => {
+    const shell = { id: `pty_${shells.length + 1}`, title: `Terminal ${shells.length + 1}`, command: "/bin/zsh", args: [], cwd: directoryOf(url), status: "running", pid: 1 }
+    shells.push(shell)
+    return { data: shell }
+  }],
+  ["GET", /^\/api\/pty\/([^/]+)$/, () => ({ data: shells[0] })],
+  ["PUT", /^\/api\/pty\/([^/]+)$/, () => ({ data: shells[0] })],
+  ["POST", /^\/api\/pty\/([^/]+)\/connect-token$/, () => ({ data: { ticket: "t" } })],
 ]
 const real = window.fetch.bind(window)
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

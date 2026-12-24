@@ -19,7 +19,7 @@ import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { deflateSync, inflateSync } from "node:zlib"
 
-const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", "account", "extensions", "automations"]
+const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", "account", "extensions", "automations", "files", "changes", "terminal", "preview", "code"]
 const LOOKS = ["light", "dark"]
 const root = resolve(import.meta.dir, "../..")
 const shots = resolve(process.env.CODEPUPPY_SHOTS ?? join(homedir(), ".cache/cp-native-u30/shots/pages"))

@@ -25,6 +25,16 @@ const write = async (view: Page) => {
   await openChat(view)
   await view.locator("textarea").first().fill("把三件事改成一段话，语气平实一点，\n最后补一句下周要做什么。")
 }
+/** 对话开着,右栏停在 `tab` 上。 */
+const rail = (tab: string, then?: (view: Page) => Promise<unknown>) => async (view: Page) => {
+  await openChat(view)
+  await view.getByRole("button", { name: "展开右栏", exact: true }).click()
+  await view.getByRole("tab", { name: tab }).first().click()
+  await then?.(view)
+  await view.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+}
+/** 工作区文件列表里的一行。 */
+const row = (name: string) => (view: Page) => view.getByRole("treeitem", { name }).first().click()
 /** 设置里的一节。 */
 const section = (name: string) => async (view: Page) => {
   await button("设置")(view)
@@ -42,6 +52,11 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   account: { go: section("账户与用量"), sees: ["账单", "¥1,000.00"] },
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
+  files: { go: rail("文件"), sees: ["notes.txt", "本次产出"] },
+  changes: { go: rail("审查", (view) => view.getByRole("tabpanel").getByRole("button", { name: "summary.ts" }).first().click()), sees: ["linesOf"] },
+  terminal: { go: rail("终端", (view) => view.getByRole("button", { name: "新建终端" }).first().click()), sees: ["运行中"] },
+  preview: { go: rail("文件", row("周报.md")), sees: ["写验收记录"] },
+  code: { go: rail("文件", async (view) => (await row("src")(view), await row("summary.ts")(view))), sees: ["readFileSync"] },
 }
 
 const wanted = PAGES[page ?? ""]

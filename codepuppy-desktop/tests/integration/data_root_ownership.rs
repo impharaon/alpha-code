@@ -134,10 +134,12 @@ impl Played {
         }
     }
 
-    /// The hours the test let pass. `false` once it asked this process to quit.
-    fn obeys(&self) -> bool {
+    /// The hours the test let pass and the links it had the system open. `false` once it asked this process
+    /// to quit.
+    fn obeys(&self, mut opened: impl FnMut(&str)) -> bool {
         loop {
             match self.asked.try_recv() {
+                Ok(link) if link.starts_with("codepuppy:") => opened(&link),
                 Ok(_) => self.outside.clock.advance_millis(3_600_000),
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => return false,
@@ -145,19 +147,25 @@ impl Played {
         }
     }
 
+    /// What the options ask for.
+    fn launch(&self) -> HandedLaunch {
+        let workspace = self.options.workspace.as_deref().map(|folder| folder.to_str().unwrap().to_owned());
+        HandedLaunch { workspace, deep_links: self.options.deep_links.clone() }
+    }
+
     /// Makes the application out of `instance`, as `launch` does.
-    fn opens(&self) -> impl FnOnce(RunningInstance, Vec<String>) -> App<WindowShell> + 'static {
-        let (layout, options) = (self.root.layout(), self.options.clone());
+    fn opens(&self) -> impl FnOnce(RunningInstance, HandedLaunch, Vec<String>) -> App<WindowShell> + 'static {
+        let layout = self.root.layout();
         let seams = HostSeams { ids: HostEnvironment::system(|_| None).ids, ..self.outside.seams() };
         let (hosts, host) = (Rc::clone(&self.hosts), Rc::clone(&self.host));
         let signed_out = self.outside.config();
-        move |instance, later| {
+        move |instance, launch, later| {
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
             let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance);
-            let workspace = launch_config(options.workspace.as_deref()).unwrap().workspace;
+            let workspace = launch_config(launch.workspace.as_deref().map(Path::new)).unwrap().workspace;
             let opened = composed.unwrap().desktop_host(HostConfig { workspace, ..signed_out });
             hosts.set(hosts.get() + 1);
-            for link in options.deep_links.iter().chain(&later) {
+            for link in launch.deep_links.iter().chain(&later) {
                 opened.ingest_deep_link(link).unwrap();
             }
             let app = opened.open_window(Surface::Models).app("Code Puppy (test)");
@@ -173,16 +181,18 @@ impl Played {
                 if std::env::var_os(ENGINE).is_some() {
                     self.start_engine(&instance);
                 }
-                let app = opens(instance, Vec::new());
+                let app = opens(instance, self.launch(), Vec::new());
                 (self.host.borrow().clone().unwrap(), app.headless_runtime(VIEWPORT, Env::new(false, 2.0)))
             }
             InstanceClaim::HandedOver => return self.say(json!({ "ended": "handed over" })),
             InstanceClaim::Unanswered(pending) => {
-                let opens = Box::new(|instance, later| Ok(opens(instance, later)));
-                let waiting = WaitingWindow::new(self.root.path.clone(), pending, opens);
-                let mut waiting = waiting.app("Code Puppy (test)").headless_runtime(VIEWPORT, Env::new(false, 2.0));
+                let opens = Box::new(|instance, launch, later| Ok(opens(instance, launch, later)));
+                let waiting = WaitingWindow::new(self.root.path.clone(), self.launch(), pending, opens);
+                let waiting = waiting.app("Code Puppy (test)");
+                let arrives = waiting.on_open_url.unwrap();
+                let mut waiting = waiting.headless_runtime(VIEWPORT, Env::new(false, 2.0));
                 let host = loop {
-                    if !self.obeys() {
+                    if !self.obeys(|link| waiting.update(|window, tx| arrives(window, link, tx))) {
                         return;
                     }
                     self.say(json!({ "waits": true, "hosts": self.hosts.get() }));
@@ -201,7 +211,7 @@ impl Played {
         }
         let mut claims = 0;
         let mut windows = vec![(host.open_windows()[0].window(), window)];
-        while self.obeys() {
+        while self.obeys(|link| assert!(host.ingest_deep_link(link).is_ok())) {
             for shell in host.open_windows() {
                 let id = shell.window();
                 if windows.iter().all(|(drawn, _)| *drawn != id) {
@@ -328,6 +338,11 @@ impl Player {
 
     fn an_hour_passes(&mut self) {
         writeln!(self.process.0.stdin.as_mut().unwrap(), "an hour").unwrap();
+    }
+
+    /// The system opens `link` in it.
+    fn opens(&mut self, link: &str) {
+        writeln!(self.process.0.stdin.as_mut().unwrap(), "{link}").unwrap();
     }
 
     /// Dies as it is, without a word.
@@ -524,6 +539,40 @@ fn a_waiting_launch_takes_the_place_of_a_process_that_died() {
     next.until("its window", |said| opened_on(said, &later) == 1);
     next.quits();
     assert!(claim_root(&root.path).unwrap().is_some(), "a process that ended still has the data root");
+}
+
+/// What the process that has the data root took is done there, and what it did not take stays with the launch
+/// that brings it: whoever takes its place acts on that and on nothing else.
+#[test]
+fn a_waiting_launch_that_takes_the_place_acts_on_what_was_not_taken_yet() {
+    if plays() {
+        return;
+    }
+    let root = TempRoot::new("ownership-partly", BuildChannel::Dev);
+    std::fs::create_dir_all(&root.path).unwrap();
+    let (_folder, asked) = folder("ownership-partly-asked");
+    let InstanceClaim::First(owner) = claim_instance(&root.path, &HandedLaunch::default(), PATIENCE).unwrap() else {
+        panic!("another process has the data root")
+    };
+    let (arrives, arrived) = channel();
+    owner.on_launch(move || {
+        arrives.send(()).ok();
+    });
+    let test = "a_waiting_launch_that_takes_the_place_acts_on_what_was_not_taken_yet";
+    let mut next = Player::start(test, &root, &[(FOLDER, &asked)]);
+    next.until("the window that says so", |said| said["waits"] == true);
+    arrived.recv_timeout(PATIENCE).expect("its folder is on its way");
+    next.opens(MEMORY);
+    let taken: Vec<_> = owner.take_launches().into_iter().map(|launch| (launch.workspace, launch.deep_links)).collect();
+    assert_eq!(taken, [(Some(asked.clone()), Vec::new())]);
+
+    arrived.recv_timeout(PATIENCE).expect("its link is on its way");
+    drop(owner);
+    next.until("the application in its place", |said| said["hosts"] == 1 && !said["windows"].is_null());
+    let state = next.settled();
+    assert!(shows_memory(&state), "the link nobody took is lost: {state}");
+    assert_eq!(opened_on(&state, &asked), 0, "the folder that was opened already opens again: {state}");
+    next.quits();
 }
 
 /// The real program, from its window that says so to the application: it opens once the process that stood

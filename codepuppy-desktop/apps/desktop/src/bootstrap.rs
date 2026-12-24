@@ -506,9 +506,15 @@ pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
                 InstanceClaim::HandedOver => {}
                 InstanceClaim::Unanswered(pending) => {
                     let data_root = channel_layout(options.data_root.as_deref())?.root.as_path().to_path_buf();
-                    let options = options.clone();
-                    let opens = move |instance, later: Vec<String>| application(&options, &later, instance);
-                    WaitingWindow::new(data_root, pending, Box::new(opens)).run(WINDOW_TITLE)?;
+                    let started = options.clone();
+                    let opens = move |instance, launch: HandedLaunch, later: Vec<String>| {
+                        // What another process took of the options is not asked for again.
+                        let workspace = launch.workspace.map(PathBuf::from);
+                        let options = LaunchOptions { workspace, deep_links: launch.deep_links, ..started };
+                        application(&options, &later, instance)
+                    };
+                    let launch = handed_launch(options);
+                    WaitingWindow::new(data_root, launch, pending, Box::new(opens)).run(WINDOW_TITLE)?;
                 }
             }
             Ok(())

@@ -1,8 +1,8 @@
 //! The window of a launch the application does not answer: it runs already and stands still. Nothing of
 //! the data root is composed meanwhile, for that is the other process's. The launch goes on behind the
 //! window, always the same one: the process takes it once it goes on, and this window ends with that; or it
-//! lets go of the data root, and this process becomes the application, with the folder and the links it was
-//! started with.
+//! lets go of the data root, and this process becomes the application, with the folder and the links that
+//! nobody took yet.
 
 use std::io;
 use std::path::PathBuf;
@@ -31,8 +31,9 @@ pub const QUIT: &str = "app/waiting-quit";
 /// How long the launch goes on between two looks whether anybody still waits for it.
 const GOES_ON_FOR: Duration = Duration::from_secs(60);
 
-/// Makes the application out of the place this process has now and the links that came while it waited.
-pub type Opens = Box<dyn FnOnce(RunningInstance, Vec<String>) -> Result<App<WindowShell>, LaunchError>>;
+/// Makes the application out of the place this process has now, the launch nobody took yet and the links that
+/// came since.
+pub type Opens = Box<dyn FnOnce(RunningInstance, HandedLaunch, Vec<String>) -> Result<App<WindowShell>, LaunchError>>;
 
 /// What became of the launch, from the thread it goes on.
 type Heard = io::Result<InstanceClaim>;
@@ -41,6 +42,8 @@ type Heard = io::Result<InstanceClaim>;
 pub struct WaitingWindow {
     data_root: PathBuf,
     opens: Option<Opens>,
+    /// What is on its way to the process that has the data root. Once that acts on it nobody else does.
+    on_its_way: HandedLaunch,
     /// The links the operating system handed this process since.
     links: Vec<String>,
     heard: Receiver<Heard>,
@@ -52,12 +55,14 @@ pub struct WaitingWindow {
 }
 
 impl WaitingWindow {
-    /// The window of `pending`, a launch on `data_root`. `opens` is called once the root is this process's.
-    pub fn new(data_root: PathBuf, pending: PendingLaunch, opens: Opens) -> Self {
+    /// The window of `launch`, which is `pending` on `data_root`. `opens` is called once the root is this
+    /// process's.
+    pub fn new(data_root: PathBuf, launch: HandedLaunch, pending: PendingLaunch, opens: Opens) -> Self {
         let (hears, heard) = mpsc::channel();
         let waiting = Self {
             data_root,
             opens: Some(opens),
+            on_its_way: launch,
             links: Vec::new(),
             heard,
             hears,
@@ -121,7 +126,7 @@ impl WaitingWindow {
         match heard {
             Ok(InstanceClaim::First(instance)) => {
                 let Some(opens) = self.opens.take() else { return };
-                match opens(instance, std::mem::take(&mut self.links)) {
+                match opens(instance, std::mem::take(&mut self.on_its_way), std::mem::take(&mut self.links)) {
                     Ok(app) => {
                         open_window(WindowSpec::from_app("application", app));
                         tx.close_window();
@@ -133,6 +138,7 @@ impl WaitingWindow {
             Ok(InstanceClaim::HandedOver) => {
                 // They came after the launch was on its way, so they are one of their own.
                 let launch = HandedLaunch { workspace: None, deep_links: std::mem::take(&mut self.links) };
+                self.on_its_way = launch.clone();
                 let data_root = self.data_root.clone();
                 self.go_on(move || claim_instance(&data_root, &launch, GOES_ON_FOR));
             }
@@ -207,18 +213,22 @@ mod tests {
             claim_root(&self.0).unwrap().expect("nobody has it")
         }
 
-        /// A launch that waits for whoever has it.
+        /// [`first`], which waits for whoever has it.
         fn launch(&self) -> PendingLaunch {
-            let launch = HandedLaunch { workspace: None, deep_links: vec![String::from("codepuppy://chat")] };
-            match claim_instance(&self.0, &launch, Duration::ZERO).unwrap() {
+            match claim_instance(&self.0, &first(), Duration::ZERO).unwrap() {
                 InstanceClaim::Unanswered(pending) => pending,
                 decided => panic!("another process has the data root: {decided:?}"),
             }
         }
     }
 
+    /// What the window was opened for.
+    fn first() -> HandedLaunch {
+        HandedLaunch { workspace: Some(String::from("/asked")), deep_links: vec![String::from("codepuppy://chat")] }
+    }
+
     /// What the application is opened with, once it is. It fails here: a real one is `bootstrap`'s.
-    type Opened = Rc<RefCell<Vec<(bool, Vec<String>)>>>;
+    type Opened = Rc<RefCell<Vec<(bool, HandedLaunch, Vec<String>)>>>;
 
     struct Shown {
         rt: Runtime<WaitingWindow>,
@@ -230,11 +240,11 @@ mod tests {
         fn new(root: &Root, pending: PendingLaunch) -> Self {
             let opened = Opened::default();
             let (noted, path) = (Rc::clone(&opened), root.0.clone());
-            let opens = move |instance: RunningInstance, links| {
-                noted.borrow_mut().push((instance.ownership().is_of(&path), links));
+            let opens = move |instance: RunningInstance, launch, links| {
+                noted.borrow_mut().push((instance.ownership().is_of(&path), launch, links));
                 Err(LaunchError::EmptyFrame)
             };
-            let app = WaitingWindow::new(root.0.clone(), pending, Box::new(opens)).app("Code Puppy (test)");
+            let app = WaitingWindow::new(root.0.clone(), first(), pending, Box::new(opens)).app("Code Puppy (test)");
             let link = app.on_open_url.expect("a link reaches the window");
             let mut rt = app.headless_runtime(WAITING_SIZE, Env::new(false, 2.0));
             rt.frame(0.0);
@@ -261,8 +271,8 @@ mod tests {
         let _held = root.held();
         let mut shown = Shown::new(&root, root.launch());
         let drawn = shown.rt.elements();
-        let said = |text: &str| drawn.iter().any(|element| element.text.as_deref() == Some(text));
-        assert!(said("Code Puppy 已在运行，但没有响应") && said("退出"), "{drawn:?}");
+        let shows = |key: &str| drawn.iter().any(|element| element.key.as_deref() == Some(key));
+        assert!(shows("app/waiting-status") && shows(QUIT), "{drawn:?}");
         let (width, height) = WAITING_SIZE;
         for [x, y, w, h] in drawn.iter().map(|element| element.rect) {
             assert!(x >= 0.0 && y >= 0.0 && x + w <= width && y + h <= height, "cut off: {drawn:?}");
@@ -289,7 +299,7 @@ mod tests {
         assert!(shown.opened.borrow().is_empty());
         drop(held);
         shown.drawn_until("the application", |waiting| waiting.over);
-        assert_eq!(*shown.opened.borrow(), [(true, vec![String::from(LINK)])]);
+        assert_eq!(*shown.opened.borrow(), [(true, first(), vec![String::from(LINK)])]);
         assert_eq!(shown.failure(), Some(LaunchError::EmptyFrame.to_string()));
     }
 
@@ -313,5 +323,33 @@ mod tests {
         }
         assert_eq!(taken, [vec![String::from("codepuppy://chat")], vec![String::from(LINK)]]);
         assert!(shown.opened.borrow().is_empty() && shown.failure().is_none());
+    }
+
+    /// The process took the first launch and ends before it takes the link that came later: that one, and the
+    /// ones after it, are what the application opens with.
+    #[test]
+    fn it_becomes_the_application_with_what_nobody_took_and_nothing_else() {
+        const AFTER: &str = "codepuppy://chat?prompt=after";
+        let root = Root::new();
+        let InstanceClaim::First(running) = claim_instance(&root.0, &HandedLaunch::default(), Duration::ZERO).unwrap()
+        else {
+            panic!("nobody has the data root")
+        };
+        let (woken, wakes) = mpsc::channel();
+        running.on_launch(move || {
+            woken.send(()).ok();
+        });
+        let mut shown = Shown::new(&root, root.launch());
+        let link = shown.link;
+        shown.rt.update(|waiting, tx| link(waiting, LINK, tx));
+        wakes.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(running.take_launches().len(), 1);
+        shown.drawn_until("the second way", |waiting| waiting.links.is_empty());
+        wakes.recv_timeout(Duration::from_secs(20)).expect("the link is on its way");
+        shown.rt.update(|waiting, tx| link(waiting, AFTER, tx));
+        drop(running);
+        shown.drawn_until("the application", |waiting| waiting.over);
+        let later = HandedLaunch { workspace: None, deep_links: vec![String::from(LINK)] };
+        assert_eq!(*shown.opened.borrow(), [(true, later, vec![String::from(AFTER)])]);
     }
 }

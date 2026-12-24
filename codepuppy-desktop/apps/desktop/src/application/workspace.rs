@@ -2782,6 +2782,8 @@ mod tests {
         let folder = Folder::repository("inside", &[("a.txt", "a\n")]);
         let target = outside.0.join("secret.txt");
         run_tool("/bin/ln", &["-s", target.to_str().unwrap(), "link.txt"], &folder.0);
+        // A name that says nothing of it, inside the folder.
+        run_tool("/bin/ln", &["-s", ".git/config", "settings.txt"], &folder.0);
         let directory = folder.directory();
         let disk = crate::composition::system_disk();
         let refused = |path: &str, base: &str, protected: &ProtectedRoots| {
@@ -2797,7 +2799,7 @@ mod tests {
         };
         let open = ProtectedRoots::new(Vec::new());
         let config = folder.read(".git/config");
-        for path in [".git/config", ".git/HEAD", ".GIT/config", "src/../.git/config"] {
+        for path in [".git/config", ".git/HEAD", ".GIT/config", "src/../.git/config", "settings.txt"] {
             assert_eq!(refused(path, &folder.read(path), &open), FileError::Protected, "{path}");
         }
         for path in ["link.txt", "../outside", "/etc/hosts", ""] {

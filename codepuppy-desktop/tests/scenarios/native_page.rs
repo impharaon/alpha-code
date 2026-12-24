@@ -34,9 +34,11 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, Schedul
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
+use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::Locale;
-use codepuppy_ui::host::{ElementInfo, Env, Runtime, write_png};
+use codepuppy_ui::components::palette_row_key;
+use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
@@ -44,7 +46,7 @@ use production::CountingKeys;
 use serde_json::json;
 use support::*;
 
-const PAGES: [&str; 12] = [
+const PAGES: [&str; 14] = [
     "home",
     "chat",
     "composer",
@@ -57,6 +59,8 @@ const PAGES: [&str; 12] = [
     "chat-menu",
     "rename",
     "delete",
+    "search",
+    "search-found",
 ];
 
 /// The size of a new window of the released client.
@@ -192,7 +196,16 @@ impl App<'_> {
             "automations" => self.automates(),
             "chat-menu" => self.chat_menu(None),
             "rename" => self.chat_menu(Some("重命名")),
-            _ => self.chat_menu(Some("删除")),
+            "delete" => self.chat_menu(Some("删除")),
+            _ => {
+                self.chats();
+                key(&mut self.rt, Key::Command('k'), Mods::CMD);
+                if page == "search-found" {
+                    type_text(&mut self.rt, "notes");
+                    let found = palette_row_key(PALETTE, 0);
+                    self.until("the file", |rt| label_of(rt, &found).is_some_and(|name| name.starts_with("notes.txt")));
+                }
+            }
         }
     }
 

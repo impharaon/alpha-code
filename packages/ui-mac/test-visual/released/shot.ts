@@ -42,6 +42,13 @@ const inChatMenu = (name: string) => async (view: Page) => {
   await view.getByRole("menuitem", { name }).click()
 }
 
+/** ⌘K 打开的搜索,输入框里是 `words`。 */
+const search = (words: string) => async (view: Page) => {
+  await openChat(view)
+  await view.keyboard.press("Meta+k")
+  await view.getByPlaceholder("搜索对话、文件、扩展、设置与操作").fill(words)
+}
+
 /** 每一页怎么从刚启动的窗口走过去,和到了那里必须都看得见的文字(没全到就还在读取)。 */
 const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: string[] }> = {
   home: { sees: ["我们要处理什么", "整理上周的会议记录", "DeepSeek V4 Flash"] },
@@ -56,6 +63,8 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "chat-menu": { go: chatMenu, sees: ["复制对话内容"] },
   rename: { go: inChatMenu("重命名"), sees: ["重命名对话"] },
   delete: { go: inChatMenu("删除"), sees: ["删除这个对话?"] },
+  search: { go: search(""), sees: ["快捷操作"] },
+  "search-found": { go: search("notes"), sees: ["项目文件"] },
 }
 
 const wanted = PAGES[page ?? ""]

@@ -1,6 +1,7 @@
 //! The sidebar of a window: what it lists, and what a press in it does.
 
-use codepuppy_ui::I18nCatalog;
+use codepuppy_ui::host::KeyPlatform;
+use codepuppy_ui::{CommandRegistry, I18nCatalog};
 
 use super::*;
 use crate::bindings::sidebar::{CHATS_SHOWN, ChatList, Projects};
@@ -9,12 +10,16 @@ impl HostCore {
     /// What stands left of the page of `state`.
     pub(super) fn sidebar(&self, state: &WindowState) -> Sidebar {
         let surface = state.summary.surface;
-        match surface.mode() {
+        let settings = self.settings.shared_snapshot();
+        let keybinds = settings.ui.as_ref().map(|ui| ui.value.keybinds.clone()).unwrap_or_default();
+        let keys = CommandRegistry::from_overrides(&keybinds).spec(Command::ChatSearch, KeyPlatform::current());
+        let sidebar = match surface.mode() {
             SurfaceMode::Chat => sidebar_binding::chats(self.chat_list(state), &I18nCatalog::new(state.summary.locale)),
             SurfaceMode::Extensions => Sidebar::named(Message::NavCustomization),
             SurfaceMode::Automations => Sidebar::named(Message::NavAutomations),
             SurfaceMode::Settings => sidebar_binding::settings(surface, state.parts.settings().section()),
-        }
+        };
+        sidebar.with_search(keys)
     }
 
     /// The projects with their chats as `state` shows them. A host without an engine knows no others than
@@ -65,7 +70,11 @@ impl DesktopHost {
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             state.presented.as_ref().and_then(|presented| presented.sidebar.target(intent)).cloned()
         };
-        let Some(target) = target else { return Ok(()) };
+        target.map_or(Ok(()), |target| self.go_to_target(window, target))
+    }
+
+    /// Does what `target` names.
+    pub(super) fn go_to_target(&self, window: WindowId, target: SidebarTarget) -> Result<(), HostError> {
         match target {
             SidebarTarget::Page(surface) => self.set_surface(window, surface),
             SidebarTarget::Section(section) => {
@@ -81,6 +90,7 @@ impl DesktopHost {
                 let folder = self.core.borrow().conversation.snapshot().chat_folder(&session).cloned();
                 return self.go_to_chat_in(window, folder, Some(session));
             }
+            SidebarTarget::Search => return self.core.borrow_mut().open_palette(window),
             SidebarTarget::AddProject => return self.run_command(window, Command::WorkspaceChoose),
             SidebarTarget::Rename(session) => return self.core.borrow_mut().ask_for_name(window, session),
             SidebarTarget::Copy(session) => return self.core.borrow_mut().copy_chat(window, session),

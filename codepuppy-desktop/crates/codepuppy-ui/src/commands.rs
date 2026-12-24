@@ -180,7 +180,7 @@ impl Command {
             Self::AccountSignIn => Message::AccountSignIn,
             Self::SurfaceCustomization => Message::NavCustomization,
             Self::SurfaceAutomations => Message::NavAutomations,
-            Self::ChatSearch => Message::ConversationSessionsSearch,
+            Self::ChatSearch => Message::PaletteTitle,
             Self::SidebarToggle => Message::CommandSidebarToggle,
             Self::RailToggle => Message::CommandRailToggle,
             Self::SurfaceAccount => Message::NavAccount,

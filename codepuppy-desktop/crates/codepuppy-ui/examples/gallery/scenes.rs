@@ -2,11 +2,12 @@
 //! pages; `tests/gallery.rs` walks through them.
 
 use codepuppy_ui::components::{
-    AlertDialog, Badge, BadgeLook, Button, ButtonLook, Checkbox, Checked, ConsentDialog, ConsentItem, ContextMenu,
-    Dialog, Divider, Figure, Glyph, IconButton, Ink, InlineEdit, Item, KeyHints, Loader, LogoSize, Mark, Menu,
-    MenuItem, Meter, NumberStepper, Place, Popover, Pressable, RadioGroup, Risk, RiskTag, SearchField, Segmented,
-    Select, Sheet, ShortcutField, Skeleton, Slider, Spacer, Stack, StackedMeter, Status, StatusMark, Switch, Tabs,
-    Text, TextArea, TextField, TextSize, Toast, ToastLook, Toasts, Tooltip, UploadRing,
+    AlertDialog, Badge, BadgeLook, Button, ButtonLook, Checkbox, Checked, CommandPalette, ConsentDialog, ConsentItem,
+    ContextMenu, Dialog, Divider, Figure, Glyph, IconButton, Ink, InlineEdit, Item, KeyHints, Loader, LogoSize, Mark,
+    Menu, MenuItem, Meter, NumberStepper, PaletteGroup, PaletteItem, PaletteSends, Place, Popover, Pressable,
+    RadioGroup, Risk, RiskTag, SearchField, Segmented, Select, Sheet, ShortcutField, Skeleton, Slider, Spacer, Stack,
+    StackedMeter, Status, StatusMark, Switch, Tabs, Text, TextArea, TextField, TextSize, Toast, ToastLook, Toasts,
+    Tooltip, UploadRing,
 };
 use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
 
@@ -14,9 +15,9 @@ use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
 mod patterns;
 
 /// The names of the pages.
-pub const SCENES: [&str; 19] = [
+pub const SCENES: [&str; 20] = [
     "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet", "notices",
-    "settings", "form", "catalog", "process", "approval", "page", "table", "nodes",
+    "settings", "form", "catalog", "process", "approval", "page", "table", "nodes", "palette",
 ];
 
 pub struct Gallery {
@@ -60,6 +61,7 @@ impl Gallery {
             "page" => patterns::page(self.is_on),
             "table" => patterns::table(),
             "nodes" => patterns::plain(self.chosen, self.is_on),
+            "palette" => nodes![behind(), palette(self.chosen)],
             _ => Vec::new(),
         };
         Stack::column("gallery/page").gap(16).padding([24, 24, 24, 24]).children(rows).into()
@@ -234,6 +236,22 @@ fn alert() -> AlertDialog {
         .cancel("gallery.press")
         .danger()
         .error("项目正在使用中，先停止它的任务。".to_owned())
+}
+
+fn palette(active: usize) -> CommandPalette {
+    let found = |group, icon, label: &str, place: &str, end: Option<&str>| {
+        let item = PaletteItem::new(group, icon, label);
+        PaletteItem { place: Some(place.to_owned()), end: end.map(str::to_owned), ..item }
+    };
+    let rows = vec![
+        found(PaletteGroup::Settings, IconName::Settings, "自动保存", "设置 › 通用", None),
+        found(PaletteGroup::Chats, IconName::Message, "把自动保存改成每五分钟一次", "小狗", Some("昨天")),
+        found(PaletteGroup::Files, IconName::File, "autosave.md", "docs/guide", Some("在右栏预览")),
+    ];
+    let press = UiIntent::Command("gallery.press");
+    let sends =
+        PaletteSends { open: press, steps: [press; 2], over: "gallery/palette-over", retry: press, close: press };
+    CommandPalette::new("gallery/palette", "自动保存", sends).rows(rows).active(active.min(2))
 }
 
 fn consent() -> ConsentDialog {

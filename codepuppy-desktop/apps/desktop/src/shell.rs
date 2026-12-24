@@ -703,7 +703,10 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     close_label: catalog.text(Message::FrameNoticeClose),
                     focus_return: shell.writes_beside(Place::Notices, &places),
                 }),
-                over: [Place::Dialog, Place::Toasts].iter().filter_map(|place| drawn.remove(place)).collect(),
+                over: [Place::Dialog, Place::Palette, Place::Toasts]
+                    .iter()
+                    .filter_map(|place| drawn.remove(place))
+                    .collect(),
             };
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
                 shell.host.frame_intent(shell.window, intent);

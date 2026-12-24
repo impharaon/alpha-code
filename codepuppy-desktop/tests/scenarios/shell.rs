@@ -22,22 +22,23 @@ mod wave2;
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_desktop::bindings::dialog::{CANCEL_KEY, CONFIRM_KEY, NAME_KEY};
+use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::sidebar::{
-    ARCHIVED_KEY, NEW_CHAT_KEY, RETRY_KEY, chat_key, chat_part_key, project_key, project_part_key,
+    ARCHIVED_KEY, NEW_CHAT_KEY, RETRY_KEY, SEARCH_KEY, chat_key, chat_part_key, project_key, project_part_key,
 };
 use codepuppy_desktop::bindings::status::{GREETING_KEY, WINDOW_ERROR_KEY};
 use codepuppy_desktop::navigation::FIRST_PAGE;
 use codepuppy_desktop::windows::WINDOW_SIZE;
 use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell, headless_smoke, parse_arguments};
 use codepuppy_ui::Locale;
-use codepuppy_ui::components::menu_item_key;
+use codepuppy_ui::components::{menu_item_key, palette_row_key};
 use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_EDGE_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY,
     TITLE_BAR_KEY, TITLE_KEY,
 };
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use entrypoints::*;
-use feature_conversation::{CHAT_SEARCH, COMPOSER};
+use feature_conversation::COMPOSER;
 use feature_settings::SettingsSectionTab;
 use feature_workspace::FOLDER_INPUT_KEY;
 use support::*;
@@ -337,18 +338,95 @@ fn the_columns_and_the_modes_have_the_shortcuts_of_the_released_client() {
     assert_eq!(columns(&rt), [true, true], "the chat is as it was left");
 }
 
-/// The search is one shortcut away from every page, and what is typed next is searched for.
+fn found_row(index: usize) -> String {
+    palette_row_key(PALETTE, index)
+}
+
+/// Opens the search and types `text` in it.
+fn search(rt: &mut Runtime<WindowShell>, text: &str) {
+    key(rt, Key::Command('k'), Mods::CMD);
+    assert_eq!(focused(rt).as_deref(), Some(PALETTE), "what is typed next is searched for");
+    type_text(rt, text);
+}
+
+/// The names of what the search shows.
+fn found(rt: &Runtime<WindowShell>) -> Vec<String> {
+    (0..30).map_while(|index| label_of(rt, &found_row(index))).collect()
+}
+
+/// The search is one shortcut away on every page and finds the chats of all projects, the settings, what is
+/// installed and the commands. Return opens the entry that fits best.
 #[test]
-fn the_search_shortcut_leads_to_the_past_chats() {
-    let world = World::new("shell-search");
+fn the_search_goes_anywhere_from_every_page() {
+    let (world, (_, notes), _roots) = world_with_projects("shell-search", 7);
     let host = world.start();
     let mut rt = window(&host, Surface::Automations, WINDOW_SIZE.0);
-    for (typed, holds) in [("first", "first"), (" plan", "first plan")] {
-        key(&mut rt, Key::Command('k'), Mods::CMD);
-        assert!(host.shows(id_of(&rt), Surface::Conversation));
-        type_text(&mut rt, typed);
-        assert_eq!(value(&rt, CHAT_SEARCH), holds, "asked for again, it stays as it is");
+    search(&mut rt, "minutes");
+    // The chats may become known while it is open.
+    until(&mut rt, "the chats", |rt| !found(rt).is_empty());
+    assert!(found(&rt)[0].starts_with("Minutes of Monday, ") && found(&rt)[0].contains("notes"), "{:?}", found(&rt));
+    key(&mut rt, Key::Enter, Mods::NONE);
+    until(&mut rt, "the chat", |rt| shows(rt, "About Minutes of Monday"));
+    assert_eq!(host.chat(id_of(&rt)).unwrap().directory, notes);
+    assert_eq!((element(&rt, PALETTE).is_none(), focused(&rt).as_deref()), (true, Some(COMPOSER)));
+
+    // At most six of one kind; the arrows go round, and the pointer chooses as well.
+    search(&mut rt, "shop");
+    let chats = found(&rt).into_iter().filter(|name| name.starts_with("Shop ")).count();
+    assert_eq!(chats, 6);
+    let marked = |rt: &Runtime<WindowShell>| {
+        (0..30).find(|index| a11y_node(rt, &found_row(*index)).and_then(|row| row.is_selected()) == Some(true))
+    };
+    let last = found(&rt).len() - 1;
+    assert_eq!(marked(&rt), Some(0));
+    key(&mut rt, Key::Up, Mods::NONE);
+    assert_eq!(marked(&rt), Some(last));
+    key(&mut rt, Key::Down, Mods::NONE);
+    key(&mut rt, Key::Down, Mods::NONE);
+    assert_eq!(marked(&rt), Some(1));
+    type_text(&mut rt, " 0");
+    assert_eq!(marked(&rt), Some(0), "another word, the first of its entries");
+    key(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!((element(&rt, PALETTE).is_none(), focused(&rt).as_deref()), (true, Some(COMPOSER)));
+
+    for (words, page) in [("font size", Surface::Settings), ("go to customize", Surface::Customization)] {
+        press(&mut rt, SEARCH_KEY);
+        assert!(found(&rt).len() > 4, "something of each kind before a word is typed: {:?}", found(&rt));
+        type_text(&mut rt, words);
+        press(&mut rt, &found_row(0));
+        assert!(host.shows(id_of(&rt), page), "{words}");
     }
+    assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::Appearance));
+    world.nothing_left_this_computer();
+}
+
+/// A file of the folder opens beside the chat. When the folder cannot be searched, the search says so and asks
+/// again.
+#[test]
+fn the_search_opens_a_file_beside_the_chat() {
+    let world = World::new("shell-search-files");
+    let folder = world.directory();
+    std::fs::create_dir_all(format!("{}/docs", folder.as_str())).unwrap();
+    std::fs::write(format!("{}/docs/week.md", folder.as_str()), "Everything of this week").unwrap();
+    world.engine.state().files = vec![String::from("docs/week.md")];
+    world.engine.state().unsearched = true;
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    ready_to_chat(&world, &mut rt, "sam");
+
+    search(&mut rt, "week.m");
+    until(&mut rt, "the failure", |rt| shows_words(rt, "Project files could not be searched"));
+    world.engine.state().unsearched = false;
+    press_only(&mut rt, &format!("{PALETTE}:retry"));
+    until(&mut rt, "the file", |rt| element(rt, &found_row(0)).is_some());
+    assert_eq!(found(&rt), ["week.md, docs, Opens beside the chat"]);
+    // What was found stays until the next answer, and goes with the words.
+    type_text(&mut rt, "d");
+    until(&mut rt, "the next answer", |_| world.engine.asked("GET /api/fs/find") == 3);
+    assert_eq!(found(&rt).len(), 1);
+    key(&mut rt, Key::Enter, Mods::NONE);
+    until(&mut rt, "the file beside the chat", |rt| shows_words(rt, "Everything of this week"));
+    assert!(element(&rt, RAIL_KEY).is_some() && host.shows(id_of(&rt), Surface::Conversation));
 }
 
 /// A text takes the keys that write in it, the space bar and Return as well, before they press anything. What

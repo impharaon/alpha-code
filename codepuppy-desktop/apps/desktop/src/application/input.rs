@@ -230,6 +230,7 @@ impl DesktopHost {
             PageTextField::Import => core.type_import(window, text),
             PageTextField::Option { field, .. } => core.type_option(window, field, text),
             PageTextField::ChatName => core.type_chat_name(window, text),
+            PageTextField::Palette => core.type_palette(window, text),
         }
         core.windows.redraw(window);
     }

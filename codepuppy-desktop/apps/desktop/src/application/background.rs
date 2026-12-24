@@ -182,6 +182,7 @@ impl DesktopHost {
         changed |= core.show_answered();
         changed |= core.follow_engine();
         changed |= core.follow_shell();
+        core.follow_palette();
         core.follow_preview_views();
         changed
     }

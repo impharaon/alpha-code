@@ -258,22 +258,25 @@
     },
     {
       "id": "overlay.session-search",
-      "nativeOwnerCrate": "codepuppy-session",
+      "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/crates/codepuppy-session/src/chats.rs",
-        "codepuppy-desktop/features/conversation/src/lib.rs",
-        "codepuppy-desktop/apps/desktop/src/application/conversation.rs"
+        "codepuppy-desktop/apps/desktop/src/application/palette.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/palette.rs",
+        "codepuppy-desktop/crates/codepuppy-ui/src/components/palette.rs",
+        "codepuppy-desktop/crates/codepuppy-ui/src/components/palette/rank.rs",
+        "codepuppy-desktop/crates/codepuppy-engine/src/connection/files.rs"
       ],
-      "requiredSymbols": ["CHAT_SEARCH", "past_chats", "chats_in"],
+      "requiredSymbols": ["open_found", "CommandPalette", "ranked", "files_named"],
       "verificationTests": [
-        "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-        "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone",
-        "codepuppy-desktop/crates/codepuppy-session/src/tests/chats.rs::a_chat_is_named_by_what_was_said_first_and_found_by_the_words_of_its_name"
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_search_goes_anywhere_from_every_page",
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_search_opens_a_file_beside_the_chat",
+        "codepuppy-desktop/crates/codepuppy-ui/src/components/palette/rank.rs::a_chat_called_what_was_typed_comes_first",
+        "codepuppy-desktop/crates/codepuppy-engine/src/connection/tests.rs::files_are_searched_by_name_in_the_folder_of_the_window"
       ],
-      "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-      "evidenceLevel": "⑥",
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_search_goes_anywhere_from_every_page",
+      "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "只搜索当前文件夹的对话。不能跨项目搜索，没有命令面板，也没有快捷键。"
+      "gap": "搜得到所有项目的对话、设置、项目文件、已装扩展和操作。正式版还列出未恢复的问题，原生端没有这个来源。设置里原生端没有的项（语言、存储占用等）也搜不到。"
     },
     {
       "id": "inline.permission",
@@ -2052,21 +2055,20 @@
       "id": "command.palette",
       "legacyIds": ["command.palette"],
       "nativeCommands": ["ChatSearch"],
-      "nativeOwnerCrate": "feature-conversation",
+      "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/features/conversation/src/lib.rs",
-        "codepuppy-desktop/apps/desktop/src/application/conversation.rs",
-        "codepuppy-desktop/apps/desktop/src/application/window.rs"
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/application/palette.rs"
       ],
-      "requiredSymbols": ["CHAT_SEARCH", "past_chats", "search_chats"],
+      "requiredSymbols": ["ChatSearch", "PALETTE", "open_palette"],
       "verificationTests": [
-        "codepuppy-desktop/tests/scenarios/shell.rs::the_search_shortcut_leads_to_the_past_chats",
-        "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone"
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_search_goes_anywhere_from_every_page",
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_search_opens_a_file_beside_the_chat"
       ],
-      "provenBy": "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone",
-      "evidenceLevel": "③",
-      "status": "partial-with-gap",
-      "gap": "没有命令面板。`mod+k` 打开对话页上当前文件夹的对话搜索。"
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_search_goes_anywhere_from_every_page",
+      "evidenceLevel": "④",
+      "status": "verified"
     },
     {
       "id": "session.stop",

@@ -9,7 +9,7 @@ use codepuppy_session::{ChatAge, ProjectChat, ProjectEntry};
 use codepuppy_ui::components::{Button, EmptyState, IconButton, Menu, MenuItem, Place, Skeleton};
 use codepuppy_ui::{
     ChoiceLabel, ContextualSidebar, I18nCatalog, IconName, Message, Node, SideButton, SideLevel, SideMark, SidePart,
-    SideRow, SideSection, UiIntent, nodes,
+    SideRow, SideSearch, SideSection, UiIntent, nodes,
 };
 use codepuppy_workspace::LayoutChange;
 use feature_settings::SettingsSectionTab;
@@ -26,6 +26,8 @@ pub const RETRY_KEY: &str = "app/sidebar-retry";
 /// Key of what stands there without a list, and of the button in it that starts the first chat.
 const STATE_KEY: &str = "app/sidebar-state";
 const FIRST_CHAT_KEY: &str = "app/first-chat";
+/// Key of what opens the search.
+pub const SEARCH_KEY: &str = "app/search";
 /// Key of the button whose menu brings the projects back that were put away.
 pub const ARCHIVED_KEY: &str = "app/archived-projects";
 /// Key of the button that leaves the settings.
@@ -62,6 +64,8 @@ pub enum SidebarTarget {
     /// A new chat, in the project in this folder if one is named.
     NewChat(Option<CanonicalDirectory>),
     AddProject,
+    /// The search over everything.
+    Search,
     Chat(SessionId),
     Rename(SessionId),
     Copy(SessionId),
@@ -88,6 +92,13 @@ impl Sidebar {
     /// A sidebar that only has a name.
     pub fn named(title: Message) -> Sidebar {
         Sidebar::new(ChoiceLabel::Message(title.key()))
+    }
+
+    /// Has the search over everything at its head, which `keys` open as well.
+    pub fn with_search(mut self, keys: String) -> Sidebar {
+        let press = self.to(SidebarTarget::Search);
+        self.drawn.search = Some(SideSearch { key: SEARCH_KEY, label: says(Message::ShellSearch), keys, press });
+        self
     }
 
     /// The press that does `target`.
@@ -311,16 +322,10 @@ pub fn settings(surface: Surface, section: SettingsSectionTab) -> Sidebar {
     for (key, label, targets) in SETTINGS {
         let mut rows = Vec::new();
         for target in targets {
-            let (key, label, icon, is_selected) = match target {
-                SidebarTarget::Page(page) => {
-                    let icon = if *page == Surface::Account { IconName::Gauge } else { IconName::Cpu };
-                    (page.tab_key(), page.label(), icon, surface == *page)
-                }
-                SidebarTarget::Section(tab) => {
-                    let is_shown = surface == Surface::Settings && section == *tab;
-                    (tab.tab_key(), tab.message(), section_icon(*tab), is_shown)
-                }
-                _ => continue,
+            let Some((key, label, icon)) = settings_page(target) else { continue };
+            let is_selected = match target {
+                SidebarTarget::Section(tab) => surface == Surface::Settings && section == *tab,
+                target => *target == SidebarTarget::Page(surface),
             };
             let row = SideRow::new(key, says(label), sidebar.to(target.clone()));
             rows.push(SidePart::Row(row.lead(SideMark::Icon(icon)).selected(is_selected)));
@@ -328,6 +333,24 @@ pub fn settings(surface: Surface, section: SettingsSectionTab) -> Sidebar {
         sidebar.drawn.parts.push(SidePart::Section(SideSection::new(key, says(label), rows)));
     }
     sidebar
+}
+
+/// The key, the name and the icon of what `target` names, for a part of the settings.
+const fn settings_page(target: &SidebarTarget) -> Option<(&'static str, Message, IconName)> {
+    Some(match target {
+        SidebarTarget::Page(page) => {
+            let icon = if matches!(page, Surface::Account) { IconName::Gauge } else { IconName::Cpu };
+            (page.tab_key(), page.label(), icon)
+        }
+        SidebarTarget::Section(tab) => (tab.tab_key(), tab.message(), section_icon(*tab)),
+        _ => return None,
+    })
+}
+
+/// Every part of the settings with its name and icon, in the order they stand in.
+pub fn settings_pages() -> impl Iterator<Item = (SidebarTarget, Message, IconName)> {
+    let targets = SETTINGS.into_iter().flat_map(|(_, _, targets)| targets);
+    targets.filter_map(|target| settings_page(target).map(|(_, label, icon)| (target.clone(), label, icon)))
 }
 
 const fn section_icon(section: SettingsSectionTab) -> IconName {

@@ -39,7 +39,7 @@ pub use media_prefetch::{
     AttachmentClass, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey, TranscriptBinding,
     TranscriptPrefetchState, classify_attachment,
 };
-pub use projects::{ChatAge, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
+pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 pub use service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome, probe_submission, send_prepared};

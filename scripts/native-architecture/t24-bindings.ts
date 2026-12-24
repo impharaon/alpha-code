@@ -192,16 +192,16 @@ export const SURFACES: Record<string, Binding> = {
     says: { gap: "九个分区" },
   },
   "overlay.session-search": {
-    action: "chats_in",
+    action: "open_found",
     proof: {
-      in: "the_next_start",
       says: [
-        'fill(&mut run.rt, CHAT_SEARCH, "journey");',
-        'run.wait("the search", |rt| entries(rt, CHATS) == [TITLE]);',
+        'search(&mut rt, "minutes");',
+        'until(&mut rt, "the chat", |rt| shows(rt, "About Minutes of Monday"));',
+        "assert_eq!(host.chat(id_of(&rt)).unwrap().directory, notes);",
       ],
     },
-    seen: ["CHAT_SEARCH"],
-    says: { gap: "跨项目搜索" },
+    seen: ["search(", "ranked", "files_named"],
+    says: { gap: "未恢复的问题" },
   },
   "inline.permission": {
     action: "InlineApprovalView",
@@ -218,7 +218,7 @@ export const SURFACES: Record<string, Binding> = {
     action: "ChatDialog",
     proof: {
       says: [
-        'press(&mut rt, &part("ses_shop0", "rename"));',
+        'choose(&mut rt, &actions("ses_shop0"), "Rename");',
         'assert!(shows_words(&rt, "The chat was not renamed. Try again."));',
         'assert_eq!(world.engine.state().chats["ses_shop0"].title.as_deref(), Some("Spring sale"));',
       ],
@@ -860,16 +860,15 @@ export const COMMANDS: Record<string, Binding> = {
     published: /^(sidebar|rail)\.toggle$/,
   },
   "command.palette": {
-    action: "CHAT_SEARCH",
+    action: "open_palette",
     proof: {
-      in: "go_back",
       says: [
-        "Some(feature_conversation::CHAT_SEARCH)",
-        "host.conversation_intent(window, intent).unwrap();",
-        '"it closes with the choice"',
+        'for (words, page) in [("font size", Surface::Settings), ("go to customize", Surface::Customization)] {',
+        "press(&mut rt, SEARCH_KEY);",
+        'assert!(host.shows(id_of(&rt), page), "{words}");',
       ],
     },
-    says: { gap: "命令面板" },
+    seen: ["search("],
   },
   "session.stop": {
     action: "ConversationStop",

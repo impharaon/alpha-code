@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 
 use rune::{El, ScrollSpec, Shadow, TextStyle, col, el, icon, row, text};
 
-use crate::components::{Loader, Status, StatusMark};
+use crate::components::{KeyHints, Loader, Status, StatusMark};
 use crate::frame::{colours, icon_button, medium};
 use crate::icons::IconName;
 use crate::render::{RenderContext, UiIntent, WindowParts, label_text, raster_pixels, render_with};
@@ -429,7 +429,7 @@ impl<F> Draw<'_, F> {
         let theme = self.context.theme;
         let (palette, type_scale) = (&theme.palette, &theme.typography);
         let label = self.say(&search.label);
-        let keys = control_label(&search.keys, type_scale.regular(type_scale.caption), palette.text_muted);
+        let keys = (!search.keys.is_empty()).then(|| KeyHints::new(format!("{}:keys", search.key), &*search.keys));
         let field = row()
             .key(search.key)
             .role(Role::Button.aria())
@@ -446,7 +446,7 @@ impl<F> Draw<'_, F> {
             .fill(palette.muted_background.color())
             .child(icon(IconName::Search.drawing(14.0), 14.0).color(palette.text_muted.color()))
             .child(control_label(&label, type_scale.regular(type_scale.label), palette.text_muted).grow(1.0))
-            .child(keys)
+            .children(keys.map(|keys| self.node::<S>(&keys.into()).a11y_hidden()))
             .on_press(self.sends::<S>(search.press));
         row().w_full().px(10.0).pb(8.0).child(field)
     }

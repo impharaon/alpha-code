@@ -90,6 +90,7 @@ mod layout;
 mod menu;
 mod notice;
 mod page;
+mod palette;
 mod popup;
 mod process;
 mod range;
@@ -110,11 +111,13 @@ pub use draw::{Mark, Picture, overlay_layer};
 pub use field::{InlineEdit, SearchField, TextArea, TextField, clear_key};
 pub use form::{Fieldset, Form, FormField};
 pub use item::{Chosen, Item, ListKey};
-pub use keys::{KeyHints, ShortcutField};
+pub use keys::{KeyHints, ShortcutField, shortcut_word};
 pub use layout::{Align, Divider, Glyph, Ink, Justify, LogoSize, Spacer, Stack, Text, TextSize, Weight};
 pub use menu::{ContextMenu, Menu, MenuEntry, MenuItem, menu_item_key};
 pub use notice::{Banner, EmptyState, FilterBar, FilterChip, InlineNotice, Phase, async_boundary};
 pub use page::{Breadcrumb, Crumb, PageScaffold};
+pub use palette::rank::{PaletteGroup, PaletteItem, moved, ranked};
+pub use palette::{CommandPalette, PaletteSends, PaletteState, palette_row_key};
 pub use popup::{Place, Popover, Tooltip, Trigger, popup_key};
 pub use process::{CollapsibleGroup, ProcessStep, StepProcessRow, StepState, fold_key};
 pub use range::{NumberStepper, Slider};
@@ -332,7 +335,7 @@ pub struct OtherNode;
 
 components! {
     AlertDialog, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Badge, Banner, Breadcrumb, Button, CatalogCard,
-    Checkbox, CollapsibleGroup, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow, Divider, EmptyState,
+    Checkbox, CollapsibleGroup, CommandPalette, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow, Divider, EmptyState,
     EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, InlineEdit,
     InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Menu, Meter, NumberStepper, PageScaffold, Popover,
     Pressable, RadioGroup, RiskTag, SearchField, Segmented, Select, SettingGroup, SettingRow, Sheet, ShortcutField,

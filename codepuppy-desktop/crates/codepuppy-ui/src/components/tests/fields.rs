@@ -72,6 +72,19 @@ fn the_caret_and_the_two_lines_around_the_field_show_only_while_it_has_the_keybo
     assert_eq!(rt.instances().len(), at_rest);
 }
 
+/// What is typed takes the place of the placeholder: the caret stands before it, and behind a text.
+#[test]
+fn the_caret_stands_where_the_next_letter_lands() {
+    let empty = || TextField::new("test/field", text("地址"), text("")).placeholder(text("https://"));
+    for (shows, is_behind) in [(empty(), false), (field("每日汇总"), true)] {
+        let rt = window(nodes![shows]);
+        let [left, _, width, _] = element(&rt, "test/field:text").rect;
+        let caret = element(&rt, "test/field:caret").rect[0];
+        let place = if is_behind { left + width } else { left };
+        assert!((caret - place).abs() < 1.0, "the caret at {caret}, the letter at {place}");
+    }
+}
+
 #[test]
 fn a_search_field_is_emptied_by_its_button_only_while_it_has_text() {
     let search = |value: &str| {

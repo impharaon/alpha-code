@@ -39,21 +39,21 @@ impl DialogSize {
 }
 
 /// How a panel over the window stands there and goes away.
-struct Over<'a> {
-    key: &'a str,
-    role: Role,
-    name: String,
-    described: Option<String>,
+pub(super) struct Over<'a> {
+    pub key: &'a str,
+    pub role: Role,
+    pub name: String,
+    pub described: Option<String>,
     /// What Escape sends. Without it only its own buttons close it.
-    close: Option<UiIntent>,
+    pub close: Option<UiIntent>,
     /// A press outside sends that too.
-    closes_outside: bool,
+    pub closes_outside: bool,
 }
 
 impl Over<'_> {
     /// `panel` in `room`, which fills the window, over everything else. The element itself takes no room in
     /// the page.
-    fn mount(self, draw: &Draw<'_>, panel: El, room: El) -> El {
+    pub(super) fn mount(self, draw: &Draw<'_>, panel: El, room: El) -> El {
         let scrim = el().fill(draw.palette().scrim.color()).transition(Transition::none());
         let mut dialog = rune_headless::Dialog::new(self.key)
             .open(true)

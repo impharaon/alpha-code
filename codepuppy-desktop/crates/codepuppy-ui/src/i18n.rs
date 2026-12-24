@@ -815,7 +815,6 @@ messages! {
     ShellProjectRestore = "shell.project.restore" { zh: "恢复「{}」", en: "Restore “{}”" }
     ShellProjectsRestore = "shell.projects.restore" { zh: "全部恢复", en: "Restore all" }
     ShellChatsMore = "shell.chats.more" { zh: "显示另外 {} 个", en: "Show {} more" }
-    ShellChatsLoading = "shell.chats.loading" { zh: "正在读取项目与对话", en: "Loading projects and chats" }
     ShellChatsFailed = "shell.chats.failed" { zh: "读不到项目与对话", en: "Projects and chats could not be read" }
     ShellChatsNone = "shell.chats.none" { zh: "还没有对话", en: "No chats yet" }
     ShellRetry = "shell.retry" { zh: "重试", en: "Try again" }
@@ -842,6 +841,32 @@ messages! {
     ShellCopied = "shell.copied" { zh: "已复制对话内容", en: "Chat copied" }
     ShellSave = "shell.save" { zh: "保存", en: "Save" }
     ShellBack = "shell.back" { zh: "返回", en: "Back" }
+    ShellSearch = "shell.search" { zh: "搜索…", en: "Search…" }
+    PaletteTitle = "palette.title" { zh: "搜索与命令", en: "Search and commands" }
+    PaletteHint = "palette.hint" {
+        zh: "搜索对话、文件、扩展、设置与操作",
+        en: "Search chats, files, extensions, settings and actions"
+    }
+    PaletteResults = "palette.results" { zh: "结果", en: "Results" }
+    PaletteStart = "palette.start" { zh: "输入以搜索", en: "Type to search" }
+    PaletteSearching = "palette.searching" { zh: "正在搜索…", en: "Searching…" }
+    PaletteNothing = "palette.nothing" { zh: "没有找到匹配的内容", en: "Nothing found" }
+    PaletteFailed = "palette.failed" { zh: "没能搜索项目文件", en: "Project files could not be searched" }
+    PaletteChoose = "palette.choose" { zh: "选择", en: "Choose" }
+    PaletteOpen = "palette.open" { zh: "打开", en: "Open" }
+    PaletteSettings = "palette.settings" { zh: "设置", en: "Settings" }
+    PaletteChats = "palette.chats" { zh: "对话", en: "Chats" }
+    PaletteFiles = "palette.files" { zh: "项目文件", en: "Project files" }
+    PaletteExtensions = "palette.extensions" { zh: "扩展", en: "Extensions" }
+    PaletteCommands = "palette.commands" { zh: "快捷操作", en: "Actions" }
+    PaletteFileOpens = "palette.file-opens" { zh: "在右栏预览", en: "Opens beside the chat" }
+    PaletteInProject = "palette.in-project" { zh: "本项目", en: "This project" }
+    PaletteInstalled = "palette.installed" { zh: "已安装", en: "Installed" }
+    PaletteOpenProject = "palette.open-project" { zh: "打开项目", en: "Open project" }
+    PaletteOpenSettings = "palette.open-settings" { zh: "打开设置", en: "Open settings" }
+    PaletteToChat = "palette.to-chat" { zh: "切到对话", en: "Go to chats" }
+    PaletteToExtensions = "palette.to-extensions" { zh: "切到定制中心", en: "Go to customize" }
+    PaletteToAutomations = "palette.to-automations" { zh: "切到自动化", en: "Go to automations" }
     ElicitationSubmit = "conversation.elicitation.submit" { zh: "提交回答", en: "Submit answer" }
     ElicitationCancel = "conversation.elicitation.cancel" { zh: "取消提问", en: "Cancel question" }
     ElicitationTimedOut = "conversation.elicitation.timed-out" { zh: "提问已超时", en: "The question timed out" }

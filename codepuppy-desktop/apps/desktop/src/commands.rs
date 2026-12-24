@@ -18,8 +18,8 @@ pub enum CommandRoute {
     Navigate(Surface),
     /// Open a column beside the page, or close it.
     ToggleColumn(Column),
-    /// Go to the search of the past chats.
-    SearchChats,
+    /// Open the search over everything.
+    Search,
     Conversation(ConversationAction),
     Models(ModelsAction),
     Picker(PickerAction),
@@ -51,7 +51,7 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::SurfaceCustomization => CommandRoute::Navigate(Surface::Customization),
         Command::SurfaceAutomations => CommandRoute::Navigate(Surface::Automations),
         Command::SurfaceAccount => CommandRoute::Navigate(Surface::Account),
-        Command::ChatSearch => CommandRoute::SearchChats,
+        Command::ChatSearch => CommandRoute::Search,
         Command::SidebarToggle => CommandRoute::ToggleColumn(Column::Sidebar),
         Command::RailToggle => CommandRoute::ToggleColumn(Column::Rail),
         Command::ConversationStop => CommandRoute::Conversation(ConversationAction::Stop),

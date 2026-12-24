@@ -7,7 +7,6 @@ use codepuppy_workspace::LayoutChange;
 use super::shell::arrange_columns;
 use super::*;
 use crate::navigation::FIRST_PAGE;
-use crate::shell::SystemAsk;
 
 impl HostCore {
     /// Switches `window` to `surface`; a native preview view follows its mode. The workspace opens beside
@@ -227,17 +226,6 @@ impl DesktopHost {
         }
     }
 
-    /// Goes to the chat of `window` and there to the search of the past ones.
-    fn search_chats(&self, window: WindowId) -> Result<(), HostError> {
-        self.set_surface(window, Surface::Conversation);
-        let is_open = {
-            let mut core = self.core.borrow_mut();
-            core.windows.ask_system(window, SystemAsk::Focus(feature_conversation::CHAT_SEARCH));
-            core.windows.get(&window).is_some_and(|state| state.parts.conversation().chat_search().is_some())
-        };
-        if is_open { Ok(()) } else { self.conversation_action(window, ConversationAction::ToggleChats) }
-    }
-
     /// Whether `window` shows the page `surface` now.
     pub fn shows(&self, window: WindowId, surface: Surface) -> bool {
         self.core.borrow().windows.get(&window).is_some_and(|state| state.shows(surface))
@@ -252,7 +240,7 @@ impl DesktopHost {
         match command_route(command) {
             CommandRoute::Navigate(surface) => self.set_surface(window, surface),
             CommandRoute::ToggleColumn(column) => self.toggle_column(window, column),
-            CommandRoute::SearchChats => return self.search_chats(window),
+            CommandRoute::Search => return self.core.borrow_mut().open_palette(window),
             CommandRoute::Conversation(action) => return self.conversation_action(window, action),
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),

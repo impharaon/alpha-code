@@ -63,7 +63,10 @@ pub(crate) fn read(connection: &EngineConnectionHandle, request: &EngineRequest)
 }
 
 /// Reads the `data` list of an answer.
-fn read_list(connection: &EngineConnectionHandle, request: &EngineRequest) -> Result<Vec<Value>, EngineReadError> {
+pub(super) fn read_list(
+    connection: &EngineConnectionHandle,
+    request: &EngineRequest,
+) -> Result<Vec<Value>, EngineReadError> {
     match read(connection, request)?.get_mut("data").map(Value::take) {
         Some(Value::Array(items)) => Ok(items),
         _ => Err(EngineReadError::Malformed),

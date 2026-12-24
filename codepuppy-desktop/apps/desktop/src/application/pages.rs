@@ -23,13 +23,23 @@ pub enum Place {
     Notices,
     /// Above everything, until it is answered.
     Dialog,
+    /// The search over everything, above that.
+    Palette,
     /// Above everything for a moment: something went well.
     Toasts,
 }
 
 impl Place {
-    pub const ALL: [Place; 7] =
-        [Place::Page, Place::Rail, Place::Sidebar, Place::Tools, Place::Notices, Place::Dialog, Place::Toasts];
+    pub const ALL: [Place; 8] = [
+        Place::Page,
+        Place::Rail,
+        Place::Sidebar,
+        Place::Tools,
+        Place::Notices,
+        Place::Dialog,
+        Place::Palette,
+        Place::Toasts,
+    ];
 }
 
 /// What the places of one window are drawn from in one frame.
@@ -62,6 +72,7 @@ impl HostCore {
                 let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);
                 drawing.state.parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog))
             }
+            Place::Palette => drawing.state.parts.palette().view(),
             Place::Tools => None,
         }
     }
@@ -108,6 +119,7 @@ impl DesktopHost {
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
                 None => Ok(()),
             },
+            Place::Palette => self.palette_intent(window, intent),
             Place::Tools | Place::Notices | Place::Toasts => Ok(()),
         };
         self.record_intent_result(window, taken);

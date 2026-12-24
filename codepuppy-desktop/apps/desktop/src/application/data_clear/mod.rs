@@ -18,7 +18,6 @@ mod tests;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::ports::MonotonicInstant;
-use codepuppy_session::SessionService;
 use codepuppy_workspace::{ClearAbortReason, ClearError, WipeAuthorization};
 
 use super::sidecar_answers::ShutAnswers;
@@ -48,7 +47,7 @@ pub(super) struct ClearScope {
 
 /// What the windows held of the data root.
 struct Left {
-    chats: SessionService,
+    chats: LeftChats,
     windows: BTreeMap<WindowId, LeftInWindow>,
 }
 

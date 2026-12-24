@@ -48,7 +48,7 @@ impl HostCore {
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
             Place::Notices => {
                 let state = drawing.state;
-                let failure = state.job_error.clone().or_else(|| unsent(state, drawing.models));
+                let failure = state.job_error.clone().or_else(|| self.unsent(drawing));
                 failure.map(|failure| status_binding::view(&failure))
             }
             Place::Tools | Place::Dialog => None,
@@ -67,6 +67,23 @@ impl HostCore {
             Surface::Settings => feature_settings::view(&self.settings_props(state, settings, models)),
             Surface::Account => feature_account::view(&self.account_page(window, settings)),
         })
+    }
+
+    /// Why the last send from the chat of a window went nowhere. The conversation page itself shows only what
+    /// became of a prompt that left; the models page has a notice of its own for this.
+    fn unsent(&self, drawing: &Drawing<'_>) -> Option<HostError> {
+        let key = self.draft_key(drawing.window).filter(|_| drawing.state.shows(Surface::Conversation))?;
+        if let Unsent::Refused(error) = self.conversation.unsent(&key)? {
+            return Some(error.clone());
+        }
+        match self.stopped_send(drawing.window, drawing.models)? {
+            SendNotice::Blocked(reason) => Some(HostError::OperationRefused(Message::send_block(reason))),
+            SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
+            SendNotice::EngineStuck => Some(HostError::OperationRefused(Message::ConversationEngineStuck)),
+            SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
+            SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
+            SendNotice::Held | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
+        }
     }
 }
 
@@ -101,19 +118,5 @@ impl DesktopHost {
             Surface::Settings => self.settings_intent(window, intent),
             Surface::Account => self.account_intent(window, intent),
         }
-    }
-}
-
-/// Why the last send from the chat of a window went nowhere. The conversation page itself shows only what
-/// became of a prompt that left; the models page has a notice of its own for this.
-fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
-    let stopped = state.shows(Surface::Conversation).then(|| models::stopped_send(state, models))??;
-    match stopped {
-        SendNotice::Blocked(reason) => Some(HostError::OperationRefused(Message::send_block(reason))),
-        SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
-        SendNotice::EngineStuck => Some(HostError::OperationRefused(Message::ConversationEngineStuck)),
-        SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
-        SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
-        SendNotice::Held | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
     }
 }

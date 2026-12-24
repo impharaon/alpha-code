@@ -1344,7 +1344,7 @@ mod tests {
         press(host, window, "conversation/send");
         settle(host);
         let prompts = engine.prompts.lock().unwrap();
-        let stopped = host.core.borrow().windows.get(&window).unwrap().parts.conversation().unsent();
+        let stopped = host.core.borrow().conversation.unsent(&host.draft_key(window).unwrap()).cloned();
         let sent = prompts.last().unwrap_or_else(|| panic!("not sent: {stopped:?} {:?}", host.job_error(window)));
         assert_eq!(sent.text, text);
         sent.agent.clone()

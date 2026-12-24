@@ -388,6 +388,37 @@ fn a_message_goes_to_no_engine_that_came_up_without_its_model() {
     run.ends();
 }
 
+/// Why a message did not go out is said in the chat it is of, wherever the window is by then.
+#[test]
+fn a_message_that_cannot_go_out_is_told_of_in_its_own_chat_only() {
+    let root = TempRoot::new("send-told", BuildChannel::Dev);
+    let outside = computer(&[CHAT, REASONER]);
+    let (run, gate) = begin_with_slow_models(&outside, &root);
+    outside.engine.fail_next_start("no-engine");
+    press_send(&run.host, run.window, "early");
+    poll_until(&run.host, "the read of the models", |_| gate.entered() == 1);
+    run.converse(ConversationAction::NewChat);
+    run.converse(ConversationAction::EditDraft(String::from("private")));
+    let early = run.host.session_snapshot().chats_in(&run.host.chat(run.window).unwrap().directory, "early").remove(0);
+
+    gate.open();
+    poll_until(&run.host, "the failed start", |host| {
+        outside.engine.start_count() == 1 && host.pending_background_jobs() == 0
+    });
+    let offline = Message::ConversationEngineOffline;
+    assert_eq!((run.draft().as_str(), run.tells(offline)), ("private", false), "nobody pressed here");
+    assert_eq!(run.host.job_error(run.window), None);
+    run.host.open_chat_session(run.window, Some(early.session)).unwrap();
+    assert_eq!((run.draft().as_str(), run.tells(offline)), ("early", true));
+
+    // It is there until it is read or the next press of that chat, also after a look at another one.
+    run.converse(ConversationAction::NewChat);
+    assert!(!run.tells(offline));
+    run.host.open_chat_session(run.window, None).unwrap();
+    assert_eq!(run.draft(), "private");
+    run.ends();
+}
+
 #[test]
 fn a_draft_typed_in_a_new_chat_is_not_sent_for_the_message_that_waits() {
     let root = TempRoot::new("send-private", BuildChannel::Dev);

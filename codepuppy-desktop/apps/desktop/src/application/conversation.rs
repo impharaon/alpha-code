@@ -32,6 +32,23 @@ pub(super) struct ConversationScope {
     controls: Vec<(EngineControl, Result<(), ControlFailure>)>,
     /// The messages that wait for an engine or for what is not known yet, in the order they were sent.
     waiting: Vec<WaitingSend>,
+    /// Why the last send of a chat went nowhere, until it is read there or the chat sends again.
+    unsent: BTreeMap<DraftKey, Unsent>,
+}
+
+/// Why a message went nowhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Unsent {
+    /// It never left.
+    Stopped(SendNotice),
+    /// What its window would have been told at once, had it still been in that chat.
+    Refused(HostError),
+}
+
+/// What the conversations had of the data root as a clear began to empty it.
+pub(super) struct LeftChats {
+    session: SessionService,
+    unsent: BTreeMap<DraftKey, Unsent>,
 }
 
 /// What a window keeps of the conversation page.
@@ -41,8 +58,6 @@ pub(crate) struct ConversationWindow {
     attachment_input: String,
     /// The input method's open composition in this window's draft.
     preedit: Option<String>,
-    /// A send that never reached the session domain (blocked, or no engine).
-    unsent: Option<SendNotice>,
     /// The tier selector of the conversation page is open.
     choosing_tier: bool,
     /// What the window searches the past chats for; `None` while their list is closed.
@@ -62,10 +77,6 @@ impl ConversationWindow {
         self.preedit.as_deref()
     }
 
-    pub(crate) const fn unsent(&self) -> Option<SendNotice> {
-        self.unsent
-    }
-
     pub(crate) fn chat_search(&self) -> Option<&str> {
         self.chat_search.as_deref()
     }
@@ -81,6 +92,8 @@ pub(super) enum ConversationEffect {
     Drain,
     /// `text` belongs to the draft of `key` again, unless something was typed there since.
     GiveBack { key: DraftKey, text: String },
+    /// A message of the chat `key` was refused, and its draft holds another one by now.
+    Refused { key: DraftKey, error: HostError },
 }
 
 /// A file that was attached and is being read.
@@ -128,11 +141,25 @@ impl ConversationScope {
         self.waiting.len()
     }
 
+    /// Why the last send of the chat `key` went nowhere.
+    pub(super) fn unsent(&self, key: &DraftKey) -> Option<&Unsent> {
+        self.unsent.get(key)
+    }
+
+    /// The new chat of `slot` is `session` from now on, with what is said of it.
+    fn chat_became(&mut self, slot: &DraftKey, session: SessionId) {
+        if let Some(why) = self.unsent.remove(slot) {
+            self.unsent.insert(DraftKey { session: Some(session), ..slot.clone() }, why);
+        }
+    }
+
     /// The data root is emptied: drafts, timelines, submissions and scroll positions all go. What was
     /// written for new chats stays when it was `written_since`: it is of no chat that goes. Returns all there
     /// was.
-    pub(super) fn cleared(&mut self, written_since: bool) -> SessionService {
+    pub(super) fn cleared(&mut self, written_since: bool) -> LeftChats {
         self.waiting.retain(|send| written_since && send.key().session.is_none());
+        let unsent = self.unsent.clone();
+        self.unsent.retain(|key, _| written_since && key.session.is_none());
         let before = std::mem::replace(&mut self.session, SessionService::new());
         if let Some(bindings) = self.trusted.clone() {
             self.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
@@ -155,12 +182,15 @@ impl ConversationScope {
         for (key, tier) in chosen_tiers {
             keep(&key, codepuppy_session::Command::SelectTier { key: key.clone(), tier });
         }
-        before
+        LeftChats { session: before, unsent }
     }
 
     /// The data root was not emptied after all: the chats are those of `before` again, and what was written
     /// since is in their drafts behind what they had.
-    pub(super) fn returned(&mut self, before: SessionService) {
+    pub(super) fn returned(&mut self, before: LeftChats) {
+        let LeftChats { session: before, mut unsent } = before;
+        unsent.append(&mut self.unsent);
+        self.unsent = unsent;
         let since = std::mem::replace(&mut self.session, before);
         for (key, draft) in &since.snapshot().drafts {
             let had = self.session.snapshot().drafts.get(key).map_or("", |draft| draft.text.trim());
@@ -226,10 +256,12 @@ impl ConversationScope {
 }
 
 impl Own<'_, ConversationScope> {
-    /// `window` says why its last send went nowhere, or that nothing stopped it.
-    fn say_unsent(&mut self, window: WindowId, notice: Option<SendNotice>) {
-        if let Some(part) = self.window(window) {
-            part.unsent = notice;
+    /// Why the last send of the chat `key` went nowhere, or that nothing stopped it. A window that closed has
+    /// no chat to say it in.
+    fn say_unsent(&mut self, key: DraftKey, why: Option<Unsent>) {
+        match why {
+            Some(why) if self.is_open(key.window) => drop(self.unsent.insert(key, why)),
+            _ => drop(self.unsent.remove(&key)),
         }
     }
 
@@ -292,6 +324,7 @@ impl HostCore {
                     self.write_draft(key, text)?;
                 }
             }
+            ConversationEffect::Refused { key, error } => self.tell_of_send(key, error),
         }
         Ok(())
     }
@@ -330,6 +363,7 @@ impl HostCore {
             // Discarding a draft cannot fail.
             self.conversation.session.apply(codepuppy_session::Command::DiscardDraft { key }).ok();
         }
+        self.conversation.unsent.retain(|key, _| key.window != window);
     }
 
     /// `window` typed `text` as the path of a file to attach.
@@ -346,9 +380,11 @@ impl HostCore {
         }
     }
 
-    /// The user read why the last send of `window` went nowhere.
+    /// The user read why the last send of the chat in `window` went nowhere.
     pub(super) fn unsent_read(&mut self, window: WindowId) {
-        self.own::<ConversationScope>().say_unsent(window, None);
+        if let Some(key) = self.draft_key(window) {
+            self.conversation.unsent.remove(&key);
+        }
     }
 
     /// The input method composes `composing` in the draft of `window`.

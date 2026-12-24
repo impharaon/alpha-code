@@ -1217,7 +1217,7 @@ impl HostCore {
             followup(settings),
             state.summary.picker_open,
             state.parts.conversation().preedit().map(str::to_owned),
-            if self.waits_to_send(window) { Some(SendNotice::Held) } else { stopped_send(state, models) },
+            if self.waits_to_send(window) { Some(SendNotice::Held) } else { self.stopped_send(window, models) },
         );
         // The picker searches with the window's query.
         let keyed = self.start.account_known().then_some(&self.models.catalog.local_keyed_byok_providers);
@@ -1229,20 +1229,21 @@ impl HostCore {
         });
         props
     }
+
+    /// Why the last send of the chat `window` shows stopped before the engine. A blocked one says so only while
+    /// the models domain still blocks for it.
+    pub(super) fn stopped_send(&self, window: WindowId, models: &ModelsSnapshot) -> Option<SendNotice> {
+        match self.conversation.unsent(&self.draft_key(window)?)? {
+            Unsent::Stopped(SendNotice::Blocked(reason)) if models.send_block != Some(*reason) => None,
+            Unsent::Stopped(notice) => Some(*notice),
+            Unsent::Refused(_) => None,
+        }
+    }
 }
 
 /// The model of new chats `settings` have.
 fn saved_default(settings: &SettingsSnapshot) -> SavedDefault {
     settings.ui.as_ref().and_then(|ui| codepuppy_models::saved_default(&ui.value.models))
-}
-
-/// Why the last send of a window stopped before the engine. A blocked one says so only while the models
-/// domain still blocks for it.
-pub(super) fn stopped_send(state: &WindowState, models: &ModelsSnapshot) -> Option<SendNotice> {
-    state.parts.conversation().unsent().filter(|notice| match notice {
-        SendNotice::Blocked(reason) => models.send_block == Some(*reason),
-        _ => true,
-    })
 }
 
 impl DesktopHost {

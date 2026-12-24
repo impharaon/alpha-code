@@ -501,22 +501,23 @@ impl SessionService {
 
     /// The user goes on to another new chat while the one started from `slot` has no answer yet. That one is
     /// its session's from now on, with everything it left in the slot, and its answer touches the slot no
-    /// more. A prompt that was refused started nothing and stays to be corrected.
-    pub fn leave_unanswered_chat(&mut self, slot: &DraftKey) {
+    /// more. A prompt that was refused started nothing and stays to be corrected. Returns the session.
+    pub fn leave_unanswered_chat(&mut self, slot: &DraftKey) -> Option<SessionId> {
         let sent = self.snapshot.latest_submission(slot);
         let unanswered = sent.filter(|record| !matches!(record.state, SubmissionState::Rejected { .. }));
-        if let Some(session) = unanswered.and_then(|record| record.submission.session_id.clone()) {
-            self.bind_chat(slot, &session);
-        }
+        let session = unanswered.and_then(|record| record.submission.session_id.clone())?;
+        self.bind_chat(slot, &session);
+        Some(session)
     }
 
     /// [`Self::leave_unanswered_chat`] for a first prompt that was not handed to the engine yet.
-    pub fn leave_unsent_chat(&mut self, prepared: &mut PreparedPrompt) {
+    pub fn leave_unsent_chat(&mut self, prepared: &mut PreparedPrompt) -> Option<SessionId> {
         let PromptSubmissionSnapshot { session_id, directory, text, .. } = &prepared.submission;
-        let Some(session) = session_id.clone().filter(|_| prepared.key.session.is_none()) else { return };
+        let session = session_id.clone().filter(|_| prepared.key.session.is_none())?;
         self.snapshot.chat_used(session.clone(), directory.clone(), Some(text.as_str()));
         self.bind_chat(&prepared.key, &session);
-        prepared.key.session = Some(session);
+        prepared.key.session = Some(session.clone());
+        Some(session)
     }
 
     /// The new chat of `slot` became `session`, in this one step: the submissions sent there from the slot,

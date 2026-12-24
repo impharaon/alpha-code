@@ -71,14 +71,17 @@ impl Own<'_, ConversationScope> {
     ) {
         let taken = standing.is_current() || receipt.definitely_refused();
         let receipt = if taken { receipt } else { PromptReceipt::unanswered() };
+        let sent_in = self.session.snapshot().submissions.get(message_id).map(|record| record.key.clone());
         // A submission the session domain no longer holds went with a data clear.
         let Ok(outcome) = self.session.settle_prompt_submission(message_id, receipt) else { return };
         match outcome {
             SubmitOutcome::Admitted { .. } => effects.look_again(ConversationEffect::Admitted),
             SubmitOutcome::Rejected { error, .. } => {
                 // The draft it left from has been replaced, so no page still holds this refusal.
-                if !self.session.snapshot().submissions.contains_key(message_id) {
-                    effects.raise(HostEffect::Tell { window, error: HostError::PromptRefused(error) });
+                if let Some(key) = sent_in
+                    && !self.session.snapshot().submissions.contains_key(message_id)
+                {
+                    effects.raise(ConversationEffect::Refused { key, error: HostError::PromptRefused(error) });
                 }
             }
             SubmitOutcome::Unconfirmed { .. } => {
@@ -122,6 +125,7 @@ impl HostCore {
             self.kernel.redraw();
             self.conversation.waiting.iter_mut().for_each(|send| send.prepared.follow(&started));
             let StartedChat { slot, session } = started;
+            self.conversation.chat_became(&slot, session.clone());
             if self.draft_key(slot.window).as_ref() == Some(&slot)
                 && let Some(chat) = self.windows.get_mut(&slot.window).and_then(|state| state.chat.as_mut())
             {
@@ -136,11 +140,21 @@ impl HostCore {
         let slot = DraftKey { window, workspace, session: None };
         let ConversationScope { session, waiting, .. } = &mut self.conversation;
         // They go on waiting as the prompts of the session they start.
-        waiting
-            .iter_mut()
-            .filter(|send| send.key() == &slot)
-            .for_each(|send| session.leave_unsent_chat(&mut send.prepared));
-        self.conversation.session.leave_unanswered_chat(&slot);
+        let waiting = waiting.iter_mut().filter(|send| send.key() == &slot);
+        let unsent = waiting.filter_map(|send| session.leave_unsent_chat(&mut send.prepared)).last();
+        if let Some(session) = self.conversation.session.leave_unanswered_chat(&slot).or(unsent) {
+            self.conversation.chat_became(&slot, session);
+        }
+    }
+
+    /// The window of the chat `key` says why a message of it was refused: at once while it is in that chat, and
+    /// otherwise when it is back there.
+    pub(in crate::application) fn tell_of_send(&mut self, key: DraftKey, error: HostError) {
+        if self.draft_key(key.window).as_ref() == Some(&key) {
+            self.windows.tell(key.window, error);
+        } else {
+            self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Refused(error)));
+        }
     }
 
     /// Sends the draft of `key` as it is now, on the model its chat is on by `settings`. A press is a send: while
@@ -163,14 +177,15 @@ impl HostCore {
             Some(SendCheck::Nothing) => return Ok(()),
             Some(SendCheck::Ready { model, variant }) => (model, variant, true),
             Some(SendCheck::Blocked(reason)) if !(an_engine_may_help(reason) && self.server.engine().is_some()) => {
-                self.own::<ConversationScope>().say_unsent(window, Some(SendNotice::Blocked(reason)));
+                let why = Unsent::Stopped(SendNotice::Blocked(reason));
+                self.own::<ConversationScope>().say_unsent(key, Some(why));
                 return Ok(());
             }
             None | Some(SendCheck::Blocked(_)) => {
                 (asked.explicit.as_ref().map(ModelKey::engine_ref), asked.variant.clone(), false)
             }
         };
-        self.own::<ConversationScope>().say_unsent(window, None);
+        self.conversation.unsent.remove(&key);
         let ConversationScope { session, waiting, .. } = &mut self.conversation;
         session.apply(codepuppy_session::Command::SetDraftModel { key: key.clone(), model, variant })?;
         let before = waiting.iter().rfind(|send| send.key() == &key).map(|send| &send.prepared);
@@ -386,11 +401,11 @@ impl HostCore {
         Ok(queued?)
     }
 
-    /// The message of `send` does not go out: the window says `why`, and nothing of it is lost.
+    /// The message of `send` does not go out: its chat says `why`, and nothing of it is lost.
     fn come_back(&mut self, send: WaitingSend, why: SendNotice) {
         self.kernel.redraw();
+        self.own::<ConversationScope>().say_unsent(send.key().clone(), Some(Unsent::Stopped(why)));
         self.give_back(send.window, send.prepared);
-        self.own::<ConversationScope>().say_unsent(send.window, Some(why));
     }
 
     /// What `window` wrote in `prepared` is in the draft of its chat again. A closed window threw its drafts away.
@@ -446,11 +461,11 @@ impl HostCore {
         self.conversation.waiting.len() < before
     }
 
-    /// Goes on with `send`, whose press was long ago: what stops it now is told to its window.
+    /// Goes on with `send`, whose press was long ago: what stops it now is told in its chat.
     fn followed(&mut self, send: WaitingSend, heard: Option<EnginePoll>) {
-        let window = send.window;
+        let key = send.key().clone();
         if let Err(error) = self.go_on_with(send, heard) {
-            self.windows.tell(window, error);
+            self.tell_of_send(key, error);
         }
     }
 }

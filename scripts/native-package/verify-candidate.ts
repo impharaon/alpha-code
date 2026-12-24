@@ -12,11 +12,11 @@
 // beside it for the G10 gate.
 import { Database } from "bun:sqlite"
 import { execFileSync } from "node:child_process"
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { release } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { bundleFiles, machineFolders } from "./build-candidate"
+import { filesBelow } from "./build-candidate"
 import {
   APP_IDS,
   DATA_ROOTS,
@@ -26,8 +26,7 @@ import {
   appBundle,
   engineDirectory,
   executable,
-  forbiddenContents,
-  missingContents,
+  processors,
   type BundleFile,
   type Channel,
 } from "./candidate"
@@ -35,7 +34,7 @@ import { smokeProblems } from "./builds"
 import { detachedFolder, developerFolders, openCandidate, unpack } from "./detached"
 import { REPLY, driveEngine } from "./engine-drive"
 import { repository } from "./engine-runtime"
-import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE } from "./release"
+import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES } from "./release"
 
 /** What a data root holds after a start (`crates/codepuppy-storage/src/layout.rs`). */
 const LAYERS = ["settings.json", "config.jsonc", "credentials", "state", "cache", "runtimes", "opencode", "engine-scratch-cwd", "logs"]
@@ -47,25 +46,21 @@ export const problems: string[] = []
 export const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
 
 /** Every library a Mach-O file of the bundle loads. */
-function linked(files: readonly BundleFile[], bundle: string) {
-  const programs = files.filter((file) => file.bytes.length > 4 && [0xfeedfacf, 0xcafebabe].includes(file.bytes.readUInt32LE(0)))
+export function linked(files: readonly BundleFile[], bundle: string) {
+  const programs = files.filter((file) => processors(file.bytes).length > 0)
   const libraries = programs.flatMap((file) => {
-    const own = run("otool", ["-D", join(bundle, file.path)]).trim().split("\n").slice(1)
-    const loaded = run("otool", ["-L", join(bundle, file.path)]).split("\n").slice(1).map((line) => line.trim().split(" (")[0]!)
-    return loaded.filter((name) => name && !own.includes(name)).map((name) => ({ file: file.path, name }))
+    // A line of its own names the file and, where there are several, the processor. What it is called and what it loads follow it.
+    const said = (what: string) => run("otool", ["-arch", "all", what, join(bundle, file.path)]).split("\n").filter((line) => line && !line.endsWith(":"))
+    const own = said("-D")
+    const loaded = said("-L").map((line) => line.trim().split(" (")[0]!)
+    return loaded.filter((name) => !own.includes(name)).map((name) => ({ file: file.path, name }))
   })
-  for (const { file, name } of libraries) expect(/^(\/usr\/lib|\/System\/Library)\//.test(name), `${file} loads ${name}, which is no part of macOS`)
-  return { programs: programs.map((file) => file.path), libraries: [...new Set(libraries.map((library) => library.name))].sort() }
-}
-
-/** What else can be said of the opened bundle without running it: what it holds, its identity and its signature. */
-function inspect(bundle: string, files: readonly BundleFile[]) {
-  problems.push(...missingContents(new Set(files.map((file) => file.path))), ...forbiddenContents(files, machineFolders()))
-  const plist = JSON.parse(run("plutil", ["-convert", "json", "-o", "-", join(bundle, "Contents/Info.plist")]))
-  const channel = (Object.keys(APP_IDS) as Channel[]).find((name) => APP_IDS[name] === plist.CFBundleIdentifier)
-  if (!channel) throw new Error(`${plist.CFBundleIdentifier} is the identifier of no channel`)
-  run("codesign", ["--verify", "--deep", "--strict", bundle])
-  return channel
+  const outside = libraries.filter(({ name }) => !/^(\/usr\/lib|\/System\/Library)\//.test(name))
+  return {
+    programs: programs.map((file) => file.path),
+    libraries: [...new Set(libraries.map((library) => library.name))].sort(),
+    problems: [...new Set(outside.map(({ file, name }) => `${file} loads ${name}, which is no part of macOS`))],
+  }
 }
 
 interface Seen {
@@ -143,7 +138,7 @@ function olderClient(home: string, channel: Channel) {
   return () => {
     clearInterval(writer)
     const changed = Object.entries(documents).filter(([name, text]) => readFileSync(join(root, name), "utf8") !== text)
-    const added = bundleFiles(root).map((file) => file.path).filter((path) => !(path in documents) && !path.startsWith("state/packages.db"))
+    const added = filesBelow(root).map((file) => file.path).filter((path) => !(path in documents) && !path.startsWith("state/packages.db"))
     expect(changed.length === 0 && added.length === 0, `the older client's files changed: ${[...changed.map(([name]) => name), ...added].join(", ")}`)
     const rows = (ledger.query("SELECT COUNT(*) AS count FROM packages").get() as { count: number }).count
     const integrity = (ledger.query("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check
@@ -190,10 +185,13 @@ export function foreign(what: string, watched: Watched, folder: string, develope
 async function main() {
   const { values } = parseArgs({ options: { bundle: { type: "string" }, evidence: { type: "string" } } })
   if (!values.bundle) throw new Error("--bundle names the application to check")
-  const { bundle, candidate, files, runtime, manifest, published, archive, cargoLock, cargoLockSha256, trusted } = openCandidate(values.bundle)
+  const opened = openCandidate(values.bundle)
+  const { bundle, candidate, files, runtime, manifest, documents, archive, cargoLock, cargoLockSha256, trusted } = opened
+  const { channel } = candidate
   const developer = developerFolders()
-  const channel = inspect(bundle, files)
+  run("codesign", ["--verify", "--deep", "--strict", bundle])
   const links = linked(files, bundle)
+  problems.push(...links.problems)
   if (problems.length > 0) throw new Error(`the candidate is not run:\n${problems.join("\n")}`)
 
   const folder = detachedFolder("native-candidate")
@@ -203,7 +201,7 @@ async function main() {
       return join(folder, name)
     }
     const [home, elsewhere, work, temporary] = ["home", "other-root", "work", "tmp"].map(at) as [string, string, string, string]
-    const app = unpack(bundle, join(folder, "Applications"))
+    const app = unpack(opened, join(folder, "Applications"))
 
     const environment = { HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: temporary, NODE_PATH: "" }
     const sealed = `(version 1)(allow default)${developer.map((path) => `(deny file-read* file-write* (subpath ${JSON.stringify(path)}))`).join("")}`
@@ -241,7 +239,7 @@ async function main() {
     expect(!existsSync(join(dataRoot, "runtimes/engine")), "an engine was put into the data root")
 
     // Everything in the home that was not there before is the channel's own root or the folder for new projects.
-    const made = bundleFiles(home).map((file) => file.path)
+    const made = filesBelow(home).map((file) => file.path)
     const root = dataRoot.slice(home.length + 1)
     const ours = made.filter((path) => path.startsWith(`${root}/`))
     const strays = made.filter((path) => !path.startsWith(`${root}/`) && !path.startsWith(`${root.replace(DATA_ROOTS[channel], APP_IDS[channel])}/`))
@@ -284,7 +282,7 @@ async function main() {
         node: `${ENGINE_DIRECTORY}/${ENGINE_FILES.node}`,
       },
       release: {
-        manifestSha256: new Bun.CryptoHasher("sha256").update(readFileSync(join(published, MANIFEST_FILE))).digest("hex"),
+        manifestSha256: new Bun.CryptoHasher("sha256").update(documents[MANIFEST_FILE]!).digest("hex"),
         sbomSha256: manifest.sbom.sha256,
         /** Where the lock file of the bill is, so that the bill can be made again after the dependencies went on. */
         candidateBuildCommit: runtime.sourceCommit,
@@ -294,7 +292,7 @@ async function main() {
       },
       signing: { manifestKey: "test", developerId: candidate.macSigning.signed, notarized: candidate.macSigning.notarized },
       execution: {
-        installedFrom: archive.slice(published.length + 1),
+        installedFrom: basename(archive),
         headless: { starts: starts.length, exit: Math.max(...starts.map((one) => one.code)), said: starts[0]!.out, developerFolders: "refused by the kernel", ...headlessSeen },
         engine: {
           exit: Math.max(...smokes.map((one) => one.code)), starts: smokes.length, version: runtime.engine, node: runtime.node, buildId: runtime.buildId, sdkMode: runtime.sdkMode,
@@ -319,8 +317,9 @@ async function main() {
       evidence.platforms = { ...evidence.platforms, "macOS-arm64": facts }
       const samples = join(resolve(values.evidence), SAMPLES)
       mkdirSync(samples, { recursive: true })
-      for (const name of [MANIFEST_FILE, `${MANIFEST_FILE}.sig`, TRUST_FILE, manifest.updater.feeds[0].filename]) cpSync(join(published, name), join(samples, name))
-      cpSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), join(samples, RUNTIME_MANIFEST))
+      // As they were opened: another candidate may stand there by now.
+      for (const [name, bytes] of Object.entries(documents)) writeFileSync(join(samples, name), bytes)
+      writeFileSync(join(samples, RUNTIME_MANIFEST), files.find((file) => file.path === `${ENGINE_DIRECTORY}/${RUNTIME_MANIFEST}`)!.bytes)
       // The bill is made again from it after the dependencies went on and the commit of the candidate was squashed away.
       writeFileSync(join(samples, "Cargo.lock"), cargoLock)
       writeFileSync(file, `${JSON.stringify(evidence, null, 2)}\n`)

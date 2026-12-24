@@ -7,7 +7,8 @@ import { join } from "node:path"
 import { readG10Inputs } from "../../../../scripts/native-architecture/g10"
 import "../../../../scripts/native-architecture/t24-parity.cases"
 import { readWireInputs } from "../../../../scripts/native-architecture/wire"
-import { MANIFEST_FILE, SAMPLES } from "../../../../scripts/native-package/release"
+import { MANIFEST_FILE, RELEASED_VERSION, SAMPLES } from "../../../../scripts/native-package/release"
+import released from "../../package.json"
 import { checkSelectedModel, preflightBlockReason, preferredModelRef } from "../renderer/codepuppy-ui/model-default-core"
 import { createEngineClient } from "../renderer/services/engine-client"
 
@@ -74,4 +75,8 @@ test("the updater of today reads the feed and would fetch the archive", () => {
   const chosen = provider.findFile(offered, "zip", ["pkg", "dmg"])
   const archive = artifacts.find((file: { kind: string }) => file.kind === "updater-archive")
   expect([chosen.url.pathname, chosen.info.sha512, chosen.info.size]).toEqual([`/${archive.filename}`, archive.sha512, archive.size])
+})
+
+test("a native release has to be newer than this client", () => {
+  expect(RELEASED_VERSION).toBe(released.version)
 })

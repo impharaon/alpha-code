@@ -59,7 +59,8 @@ async function main() {
   if (!values.bundle) throw new Error("--bundle names the application to measure")
   const runs = Number(values.runs)
   if (!Number.isInteger(runs) || runs < contract.minimumRuns) throw new Error(`--runs is a whole number from ${contract.minimumRuns}`)
-  const { bundle, candidate, runtime } = openCandidate(values.bundle)
+  const opened = openCandidate(values.bundle)
+  const { candidate, runtime } = opened
   const problems = sourceProblems(candidate)
   if (problems.length > 0) throw new Error(problems.join("\n"))
   const built = await buildReleaseTest(DRIVER, candidate.channel, candidate.buildId)
@@ -73,7 +74,7 @@ async function main() {
   const files = Object.fromEntries(["candidate", "testProgram"].map((name) => [name, { firstStartOfACopy: [] as number[], nextStartFromDisk: [] as number[] }]))
   let driver: string | undefined
   try {
-    const unpacked = unpack(bundle, join(folder, "unpacked"))
+    const unpacked = unpack(opened, join(folder, "unpacked"))
     for (let run = 0; run < runs; run++) {
       const copies = join(folder, `${run}-copies`)
       mkdirSync(copies, { recursive: true })

@@ -54,7 +54,7 @@ test("the real tree and its evidence hold", () => {
   expect(checkG10(files, inputs)).toEqual({
     proofs: 6,
     tests: 7,
-    refused: 15,
+    refused: 18,
     platforms: { "macOS-arm64": "verified-detached-candidate", "Windows-x64": "contracts-verified" },
   })
 })
@@ -100,15 +100,33 @@ test("a candidate holds nothing of Electron, of the TypeScript desktop or of a d
     ["/Users/somebody/", engine(ENGINE_FILES.fence), "/Users/somebody/fence.node"],
     ["/home/runner/", engine(ENGINE_FILES.engine), "/home/runner/work"],
   ]
+  const secrets: [string, string][] = [
+    ["a private key", `-----BEGIN RSA PRIVATE${" "}KEY-----\\n${"A".repeat(64)}`],
+    ["a token of GitHub", ["gh", "o_", "a".repeat(36)].join("")],
+    ["a key of a model provider", ["sk", "-or-v1-", "0".repeat(64)].join("")],
+    ["a key of a model provider", ["sk", "-ant-api03-", "x".repeat(80)].join("")],
+    ["a key of Google", ["AI", "za", "b".repeat(35)].join("")],
+    ["a token of Slack", ["xo", "xb-", "1".repeat(12), "-", "2".repeat(12), "-", "d".repeat(24)].join("")],
+    ["a token of npm", ["npm", "_", "c".repeat(36)].join("")],
+    ["an address with a password", ["https://robot:", "hunter2", "@registry.example/"].join("")],
+  ]
+  // Also where a publisher built the file, and its words are not repeated.
+  for (const [why, text] of secrets) for (const path of [engine(ENGINE_FILES.engine), engine("assets/some-package/index.js")]) expect(forbiddenContents(at(path, text), machine), why).toEqual([`${path}: holds ${why}`])
   for (const [why, path, text] of refused) expect(forbiddenContents(at(path, text), machine), path).toEqual([expect.stringContaining(why)])
   // Taking the variable away, comparing it, and the published files of others are none of that.
   const allowed: [string, string][] = [
     [engine(ENGINE_FILES.entry), "delete process.env.ELECTRON_RUN_AS_NODE"],
     [engine(ENGINE_FILES.entry), `if (env.ELECTRON_RUN_AS_NODE === "1") leave()`],
     [engine("assets/web-tree-sitter/tree-sitter.wasm"), "/Users/runner/work/tree-sitter"],
+    // How a program looks that knows the beginnings of such tokens, to take them out of what it sends.
+    [`Contents/MacOS/${PRODUCT_NAMES.prod}`, "xoxb-xoxa-xoxp-xoxr-xoxs-constraintsallowed_toolsprivate-key-blockopenai-anthropic-key"],
+    [engine("assets/some-package/index.js"), "-----BEGIN PRIVATE KEY----- is how a key begins"],
+    [engine(ENGINE_FILES.engine), "https://user:${password}@example.org and https://example.org/a:b@c"],
   ]
   for (const [path, text] of allowed) expect(forbiddenContents(at(path, text), machine), text).toEqual([])
-  expect(missingContents(new Set()).length).toBe(Object.keys(ENGINE_FILES).length + 5)
+  expect(missingContents(new Set(), "prod").length).toBe(Object.keys(ENGINE_FILES).length + 9)
+  // The program of another channel is not the one a package of this channel starts.
+  expect(missingContents(new Set([`Contents/MacOS/${PRODUCT_NAMES.beta}`]), "prod")).toContain(`Contents/MacOS/${PRODUCT_NAMES.prod}: missing`)
 })
 
 test("a package keeps the names the native code looks for", () => {
@@ -224,6 +242,10 @@ test("the feed names the files of the release, and says which installed version 
   expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.0.9" })).toEqual([])
   // Such a client does not take this one: it has a newer version already. A release that replaces it needs a higher one.
   expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.3.10" })).toEqual([`${version} is not newer than the installed 0.3.10`])
+  const order = ["0.3.10", "0.4.0-alpha.1", "0.4.0-beta.1", "0.4.0-beta.2", "0.4.0-beta.10", "0.4.0", "0.4.1-beta.1", "0.10.0"]
+  for (const [at, installed] of order.entries())
+    for (const [than, offered] of order.entries())
+      expect(feedBridgeProblems({ feed: feed.replace(version, offered), platform: "darwin", artifacts, installed }), `${offered} over ${installed}`).toEqual(than > at ? [] : [`${offered} is not newer than the installed ${installed}`])
 })
 
 test("a platform is verified by facts of its own only, and leaves no process behind", () => {

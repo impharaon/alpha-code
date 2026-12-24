@@ -26,10 +26,10 @@ import { homedir, tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
-import { archiveApplication, assembleApplication, buildDesktop, bundleFiles, cargoTarget, clientVersion } from "./build-candidate"
+import { archiveApplication, assembleApplication, buildDesktop, cargoTarget, clientVersion, filesBelow } from "./build-candidate"
 import { APP_IDS, DATA_ROOTS, RUNTIME_MANIFEST, appBundle, engineDirectory, executable, identityProblems, releaseFile, type Channel } from "./candidate"
 import { smokeProblems } from "./builds"
-import { detachedFolder, developerFolders, unpack } from "./detached"
+import { detachedFolder, developerFolders, openCandidate, unpack } from "./detached"
 import { repository } from "./engine-runtime"
 import { artifact, feedBridgeProblems, feedName, updaterFeed } from "./release"
 import { DEFAULT_RELEASE_REPO } from "./release-manifest"
@@ -60,7 +60,7 @@ async function until<T>(what: string, seconds: number, ready: () => T | undefine
 const plistOf = (bundle: string) => run("plutil", ["-convert", "xml1", "-o", "-", join(bundle, "Contents/Info.plist")])
 const versionOf = (bundle: string, plist = "Contents/Info.plist", key = "CFBundleShortVersionString") => run("plutil", ["-extract", key, "raw", "-o", "-", join(bundle, plist)]).trim()
 /** Each file below `folder` by its digest. */
-const digests = (folder: string) => Object.fromEntries(bundleFiles(folder).map((file) => [file.path, createHash("sha256").update(file.bytes).digest("hex")]))
+const digests = (folder: string) => Object.fromEntries(filesBelow(folder).map((file) => [file.path, createHash("sha256").update(file.bytes).digest("hex")]))
 
 /** Gives `bundle` the identity of a run. Whatever the system starts of it lives in `home`, though nothing here has it do so. */
 function disguise(bundle: string, home: string) {
@@ -216,9 +216,10 @@ async function main() {
     let channel = RELEASED
     let holds = "the application of the candidate"
     if (values.bundle) {
-      channel = JSON.parse(readFileSync(join(dirname(resolve(values.bundle)), "candidate.json"), "utf8")).channel
+      const opened = openCandidate(values.bundle)
+      channel = opened.candidate.channel
       hold(appBundle(channel) === appBundle(RELEASED), `a client of the channel ${channel} does not take the place of ${appBundle(RELEASED)}`)
-      unpack(values.bundle, dirname(native))
+      unpack(opened, dirname(native))
     } else {
       holds = "the program of this tree, without an engine"
       assembleApplication(native, await buildDesktop(RELEASED, cargoTarget("native267", RELEASED, join(folder, "cargo"))), RELEASED, clientVersion())

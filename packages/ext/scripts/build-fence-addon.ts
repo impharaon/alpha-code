@@ -74,6 +74,9 @@ export function buildFenceAddon(options: BuildFenceAddonOptions): BuildFenceAddo
     "-O2",
     "-fPIC",
     "-shared",
+    // 模块自己的名字默认是产物路径;给固定的,产物里就不留本机目录。
+    "-install_name",
+    `@rpath/${FENCE_ADDON_BASENAME}`,
     ...archs.flatMap((arch) => ["-arch", arch]),
     "-mmacosx-version-min=11.0",
     "-undefined",

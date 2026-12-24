@@ -10,8 +10,8 @@
 // another. Nothing is published here, and the manifest is signed with a key that is made for this one build and kept nowhere.
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
-import { chmodSync, cpSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { parseMacSigningOutputs } from "./release-manifest"
@@ -35,14 +35,16 @@ import {
   forbiddenContents,
   identityProblems,
   missingContents,
+  processorProblems,
   releaseFile,
+  tellingProblems,
   versionProblems,
   type BundleFile,
   type Channel,
 } from "./candidate"
 import { buildEngineRuntime, repository } from "./engine-runtime"
 import { exchange, holding, strangers } from "./place"
-import { TRUST_FILE, artifact, releaseProblems, testTrust, writeRelease } from "./release"
+import { MANIFEST_FILE, TRUST_FILE, artifact, releaseProblems, testTrust, writeRelease } from "./release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
 
 const workspace = join(repository, "codepuppy-desktop")
@@ -57,17 +59,45 @@ const sourceTree = (): SourceTree => ({
   rustSdk: readJson("scripts/native-architecture/baseline/rust-workspaces.json").classes.engineNative.registered,
 })
 
-/** The files of a bundle, by path. A link would lead out of what is signed, so there is none. */
-export function bundleFiles(bundle: string): BundleFile[] {
-  return [...new Bun.Glob("**/*").scanSync({ cwd: bundle, dot: true, onlyFiles: true, followSymlinks: false })]
+/** The files below `folder`, by path. What is a link is left out. */
+export function filesBelow(folder: string): BundleFile[] {
+  return [...new Bun.Glob("**/*").scanSync({ cwd: folder, dot: true, onlyFiles: true, followSymlinks: false })]
     .sort()
-    .map((path) => ({ path, bytes: readFileSync(join(bundle, path)) }))
+    .map((path) => ({ path, bytes: readFileSync(join(folder, path)) }))
 }
 
-/** The folders of this machine that a candidate must not name. */
-export const machineFolders = () => {
+/** The files of a bundle, by path. It holds nothing else: a link would lead out of what its digest speaks of. */
+export function bundleFiles(bundle: string): BundleFile[] {
+  const others = readdirSync(bundle, { recursive: true, withFileTypes: true }).filter((entry) => !entry.isFile() && !entry.isDirectory())
+  const named = others.map((entry) => `${relative(bundle, join(entry.parentPath, entry.name))}: is ${entry.isSymbolicLink() ? "a link" : "no file"}, and an application has files only`)
+  if (named.length > 0) throw new Error(named.sort().join("\n"))
+  return filesBelow(bundle)
+}
+
+/** `folder` as whoever names it may write it: as it was given, by its real path, and with or without the link macOS has in front. */
+export function spellings(folder: string) {
+  const given = resolve(folder)
+  const real = existsSync(given) ? realpathSync(given) : given
+  return [...new Set([given, real].flatMap((path) => {
+    const short = path.replace(/^\/private(?=\/(var|tmp|etc)\/)/, "")
+    return [path, short, /^\/(var|tmp|etc)\//.test(short) ? `/private${short}` : short]
+  }).flatMap((path) => [path, encodeURI(path)]))]
+}
+
+/** Folders everybody has: a file that names one says nothing of this machine. */
+const COMMON = ["/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]
+/** The folders of this machine that a candidate must not name, and `more` of them, in every spelling. */
+export const machineFolders = (...more: string[]) => {
   const cargo = [process.env.CARGO_HOME, process.env.RUSTUP_HOME, process.env.CARGO_TARGET_DIR]
-  return [...new Set([repository, realpathSync(repository), homedir(), ...cargo].filter((folder): folder is string => !!folder))]
+  const folders = [repository, homedir(), tmpdir(), ...cargo, ...more].filter((folder): folder is string => !!folder)
+  return [...new Set(folders.flatMap(spellings))].filter((folder) => !COMMON.includes(folder))
+}
+
+/** What differed from the commit: its own files by name. Of the others only how many: what else lies around is nobody's business. */
+export function changedFiles(status: string) {
+  const lines = status.split("\n").filter(Boolean)
+  const known = lines.filter((line) => !/^(\?\?|A.) /.test(line)).map((line) => line.slice(3).split(" -> ")[0]!)
+  return known.length === lines.length ? known : [...known, `(${lines.length - known.length} files in no commit)`]
 }
 
 export function runtimeManifest(engine: string, facts: Pick<RuntimeManifest, "version" | "buildId" | "sourceCommit" | "node" | "engine">): RuntimeManifest {
@@ -117,7 +147,8 @@ const git = (...args: string[]) => run("git", args, repository).trim()
 async function cargoRelease(command: string[], channel: Channel, target: string) {
   const [cargoHome, rustupHome] = [process.env.CARGO_HOME ?? join(homedir(), ".cargo"), process.env.RUSTUP_HOME ?? join(homedir(), ".rustup")]
   // The last matching prefix counts, so the widest comes first.
-  const folders = [[homedir(), "/home"], [rustupHome, "/rustup"], [cargoHome, "/cargo"], [target, "/target"], [repository, "/source"]] as const
+  const folders = ([[homedir(), "/home"], [tmpdir(), "/temporary"], [rustupHome, "/rustup"], [cargoHome, "/cargo"], [target, "/target"], [repository, "/source"]] as const)
+    .flatMap(([folder, name]) => spellings(folder).map((spelled) => [spelled, name] as const))
   const env = {
     ...process.env,
     CODEPUPPY_NATIVE_CHANNEL: channel,
@@ -204,7 +235,7 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
   const sourceCommit = git("rev-parse", "HEAD")
   // The bill and the manifest of one commit say one time, whenever they are made.
   const timestamp = new Date(git("show", "-s", "--format=%cI", "HEAD")).toISOString()
-  const modified = git("status", "--porcelain", "--untracked-files=all").split("\n").filter(Boolean)
+  const modified = changedFiles(run("git", ["status", "--porcelain", "--untracked-files=all"], repository))
 
   const staging = join(dirname(out), `.staging-${process.pid}`)
   /** Becomes the folder of the candidate as it is. */
@@ -230,12 +261,13 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
 
     const files = bundleFiles(bundle)
     const paths = new Set(files.map((file) => file.path))
+    const folders = machineFolders(dirname(out), target)
     // The program is asked, because nothing else shows which version was compiled into it. It draws a frame nobody sees, without a
     // key store or a network, on a data root that goes away with the staging.
     const program = run(executable(bundle), ["--headless-smoke", "--data-root", join(staging, "asked")])
     const plist = readFileSync(join(bundle, "Contents/Info.plist"), "utf8")
     const versions = versionProblems(version, { program, plist, runtimeManifest: runtime.version, bill: JSON.parse(sbom).metadata.component.version })
-    const problems = [...missingContents(paths), ...forbiddenContents(files, machineFolders()), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...versions]
+    const problems = [...missingContents(paths, channel), ...forbiddenContents(files, folders), ...processorProblems(files), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...versions]
     if (problems.length > 0) throw new Error(`this is no candidate:\n${problems.join("\n")}`)
 
     const release = join(made, "release")
@@ -289,6 +321,8 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
       macSigning: signing,
     }
     writeFileSync(join(made, "candidate.json"), `${JSON.stringify(candidate, null, 2)}\n`)
+    const telling = [join("release", MANIFEST_FILE), "candidate.json"].flatMap((file) => tellingProblems(file, readFileSync(join(made, file), "utf8"), folders))
+    if (telling.length > 0) throw new Error(`this is no candidate:\n${telling.join("\n")}`)
     // What stood here is replaced only by a candidate that passed, and goes with the staging.
     exchange(made, out)
     console.log(JSON.stringify(candidate, null, 2))

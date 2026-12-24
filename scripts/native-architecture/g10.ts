@@ -223,7 +223,7 @@ function checkScripts(scripts: Map<string, string>, report: Report) {
     "verify-t22-t25.ts": ["openCandidate(", "unpack(opened,"],
     "run-benchmarks.ts": ["openCandidate(", "unpack(opened,"],
     // Who is replaced and who takes the place, and what is seen before a released client is started and before it installs.
-    "verify-upgrade.ts": ["unpack(opened,", "= identityProblems(", `"a keychain is in reach"`, "= await offer(native, true)", "smokeProblems(", "request.targetBundleURL", "!request.launchAfterInstallation"],
+    "verify-upgrade.ts": ["unpack(opened,", "= replacementProblems(", `"a keychain is in reach"`, "untouched(when)", "flatMap(applicationsIn)", "arrived() &&", "= await offer(native, true)", "smokeProblems(", "request.targetBundleURL", "!request.launchAfterInstallation"],
   }
   for (const [name, calls] of Object.entries(uses)) {
     const text = scripts.get(name) ?? ""

@@ -54,7 +54,7 @@ gate slot -- cargo test --manifest-path codepuppy-desktop/Cargo.toml --locked --
 | [conversions.json](corpus/conversions.json) | 8 个外部插件转换和 2 个暂存后被改动的情形，记录转换器的原始输出字节 |
 | [record-conversions.ts](corpus/record-conversions.ts) | 有意修改转换器之后，重写上一文件里的 `recorded` 部分 |
 
-转换样本取自仓库已固定来源的 `codex:temporal` 与 `claude:grafana-mcp`（[provenance.json](../../../packages/ui-mac/test-fixtures/plugin-helper/standard/provenance.json)），其余为受控变体。预期的错误码、调用策略和密钥都是手写的，不是从被测程序抄来的。
+转换样本取自仓库已固定来源的 `codex:temporal` 与 `claude:grafana-mcp`（[provenance.json](../../../packages/ext/test-fixtures/plugin-helper/standard/provenance.json)），其余为受控变体。预期的错误码、调用策略和密钥都是手写的，不是从被测程序抄来的。
 
 ## 覆盖
 

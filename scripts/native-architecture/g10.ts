@@ -79,6 +79,9 @@ const PROOFS: Proof[] = [
   },
 ]
 
+/** What the replaced client calls itself in its development build (`app.setName`), and nobody's package. */
+const OLDER_DEV_NAME = "Code Puppy Dev"
+
 /** What no candidate may contain, one sample each. */
 const engine = (path: string) => `${ENGINE_DIRECTORY}/${path}`
 const REFUSED: { subject: string; path: string; text: string }[] = [
@@ -193,7 +196,7 @@ function checkLayout(files: Map<string, string>, report: Report) {
   if (open.length > 0 || shared.length > 0) report("package-layout", "older client", DATA_ROOT + ":1", `the native client may use the data folder of the Electron client: ${[...open, ...shared].join(", ")}`)
 
   // The system finds these by their name or by the identifier, whatever the data root is. Electron calls its key `<product> Safe Storage`.
-  const taken = new Set<string>([...Object.values(APP_IDS), ...Object.values(PRODUCT_NAMES).map(name => `${name} Safe Storage`)])
+  const taken = new Set<string>([...Object.values(APP_IDS), ...[...Object.values(PRODUCT_NAMES), OLDER_DEV_NAME].map(name => `${name} Safe Storage`)])
   const sources = [...files].filter(([path]) => /^(apps|crates)\/[^/]+\/src\/(?!.*\btests\b).*\.rs$/.test(path))
   const keys = sources.flatMap(([path, text]) => [...text.matchAll(/KeyStoreLabel::new\(\s*"([^"]*)"/g)].map(found => ({ path, service: found[1]! })))
   if (keys.length === 0) report("package-layout", "key store", APP + ":1", "no key store entry of the native client is named")

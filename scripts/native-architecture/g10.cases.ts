@@ -140,7 +140,7 @@ test("a package has the identity of the released client and shares nothing else 
   expect(found(rust(roots, `BuildChannel::Prod => "com.tide.codepuppy.native"`, `BuildChannel::Prod => "com.tide.codepuppy"`))).toEqual(["package-layout: prod", "package-layout: older client"])
   expect(found(rust(roots, `BuildChannel::Prod => "com.tide.codepuppy.native"`, `BuildChannel::Prod => "com.tide.CodePuppy"`))).toEqual(["package-layout: prod", "package-layout: older client"])
   expect(found(rust(roots, `["com.tide.codepuppy", `, `["com.tide.another", `))).toEqual(["package-layout: older client"])
-  for (const service of ["Code Puppy Safe Storage", "com.tide.codepuppy"]) expect(found(rust(production, `"com.tide.codepuppy.desktop"`, `"${service}"`)), service).toEqual(["package-layout: key store"])
+  for (const service of ["Code Puppy Safe Storage", "Code Puppy Dev Safe Storage", "com.tide.codepuppy"]) expect(found(rust(production, `"com.tide.codepuppy.desktop"`, `"${service}"`)), service).toEqual(["package-layout: key store"])
   expect(found(rust(production, "fn sign_in_client()", "fn kept() { NSUserDefaults::standard(); }\nfn sign_in_client()"))).toEqual(["package-layout: preferences"])
 })
 

@@ -2033,20 +2033,22 @@
     {
       "id": "command.palette",
       "legacyIds": ["command.palette"],
-      "nativeCommands": [],
+      "nativeCommands": ["ChatSearch"],
       "nativeOwnerCrate": "feature-conversation",
       "nativeSourceFiles": [
         "codepuppy-desktop/features/conversation/src/lib.rs",
-        "codepuppy-desktop/apps/desktop/src/application/conversation.rs"
+        "codepuppy-desktop/apps/desktop/src/application/conversation.rs",
+        "codepuppy-desktop/apps/desktop/src/application/window.rs"
       ],
-      "requiredSymbols": ["CHAT_SEARCH", "past_chats"],
+      "requiredSymbols": ["CHAT_SEARCH", "past_chats", "search_chats"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_search_shortcut_leads_to_the_past_chats",
         "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone"
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "没有命令面板和 `mod+k`。对话页能搜索当前文件夹的对话。"
+      "gap": "没有命令面板。`mod+k` 打开对话页上当前文件夹的对话搜索。"
     },
     {
       "id": "session.stop",

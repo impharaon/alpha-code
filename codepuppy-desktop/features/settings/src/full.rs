@@ -1148,6 +1148,7 @@ const fn shortcut_row_key(command: Command) -> &'static str {
         Command::AccountSignIn => "settings/keybind-sign-in",
         Command::SurfaceCustomization => "settings/keybind-mode-extensions",
         Command::SurfaceAutomations => "settings/keybind-mode-automations",
+        Command::ChatSearch => "settings/keybind-search",
         Command::SidebarToggle => "settings/keybind-sidebar-toggle",
         Command::RailToggle => "settings/keybind-rail-toggle",
         Command::SurfaceAccount => "settings/keybind-account-open",

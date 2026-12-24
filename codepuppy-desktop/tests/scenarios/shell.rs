@@ -28,7 +28,7 @@ use codepuppy_ui::frame::{
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{Locale, list_item_key};
 use entrypoints::*;
-use feature_conversation::COMPOSER;
+use feature_conversation::{CHAT_SEARCH, COMPOSER};
 use feature_settings::SettingsSectionTab;
 use feature_workspace::FOLDER_INPUT_KEY;
 use support::*;
@@ -323,6 +323,20 @@ fn the_columns_and_the_modes_have_the_shortcuts_of_the_released_client() {
     }
     key(&mut rt, Key::Command('1'), Mods::CMD);
     assert_eq!(columns(&rt), [true, true], "the chat is as it was left");
+}
+
+/// The search is one shortcut away from every page, and what is typed next is searched for.
+#[test]
+fn the_search_shortcut_leads_to_the_past_chats() {
+    let world = World::new("shell-search");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Automations, WINDOW_SIZE.0);
+    for (typed, holds) in [("first", "first"), (" plan", "first plan")] {
+        key(&mut rt, Key::Command('k'), Mods::CMD);
+        assert!(host.shows(id_of(&rt), Surface::Conversation));
+        type_text(&mut rt, typed);
+        assert_eq!(value(&rt, CHAT_SEARCH), holds, "asked for again, it stays as it is");
+    }
 }
 
 /// A text takes the keys that write in it, the space bar and Return as well, before they press anything. What

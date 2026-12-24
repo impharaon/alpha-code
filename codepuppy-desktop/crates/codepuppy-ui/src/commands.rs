@@ -27,6 +27,7 @@ pub enum Command {
     AccountSignIn,
     SurfaceCustomization,
     SurfaceAutomations,
+    ChatSearch,
     SidebarToggle,
     RailToggle,
     SurfaceAccount,
@@ -44,7 +45,7 @@ pub enum Command {
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 27] = [
+    pub const ALL: [Command; 28] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -59,6 +60,7 @@ impl Command {
         Command::AccountSignIn,
         Command::SurfaceCustomization,
         Command::SurfaceAutomations,
+        Command::ChatSearch,
         Command::SidebarToggle,
         Command::RailToggle,
         Command::SurfaceAccount,
@@ -91,6 +93,7 @@ impl Command {
             Self::AccountSignIn => "account.sign-in",
             Self::SurfaceCustomization => "mode.extensions",
             Self::SurfaceAutomations => "mode.automations",
+            Self::ChatSearch => "command.palette",
             Self::SidebarToggle => "sidebar.toggle",
             Self::RailToggle => "rail.toggle",
             Self::SurfaceAccount => "account.open",
@@ -135,6 +138,7 @@ impl Command {
             Self::WorkspaceChoose => "mod+o",
             Self::SurfaceCustomization => "mod+2",
             Self::SurfaceAutomations => "mod+3",
+            Self::ChatSearch => "mod+k",
             Self::SidebarToggle => "mod+b",
             Self::RailToggle => "mod+shift+b",
             Self::WindowNew => "mod+n",
@@ -171,6 +175,7 @@ impl Command {
             Self::AccountSignIn => Message::AccountSignIn,
             Self::SurfaceCustomization => Message::NavCustomization,
             Self::SurfaceAutomations => Message::NavAutomations,
+            Self::ChatSearch => Message::ConversationSessionsSearch,
             Self::SidebarToggle => Message::CommandSidebarToggle,
             Self::RailToggle => Message::CommandRailToggle,
             Self::SurfaceAccount => Message::NavAccount,
@@ -518,7 +523,7 @@ mod tests {
         for command in Command::ALL {
             assert!(ids.insert(command.id_str()), "{command:?} reuses an id");
         }
-        assert_eq!(ids.len(), 27);
+        assert_eq!(ids.len(), 28);
         for (id, command) in [
             ("mode.extensions", Command::SurfaceCustomization),
             ("account.open", Command::SurfaceAccount),
@@ -547,6 +552,7 @@ mod tests {
         let runs = |key, mods| CommandRegistry::default().lookup(&press(Key::Command(key), mods), KeyPlatform::Mac);
         assert_eq!(runs('2', Mods::CMD), Some(Command::SurfaceCustomization));
         assert_eq!(runs('3', Mods::CMD), Some(Command::SurfaceAutomations));
+        assert_eq!(runs('k', Mods::CMD), Some(Command::ChatSearch));
         assert_eq!(runs('b', Mods::CMD), Some(Command::SidebarToggle));
         assert_eq!(runs('b', Mods::CMD.union(Mods::SHIFT)), Some(Command::RailToggle));
         assert_eq!(['4', '5'].map(|number| runs(number, Mods::CMD)), [None, None], "there are three modes");

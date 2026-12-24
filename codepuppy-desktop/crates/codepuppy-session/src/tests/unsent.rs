@@ -114,6 +114,7 @@ fn only_what_is_not_on_its_way_is_kept() {
     assert_eq!(kept(&sessions).of(chat.session.as_ref()), Some("said and more"));
 }
 
+/// Two windows write in the same chat. What becomes of a message of the one is no word about what was typed in the
 /// other since, before it was sent as well as while it was on its way.
 #[test]
 fn what_becomes_of_a_message_ends_no_newer_text() {
@@ -170,6 +171,22 @@ fn a_text_that_was_given_to_another_window_ends_as_it_is_sent_there() {
     assert_eq!(shown(&mut sessions, &second), "said");
     sessions.submit_prompt(&second, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
     assert_eq!(kept(&sessions).of(first.session.as_ref()), None);
+}
+
+/// A deleted chat takes along what was typed in it, and what a window that still has it says later. One that was
+/// put away keeps it.
+#[test]
+fn a_deleted_chat_keeps_no_text() {
+    let mut sessions = run_with(UnsentTexts::default());
+    let (first, second) = (key(1, Some("ses_1")), key(1, Some("ses_2")));
+    write(&mut sessions, &first, "said to nobody");
+    write(&mut sessions, &second, "half a thought");
+    sessions.apply(Command::ChatGone { session: session("ses_1"), is_deleted: true }).unwrap();
+    sessions.apply(Command::ChatGone { session: session("ses_2"), is_deleted: false }).unwrap();
+    assert_eq!(kept(&sessions).of(first.session.as_ref()), None);
+    write(&mut sessions, &first, "too late");
+    let texts = kept(&sessions);
+    assert_eq!((texts.of(first.session.as_ref()), texts.of(second.session.as_ref())), (None, Some("half a thought")));
 }
 
 /// The first message of a new chat takes nothing back into the next new one, and what is typed after it is

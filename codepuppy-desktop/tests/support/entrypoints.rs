@@ -984,6 +984,13 @@ impl Engine {
         self.state().end_turn(session, "succeeded");
     }
 
+    /// Somebody deletes the chat `session`.
+    pub fn forget(&self, session: &str) {
+        let mut state = self.state();
+        state.publish("session.deleted", &json!({ "sessionID": session }), session);
+        state.chats.remove(session);
+    }
+
     /// Breaks every event stream, as a sleeping computer or a dying connection does.
     pub fn cut_streams(&self) {
         self.state().streams.clear();

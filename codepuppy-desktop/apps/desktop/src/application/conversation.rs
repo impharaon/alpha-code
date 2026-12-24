@@ -520,8 +520,8 @@ impl HostCore {
     }
 
     /// The engine does not have the chat `session` any more, or the user put it away. A window that shows it
-    /// begins a new one.
-    pub(super) fn chat_gone(&mut self, session: SessionId) {
+    /// begins a new one, and what was typed in it goes when it is deleted.
+    pub(super) fn chat_gone(&mut self, session: SessionId, is_deleted: bool) {
         self.kernel.redraw();
         for window in self.windows.ids() {
             if let Some(chat) = self.windows.get_mut(&window).and_then(|state| state.chat.as_mut())
@@ -531,7 +531,7 @@ impl HostCore {
                 self.show_unsent(window);
             }
         }
-        self.conversation.session.apply(codepuppy_session::Command::ChatGone { session }).ok();
+        self.conversation.session.apply(codepuppy_session::Command::ChatGone { session, is_deleted }).ok();
     }
 
     /// The engine that runs asks the user something.

@@ -100,6 +100,7 @@ fn the_text_of_an_edited_message_is_in_the_composer_once_the_engine_took_the_cha
     assert_eq!(sessions.edit_message(&first, &mid("msg_3")), Some(revert));
 }
 
+/// The answer to an edit counts for the composer as it was when the edit was asked for. What was typed or
 /// attached since stays, and the old message can be asked for again.
 #[test]
 fn an_answer_that_comes_late_takes_nothing_that_was_written_since() {

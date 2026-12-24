@@ -407,9 +407,10 @@ pub enum Command {
         session: SessionId,
         name: String,
     },
-    /// The chat `session` was deleted or put away.
+    /// The chat `session` was deleted, or put away: that one keeps what was typed in it.
     ChatGone {
         session: SessionId,
+        is_deleted: bool,
     },
     /// A window opened the chat `session` in `directory`.
     ChatOpened {

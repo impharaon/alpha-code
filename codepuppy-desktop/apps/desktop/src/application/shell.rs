@@ -150,7 +150,7 @@ impl HostCore {
     pub(super) fn shell_effect(&mut self, effect: ShellEffect) -> Result<(), HostError> {
         match effect {
             ShellEffect::Renamed { session, name } => self.chat_renamed(session, name),
-            ShellEffect::Deleted(session) => self.chat_gone(session),
+            ShellEffect::Deleted(session) => self.chat_gone(session, true),
             ShellEffect::Copy { window, text } => {
                 self.windows.ask_system(window, SystemAsk::Copy { text, is_chat: true })
             }

@@ -160,6 +160,7 @@ fn a_message_that_did_not_go_out_is_a_text_that_was_not_sent() {
     quit(host, vec![rt]);
 }
 
+/// A text the disk did not take is not taken for kept: it is written once the disk takes it, without another key.
 /// The end of the application does not wait for a disk that takes nothing.
 #[test]
 fn a_text_that_could_not_be_written_is_written_later() {
@@ -181,6 +182,25 @@ fn a_text_that_could_not_be_written_is_written_later() {
     fill(&mut rt, COMPOSER, " more");
     quit(host, vec![rt]);
     assert!(kept.is_dir());
+}
+
+/// A deleted chat takes along what was typed in it.
+#[test]
+fn a_deleted_chat_leaves_no_text_on_the_disk() {
+    let world = World::new("chat-drafts-deleted");
+    let kept = kept_texts(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "the first message");
+    fill(&mut rt, COMPOSER, "said to nobody");
+    let has = |text: &str| std::fs::read_to_string(&kept).is_ok_and(|kept| kept.contains(text));
+    until(&mut rt, "the text on the disk", |_| has("said to nobody"));
+    world.engine.forget(&session);
+    until(&mut rt, "a new chat", |rt| host_of(rt).chat(id_of(rt)).unwrap().session.is_none());
+    until(&mut rt, "the end of the write", |rt| host_of(rt).pending_background_jobs() == 0);
+    quit(host, vec![rt]);
+    assert!(kept.is_file() && !has("said to nobody"));
 }
 
 /// What cannot be read there is none, and typing goes on; a data clear leaves nothing of it.

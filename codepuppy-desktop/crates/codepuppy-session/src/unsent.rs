@@ -54,6 +54,10 @@ impl UnsentTexts {
         self.0.get(&chat.cloned()).map(String::as_str)
     }
 
+    pub(crate) fn forget(&mut self, chat: SessionId) {
+        self.0.remove(&Some(chat));
+    }
+
     fn keep(&mut self, chat: Option<SessionId>, text: &str) {
         if text.is_empty() {
             self.0.remove(&chat);
@@ -124,7 +128,7 @@ impl Snapshot {
         self.keep_text(&key.session, typed.of(key), &text, typed);
     }
 
-    /// The text `number` of `chat` is `text` now, unless a newer one is kept there.
+    /// The text `number` of `chat` is `text` now, unless a newer one is kept there. A chat that is gone gets none.
     pub(crate) fn keep_text(
         &mut self,
         chat: &Option<SessionId>,
@@ -136,7 +140,9 @@ impl Snapshot {
             return;
         };
         typed.chats.insert(chat.clone(), number);
-        self.unsent.keep(chat.clone(), text);
+        if text.is_empty() || !chat.as_ref().is_some_and(|session| self.is_gone(session)) {
+            self.unsent.keep(chat.clone(), text);
+        }
     }
 
     /// `texts` were kept by an earlier run. What was typed in a chat since goes first.

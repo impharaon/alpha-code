@@ -9,7 +9,7 @@ import { cpus, homedir, loadavg, release, tmpdir, totalmem } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { bundleFiles, machineFolders, runtimeManifest } from "./build-candidate"
 import { manifestProblems, type BuildId, type SdkMode } from "./builds"
-import { APP_BUNDLE, APP_NAME, RUNTIME_MANIFEST, SBOM_FILE, bundleDigest, engineDirectory, versionProblems, type Channel } from "./candidate"
+import { BILL_NAME, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, identityProblems, versionProblems, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
 import { MANIFEST_FILE, TRUST_FILE, releaseProblems } from "./release"
 import { checkSbom, type RuntimeManifest } from "./sbom"
@@ -73,9 +73,10 @@ export function openCandidate(path: string) {
   refuse([
     ...(archive ? [] : ["the release has no archive for macOS arm64"]),
     ...(readFileSync(join(published, SBOM_FILE), "utf8") === sbom ? [] : ["the release and the application carry different bills"]),
-    ...checkSbom(readFileSync(join(published, SBOM_FILE), "utf8"), { name: APP_NAME, version, channel: manifest.channel, timestamp: manifest.publishedAt, cargoLock, runtime }),
+    ...checkSbom(readFileSync(join(published, SBOM_FILE), "utf8"), { name: BILL_NAME, version, channel: manifest.channel, timestamp: manifest.publishedAt, cargoLock, runtime }),
     ...(Bun.deepEquals(runtime, runtimeManifest(engineDirectory(bundle), runtime)) ? [] : ["the runtime manifest does not name the files that are there"]),
     ...(bundleDigest(files) === candidate.bundleSha256 ? [] : ["the bundle is not the one that was built"]),
+    ...identityProblems(manifest.channel, bundle, said.plist),
     ...versionProblems(version, said),
     ...(candidate.buildId === runtime.buildId && candidate.sdkMode === runtime.sdkMode
       ? [] : [`${candidate.buildId} (${candidate.sdkMode}) was asked for, and the engine is that of ${runtime.buildId} (${runtime.sdkMode})`]),
@@ -121,10 +122,10 @@ export function detachedFolder(name: string) {
  * because an archive is only as good as its last check. It is refused when it holds another application than the bundle.
  */
 export function unpack(path: string, folder: string) {
-  const { archive, files } = openCandidate(path)
+  const { archive, files, candidate } = openCandidate(path)
   mkdirSync(folder, { recursive: true })
   run("ditto", ["-x", "-k", archive, folder])
-  const app = join(folder, APP_BUNDLE)
+  const app = join(folder, appBundle(candidate.channel))
   if (!Bun.deepEquals(bundleFiles(app), files)) throw new Error("the archive holds another application than the bundle")
   run("codesign", ["--verify", "--deep", "--strict", app])
   return app

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Runs the T25 matrix of the native desktop on this computer and says what it measured:
 //
-//   bun scripts/native-package/run-benchmarks.ts --bundle <…/CodePuppyNative.app> [--runs 3] [--evidence <folder>]
+//   bun scripts/native-package/run-benchmarks.ts --bundle "<…/Code Puppy.app>" [--runs 3] [--evidence <folder>]
 //
 // Every run is a process of its own (`codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs`): the release build of the
 // candidate's desktop, with a window that is drawn but not shown, over the engine of the unpacked candidate. The model, the account

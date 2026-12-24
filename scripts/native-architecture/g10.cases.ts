@@ -108,20 +108,29 @@ test("a candidate holds nothing of Electron, of the TypeScript desktop or of a d
     [engine("assets/web-tree-sitter/tree-sitter.wasm"), "/Users/runner/work/tree-sitter"],
   ]
   for (const [path, text] of allowed) expect(forbiddenContents(at(path, text), machine), text).toEqual([])
-  expect(missingContents(new Set()).length).toBe(Object.keys(ENGINE_FILES).length + 4)
+  expect(missingContents(new Set()).length).toBe(Object.keys(ENGINE_FILES).length + 5)
 })
 
 test("a package keeps the names the native code looks for", () => {
-  expect(found(rust("crates/codepuppy-platform/src/data_root.rs", `BuildChannel::Beta => "com.tide.codepuppy.native.beta"`, `BuildChannel::Beta => "com.tide.codepuppy.beta"`))).toEqual(["package-layout: beta"])
-  expect(found(rust("crates/codepuppy-platform/src/data_root.rs", `["com.tide.codepuppy", `, `["com.tide.codepuppy.native", `))).toEqual(["package-layout: older client"])
+  expect(found(rust("crates/codepuppy-platform/src/data_root.rs", `BuildChannel::Beta => "com.tide.codepuppy.native.beta"`, `BuildChannel::Beta => "com.tide.codepuppy.preview"`))).toEqual(["package-layout: beta"])
   expect(found(rust("apps/desktop/src/composition/managed_engine.rs", `engine.join("sidecar.js")`, `engine.join("main.js")`))).toEqual([`package-layout: ${ENGINE_FILES.entry}`])
+})
+
+test("a package has the identity of the released client and shares nothing else with it", () => {
+  const [roots, production] = ["crates/codepuppy-platform/src/data_root.rs", "apps/desktop/src/composition/production.rs"]
+  // The native release would open the data of the client it replaces.
+  expect(found(rust(roots, `BuildChannel::Prod => "com.tide.codepuppy.native"`, `BuildChannel::Prod => "com.tide.codepuppy"`))).toEqual(["package-layout: prod", "package-layout: older client"])
+  expect(found(rust(roots, `BuildChannel::Prod => "com.tide.codepuppy.native"`, `BuildChannel::Prod => "com.tide.CodePuppy"`))).toEqual(["package-layout: prod", "package-layout: older client"])
+  expect(found(rust(roots, `["com.tide.codepuppy", `, `["com.tide.another", `))).toEqual(["package-layout: older client"])
+  for (const service of ["Code Puppy Safe Storage", "com.tide.codepuppy"]) expect(found(rust(production, `"com.tide.codepuppy.desktop"`, `"${service}"`)), service).toEqual(["package-layout: key store"])
+  expect(found(rust(production, "fn sign_in_client()", "fn kept() { NSUserDefaults::standard(); }\nfn sign_in_client()"))).toEqual(["package-layout: preferences"])
 })
 
 test("the packaging scripts keep their checks and take nothing from an Electron build", () => {
   const builder = "packaging-script: build-candidate.ts"
   for (const call of ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems("]) expect(found(script("build-candidate.ts", call, "skip(")), call).toEqual([builder])
-  for (const call of ["chooseBuild(", "= clientVersion()", "= versionProblems("]) expect(found(script("build-candidate.ts", call, "skip")), call).toEqual([builder])
-  for (const [name, call] of [["engine-runtime.ts", "placeNode("], ["engine-runtime.ts", "askNode("], ["engine-drive.ts", "= runningProblems("], ["detached.ts", "refuse(manifestProblems("], ["detached.ts", "...versionProblems("]] as const)
+  for (const call of ["chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems("]) expect(found(script("build-candidate.ts", call, "skip")), call).toEqual([builder])
+  for (const [name, call] of [["engine-runtime.ts", "placeNode("], ["engine-runtime.ts", "askNode("], ["engine-drive.ts", "= runningProblems("], ["detached.ts", "refuse(manifestProblems("], ["detached.ts", "...versionProblems("], ["detached.ts", "...identityProblems("]] as const)
     expect(found(script(name, call, "skip")), `${name} ${call}`).toEqual([`packaging-script: ${name}`])
   // Nothing of a candidate is chosen by whoever happens to build it.
   for (const line of [`Bun.which("node")`, "values.node", "values.version", "process.env.CODEPUPPY_SDK_MODE", "process.env.CODEPUPPY_NATIVE_BUILD"]) {

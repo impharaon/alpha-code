@@ -3,7 +3,8 @@
 // - gate-test, proof: the T09/T23 test target is registered, runs by default and skips nothing, and a test of it proves each
 //   part of PROOFS.
 // - bundle-rule: the rules of `scripts/native-package/candidate.ts` refuse every sample of REFUSED and take a plain candidate.
-// - package-layout: a package has the identifiers, folders and names the native code looks for.
+// - package-layout: a package has the folders and names the native code looks for. It has the identity of the released client, so it
+//   takes its place, and shares nothing else with it: not its data root, its key store entries or its preferences.
 // - packaging-script: the builder and the detached check use those rules, and neither takes anything from an Electron build, a Node of
 //   whoever runs it or a version from anywhere but the workspace.
 // - release, sbom: the committed samples of a real candidate verify byte by byte, under the key of that candidate only, and the bill
@@ -19,7 +20,7 @@ import { createHash } from "node:crypto"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { RELEASE_CHANNELS, verifyReleaseManifestBytes, type ReleaseManifestV1 } from "../native-package/release-manifest"
-import { APP_NAME, BUNDLE_IDS, ENGINE_DIRECTORY, ENGINE_FILES, EXECUTABLE, RUNTIME_MANIFEST, SBOM_FILE, forbiddenContents, missingContents } from "../native-package/candidate"
+import { APP_IDS, BILL_NAME, DATA_ROOTS, ENGINE_DIRECTORY, ENGINE_FILES, EXECUTABLE, PRODUCT_NAMES, RUNTIME_MANIFEST, SBOM_FILE, forbiddenContents, missingContents } from "../native-package/candidate"
 import { reportProblems } from "../native-package/benchmarks"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
@@ -169,7 +170,7 @@ function checkBundleRules(report: Report) {
   const plain = names.map(path => ({ path, bytes: Buffer.from(path.endsWith(".js") ? "delete env.ELECTRON_RUN_AS_NODE" : "") }))
   const wrong = [...forbiddenContents(plain, machine), ...missingContents(new Set(names))]
   if (wrong.length > 0) report("bundle-rule", "plain candidate", location, `a plain candidate is refused: ${wrong[0]}`)
-  for (const path of names.filter(name => !/CodeResources|icon\.icns|assets\//.test(name))) {
+  for (const path of names.filter(name => !/CodeResources|assets\//.test(name))) {
     if (missingContents(new Set(names.filter(name => name !== path))).length === 0) report("bundle-rule", path, location, `a candidate without ${path} is not refused`)
   }
 }
@@ -177,13 +178,26 @@ function checkBundleRules(report: Report) {
 function checkLayout(files: Map<string, string>, report: Report) {
   const roots = files.get(DATA_ROOT) ?? ""
   const names = new Map([...(roots.match(/fn native_data_dir[\s\S]*?\n}/)?.[0] ?? "").matchAll(/BuildChannel::(\w+) => "([^"]+)"/g)].map(found => [found[1]!.toLowerCase(), found[2]!]))
-  for (const [channel, identifier] of Object.entries(BUNDLE_IDS)) {
-    if (names.get(channel) !== identifier) report("package-layout", channel, DATA_ROOT + ":1", `the data root of ${channel} is ${names.get(channel)}, its package ${identifier}`)
+  for (const [channel, folder] of Object.entries(DATA_ROOTS)) {
+    if (names.get(channel) !== folder) report("package-layout", channel, DATA_ROOT + ":1", `the data root of ${channel} is ${names.get(channel)}, and its package says ${folder}`)
   }
-  if (names.size !== RELEASE_CHANNELS.length || names.size !== Object.keys(BUNDLE_IDS).length) report("package-layout", "channels", DATA_ROOT + ":1", "a channel has a data root and no package, or a package and no release")
+  if (names.size !== RELEASE_CHANNELS.length || names.size !== Object.keys(DATA_ROOTS).length) report("package-layout", "channels", DATA_ROOT + ":1", "a channel has a data root and no package, or a package and no release")
   const older = [...(roots.match(/ELECTRON_DATA_DIRS[^=]*= \[([^\]]*)\]/)?.[1] ?? "").matchAll(/"([^"]+)"/g)].map(found => found[1]!)
-  const shared = Object.values(BUNDLE_IDS).filter(identifier => older.includes(identifier))
-  if (older.length === 0 || shared.length > 0) report("package-layout", "older client", DATA_ROOT + ":1", `a package has the identifier of the Electron client: ${shared.join(", ") || "none is named"}`)
+  // The replaced client keeps its data in a folder with the identifier both have, so the native one stays out of every folder of that name.
+  const open = Object.values(APP_IDS).filter(identifier => !older.includes(identifier))
+  const shared = [...names.values()].filter(name => older.some(folder => folder.toLowerCase() === name.toLowerCase()))
+  if (open.length > 0 || shared.length > 0) report("package-layout", "older client", DATA_ROOT + ":1", `the native client may use the data folder of the Electron client: ${[...open, ...shared].join(", ")}`)
+
+  // The system finds these by their name or by the identifier, whatever the data root is. Electron calls its key `<product> Safe Storage`.
+  const taken = new Set<string>([...Object.values(APP_IDS), ...Object.values(PRODUCT_NAMES).map(name => `${name} Safe Storage`)])
+  const sources = [...files].filter(([path]) => /^(apps|crates)\/[^/]+\/src\/(?!.*\btests\b).*\.rs$/.test(path))
+  const keys = sources.flatMap(([path, text]) => [...text.matchAll(/KeyStoreLabel::new\(\s*"([^"]*)"/g)].map(found => ({ path, service: found[1]! })))
+  if (keys.length === 0) report("package-layout", "key store", APP + ":1", "no key store entry of the native client is named")
+  for (const { path, service } of keys) if (taken.has(service)) report("package-layout", "key store", path + ":1", `${service} is the key store entry of the Electron client`)
+  for (const [path, text] of sources) {
+    const defaults = text.replace(/^\s*\/\/.*$/gm, "").match(/NSUserDefaults|CFPreferences\w*/)?.[0]
+    if (defaults) report("package-layout", "preferences", path + ":1", `${defaults} is kept by the identifier, which the Electron client has too`)
+  }
 
   const install = files.get(ENGINE)?.match(/fn in_runtimes[\s\S]*?\n    }\n/)?.[0] ?? ""
   for (const path of ["engine", ENGINE_FILES.node, ENGINE_FILES.entry, ENGINE_FILES.fence, dirname(ENGINE_FILES.ext), ENGINE_FILES.office]) {
@@ -193,12 +207,12 @@ function checkLayout(files: Map<string, string>, report: Report) {
 
 function checkScripts(scripts: Map<string, string>, report: Report) {
   const uses = {
-    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems("],
+    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems("],
     "engine-runtime.ts": ["placeNode(", "askNode("],
     "engine-drive.ts": ["= runningProblems("],
     "verify-candidate.ts": ["forbiddenContents(", "missingContents(", "openCandidate(", "unpack(", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "lsof", `"otool"`, "ownedChildrenAfterExit"],
     // What has to hold before anything of a candidate is unpacked or started.
-    "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems("],
+    "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems(", "...identityProblems("],
     "verify-t22-t25.ts": ["openCandidate(", "unpack("],
     "run-benchmarks.ts": ["openCandidate(", "unpack("],
   }
@@ -251,7 +265,7 @@ function checkRelease(files: Map<string, string>, inputs: G10Inputs, report: Rep
   const runtime = JSON.parse(runtimeBytes.toString("utf8")) as RuntimeManifest
   const cargoLock = candidateLock(files, inputs, runtime, report)
   if (cargoLock === undefined) return manifest
-  const input = { name: APP_NAME, version: manifest.version, channel: manifest.channel, timestamp: manifest.publishedAt, cargoLock, runtime }
+  const input = { name: BILL_NAME, version: manifest.version, channel: manifest.channel, timestamp: manifest.publishedAt, cargoLock, runtime }
   const bill = buildSbom(input)
   if (bill !== buildSbom({ ...input, runtime: { ...runtime, files: runtime.files.toReversed() } })) report("sbom", "determinism", SCRIPTS + "/sbom.ts:1", "the bill depends on the order of its inputs")
   for (const problem of checkSbom(bill, input)) report("sbom", "content", SCRIPTS + "/sbom.ts:1", problem)
@@ -316,7 +330,7 @@ function checkPlatforms(files: Map<string, string>, inputs: G10Inputs, manifest:
         "a headless start": headless?.exit === 0 && headless.starts > 1 && /^headless-smoke /.test(headless.said ?? ""),
         "the packaged engine": engine?.exit === 0 && /^\d+\.\d+\.\d+/.test(engine.version ?? "") && String(engine.entry).endsWith(ENGINE_FILES.entry),
         "a session turn": session?.exit === 0 && session.handshake?.withoutPassword === 401 && session.handshake?.withPassword === 200 && !!session.turn?.reply && session.turn?.modelRequests?.length === 1,
-        "a clean data root": Object.values(BUNDLE_IDS).includes(dataRoot?.name) && dataRoot.filesOutside === 0,
+        "a clean data root": Object.values(DATA_ROOTS).includes(dataRoot?.name) && dataRoot.filesOutside === 0,
         "an untouched older client": olderClient?.filesChanged === 0 && olderClient.ledgerIntegrity === "ok" && olderClient.ledgerWritesMeanwhile > 0,
         "no process left": execution?.ownedChildrenAfterExit === 0,
         "a committed source": /^[0-9a-f]{40}$/.test(facts.candidate?.sourceCommit ?? "") && facts.candidate?.modified?.length === 0,

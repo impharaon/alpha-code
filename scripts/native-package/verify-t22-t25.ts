@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Walks one user through a built candidate, away from the repository, and keeps the ids each action has at every layer:
 //
-//   bun scripts/native-package/verify-t22-t25.ts --bundle <…/CodePuppyNative.app> [--benchmarks <t25-benchmarks.json>] [--evidence <folder>]
+//   bun scripts/native-package/verify-t22-t25.ts --bundle "<…/Code Puppy.app>" [--benchmarks <t25-benchmarks.json>] [--evidence <folder>]
 //
 // The journey is `codepuppy-desktop/tests/scenarios/candidate_core_journey.rs`, built here as the candidate's desktop was and run from
 // a folder of its own. It starts the desktop twice, each time as a new process of the operating system over the same data root. The

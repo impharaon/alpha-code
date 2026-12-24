@@ -6,9 +6,9 @@ import { generateKeyPairSync } from "node:crypto"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { bundleFiles, runtimeManifest } from "./build-candidate"
+import { bundleFiles, infoPlist, runtimeManifest } from "./build-candidate"
 import { BUILDS, ENGINE_VERSION, type BuildId } from "./builds"
-import { APP_BUNDLE, APP_NAME, BUNDLE_IDS, ENGINE_FILES, EXECUTABLE, RUNTIME_MANIFEST, SBOM_FILE, bundleDigest, engineDirectory, executable } from "./candidate"
+import { APP_IDS, BILL_NAME, ENGINE_FILES, EXECUTABLE, RUNTIME_MANIFEST, SBOM_FILE, CHANNELS, appBundle, bundleDigest, engineDirectory, executable, identityProblems, releaseFile } from "./candidate"
 import { openCandidate, unpack } from "./detached"
 import { repository } from "./engine-runtime"
 import { MANIFEST_FILE, TRUST_FILE, artifact, testTrust, writeRelease } from "./release"
@@ -36,6 +36,8 @@ interface Other {
   asked?: BuildId
   /** The version a part says, when it is not that of the release. */
   plist?: string
+  /** Changes what the application says of itself. */
+  identity?: (plist: string) => string
   runtime?: string
   bill?: string
   written?: string
@@ -46,10 +48,10 @@ interface Other {
 /** Builds the release and returns its bundle. Whatever `other` changes, the signature, the digests and the bill fit what was made. */
 function candidate(name: string, buildId: BuildId = "native267", other: Other = {}) {
   const out = join(folder, name)
-  const bundle = join(out, APP_BUNDLE)
+  const bundle = join(out, appBundle(CHANNEL))
   const program = `#!/bin/sh\necho ran >> '${mark}'\n`
   write(executable(bundle), program, 0o755)
-  write(join(bundle, "Contents/Info.plist"), `<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${BUNDLE_IDS[CHANNEL]}</string><key>CFBundleExecutable</key><string>${EXECUTABLE}</string><key>CFBundleShortVersionString</key><string>${other.plist ?? VERSION}</string><key>CFBundleVersion</key><string>${other.plist ?? VERSION}</string></dict></plist>`)
+  write(join(bundle, "Contents/Info.plist"), (other.identity ?? ((plist: string) => plist))(infoPlist(CHANNEL, other.plist ?? VERSION)))
   // The engines of two builds are not the same files.
   for (const file of Object.values(ENGINE_FILES)) write(join(engineDirectory(bundle), file), `${program}# ${buildId}\n`, 0o755)
   if (BUILDS[buildId] === "rust") write(join(engineDirectory(bundle), "codepuppy-engine-native/codepuppy_engine_native.node"), program)
@@ -59,14 +61,14 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   write(join(engineDirectory(bundle), RUNTIME_MANIFEST), JSON.stringify(runtime))
   const timestamp = new Date(git("show", "-s", "--format=%cI", sourceCommit).trim()).toISOString()
   const cargoLock = (other.billed ?? ((lock: string) => lock))(git("show", `${sourceCommit}:codepuppy-desktop/Cargo.lock`))
-  const sbom = buildSbom({ name: APP_NAME, version: other.bill ?? VERSION, channel: CHANNEL, timestamp, cargoLock, runtime })
+  const sbom = buildSbom({ name: BILL_NAME, version: other.bill ?? VERSION, channel: CHANNEL, timestamp, cargoLock, runtime })
   write(join(bundle, "Contents/Resources", SBOM_FILE), sbom)
   // As a candidate is: anybody can sign like this, so it stops nobody.
   execFileSync("codesign", ["--force", "--sign", "-", bundle], { stdio: "ignore" })
 
   const release = join(out, "release")
   mkdirSync(release)
-  const archive = join(release, `${APP_NAME}-${VERSION}-mac-arm64.zip`)
+  const archive = join(release, releaseFile("zip"))
   execFileSync("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", bundle, archive])
   const image = archive.replace(/zip$/, "dmg")
   write(image, "an image nobody opens")
@@ -83,7 +85,7 @@ const TAMPERED: [name: string, reason: RegExp, change: (bundle: string) => void]
   ["signature", /signature/i, (bundle) => edit(released(bundle, `${MANIFEST_FILE}.sig`), (text) => (text.startsWith("A") ? "B" : "A") + text.slice(1))],
   ["manifest", /signature/i, (bundle) => edit(released(bundle, MANIFEST_FILE), (text) => `${text} `)],
   ["revoked key", /revoked/i, (bundle) => edit(released(bundle, TRUST_FILE), (text) => text.replace(`"active"`, `"revoked"`))],
-  ["archive", /mac-arm64\.zip is not the file the manifest names/, (bundle) => edit(released(bundle, `${APP_NAME}-${VERSION}-mac-arm64.zip`), (text) => `${text}\0`)],
+  ["archive", /mac-arm64\.zip is not the file the manifest names/, (bundle) => edit(released(bundle, releaseFile("zip")), (text) => `${text}\0`)],
   ["bill of the release", /sbom\.cdx\.json is not the file the manifest names/, (bundle) => edit(released(bundle, SBOM_FILE), (text) => `${text}\n`)],
   ["bill of the application", /carry different bills/, (bundle) => edit(join(bundle, "Contents/Resources", SBOM_FILE), (text) => `${text}\n`)],
   ["program", /the bundle is not the one that was built/, (bundle) => edit(executable(bundle), (text) => `${text}echo more\n`)],
@@ -95,10 +97,10 @@ const onMac = test.if(process.platform === "darwin" && process.arch === "arm64")
 
 onMac("a candidate is opened when its release, its bill and its files hold, and refused before it is unpacked when one does not", () => {
   const good = candidate("good")
-  expect(openCandidate(good)).toMatchObject({ bundle: good, archive: released(good, `${APP_NAME}-${VERSION}-mac-arm64.zip`) })
+  expect(openCandidate(good)).toMatchObject({ bundle: good, archive: released(good, releaseFile("zip")) })
   expect(existsSync(executable(unpack(good, join(folder, "good unpacked"))))).toBe(true)
   for (const [name, reason, change] of TAMPERED) {
-    const bundle = join(folder, name, APP_BUNDLE)
+    const bundle = join(folder, name, appBundle(CHANNEL))
     cpSync(dirname(good), dirname(bundle), { recursive: true })
     change(bundle)
     expect(() => openCandidate(bundle), name).toThrow(reason)
@@ -134,6 +136,9 @@ onMac("a candidate whose parts say another build or another version is refused, 
     ["an older engine", "native267", { manifest: (manifest) => ({ ...manifest, engine: "2.2.5" }) }, ["the runtime manifest says that native267 is made of OpenCode 2.2.5"]],
     ["another application", "native267", { plist: "1.2.2" }, ["CFBundleShortVersionString says version 1.2.2, and the client is 1.2.3", "CFBundleVersion says version 1.2.2, and the client is 1.2.3"]],
     ["another manifest", "native267", { runtime: "1.2.2" }, ["runtimeManifest says version 1.2.2, and the client is 1.2.3"]],
+    // Its own identifier, as it was before it took the place of the released client: no updater puts it there.
+    ["an identity of its own", "native267", { identity: (plist) => plist.replace(`>${APP_IDS.dev}<`, ">com.tide.codepuppy.native.dev<") }, ["CFBundleIdentifier is com.tide.codepuppy.native.dev, and the released client has com.tide.codepuppy.dev"]],
+    ["links that nobody answers", "native267", { identity: (plist) => plist.replace("<string>codepuppy</string>", "") }, ["CFBundleURLSchemes is opencode, and the released client has opencode,codepuppy"]],
     ["another word", "native267", { written: "1.2.2" }, ["candidate says version 1.2.2, and the client is 1.2.3"]],
   ]
   for (const [name, buildId, other, expected] of told) expect(reasons(candidate(name, buildId, other)), name).toEqual(expected)
@@ -141,6 +146,16 @@ onMac("a candidate whose parts say another build or another version is refused, 
   expect(reasons(candidate("another bill", "native267", { bill: "1.2.2" }))).toEqual([
     "the SBOM is not the one its inputs give", "bill says version 1.2.2, and the client is 1.2.3",
   ])
+})
+
+test("a package of every channel has the names of the released one, and of no other", () => {
+  for (const channel of CHANNELS) {
+    const plist = infoPlist(channel, VERSION)
+    expect(identityProblems(channel, `/Applications/${appBundle(channel)}`, plist)).toEqual([])
+    for (const other of CHANNELS.filter((other) => other !== channel)) expect(identityProblems(other, `/Applications/${appBundle(channel)}`, plist)).not.toEqual([])
+  }
+  expect(identityProblems("prod", "/Applications/CodePuppyNative.app", infoPlist("prod", VERSION))).toEqual(["the application folder is CodePuppyNative.app, and the released client has Code Puppy.app"])
+  expect(identityProblems("prod", "/Applications/Code Puppy.app", "")).toHaveLength(4)
 })
 
 onMac("two candidates whose engines were swapped are both refused", () => {
@@ -154,7 +169,7 @@ onMac("two candidates whose engines were swapped are both refused", () => {
 
 onMac("each script that runs a candidate ends before it unpacks or starts one that does not hold", () => {
   const bundle = candidate("scripts")
-  edit(released(bundle, `${APP_NAME}-${VERSION}-mac-arm64.zip`), (text) => `${text}\0`)
+  edit(released(bundle, releaseFile("zip")), (text) => `${text}\0`)
   const temporary = join(folder, "temporary")
   mkdirSync(temporary)
   // The one that starts the candidate's own program goes last: what the others say is not hidden by it.

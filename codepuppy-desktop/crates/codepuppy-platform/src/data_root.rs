@@ -17,10 +17,11 @@ pub enum PlatformError {
 }
 
 /// Directory names of the live Electron client (`packages/ui-mac/src/main/index.ts` `APP_IDS`).
-/// The native candidate runs beside it and must never open these roots (AC-16, BR-16).
+/// The native client takes its place under the same identifiers and must never open these roots (AC-16, BR-16).
 pub const ELECTRON_DATA_DIRS: [&str; 3] = ["com.tide.codepuppy", "com.tide.codepuppy.beta", "com.tide.codepuppy.dev"];
 
-/// Directory name of the native candidate's data root while it coexists with Electron.
+/// Directory name of the native client's data root. It is none of the identifiers of its package: what the
+/// replaced client left lies in the folders of that name, and is neither read nor moved nor removed.
 pub const fn native_data_dir(channel: BuildChannel) -> &'static str {
     match channel {
         BuildChannel::Prod => "com.tide.codepuppy.native",

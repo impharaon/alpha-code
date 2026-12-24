@@ -4,6 +4,7 @@
 // like its Route tree; Code Puppy validates and canonicalizes ingress here before forwarding it.
 
 import type { SurfaceId } from "./codepuppy-surfaces"
+import { URL_SCHEMES } from "../../../../scripts/native-package/identity"
 
 export const ROUTE_MANIFEST_VERSION = 1
 
@@ -59,8 +60,8 @@ export const ROUTE_MANIFEST = {
   version: ROUTE_MANIFEST_VERSION,
   deepLinks: {
     schemes: [
-      { id: "application", value: "opencode" },
-      { id: "auth", value: "codepuppy" },
+      { id: "application", value: URL_SCHEMES.application },
+      { id: "auth", value: URL_SCHEMES.auth },
     ],
     routes: [
       {

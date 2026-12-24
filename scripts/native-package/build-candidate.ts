@@ -4,8 +4,8 @@
 //   bun scripts/native-package/build-candidate.ts --out <folder outside the repository> [--channel dev|beta|prod]
 //       [--build native267|native267RustAi]
 //
-// `<out>/<build>/CodePuppyNative.app` is the application, `<out>/<build>/release/` what would be published, so no build finds what
-// another one left. Its version is the one of the workspace, and there is no way to give it another. Nothing is published here, and
+// `<out>/<build>/Code Puppy.app` is the application, under the identity of the released client (`identity.ts`), and
+// `<out>/<build>/release/` what would be published, so no build finds what another one left. Its version is the one of the workspace, and there is no way to give it another. Nothing is published here, and
 // the manifest is signed with a key that is made for this one build and kept nowhere.
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
@@ -16,22 +16,25 @@ import { parseArgs } from "node:util"
 import { parseMacSigningOutputs } from "./release-manifest"
 import { BUILDS, chooseBuild, type BuildId, type SourceTree } from "./builds"
 import {
-  APP_BUNDLE,
-  APP_NAME,
-  BUNDLE_IDS,
+  APP_IDS,
+  BILL_NAME,
   CHANNELS,
   ENGINE_DIRECTORY,
   ENGINE_FILES,
   EXECUTABLE,
+  PRODUCT_NAMES,
   RUNTIME_MANIFEST,
   SBOM_FILE,
-  URL_SCHEME,
+  URL_SCHEMES,
+  appBundle,
   bundleDigest,
   bundleVersion,
   engineDirectory,
   executable,
   forbiddenContents,
+  identityProblems,
   missingContents,
+  releaseFile,
   versionProblems,
   type BundleFile,
   type Channel,
@@ -73,17 +76,17 @@ export function runtimeManifest(engine: string, facts: Pick<RuntimeManifest, "ve
   return { schemaVersion: 2, version, buildId, sdkMode: BUILDS[buildId], sourceCommit, node, engine: opencode, files }
 }
 
-const infoPlist = (channel: Channel, version: string) => `<?xml version="1.0" encoding="UTF-8"?>
+export const infoPlist = (channel: Channel, version: string) => `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-  <key>CFBundleDisplayName</key><string>Code Puppy</string>
+  <key>CFBundleDisplayName</key><string>${PRODUCT_NAMES[channel]}</string>
   <key>CFBundleExecutable</key><string>${EXECUTABLE}</string>
   <key>CFBundleIconFile</key><string>icon</string>
-  <key>CFBundleIdentifier</key><string>${BUNDLE_IDS[channel]}</string>
+  <key>CFBundleIdentifier</key><string>${APP_IDS[channel]}</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>${APP_NAME}</string>
+  <key>CFBundleName</key><string>${PRODUCT_NAMES[channel]}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${bundleVersion(version)}</string>
   <key>CFBundleVersion</key><string>${bundleVersion(version)}</string>
@@ -91,8 +94,8 @@ const infoPlist = (channel: Channel, version: string) => `<?xml version="1.0" en
   <array>
     <dict>
       <key>CFBundleTypeRole</key><string>Viewer</string>
-      <key>CFBundleURLName</key><string>${BUNDLE_IDS[channel]}</string>
-      <key>CFBundleURLSchemes</key><array><string>${URL_SCHEME}</string></array>
+      <key>CFBundleURLName</key><string>${PRODUCT_NAMES[channel]}</string>
+      <key>CFBundleURLSchemes</key><array>${Object.values(URL_SCHEMES).map((scheme) => `<string>${scheme}</string>`).join("")}</array>
     </dict>
   </array>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
@@ -178,7 +181,7 @@ async function main() {
   const modified = git("status", "--porcelain", "--untracked-files=all").split("\n").filter(Boolean)
 
   const staging = join(out, `.staging-${process.pid}`)
-  const bundle = join(staging, APP_BUNDLE)
+  const bundle = join(staging, appBundle(channel))
   mkdirSync(join(bundle, "Contents/MacOS"), { recursive: true })
   mkdirSync(engineDirectory(bundle), { recursive: true })
   try {
@@ -196,10 +199,10 @@ async function main() {
 
     const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion })
     writeFileSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), `${JSON.stringify(runtime, null, 2)}\n`)
-    const billed = { name: APP_NAME, version, channel, timestamp, cargoLock: readFileSync(join(workspace, "Cargo.lock"), "utf8"), runtime }
+    const billed = { name: BILL_NAME, version, channel, timestamp, cargoLock: readFileSync(join(workspace, "Cargo.lock"), "utf8"), runtime }
     const sbom = buildSbom(billed)
     writeFileSync(join(bundle, "Contents/Resources", SBOM_FILE), sbom)
-    run("codesign", ["--force", "--sign", "-", "--identifier", BUNDLE_IDS[channel], bundle])
+    run("codesign", ["--force", "--sign", "-", "--identifier", APP_IDS[channel], bundle])
     run("codesign", ["--verify", "--deep", "--strict", bundle])
 
     const files = bundleFiles(bundle)
@@ -209,19 +212,18 @@ async function main() {
     const program = run(executable(bundle), ["--headless-smoke", "--data-root", join(staging, "asked")])
     const plist = readFileSync(join(bundle, "Contents/Info.plist"), "utf8")
     const versions = versionProblems(version, { program, plist, runtimeManifest: runtime.version, bill: JSON.parse(sbom).metadata.component.version })
-    const problems = [...missingContents(paths), ...forbiddenContents(files, machineFolders()), ...checkSbom(sbom, billed), ...versions]
+    const problems = [...missingContents(paths), ...forbiddenContents(files, machineFolders()), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...versions]
     if (problems.length > 0) throw new Error(`this is no candidate:\n${problems.join("\n")}`)
 
     const release = join(staging, "release")
     mkdirSync(release)
-    const name = `${APP_NAME}-${version}-mac-arm64`
-    const [zip, dmg] = [join(release, `${name}.zip`), join(release, `${name}.dmg`)]
+    const [zip, dmg] = [join(release, releaseFile("zip")), join(release, releaseFile("dmg"))]
     const image = join(staging, "image")
     mkdirSync(image)
     run("cp", ["-Rc", bundle, image])
     await Promise.all([
       Bun.$`ditto -c -k --sequesterRsrc --keepParent ${bundle} ${zip}`.quiet(),
-      Bun.$`hdiutil create -quiet -volname ${APP_NAME} -srcfolder ${image} -fs HFS+ -format ULFO ${dmg}`.quiet(),
+      Bun.$`hdiutil create -quiet -volname ${PRODUCT_NAMES[channel]} -srcfolder ${image} -fs HFS+ -format ULFO ${dmg}`.quiet(),
     ])
     const privateKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string
     const signing = macSigning(bundle)
@@ -247,7 +249,7 @@ async function main() {
       version,
       buildId,
       sdkMode: runtime.sdkMode,
-      bundleId: BUNDLE_IDS[channel],
+      bundleId: APP_IDS[channel],
       sourceCommit,
       /** Files that differed from that commit when this was built. */
       modified,
@@ -265,12 +267,12 @@ async function main() {
     }
     writeFileSync(join(staging, "candidate.json"), `${JSON.stringify(candidate, null, 2)}\n`)
     // Whole or not at all: what stood here is replaced only by a candidate that passed.
-    for (const made of [APP_BUNDLE, "release", "candidate.json"]) {
+    for (const made of [appBundle(channel), "release", "candidate.json"]) {
       rmSync(join(out, made), { recursive: true, force: true })
       renameSync(join(staging, made), join(out, made))
     }
     console.log(JSON.stringify(candidate, null, 2))
-    console.log(`built ${join(out, APP_BUNDLE)} with ${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`)
+    console.log(`built ${join(out, appBundle(channel))} with ${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`)
   } finally {
     rmSync(staging, { recursive: true, force: true })
   }

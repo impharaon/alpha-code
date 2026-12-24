@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Runs a built candidate the way a computer without a checkout does, and says what it saw:
 //
-//   bun scripts/native-package/verify-candidate.ts --bundle <…/CodePuppyNative.app> [--evidence <folder>]
+//   bun scripts/native-package/verify-candidate.ts --bundle "<…/Code Puppy.app>" [--evidence <folder>]
 //
 // Nothing is unpacked or run before the release beside the bundle verifies: its signature under its trust, its bill and the digest of
 // every file of it and of the bundle (`openCandidate`). What is run then is not the bundle but the application taken out of the archive beside it, in a folder of its own with an empty
@@ -18,13 +18,13 @@ import { dirname, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { bundleFiles, machineFolders } from "./build-candidate"
 import {
-  APP_BUNDLE,
-  BUNDLE_IDS,
+  APP_IDS,
+  DATA_ROOTS,
   ENGINE_DIRECTORY,
   ENGINE_FILES,
   EXECUTABLE,
   RUNTIME_MANIFEST,
-  URL_SCHEME,
+  appBundle,
   engineDirectory,
   executable,
   forbiddenContents,
@@ -62,10 +62,9 @@ function linked(files: readonly BundleFile[], bundle: string) {
 function inspect(bundle: string, files: readonly BundleFile[]) {
   problems.push(...missingContents(new Set(files.map((file) => file.path))), ...forbiddenContents(files, machineFolders()))
   const plist = JSON.parse(run("plutil", ["-convert", "json", "-o", "-", join(bundle, "Contents/Info.plist")]))
-  const channel = (Object.keys(BUNDLE_IDS) as Channel[]).find((name) => BUNDLE_IDS[name] === plist.CFBundleIdentifier)
+  const channel = (Object.keys(APP_IDS) as Channel[]).find((name) => APP_IDS[name] === plist.CFBundleIdentifier)
   if (!channel) throw new Error(`${plist.CFBundleIdentifier} is the identifier of no channel`)
-  const schemes = plist.CFBundleURLTypes?.flatMap((type: { CFBundleURLSchemes: string[] }) => type.CFBundleURLSchemes)
-  expect(schemes?.join() === URL_SCHEME && plist.CFBundleExecutable === EXECUTABLE, "Info.plist names another scheme or program")
+  expect(plist.CFBundleExecutable === EXECUTABLE, "Info.plist names another program")
   run("codesign", ["--verify", "--deep", "--strict", bundle])
   return channel
 }
@@ -126,7 +125,7 @@ type Watched = Awaited<ReturnType<ReturnType<typeof watch>["end"]>>
 
 /** A client of the Electron line in the same home, which goes on writing its ledger. */
 function olderClient(home: string, channel: Channel) {
-  const root = join(home, "Library/Application Support", BUNDLE_IDS[channel].replace(".native", ""))
+  const root = join(home, "Library/Application Support", APP_IDS[channel])
   const documents = {
     "default.dat": '{"settings.v3":"{\\"appearance\\":{\\"fontSize\\":22}}"}',
     "settings.json": '{"ui":{"appearance":{"fontSize":22}}}',
@@ -207,7 +206,7 @@ async function main() {
     const sealedDesktop = (...args: string[]) => start(["/usr/bin/sandbox-exec", "-p", sealed, executable(app), ...args])
 
     const older = olderClient(home, channel)
-    const dataRoot = join(home, "Library/Application Support", BUNDLE_IDS[channel])
+    const dataRoot = join(home, "Library/Application Support", DATA_ROOTS[channel])
 
     // The seal holds: the same profile refuses the checkout to a program that asks for it.
     const refused = await start(["/usr/bin/sandbox-exec", "-p", sealed, "/bin/cat", join(repository, "package.json")])
@@ -233,7 +232,7 @@ async function main() {
     const made = bundleFiles(home).map((file) => file.path)
     const root = dataRoot.slice(home.length + 1)
     const ours = made.filter((path) => path.startsWith(`${root}/`))
-    const strays = made.filter((path) => !path.startsWith(`${root}/`) && !path.startsWith(`${root.replace(".native", "")}/`))
+    const strays = made.filter((path) => !path.startsWith(`${root}/`) && !path.startsWith(`${root.replace(DATA_ROOTS[channel], APP_IDS[channel])}/`))
     expect(strays.length === 0, `files outside of the data root: ${strays.join(", ")}`)
     const layers = [...new Set(ours.map((path) => path.slice(root.length + 1).split("/")[0]!))].sort()
     // Beside `Library` the engine makes one folder for work without a project (ADR-025#workspace). Nothing is in it yet.
@@ -285,9 +284,9 @@ async function main() {
       execution: {
         installedFrom: archive.slice(published.length + 1),
         headless: { starts: starts.length, exit: Math.max(...starts.map((one) => one.code)), said: starts[0]!.out, developerFolders: "refused by the kernel", ...headlessSeen },
-        engine: { exit: smoke.code, version: said?.[1], entry: `${APP_BUNDLE}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`, ...smokeSeen },
+        engine: { exit: smoke.code, version: said?.[1], entry: `${appBundle(channel)}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`, ...smokeSeen },
         session: { ...turn, ...turnSeen },
-        dataRoot: { name: BUNDLE_IDS[channel], layers, homeEntries: entries, filesOutside: strays.length, instructions: { folder: INSTRUCTIONS, files: [IDENTITY, BEHAVIOR], ...instructions } },
+        dataRoot: { name: DATA_ROOTS[channel], layers, homeEntries: entries, filesOutside: strays.length, instructions: { folder: INSTRUCTIONS, files: [IDENTITY, BEHAVIOR], ...instructions } },
         olderClient: beside,
         ownedChildrenAfterExit: headlessSeen.ownedChildrenAfterExit + smokeSeen.ownedChildrenAfterExit + turnSeen.ownedChildrenAfterExit,
       },

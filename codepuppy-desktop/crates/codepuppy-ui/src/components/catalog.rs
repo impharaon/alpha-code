@@ -223,7 +223,7 @@ impl Part for EntityDetailHeader {
     fn draw(&self, draw: &Draw<'_>) -> El {
         let title = draw.heading(&self.title, TextSize::Heading, 2);
         let badges = draw.nodes(self.places.at(1));
-        let title = row().items_center().gap(10.0).flex_wrap().child(title).children(badges);
+        let title = row().min_h(31.0).items_center().gap(10.0).flex_wrap().child(title).children(badges);
         let meta = self.places.at(2);
         let meta = (!meta.is_empty())
             .then(|| row().mt(4.0).items_center().gaps(4.0, 12.0).flex_wrap().children(draw.nodes(meta)));

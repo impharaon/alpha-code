@@ -42,6 +42,7 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
+use codepuppy_desktop::bindings::sidebar::NEW_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_storage::packages_db::{DesiredState, PackageKey};
 use codepuppy_ui::components::palette_row_key;
@@ -59,7 +60,7 @@ use support::*;
 
 /// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
 /// first two in a box of the system, which no page has.
-const PAGES: [&str; 34] = [
+const PAGES: [&str; 37] = [
     "home",
     "chat",
     "composer",
@@ -79,6 +80,9 @@ const PAGES: [&str; 34] = [
     "extensions",
     "extensions-installed",
     "automations",
+    "automations-new",
+    "automations-content",
+    "automations-settings",
     "chat-menu",
     "rename",
     "delete",
@@ -409,6 +413,19 @@ impl App<'_> {
                 self.until("the packages", |rt| says(rt, "开发工具包") && !says(rt, "正在生效"));
             }
             "automations" => self.automates(),
+            "automations-new" => {
+                self.automates();
+                self.press(NEW_KEY);
+                fill(&mut self.rt, TextInput::Sentence.key(), "每天 9 点汇总周报");
+            }
+            "automations-content" => {
+                self.automates();
+                self.press("automation/tab#1");
+            }
+            "automations-settings" => {
+                self.automates();
+                self.press("automation/tab#2");
+            }
             "chat-menu" => self.chat_menu(None),
             "rename" => self.chat_menu(Some("重命名")),
             "delete" => self.chat_menu(Some("删除")),

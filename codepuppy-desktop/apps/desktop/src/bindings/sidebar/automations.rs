@@ -76,7 +76,7 @@ fn foot(sidebar: &mut Sidebar, login: Toggle, waits: bool) -> SidePart {
         let allow = Button::ghost(ALLOW_LOGIN_KEY, Message::AutomationLoginAllow).xs().press(allow);
         lines.push(row("app/automations-login-allow-row").children(nodes![why.muted(), allow]).into());
     }
-    SidePart::Page(Stack::column("app/automations-login-foot").gap(4).children(lines).into())
+    SidePart::Page(Stack::column("app/automations-login-foot").gap(4).padding([7, 8, 7, 8]).children(lines).into())
 }
 
 fn row(sidebar: &mut Sidebar, task: &TaskRow) -> SideRow {

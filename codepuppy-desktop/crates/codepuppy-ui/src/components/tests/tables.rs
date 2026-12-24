@@ -55,6 +55,41 @@ fn a_column_is_as_wide_in_every_row_as_its_widest_cell_needs() {
     assert!(long[0] + long[2] <= left(cell(0, 1)), "the longest words have their room: {long:?}");
 }
 
+/// Where the page says how wide the columns are, nothing that stands in them changes that.
+#[test]
+fn a_column_with_a_width_keeps_it_and_the_others_have_what_is_left() {
+    for result in ["已完成".to_owned(), "一次运行说了很多".repeat(40)] {
+        let columns = [
+            DataColumn::new(text("时间")).wide(112),
+            DataColumn::new(text("结果")),
+            DataColumn::new(String::new()).end().wide(124),
+        ];
+        let more = Button::ghost("test/more", text("查看结果")).xs().press("sample.go");
+        let table = DataTable::new(BILLS, text("运行记录"), columns);
+        let rt = window(nodes![table.row([
+            DataCell::new(text("今天 09:00")),
+            DataCell::new(result),
+            DataCell::nodes(nodes![more]),
+        ])]);
+        let [started, said, act] = [0, 1, 2].map(|column| element(&rt, &cell(0, column)).rect);
+        assert_eq!([started[2], act[2]], [112.0, 124.0]);
+        let [x, _, whole, _] = element(&rt, &format!("{BILLS}#0")).rect;
+        assert!((said[2] - (whole - 236.0)).abs() < 0.5, "{said:?} of {whole}");
+        assert!(x + whole <= WINDOW.0 - 24.0 + 0.5, "the table is as wide as the page: {x} + {whole}");
+        let words = element(&rt, &format!("{BILLS}#0:words1")).rect;
+        assert!(words[0] + words[2] <= act[0] - 11.5, "long words end where their column does: {words:?}");
+        let button = element(&rt, "test/more").rect;
+        assert!((button[0] + button[2] - (act[0] + act[2] - 12.0)).abs() < 0.5, "{button:?} in {act:?}");
+    }
+
+    // One whose words need more has it.
+    let columns = [DataColumn::new(text("时间")).wide(40), DataColumn::new(text("结果"))];
+    let table = DataTable::new(BILLS, text("运行记录"), columns);
+    let rt = window(nodes![table.row([text("12 月 22 日 09:00"), text("已完成")])]);
+    let [words, started] = ["words", "cell"].map(|part| element(&rt, &format!("{BILLS}#0:{part}0")).rect);
+    assert!(started[2] > 100.0 && words[0] + words[2] <= started[0] + started[2] - 11.5, "{words:?} in {started:?}");
+}
+
 #[test]
 fn a_press_on_a_head_sorts_up_then_down_then_as_the_page_gave_them() {
     let mut rt = window(nodes![bills()]);

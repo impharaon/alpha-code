@@ -300,6 +300,56 @@ fn a_run_of_the_table_offers_what_can_be_done_with_it() {
     assert_eq!(meant(&mut rt, &props), [FeatureAction::RunNow(id("daily"))]);
 }
 
+/// The columns are as wide as in the released client, and what stands in them has its room in both languages. Only
+/// what a run answered is as long as it is, and is cut off.
+#[test]
+fn the_columns_of_the_runs_have_room_for_what_stands_in_them() {
+    let words = [
+        Message::AutomationRunPending,
+        Message::AutomationRunRunning,
+        Message::AutomationRunSucceeded,
+        Message::AutomationRunFailed,
+        Message::AutomationRunStopped,
+        Message::AutomationRunTimedOut,
+        Message::AutomationRunBlocked,
+    ];
+    for locale in Locale::ALL {
+        let mut shown = task(DetailTab::Runs);
+        let started = if locale == Locale::ZhCn { "昨天 09:00" } else { "Yesterday 09:00" };
+        let row = |word| RunView {
+            started: started.to_owned(),
+            time: String::from("02:14"),
+            result: "合并了三个请求".repeat(20),
+            has_result: true,
+            ..run("run_1", Status::Success, word)
+        };
+        shown.runs.rows = words.map(row).into();
+        let rt = runtime_in(locale, view(&shows(shown)));
+        let rect = |key: String| element(&rt, &key).unwrap_or_else(|| panic!("{key} is not drawn")).rect;
+        for (at, word) in words.iter().enumerate() {
+            let cells = [0, 1, 2, 3, 4].map(|column| rect(format!("automation/runs#{at}:cell{column}")));
+            if locale == Locale::ZhCn {
+                assert_eq!([0, 1, 2, 4].map(|column| cells[column][2]), [112.0, 124.0, 68.0, 124.0]);
+            }
+            let parts = [
+                (0, format!("automation/run-{at}-started")),
+                (1, format!("automation/run-{at}-status")),
+                (2, format!("automation/run-{at}-time")),
+                (3, format!("automation/run-{at}-result")),
+                (4, format!("automation/result#{at}")),
+                (4, format!("automation/run-{at}-menu")),
+            ];
+            for (column, key) in parts {
+                let ([x, _, width, _], [from, _, room, _]) = (rect(key.clone()), cells[column]);
+                let is_in = x >= from - 0.5 && x + width <= from + room + 0.5;
+                assert!(is_in, "{locale:?}: {key} ({word:?}) is at {x} + {width} in {from} + {room}");
+            }
+            let [_, _, _, height] = rect(format!("automation/runs#{at}"));
+            assert!(height < 42.0, "{locale:?}: {word:?} takes a second line: {height}");
+        }
+    }
+}
+
 #[test]
 fn the_texts_are_saved_when_the_keyboard_leaves_them_and_the_name_by_return_too() {
     let props = shows(task(DetailTab::Content));

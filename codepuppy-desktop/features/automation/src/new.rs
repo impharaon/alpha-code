@@ -75,7 +75,8 @@ pub(crate) fn view(new: &NewView) -> Node {
     let chips = nodes![title].into_iter().chain(chips).collect();
     children.push(FilterBar::new("automation/templates", Message::AutomationTemplates, chips).into());
     let plan = SettingGroup::new("automation/plan", Message::AutomationPlan);
-    children.push(plan.children(plan::rows(&new.settings, new.asks_clock)).into());
+    let plan = plan.children(plan::rows(&new.settings, new.asks_clock));
+    children.push(Stack::column("automation/plan-part").padding([8, 0, 0, 0]).children(nodes![plan]).into());
     if !new.upcoming.is_empty() {
         let head = nodes![
             Glyph::new("automation/upcoming-icon", IconName::Calendar).size(14).ink(Ink::Muted),

@@ -259,11 +259,11 @@ fn run_row(task: &TaskView, index: usize, run: &RunView) -> [DataCell; 5] {
 
 fn runs(task: &TaskView) -> Node {
     let columns = [
-        DataColumn::new(Message::AutomationColumnStarted),
-        DataColumn::new(Message::AutomationColumnStatus),
-        DataColumn::new(Message::AutomationColumnTime).end(),
+        DataColumn::new(Message::AutomationColumnStarted).wide(112),
+        DataColumn::new(Message::AutomationColumnStatus).wide(124),
+        DataColumn::new(Message::AutomationColumnTime).end().wide(68),
         DataColumn::new(Message::AutomationColumnResult),
-        DataColumn::new(Message::AutomationColumnActions).end(),
+        DataColumn::new(Message::AutomationColumnActions).end().wide(124),
     ];
     let table = DataTable::new("automation/runs", Message::AutomationHistoryLabel, columns);
     let table = task.runs.rows.iter().enumerate().fold(table, |table, (at, run)| table.row(run_row(task, at, run)));

@@ -19,7 +19,13 @@ import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { deflateSync, inflateSync } from "node:zlib"
 
-const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", "account", "extensions", "automations"]
+/** 定制中心 in its other channels and states: what the catalog has, and with five packages installed. */
+const EXTENSIONS = [
+  "ext-reached", "ext-skills", "ext-agents", "ext-packages", "ext-search", "ext-no-match", "ext-offer", "ext-offer-package", "ext-cloud",
+  "ext-installed", "ext-packages-installed", "ext-skills-installed", "ext-agents-installed", "ext-menu",
+  "ext-package", "ext-package-connector", "ext-skill", "ext-agent",
+]
+const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", "account", "extensions", ...EXTENSIONS, "automations"]
 const LOOKS = ["light", "dark"]
 const root = resolve(import.meta.dir, "../..")
 const shots = resolve(process.env.CODEPUPPY_SHOTS ?? join(homedir(), ".cache/cp-native-u30/shots/pages"))

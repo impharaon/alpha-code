@@ -5,6 +5,7 @@
 import catalogJson from "../../../ext/host/main/codepuppy-models.json"
 import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../src/shared/settings-adapters"
+import { installedExtensions } from "./extensions"
 
 export type Released = { page: string; look: "light" | "dark" }
 declare const window: Window & { __released: Released; __missing: string[]; __unrouted: string[]; api: unknown }
@@ -48,6 +49,7 @@ function surface(path: string, given: object): unknown {
 }
 
 const listen = () => () => {}
+const extensions = installedExtensions(page, NOW)
 const catalog = {
   defaultModel: catalogJson.defaultModel,
   defaultPlatformModel: "deepseek-v4-flash",
@@ -183,7 +185,7 @@ const api = {
     connection: async () => ({ serverKey: "automation", url: "http://127.0.0.1:1" }),
   },
   // 定制中心
-  extensions: { status: async () => [], onStatusChanged: listen, discoverExternalCandidates: async () => [] },
+  extensions: { status: async () => extensions.status, onStatusChanged: listen, discoverExternalCandidates: async () => [] },
   ext: {
     hostCode: { view: async () => ({ ok: true, value: [] }) },
     listInstalls: async () => ({ global: [], project: [], warnings: [] }),
@@ -191,10 +193,13 @@ const api = {
     onSessionGrantsEnded: listen,
     factorySkillIds: async () => [],
     inventoryView: async () => ({ catalogVersion: null, catalogChannel: null, rows: [], warnings: [] }),
-    installedPackages: async () => ({ ok: true, packages: [] }),
+    installedPackages: async () => ({ ok: true, packages: extensions.installed }),
+    entityDetail: extensions.detail,
+    packageAuthorization: async () => ({ ok: true, items: [] }),
     nativeSources: async () => ({ ok: true, rows: [] }),
     advisoryActive: async () => ({ ids: [], fresh: true }),
-    remoteCatalog: async () => ({ source: "none", error: "" }),
+    remoteCatalog: async () => extensions.catalog,
+    packageDetail: extensions.packageDetail,
     configHealth: async () => ({ broken: false }),
     checkRuntime: async () => ({ ok: true }),
     officeRuntime: async () => ({ ready: true }),
@@ -203,7 +208,7 @@ const api = {
     onSourcesSearchProgress: listen,
     trustCheck: async () => ({ prompted: false, granted: true }),
     builtinRead: async () => ({ gov: { version: 1, mode: "denylist", agents: { hide: [], disable: [], allow: [], override: {} }, skills: { deny: [], allowFactory: [] }, commands: { override: {} } }, protection: { hard: [], codepuppyInjected: [], confirm: [] }, factoryDenied: [] }),
-    checkPackageUpdates: async () => [],
+    checkPackageUpdates: async () => extensions.updates,
   },
 }
 Object.defineProperty(window, "api", { configurable: true, value: surface("", api) })

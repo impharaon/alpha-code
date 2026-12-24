@@ -26,26 +26,67 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::AutomationId;
+use codepuppy_contracts::entities::{AutomationId, InstallScope};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_storage::packages_db::{DesiredState, PackageKey};
 use codepuppy_ui::Locale;
+use codepuppy_ui::components::open_key;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime, write_png};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_customization::SEARCH_KEY;
 use production::CountingKeys;
-use serde_json::json;
+use serde_json::{Value, json};
 use support::*;
 
-const PAGES: [&str; 9] =
-    ["home", "chat", "composer", "model-picker", "approval", "settings", "account", "extensions", "automations"];
+const PAGES: [&str; 27] = [
+    "home",
+    "chat",
+    "composer",
+    "model-picker",
+    "approval",
+    "settings",
+    "account",
+    "extensions",
+    "ext-skills",
+    "ext-agents",
+    "ext-packages",
+    "ext-search",
+    "ext-no-match",
+    "ext-offer",
+    "ext-offer-package",
+    "ext-cloud",
+    "ext-reached",
+    "ext-installed",
+    "ext-packages-installed",
+    "ext-skills-installed",
+    "ext-agents-installed",
+    "ext-menu",
+    "ext-package",
+    "ext-package-connector",
+    "ext-skill",
+    "ext-agent",
+    "automations",
+];
+
+/// The packages of the catalog that are installed in the pictures that say so, as on the released side
+/// (`packages/ui-mac/test-visual/released/extensions.ts`): the version when it is not the newest, and whether it is on.
+const HAS: [(&str, Option<&str>, bool); 5] = [
+    ("package:dev-kit", None, true),
+    ("package:github", None, true),
+    ("mcp:git", Some("1.0.0"), true),
+    ("package:video", None, false),
+    ("package:supabase", None, true),
+];
 
 /// The size of a new window of the released client.
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -71,15 +112,20 @@ fn main() {
     write(&folder.join("weekly-report/notes.txt"), "原生窗口\n".as_bytes());
     let at = |name: &str| TempRoot::borrowed(folder.join(name), BuildChannel::Dev);
     let world = World::over(at("data"), at("weekly-report"), CountingKeys::kept_in(folder.join("key-store")));
-    publish_catalog(&world.platform);
+    let catalog = publish_catalog(&world.platform);
     let clock = world.clock.clone();
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
-    let mut app = App { rt: opened(shell.headless(SIZE, Env::new(false, SCALE))), machine: &machine };
+    let mut app = App { rt: opened(shell.headless(SIZE, Env::new(false, SCALE))), machine: &machine, catalog };
 
     app.begins(look == "dark");
     app.shows(page);
+    // The pointer goes where nothing answers to it, and what it left has the time to fade.
+    app.rt.pointer_move(SIZE.0 / 2.0, 2.0);
+    for _ in 0..30 {
+        app.rt.frame(1.0 / 30.0);
+    }
     refresh(&mut app.rt);
     let (width, height, rgba) = picture::pixels(&mut app.rt, SIZE, SCALE);
     write_png(Path::new(out), width, height, &rgba).unwrap();
@@ -111,6 +157,7 @@ fn says(rt: &Runtime<WindowShell>, text: &str) -> bool {
 struct App<'a> {
     rt: Runtime<WindowShell>,
     machine: &'a Machine,
+    catalog: Value,
 }
 
 impl App<'_> {
@@ -169,11 +216,37 @@ impl App<'_> {
             }
             "settings" => go(&mut self.rt, Surface::Settings),
             "account" => go(&mut self.rt, Surface::Account),
-            "extensions" => {
-                go(&mut self.rt, Surface::Customization);
-                self.press("customization/tab-connectors");
-                self.press("customization/refresh");
-                self.until("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
+            // The released client has two pictures here: with and without its remote catalog.
+            "extensions" | "ext-reached" => self.shows_extensions("connectors"),
+            "ext-skills" => self.shows_extensions("skills"),
+            "ext-agents" => self.shows_extensions("agents"),
+            "ext-packages" => self.shows_extensions("packages"),
+            "ext-search" | "ext-no-match" => {
+                self.shows_extensions("connectors");
+                fill(&mut self.rt, SEARCH_KEY, if page == "ext-search" { "git" } else { "没有这样的" });
+            }
+            "ext-offer" => self.opens("connectors", OFFERS, "音视频理解"),
+            "ext-offer-package" => self.opens("packages", OFFERS, "开发工具包"),
+            "ext-cloud" => {
+                self.shows_extensions("connectors");
+                self.press(&open_key(&format!("{OFFERS}package:cloud-tasks/cloud:code-review")));
+            }
+            _ if page.starts_with("ext-") => {
+                self.installs();
+                match page {
+                    "ext-installed" => self.shows_extensions("connectors"),
+                    "ext-packages-installed" => self.shows_extensions("packages"),
+                    "ext-skills-installed" => self.shows_extensions("skills"),
+                    "ext-agents-installed" => self.shows_extensions("agents"),
+                    "ext-package" => self.opens("packages", INSTALLED, "开发工具包"),
+                    "ext-package-connector" => self.opens("connectors", INSTALLED, "GitHub（官方，完整）"),
+                    "ext-skill" => self.opens("skills", INSTALLED, "conventional-commits"),
+                    "ext-agent" => self.opens("agents", INSTALLED, "code-reviewer"),
+                    _ => {
+                        self.shows_extensions("connectors");
+                        self.press(&format!("{INSTALLED}all/mcp:git:menu"));
+                    }
+                }
             }
             _ => self.automates(),
         }
@@ -191,6 +264,40 @@ impl App<'_> {
     fn chats(&mut self) {
         self.asks();
         self.until("the answer", |rt| says(rt, "输入法可以组字") && element(rt, "conversation/stop").is_none());
+    }
+
+    /// The list `channel` of the extensions, with what the catalog has.
+    fn shows_extensions(&mut self, channel: &str) {
+        go(&mut self.rt, Surface::Customization);
+        self.press(&format!("customization/tab-{channel}"));
+        self.until("the catalog", |rt| !offered(rt).is_empty());
+    }
+
+    /// The page behind the card `name` of the list `channel`, one of the `kind` [`INSTALLED`] or [`OFFERS`].
+    fn opens(&mut self, channel: &str, kind: &str, name: &str) {
+        self.shows_extensions(channel);
+        let (key, _) = cards(&self.rt, kind).into_iter().find(|(_, own)| own == name).unwrap();
+        self.press(&open_key(&key));
+    }
+
+    /// The packages of [`HAS`], as they are after they were installed from the catalog.
+    fn installs(&mut self) {
+        let mut loaded = HashMap::new();
+        for (id, version, is_on) in HAS {
+            let published = self.catalog["packages"].as_array().unwrap().iter().find(|package| package["id"] == id);
+            let mut manifest = published.unwrap()["manifest"].clone();
+            if let Some(version) = version {
+                manifest["version"] = json!(version);
+            }
+            let mut install = packages::install(&manifest, false, false);
+            if !is_on {
+                install.desired_state = DesiredState::Disabled;
+            }
+            self.host().install_package(&install).unwrap();
+            let key = PackageKey { id: install.package_id, scope: InstallScope::Global };
+            loaded.insert(key, packages::content(&manifest));
+        }
+        self.host().extensions_loaded(loaded);
     }
 
     /// Two automations, one of them paused, and a run of the other that has ended.

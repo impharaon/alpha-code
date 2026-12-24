@@ -31,6 +31,17 @@ const section = (name: string) => async (view: Page) => {
   await view.getByRole("button", { name, exact: true }).first().click()
 }
 
+/** 定制中心的一个频道,再点 `then` 里的一张卡。 */
+const hub = (channel: string, then?: string) => async (view: Page) => {
+  await button("定制中心")(view)
+  await button(channel)(view)
+  if (then) await view.locator("main, [role=region]").getByText(then, { exact: true }).first().click()
+}
+const searchHub = (text: string) => async (view: Page) => {
+  await hub("连接器")(view)
+  await view.getByPlaceholder("搜索连接器").fill(text)
+}
+
 /** 每一页怎么从刚启动的窗口走过去,和到了那里必须都看得见的文字(没全到就还在读取)。 */
 const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: string[] }> = {
   home: { sees: ["我们要处理什么", "整理上周的会议记录", "DeepSeek V4 Flash"] },
@@ -41,6 +52,24 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   settings: { go: button("设置"), sees: ["语言"] },
   account: { go: section("账户与用量"), sees: ["账单", "¥1,000.00"] },
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
+  "ext-reached": { go: hub("连接器"), sees: ["搜索连接器", "云端任务"] },
+  "ext-skills": { go: hub("技能"), sees: ["搜索技能", "MCP 服务开发指南"] },
+  "ext-agents": { go: hub("助手"), sees: ["搜索助手"] },
+  "ext-packages": { go: hub("扩展包"), sees: ["搜索扩展包", "开发工具包"] },
+  "ext-search": { go: searchHub("git"), sees: ["Git 版本管理"] },
+  "ext-no-match": { go: searchHub("没有这样的"), sees: [] },
+  "ext-offer": { go: hub("连接器", "音视频理解"), sees: ["音视频理解"] },
+  "ext-offer-package": { go: hub("扩展包", "开发工具包"), sees: ["conventional-commits"] },
+  "ext-cloud": { go: hub("连接器", "云端代码审查"), sees: ["代码审查"] },
+  "ext-installed": { go: hub("连接器"), sees: ["Git 版本管理"] },
+  "ext-packages-installed": { go: hub("扩展包"), sees: ["开发工具包"] },
+  "ext-skills-installed": { go: hub("技能"), sees: ["conventional-commits"] },
+  "ext-agents-installed": { go: hub("助手"), sees: ["code-reviewer"] },
+  "ext-menu": { go: async (view) => (await hub("连接器")(view), await view.getByRole("button", { name: /管理.*Git 版本管理|Git 版本管理.*(更多|操作)/ }).first().click()), sees: ["移除"] },
+  "ext-package": { go: hub("扩展包", "开发工具包"), sees: ["safe-refactor"] },
+  "ext-package-connector": { go: hub("连接器", "GitHub（官方，完整）"), sees: ["部分就绪"] },
+  "ext-skill": { go: hub("技能", "conventional-commits"), sees: ["指令说明"] },
+  "ext-agent": { go: hub("助手", "code-reviewer"), sees: ["角色设定"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
 }
 

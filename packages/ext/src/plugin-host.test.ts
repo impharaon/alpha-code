@@ -2118,7 +2118,7 @@ packageIt.live("package invocation applies preload memory effort and native turn
     yield* sessions.wait(failing.id)
     const failed = yield* askedBy("PARENT-FAIL")
     expect(failed).toHaveLength(2)
-    expect(seen(failed[1]!)).toMatch(/Subagent failed \(sessionID: ses_\w+\): [^"]*fixture provider rejection/)
+    expect(seen(failed[1]!)).toMatch(/Subagent failed \(sessionID: ses_\w+\): [^}]*fixture provider rejection/)
     expect(seen(failed[1]!)).not.toContain("<background-result")
 
     const stopping = yield* run("STOP")
@@ -4380,7 +4380,7 @@ for (const entry of ["command", "attached skill", "command expansion hook"] as c
     ? commands.execute({ name: command, invocation: { sessionID: session.id, prompt: { text: "Use the session exports" }, delivery: "queue" } })
     : sessions.prompt({ sessionID: session.id, text: "Use the session exports", skills: [{ id: attached.id }] })).pipe(Effect.forkScoped)
   yield* Effect.gen(function* () {
-    yield* ext.finish(Effect.promise(() => Bun.file(join(location.directory, "source-reader.pid")).exists()))
+    yield* ext.finish(Effect.sync(() => (statSync(join(location.directory, "source-reader.pid"), { throwIfNoEntry: false })?.size ?? 0) > 0))
     const pid = Number(readFileSync(join(location.directory, "source-reader.pid"), "utf8"))
     expect(pid).toBeGreaterThan(0)
     expect(() => process.kill(pid, 0)).not.toThrow()

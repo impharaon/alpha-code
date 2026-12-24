@@ -595,6 +595,7 @@ impl Engine {
                 data(json!({ "id": id, "location": chat.location }))
             }
             ("GET", ["debug", "location"]) => Reply::Json(200, json!([])),
+            ("GET", ["plugin"]) => data(json!([{ "id": "codepuppy.ext" }])),
             ("GET", ["mcp"]) => {
                 let row = |(name, status): (&String, &&str)| {
                     let mut listed = json!({ "name": name, "status": { "status": status } });

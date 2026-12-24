@@ -17,7 +17,7 @@ use codepuppy_session::{PreparedPrompt, StartedChat};
 use super::*;
 use crate::application::models::DISCOVERY;
 use crate::composition::engine::{EngineAnswer, EnginePoll, StartingEngine};
-use crate::composition::managed_engine::MissingEngine;
+use crate::composition::managed_engine::{MissingEngine, predecessor_may_run};
 use crate::runtime::AcquireError;
 
 /// A message that waits. It goes out as it was when send was pressed, whatever the window shows by then.
@@ -430,13 +430,14 @@ impl HostCore {
 }
 
 /// What the window says when no engine came up. Asking again would not help where a part of the application is
-/// gone, nor where one of before is not known to have ended: that lets no other start in this process.
+/// gone, nor where one of this process is not known to have ended: that lets no other start in it.
 fn engine_notice(error: &AcquireError) -> SendNotice {
     match (MissingEngine::of(error), error) {
         (Some(MissingEngine::Node), _) => SendNotice::NodeMissing,
         (Some(MissingEngine::Files | MissingEngine::Whole), _) => SendNotice::EngineIncomplete,
         (None, AcquireError::Quarantined | AcquireError::StopTimedOut) => SendNotice::EngineStuck,
         (None, AcquireError::StartFailed(failure)) if !failure.cleaned_up => SendNotice::EngineStuck,
+        (None, _) if predecessor_may_run(error) => SendNotice::EngineUnconfirmed,
         (None, _) => SendNotice::EngineOffline,
     }
 }
@@ -476,6 +477,7 @@ mod tests {
             (AcquireError::Quarantined, SendNotice::EngineStuck),
             (AcquireError::StopTimedOut, SendNotice::EngineStuck),
             (StartFailure::with_leftovers("engine-not-answering").into(), SendNotice::EngineStuck),
+            (StartFailure::clean("engine-predecessor-running").into(), SendNotice::EngineUnconfirmed),
             (StartFailure::clean("engine-exited").into(), SendNotice::EngineOffline),
             (AcquireError::TimedOut, SendNotice::EngineOffline),
             (AcquireError::Invalidated, SendNotice::EngineOffline),

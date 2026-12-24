@@ -23,7 +23,8 @@ use super::receipts::Scope;
 use super::*;
 use crate::composition::engine::{EngineDemand, EngineHold};
 use crate::composition::local::{EngineProjects, protected_for_user};
-use crate::runtime::ResourceKey;
+use crate::composition::managed_engine::predecessor_may_run;
+use crate::runtime::{AcquireError, ResourceKey};
 
 /// The server scope (`LifecycleScope::Server`): the engine generation and what reaches the engine.
 pub(super) struct ServerScope {
@@ -77,6 +78,14 @@ pub(super) enum EngineEffect {
     Registered,
     /// What a request of the engine is about was looked up.
     RequestLookedUp(Box<EngineApproval>, LookedUp),
+}
+
+/// What a window says that asked for an engine and got none.
+pub(super) fn not_started(error: &AcquireError) -> HostError {
+    if predecessor_may_run(error) {
+        return HostError::OperationRefused(Message::AppEngineUnconfirmed);
+    }
+    ControlFailure::EngineOffline.into()
 }
 
 /// Reports applied by one poll. The rest waits for the next one, so a burst never holds up a frame.
@@ -285,10 +294,10 @@ impl HostCore {
         let (history, unheard) = (wanted.history().cloned(), wanted.clone());
         let start = move || -> Settle<ServerScope> {
             let started = engine.request_blocking(owner, EngineDemand::user(subject));
-            let runs = started.map(|held| drop(EngineHold::new(engine, held))).is_ok();
+            let ended = started.map(|held| drop(EngineHold::new(engine, held)));
             Box::new(move |_, _, effects| {
-                effects.look_again(EngineEffect::Started { window, wanted, runs });
-                (!runs).then(|| ControlFailure::EngineOffline.into())
+                effects.look_again(EngineEffect::Started { window, wanted, runs: ended.is_ok() });
+                ended.err().map(|error| not_started(&error))
             })
         };
         let start = Job::on(LaneName::Engine, start).asked_in(window).within(within).if_lost(move |_, _, effects| {
@@ -1063,6 +1072,8 @@ mod tests {
         prompts: Mutex<Vec<PromptSubmissionSnapshot>>,
         /// How often it was started.
         starts: Mutex<usize>,
+        /// Why the next starts fail, which are not counted.
+        refuses: Mutex<VecDeque<StartFailure>>,
         /// The folders opened in its fence by each revision.
         opened: Mutex<Vec<Vec<String>>>,
         /// The chats it keeps, whatever folder it is asked for; `None` while it refuses to say.
@@ -1109,6 +1120,9 @@ mod tests {
         }
 
         fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+            if let Some(refused) = self.0.refuses.lock().unwrap().pop_front() {
+                return Err(refused);
+            }
             *self.0.generation.lock().unwrap() = Some(start.generation);
             *self.0.starts.lock().unwrap() += 1;
             let ports = Arc::new(Handle(Arc::clone(&self.0)));
@@ -1388,6 +1402,46 @@ mod tests {
             settle(&host);
             assert_eq!((shown(), host.job_error(other)), (1, None), "{id}");
         }
+    }
+
+    /// The system may not say which programs run, and no engine starts beside one that may still write. The user
+    /// reads that, and the very control that asked for the engine tries again at once.
+    #[test]
+    fn a_start_that_cannot_confirm_the_engine_before_has_gone_says_so_and_is_tried_again_by_the_next_press() {
+        let refused = || StartFailure::clean("engine-predecessor-running");
+        let engine = Arc::<Engine>::default();
+        let host = application("predecessor", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        let says = || match host.place(window, Place::Notices) {
+            Some(Node::Alert { message, .. }) => Some(message),
+            _ => None,
+        };
+        engine.refuses.lock().unwrap().extend([refused(), refused()]);
+        host.conversation_action(window, ConversationAction::EditDraft("hello".to_owned())).unwrap();
+        for _ in 0..2 {
+            press(&host, window, "conversation/send");
+            settle(&host);
+            assert_eq!(says(), Some(Message::ConversationEngineUnconfirmed.key()));
+            assert_eq!(engine.prompts.lock().unwrap().len(), 0);
+        }
+        press(&host, window, "conversation/send");
+        settle(&host);
+        assert_eq!((says(), *engine.starts.lock().unwrap()), (None, 1));
+        assert_eq!(engine.prompts.lock().unwrap()[0].text, "hello", "the draft was kept");
+
+        // A chat of before is opened by the same press as well.
+        let engine = Arc::<Engine>::default();
+        engine.histories.lock().unwrap().push_back(Ok(history(1)));
+        let host = application("predecessor-chat", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        engine.refuses.lock().unwrap().push_back(refused());
+        host.open_chat_session(window, Some(session("ses_1"))).unwrap();
+        settle(&host);
+        assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::AppEngineUnconfirmed)));
+        host.open_chat_session(window, Some(session("ses_1"))).unwrap();
+        settle(&host);
+        let core = host.core.borrow();
+        assert_eq!(core.conversation.snapshot().timeline(&session("ses_1")).unwrap().messages().len(), 1);
     }
 
     // ── the tier of a chat ──────────────────────────────────────────────────────────────────

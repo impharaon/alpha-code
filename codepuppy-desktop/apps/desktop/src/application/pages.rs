@@ -114,6 +114,7 @@ fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
         SendNotice::Blocked(reason) => Some(HostError::OperationRefused(Message::send_block(reason))),
         SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
         SendNotice::EngineStuck => Some(HostError::OperationRefused(Message::ConversationEngineStuck)),
+        SendNotice::EngineUnconfirmed => Some(HostError::OperationRefused(Message::ConversationEngineUnconfirmed)),
         SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
         SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
         SendNotice::Held | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,

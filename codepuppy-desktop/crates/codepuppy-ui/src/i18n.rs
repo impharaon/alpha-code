@@ -119,6 +119,10 @@ messages! {
         zh: "后台处理已停止，请重新打开应用",
         en: "Background work has stopped. Reopen the app."
     }
+    AppEngineUnconfirmed = "app.engine-unconfirmed" {
+        zh: "还不能确认上一个引擎已退出，这次没有启动，请再试一次",
+        en: "Couldn’t confirm that the previous engine quit, so none was started. Try again."
+    }
     AppItemChanged = "app.item-changed" {
         zh: "这一项已变化或不存在，请重新选择",
         en: "This item changed or no longer exists. Choose it again."
@@ -773,6 +777,10 @@ messages! {
     ConversationEngineStuck = "conversation.engine-stuck" {
         zh: "上一个引擎还没有退出，没有发送，请复制草稿后重新打开应用",
         en: "The previous engine hasn’t quit, so nothing was sent. Copy your draft, then reopen the app."
+    }
+    ConversationEngineUnconfirmed = "conversation.engine-unconfirmed" {
+        zh: "还不能确认上一个引擎已退出，没有发送，草稿已保留，请再发送一次",
+        en: "Couldn’t confirm that the previous engine quit, so nothing was sent. Your draft is kept; send it again."
     }
     ConversationAttachmentUnusable = "conversation.attachment.unusable" {
         zh: "这不是可以添加的文件，请选择其他文件",

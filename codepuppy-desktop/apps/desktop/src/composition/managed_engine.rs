@@ -224,6 +224,15 @@ impl MissingEngine {
     }
 }
 
+/// What a start says that was not begun because an engine that ran before may still run.
+const PREDECESSOR_RUNNING: &str = "engine-predecessor-running";
+
+/// Whether the start that ended with `error` was not begun because nobody could confirm that the engine before
+/// it has gone. The next start looks for that anew, so asking again helps.
+pub fn predecessor_may_run(error: &AcquireError) -> bool {
+    matches!(error, AcquireError::StartFailed(failure) if failure.cleaned_up && failure.code.as_str() == PREDECESSOR_RUNNING)
+}
+
 /// What an activator is told about this computer.
 #[derive(Clone, Debug)]
 pub struct ManagedEngineConfig {
@@ -1108,7 +1117,7 @@ const fn failure_code(cause: &StartError) -> &'static str {
     match cause {
         StartError::Retired => "engine-start-superseded",
         StartError::Cancelled => "engine-start-cancelled",
-        StartError::PredecessorRunning => "engine-predecessor-running",
+        StartError::PredecessorRunning => PREDECESSOR_RUNNING,
         StartError::Command(_) => "engine-start-refused",
         StartError::Launch(_) => "engine-spawn-failed",
         StartError::Fatal(_) => "engine-startup-failed",

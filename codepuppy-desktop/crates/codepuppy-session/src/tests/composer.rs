@@ -380,6 +380,32 @@ fn the_message_a_command_makes_settles_it() {
     }
 }
 
+/// What a command made is what the user sent as that command. What the chat had before it, what another chat has
+/// and what was written here by somebody else is not.
+#[test]
+fn a_message_is_known_as_the_command_it_was_made_of() {
+    let chat = key(1, Some("ses_1"));
+    let (mut sessions, sent) = on_its_way(&chat, "/deploy now");
+    let sent_as = |sessions: &SessionService, chat: &str, id: &str| {
+        sessions.snapshot().sent_as(&session(chat), &mid(id)).map(|message| message.as_str().to_owned())
+    };
+    assert_eq!(sent_as(&sessions, "ses_1", "msg_run"), None);
+    let command =
+        SentCommand { name: String::from("deploy"), messages: ["msg_old".to_owned()].into(), ..Default::default() };
+    let receipt = PromptReceipt { command: Some(command), ..PromptAdmission::Admitted.into() };
+    sessions.settle_prompt_submission(&sent, receipt).unwrap();
+    let known = Some(sent.as_str().to_owned());
+    assert_eq!(
+        (sent_as(&sessions, "ses_1", "msg_run"), sent_as(&sessions, "ses_1", sent.as_str())),
+        (known.clone(), known)
+    );
+    for (chat, id) in
+        [("ses_1", "msg_old"), ("ses_2", "msg_run"), ("ses_1", "msg_00000000abcd_0000000000000001_000000000001")]
+    {
+        assert_eq!(sent_as(&sessions, chat, id), None, "{id} of {chat}");
+    }
+}
+
 /// A stopped command that did nothing was not sent, and its text is there to be sent again. What it did before the
 /// stop stays, and one nobody knows of is as unknown as before.
 #[test]

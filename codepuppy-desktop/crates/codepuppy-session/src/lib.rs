@@ -28,6 +28,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelKey, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::TimestampedIdMint;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
     AmbiguousSendCause, DefiniteSendError, ElicitationPrompt, ElicitationResolution, PromptAdmission,
@@ -193,6 +194,9 @@ pub struct Snapshot {
     pub latest: BTreeMap<DraftKey, MessageId>,
     /// Admitted messages per session, each recorded once, in admission order.
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,
+    /// The commands that went out, by the messages they are here, each with its chat and what that had before it:
+    /// the engine makes messages of its own of them.
+    commands: BTreeMap<MessageId, (SessionId, BTreeSet<String>)>,
     /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
     pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
     /// The agent each session goes on with, by the last user message this host sent there or found in its
@@ -253,6 +257,22 @@ impl Snapshot {
     /// The session that admitted `message_id`.
     pub fn admitted_in(&self, message_id: &MessageId) -> Option<&SessionId> {
         self.admitted.iter().find(|(_, messages)| messages.contains(message_id)).map(|(session, _)| session)
+    }
+
+    /// The message the user sent from here that `message` of `session` is: itself, or the command the engine made
+    /// it of. That is the last one that went out while the chat did not have it. `None` for one that was not sent
+    /// from here.
+    pub fn sent_as<'a>(&'a self, session: &SessionId, message: &'a MessageId) -> Option<&'a MessageId> {
+        if self.is_admitted(message) {
+            return Some(message);
+        }
+        // One of ours that this host did not send: of an earlier run, or of an automation.
+        if TimestampedIdMint::is_formed_here(message.as_str()) {
+            return None;
+        }
+        let mut commands = self.commands.iter().rev().filter(|(_, (chat, _))| chat == session);
+        let made_it = commands.find(|(_, (_, before))| !before.contains(message.as_str()));
+        made_it.map(|(command, _)| command).filter(|command| self.is_admitted(command))
     }
 
     /// The permission tier the next prompt of `key` goes out in: the one chosen for it, else the one of

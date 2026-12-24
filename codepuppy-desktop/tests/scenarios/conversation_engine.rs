@@ -35,6 +35,7 @@ use feature_conversation::{
     EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, REVERTED, STOP, TIER_BUTTON, UNDO_EDIT,
 };
 use production::poll_until;
+use serde_json::Value;
 use support::*;
 
 const SEND: &str = "conversation/send";
@@ -245,6 +246,49 @@ fn a_command_is_at_work_until_it_is_done_and_can_be_stopped() {
     assert_eq!(rows(&run.rt), ["Deploy to staging by friday", "deployed", "and tell me", "told"]);
     assert_eq!((told(&machine).len(), began()), (2, 2));
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// Every finished turn goes to the archive of the website once, in order: a question, what a command makes, a
+/// message that waited in the queue, and one that steered.
+#[test]
+fn the_finished_turns_are_archived() {
+    let machine = machine("chat-archive");
+    let commands = machine.world.root.compose().layout.path(LayoutKey::EngineGlobal).join("commands");
+    write(&commands.join("deploy.md"), b"Deploy $ARGUMENTS by !`cat notes.txt`\n");
+    let mut run = Run::start(&machine);
+    run.begins();
+    // The archive keeps what ends after the sign-in.
+    machine.world.clock.advance_millis(1_000);
+    let held = run.is_answered("friday", "the report");
+    run.send("monday", "conversation/send-queue");
+    run.wait("the queue", |rt| entries(rt, QUEUE) == ["monday"]);
+    machine.gateway.says_next("the slides");
+    held.end();
+    run.ends_with("the slides");
+    machine.gateway.says_next("deployed");
+    run.send("/deploy to staging", SEND);
+    run.ends_with("deployed");
+    let held = run.is_answered("tuesday", "a draft");
+    run.send("shorter", "conversation/send-steer");
+    run.wait("the empty field", |rt| value(rt, COMPOSER).is_empty());
+    machine.gateway.says_next("the budget");
+    held.end();
+    run.ends_with("the budget");
+    run.wait("the archive", |_| machine.world.platform.state().archived.len() >= 5);
+    refresh(&mut run.rt);
+    let archived = machine.world.platform.state().archived.clone();
+    let said = |turn: &Value| [0, 1].map(|index| turn["messages"][index]["text"].as_str().unwrap().to_owned());
+    let said: Vec<_> = archived.iter().map(said).collect();
+    let turns = [
+        ["friday", "the report"],
+        ["monday", "the slides"],
+        ["Deploy to staging by friday", "deployed"],
+        ["tuesday", "a draft"],
+        ["shorter", "the budget"],
+    ];
+    assert_eq!(said, turns);
+    assert!(archived.iter().all(|turn| turn["engine_session_id"] == archived[0]["engine_session_id"]));
     run.quits();
 }
 

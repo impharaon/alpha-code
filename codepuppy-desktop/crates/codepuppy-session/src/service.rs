@@ -630,6 +630,11 @@ impl SessionService {
         message_id: &MessageId,
         receipt: PromptReceipt,
     ) -> Result<SubmitOutcome, DomainError> {
+        let sent = self.snapshot.submissions.get(message_id).and_then(|record| record.submission.session_id.as_ref());
+        if let (Some(session), Some(command)) = (sent.or(self.snapshot.admitted_in(message_id)), &receipt.command) {
+            let before = (session.clone(), command.messages.clone());
+            self.snapshot.commands.insert(message_id.clone(), before);
+        }
         if self.snapshot.is_admitted(message_id) {
             return self.settle_admitted(message_id);
         }

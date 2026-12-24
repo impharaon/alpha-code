@@ -1237,6 +1237,36 @@ fn a_chat_says_what_it_comes_to_and_is_taken_along_in_a_file() {
     quit(host, vec![rt]);
 }
 
+/// The message the engine makes of a command is one of the user like any other: its turn goes to the archive too,
+/// once, and so does the one after it.
+#[test]
+fn the_turn_of_a_command_is_archived() {
+    let world = World::new("chat-archive-command");
+    furnish(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    // The archive keeps what ends after the sign-in.
+    world.clock.advance_millis(1_000);
+    let session = asked(&world, &mut rt, TALK[0], TALK[1]);
+    fill(&mut rt, COMPOSER, "/deploy to staging");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    until(&mut rt, "the empty composer", |rt| value(rt, COMPOSER).is_empty());
+    world.engine.say(&session, "deployed");
+    world.engine.end_turn(&session);
+    until(&mut rt, "deployed", |rt| shows(rt, "deployed") && node(rt, STOP).is_none());
+    asked(&world, &mut rt, TALK[2], TALK[3]);
+    until(&mut rt, "the turns", |_| world.platform.state().archived.len() >= 3);
+    refresh(&mut rt);
+    let archived = world.platform.state().archived.clone();
+    let said = |turn: &Value| [0, 1].map(|index| turn["messages"][index]["text"].as_str().unwrap().to_owned());
+    let command = ["Deploy the site: to staging", "deployed"];
+    let said: Vec<_> = archived.iter().map(said).collect();
+    assert_eq!(said, [[TALK[0], TALK[1]], command, [TALK[2], TALK[3]]]);
+    quit(host, vec![rt]);
+}
+
 /// A finished turn goes to the archive of the website, with the file it was about. One the website did not take
 /// goes there with the next, and each is there once and in order.
 #[test]

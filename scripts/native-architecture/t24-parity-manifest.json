@@ -203,6 +203,9 @@
         "codepuppy-desktop/apps/desktop/src/application/input.rs::dropped_files_are_attached_to_the_chat_and_what_was_typed_stays",
         "codepuppy-desktop/features/conversation/src/tests.rs::the_tier_of_the_chat_shows_by_the_composer_and_another_can_be_picked",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_command_is_picked_from_the_list_and_run",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_command_that_waits_for_the_user_is_at_work_until_it_is_stopped_or_allowed",
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_command_is_at_work_until_it_is_done_and_can_be_stopped",
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_command_that_asks_first_is_stopped_or_allowed",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::what_an_at_sign_names_goes_along",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::files_come_from_the_dialog_and_from_the_clipboard",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::the_keys_of_the_composer_do_what_they_did",
@@ -212,7 +215,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "发送、排队、插入、附件和四档权限可用，斜杠命令、@ 提及、先规划、粘贴图片、系统文件选择框和上下文用量也可用。输入框旁不能选模型，要到模型页选。候选包上只走过发送、附件和权限；排队、插入和上下文用量走到仓内的真实引擎（⑤），其余只走过测试引擎（④）。"
+      "gap": "发送、排队、插入、附件和四档权限可用，斜杠命令、@ 提及、先规划、粘贴图片、系统文件选择框和上下文用量也可用。输入框旁不能选模型，要到模型页选。候选包上只走过发送、附件和权限；排队、插入、斜杠命令和上下文用量走到仓内的真实引擎（⑤），其余只走过测试引擎（④）。"
     },
     {
       "id": "overlay.model-picker",
@@ -753,12 +756,15 @@
         "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
         "codepuppy-desktop/apps/desktop/src/application/cloud.rs::a_finished_turn_is_archived_once_with_its_files_and_later_when_the_website_did_not_take_it",
         "codepuppy-desktop/apps/desktop/src/application/cloud.rs::only_turns_of_this_account_that_were_sent_from_here_are_archived",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_finished_turn_is_archived_also_when_the_website_was_away",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::the_turn_of_a_command_is_archived",
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::the_finished_turns_are_archived",
         "codepuppy-desktop/crates/codepuppy-cloud/src/tests/video_archive.rs::a_turn_is_archived_once_and_a_late_or_lost_answer_does_not_move_the_cursor"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "每个完成的回合上传一次，失败后补传。只归档本机、本账号发出的回合。网站由测试服务应答，没有上传到真实网站。失败后补传和随附文件只在宿主替身上验过（③）。"
+      "gap": "每个完成的回合上传一次，命令生成的回合也算，失败后补传，随附的文件一起上传。只归档本机、本账号发出的回合。提问、排队、插入和命令的回合走到仓内的真实引擎（⑤），补传和随附文件只走过测试引擎（④）。网站由测试服务应答，没有上传到真实网站。"
     },
     {
       "id": "ipc.permissions",

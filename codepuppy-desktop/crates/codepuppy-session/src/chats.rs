@@ -201,6 +201,7 @@ impl Snapshot {
     /// The engine does not have the chat `session` any more, or the user put it away.
     pub(crate) fn chat_gone(&mut self, session: &SessionId) {
         self.gone.insert(session.clone());
+        self.commands.retain(|_, (chat, _)| chat != session);
         if self.chats.remove(session).is_some() {
             self.projects.arrange(&self.chats);
         }

@@ -711,7 +711,8 @@ impl SessionService {
     pub fn edit_message(&mut self, key: &DraftKey, message: &MessageId) -> Option<EngineControl> {
         let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
         let text = self.snapshot.timeline(session)?.written_in(message)?;
-        self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), text: Some(text) });
+        let edited = Some((text, self.snapshot.drafts.get(key).cloned().unwrap_or_default()));
+        self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), edited });
         Some(EngineControl::Revert { session: session.clone(), message: message.clone() })
     }
 
@@ -720,18 +721,21 @@ impl SessionService {
     pub fn undo_edit(&mut self, key: &DraftKey) -> Option<EngineControl> {
         let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
         self.snapshot.timeline(session)?.checkpoint()?;
-        self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), text: None });
+        self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), edited: None });
         Some(EngineControl::Unrevert { session: session.clone() })
     }
 
     /// The text of the edited message takes the place of the draft, with its files. A chat that was not taken
-    /// back leaves both as they are.
+    /// back leaves both as they are, and so does one whose user typed or attached something since: the message
+    /// can be edited again.
     fn checkpoint_answered(&mut self, session: &SessionId, result: Result<(), ControlFailure>) {
-        let Some(MovingChat { key, text }) = self.snapshot.moving.remove(session) else { return };
-        if let Some(text) = text.filter(|_| result.is_ok()) {
+        let Some(MovingChat { key, edited }) = self.snapshot.moving.remove(session) else { return };
+        if let Some((text, before)) = edited.filter(|_| result.is_ok()) {
             self.edit_draft(key, |draft| {
-                draft.text = text;
-                draft.attachments.clear();
+                if (&draft.text, &draft.attachments) == (&before.text, &before.attachments) {
+                    draft.text = text;
+                    draft.attachments.clear();
+                }
             });
         }
     }

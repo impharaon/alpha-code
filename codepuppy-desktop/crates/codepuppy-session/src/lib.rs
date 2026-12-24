@@ -173,8 +173,9 @@ pub struct StartedChat {
 pub struct MovingChat {
     /// The draft of the window that asked for it.
     pub key: DraftKey,
-    /// What takes the place of that draft once the engine did it; `None` leaves it.
-    pub text: Option<String>,
+    /// The text that takes the place of that draft once the engine did it, and the draft it is meant to take the
+    /// place of. `None` leaves the draft.
+    pub edited: Option<(String, Draft)>,
 }
 
 /// Immutable view published to windows.

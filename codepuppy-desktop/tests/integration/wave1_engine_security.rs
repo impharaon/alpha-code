@@ -1538,7 +1538,7 @@ mod launch_inputs {
     /// The package `id` as the published store writes it to the snapshot once it is installed
     /// (`packages-store/snapshot.ts`), with the entries of the preinstall seed.
     fn package(id: &str, scope: Value) -> Value {
-        let seed = repository().join("packages/ui-mac/resources/catalog-v2/preinstall-seed.json");
+        let seed = repository().join("codepuppy-desktop/tests/samples/catalog-v2/preinstall-seed.json");
         let seed: Value = serde_json::from_slice(&std::fs::read(seed).unwrap()).unwrap();
         let known = seed["packages"].as_array().unwrap().iter().find(|package| package["id"] == id).unwrap();
         let manifest = &known["manifest"];

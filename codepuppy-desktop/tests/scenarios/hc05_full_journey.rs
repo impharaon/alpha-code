@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use support::*;
 
 /// A clip of 40 ms that the platform's own tests use, and a document and a picture other programs made.
-const CLIP: &str = "packages/ui-mac/src/main/fixtures/video/platform-sample.mp4";
+const CLIP: &str = "codepuppy-desktop/tests/samples/platform-sample.mp4";
 const SAMPLES: &str = "codepuppy-desktop/crates/codepuppy-preview/samples";
 /// How many files of a folder are listed at once, and how many the long folder has.
 const BATCH: usize = 2000;

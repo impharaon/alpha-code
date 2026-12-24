@@ -1,14 +1,13 @@
 // The cross-language half of G3 over the real tree, the same with one defect at a time, and the golden vectors through
-// the TypeScript end of each contract. The one place that runs it is
-// `packages/ui-mac/src/main/native-architecture.fast.test.ts`; `codepuppy-desktop/tests/contracts/wire_golden/mod.rs` runs
+// the TypeScript end of each contract. Which selection is kept and which send is repeated is compared with the released client in
+// `packages/ui-mac/src/main/native-architecture.test.ts`. The one place that runs it is
+// `scripts/native-architecture/gates.fast.test.ts`; `codepuppy-desktop/tests/contracts/wire_golden/mod.rs` runs
 // the same vectors through the desktop. The frames need the engine's end of the pipe in a process of its own, so
 // `packages/ui-mac/src/main/codepuppy-sidecar-messages.test.ts` runs those.
 import { expect, test } from "bun:test"
 import { join, resolve } from "node:path"
 import { parseUnattendedAck, type UnattendedLive } from "../../packages/ext/host/main/codepuppy-sidecar-messages"
-import { createUnattendedRuns } from "../../packages/ui-mac/src/main/codepuppy-unattended"
-import { checkSelectedModel, preflightBlockReason, preferredModelRef } from "../../packages/ui-mac/src/renderer/codepuppy-ui/model-default-core"
-import { createEngineClient } from "../../packages/ui-mac/src/renderer/services/engine-client"
+import { createUnattendedRuns } from "../../packages/ext/host/main/codepuppy-unattended"
 import { readWorkspaceSources } from "./rules"
 import {
   checkWire,
@@ -57,53 +56,6 @@ test("golden vectors: an acknowledgement counts once and only for the list it na
       expect(ready.length - before, `${one.case}: ${JSON.stringify(step.ack)}`).toBe(step.taken ? 1 : 0)
     }
     detach("done")
-  }
-})
-
-test("golden vectors: a selection of the user's own key is kept, and held back until the engine has it", () => {
-  const model = (text: string) => preferredModelRef(text)!
-  for (const one of vectors.byokRetention) {
-    const engineModels = (one.engine ?? []).map(model)
-    const facts = { loggedIn: false, platformProviderId: "codepuppy", engineModels }
-    const verdict = checkSelectedModel(model(one.selected), {
-      ...facts, accountUsable: false, configuredProviders: [], localKeyedByokProviders: one.localKeyed, catalog: null,
-    })
-    const send = preflightBlockReason(model(one.selected), { ...facts, engineFactsReady: one.engine !== null, hasConfiguredByok: one.localKeyed.length > 0 })
-    expect({ selection: verdict.ok ? "kept" : verdict.reason, send: send ?? "allowed" }, one.case).toEqual({ selection: one.selection, send: one.send })
-  }
-})
-
-test("golden vectors: a send whose answer never came is looked up by its id and never sent again", async () => {
-  const id = "msg_golden"
-  for (const one of vectors.ambiguousSend) {
-    const calls: string[] = []
-    const answer = (): Response => {
-      if (one.answer === "transport") throw new TypeError("connection reset")
-      if (one.answer === "timeout") throw new DOMException("no answer in time", "TimeoutError")
-      if (one.answer === "server-error") return Response.json({ message: "upstream reset" }, { status: 502 })
-      if (one.answer === "conflict") return Response.json({ _tag: "ConflictError", message: "taken" }, { status: 409 })
-      if (one.answer === "session-not-found") return Response.json({ _tag: "SessionNotFoundError", message: "gone" }, { status: 404 })
-      return Response.json({ data: { id, sessionID: "ses_1", type: "user", delivery: "queue" } })
-    }
-    const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-      const request = new Request(input, init)
-      const call = `${request.method} ${new URL(request.url).pathname}`
-      calls.push(call)
-      if (call === "POST /api/session/ses_1/prompt") return answer()
-      if (call === "GET /api/session/ses_1/inbox") {
-        return Response.json({ data: one.found ? [{ id, sessionID: "ses_1", type: "user", delivery: "queue", time: { created: 1 }, data: { text: "hi" } }] : [] })
-      }
-      if (call === "GET /api/session/ses_1") return Response.json({ data: { id: "ses_1", projectID: "prj_1", title: "", location: { directory: "/work" }, time: { created: 1, updated: 1 } } })
-      return Response.json({ message: "not here" }, { status: 404 })
-    }
-    const client = createEngineClient(
-      { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:1" } },
-      { fetch: fetch as typeof globalThis.fetch },
-    )
-    const admission = await client.session.promptAsync("ses_1", { messageID: id, delivery: "queue", parts: [{ type: "text", text: "hi" }] })
-    const result = admission.admitted ? "admitted" : admission.failure.kind === "ambiguous" ? "unconfirmed" : "refused"
-    expect({ probed: calls.some(call => call.endsWith("/inbox")), result }, one.case).toEqual({ probed: one.probed, result: one.result })
-    expect(calls.filter(call => call.endsWith("/prompt")), one.case).toHaveLength(1)
   }
 })
 

@@ -14,7 +14,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 // DBHub 来自 src/renderer/extensions/testvectors/d5-old-catalog.json(2026-08-31.2 的真实历史目录样本)。
-import catalogProvenance from "../test-fixtures/plugin-helper/catalog/provenance.json"
+import catalogProvenance from "../../ext/test-fixtures/plugin-helper/catalog/provenance.json"
 import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
 const currentCatalog = await rendererCatalogFixture()
 import bundledCatalog from "../src/renderer/extensions/testvectors/d5-old-catalog.json"
@@ -93,7 +93,7 @@ for (const fixture of [entry, disabledEntry, agentEntry, projectEntry, canaryEnt
 // `#1889`: the shipped preinstall seed replaces the retired bundled-packages declarations.
 for (const item of readPreinstallSeed(new URL("../resources", import.meta.url).pathname).packages) defaultCatalog.usable.push({ manifest: item.manifest })
 const nativeFetch = globalThis.fetch
-globalThis.fetch = (async (input, init) => String(input).includes("/catalog/v2/") ? (await import("../test-fixtures/plugin-helper/source-fetch")).fixtureFetch(input) : nativeFetch(input, init)) as typeof fetch
+globalThis.fetch = (async (input, init) => String(input).includes("/catalog/v2/") ? (await import("../test-fixtures/source-fetch")).fixtureFetch(input) : nativeFetch(input, init)) as typeof fetch
 
 mock.module("electron", () => ({
   BrowserWindow: class {
@@ -241,7 +241,7 @@ afterAll(async () => {
 
 // Actual IPC/recovery gate; only the external capture or engine boundary is held.
 for (const boundary of ["capture", "runtime"] as const) test("R12 A1 " + boundary + " cannot hold the global write mutex",async()=>{
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  const entered=Promise.withResolvers<void>()
  const release=Promise.withResolvers<void>()
@@ -435,7 +435,7 @@ test("A3 canary stays in main secret files while the production tool/bridge/main
 
 
 test("BC1 renderer source query and sidecar share main IDs, and search selection uses the source entry", async () => {
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try {
   const search=handlers.get("ext-sources-search")
@@ -464,7 +464,7 @@ test("BC1 real formal GitHub identity wins for both chat and source plus without
  const verified=verifyCatalogSnapshot(signedSnapshot as SignedCatalogSnapshot,"stable",Date.parse("2026-12-02T12:00:00.000Z"))
  if(!verified)throw Error("Signed producer fixture failed verification")
  const formal=verified.catalog
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  catalogOverride=formal
  try {
@@ -493,7 +493,7 @@ test("BC1 real formal GitHub identity wins for both chat and source plus without
 
 
 test("BC2a.2 main picker captures a whole package without exposing its path or writing before selection", async () => {
- const {captureFixture}=await import("../test-fixtures/plugin-helper/fixture")
+ const {captureFixture}=await import("../../ext/test-fixtures/plugin-helper/fixture")
  const {createHash}=await import("node:crypto")
  const capture=await captureFixture("plugins/frontend-design")
  const directory=join(root,"picked-frontend")
@@ -525,7 +525,7 @@ test("BC2a.2 main picker captures a whole package without exposing its path or w
 })
 
 test("BC2a.2 Git market transport prepares real choices; only the selected entry reaches the installer",async()=>{
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(url=>fixtureFetch(String(url).replace("/tar.gz/HEAD","/tar.gz/refs/heads/main"))))
  try {
   const list=()=>handlers.get("ext-installed-packages")!({sender:{id:1}})
@@ -563,7 +563,7 @@ test("BC2b ordinary reload transport stays active after old import transports re
 
 
 test("BC3 production account save re-applies the same standalone MCP package and reads its saved state without a Location reload",async()=>{
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try{
   const found=await handlers.get("ext-sources-search")!({sender:{id:1}},"io.github.github/github-mcp-server") as import("../src/main/plugin-sources").SourceSearchResultV1
@@ -594,7 +594,7 @@ test("BC3 production account save re-applies the same standalone MCP package and
 // secrets design v3.6 §4.3.2 (c): the account save returns only after the engine acknowledged the table holding the new
 // token. The package is off here: a disable never waits in convergence, so only the save entry's own wait holds it.
 test("the account save returns only after the engine acknowledged the table with the new token",async()=>{
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const {attachCredentialPublication}=await import("../../ext/host/main/sidecar-credentials")
  const {buildCredentialTable}=await import("../src/main/codepuppy-credential-table")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch as typeof fetch)
@@ -626,7 +626,7 @@ test("the account save returns only after the engine acknowledged the table with
 })
 
 test("R14 B3 current Registry package account state crosses the real tool bridge and matches renderer state", async () => {
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const {createHubBridge}=await import("../../ext/src/hub-bridge")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try {
@@ -664,7 +664,7 @@ test("I-07 a Git source that cannot be read reports the status it failed with, n
 })
 
 test("I-07 a GitHub owner/repo shorthand and a #branch prepare from that revision of the repository", async () => {
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const fetched:string[]=[]
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(url=>{fetched.push(String(url));return fixtureFetch(String(url).replace(/\/tar\.gz\/(HEAD|main)$/,"/tar.gz/refs/heads/main"))}))
  try{
@@ -682,7 +682,7 @@ test("I-07 a GitHub owner/repo shorthand and a #branch prepare from that revisio
 })
 
 test("R14 source progress is sent only to its correlated renderer request", async () => {
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try{
   const progress:unknown[]=[]
@@ -695,7 +695,7 @@ test("R14 source progress is sent only to its correlated renderer request", asyn
 
 test("R14 B6 all previously allowed Git forges prepare a whole real MCP package and clean their clone", async () => {
  const processModule=await import("node:child_process")
- const {captureFixture}=await import("../test-fixtures/plugin-helper/fixture")
+ const {captureFixture}=await import("../../ext/test-fixtures/plugin-helper/fixture")
  const {existsSync,writeFileSync}=await import("node:fs")
  const capture=await captureFixture("external_plugins/playwright")
  const files=await Promise.all(capture.nodes.filter(node=>node.kind==="file").map(async node=>({path:node.path,bytes:await capture.readFile(node.path)})))
@@ -743,8 +743,8 @@ test("R14 A7 main source installs the real bundled agent on, without forced acti
 })
 
 for(const source of ["created","project"] as const)test("R14 A9 renderer cannot submit "+source+" writes", async () => {
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
- const {captureFixture}=await import("../test-fixtures/plugin-helper/fixture")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
+ const {captureFixture}=await import("../../ext/test-fixtures/plugin-helper/fixture")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try{
   const search=await pluginSources.searchSources("r14-own-review")
@@ -761,7 +761,7 @@ for(const source of ["created","project"] as const)test("R14 A9 renderer cannot 
 })
 
 for(const kind of ["catalog","candidate"] as const)test("R14 B8 submitted "+kind+" content completion keeps its main-owned display name before runtime settles",async()=>{
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  const candidate=(await pluginSources.searchSources("context7")).candidates.find(candidate=>candidate.source==="claude-marketplace")!
  const id=kind==="catalog"?chatEntry.id:candidate.id
@@ -787,8 +787,8 @@ for(const kind of ["catalog","candidate"] as const)test("R14 B8 submitted "+kind
 
 
 test("an explicit package off immediately after content completion cancels its queued default activation", async () => {
- const {captureFixture}=await import("../test-fixtures/plugin-helper/fixture")
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {captureFixture}=await import("../../ext/test-fixtures/plugin-helper/fixture")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const {readPackageLedgerStateV1}=await import("../src/main/packages-store/queries")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try {
@@ -830,8 +830,8 @@ test("source preparation redacts picked paths, clone temp paths, URL credentials
 })
 
 test("preflight never converts or executes searched and prepared command candidates", async () => {
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
- const {fixtureRoot}=await import("../test-fixtures/plugin-helper/fixture")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
+ const {fixtureRoot}=await import("../../ext/test-fixtures/plugin-helper/fixture")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  const commands=await import("../src/main/plugin-command-source")
  const locate=spyOn(commands,"locateCommandSource").mockImplementation(async()=>{throw Error("must never run")})

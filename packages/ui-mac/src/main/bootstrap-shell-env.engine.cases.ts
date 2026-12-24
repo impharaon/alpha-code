@@ -5,7 +5,7 @@ import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 // r3 的同一根回显在 3a8e25d6b8 通过,在 94c84d29d3 输出空串而失败;全部路径都在 engineSandbox 内。
 import { expect, test } from "bun:test"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, scriptedModel } from "../../test-component/codepuppy-engine"
 import { createSidecarEnv } from "../../../ext/host/main/sidecar-env"
 import { toMessages } from "../renderer/services/engine-shapes"

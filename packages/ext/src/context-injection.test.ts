@@ -13,7 +13,7 @@
 // 本文件只钉登记形状、判官与跨包前提(③e / ③f)。
 // 已知不覆盖:项目自己的 plugins / codepuppy.jsonc(用户的字);skills 正文与 MCP 工具表(别人的字)。
 
-import { publishTestBootstrap, unpublishTestBootstrap, type TestBootstrapInput } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap, type TestBootstrapInput } from "../test-fixtures/codepuppy-bootstrap"
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { __resetCodePuppyCredentialsForTests, publishCodePuppyCredentials } from "../../util/src/codepuppy-credentials"
@@ -72,7 +72,7 @@ import { applyPromptTakeover } from "./codepuppy-prompts"
 import { CODEPUPPY_AGENT_TEXT } from "../host/main/codepuppy-agents"
 import { CODEPUPPY_BEHAVIOR_MD } from "../host/main/codepuppy-behavior"
 import { buildCodePuppyIdentity } from "../host/main/codepuppy-identity"
-import { createMemoryStore } from "../../ui-mac/src/main/codepuppy-memory"
+import { createMemoryStore } from "../host/main/codepuppy-memory"
 import { memoryProjectKey } from "../host/shared/memory-context"
 import CodePuppyExt from "./plugin"
 import { Agent } from "../../schema/src/agent.ts"

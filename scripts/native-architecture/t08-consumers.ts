@@ -41,7 +41,7 @@ const named = (skipped: boolean) => Object.keys(MALFORMED).filter((name) => MALF
 const NAMED_DIFFERENCES = 10
 /** What the page says outside its conclusion, and the receipt beside what is compared here, as it was last read. A new text is read again. */
 const READ_AS = {
-  "README.md": "c3224fb676d8b1535c9fa7a16bba7613ce5d541dc556e33f8ef0771154c449d6",
+  "README.md": "37cabc626ed746d0e1ff5a376e9015797bc2f9e75709c6ad3aab25662d66e781",
   "t08-evidence.json": "26390008b9ad1e87015c19bf20285ad1f2b1a650526e9e426bf6312f5edac4d0",
 }
 

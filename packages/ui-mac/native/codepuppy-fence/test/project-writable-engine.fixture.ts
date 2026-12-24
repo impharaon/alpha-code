@@ -3,7 +3,7 @@
 // worker) and answers fence-revision / write-probe through it. Signed utilityProcess transport is G0/V7.
 import { mkdirSync } from "node:fs"
 import { join } from "node:path"
-import { engineSandbox, assertEngineSandboxed } from "../../../test-component/engine-sandbox"
+import { engineSandbox, assertEngineSandboxed } from "../../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, type Running } from "../../../test-component/codepuppy-engine"
 import { installEngineExecutionFence } from "../../../test-component/engine-execution-fence"
 import { buildWriteProbeReply, parseWriteProbeCommand } from "../../../../ext/host/main/workspace-write-probe"

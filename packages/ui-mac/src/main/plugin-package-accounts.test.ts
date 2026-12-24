@@ -4,7 +4,7 @@ import { parse } from "jsonc-parser"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../../test-fixtures/source-fetch"
 import { createPluginSources } from "./plugin-sources"
 import { createSourceInstaller } from "./install-from-source"
 import { readPackageAuthorizationV1, savePackageSecretsV1 } from "./package-admission"
@@ -26,7 +26,7 @@ async function withPackage(multiple: boolean, run: (h: Awaited<ReturnType<typeof
   }
 }
 async function installPackage(directory: string, multiple: boolean, projectOnly: boolean) {
-  const fixture = join(import.meta.dir, "../../test-fixtures/plugin-helper/registry")
+  const fixture = join(import.meta.dir, "../../../ext/test-fixtures/plugin-helper/registry")
   const record = await Bun.file(join(fixture, multiple ? "pypi-registry-version.json" : "github-registry-version.json")).json()
   const source = record.server.name as string
   const sources = createPluginSources({ catalog: async () => [], fetch: async url => {

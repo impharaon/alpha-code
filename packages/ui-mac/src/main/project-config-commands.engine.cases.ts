@@ -11,7 +11,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 import { allowProject, codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
 

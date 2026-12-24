@@ -25,7 +25,7 @@ import { createRequire } from "node:module"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { receiptOf } from "../native-architecture/records"
-import { bundleFiles } from "./build-candidate"
+import { filesBelow } from "./build-candidate"
 import { APP_IDS, DATA_ROOTS, DESKTOP_CRATE, appBundle, engineDirectory, executable } from "./candidate"
 import { detachedFolder, developerFolders, machineFacts, place } from "./detached"
 import { buildEngineRuntime, repository } from "./engine-runtime"
@@ -264,10 +264,10 @@ function lookout(folder: string) {
 }
 
 /** One digest of every file below `root`. */
-const digestOf = (root: string) => sha256(bundleFiles(root).map((file) => `${file.path}\0${sha256(file.bytes)}`).sort().join("\n"))
+const digestOf = (root: string) => sha256(filesBelow(root).map((file) => `${file.path}\0${sha256(file.bytes)}`).sort().join("\n"))
 
 /** The files below `root` that hold one of `marks`. */
-const holding = (root: string, marks: readonly string[]) => bundleFiles(root).filter((file) => marks.some((mark) => file.bytes.includes(mark))).map((file) => file.path)
+const holding = (root: string, marks: readonly string[]) => filesBelow(root).filter((file) => marks.some((mark) => file.bytes.includes(mark))).map((file) => file.path)
 
 function ledgerOf<T>(root: string, query: string) {
   const ledger = new Database(join(root, "state/packages.db"))
@@ -435,7 +435,7 @@ async function main() {
     expect(nativeMade.every((one) => one.runs === 1), "the native task ran more than once")
     const adopted = holding(nativeRoot, [OLDER_MARK, OLDER_PROMPT])
     const leaked = holding(olderRoot, NATIVE_MARKS)
-    const stores = bundleFiles(nativeRoot).map((file) => file.path).filter((path) => path.endsWith("default.dat"))
+    const stores = filesBelow(nativeRoot).map((file) => file.path).filter((path) => path.endsWith("default.dat"))
     expect(adopted.length === 0 && stores.length === 0, `the native data root holds the older client's ${[...adopted, ...stores].join(", ")}`)
     expect(leaked.length === 0, `the older client's data root holds the native desktop's ${leaked.join(", ")}`)
 

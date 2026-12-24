@@ -7,8 +7,11 @@ import {
   isExcelRecalculateResult,
   type DocumentPythonProjection,
   type DocumentHost,
+  type DocumentPythonEnvironment,
+  type DocumentRuntimeState,
   type DeferredDocumentCheck,
 } from "../../../util/src/codepuppy-document"
+import type { Location } from "../../../schema/src/location"
 import {
   documentLocationKey,
   documentReceipt,
@@ -16,13 +19,19 @@ import {
   readDocumentCheck,
   requireDocumentCoverage,
   writeDocumentRecord,
-} from "../../../ext/host/shared/document-check-records"
-import type { createDocumentRuntime } from "./document-runtime"
+} from "../shared/document-check-records"
+
+/** What the checks need of the runtime that renders documents. */
+export type DocumentRuntimePort = {
+  subscribe(listener: (state: DocumentRuntimeState, sequence: number) => void): () => void
+  pythonEnvironment(location: Location.Ref): DocumentPythonEnvironment | Promise<DocumentPythonEnvironment>
+  query(location: Location.Ref): DocumentRuntimeState
+}
 
 /** This feature's durable handoff records; Session scheduling stays with session.synthetic. */
 export function createDocumentChecks(input: {
   root: string
-  runtime: Pick<ReturnType<typeof createDocumentRuntime>, "subscribe" | "pythonEnvironment" | "query">
+  runtime: DocumentRuntimePort
 }) {
   // Never through a link (#1804 D19): the runtime root is checked before `checks` is made in it.
   mkdirSync(input.root, { recursive: true })

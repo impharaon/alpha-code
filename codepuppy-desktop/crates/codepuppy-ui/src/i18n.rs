@@ -706,6 +706,14 @@ messages! {
         zh: "引擎尚未连接，草稿已保留，没有发送",
         en: "The engine isn’t connected yet. Your draft is kept and nothing was sent."
     }
+    ConversationNodeMissing = "conversation.node-missing" {
+        zh: "应用缺少 Node，没有发送，草稿已保留，请重新安装",
+        en: "The app is missing Node, so nothing was sent. Your draft is kept. Install the app again."
+    }
+    ConversationEngineIncomplete = "conversation.engine-incomplete" {
+        zh: "应用缺少引擎文件，没有发送，草稿已保留，请重新安装",
+        en: "The app is missing engine files, so nothing was sent. Your draft is kept. Install the app again."
+    }
     ConversationRejectedConflict = "conversation.rejected.conflict" {
         zh: "会话状态已变化，这条消息没有发送，草稿已保留",
         en: "The session changed, so this message wasn’t sent. Your draft is kept."

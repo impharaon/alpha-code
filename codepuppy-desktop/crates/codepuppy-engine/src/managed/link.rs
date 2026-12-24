@@ -26,9 +26,10 @@ use crate::multiplexer::{
     DiagnosticRing, InboundControl, MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome,
 };
 use crate::sidecar_wire::{
-    CredentialsReply, CredentialsSnapshot, EngineHeartbeat, FatalStartupError, FenceRevision, HostNotice, HostReply,
-    InboundRequestLedger, PermissionStep, ReplyTicket, SidecarInbound, SidecarReady, StartCommand, UnattendedAckError,
-    UnattendedLedger, UnattendedSession, WireError, decode_inbound, decode_permission_step, kind, send_reply,
+    CredentialsReply, CredentialsSnapshot, EngineHeartbeat, EngineRuntime, FatalStartupError, FenceRevision,
+    HostNotice, HostReply, InboundRequestLedger, PermissionStep, ReplyTicket, SidecarInbound, SidecarReady,
+    StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError, decode_inbound,
+    decode_permission_step, kind, send_reply,
 };
 
 use super::SidecarHost;
@@ -685,6 +686,14 @@ impl Link {
 
     pub fn heartbeats(&self) -> u64 {
         self.shared.state().heartbeats
+    }
+
+    /// What the engine said it runs in as it got ready.
+    pub fn runtime(&self) -> Option<EngineRuntime> {
+        match &self.shared.state().started {
+            Startup::Ready(ready) => Some(ready.runtime.clone()),
+            _ => None,
+        }
     }
 
     /// The last lines the engine printed, without credentials.

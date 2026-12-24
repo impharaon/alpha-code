@@ -1,10 +1,10 @@
 // What makes a T25 report no record of the matrix, one change at a time. The one place that runs it is
-// `packages/ui-mac/src/main/native-architecture.fast.test.ts`.
+// `scripts/native-architecture/gates.fast.test.ts`.
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { ENGINE_SPANS, INPUT_SHA256, POPULATIONS, SPANS, carriedProblems, cell, contract, percentile, ranOf, reportProblems, standing, subjectOf, summary, type Measured, type Report, type Start } from "./benchmarks"
-import { ENGINE_DIRECTORY, RUNTIME_MANIFEST, bundleDigest } from "./candidate"
+import { CHANNELS, ENGINE_DIRECTORY, RUNTIME_MANIFEST, appBundle, bundleDigest } from "./candidate"
 
 const measured = (population: Measured["population"], value: number): Measured => ({
   population,
@@ -36,6 +36,7 @@ const PROGRAM = "d".repeat(64)
 const ENGINE = { engine: "2.6.7", buildId: "native267", sdkMode: "ts" }
 const subject = {
   platform: "macOS-arm64",
+  channel: "prod" as (typeof CHANNELS)[number],
   ...ENGINE,
   sourceCommit: "a".repeat(40),
   productTrees: { "codepuppy-desktop": "b".repeat(40), packages: "c".repeat(40) },
@@ -219,6 +220,26 @@ test("a report under another digest, platform, program or input is not what its 
   expect(last((run) => void (run.engine.source = "repository"))).toContain("and not a candidate's")
   for (const entry of ["/work/packages/ext/out/sidecar.js", "/tmp/0/app/Another.app/Contents/Resources/runtimes/engine/sidecar.js"])
     expect(last((run) => void (run.engine.entry = entry)), entry).toContain("and not a candidate's")
+})
+
+test("the engine that answered is that of the application its channel has, and the former name is of the former report only", () => {
+  const ranBy = (channel: (typeof CHANNELS)[number], bundle: string, schemaVersion = 2) => {
+    const one = report()
+    Object.assign(one, { schemaVersion })
+    one.candidate.channel = channel
+    for (const run of one.raw) run.measured!.engine.entry = `/tmp/0/app/${bundle}/${ENGINE_DIRECTORY}/sidecar.js`
+    return reportProblems(one)
+  }
+  for (const channel of CHANNELS) {
+    expect(ranBy(channel, appBundle(channel)), channel).toEqual([])
+    for (const other of ["CodePuppyNative.app", ...CHANNELS.map(appBundle).filter((name) => name !== appBundle(channel))])
+      expect(ranBy(channel, other), `${other} for ${channel}`).toHaveLength(30)
+  }
+  // One run is enough: here the last one was answered by an application beside the candidate.
+  expect(last((run) => void (run.engine.entry = `/tmp/0/app/Code Puppy Beta.app/${ENGINE_DIRECTORY}/sidecar.js`))).toContain("and not a candidate's")
+  expect(spoiled((one) => void delete (one.candidate as { channel?: string }).channel)).toContain("the report is of the channel undefined")
+  expect(ranBy("prod", "CodePuppyNative.app", 1)).toEqual([])
+  expect(ranBy("prod", appBundle("prod"), 1)).toHaveLength(30)
 })
 
 test("the report of 2026-12-23 stays whole and is carried to no package, its own included", () => {

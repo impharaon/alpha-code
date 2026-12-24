@@ -1,6 +1,9 @@
 // The two engines a native candidate can carry, and what has to agree about the one it does carry (design §6.11). Whoever makes a
 // candidate chooses the build once, by the argument of the builder; everything after that only says what it finds. No setting, no
 // variable of an environment and no second attempt chooses again.
+import { join } from "node:path"
+import { ENGINE_FILES, RUST_SDK, RUST_SDK_MODULE } from "./candidate"
+import { NODE_VERSION } from "./node-runtime"
 import type { RuntimeManifest } from "./sbom"
 
 /** Who asks the model in each build. Only the build that is named for it uses the Rust SDK. */
@@ -11,9 +14,6 @@ export type SdkMode = (typeof BUILDS)[BuildId]
 export const ENGINE_VERSION = "2.6.7"
 /** Where the engine says which build it is, for whoever asks the process that runs it. */
 export const BUILD_MARK = "codepuppy.engine.build"
-
-/** The one native module the Rust SDK may come in (`engineNative` of `baseline/rust-workspaces.json`). */
-const RUST_SDK = /(^|\/)codepuppy[-_]engine[-_]native[^/]*\.node$/
 
 export interface SourceTree {
   /** The version of `packages/core`. */
@@ -61,18 +61,52 @@ export interface SeenRequest {
 /** Who sent a request: the `fetch` of Node writes this header itself, and only the TypeScript SDK sends with that. */
 export const senderOf = (headers: Record<string, unknown>): SdkMode => (headers["sec-fetch-mode"] === undefined ? "rust" : "ts")
 
+/** What one request for an answer ends with: what the model is to react to. */
+function endOf(body: string, told: Told) {
+  const last = (JSON.parse(body) as { messages?: { role: string; content: unknown }[] }).messages?.at(-1)
+  const holds = (text: string) => JSON.stringify(last?.content ?? "").includes(text)
+  if (last?.role === "user") return holds(told.read) ? "the question that needs a file" : holds(told.plain) ? "the plain question" : "another question"
+  if (last?.role === "tool") return holds(told.note) ? "the file" : "another result"
+  return `a message of ${last?.role}`
+}
+/** The two prompts an engine got, and what is in the file it reads for the second. */
+export interface Told { plain: string; read: string; note: string }
+
+/**
+ * Why `bodies`, every request the model got, in their order, are not one for the plain question, one for the question that needs a file
+ * and one that brings the file. One that is sent twice costs twice, and the answer looks the same.
+ */
+export function turnProblems(bodies: readonly string[], told: Told): string[] {
+  const expected = ["the plain question", "the question that needs a file", "the file"]
+  const sent = bodies.map((body) => endOf(body, told))
+  return Bun.deepEquals(sent, expected) ? [] : [`the model was asked with ${sent.join(", ") || "nothing"}, and not once each with ${expected.join(", ")}`]
+}
+
 /** Why `manifest` is none that says which build an engine is. */
 export function manifestProblems(manifest: Partial<RuntimeManifest> | null | undefined): string[] {
   if (manifest?.schemaVersion !== 2) return [`the runtime manifest has the version ${manifest?.schemaVersion}, and only version 2 names its build`]
-  const { buildId, sdkMode, version, engine, files } = manifest
+  const { buildId, sdkMode, version, node, engine, files } = manifest
   if (!buildId || !(buildId in BUILDS)) return [`the runtime manifest names the build ${buildId}`]
   return [
     ...(sdkMode === BUILDS[buildId] ? [] : [`the runtime manifest says that ${buildId} asks models through ${sdkMode}`]),
     ...(engine === ENGINE_VERSION ? [] : [`the runtime manifest says that ${buildId} is made of OpenCode ${engine}`]),
+    ...(node === NODE_VERSION ? [] : [`the runtime manifest says that ${buildId} runs on Node ${node}, and Node ${NODE_VERSION} is the one of the product`]),
     ...(version ? [] : ["the runtime manifest names no version of the application"]),
     // Said by the files too, so a build without its module is known before it runs.
-    ...((files ?? []).some((file) => RUST_SDK.test(file.path)) === (BUILDS[buildId] === "rust") ? [] : [`the files of ${buildId} ${BUILDS[buildId] === "rust" ? "lack" : "hold"} the module of the Rust AI SDK`]),
+    ...((files ?? []).filter((file) => RUST_SDK.test(file.path)).map((file) => file.path).join() === (BUILDS[buildId] === "rust" ? RUST_SDK_MODULE : "") ? [] : [`the files of ${buildId} ${BUILDS[buildId] === "rust" ? "lack" : "hold"} the module of the Rust AI SDK`]),
   ]
+}
+
+/**
+ * Why what the program of an application printed for `--engine-smoke` is not one start and end of the engine `manifest` names, out of
+ * the folder `engine` of that application. The engine says from the inside what it runs in, so another one that was found first shows.
+ */
+export function smokeProblems(manifest: RuntimeManifest, engine: string, printed: string): string[] {
+  const said = printed.match(/^engine-smoke version=(\S+) build=(\S+) sdk=(\S+) node=(\S+) pid=\d+ stopped=true program=(.*) entry=(.*)$/)
+  if (!said) return [`the engine of the application did not start: ${printed}`]
+  const { engine: version, buildId, sdkMode, node } = manifest
+  const own = { version, build: buildId, sdk: sdkMode, node, program: join(engine, ENGINE_FILES.node), entry: join(engine, ENGINE_FILES.entry) }
+  return Object.entries(own).flatMap(([name, expected], at) => (said[at + 1] === expected ? [] : [`the application ran an engine with the ${name} ${said[at + 1]}, and its own has ${expected}`]))
 }
 
 /** Why the engine that ran, and what the model got from it, are not what `manifest` says. */

@@ -91,6 +91,16 @@ export function buildSbom(input: SbomInput): string {
   return `${JSON.stringify({ bomFormat: "CycloneDX", specVersion: "1.6", serialNumber: `urn:uuid:${serial}`, version: 1, ...body }, null, 2)}\n`
 }
 
+/** The crates whose address holds an account, or leads to a disk. It would stand in the bill, so it is not repeated here. */
+function privateSources(cargoLock: string) {
+  const { package: crates = [] } = Bun.TOML.parse(cargoLock) as { package?: Crate[] }
+  return crates.filter(({ source }) => {
+    if (!source) return false
+    const { protocol, username, password } = new URL(source.replace(/^[a-z]+\+/, ""))
+    return protocol === "file:" || username !== "" || password !== ""
+  }).map((crate) => `${crate.name} comes from an address that is for the builder only`)
+}
+
 /** Why `text` is not the bill of these inputs; it is only when a new one would read the same. */
 export function checkSbom(text: string, input: SbomInput): string[] {
   let bill: { bomFormat?: string; specVersion?: string; serialNumber?: string; components?: { "bom-ref"?: string }[] }
@@ -99,7 +109,7 @@ export function checkSbom(text: string, input: SbomInput): string[] {
   } catch {
     return ["the SBOM is not JSON"]
   }
-  const problems: string[] = []
+  const problems = privateSources(input.cargoLock)
   if (bill.bomFormat !== "CycloneDX" || bill.specVersion !== "1.6") problems.push(`the SBOM is ${bill.bomFormat} ${bill.specVersion}, not CycloneDX 1.6`)
   if (!/^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(bill.serialNumber ?? "")) problems.push("the SBOM has no serial number")
   const references = (bill.components ?? []).map((component) => component["bom-ref"] ?? "")

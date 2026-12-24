@@ -16,19 +16,23 @@
 // - The copy installs as it quits, and the native client is started by this script. The client asks to be started again, which macOS
 //   does in the home of whoever is logged in.
 //
+// The data of the released client is read file by file before the first update, and is the same after every step: after an update that is
+// refused, one that ends before the applications are exchanged, the exchange itself, each start of the native client and a second update.
+//
 // macOS lets nobody in a sandbox hand it the job that installs. So the copy goes the whole way twice: first where the kernel ends it as
 // soon as it asks for a keychain or for a file of whoever runs this, and lets it reach no server, up to that job. Only then it goes
 // once more without.
 import { execFileSync, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
-import { archiveApplication, assembleApplication, buildDesktop, bundleFiles, cargoTarget, clientVersion } from "./build-candidate"
-import { APP_IDS, DATA_ROOTS, appBundle, executable, identityProblems, releaseFile, type Channel } from "./candidate"
-import { detachedFolder, developerFolders, unpack } from "./detached"
+import { archiveApplication, assembleApplication, buildDesktop, cargoTarget, clientVersion, filesBelow } from "./build-candidate"
+import { APP_IDS, DATA_ROOTS, RUNTIME_MANIFEST, appBundle, engineDirectory, executable, identityProblems, releaseFile, type Channel } from "./candidate"
+import { smokeProblems } from "./builds"
+import { detachedFolder, developerFolders, openCandidate, unpack } from "./detached"
 import { repository } from "./engine-runtime"
 import { artifact, feedBridgeProblems, feedName, updaterFeed } from "./release"
 import { DEFAULT_RELEASE_REPO } from "./release-manifest"
@@ -59,7 +63,34 @@ async function until<T>(what: string, seconds: number, ready: () => T | undefine
 const plistOf = (bundle: string) => run("plutil", ["-convert", "xml1", "-o", "-", join(bundle, "Contents/Info.plist")])
 const versionOf = (bundle: string, plist = "Contents/Info.plist", key = "CFBundleShortVersionString") => run("plutil", ["-extract", key, "raw", "-o", "-", join(bundle, plist)]).trim()
 /** Each file below `folder` by its digest. */
-const digests = (folder: string) => Object.fromEntries(bundleFiles(folder).map((file) => [file.path, createHash("sha256").update(file.bytes).digest("hex")]))
+export const digests = (folder: string) => Object.fromEntries(filesBelow(folder).map((file) => [file.path, createHash("sha256").update(file.bytes).digest("hex")]))
+/** The files that are not the same in `now` as in `before`: another content, gone or new. */
+export const changed = (before: Record<string, string>, now: Record<string, string>) =>
+  [...new Set([...Object.keys(before), ...Object.keys(now)])].filter((path) => before[path] !== now[path]).sort()
+
+/** Every application below `folder` that can be started, by its path. What an application has inside is a part of it. */
+export function applicationsIn(folder: string): string[] {
+  if (folder.endsWith(".app")) {
+    const programs = join(folder, "Contents/MacOS")
+    return existsSync(join(folder, "Contents/Info.plist")) && existsSync(programs) && readdirSync(programs).length > 0 ? [folder] : []
+  }
+  return readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isDirectory()).flatMap((entry) => applicationsIn(join(folder, entry.name))).sort()
+}
+
+/** An application as it was made: where it lies, and what its `Info.plist` reads. */
+interface Made {
+  path: string
+  plist: string
+}
+/**
+ * Why `native`, a package of `channel`, does not take the place of the `released` client. Both are looked at before they get the
+ * identity of the run, which is the same for any two: the applications of two channels have one name, and that says nothing.
+ */
+export const replacementProblems = (channel: Channel, native: Made, released: Made) => [
+  ...(channel === RELEASED ? [] : [`a package of the channel ${channel} is offered to a client of the channel ${RELEASED}`]),
+  ...identityProblems(RELEASED, released.path, released.plist).map((problem) => `the released client: ${problem}`),
+  ...identityProblems(RELEASED, native.path, native.plist).map((problem) => `the native client: ${problem}`),
+]
 
 /** Gives `bundle` the identity of a run. Whatever the system starts of it lives in `home`, though nothing here has it do so. */
 function disguise(bundle: string, home: string) {
@@ -92,7 +123,7 @@ function blowFuses(bundle: string, fuses: readonly number[]) {
 const [COOKIE_ENCRYPTION, ASAR_INTEGRITY, ONLY_ASAR] = [1, 4, 5]
 
 /** Runs in the released Electron: what `packages/ui-mac/src/main/updater.ts` does with its updater, without a window. */
-const harness = (input: { data: string; log: string; go: string; feed: object }) => `
+const harness = (input: { data: string; session: string; log: string; go: string; feed: object }) => `
 const { app, autoUpdater: squirrel } = require("electron")
 const { appendFileSync, existsSync } = require("node:fs")
 const { join } = require("node:path")
@@ -101,6 +132,8 @@ const say = (entry) => appendFileSync(input.log, JSON.stringify(entry) + "\\n")
 const told = (level) => (...words) => say({ level, text: words.map(String).join(" ").slice(0, 2000) })
 app.setActivationPolicy("prohibited")
 app.setPath("userData", input.data)
+// What Chromium keeps for itself lies elsewhere, so that every file of the data folder is one of the client.
+app.setPath("sessionData", input.session)
 const { autoUpdater } = require(join(process.resourcesPath, "released.asar/node_modules/electron-updater"))
 autoUpdater.logger = { info: told("info"), warn: told("warn"), error: told("error"), debug: told("debug") }
 autoUpdater.channel = "latest"
@@ -207,23 +240,21 @@ async function main() {
     const electron = versionOf(installed, "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/Info.plist", "CFBundleVersion")
     const released = { version: versionOf(installed), electron, requirement: ask("codesign", ["-d", "-r-", installed]).text.match(/designated => (.*)/)?.[1] ?? "" }
     hold(released.requirement.includes(`identifier "${APP_IDS[RELEASED]}"`), `the released client asks its update for ${released.requirement}`)
-    const strangers = identityProblems(RELEASED, installed, plistOf(installed))
-    hold(strangers.length === 0, `the released client has another identity than \`identity.ts\` says:\n${strangers.join("\n")}`)
 
     // The native client, as a candidate holds it or as this tree makes it.
     const native = join(at("native"), appBundle(RELEASED))
     let channel = RELEASED
     let holds = "the application of the candidate"
     if (values.bundle) {
-      channel = JSON.parse(readFileSync(join(dirname(resolve(values.bundle)), "candidate.json"), "utf8")).channel
-      hold(appBundle(channel) === appBundle(RELEASED), `a client of the channel ${channel} does not take the place of ${appBundle(RELEASED)}`)
-      unpack(values.bundle, dirname(native))
+      const opened = openCandidate(values.bundle)
+      channel = opened.candidate.channel
+      unpack(opened, dirname(native))
     } else {
       holds = "the program of this tree, without an engine"
-      assembleApplication(native, await buildDesktop(RELEASED, cargoTarget("native267", join(folder, "cargo"))), RELEASED, clientVersion())
-      const unlike = identityProblems(RELEASED, native, plistOf(native))
-      hold(unlike.length === 0, unlike.join("\n"))
+      assembleApplication(native, await buildDesktop(RELEASED, cargoTarget("native267", RELEASED, join(folder, "cargo"))), RELEASED, clientVersion())
     }
+    const unlike = replacementProblems(channel, { path: native, plist: plistOf(native) }, { path: installed, plist: plistOf(installed) })
+    hold(unlike.length === 0, unlike.join("\n"))
     const version = versionOf(native)
     disguise(native, home)
     sign(native)
@@ -238,7 +269,7 @@ async function main() {
     serving = releasePage(page, version)
     mkdirSync(join(resources, "app"))
     writeFileSync(join(resources, "app/package.json"), JSON.stringify({ name: HARNESS, version: released.version, main: "main.cjs" }))
-    writeFileSync(join(resources, "app/main.cjs"), harness({ data: olderData, log, go, feed: serving.feed }))
+    writeFileSync(join(resources, "app/main.cjs"), harness({ data: olderData, session: at("session"), log, go, feed: serving.feed }))
     // The installer lies among the resources of its framework, where `--deep` does not look.
     run("codesign", ["--force", "--sign", "-", join(installed, "Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt")])
     run("codesign", ["--force", "--deep", "--sign", "-", installed])
@@ -248,11 +279,22 @@ async function main() {
       "default.dat": '{"settings.v3":"{\\"appearance\\":{\\"fontSize\\":22}}"}',
       "settings.json": '{"ui":{"appearance":{"fontSize":22}}}',
       "credentials/auth.json": '{"v":1,"enc":"older-client-secret"}',
+      "state/automations/tasks.json": '{"older-client-task":{}}',
+      "state/packages.db": "the packages of the older client",
       "opencode/opencode.db": "the conversations of the older client",
+      // Its updater makes this one with its first question, and keeps it.
+      ".updaterId": "8d2c1f0a-6b3e-5c47-9a51-2f7e0b9d4c13",
     }
     for (const [name, text] of Object.entries(documents)) {
       mkdirSync(dirname(join(olderData, name)), { recursive: true })
       writeFileSync(join(olderData, name), text)
+    }
+
+    /** Before anything is exchanged: from here on nothing may change in it, whoever runs and however it ends. */
+    const kept = digests(olderData)
+    const untouched = (when: string) => {
+      const now = changed(kept, digests(olderData))
+      hold(now.length === 0, `${when} the data of the released client changed: ${now.join(", ")}`)
     }
 
     /** Offers `application` to the installed client and returns what it said once it quit, with the installer's work done. */
@@ -294,7 +336,10 @@ async function main() {
       writeFileSync(go, "")
       hold((await exit) === 0, `the released client ended with ${ended}`)
       const installer = () => ["stdout", "stderr"].map((name) => join(caches, `ShipIt_${name}.log`)).filter(existsSync).map((path) => readFileSync(path, "utf8").slice(-1500)).join("\n")
-      await until("the end of the installer", 60, () => !installerRuns() && existsSync(executable(installed))).catch((error: Error) => {
+      // It is done when what was offered stands there: before it starts, and while it moves things, nothing says that it runs.
+      const parts = [join("Contents/MacOS", basename(executable(application))), "Contents/Info.plist"]
+      const arrived = () => parts.every((part) => existsSync(join(installed, part)) && readFileSync(join(installed, part)).equals(readFileSync(join(application, part))))
+      await until("the exchange of the applications", 60, () => arrived() && !installerRuns()).catch((error: Error) => {
         throw new Error(`${error.message}:\n${installer()}`)
       })
       return { said, refused: undefined, request }
@@ -307,34 +352,65 @@ async function main() {
     sign(stranger, `${TEST_ID}.native`)
     const before = digests(installed)
     const refusal = await offer(stranger, true)
+    untouched("after a refused update")
     hold(refusal.refused?.startsWith(`Could not locate update bundle for ${TEST_ID} `), `a client with another identifier was not refused for it: ${refusal.refused}`)
     // The rehearsal: everything the copy does until macOS is asked to exchange the applications.
     const rehearsal = await offer(native, true)
     hold(/CFErrorDomainLaunchd/.test(rehearsal.refused ?? ""), `the released client did not come to the installer: ${rehearsal.refused}`)
     hold(Bun.deepEquals(digests(installed), before), "a refused update changed the installed application")
+    untouched("after an update that did not come to its end")
 
-    const taken = await offer(native, false)
-    hold(!taken.refused, `the native client was refused: ${taken.refused}`)
-    hold(Bun.deepEquals(digests(installed), expected), "the place of the released client holds something else than the native one")
-    run("codesign", ["--verify", "--deep", "--strict", installed])
-    const left = digests(olderData)
-    for (const [name, text] of Object.entries(documents)) hold(readFileSync(join(olderData, name), "utf8") === text, `the update changed ${name}`)
+    /** For the second time. The copy stays out of the way of the installer. */
+    const again = join(at("again"), basename(installed))
+    run("cp", ["-Rc", installed, dirname(again)])
+    /** What this script made and laid aside. Any other application is one that somebody could start. */
+    const aside = [native, stranger, again]
+    const replace = async (when: string) => {
+      const taken = await offer(native, false)
+      hold(!taken.refused, `the native client was refused: ${taken.refused}`)
+      hold(Bun.deepEquals(digests(installed), expected), "the place of the released client holds something else than the native one")
+      run("codesign", ["--verify", "--deep", "--strict", installed])
+      const startable = [folder, ...traces().filter((path) => statSync(path).isDirectory())].flatMap(applicationsIn).filter((path) => !aside.includes(path))
+      hold(startable.length === 1 && startable[0] === installed, `${when} these can be started: ${startable.join(", ")}`)
+      untouched(when)
+      return taken
+    }
+    const taken = await replace("after the update")
 
     const nativeData = join(home, "Library/Application Support", DATA_ROOTS[channel])
     hold(!existsSync(nativeData), "the native client ran before it was started")
     // Here the data of the released client is closed too, and the kernel ends whoever looks into it.
     const withoutOlder = sealOf([...theirs, olderData])
     hold(sealed("/bin/cat", [join(olderData, "settings.json")], withoutOlder).signal === "SIGKILL", "the data of the released client is in reach")
-    const kept = preferences()
+    const preferred = preferences()
     const starts = [1, 2].map(() => sealed(executable(installed), ["--headless-smoke"], withoutOlder))
     for (const { exitCode, text } of starts) hold(exitCode === 0 && text.includes(`version=${version}`), `the native client ended with ${exitCode}: ${text}`)
-    // The engine puts its programs into a sandbox of its own, which cannot be made inside of another.
+    untouched("after two starts of the native client")
+    // The engine puts its programs into a sandbox of its own, which cannot be made inside of another. So the same data is closed by its
+    // folder instead: nobody gets in while the engine runs, and an engine that needs something of it does not get ready.
+    chmodSync(olderData, 0)
+    const closed = ask("/bin/ls", [olderData]).exitCode !== 0 && ask("/bin/cat", [join(olderData, "settings.json")]).exitCode !== 0
     const engine = values.bundle ? ask(executable(installed), ["--engine-smoke"], environment) : undefined
-    hold(!engine || (engine.exitCode === 0 && engine.text.startsWith("engine-smoke ")), `the engine of the native client ended with ${engine?.exitCode}: ${engine?.text}`)
+    chmodSync(olderData, 0o755)
+    hold(closed, "the data of the released client is in reach of the engine")
+    const runtime = JSON.parse(values.bundle ? readFileSync(join(engineDirectory(installed), RUNTIME_MANIFEST), "utf8") : "null")
+    const wrong = engine ? smokeProblems(runtime, engineDirectory(installed), engine.text) : []
+    hold(!engine || (engine.exitCode === 0 && wrong.length === 0), `the engine of the native client ended with ${engine?.exitCode}: ${wrong.join("; ")}`)
     // Without an engine nothing is written yet.
     hold(existsSync(nativeData) ? (statSync(nativeData).mode & 0o777) === 0o700 : !engine, "the native client made no data root that is its own")
-    hold(Bun.deepEquals(digests(olderData), left), "the native client changed the data of the released one")
-    hold(Bun.deepEquals(preferences(), kept), "the native client wrote preferences under the identifier")
+    untouched("after the engine of the native client")
+    hold(Bun.deepEquals(preferences(), preferred), "the native client wrote preferences under the identifier")
+
+    // Whoever goes back to the released client gets the native one again, and finds what it wrote.
+    const written = existsSync(nativeData) ? digests(nativeData) : {}
+    rmSync(installed, { recursive: true })
+    run("cp", ["-Rc", again, dirname(installed)])
+    await replace("after the second update")
+    const lost = changed(written, existsSync(nativeData) ? digests(nativeData) : {})
+    hold(lost.length === 0, `the second update changed the data of the native client: ${lost.join(", ")}`)
+    const third = sealed(executable(installed), ["--headless-smoke"], withoutOlder)
+    hold(third.exitCode === 0 && third.text === starts[0]!.text, `after the second update the native client ended with ${third.exitCode}: ${third.text}`)
+    untouched("after a start that followed the second update")
     const roots = readdirSync(dirname(olderData)).sort()
     hold(roots.every((name) => name === APP_IDS[RELEASED] || name === DATA_ROOTS[channel]), `the home has the data of ${roots.join(", ")}`)
 
@@ -352,10 +428,17 @@ async function main() {
         samePath: basename(installed),
         filesNow: Object.keys(expected).length,
         installerStartsClient: taken.request!.launchAfterInstallation ?? false,
+        startableApplications: 1,
+        times: 2,
       },
       start: { said: starts[0]!.text, again: starts[1]!.text === starts[0]!.text, engine: engine?.text },
-      data: { released: APP_IDS[RELEASED], files: Object.keys(left).length, changedByNative: 0, closedToNative: true, native: DATA_ROOTS[channel], home: roots },
-      preferences: { writtenByReleased: kept, addedByNative: [] },
+      data: {
+        released: APP_IDS[RELEASED], files: Object.keys(kept).length, changed: 0,
+        comparedAfter: ["a refused update", "an update that did not come to its end", "each of two updates", "each start of the native client"],
+        closedToNative: { window: "the kernel ends whoever reads it", engine: engine ? "its folder is closed" : "there is no engine" },
+        native: DATA_ROOTS[channel], home: roots,
+      },
+      preferences: { writtenByReleased: preferred, addedByNative: [] },
       tracesRemoved: traces().map((path) => path.replace(homedir(), "~").replace(realpathSync(tmpdir()), "$TMPDIR")),
     }
     console.log(JSON.stringify(report, null, 2))

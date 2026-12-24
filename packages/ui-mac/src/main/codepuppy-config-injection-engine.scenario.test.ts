@@ -28,7 +28,7 @@
 //      照常在;反向臂:去掉注入的这些移除指令 ⇒ 它们都回来。
 //   ⑩ ADR-022:引擎自带的定时任务(顶层 `automations`,2.6.7 起默认开)被内联文档的 false 关掉,用户全局配置写 true 也建不出;
 //      反向臂:去掉注入的 false ⇒ 建得出。
-// 引擎跑在临时 HOME/XDG 沙箱里(test-component/engine-sandbox.ts),绝不碰 owner 的数据目录。
+// 引擎跑在临时 HOME/XDG 沙箱里(packages/ext/test-fixtures/engine-sandbox.ts),绝不碰 owner 的数据目录。
 //
 // 宿主:真判据在 codepuppy-config-injection-engine.cases.ts(独立的 `bun test` 子进程 —— 引擎沙箱改的环境变量不出那个进程)。
 import { expect, test } from "bun:test"

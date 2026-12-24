@@ -56,6 +56,10 @@ pub enum SendNotice {
     EngineOffline,
     /// One that ran before may still run, and none starts beside it; nothing was sent.
     EngineStuck,
+    /// The application lacks the Node that runs its engine, which only another installation brings back.
+    NodeMissing,
+    /// The application lacks its engine or a part of it, which only another installation brings back.
+    EngineIncomplete,
     /// The engine definitely refused it; the draft is kept.
     Rejected(DefiniteSendError),
     /// The outcome is unknown and is checked read-only; it is never resent automatically.
@@ -122,6 +126,12 @@ fn notice_node(notice: SendNotice) -> Node {
         }
         SendNotice::EngineStuck => {
             Node::Alert { key: "models/send-blocked", message: Message::ConversationEngineStuck.key() }
+        }
+        SendNotice::NodeMissing => {
+            Node::Alert { key: "models/send-blocked", message: Message::ConversationNodeMissing.key() }
+        }
+        SendNotice::EngineIncomplete => {
+            Node::Alert { key: "models/send-blocked", message: Message::ConversationEngineIncomplete.key() }
         }
         SendNotice::Rejected(error) => {
             Node::Alert { key: "models/send-rejected", message: Message::send_rejected(error).key() }

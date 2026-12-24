@@ -9,15 +9,13 @@
 //   packages/ext/src/policy/register-policy.test.ts "I-05 B".)
 //   P7  A `data:` attachment is stored with the sniffed mime `text/plain` and its name, and reaches the request hooks as a text
 //       part `Attached file: <name>` + content (core/src/session/runner/to-llm-message.ts textAttachment). ext
-//       recognizes it there (packages/ext/src/attachment-reader-hooks.ts) and the adapter restores the card from the
-//       stored part (v1-shapes.ts stagedAttachmentOf).
+//       recognizes it there (packages/ext/src/attachment-reader-hooks.ts) and a client restores the card from the
+//       stored part.
 //   P8  `GET /api/shell/:id/output?cursor=` returns the bytes after `cursor` and the next cursor, live while the shell
 //       runs (core/src/shell.ts); the adapter polls it for the running shell card (events.ts streamShell).
 //
 // Each probe also feeds its checker a known-bad copy of the real sample, so a checker that cannot fail is caught here.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { toMessages as toV1Messages } from "../../../ui-mac/src/renderer/services/engine-shapes"
-import { ATTACHMENT_METADATA_KEY } from "../../host/shared/attachment-path"
 import { stagedAttachmentOfText } from "../attachment-reader-hooks"
 import { stagedAttachmentPart } from "../staged-attachment-part"
 import { FAIL_PROMPT, startProbeEngine, until, type Frame, type HookCall, type ProbeEngine } from "./engine.cases"
@@ -94,12 +92,12 @@ function metasInRequests(calls: HookCall[]): unknown[] {
   return texts.map((text) => stagedAttachmentOfText(text)).filter((meta) => meta !== undefined)
 }
 
-/** Metas the adapter restores from the stored user messages. */
-function metasInStore(sessionID: string, messages: any[]): unknown[] {
-  return toV1Messages(sessionID, messages)
-    .flatMap((message) => message.parts)
-    .map((part: any) => part.metadata?.[ATTACHMENT_METADATA_KEY])
-    .filter((meta) => meta !== undefined)
+/** Metas in the stored files that carry the name of a staged attachment, which is where a client restores the card from. */
+function metasInStore(messages: any[]): unknown[] {
+  return messages
+    .flatMap((message) => message.files ?? [])
+    .filter((file: any) => file.name === stagedAttachmentPart(META).name)
+    .map((file: any) => JSON.parse(Buffer.from(file.data, "base64").toString("utf8")))
 }
 
 describe("P7 data: attachments", () => {
@@ -115,10 +113,10 @@ describe("P7 data: attachments", () => {
     requests = engine.hookCalls().filter((call) => call.sessionID === sessionID)
   }, 60_000)
 
-  test("[packages/ui-mac/src/renderer/services/engine-shapes.ts] the stored part has mime text/plain and its name, and the card's meta comes back", () => {
+  test("[packages/ext/src/staged-attachment-part.ts] the stored part has mime text/plain, its name and the bytes the card's meta is read from", () => {
     const files = messages.filter((message) => message.type === "user").flatMap((message) => message.files ?? [])
     expect(files.map((file: any) => [file.mime, file.name])).toEqual([["text/plain", stagedAttachmentPart(META).name]])
-    expect(metasInStore(sessionID, messages)).toEqual([META])
+    expect(metasInStore(messages)).toEqual([META])
   })
 
   test("[packages/ext/src/attachment-reader-hooks.ts] the context hook sees a text part `Attached file: <name>` + content, and ext recognizes the meta in it", () => {
@@ -130,7 +128,7 @@ describe("P7 data: attachments", () => {
     const renamed = JSON.parse(JSON.stringify(requests).replaceAll("Attached file: ", "Attachment: "))
     expect(metasInRequests(renamed)).toEqual([])
     const broken = JSON.parse(JSON.stringify(messages).replaceAll(stagedAttachmentPart(META).name, "notes.json"))
-    expect(metasInStore(sessionID, broken)).toEqual([])
+    expect(metasInStore(broken)).toEqual([])
   })
 })
 

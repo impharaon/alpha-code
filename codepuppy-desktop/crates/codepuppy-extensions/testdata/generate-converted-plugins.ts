@@ -3,12 +3,11 @@
 //   bun codepuppy-desktop/crates/codepuppy-extensions/testdata/generate-converted-plugins.ts
 // Contents are base64 because foreign Markdown stays out of the tree in readable form (plugin-helper/fixture.ts).
 import { join } from "node:path"
-import { captureFixture, captureStandardFixture } from "../../../../packages/ui-mac/test-fixtures/plugin-helper/fixture"
+import { captureFixture, captureStandardFixture } from "../../../../packages/ext/test-fixtures/plugin-helper/fixture"
 import { canonicalJson, convertMcpServerDefinition, convertPluginTree, decodePluginPackageV2, sha256Hex } from "../../../../packages/codepuppy-kernel/src/index"
 import type { Capture, ConvertedPlugin, PluginIdentity } from "../../../../packages/codepuppy-kernel/src/index"
-import { catalogVersionLess } from "../../../../packages/ui-mac/src/main/catalog-channels"
-import githubRegistry from "../../../../packages/ui-mac/test-fixtures/plugin-helper/registry/github-registry-version.json"
-import pypiRegistry from "../../../../packages/ui-mac/test-fixtures/plugin-helper/registry/pypi-registry-version.json"
+import githubRegistry from "../../../../packages/ext/test-fixtures/plugin-helper/registry/github-registry-version.json"
+import pypiRegistry from "../../../../packages/ext/test-fixtures/plugin-helper/registry/pypi-registry-version.json"
 
 // The identity of plugin-conversion.test.ts, so the v1 parity digests apply to these samples unchanged.
 const identity: PluginIdentity = { id: "claude-code:fixture", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party", supportTier: "community" } }
@@ -40,7 +39,8 @@ await tree("skill", { ...skill, source: { kind: "folder", locator: "sample" }, n
 for (const [name, server] of [["github-registry-version.json", githubRegistry.server], ["pypi-registry-version.json", pypiRegistry.server]] as const)
   await record(name, convertMcpServerDefinition(server, { kind: "mcp-registry", locator: "https://registry.modelcontextprotocol.io" }, identity), () => Promise.reject(Error("a registry record has no files")))
 
-const versions = ["2026-07-05.9", "2026-07-05.10", "2026-12-15.1", "1.2", "1.2.0", "1.02", "1.10", "1.9.9", "1.0-alpha", "1.0-beta", "1.0", "1.0.a", "9.9.9", "v1", "1e1", "10", "0x10", "0xg", "1e400", "9007199254740993", "9007199254740992"]
-const versionOrder = versions.flatMap(left => versions.map(right => [left, right, catalogVersionLess(left, right)]))
+// How the catalog orders versions is not the converter's: what `catalogVersionLess` of the released client said of every pair
+// (packages/ui-mac/src/main/catalog-channels.ts at cd1f46d9b6) is recorded in the file and stays as it is.
 const target = join(import.meta.dir, "converted-plugins.json")
-await Bun.write(target, JSON.stringify({ source: "packages/codepuppy-kernel/src/plugin-conversion.ts over packages/ui-mac/test-fixtures/plugin-helper", samples, versionOrder }) + "\n")
+const { versionOrder } = await Bun.file(target).json()
+await Bun.write(target, JSON.stringify({ source: "packages/codepuppy-kernel/src/plugin-conversion.ts over packages/ext/test-fixtures/plugin-helper", samples, versionOrder }) + "\n")

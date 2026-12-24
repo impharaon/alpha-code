@@ -270,39 +270,32 @@ fn submission(id: &str, text: &str) -> PromptSubmissionSnapshot {
 #[test]
 fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
     let bench = Bench::new("ready");
-    let mut runtimes = vec![ManagedNodeRuntime::Node(on_path("node"))];
-    // The Node inside Electron, wherever this checkout has it.
-    let electron = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ui-mac/node_modules/electron/dist");
-    let electron = electron.join("Electron.app/Contents/MacOS/Electron");
-    runtimes.extend(electron.is_file().then_some(ManagedNodeRuntime::ElectronAsNode(electron)));
-    for (runtime, generation) in runtimes.into_iter().zip(1..) {
-        let generation = EngineGeneration::new(generation);
-        let started = bench.supervisor.start(&ManagedEngineSpec { runtime, generation, ..bench.spec() }).unwrap();
-        let connection = &started.connection;
-        assert_eq!((started.process.state(), started.info.version.as_str()), (RuntimeState::Ready, "2.2.5"));
-        assert_eq!((connection.generation(), connection.stop_authority()), (generation, StopAuthority::OwnsProcess));
+    let generation = EngineGeneration::new(1);
+    let started = bench.supervisor.start(&ManagedEngineSpec { generation, ..bench.spec() }).unwrap();
+    let connection = &started.connection;
+    assert_eq!((started.process.state(), started.info.version.as_str()), (RuntimeState::Ready, "2.2.5"));
+    assert_eq!((connection.generation(), connection.stop_authority()), (generation, StopAuthority::OwnsProcess));
 
-        let endpoint = EngineEndpoint::parse(&connection.identity().key.endpoint).unwrap();
-        let stranger = EngineHttpClient::new(endpoint, None, ClientTimeouts::DEFAULT);
-        assert_eq!(stranger.handshake(), Err(HandshakeError::Unauthorized));
+    let endpoint = EngineEndpoint::parse(&connection.identity().key.endpoint).unwrap();
+    let stranger = EngineHttpClient::new(endpoint, None, ClientTimeouts::DEFAULT);
+    assert_eq!(stranger.handshake(), Err(HandshakeError::Unauthorized));
 
-        let others = [connection.subscribe(), connection.clone().subscribe()];
-        assert!(others.iter().all(|events| next(events) == EngineLiveNotification::Connected));
-        let log = in_test(connection, "log");
-        assert_eq!(log["streams"], json!({ "open": 1, "opened": 1 }));
+    let others = [connection.subscribe(), connection.clone().subscribe()];
+    assert!(others.iter().all(|events| next(events) == EngineLiveNotification::Connected));
+    let log = in_test(connection, "log");
+    assert_eq!(log["streams"], json!({ "open": 1, "opened": 1 }));
 
-        // Cargo gave this process many variables that no engine asked for.
-        let inherited = |name: &str| log["environment"].as_array().unwrap().iter().any(|known| known == name);
-        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && !inherited("CARGO_MANIFEST_DIR"), "{log}");
-        assert!(inherited("PATH") && !inherited("ELECTRON_RUN_AS_NODE"), "{log}");
+    // Cargo gave this process many variables that no engine asked for.
+    let inherited = |name: &str| log["environment"].as_array().unwrap().iter().any(|known| known == name);
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && !inherited("CARGO_MANIFEST_DIR"), "{log}");
+    assert!(inherited("PATH") && !inherited("ELECTRON_RUN_AS_NODE"), "{log}");
 
-        eventually("a heartbeat", || started.process.heartbeat().is_some());
-        assert_eq!(started.process.bridge_checks(), 2, "one before it was ready, one for the heartbeat");
-        // All were printed to stdout, which is the pipe.
-        let output = started.process.output();
-        for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {
-            assert!(output.iter().any(|known| known == line), "{line}: {output:?}");
-        }
+    eventually("a heartbeat", || started.process.heartbeat().is_some());
+    assert_eq!(started.process.bridge_checks(), 2, "one before it was ready, one for the heartbeat");
+    // All were printed to stdout, which is the pipe.
+    let output = started.process.output();
+    for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {
+        assert!(output.iter().any(|known| known == line), "{line}: {output:?}");
     }
 }
 
@@ -399,7 +392,8 @@ fn a_failed_start_says_why_and_leaves_no_process() {
     // Writes its own frame: the bridge announces no address but the one of the start.
     let elsewhere = bench.entry(
         "import { writeSync } from 'node:fs'\n\
-         const ready = { v: 1, generation: 4, requestId: 1, kind: 'ready', engineVersion: '1', listenUrl: 'http://127.0.0.1:9' }\n\
+         const ready = { v: 1, generation: 4, requestId: 1, kind: 'ready', engineVersion: '1', listenUrl: 'http://127.0.0.1:9', \
+         runtime: { node: '1', program: '/node', build: null } }\n\
          const payload = Buffer.from(JSON.stringify(ready))\n\
          const head = Buffer.from([1, 0, 0, 0, payload.length])\n\
          process.parentPort.on('message', () => writeSync(1, Buffer.concat([head, payload])))",

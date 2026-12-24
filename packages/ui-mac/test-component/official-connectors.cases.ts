@@ -24,7 +24,7 @@ import {
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { Database } from "bun:sqlite"
-import { engineSandbox, assertEngineSandboxed, engineSlot } from "./engine-sandbox"
+import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../ext/test-fixtures/engine-sandbox"
 import { createRequire } from "node:module"
 // codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
 const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }

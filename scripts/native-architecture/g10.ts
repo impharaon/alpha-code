@@ -74,10 +74,13 @@ const PROOFS: Proof[] = [
     text: /feedBridgeProblems[\s\S]*checkSbom|checkSbom[\s\S]*feedBridgeProblems/,
   },
   {
-    subject: "bundled-engine", settles: "the real program runs the engine of its own package on a clean root",
-    words: ["install_engine", "env_clear"], asserts: ["success", "canonicalize"], text: /^--engine-smoke$/,
+    subject: "bundled-engine", settles: "the real program runs the engine of its own package and no other",
+    words: ["install_engine", "leave_another_engine", "env_clear"], asserts: ["success", "canonicalize"], text: /^--engine-smoke$/,
   },
 ]
+
+/** What the replaced client calls itself in its development build (`app.setName`), and nobody's package. */
+const OLDER_DEV_NAME = "Code Puppy Dev"
 
 /** What no candidate may contain, one sample each. */
 const engine = (path: string) => `${ENGINE_DIRECTORY}/${path}`
@@ -96,6 +99,9 @@ const REFUSED: { subject: string; path: string; text: string }[] = [
   { subject: "checkout", path: engine(ENGINE_FILES.engine), text: `const root = "/work/checkout/packages/opencode"` },
   { subject: "checkout in a published file", path: engine(ENGINE_FILES.node), text: "/work/checkout/node" },
   { subject: "macOS home", path: engine(ENGINE_FILES.ext), text: `const root = "/Users/somebody/project"` },
+  { subject: "temporary folder", path: engine(ENGINE_FILES.fence), text: "/private/var/folders/ab/0123456789abcdefghijklmnopqrst/T/fence.o" },
+  { subject: "private key", path: engine("assets/some-package/index.js"), text: ["-----BEGIN PRIVATE", ` KEY-----\n${"A".repeat(64)}`].join("") },
+  { subject: "token", path: engine(ENGINE_FILES.engine), text: ["gh", "p_", "a".repeat(36)].join("") },
   { subject: "Windows home", path: `Contents/MacOS/${PRODUCT_NAMES.prod}`, text: "C:\\Users\\somebody\\project" },
 ]
 
@@ -164,15 +170,15 @@ function checkBundleRules(report: Report) {
     if (forbiddenContents([{ path, bytes: Buffer.from(text) }], machine).length === 0) report("bundle-rule", subject, location, `a candidate with ${path} (${subject}) is not refused`)
   }
   const names = [
-    "Contents/Info.plist", "Contents/_CodeSignature/CodeResources", `Contents/MacOS/${PRODUCT_NAMES.prod}`, `Contents/Resources/${SBOM_FILE}`, "Contents/Resources/icon.icns",
-    ...[...Object.values(ENGINE_FILES), RUNTIME_MANIFEST, "assets/web-tree-sitter/tree-sitter.wasm"].map(engine),
+    "Contents/Info.plist", "Contents/PkgInfo", "Contents/_CodeSignature/CodeResources", `Contents/MacOS/${PRODUCT_NAMES.prod}`, `Contents/Resources/${SBOM_FILE}`, "Contents/Resources/icon.icns",
+    ...[...Object.values(ENGINE_FILES), RUNTIME_MANIFEST, "node/LICENSE", "assets/web-tree-sitter/tree-sitter.wasm"].map(engine),
   ]
   // The engine takes the variable out of what its children inherit; that is no use of Electron.
   const plain = names.map(path => ({ path, bytes: Buffer.from(path.endsWith(".js") ? "delete env.ELECTRON_RUN_AS_NODE" : "") }))
-  const wrong = [...forbiddenContents(plain, machine), ...missingContents(new Set(names))]
+  const wrong = [...forbiddenContents(plain, machine), ...missingContents(new Set(names), "prod")]
   if (wrong.length > 0) report("bundle-rule", "plain candidate", location, `a plain candidate is refused: ${wrong[0]}`)
-  for (const path of names.filter(name => !/CodeResources|assets\//.test(name))) {
-    if (missingContents(new Set(names.filter(name => name !== path))).length === 0) report("bundle-rule", path, location, `a candidate without ${path} is not refused`)
+  for (const path of names) {
+    if (missingContents(new Set(names.filter(name => name !== path)), "prod").length === 0) report("bundle-rule", path, location, `a candidate without ${path} is not refused`)
   }
 }
 
@@ -190,7 +196,7 @@ function checkLayout(files: Map<string, string>, report: Report) {
   if (open.length > 0 || shared.length > 0) report("package-layout", "older client", DATA_ROOT + ":1", `the native client may use the data folder of the Electron client: ${[...open, ...shared].join(", ")}`)
 
   // The system finds these by their name or by the identifier, whatever the data root is. Electron calls its key `<product> Safe Storage`.
-  const taken = new Set<string>([...Object.values(APP_IDS), ...Object.values(PRODUCT_NAMES).map(name => `${name} Safe Storage`)])
+  const taken = new Set<string>([...Object.values(APP_IDS), ...[...Object.values(PRODUCT_NAMES), OLDER_DEV_NAME].map(name => `${name} Safe Storage`)])
   const sources = [...files].filter(([path]) => /^(apps|crates)\/[^/]+\/src\/(?!.*\btests\b).*\.rs$/.test(path))
   const keys = sources.flatMap(([path, text]) => [...text.matchAll(/KeyStoreLabel::new\(\s*"([^"]*)"/g)].map(found => ({ path, service: found[1]! })))
   if (keys.length === 0) report("package-layout", "key store", APP + ":1", "no key store entry of the native client is named")
@@ -208,16 +214,16 @@ function checkLayout(files: Map<string, string>, report: Report) {
 
 function checkScripts(scripts: Map<string, string>, report: Report) {
   const uses = {
-    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems("],
+    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "processorProblems(", "tellingProblems(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "await holding(out,", "exchange(made, out)"],
     "engine-runtime.ts": ["placeNode(", "askNode("],
-    "engine-drive.ts": ["= runningProblems("],
-    "verify-candidate.ts": ["forbiddenContents(", "missingContents(", "openCandidate(", "unpack(", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "lsof", `"otool"`, "ownedChildrenAfterExit"],
+    "engine-drive.ts": ["= runningProblems(", "= turnProblems("],
+    "verify-candidate.ts": ["openCandidate(", "unpack(opened,", "...links.problems", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "lsof", `"otool"`, "ownedChildrenAfterExit", "smokeProblems(", "strayEngine("],
     // What has to hold before anything of a candidate is unpacked or started.
-    "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems(", "...identityProblems("],
-    "verify-t22-t25.ts": ["openCandidate(", "unpack("],
-    "run-benchmarks.ts": ["openCandidate(", "unpack("],
+    "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems(", "...identityProblems(", "...missingContents(", "...forbiddenContents(", "...processorProblems(", "...tellingProblems("],
+    "verify-t22-t25.ts": ["openCandidate(", "unpack(opened,"],
+    "run-benchmarks.ts": ["openCandidate(", "unpack(opened,"],
     // Who is replaced and who takes the place, and what is seen before a released client is started and before it installs.
-    "verify-upgrade.ts": ["unpack(values.bundle", "= identityProblems(", `"a keychain is in reach"`, "= await offer(native, true)", "request.targetBundleURL", "!request.launchAfterInstallation"],
+    "verify-upgrade.ts": ["unpack(opened,", "= replacementProblems(", `"a keychain is in reach"`, "untouched(when)", "flatMap(applicationsIn)", "arrived() &&", "= await offer(native, true)", "smokeProblems(", "request.targetBundleURL", "!request.launchAfterInstallation"],
   }
   for (const [name, calls] of Object.entries(uses)) {
     const text = scripts.get(name) ?? ""

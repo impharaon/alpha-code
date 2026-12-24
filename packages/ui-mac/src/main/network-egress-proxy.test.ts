@@ -9,7 +9,7 @@ import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 // (与 403 可辨,`#1572`);静默隧道兜底与放行 / 关闭记录的新字段(`#1572` AC2)。
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
-import { createNetworkEgressActivity } from "./network-egress-activity"
+import { createNetworkEgressActivity } from "../../../ext/host/main/network-egress-activity"
 import { createNetworkEgressApproval } from "./network-egress-approval"
 import type { EgressApproval, NetworkOutbound } from "../../../ext/host/shared/network-egress-wire"
 import * as net from "node:net"

@@ -1,7 +1,6 @@
 // The G10 gate over the real tree and the evidence committed with it, and over both with one defect at a time. The one place that runs
-// it is `packages/ui-mac/src/main/native-architecture.fast.test.ts`. It needs no candidate: what a candidate showed is in the evidence.
+// it is `scripts/native-architecture/gates.fast.test.ts`. It needs no candidate: what a candidate showed is in the evidence.
 import { expect, test } from "bun:test"
-import { createRequire } from "node:module"
 import { join, resolve } from "node:path"
 import { ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, forbiddenContents, missingContents } from "../native-package/candidate"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
@@ -55,7 +54,7 @@ test("the real tree and its evidence hold", () => {
   expect(checkG10(files, inputs)).toEqual({
     proofs: 6,
     tests: 7,
-    refused: 15,
+    refused: 18,
     platforms: { "macOS-arm64": "verified-detached-candidate", "Windows-x64": "contracts-verified" },
   })
 })
@@ -101,15 +100,33 @@ test("a candidate holds nothing of Electron, of the TypeScript desktop or of a d
     ["/Users/somebody/", engine(ENGINE_FILES.fence), "/Users/somebody/fence.node"],
     ["/home/runner/", engine(ENGINE_FILES.engine), "/home/runner/work"],
   ]
+  const secrets: [string, string][] = [
+    ["a private key", `-----BEGIN RSA PRIVATE${" "}KEY-----\\n${"A".repeat(64)}`],
+    ["a token of GitHub", ["gh", "o_", "a".repeat(36)].join("")],
+    ["a key of a model provider", ["sk", "-or-v1-", "0".repeat(64)].join("")],
+    ["a key of a model provider", ["sk", "-ant-api03-", "x".repeat(80)].join("")],
+    ["a key of Google", ["AI", "za", "b".repeat(35)].join("")],
+    ["a token of Slack", ["xo", "xb-", "1".repeat(12), "-", "2".repeat(12), "-", "d".repeat(24)].join("")],
+    ["a token of npm", ["npm", "_", "c".repeat(36)].join("")],
+    ["an address with a password", ["https://robot:", "hunter2", "@registry.example/"].join("")],
+  ]
+  // Also where a publisher built the file, and its words are not repeated.
+  for (const [why, text] of secrets) for (const path of [engine(ENGINE_FILES.engine), engine("assets/some-package/index.js")]) expect(forbiddenContents(at(path, text), machine), why).toEqual([`${path}: holds ${why}`])
   for (const [why, path, text] of refused) expect(forbiddenContents(at(path, text), machine), path).toEqual([expect.stringContaining(why)])
   // Taking the variable away, comparing it, and the published files of others are none of that.
   const allowed: [string, string][] = [
     [engine(ENGINE_FILES.entry), "delete process.env.ELECTRON_RUN_AS_NODE"],
     [engine(ENGINE_FILES.entry), `if (env.ELECTRON_RUN_AS_NODE === "1") leave()`],
     [engine("assets/web-tree-sitter/tree-sitter.wasm"), "/Users/runner/work/tree-sitter"],
+    // How a program looks that knows the beginnings of such tokens, to take them out of what it sends.
+    [`Contents/MacOS/${PRODUCT_NAMES.prod}`, "xoxb-xoxa-xoxp-xoxr-xoxs-constraintsallowed_toolsprivate-key-blockopenai-anthropic-key"],
+    [engine("assets/some-package/index.js"), "-----BEGIN PRIVATE KEY----- is how a key begins"],
+    [engine(ENGINE_FILES.engine), "https://user:${password}@example.org and https://example.org/a:b@c"],
   ]
   for (const [path, text] of allowed) expect(forbiddenContents(at(path, text), machine), text).toEqual([])
-  expect(missingContents(new Set()).length).toBe(Object.keys(ENGINE_FILES).length + 5)
+  expect(missingContents(new Set(), "prod").length).toBe(Object.keys(ENGINE_FILES).length + 9)
+  // The program of another channel is not the one a package of this channel starts.
+  expect(missingContents(new Set([`Contents/MacOS/${PRODUCT_NAMES.beta}`]), "prod")).toContain(`Contents/MacOS/${PRODUCT_NAMES.prod}: missing`)
 })
 
 test("a package keeps the names the native code looks for", () => {
@@ -123,7 +140,7 @@ test("a package has the identity of the released client and shares nothing else 
   expect(found(rust(roots, `BuildChannel::Prod => "com.tide.codepuppy.native"`, `BuildChannel::Prod => "com.tide.codepuppy"`))).toEqual(["package-layout: prod", "package-layout: older client"])
   expect(found(rust(roots, `BuildChannel::Prod => "com.tide.codepuppy.native"`, `BuildChannel::Prod => "com.tide.CodePuppy"`))).toEqual(["package-layout: prod", "package-layout: older client"])
   expect(found(rust(roots, `["com.tide.codepuppy", `, `["com.tide.another", `))).toEqual(["package-layout: older client"])
-  for (const service of ["Code Puppy Safe Storage", "com.tide.codepuppy"]) expect(found(rust(production, `"com.tide.codepuppy.desktop"`, `"${service}"`)), service).toEqual(["package-layout: key store"])
+  for (const service of ["Code Puppy Safe Storage", "Code Puppy Dev Safe Storage", "com.tide.codepuppy"]) expect(found(rust(production, `"com.tide.codepuppy.desktop"`, `"${service}"`)), service).toEqual(["package-layout: key store"])
   expect(found(rust(production, "fn sign_in_client()", "fn kept() { NSUserDefaults::standard(); }\nfn sign_in_client()"))).toEqual(["package-layout: preferences"])
 })
 
@@ -215,25 +232,25 @@ test("the bill names every crate and file, and depends on them alone", () => {
   const { bomFormat, specVersion, components } = JSON.parse(bill)
   expect([bomFormat, specVersion, components.length]).toEqual(["CycloneDX", "1.6", crates + runtime.files.length + 2])
   expect(checkSbom(bill.replace(`"1.6"`, `"1.5"`), input)).toHaveLength(2)
+  // Where a crate comes from is written into the bill: an address with an account or a folder of the builder's is not.
+  for (const source of [["git+https://robot:", "hunter2", "@example.org/repo#abc"].join(""), "git+https://token@example.org/repo?branch=main#abc", "git+file:///srv/repo#abc", "registry+file:///srv/index"]) {
+    const cargoLock = `${input.cargoLock}\n[[package]]\nname = "one-more"\nversion = "1.0.0"\nsource = "${source}"\n`
+    expect(checkSbom(buildSbom({ ...input, cargoLock }), { ...input, cargoLock }), source).toEqual(["one-more comes from an address that is for the builder only"])
+  }
   expect(checkSbom(bill, { ...input, runtime: { ...runtime, files: [...runtime.files, { path: "more.js", bytes: 1, sha256: "0".repeat(64) }] } })).toEqual([expect.stringContaining("more.js")])
   expect(checkSbom(bill, { ...input, cargoLock: input.cargoLock.replace(/checksum = "[0-9a-f]{4}/, `checksum = "zzzz`) })).toHaveLength(1)
 })
 
-test("the updater of today reads the feed and would fetch the archive", () => {
-  const provider = createRequire(join(root, "packages/ui-mac/package.json"))("electron-updater/out/providers/Provider")
+test("the feed names the files of the release, and says which installed version it replaces", () => {
   const { updater, artifacts, version } = JSON.parse(inputs.evidence.get(`${SAMPLES}/${MANIFEST_FILE}`)!.toString("utf8"))
-  const name = updater.feeds[0].filename as string
-  const feed = inputs.evidence.get(`${SAMPLES}/${name}`)!.toString("utf8")
-  const info = provider.parseUpdateInfo(feed, name, new URL(`https://example.invalid/${name}`))
-  expect(info.version).toBe(version)
-  // What `MacUpdater` does with them: the files of its architecture, and of those the archive.
-  const offered = provider.resolveFiles(info, new URL("https://example.invalid/")).filter((file: { url: URL }) => file.url.pathname.includes("arm64"))
-  const chosen = provider.findFile(offered, "zip", ["pkg", "dmg"])
-  const archive = artifacts.find((file: { kind: string }) => file.kind === "updater-archive")
-  expect([chosen.url.pathname, chosen.info.sha512, chosen.info.size]).toEqual([`/${archive.filename}`, archive.sha512, archive.size])
+  const feed = inputs.evidence.get(`${SAMPLES}/${updater.feeds[0].filename}`)!.toString("utf8")
   expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.0.9" })).toEqual([])
   // Such a client does not take this one: it has a newer version already. A release that replaces it needs a higher one.
   expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.3.10" })).toEqual([`${version} is not newer than the installed 0.3.10`])
+  const order = ["0.3.10", "0.4.0-alpha.1", "0.4.0-beta.1", "0.4.0-beta.2", "0.4.0-beta.10", "0.4.0", "0.4.1-beta.1", "0.10.0"]
+  for (const [at, installed] of order.entries())
+    for (const [than, offered] of order.entries())
+      expect(feedBridgeProblems({ feed: feed.replace(version, offered), platform: "darwin", artifacts, installed }), `${offered} over ${installed}`).toEqual(than > at ? [] : [`${offered} is not newer than the installed ${installed}`])
 })
 
 test("a platform is verified by facts of its own only, and leaves no process behind", () => {

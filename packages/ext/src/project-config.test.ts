@@ -10,7 +10,7 @@ import { PROJECT_HIDDEN_DIR } from "../host/shared/project-hidden-dir"
 import { projectTrustIdentity } from "../host/main/project-trust-truth"
 import { publishRuntimeTrust } from "../test/runtime-fixture"
 import { codepuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
-import { publishTestBootstrap, unpublishTestBootstrap } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap } from "../test-fixtures/codepuppy-bootstrap"
 
 const j = (o: unknown) => JSON.stringify(o)
 

@@ -8,7 +8,7 @@
 // #1897(AC-02 R1):识图经主进程 —— 这里用 cloud-main.harness 替 main 那一端,它把 `cloud_vision` 原样转给同一个桩 gateway
 // (按 main 的映射:平台拒绝带 HTTP 状态与 ApiErrorV1 的 code,401 无状态、`not-authenticated`,连不上是 `network`)。
 // sidecar 不读平台地址、不读令牌:凭据表里什么都不放。
-import { publishTestBootstrap, unpublishTestBootstrap } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap } from "../test-fixtures/codepuppy-bootstrap"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
@@ -553,7 +553,7 @@ describe("请求体与登记簿(纯函数)", () => {
 test("document page evidence comes from native Read images or successful existing vision, per path even for identical pages", async () => {
   const { createCloudVisionHooks } = await import("./cloud-vision-hooks")
   const { ReadTool } = await import("../../core/src/tool/plugin/read")
-  const png = await Bun.file(join(import.meta.dir, "../../ui-mac/src/main/fixtures/document-runtime/canvas-2-3.png")).bytes()
+  const png = await Bun.file(join(import.meta.dir, "../test-fixtures/document-runtime/canvas-2-3.png")).bytes()
   const paths = ["/workspace/page-1.png", "/workspace/page-2.png"]
   const views: Array<{ path: string; sha256: string; inspected: boolean }> = []
   let calls = 0

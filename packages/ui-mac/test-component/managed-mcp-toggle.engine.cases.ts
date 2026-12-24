@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "./engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, MCP_FIXTURE, probeSetups, scriptedModel, type Running } from "./codepuppy-engine"
 import { echoMcpHandler } from "../../core/test/fixture/mcp-echo"
 import { findRecordV2 } from "../src/main/packages-store/queries"

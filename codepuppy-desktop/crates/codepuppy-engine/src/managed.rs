@@ -36,8 +36,8 @@ use crate::client::{ClientTimeouts, EngineEndpoint, EngineInfo, HandshakeError};
 use crate::connection::{ConnectionIdentity, ConnectionSpec, EngineConnectionHandle, EngineConnections, OpenError};
 use crate::sidecar_wire::{
     BootstrapInput, CodePuppyBootstrap, CredentialsSnapshot, CredentialsTable, EngineHeartbeat, EngineLaunch,
-    FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment, PermissionStep,
-    StartCommand, StartCommandInput, UnattendedSession, WireError,
+    EngineRuntime, FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment,
+    PermissionStep, StartCommand, StartCommandInput, UnattendedSession, WireError,
 };
 use crate::sse::EngineEventStream;
 
@@ -433,6 +433,11 @@ impl ManagedEngineProcess {
     /// The engine's connection, once it is ready.
     pub fn connection(&self) -> Option<&EngineConnectionHandle> {
         self.running.connection.get()
+    }
+
+    /// What it runs in and is, as it said itself when it got ready.
+    pub fn runtime(&self) -> Option<EngineRuntime> {
+        self.running.link.runtime()
     }
 
     /// The last sign of life, which the engine gives only while it answers requests.

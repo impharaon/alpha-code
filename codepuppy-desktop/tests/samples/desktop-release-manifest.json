@@ -1,0 +1,55 @@
+{
+  "schema": "codepuppy.release.manifest.v1",
+  "channel": "prod",
+  "version": "0.1.4",
+  "releaseTag": "v0.1.4",
+  "repo": "jinjunnn/alpha-code",
+  "publishedAt": "2026-08-19T00:00:00.000Z",
+  "keyId": "eeec5ee91daa83cbd33c3d016da2ce72d7c247f5f7fd62831d6ae881e352ff42",
+  "artifacts": [
+    {
+      "filename": "codepuppy-mac-arm64.dmg",
+      "platform": "darwin",
+      "arch": "arm64",
+      "kind": "installer",
+      "size": 111,
+      "sha512": "FUFIsrQLcJKHUwRuyn0K5S1sDCabcx4+TfhoRazMQb9hYrUMeD2vzqaBUfFhI7kR9E/jrYJqYfVWAO/IXeq2NA==",
+      "sha256": "6652eabd1eceba46459c321bb97517f4b13a8c1d5c870274ea8e5b135181c6ec"
+    },
+    {
+      "filename": "codepuppy-mac-arm64.zip",
+      "platform": "darwin",
+      "arch": "arm64",
+      "kind": "updater-archive",
+      "size": 222,
+      "sha512": "O/Zbn/SNUgjJczjIgkpDdJcmvxKh9o/1VMt7XhnAi+jxoI3+IlhxaCV5M57t+vRxjaQgIG8HT95MdFn8iAu2og==",
+      "sha256": "4b9a4ac59f3c3aa32273260df6cf4bf358d1c46f8415126aa35b6380d0abb8f7"
+    },
+    {
+      "filename": "codepuppy-mac-x64.dmg",
+      "platform": "darwin",
+      "arch": "x64",
+      "kind": "installer",
+      "size": 333,
+      "sha512": "Zybi0ggij43EZKwzcumS5jlfSGsCQUIHaU8cD4pNGjUDsuU51zMr4IuLK9eDFn3vB4azCrJqw8AC2G5sO05uqw==",
+      "sha256": "91e11d83321ff91042a1b1b001a40f5d1b5162d522f287a749612f57a1dbaf59"
+    }
+  ],
+  "updater": {
+    "feeds": [
+      {
+        "filename": "latest-mac.yml",
+        "size": 300,
+        "sha256": "560f10d7e4b15fb135956a5bff292cb6d941f1051361a3646b4d04696b10f8d7",
+        "version": "0.1.4"
+      }
+    ]
+  },
+  "sbom": {
+    "filename": "codepuppy-0.1.4-sbom.cdx.json",
+    "size": 999,
+    "sha256": "98f3ae1ef67113d8140d4f6cb8d2830070e21ea48f091be519659846c771a374",
+    "format": "CycloneDX-1.6",
+    "componentCount": 42
+  }
+}

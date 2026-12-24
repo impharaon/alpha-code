@@ -7,12 +7,13 @@ import http from "node:http"
 import net from "node:net"
 import { isAbsolute, join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
-import { BUILD_MARK, senderOf, runningProblems, type RunningEngine, type SeenRequest } from "./builds"
+import { BUILD_MARK, senderOf, runningProblems, turnProblems, type RunningEngine, type SeenRequest } from "./builds"
 import { ENGINE_FILES, RUNTIME_MANIFEST } from "./candidate"
 import { repository } from "./engine-runtime"
 import type { RuntimeManifest } from "./sbom"
 
 export const REPLY = "the packaged engine answered"
+const PLAIN = "hello"
 /** The prompt that makes the model read a file of the project first, which the engine does in its fenced worker. */
 const READ = "read the note"
 const NOTE = "a file of the project"
@@ -289,15 +290,17 @@ export async function driveEngine(input: DriveInput) {
       const reply = messages.filter((message) => message.type === "assistant").flatMap((message) => message.content ?? []).findLast((part) => part.type === "text")?.text
       return { reply, requests: model.requests.slice(before) }
     }
-    const turn = await ask("hello")
+    const turn = await ask(PLAIN)
     const reading = await ask(READ)
-    const [, answered] = reading.requests
-    if (reading.reply !== REPLY || !answered?.body.includes(NOTE)) throw new Error(`the engine did not read a file for the model: ${JSON.stringify(reading)}`)
+    if (reading.reply !== REPLY) throw new Error(`the engine did not read a file for the model: ${JSON.stringify(reading)}`)
     const running = await askRunning(child.pid, report, input.engine)
-    const requests = model.requests.map(({ body: _, ...seen }) => seen)
 
     send("stop", {})
     const exit = await Promise.race([child.exited, Bun.sleep(15_000).then(() => "did not stop")])
+    // Counted at its end, so that one that came late is seen too.
+    const turns = turnProblems(model.requests.map((seen) => seen.body), { plain: PLAIN, read: READ, note: NOTE })
+    if (turns.length > 0) throw new Error(turns.join("\n"))
+    const requests = model.requests.map(({ body: _, ...seen }) => seen)
     return {
       engineVersion: ready.engineVersion as string,
       handshake: { withoutPassword: unauthorized, withPassword: authorized },

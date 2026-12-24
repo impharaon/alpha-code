@@ -8,7 +8,7 @@
 import { app, ipcMain } from "electron"
 import type { ToolPolicyApi } from "../../../ext/host/shared/tool-policy-wire"
 import { installationMachineId } from "./artifact-service"
-import { ANONYMOUS_POLICY_ACCOUNT, capabilityRulesFile, createCapabilityPolicyStore, declaredAddonRule, policyAccountPartition } from "./capability-policy-store"
+import { ANONYMOUS_POLICY_ACCOUNT, capabilityRulesFile, createCapabilityPolicyStore, declaredAddonRule, policyAccountPartition } from "../../../ext/host/main/capability-policy-store"
 import { codepuppyGlobalRoot } from "../../../ext/host/main/engine-config-truth"
 import { declaredAddonCommands } from "../../../ext/host/shared/extension-runtime-snapshot"
 import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"

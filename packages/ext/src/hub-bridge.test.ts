@@ -337,40 +337,6 @@ test("R13 B3 package account read crosses the bridge with a safe projection and 
   expect(await bad).toMatchObject({ ok: false })
 })
 
-test("R14 chat search receives failed hung-source status within thirty seconds, before its bridge budget", async () => {
- const {jest}=await import("bun:test")
- const {createPluginSources}=await import("../../ui-mac/src/main/plugin-sources")
- const {fixtureFetch}=await import("../../ui-mac/test-fixtures/plugin-helper/source-fetch")
- const {buildSourcesSearchReply}=await import("../host/main/codepuppy-sidecar-messages")
- const {createHubTools}=await import("./hub-tools")
- let release!: (response:Response)=>void
- const stalled=new Promise<Response>(resolve=>{release=resolve})
- const fetching:Promise<Response>[]=[]
- const sources=createPluginSources({catalog:async()=>[],fetch:url=>{
-  if(url.includes("raw.githubusercontent.com/openai"))return stalled
-  const response=fixtureFetch(url);fetching.push(response);return response
- }})
- const wire=fakePort()
- const bridge=createHubBridge(wire.port)
- const tool=createHubTools(bridge,{location:{directory:"/work/a"}} as never,async()=>{}).find(tool=>tool.name==="codepuppy_hub_search")!
- jest.useFakeTimers()
- let output:Awaited<ReturnType<typeof tool.execute>>|undefined
- const pending=tool.execute({query:"context7"},{} as never).then(value=>{output=value})
- const request=parseCodePuppySidecarInbound(wire.sent[0])!
- if(request.type!=="codepuppy.sources.search.request")throw Error("wrong chat transport")
- const responding=sources.searchSources(request.query).then(result=>wire.deliver(buildSourcesSearchReply(request.id,{result})))
- try{
-  // alpha-work#159 §4.7:清单先问香港转发入口(夹具回 404)再取原地址 —— 第二批请求在第一批落定后才发出,等到没有新请求为止。
-  for(let seen=-1;seen!==fetching.length;){seen=fetching.length;await Promise.all(fetching);for(let n=0;n<60;n++)await Promise.resolve()}
-  jest.advanceTimersByTime(30_000)
-  for(let n=0;n<80;n++)await Promise.resolve()
-  expect(output).toBeDefined()
-  const result=JSON.parse(output!.content)
-  expect(result.sources.find((source:{source:string})=>source.source==="codex-marketplace")).toMatchObject({status:"failed",reason:"network"})
-  expect(result.candidates.some((candidate:{name:string})=>candidate.name==="context7")).toBe(true)
- }finally{release(await fixtureFetch("https://raw.githubusercontent.com/openai/plugins/main/.agents/plugins/marketplace.json"));await responding;await pending;jest.useRealTimers()}
-})
-
 // SPEC-engine-config-fence BR-03 / DESIGN-engine-config-fence §4.5:工具策略的写者走这同一个桥(同一个监听、同一个 id 空间、同一个超时);请求过得了
 // main 侧的解析,应答由 main 侧的构造器造。没有 parentPort ⇒ 没有这个写者(registerPolicy 退回直接写,CLI / 单测)。
 describe("hub-bridge — tool policy writer (I-13)", () => {
@@ -550,7 +516,7 @@ test("native source sync settles by id and reports unavailable without a port", 
 // Fast layer, #1994 (DESIGN-desktop-sole-authority-and-ux §4.2.2): main's revision notice only marks this process's own
 // snapshot root dirty; a notice carrying anything else (a path, a bad revision) never reaches the cache.
 test("a runtime snapshot notice reaches this process's snapshot cache; malformed notices are dropped", async () => {
-  const { publishTestBootstrap, unpublishTestBootstrap } = await import("../../ui-mac/test-component/codepuppy-bootstrap-fixture")
+  const { publishTestBootstrap, unpublishTestBootstrap } = await import("../test-fixtures/codepuppy-bootstrap")
   const { runtimeSnapshotCache } = await import("../host/shared/extension-runtime-snapshot-read")
   const globalRoot = "/tmp/codepuppy-snapshot-notice"
   publishTestBootstrap({ globalRoot })

@@ -9,7 +9,7 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "document-fonts-&-"))); roots.push(root)
   const assets = join(root, "assets")
-  cpSync(join(import.meta.dir, "fixtures/document-assets"), assets, { recursive: true })
+  cpSync(join(import.meta.dir, "../../../ext/test-fixtures/document-assets"), assets, { recursive: true })
   return { assets, runtimeRoot: join(root, "lo"), jobRoot: join(root, "job & 中文"), home: join(root, "user & home") }
 }
 describe("document runtime fonts", () => {

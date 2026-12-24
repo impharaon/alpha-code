@@ -16,7 +16,7 @@ mockElectron(() => ({
   },
 }))
 const { createSessionInspector, chooseSavePathInDialog } = await import("./session-inspector-ipc")
-const { memoryContextFileName } = await import("./codepuppy-memory")
+const { memoryContextFileName } = await import("../../../ext/host/main/codepuppy-memory")
 const { MEMORY_CONTEXT_HEADER, MEMORY_USER_PRIVATE_KEY } = await import("../../../ext/host/shared/memory-context")
 
 const tokens = (input: number, output: number, read: number) => ({ input, output, reasoning: 0, cache: { read, write: 0 } })

@@ -11,7 +11,7 @@ import type { PinnedFiles, PinnedFileId } from "../../../util/src/codepuppy-pinn
 import { isDocumentRuntimeVerifyReceipt, sameDocumentVerifyRef, type DocumentRuntimeState, type DocumentRuntimeVerifyTask, type DocumentRuntimeVerifyReceipt } from "../../../util/src/codepuppy-document"
 import { prepareDocumentFonts } from "./document-runtime-fonts"
 import { readDocumentAssets } from "./document-resources"
-import { createDocumentPythonProjections } from "./document-python"
+import { createDocumentPythonProjections } from "../../../ext/host/main/document-python"
 import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const execute = promisify(execFile)

@@ -12,7 +12,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { publishTestBootstrap, unpublishTestBootstrap } from "../../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap } from "../../test-fixtures/codepuppy-bootstrap"
 import { tryCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 
 export const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-policy-host-"))

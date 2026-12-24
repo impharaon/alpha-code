@@ -1,4 +1,4 @@
-import { writeLayerFile } from "../../../ext/host/main/layer-file"
+import { writeLayerFile } from "./layer-file"
 import { createHash, randomUUID } from "node:crypto"
 import {
   copyFileSync,
@@ -20,7 +20,7 @@ import {
   type DocumentPythonProjection,
   type DocumentRuntimeState,
 } from "../../../util/src/codepuppy-document"
-import { prepareDocumentProfile } from "../../../ext/host/shared/document-runtime-fonts"
+import { prepareDocumentProfile } from "../shared/document-runtime-fonts"
 
 /** Only main writes these files. Runtime calls publish before notifying its state subscribers. */
 export function createDocumentPythonProjections(input: {

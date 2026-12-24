@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn the_static_hosts_are_the_published_ones() {
-        const PUBLISHED: &str = include_str!("../../../../../packages/ui-mac/src/shared/data/egress-static.v1.json");
+        const PUBLISHED: &str = include_str!("../../../../tests/samples/egress-static.v1.json");
         let document: Value = serde_json::from_str(PUBLISHED).unwrap();
         let rows = document["destinations"].as_array().unwrap();
         let published: Vec<_> =

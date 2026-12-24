@@ -1,10 +1,10 @@
-import { catalogFixture, producerArchive } from "../catalog-v2/fixture"
-import signedSnapshot from "../../resources/catalog-v2/snapshot.json"
+import { catalogFixture, producerArchive } from "./catalog-v2/fixture"
+import signedSnapshot from "../resources/catalog-v2/snapshot.json"
 import { decodePluginCatalogV2 } from "@codepuppy/kernel"
 import { join } from "node:path"
-import opencode from "./opencode/provenance.json"
-import npm from "./opencode/npm/provenance.json"
-import { fixtureRoot } from "./fixture"
+import opencode from "../../ext/test-fixtures/plugin-helper/opencode/provenance.json"
+import npm from "../../ext/test-fixtures/plugin-helper/opencode/npm/provenance.json"
+import { fixtureRoot } from "../../ext/test-fixtures/plugin-helper/fixture"
 const marketplace = () => Bun.file(join(fixtureRoot, ".claude-plugin/marketplace.json")).text()
 const archive = () => Bun.file(join(fixtureRoot, "claude-selection.tar.gz")).arrayBuffer()
 function currentSnapshotUsable() {

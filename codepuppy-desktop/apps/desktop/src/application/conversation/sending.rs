@@ -17,6 +17,7 @@ use codepuppy_session::{PreparedPrompt, StartedChat};
 use super::*;
 use crate::application::models::DISCOVERY;
 use crate::composition::engine::{EngineAnswer, EnginePoll, StartingEngine};
+use crate::composition::managed_engine::MissingEngine;
 use crate::runtime::AcquireError;
 
 /// A message that waits. It goes out as it was when send was pressed, whatever the window shows by then.
@@ -428,13 +429,15 @@ impl HostCore {
     }
 }
 
-/// What the window says when no engine came up. One of before that is not known to have ended lets no
-/// other start in this process, so asking again would not help.
+/// What the window says when no engine came up. Asking again would not help where a part of the application is
+/// gone, nor where one of before is not known to have ended: that lets no other start in this process.
 fn engine_notice(error: &AcquireError) -> SendNotice {
-    match error {
-        AcquireError::Quarantined | AcquireError::StopTimedOut => SendNotice::EngineStuck,
-        AcquireError::StartFailed(failure) if !failure.cleaned_up => SendNotice::EngineStuck,
-        _ => SendNotice::EngineOffline,
+    match (MissingEngine::of(error), error) {
+        (Some(MissingEngine::Node), _) => SendNotice::NodeMissing,
+        (Some(MissingEngine::Files | MissingEngine::Whole), _) => SendNotice::EngineIncomplete,
+        (None, AcquireError::Quarantined | AcquireError::StopTimedOut) => SendNotice::EngineStuck,
+        (None, AcquireError::StartFailed(failure)) if !failure.cleaned_up => SendNotice::EngineStuck,
+        (None, _) => SendNotice::EngineOffline,
     }
 }
 

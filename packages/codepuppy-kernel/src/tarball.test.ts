@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { buildKernelTarball } from "../../../scripts/build-kernel-tarball"
 import type { KernelDistributionPin } from "../../../scripts/build-kernel-tarball"
 import { sha256Hex } from "./sha256"
-import { captureFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
+import { captureFixture } from "../../ext/test-fixtures/plugin-helper/fixture"
 
 // Integration: execute the real packer and an isolated plain Node ESM consumer; no install step.
 test("tarball is deterministic and imports standalone with no node_modules", async () => {

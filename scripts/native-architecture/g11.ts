@@ -1,6 +1,6 @@
 // G11 (ADR-062#governance): a decision cited by the native sources, their gates and scripts or a current record of the native
 // upgrade must be in force for the native scope. A record is found by whose it is and never by its date. scripts/adr.py applies the
-// same reading to the rule documents and owns the registry; native-architecture.test.ts runs both over every clause of the registry,
+// same reading to the rule documents and owns the registry; g11-checkout.cases.ts runs both over every clause of the registry,
 // so the two cannot drift apart.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
@@ -23,6 +23,8 @@ const REGISTRY = "docs/decisions/adr-registry.json"
 const INDEX = "docs/decisions/DECISIONS.md"
 /** What belongs to the native desktop: its workspace, its gates and its scripts. Each text file there is read, of any kind. */
 const SOURCE = /^codepuppy-desktop\/|^scripts\/(?:native-[^/]+\/|[^/]*native[^/]*$)/
+/** Not read: G11's own cases, which cite what is not in force to see it refused, and samples of others, which `samples.ts` holds to their bytes. */
+const NOT_OURS_TO_CITE = /^scripts\/native-architecture\/g11(?:-checkout)?\.cases\.ts$|^codepuppy-desktop\/tests\/samples\//
 /** What only a record of the native desktop speaks of: its sources, its scripts and its specification. */
 const NATIVE_MATERIAL = /\bcodepuppy-desktop\b|\bCodePuppyNative\b|\bscripts\/native-|\bcodepuppy-native-(?:architecture|integration|upgrade)\b/
 /** The files that need not say whose they are. The list was closed when the native desktop began: one more is another list. */
@@ -74,7 +76,7 @@ export function g11FilesOf(texts: Map<string, string>, { scopes }: Pick<Decision
   const digest = createHash("sha256").update(listed.join("\n")).digest("hex")
   assert(listed.length === CLOSED.files && digest === CLOSED.sha256,
     `G11 records-before-native.json was closed with ${CLOSED.files} files and is another list now, of ${listed.length}: a file of today says itself whose it is`)
-  const files = new Map([...texts].filter(([file]) => SOURCE.test(file)))
+  const files = new Map([...texts].filter(([file]) => SOURCE.test(file) && !NOT_OURS_TO_CITE.test(file)))
   // The README.md of a record speaks for all of it. Where there is none, or one from before the native desktop, every file is its own.
   const older = new Set(listed)
   const written = [...texts].filter(([path]) => path.startsWith(`${RECORDS}/`))

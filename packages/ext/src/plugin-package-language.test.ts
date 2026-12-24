@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { captureStandardFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
+import { captureStandardFixture } from "../test-fixtures/plugin-helper/fixture"
 import { convertPluginTree } from "@codepuppy/kernel"
 import { createPackageLanguageServices, type LanguageServerStatus } from "./plugin-package-language"
 

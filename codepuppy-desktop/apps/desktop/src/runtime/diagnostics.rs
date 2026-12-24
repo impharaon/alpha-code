@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 
-use codepuppy_contracts::entities::RequestId;
+use codepuppy_contracts::entities::{EngineGeneration, RequestId};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::runtime::{
     ActivationReason, ActivationRecord, RuntimeEvent, RuntimeState, StartupPhase, TransitionGuard,
 };
 use codepuppy_contracts::telemetry::StartupMilestone;
+use codepuppy_engine::sidecar_wire::PermissionStep;
 use codepuppy_ui::{DiagnosticLabel, StartupTimeline};
 
 use super::resource_registry::{AcquireError, ResourceKind};
@@ -153,6 +154,15 @@ struct Entries {
     stops: BTreeMap<StopReason, u64>,
     milestones: BTreeMap<StartupMilestone, MonotonicInstant>,
     permission_contexts: VecDeque<u64>,
+    engine_permissions: VecDeque<EnginePermission>,
+}
+
+/// One model step as the engine of `generation` told of it.
+struct EnginePermission {
+    generation: EngineGeneration,
+    step: PermissionStep,
+    /// It was told of again, and differently: neither is taken for what happened.
+    contested: bool,
 }
 
 /// The runtime's diagnostics. Shared by the registry, the capability cache and the host.
@@ -200,10 +210,35 @@ impl RuntimeDiagnostics {
         keep(&mut self.lock().permission_contexts, ready.saturating_elapsed_since(lookup));
     }
 
-    /// How long each send took to have its permission context, in nanoseconds, oldest first
-    /// (`permissionContext` in `runtime-benchmarks.json`).
+    /// How long the host's own lookup took for each send, in nanoseconds, oldest first (`permissionContext`
+    /// in `runtime-benchmarks.json`). What the engine took is in [`Self::engine_permissions`].
     pub fn permission_contexts(&self) -> Vec<u64> {
         self.lock().permission_contexts.iter().copied().collect()
+    }
+
+    /// The engine of `generation` told of a model step. The same said twice is one step; one step under two
+    /// requests, or two under one, is a contradiction.
+    pub fn record_engine_permission(&self, generation: EngineGeneration, step: PermissionStep) {
+        let told = &mut self.lock().engine_permissions;
+        let same = |one: &PermissionStep| one.request_id == step.request_id || one.step_id == step.step_id;
+        match told.iter_mut().find(|one| one.generation == generation && same(&one.step)) {
+            None => keep(told, EnginePermission { generation, step, contested: false }),
+            Some(known) => known.contested |= known.step != step,
+        }
+    }
+
+    /// What the engines measured of each model step, oldest first (`enginePermission` in
+    /// `runtime-benchmarks.json`). Empty while no engine told of one, and without the contested ones: a step
+    /// that was not measured is never one that took no time.
+    pub fn engine_permissions(&self) -> Vec<(EngineGeneration, PermissionStep)> {
+        let entries = self.lock();
+        let sound = entries.engine_permissions.iter().filter(|one| !one.contested);
+        sound.map(|one| (one.generation, one.step.clone())).collect()
+    }
+
+    /// How many model steps were told of in two ways.
+    pub fn contested_engine_permissions(&self) -> usize {
+        self.lock().engine_permissions.iter().filter(|one| one.contested).count()
     }
 
     /// Records one start of a registry resource.
@@ -444,6 +479,7 @@ impl RuntimeInvariantReport {
 mod tests {
     use codepuppy_contracts::ports::MonotonicInstant;
     use codepuppy_contracts::runtime::{ActivationPolicy, LifecycleScope};
+    use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome};
 
     use super::*;
 
@@ -518,6 +554,39 @@ mod tests {
         }
         let violation = RuntimeInvariantReport::default().verify().unwrap_err();
         assert_eq!(violation.unmeasured.len(), 13, "an empty report proves nothing");
+    }
+
+    #[test]
+    fn a_step_the_engine_told_of_twice_is_one_and_a_contradiction_is_none() {
+        let diagnostics = RuntimeDiagnostics::default();
+        let step = |request_id, step_id: &str, duration_us| PermissionStep {
+            request_id,
+            step_id: step_id.to_owned(),
+            duration_us,
+            cache: PermissionCache::Hit,
+            outcome: PermissionOutcome::Ok,
+        };
+        let [first, second] = [1, 2].map(EngineGeneration::new);
+        diagnostics.record_permission_context(MonotonicInstant::from_nanos(1), MonotonicInstant::from_nanos(9));
+        assert_eq!(diagnostics.engine_permissions(), [], "the host's own lookup is no word of the engine");
+
+        for _ in 0..2 {
+            diagnostics.record_engine_permission(first, step(1, "msg_one", 700));
+        }
+        diagnostics.record_engine_permission(second, step(1, "msg_one", 900));
+        let sound = [(first, step(1, "msg_one", 700)), (second, step(1, "msg_one", 900))];
+        assert_eq!(diagnostics.engine_permissions(), sound, "another engine counts from the start again");
+        assert_eq!(diagnostics.contested_engine_permissions(), 0);
+        assert_eq!(diagnostics.permission_contexts(), [8], "and the engine's word is no lookup of the host");
+
+        let contradictions = [step(1, "msg_one", 701), step(1, "msg_two", 700), step(3, "msg_one", 700)];
+        for contradiction in contradictions {
+            let diagnostics = RuntimeDiagnostics::default();
+            diagnostics.record_engine_permission(first, step(1, "msg_one", 700));
+            diagnostics.record_engine_permission(first, contradiction);
+            diagnostics.record_engine_permission(first, step(1, "msg_one", 700));
+            assert_eq!((diagnostics.engine_permissions(), diagnostics.contested_engine_permissions()), (vec![], 1));
+        }
     }
 
     #[test]

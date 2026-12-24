@@ -37,7 +37,7 @@ use codepuppy_engine::sidecar_wire::{
     HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply,
     HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure,
     NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerEnvironment,
-    PackageManagerReply, PinnedFileFailure, PinnedFileResult, PlatformBootstrap, ProjectConfigSections,
+    PackageManagerReply, PermissionStep, PinnedFileFailure, PinnedFileResult, PlatformBootstrap, ProjectConfigSections,
     ProjectConfigViewReply, SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply, UnattendedSession,
     UnfenceReply, VideoUnderstandReply, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult,
     WriteScopeUnavailable,
@@ -78,7 +78,7 @@ use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening};
 use crate::application::approval_desk::WriteFence;
 use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
-use crate::runtime::{StartFailure, StopReport};
+use crate::runtime::{RuntimeDiagnostics, StartFailure, StopReport};
 
 /// How often a start under way looks whether anybody still waits for it.
 const CANCEL_POLL: Duration = Duration::from_millis(10);
@@ -495,6 +495,8 @@ struct EngineDesk {
     /// The host's answers, once the composition handed them over.
     answers: OnceLock<SidecarAnswers>,
     credentials: Arc<CredentialSources>,
+    /// Where what an engine measured is kept, once the composition handed it over.
+    diagnostics: OnceLock<Arc<RuntimeDiagnostics>>,
     /// The engines that may ask.
     engines: Mutex<HashMap<EngineGeneration, Arc<KnownEngine>>>,
 }
@@ -697,6 +699,13 @@ impl SidecarHost for EngineDesk {
         let question = Question { answers, engine, credentials, asked_at, message, reply };
         if let Err(question) = aside(question, Question::answer) {
             question.send(None);
+        }
+    }
+
+    /// Not of an engine that was let go: what counts by now is another's.
+    fn step_measured(&self, generation: EngineGeneration, step: PermissionStep) {
+        if let (true, Some(kept)) = (lock(&self.engines).contains_key(&generation), self.diagnostics.get()) {
+            kept.record_engine_permission(generation, step);
         }
     }
 
@@ -1075,6 +1084,7 @@ impl ManagedEngineActivator {
             watcher: Mutex::default(),
             answers: OnceLock::new(),
             credentials: Arc::new(credentials),
+            diagnostics: OnceLock::new(),
             engines: Mutex::default(),
         });
         let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
@@ -1543,6 +1553,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         *lock(&self.desk.watcher) = Some(watcher);
     }
 
+    fn report_to(&self, diagnostics: Arc<RuntimeDiagnostics>) {
+        self.desk.diagnostics.set(diagnostics).ok();
+    }
+
     fn answer_with(&self, answers: SidecarAnswers) {
         let packaged = Arc::new(PackagedCredentials(answers.clone()));
         if self.desk.credentials.connectors.set(packaged).is_ok() {
@@ -1606,6 +1620,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome};
 
     use super::*;
 
@@ -1678,5 +1693,57 @@ mod tests {
         assert_eq!(open(&[&one, &three], RevisionDelivery::Applied), DirectoryOpened::Opened);
         let revisions: Vec<(u64, Vec<CanonicalDirectory>)> = sent_so_far();
         assert_eq!(revisions[3..], [(4, vec![one, two, three])]);
+    }
+
+    /// A late word of an engine that was let go, or of one that never was, measures nothing.
+    #[test]
+    fn what_an_engine_measured_counts_only_while_the_host_knows_that_engine() {
+        let desk = EngineDesk {
+            watcher: Mutex::default(),
+            answers: OnceLock::new(),
+            credentials: Arc::new(CredentialSources {
+                secrets: PathBuf::new(),
+                account: OnceLock::new(),
+                connectors: OnceLock::new(),
+            }),
+            diagnostics: OnceLock::new(),
+            engines: Mutex::default(),
+        };
+        let [known, other] = [1, 2].map(EngineGeneration::new);
+        let engine = KnownEngine {
+            generation: known,
+            account_epoch: AccountEpoch::new(0),
+            policy_account: None,
+            pinned: PinnedFiles::new(PathBuf::new(), PathBuf::new()),
+            tool_policy: PathBuf::new(),
+            fence: Mutex::default(),
+            sessions: Mutex::default(),
+            opened: Mutex::default(),
+            endpoint: None,
+            provider_keys: Sha256Digest::from_bytes([0; 32]),
+            handed: Mutex::new(Handed { last: Given { platform: None, table: None }, revision: 0, receipt: None }),
+            running: OnceLock::new(),
+            recovering: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+        };
+        lock(&desk.engines).insert(known, Arc::new(engine));
+        let step = PermissionStep {
+            request_id: 1,
+            step_id: "msg_one".to_owned(),
+            duration_us: 700,
+            cache: PermissionCache::Hit,
+            outcome: PermissionOutcome::Ok,
+        };
+        desk.step_measured(known, step.clone());
+        let kept = Arc::new(RuntimeDiagnostics::default());
+        desk.diagnostics.set(Arc::clone(&kept)).ok().unwrap();
+        assert_eq!(kept.engine_permissions(), []);
+
+        desk.step_measured(other, step.clone());
+        assert_eq!(kept.engine_permissions(), []);
+        desk.step_measured(known, step.clone());
+        desk.forget(known);
+        desk.step_measured(known, PermissionStep { request_id: 2, step_id: "msg_two".to_owned(), ..step.clone() });
+        assert_eq!(kept.engine_permissions(), [(known, step)]);
     }
 }

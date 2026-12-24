@@ -236,6 +236,9 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Tells `watcher` from now on about every engine that ends without being asked to. An
     /// activator that cannot notice one has nothing to tell.
     fn watch_losses(&self, _watcher: Arc<dyn EngineLossWatcher>) {}
+    /// Hands over where the host keeps what its engines measure, once, before the first start. An activator
+    /// whose engines tell their host of nothing has no use for it.
+    fn report_to(&self, _diagnostics: Arc<RuntimeDiagnostics>) {}
     /// Hands over what answers the questions its engines ask their host, once, before the first start.
     /// An activator whose engines ask nothing has no use for it.
     fn answer_with(&self, _answers: SidecarAnswers) {}
@@ -736,6 +739,7 @@ impl LazyEngine {
         });
         let owner = activator.engine_owner();
         activator.watch_losses(Arc::clone(&generations) as Arc<dyn EngineLossWatcher>);
+        activator.report_to(Arc::clone(&noted));
         let driver = EngineDriver {
             activator: Arc::clone(&activator),
             generations: Arc::clone(&generations),

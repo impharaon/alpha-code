@@ -35,8 +35,8 @@ use crate::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
     CredentialsSnapshot, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView, HubViewReply,
     NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerLease, PackageManagerReply,
-    ShellPrivateInput, SidecarInbound, SkillConsentCommand, SkillConsentFailure, SkillConsentReply, UnattendedSession,
-    UnfenceReply, VideoUnderstandReply, kind,
+    PermissionCache, PermissionOutcome, ShellPrivateInput, SidecarInbound, SkillConsentCommand, SkillConsentFailure,
+    SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -96,6 +96,7 @@ struct Host {
     held: Mutex<Vec<SidecarReply>>,
     received: Mutex<Vec<SidecarInbound>>,
     streams: Mutex<Vec<EngineStreamChannel>>,
+    steps: Mutex<Vec<(EngineGeneration, PermissionStep)>>,
     lost: Mutex<Vec<EngineLost>>,
     /// The credentials that count now.
     table: Mutex<Option<CredentialsTable>>,
@@ -158,6 +159,10 @@ impl SidecarHost for Host {
 
     fn stream_opened(&self, stream: EngineStreamChannel) {
         lock(&self.streams).push(stream);
+    }
+
+    fn step_measured(&self, generation: EngineGeneration, step: PermissionStep) {
+        lock(&self.steps).push((generation, step));
     }
 
     fn engine_lost(&self, lost: EngineLost) {
@@ -1146,6 +1151,81 @@ fn tell(process: &ManagedEngineProcess, what: &str, stream: Option<&EngineStream
     process.request("codepuppy.test", "none", &json!({ "told": what, "stream": stream })).unwrap();
 }
 
+/// The very module the engine measures with, in front of the real end of the pipe.
+#[test]
+fn an_engine_tells_of_each_model_step_once_and_only_a_host_that_reads_it() {
+    let bench = Bench::new("steps");
+    let timing = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/util/src/codepuppy-permission-timing.ts");
+    let engine = start_with(
+        &bench,
+        &bench.supervisor,
+        &format!(
+            "const {{ toolsAssembled, permissionStep, permissionPolicy }} = await import('file://{timing}')
+             const said = port.postMessage
+             port.postMessage = (message) => {{
+               said(message)
+               if (message.stepId === 'msg_unsent') throw new Error('the pipe is full')
+             }}
+             const step = async (id, work, cache = 'hit', interrupted = false) => {{
+               const tools = {{}}
+               toolsAssembled(tools, performance.now() - 2, cache)
+               const over = permissionStep('ses_1', id, tools)
+               if (work) await permissionPolicy('ses_1', work).catch(() => {{}})
+               over?.(interrupted)
+             }}
+             told('go', async () => {{
+               await step('msg_1', async () => 'hit')
+               await step('msg_1', async () => 'miss')
+               await step('msg_2', async () => 'hit', 'miss')
+               await step('msg_3', async () => 'bypass', 'miss')
+               await step('msg_4', async () => {{ throw new Error('the policy is broken') }})
+               await step('msg_never', undefined)
+               const left = {{}}
+               toolsAssembled(left, performance.now(), 'hit')
+               const over = permissionStep('ses_2', 'msg_5', left)
+               void permissionPolicy('ses_2', () => new Promise(() => {{}}))
+               over(true)
+               await step('msg_unsent', async () => 'hit')
+               said({{ type: 'engine.permission.v1', id: 99, stepId: '/work/site', durationUs: 1, cacheResult: 'hit', outcome: 'ok' }})
+               port.diagnostics = undefined
+               await step('msg_unread', async () => 'hit')
+               port.diagnostics = ['engine.permission.v2']
+               await step('msg_unread', async () => 'hit')
+               console.log('all steps are over')
+             }})"
+        ),
+    );
+    tell(&engine, "go", None);
+    eventually("every step is over", || printed(&engine, "all steps are over") == 1);
+    eventually("the last step arrives", || lock(&bench.host.steps).len() >= 6);
+    let steps = lock(&bench.host.steps).clone();
+    let generation = bench.spec().generation;
+    assert!(steps.iter().all(|(of, _)| *of == generation), "{steps:?}");
+    let seen: Vec<_> = steps.iter().map(|(_, step)| (step.step_id.as_str(), step.cache, step.outcome)).collect();
+    let of = |cache, outcome| move |step| (step, cache, outcome);
+    let ok = |cache| of(cache, PermissionOutcome::Ok);
+    assert_eq!(
+        seen,
+        [
+            ok(PermissionCache::Hit)("msg_1"),
+            ok(PermissionCache::Miss)("msg_2"),
+            ok(PermissionCache::Bypass)("msg_3"),
+            of(PermissionCache::Hit, PermissionOutcome::Failed)("msg_4"),
+            of(PermissionCache::Hit, PermissionOutcome::Cancelled)("msg_5"),
+            ok(PermissionCache::Hit)("msg_unsent"),
+        ]
+    );
+    assert!(steps.iter().all(|(_, step)| step.duration_us < 1_000_000), "{steps:?}");
+    // The two milliseconds of the snapshot are in every one that says it took them.
+    assert!(steps.iter().filter(|(_, step)| step.step_id != "msg_5").all(|(_, step)| step.duration_us >= 2_000));
+    let mut requests: Vec<_> = steps.iter().map(|(_, step)| step.request_id).collect();
+    requests.dedup();
+    assert_eq!(requests.len(), steps.len(), "each has a request of its own");
+    let refused = engine.output().iter().filter(|line| line.contains("an engine diagnostic was not taken")).count();
+    assert_eq!(refused, 1, "{:?}", engine.output());
+    assert_eq!(printed(&engine, "[codepuppy] a diagnostic was not sent: the pipe is full"), 1, "{:?}", engine.output());
+}
+
 /// How often the engine printed `line`.
 fn printed(process: &ManagedEngineProcess, line: &str) -> usize {
     process.output().iter().filter(|known| *known == line).count()
@@ -1469,6 +1549,12 @@ fn the_engine_of_this_repository_works_through_every_port() {
         finished = matches!(next(&events), EngineLiveNotification::SessionEvent { event, .. }
             if event.event == TimelineEvent::ExecutionIdle);
     }
+    // It told how long it took to put the tools of its one model step together, under the message the step answers.
+    let steps = lock(&bench.host.steps).clone();
+    let [(of, step)] = steps.as_slice() else { panic!("one model step: {steps:?}") };
+    assert_eq!((*of, step.step_id.as_str(), step.outcome), (spec.generation, "msg_01first", PermissionOutcome::Ok));
+    println!("engine.permission.v1: {step:?}");
+
     let history = engine.fetch_history_snapshot(&session()).unwrap();
     let texts: Vec<_> = history.messages.iter().flat_map(|message| &message.parts).map(|part| &part.payload).collect();
     let text = |text: &str| PartPayload::Text(TextPart { text: text.to_owned() });

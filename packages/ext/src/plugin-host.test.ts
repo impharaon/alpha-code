@@ -19,7 +19,7 @@ import { convertPluginTree } from "@codepuppy/kernel"
 import { fixtureRoot, captureWholeFixture, captureStandardFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
 import { afterEach, beforeAll, expect } from "bun:test"
 import { createHash } from "node:crypto"
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { LoadAPIKeyError } from "@ai-sdk/provider"
@@ -93,6 +93,7 @@ import { separatelyBundledEngine } from "./engine-runtime.harness"
 import { OpenCodeTools } from "../../core/src/tool/plugin/opencode"
 import { McpResourceTools } from "../../core/src/tool/plugin/mcp-resource"
 import { SkillPlugin } from "../../core/src/plugin/skill"
+import { ENGINE_PERMISSION, type EnginePermission } from "../../util/src/codepuppy-permission-timing"
 
 let scratch = ""
 beforeAll(() => {
@@ -1901,8 +1902,8 @@ const invocationSample = (name: string, changes: Record<string, string | null> =
   publishRuntimeMembership(dirname(join(root, "runtime-snapshot.json")), { v: 3, keys: converted.package.entries.filter(entry => ["skill", "command", "agent"].includes(entry.kind)).map(entry => entry.kind + "--" + hostNames[entry.id]), scoped: [], mcp: converted.package.entries.filter(entry => entry.kind === "mcp").map(entry => ({ name: hostNames[entry.id], enabled: true })) })
   return { root, key, live, description: converted.package, hostNames }
 })
-const packageJourney = <A, E, R>(program: Effect.Effect<A, E, R>, before?: Plugin.Plugin, alias?: string) => Effect.gen(function* () {
-  env({})
+const packageJourney = <A, E, R>(program: Effect.Effect<A, E, R>, before?: Plugin.Plugin, alias?: string, bootstrap: Omit<TestBootstrapInput, "globalRoot"> = {}) => Effect.gen(function* () {
+  env({}, bootstrap)
   const sdk = yield* SdkPlugins.Service
   yield* sdk.register(PluginPromise.fromPromise(providerPlugin("test", "https://test.invalid", "picked", "source-sonnet")))
   yield* sdk.register(PluginPromise.fromPromise({ id: "package-test-variants", setup: async context => {
@@ -4797,3 +4798,165 @@ it.live("model timeout tail includes post-activation config providers, preserves
     expect((yield* defaults())?.settings).toMatchObject({ headerTimeout: 12345, chunkTimeout: 67890 })
   }),
 )
+
+// ── native upgrade ⑥ (T04, T11, T16): the facts of one real request, and what a change invalidates ──────────────────
+/** What the engine tells a host that reads its diagnostics. */
+const toldSteps = Effect.gen(function* () {
+  const told: EnginePermission[] = []
+  const holder = process as { parentPort?: unknown }
+  const before = holder.parentPort
+  holder.parentPort = { diagnostics: [ENGINE_PERMISSION], postMessage: (message: EnginePermission) => void told.push(message), on() {} }
+  yield* Effect.addFinalizer(() => Effect.sync(() => void (holder.parentPort = before)))
+  return told
+})
+const ranOf = (log: string) => (existsSync(log) ? readFileSync(log, "utf8") : "")
+const NOTES = join(import.meta.dir, "../../core/test/fixture/codepuppy-mcp-startup-stdio.ts")
+const NOTES_TOOL = canonicalToolIdentity({ source: "mcp", origin: "notes", name: "echo" })
+/** A package's server `notes` in every folder; `version` is part of what it is run with, as an update of the package changes it. */
+const notesPackage = (log: string) => {
+  const folders = new Map<string, { version: string; context: Plugin.Context }>()
+  const plugin: Plugin.Plugin = { id: "test.notes-package", setup: async context => {
+    const folder = { version: "1", context }
+    folders.set(context.location.directory, folder)
+    // As the tier 请求审批 says it: a tool without a decision of the user's asks.
+    await context.agent.transform(editor => editor.update("build", agent => void agent.permissions.push({ action: "tool-policy-default", resource: "*", effect: "ask" })))
+    await context.mcp.transform(editor => editor.set("notes", { type: "local", protocol: "legacy", codemode: false, command: [process.execPath, NOTES, folder.version], environment: { CODEPUPPY_MCP_CALL_LOG: log } } as never))
+  } }
+  return { plugin, update: (directory: string, version: string) => Effect.promise(async () => {
+    const folder = folders.get(directory)!
+    folder.version = version
+    await folder.context.mcp.reload()
+  }) }
+}
+const notesStarted = Effect.gen(function* () {
+  yield* (yield* Mcp.Service).awaitStartup()
+  for (let waited = 0; waited < 5000 && !(yield* registeredTools).has(NOTES_TOOL); waited += 20) yield* Effect.sleep("20 millis")
+})
+type Listed = { canonical: string; technicalId: string; bindingDigest?: string; effective: { state: string; action: string } }
+/** Every tool the extension knows, with the version it is bound to and what the policy makes of it. */
+const registeredTools = Effect.gen(function* () {
+  const inventory = (yield* (yield* Rpc.Service).call("codepuppy.tool-policy", "inventory", {})) as { services: { tools: Listed[] }[] }
+  return new Map(inventory.services.flatMap(service => service.tools).map(tool => [tool.canonical, { name: tool.technicalId, version: tool.bindingDigest, action: tool.effective.action }]))
+})
+const differing = (one: ReadonlyMap<string, unknown>, other: ReadonlyMap<string, unknown>) =>
+  [...new Set([...one.keys(), ...other.keys()])].filter(key => JSON.stringify(one.get(key)) !== JSON.stringify(other.get(key)))
+const evidenceSession = Effect.gen(function* () {
+  const location = yield* Location.Service
+  return yield* (yield* Sessions.Service).create({ location: { directory: location.directory }, title: "Evidence", agent: "build", model: { providerID: "test", id: "picked" } } as never)
+})
+
+packageIt.live("one request from the registered tool to its receipt: what the model was offered, what was asked, what ran, and each step told once", () => {
+  const log = join(scratch, "evidence-receipt.log")
+  return packageJourney(Effect.gen(function* () {
+    const told = yield* toldSteps
+    yield* invocationNativeServices
+    yield* activateExtUntilFinished
+    yield* notesStarted
+    const registered = (yield* registeredTools).get(NOTES_TOOL)!
+    expect(registered).toEqual({ name: "notes_echo", version: expect.stringMatching(/^sha256:[0-9a-f]{64}$/), action: "ask" })
+
+    const session = yield* evidenceSession
+    const [sessions, llm, permission] = [yield* Sessions.Service, yield* TestLLM.Test, yield* Permission.Service]
+    yield* llm.push(TestLLM.toolCall("call_notes", "notes_echo", { text: "for the receipt" }), TestLLM.text("Noted", "answer"))
+    yield* sessions.prompt({ sessionID: session.id, id: "msg_evidence" as never, text: "Write it down" } as never)
+    for (let waited = 0; waited < 5000 && !(yield* permission.forSession(session.id)).length; waited += 10) yield* Effect.sleep("10 millis")
+    const asked = yield* permission.forSession(session.id)
+    expect(ranOf(log)).toBe("")
+    for (const request of asked) yield* permission.reply({ requestID: request.id, reply: "once" })
+    yield* sessions.wait(session.id)
+
+    const [first, second] = yield* llm.requests()
+    const offered = first!.tools.map(tool => tool.name)
+    const [call] = (yield* sessions.context(session.id)).flatMap(message => message.type === "assistant" ? message.content.filter(part => part.type === "tool").map(part => ({ messageID: message.id, part })) : [])
+    const evidence = { registered, offered, asked: asked.map(({ action, save, source }) => ({ action, save, source })), ran: ranOf(log), receipt: call, told }
+    console.log("evidence of one request:", JSON.stringify(evidence, undefined, 1))
+    expect(offered).toContain("notes_echo")
+    // The card is of this call of this tool, and an answer that is kept is kept for this version of it alone.
+    expect(asked).toHaveLength(1)
+    expect(asked[0]).toMatchObject({ action: NOTES_TOOL, source: { type: "tool", messageID: call!.messageID, id: "call_notes" } })
+    expect(asked[0]!.save?.join()).toContain(registered.version!)
+    expect(ranOf(log)).toBe("echo\n")
+    expect(call!.part).toMatchObject({ id: "call_notes", name: "notes_echo", state: { status: "completed" } })
+    expect(JSON.stringify(second!.messages)).toContain("for the receipt")
+    // Two model steps: the one that answers the prompt, and the one that answers the call.
+    expect(told.map(({ stepId, outcome }) => [stepId, outcome])).toEqual([["msg_evidence", "ok"], [call!.messageID, "ok"]])
+    for (const step of told) {
+      expect(Object.keys(step).toSorted()).toEqual(["cacheResult", "durationUs", "id", "outcome", "stepId", "type"])
+      expect(Number.isSafeInteger(step.durationUs) && step.durationUs > 0).toBe(true)
+    }
+  }), notesPackage(log).plugin)
+}, 30_000)
+
+packageIt.live("a changed package, policy, account or project changes the tools of what depends on it, and nobody else's", () => {
+  const account = `acct:${"a".repeat(64)}`
+  const notes = notesPackage(join(scratch, "evidence-invalidation.log"))
+  return Effect.gen(function* () {
+    const told = yield* toldSteps
+    const locations = yield* LocationServiceMap.Service
+    const [mine, theirs] = ["mine", "theirs"].map(name => join(scratch, `evidence-${name}`)) as [string, string]
+    for (const project of [mine, theirs]) {
+      mkdirSync(project, { recursive: true })
+      for (const args of [["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", project]]) expect(Bun.spawnSync(["git", ...args], { cwd: project }).exitCode).toBe(0)
+    }
+    const open = Effect.gen(function* () {
+      yield* invocationNativeServices
+      yield* activateExtUntilFinished
+      yield* notesStarted
+      const [session, location, tools] = [yield* evidenceSession, yield* Location.Service, registeredTools]
+      const [sessions, llm] = [yield* Sessions.Service, yield* TestLLM.Test]
+      /** One more model step: what it told, what the model was offered, and every tool as it is now. */
+      const step = Effect.gen(function* () {
+        const before = told.length
+        yield* llm.push(TestLLM.text("Yes", `answer-${before}`))
+        yield* sessions.prompt({ sessionID: session.id, text: "Go on" } as never)
+        yield* sessions.wait(session.id)
+        expect(told).toHaveLength(before + 1)
+        const offered = (yield* llm.requests()).at(-1)!.tools.map(tool => tool.name)
+        return { cache: told.at(-1)!.cacheResult, offered, tools: yield* tools }
+      })
+      return { step, workspace: policyWorkspace(location as never) }
+    })
+    const inMine = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.provide(locations.get({ directory: mine } as never)))
+    const inTheirs = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.provide(locations.get({ directory: theirs } as never)))
+    const [a, b] = [yield* inMine(open), yield* inTheirs(open)]
+    expect(a.workspace).not.toBe(b.workspace)
+    const store = (of: string, workspace: string) => createToolPolicyStore({ baseDir: defaultPolicyBaseDir(join(process.env.XDG_DATA_HOME!, "opencode")), account: () => of, workspace: () => workspace })
+    const deny = (of: string, workspace: string, canonical: string) => Effect.promise(() => store(of, workspace).setRecord({ selector: { level: "tool", canonical }, state: "disabled" } as never))
+
+    yield* inMine(a.step)
+    yield* inTheirs(b.step)
+    const [mineFirst, theirsFirst] = [yield* inMine(a.step), yield* inTheirs(b.step)]
+    expect([mineFirst.cache, theirsFirst.cache]).toEqual(["hit", "hit"])
+    expect(mineFirst.offered).toContain("notes_echo")
+    const unchanged = { cache: "hit", offered: theirsFirst.offered, tools: theirsFirst.tools }
+
+    // The package of one tool: that tool is bound anew, and every other one is as it was.
+    yield* notes.update(mine, "2")
+    yield* inMine(notesStarted)
+    const updated = yield* inMine(a.step)
+    expect(updated.cache).toBe("miss")
+    expect(differing(mineFirst.tools, updated.tools)).toEqual([NOTES_TOOL])
+    expect(updated.offered).toEqual(mineFirst.offered)
+    expect(yield* inTheirs(b.step)).toEqual(unchanged as never)
+    // Its server starts anew, and the registry is told of that again until 100 ms after the last word of it (tool/mcp.ts). A step
+    // that finds everything as it was, after a longer silence, is past that.
+    const settled = Effect.sleep("300 millis").pipe(Effect.andThen(a.step))
+    let again = yield* inMine(settled)
+    for (let tried = 0; tried < 5 && again.cache !== "hit"; tried++) again = yield* inMine(settled)
+    expect(again).toEqual({ ...updated, cache: "hit" })
+
+    // The policy of another account, and that of another project: nothing here rests on them.
+    yield* deny(`acct:${"b".repeat(64)}`, a.workspace, NOTES_TOOL)
+    yield* deny(account, "another-project", NOTES_TOOL)
+    expect(yield* inMine(a.step)).toEqual({ ...updated, cache: "hit" })
+
+    // The policy of this account in this project: one tool goes, here and nowhere else.
+    yield* deny(account, a.workspace, NOTES_TOOL)
+    const denied = yield* inMine(a.step)
+    expect(denied.cache).toBe("miss")
+    expect(differing(updated.tools, denied.tools)).toEqual([NOTES_TOOL])
+    expect(denied.offered).toEqual(updated.offered.filter(name => name !== "notes_echo"))
+    expect(yield* inTheirs(b.step)).toEqual(unchanged as never)
+    expect(yield* inMine(a.step)).toEqual({ ...denied, cache: "hit" })
+  }).pipe(program => packageJourney(program, notes.plugin, undefined, { policyAccount: account }))
+}, 30_000)

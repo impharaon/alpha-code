@@ -28,12 +28,29 @@ pub(super) enum Block {
     Code {
         language: String,
         code: String,
+        /// The fence that ends it is not there: more of it may come.
+        is_open: bool,
     },
     Table {
         head: Vec<Words>,
         rows: Vec<Vec<Words>>,
     },
     Rule,
+}
+
+impl Block {
+    /// The source of a table written as data.
+    pub fn data(&self) -> Option<&str> {
+        match self {
+            Block::Code { language, code, .. } if language == "datatable" => Some(code),
+            _ => None,
+        }
+    }
+
+    /// Code whose end is not there yet.
+    pub fn is_open(&self) -> bool {
+        matches!(self, Block::Code { is_open: true, .. })
+    }
 }
 
 /// How a piece of the words looks.
@@ -125,7 +142,7 @@ impl<'a> Reader<'a> {
                 Event::Start(Tag::Heading { level, .. }) => Block::Heading(level as u8, self.words()),
                 Event::Start(Tag::BlockQuote(_)) => Block::Quote(self.blocks()),
                 Event::Start(Tag::List(start)) => Block::List { start, items: self.items() },
-                Event::Start(Tag::CodeBlock(kind)) => self.code(&kind),
+                Event::Start(Tag::CodeBlock(kind)) => self.code(&kind, place),
                 Event::Start(Tag::Table(_)) => self.table(),
                 Event::Start(Tag::HtmlBlock) => self.html_block(),
                 Event::Start(Tag::FootnoteDefinition(label)) => {
@@ -165,14 +182,15 @@ impl<'a> Reader<'a> {
         items
     }
 
-    fn code(&mut self, kind: &CodeBlockKind<'_>) -> Block {
+    fn code(&mut self, kind: &CodeBlockKind<'_>, place: Range<usize>) -> Block {
+        let is_open = matches!(kind, CodeBlockKind::Fenced(_)) && !ends_with_fence(&self.source[place]);
         let language = match kind {
             CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or_default().to_owned(),
             CodeBlockKind::Indented => String::new(),
         };
         let mut code = self.raw();
         code.truncate(code.strip_suffix('\n').unwrap_or(&code).len());
-        Block::Code { language, code }
+        Block::Code { language, code, is_open }
     }
 
     /// What is inside, letter for letter, with every line ending as `\n`.
@@ -391,6 +409,15 @@ impl Line {
     }
 }
 
+/// Whether the last line of `source`, which begins with a fence, is one that ends it.
+fn ends_with_fence(source: &str) -> bool {
+    let source = source.trim_end();
+    let sign = if source.starts_with('~') { '~' } else { '`' };
+    let length = source.len() - source.trim_start_matches(sign).len();
+    let last = source.rsplit_once('\n').map(|(_, last)| last.trim_start());
+    last.is_some_and(|last| last.len() >= length && last.trim_start_matches(sign).is_empty())
+}
+
 /// The next address of the web in `text` that begins at `from` or later. It ends before white space and
 /// before the punctuation of the sentence it is in; its host is in Latin letters, so a Chinese word may
 /// follow it at once.
@@ -491,7 +518,10 @@ mod tests {
         let text = "3. 三\n4. 四\n   - 里面\n\n> 引用\n\n---\n\n```ts x\na\n\nb\n```\n\n    缩进\n";
         let inner = Block::List { start: None, items: vec![vec![Block::Line(plain("里面"))]] };
         let items = vec![vec![Block::Line(plain("三"))], vec![Block::Line(plain("四")), inner]];
-        let code = |language: &str, code: &str| Block::Code { language: language.to_owned(), code: code.to_owned() };
+        let code = |language: &str, code: &str| {
+            let (language, code) = (language.to_owned(), code.to_owned());
+            Block::Code { language, code, is_open: false }
+        };
         let wanted = [
             Block::List { start: Some(3), items },
             Block::Quote(vec![Block::Paragraph(plain("引用"))]),
@@ -503,6 +533,22 @@ mod tests {
         // With an empty line between them the items are paragraphs.
         let loose = [vec![Block::Paragraph(plain("一"))], vec![Block::Paragraph(plain("二"))]];
         assert_eq!(blocks("- 一\n\n- 二"), [Block::List { start: None, items: loose.into() }]);
+    }
+
+    #[test]
+    fn code_is_open_until_a_fence_as_long_ends_it() {
+        let is_open = |text: &str| match &blocks(text)[..] {
+            [.., Block::Code { is_open, .. }] => *is_open,
+            blocks => panic!("{text}: {blocks:?}"),
+        };
+        for text in ["```", "```x", "```x\na", "```x\na\n``", "````\na\n```", "~~~x\na\n```", "一\n\n```x\na ```"] {
+            assert!(is_open(text), "{text}");
+        }
+        for text in
+            ["```x\na\n```", "```\n```", "````\na\n`````  \n", "~~~x\na\n  ~~~\n\n", "    a", "  ```\n  a\n  ```"]
+        {
+            assert!(!is_open(text), "{text}");
+        }
     }
 
     #[test]

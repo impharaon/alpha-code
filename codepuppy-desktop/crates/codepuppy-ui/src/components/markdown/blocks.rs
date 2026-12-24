@@ -7,10 +7,15 @@ use std::ops::Range;
 use rune::text::{RichLayoutOptions, advance, content_widths_styled};
 use rune::{El, LinkHandler, LinkPaint, Span, SpanBox, SpanStyle, TextDecoration, TextStyle, col, el, rich, row, text};
 
+use super::data::Data;
 use super::link_key;
 use super::parse::{Block, Look, Words};
 use crate::components::code::code_block;
-use crate::components::draw::{Draw, outlined};
+use crate::components::draw::{Draw, empty_cell, outlined};
+use crate::components::{InlineNotice, Part};
+use crate::i18n::Message;
+use crate::render::UiIntent;
+use crate::theme::Tone;
 use crate::tokens::{focus, leading, radius, tracking};
 
 /// How far a quote stands in, and a list whose marks have room there.
@@ -133,9 +138,22 @@ impl<'a> Page<'a> {
             }
             Block::Quote(blocks) => self.column(key, blocks, depth).px(INDENT).role("blockquote"),
             Block::List { start, items } => self.list(key, *start, items, depth),
-            Block::Code { language, code } => code_block(self.draw, key, code, language),
+            Block::Code { language, code, .. } => code_block(self.draw, key, code, language),
             Block::Table { head, rows } => self.table(key, head, rows),
             Block::Rule => el().w_full().h(1.0).fill(palette.border_faint.color()).role("separator"),
+        }
+    }
+
+    /// The table written as `source`, with a button that sends what `export` gives for its order. What is no
+    /// table stays as it was written, and under it stands why.
+    pub fn data(&self, key: &str, source: &str, export: impl Fn(Option<(usize, bool)>) -> Option<UiIntent>) -> El {
+        match Data::read(source) {
+            Ok(data) => data.table(key, export(self.draw.memory.sorted(key))).draw(self.draw),
+            Err(reason) => {
+                let reason = InlineNotice::new(format!("{key}:why"), Tone::Warning, reason.said(self.draw.catalog));
+                let reason = reason.title(Message::AnswerTableBroken).draw(self.draw);
+                col().w_full().gap(8.0).child(code_block(self.draw, key, source, "")).child(reason)
+            }
         }
     }
 
@@ -283,9 +301,9 @@ impl<'a> Page<'a> {
             let is_head = index == 0;
             let is_last = index == rows.len();
             let cells = widths.iter().enumerate().map(|(column, [least, most])| {
-                let empty = Words::default();
-                let words = cells.get(column).unwrap_or(&empty);
-                let words = self.words(words, self.cell_style(is_head));
+                let style = self.cell_style(is_head);
+                let words = cells.get(column).filter(|words| !words.is_empty());
+                let words = words.map_or_else(|| empty_cell(style), |words| self.words(words, style));
                 let cell = col().role(if is_head { "columnheader" } else { "cell" }).column_index(column + 1);
                 // A cell shrinks by this share of its words. In a browser it does by what it can give way.
                 let share = (most - least) / (most - 2.0 * CELL[0]).max(1.0);

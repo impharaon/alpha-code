@@ -16,10 +16,10 @@ mod patterns;
 mod rail;
 
 /// The names of the pages.
-pub const SCENES: [&str; 30] = [
+pub const SCENES: [&str; 31] = [
     "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet", "notices",
-    "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges", "written", "nodes",
-    "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty",
+    "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges", "written", "data",
+    "nodes", "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty",
 ];
 
 /// An answer that is being written.
@@ -77,6 +77,7 @@ impl Gallery {
             "answer" => nodes![Markdown::new("gallery/answer", include_str!("answer.txt"))],
             "edges" => nodes![Markdown::new("gallery/edges", include_str!("edges.txt"))],
             "written" => nodes![Markdown::new("gallery/written", WRITTEN).streaming(true)],
+            "data" => nodes![Markdown::new("gallery/data", include_str!("data.txt")).export("gallery/tables")],
             "nodes" => patterns::plain(self.chosen, self.is_on),
             _ => Vec::new(),
         };

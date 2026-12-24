@@ -1,15 +1,20 @@
 //! `DataTable`: rows of facts under the heads of their columns.
 
-use std::cmp::Ordering;
-
 use rune::{El, TxHandler, col, row};
 
-use super::draw::{Draw, outlined, ringed, soft, wrapping_row};
+use super::draw::{Draw, empty_cell, outlined, ringed, soft, wrapping_row};
 use super::item::item_key;
 use super::layout::{Ink, Text, TextSize, Weight};
 use super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Role, Stack};
 use crate::icons::{IconName, icon};
 use crate::tokens::radius;
+
+mod csv;
+mod order;
+
+pub use csv::{CsvCell, csv_file};
+pub use order::SortBy;
+pub(super) use order::order_of;
 
 /// One column of a [`DataTable`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,58 +40,6 @@ impl DataColumn {
         /// What is seldom read: its words are quiet.
         fn muted() => is_muted = true;
     }
-}
-
-/// What the rows of a [`DataTable`] are sorted by.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SortBy {
-    Number(i64),
-    Words(String),
-}
-
-impl From<i64> for SortBy {
-    fn from(number: i64) -> SortBy {
-        SortBy::Number(number)
-    }
-}
-
-impl From<String> for SortBy {
-    fn from(words: String) -> SortBy {
-        SortBy::Words(words)
-    }
-}
-
-impl SortBy {
-    fn compare(&self, other: &SortBy) -> Ordering {
-        match (self, other) {
-            (Self::Number(one), Self::Number(other)) => one.cmp(other),
-            (Self::Words(one), Self::Words(other)) => pieces(one).cmp(&pieces(other)),
-            (Self::Number(_), Self::Words(_)) => Ordering::Less,
-            (Self::Words(_), Self::Number(_)) => Ordering::Greater,
-        }
-    }
-}
-
-/// A piece of words as a person sorts them: 「第 2 章」 stands before 「第 10 章」, and capitals are letters
-/// like others.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Piece {
-    Number(u128),
-    Letter(char),
-}
-
-fn pieces(words: &str) -> Vec<Piece> {
-    let mut pieces = Vec::new();
-    for letter in words.chars().flat_map(char::to_lowercase) {
-        match (letter.to_digit(10), pieces.last_mut()) {
-            (Some(digit), Some(Piece::Number(number))) => {
-                *number = number.saturating_mul(10).saturating_add(digit.into());
-            }
-            (Some(digit), _) => pieces.push(Piece::Number(digit.into())),
-            (None, _) => pieces.push(Piece::Letter(letter)),
-        }
-    }
-    pieces
 }
 
 /// What stands in one place of a [`DataTable`]: made from words, or with [`DataCell::nodes`].
@@ -139,6 +92,7 @@ pub struct DataTable {
     pub columns: Vec<DataColumn>,
     pub footer: Option<ChoiceLabel>,
     pub is_dense: bool,
+    is_selectable: bool,
     rows: Vec<DataRow>,
     /// The nodes of its places, a [`Stack`] for each: [`TITLE`], [`ACTIONS`], [`FOOTER`], then the cells row
     /// by row.
@@ -153,6 +107,10 @@ const CELLS: usize = 3;
 /// The room at both sides of a cell.
 const SIDE: f32 = 12.0;
 
+/// The size of the mark by which a head tells how the rows are sorted, and the room between it and the words.
+const MARK: f32 = 12.0;
+const MARK_GAP: f32 = 2.0;
+
 impl DataTable {
     /// `label` is read.
     pub fn new(
@@ -162,8 +120,15 @@ impl DataTable {
     ) -> DataTable {
         let key = key.into();
         let places = (0..CELLS).map(|at| Stack::row(format!("{key}:place{at}")).into()).collect();
-        let columns = columns.into_iter().collect();
-        DataTable { key, label: label.into(), columns, footer: None, is_dense: false, rows: Vec::new(), places }
+        let (label, columns) = (label.into(), columns.into_iter().collect());
+        let (footer, rows) = (None, Vec::new());
+        DataTable { key, label, columns, footer, is_dense: false, is_selectable: false, rows, places }
+    }
+
+    /// A selection goes over the words of its cells, which are copied with a tab between them.
+    pub(super) fn selectable(mut self) -> DataTable {
+        self.is_selectable = true;
+        self
     }
 
     with! {
@@ -192,8 +157,8 @@ impl DataTable {
         for (at, column) in self.columns.iter().enumerate() {
             let cell = cells.next().unwrap_or_default();
             let ink = if column.is_muted { Ink::Muted } else { Ink::Primary };
-            let words =
-                cell.words.map(|words| Text::new(format!("{line}:words{at}"), words).ink(ink).one_line().into());
+            let words = cell.words.filter(|words| !matches!(words, ChoiceLabel::Text(words) if words.is_empty()));
+            let words = words.map(|words| Text::new(format!("{line}:words{at}"), words).ink(ink).one_line().into());
             let nodes = words.into_iter().chain(cell.nodes).collect();
             self.places.push(Stack::row(format!("{line}:cell{at}")).children(nodes).into());
             values.push(cell.sort_by);
@@ -237,29 +202,27 @@ impl DataTable {
         })
     }
 
-    /// The rows as they are shown. One without a value is last, whichever way they are sorted.
+    /// The rows as they are shown.
     fn order(&self, draw: &Draw<'_>, sorted: Option<(usize, bool)>) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..self.rows.len()).collect();
-        if let Some((column, is_down)) = sorted.filter(|(column, _)| *column < self.columns.len()) {
-            let values: Vec<_> = order.iter().map(|row| self.value(draw, *row, column)).collect();
-            order.sort_by(|one, other| match (&values[*one], &values[*other]) {
-                (Some(one), Some(other)) if is_down => other.compare(one),
-                (Some(one), Some(other)) => one.compare(other),
-                (one, other) => one.is_none().cmp(&other.is_none()),
-            });
+        let rows = 0..self.rows.len();
+        match sorted.filter(|(column, _)| *column < self.columns.len()) {
+            Some((column, is_down)) => {
+                order_of(&rows.map(|row| self.value(draw, row, column)).collect::<Vec<_>>(), is_down)
+            }
+            None => rows.collect(),
         }
-        order
     }
 
     /// How wide a column is without its sides: as its widest cell. What was laid out is known; words that
     /// were not yet are measured, so that they stand at their place in the first frame.
     fn natural_width(&self, draw: &Draw<'_>, column: usize) -> f32 {
-        let known = |key: &str, words: String, size, weight| match draw.memory.width_of(key) {
+        let known = |key: &str, words: String, size, weight, mark| match draw.memory.width_of(key) {
             width if width > 0.0 => width,
-            _ => rune::text::measure(&words, &[], draw.style(size, weight), None).0,
+            _ => rune::text::measure(&words, &[], draw.style(size, weight), None).0 + mark,
         };
-        let head =
-            known(&self.head_key(column), draw.say(&self.columns[column].label), TextSize::Caption, Weight::Medium);
+        let head = &self.columns[column];
+        let mark = if head.is_sortable { MARK + MARK_GAP } else { 0.0 };
+        let head = known(&self.head_key(column), draw.say(&head.label), TextSize::Caption, Weight::Medium, mark);
         let cells = (0..self.rows.len()).map(|row| {
             let cell = self.cell(row, column);
             let words = cell.children().first().and_then(|node| <&Text>::try_from(node).ok());
@@ -268,6 +231,7 @@ impl DataTable {
                 words.map(|text| draw.say(&text.words)).unwrap_or_default(),
                 TextSize::Label,
                 Weight::Regular,
+                0.0,
             )
         });
         cells.fold(head, f32::max).ceil() + 1.0
@@ -285,14 +249,14 @@ impl DataTable {
         let ink = if way.is_some() { palette.text_primary } else { palette.text_muted };
         let name = draw.say(&facts.label);
         let words = draw.line(name.clone(), TextSize::Caption, Weight::Medium, ink);
-        let head = row().key(self.head_key(column)).items_center().gap(2.0);
+        let head = row().key(self.head_key(column)).items_center().gap(MARK_GAP);
         if !facts.is_sortable {
-            return head.child(words);
+            return head.child(words.selectable(self.is_selectable));
         }
         let mark = match way {
-            Some(false) => icon(IconName::ChevronUp, 12.0, ink),
-            Some(true) => icon(IconName::ChevronDown, 12.0, ink),
-            None => icon(IconName::ChevronsUpDown, 12.0, ink).opacity(0.5),
+            Some(false) => icon(IconName::ChevronUp, MARK, ink),
+            Some(true) => icon(IconName::ChevronDown, MARK, ink),
+            None => icon(IconName::ChevronsUpDown, MARK, ink).opacity(0.5),
         };
         let next = match way {
             None => Some((column, false)),
@@ -311,8 +275,13 @@ impl DataTable {
         let palette = draw.palette();
         let cells = self.columns.iter().enumerate().map(|(column, facts)| {
             let cell = self.cell(index, column);
-            let nodes = draw.nodes(cell.children()).into_iter();
+            let mut nodes = draw.nodes(cell.children());
+            if self.is_selectable && nodes.is_empty() {
+                nodes.push(empty_cell(draw.style(TextSize::Label, Weight::Regular)));
+            }
+            let nodes = nodes.into_iter();
             let nodes = nodes.map(|node| if facts.is_end { node.font_features([(*b"tnum", 1)]) } else { node });
+            let nodes = nodes.map(|node| if self.is_selectable { node.selectable(true) } else { node });
             let inner = row().items_center().gap(6.0).children(nodes);
             placed(draw, cell.key(), inner, column, facts, widths).key(cell.key()).role("cell")
         });

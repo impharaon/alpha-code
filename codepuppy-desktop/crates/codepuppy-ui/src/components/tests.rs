@@ -12,6 +12,7 @@ use crate::{IconName, NativeSlots, RenderContext, WindowParts, render_node_in};
 mod changes;
 mod code;
 mod controls;
+mod data;
 mod fields;
 mod markdown;
 mod overlays;

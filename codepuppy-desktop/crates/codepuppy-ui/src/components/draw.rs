@@ -4,7 +4,10 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::{Curve, El, Icon, LoopSpec, OverlayTarget, TextStyle, Transition, TxHandler, el, row, spacer, text};
+use rune::{
+    Curve, El, Icon, LoopSpec, OverlayTarget, Span, TextSelection, TextStyle, Transition, TxHandler, el, rich, row,
+    spacer, text,
+};
 
 use super::layout::{TextSize, Weight};
 use super::memory::Send;
@@ -93,6 +96,23 @@ static HALF_RING: Icon = Icon {
     body: r#"<path d="M2.757 2.757A6 6 0 0 1 11.243 11.243" fill="none" stroke="currentColor" stroke-width="2"/>"#,
 };
 
+/// Stands before the space of an [`empty_cell`] when it is copied as text.
+const EMPTY: &str = "\u{2063}";
+
+/// What stands in an empty cell of a table whose words can be selected. Copying skips a text without words, and
+/// the cells after it would move up. So it is a space: bold, for only then it counts in HTML, and marked in
+/// plain text, where [`copied_words`] takes it out.
+pub(crate) fn empty_cell(style: TextStyle) -> El {
+    let space = rich(" ", vec![Span::new(0, 1).weight(700.0)]).font(style);
+    space.selectable(true).copy_prefix(EMPTY)
+}
+
+/// The plain text to copy for a selection, if it is not what stands there.
+pub(crate) fn copied_words(selection: &TextSelection) -> Option<String> {
+    let text = selection.text();
+    text.contains(EMPTY).then(|| text.replace(&format!("{EMPTY} "), ""))
+}
+
 /// The page a component is drawn on.
 pub(crate) struct Draw<'a> {
     pub catalog: &'a I18nCatalog,
@@ -105,7 +125,7 @@ pub(crate) struct Draw<'a> {
 }
 
 /// What rows are drawn with that are made as they come into view: the page as it was when their list was
-/// drawn. They hold no nodes of the page.
+/// drawn. Of its nodes it draws the components.
 #[derive(Clone)]
 pub(crate) struct Later {
     catalog: I18nCatalog,
@@ -114,16 +134,16 @@ pub(crate) struct Later {
     send: Send,
 }
 
-/// The page of [`Later`].
-struct NoNodes;
-
-impl Host for NoNodes {
-    fn node(&self, _: &Node) -> El {
-        el()
+impl Host for Later {
+    fn node(&self, node: &Node) -> El {
+        match node {
+            Node::Component(component) => self.draw(|draw| component.part().draw(draw)),
+            _ => el(),
+        }
     }
 
-    fn node_in_popup(&self, _: &Node, _: &str) -> El {
-        el()
+    fn node_in_popup(&self, node: &Node, _: &str) -> El {
+        self.node(node)
     }
 
     fn text_box(&self, _: &TextBox<'_>) -> El {
@@ -139,7 +159,7 @@ impl Later {
             selected: None,
             memory: self.memory.clone(),
             send: Rc::clone(&self.send),
-            host: &NoNodes,
+            host: self,
         })
     }
 }
@@ -148,6 +168,12 @@ impl Draw<'_> {
     pub fn later(&self) -> Later {
         let (memory, send) = (self.memory.clone(), Rc::clone(&self.send));
         Later { catalog: *self.catalog, theme: *self.theme, memory, send }
+    }
+
+    /// For what stays in the component `key` while the page is made again: a press on it leaves as the page
+    /// sends one then.
+    pub fn lasting(&self, key: &str) -> Later {
+        Later { send: self.memory.sender(key, &self.send), ..self.later() }
     }
 
     pub fn palette(&self) -> &'static Palette {

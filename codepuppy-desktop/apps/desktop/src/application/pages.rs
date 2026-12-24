@@ -108,7 +108,7 @@ impl DesktopHost {
 
 /// Why the last send from the chat of a window went nowhere. The conversation page itself shows only what
 /// became of a prompt that left; the models page has a notice of its own for this.
-fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
+pub(super) fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
     let stopped = state.shows(Surface::Conversation).then(|| models::stopped_send(state, models))??;
     match stopped {
         SendNotice::Blocked(reason) => Some(HostError::OperationRefused(Message::send_block(reason))),

@@ -3079,7 +3079,8 @@ mod tests {
         for (surface, composer) in pages {
             host.set_surface(window, surface);
             host.record_intent_result(window, Ok(()));
-            assert!(host.handle_key(window, &keys, Some(composer)));
+            let is_text = host.handle_key(window, &keys, Some(composer));
+            assert!(!is_text && host.run_key(window, &keys));
             host.poll_background();
             host.flush_background();
             assert_eq!(sent().len(), 1, "{surface:?} sent the blocked message");

@@ -160,7 +160,8 @@ impl DesktopHost {
         let ui = ui_value(&settings);
         let places = core.places(window);
         let title = core.windows.get(&window).map(|state| core.title(state));
-        let account = core.avatar(core.kernel.locale);
+        let locale = core.windows.get(&window).map_or(core.kernel.locale, |state| state.summary.locale);
+        let account = core.avatar(locale);
         let generation = core.kernel.generation;
         let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
         let published_epoch = core.account.epoch();

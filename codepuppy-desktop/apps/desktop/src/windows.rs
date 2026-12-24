@@ -22,6 +22,7 @@ use crate::application::pages::Place;
 use crate::application::{HostError, WindowParts};
 use crate::bindings::sidebar::Sidebar;
 use crate::navigation::Surface;
+use crate::shell::SystemAsk;
 
 /// Window size of a real window, in points.
 pub const WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
@@ -209,6 +210,8 @@ pub(crate) struct WindowState {
     /// Why the window's last press, or the background work it queued, failed; until a later press
     /// is accepted.
     pub(crate) job_error: Option<HostError>,
+    /// What the window still has to have the system do, in this order.
+    pub(crate) asks: Vec<SystemAsk>,
     /// What the use cases keep in this window.
     pub(crate) parts: WindowParts,
 }
@@ -228,6 +231,7 @@ impl WindowState {
             rendered_generation: 0,
             is_changed: false,
             job_error: None,
+            asks: Vec::new(),
             parts: WindowParts::default(),
         }
     }
@@ -392,6 +396,13 @@ impl WindowManager {
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &WindowState> {
         self.windows.values()
+    }
+
+    /// `window` has the system do `ask` with its next poll.
+    pub(crate) fn ask_system(&mut self, window: WindowId, ask: SystemAsk) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.asks.push(ask);
+        }
     }
 
     /// `window` says why something failed, until a later press of it is accepted.

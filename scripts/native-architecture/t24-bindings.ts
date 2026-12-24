@@ -839,12 +839,12 @@ export const COMMANDS: Record<string, Binding> = {
     action: "Columns",
     proof: {
       says: [
-        "go_by_keyboard(&mut rt, surface);",
-        'assert!(host.shows(id_of(&rt), surface), "Tab leads to it");',
+        "key(&mut rt, Key::Command('b'), mods);",
+        'assert_eq!(columns(&rt), shown, "{mods:?}");',
       ],
     },
     seen: ["columns("],
-    says: { gap: "左栏" },
+    native: /^(sidebar|rail)\.toggle$/,
     published: /^(sidebar|rail)\.toggle$/,
   },
   "command.palette": {
@@ -881,13 +881,11 @@ export const COMMANDS: Record<string, Binding> = {
     action: "SurfaceCustomization",
     proof: { says: ["for surface in Surface::ALL {", '.count(), 1, "{surface:?}")'] },
     seen: EVERY_PAGE,
-    says: { gap: "mod+2" },
   },
   "mode.automations": {
     action: "SurfaceAutomations",
     proof: { says: ["for surface in Surface::ALL {", '.count(), 1, "{surface:?}")'] },
     seen: EVERY_PAGE,
-    says: { gap: "mod+4" },
   },
   "app.checkForUpdates": {
     action: "ReleaseManifestV1",
@@ -967,12 +965,12 @@ export const COMMANDS: Record<string, Binding> = {
     proof: {
       in: "journey",
       says: [
-        "key(&mut rt1, Key::Command('2'), Mods::CMD);",
+        "press(&mut rt1, Surface::Models.tab_key());",
         "assert_eq!(host.window(id1).unwrap().surface, Surface::Models);",
       ],
     },
     seen: EVERY_PAGE,
-    native: /^(mode\.(models|workspace)|account\.open)$/,
+    native: /^(mode\.models|account\.open)$/,
     published: /(?!)/,
   },
   "native.conversation": {

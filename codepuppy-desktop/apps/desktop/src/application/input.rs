@@ -369,8 +369,8 @@ impl DesktopHost {
         true
     }
 
-    /// Routes a key: typed text and backspace edit the focused draft, settings text field, picker
-    /// search or page text field; other keys run the command bound to them in the user's keybinds.
+    /// Takes a key for the text that has the focus: typed text and backspace edit the draft, settings text
+    /// field, picker search or page text field. Any other key is left to [`Self::run_key`].
     pub fn handle_key(&self, window: WindowId, event: &KeyEvent, focused: Option<&str>) -> bool {
         let plain = !(event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo);
         if plain
@@ -405,16 +405,7 @@ impl DesktopHost {
                 return true;
             }
         }
-        let typing = self.draft_focused(window, focused);
-        let registry = {
-            let core = self.core.borrow();
-            let settings = core.settings.shared_snapshot();
-            match &settings.ui {
-                Some(ui) => CommandRegistry::from_overrides(&ui.value.keybinds),
-                None => CommandRegistry::with_defaults(),
-            }
-        };
-        if typing && plain {
+        if plain && self.draft_focused(window, focused) {
             let action = match &event.key {
                 Key::Text(text) => Some(ModelsAction::AppendDraft(text.clone())),
                 Key::Backspace => Some(ModelsAction::DeleteBackward),
@@ -426,6 +417,12 @@ impl DesktopHost {
                 return true;
             }
         }
+        false
+    }
+
+    /// Runs the command bound to a key in the user's keybinds, if there is one.
+    pub(crate) fn run_key(&self, window: WindowId, event: &KeyEvent) -> bool {
+        let registry = CommandRegistry::from_overrides(&self.keybinds());
         match registry.lookup(event, KeyPlatform::current()) {
             Some(command) => {
                 // A bound command is a press: a refused one leaves every domain as it was and the

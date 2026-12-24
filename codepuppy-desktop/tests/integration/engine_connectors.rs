@@ -83,6 +83,8 @@ struct Runs {
     folders: Vec<&'static str>,
     /// The folders where a request to disconnect is refused.
     keeps: Vec<&'static str>,
+    /// The folders the engine is still opening, and how often each says so: until then it lists nothing there.
+    opening: BTreeMap<&'static str, usize>,
     /// By folder and name: its definition and state.
     held: BTreeMap<(String, String), (Value, &'static str)>,
 }
@@ -98,7 +100,21 @@ impl Runs {
         if path == "GET /api/debug/location" {
             return Some(self.folders.iter().map(|folder| json!({ "directory": folder })).collect());
         }
+        let plugins = |is_open: bool| json!({ "data": if is_open { vec![json!({ "id": "codepuppy.ext" })] } else { Vec::new() } });
+        if line == "GET /api/plugin" {
+            return Some(plugins(true));
+        }
         assert!(self.folders.contains(&folder.as_str()), "{line} opens a folder");
+        let is_open = self.opening.get(folder.as_str()).is_none_or(|left| *left == 0);
+        if path == "GET /api/plugin" {
+            if let Some(left) = self.opening.get_mut(folder.as_str()) {
+                *left = left.saturating_sub(1);
+            }
+            return Some(plugins(is_open));
+        }
+        if path == "GET /api/mcp" && !is_open {
+            return Some(json!({ "data": [] }));
+        }
         if path == "GET /api/mcp" {
             let here = self.held.iter().filter(|((of, _), _)| *of == folder);
             let listed: Vec<_> =
@@ -711,6 +727,7 @@ fn a_folder_that_was_just_opened_gets_the_connectors_of_its_project_and_leaves_t
         let mut said = engine.said.lock().unwrap();
         let runs = said.runs.as_mut().unwrap();
         runs.folders.push("/other");
+        runs.opening.insert("/other", 20);
         let own = json!({ "type": "local", "command": ["my-tracker"], "environment": { "KEY": "own" } });
         runs.held.insert(("/other".into(), "tracker".into()), (own, "connected"));
     }

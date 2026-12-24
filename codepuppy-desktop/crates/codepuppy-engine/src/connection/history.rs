@@ -5,6 +5,9 @@
 //! then the inbox is read before the messages. A prompt delivered in between is found in both and
 //! kept once, as a message; one that arrives later is on the live stream.
 
+use std::thread;
+use std::time::{Duration, Instant};
+
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
 use codepuppy_session::{HistorySnapshot, LastAgent, ListedChat};
@@ -24,6 +27,10 @@ const PAGE: &str = "200";
 const UNATTENDED_TITLE: &str = "⏱ 自动化";
 /// Most pages read before the listing is taken for one that never ends.
 const MAX_PAGES: usize = 5_000;
+
+/// How long an engine may take to open a folder.
+const OPENS_WITHIN: Duration = Duration::from_secs(5);
+const OPENS_POLL: Duration = Duration::from_millis(25);
 
 /// Why a read has no result. Reads have no effect and can be repeated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -56,6 +63,36 @@ fn read_list(connection: &EngineConnectionHandle, request: &EngineRequest) -> Re
         Some(Value::Array(items)) => Ok(items),
         _ => Err(EngineReadError::Malformed),
     }
+}
+
+/// Asks about `folder`, as the engine names it; `None` for the engine's own.
+pub(super) fn at(request: EngineRequest, folder: Option<&str>) -> EngineRequest {
+    match folder {
+        Some(folder) => request.query("location[directory]", folder),
+        None => request,
+    }
+}
+
+/// What `find` finds in the answer to `request` about `folder`. What an
+/// engine lists for a folder comes from its plugins, and one that is still opening the folder answers without
+/// them. So nothing found is an answer only once the folder has its plugins, which it lists all at the same time.
+/// Where that cannot be told, the second answer stands.
+pub(crate) fn find_in_folder<T>(
+    connection: &EngineConnectionHandle,
+    request: EngineRequest,
+    folder: Option<&str>,
+    find: impl Fn(Value) -> Result<Option<T>, EngineReadError>,
+) -> Result<Option<T>, EngineReadError> {
+    let request = at(request, folder);
+    if let Some(found) = find(read(connection, &request)?)? {
+        return Ok(Some(found));
+    }
+    let plugins = at(EngineRequest::get(&["api", "plugin"]), folder);
+    let until = Instant::now() + OPENS_WITHIN;
+    while read_list(connection, &plugins).is_ok_and(|plugins| plugins.is_empty()) && Instant::now() < until {
+        thread::sleep(OPENS_POLL);
+    }
+    find(read(connection, &request)?)
 }
 
 /// One page of messages, newest first, and the cursor of the next older page.

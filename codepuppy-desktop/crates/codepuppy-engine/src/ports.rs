@@ -24,7 +24,7 @@ use crate::catalog::LiveModelsFileAdapter;
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, EngineResponse, ExchangeFailure, NotSentReason};
 use crate::connection::directories::same_directory;
-use crate::connection::history::{EngineReadError, read, read_inbox};
+use crate::connection::history::{EngineReadError, find_in_folder, read, read_inbox};
 use crate::connection::{ConnectionPhase, EngineConnectionHandle};
 use crate::session_shapes::{delivery_name, text};
 
@@ -547,13 +547,13 @@ impl LiveEngineRegistrationSource {
             #[serde(rename = "providerID")]
             provider_id: String,
         }
-        let mut request = EngineRequest::get(&["api", "model"]);
-        if let Some(directory) = &self.directory {
-            let directory = self.connection.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
-            request = request.query("location[directory]", &directory);
-        }
-        let listing =
-            Listing::deserialize(read(&self.connection, &request)?).map_err(|_| EngineReadError::Malformed)?;
+        let folder = self.directory.as_ref().map(|directory| self.connection.directories().to_engine(directory));
+        let folder = folder.transpose().map_err(|_| EngineReadError::Refused)?;
+        let models = EngineRequest::get(&["api", "model"]);
+        let rows = find_in_folder(&self.connection, models, folder.as_deref(), |answer| {
+            let listing = Listing::deserialize(answer).map_err(|_| EngineReadError::Malformed)?;
+            Ok(Some(listing.data).filter(|rows| !rows.is_empty()))
+        })?;
         let row = |row: Row| {
             Some(EngineModelRef {
                 provider_id: ProviderId::new(row.provider_id).ok()?,
@@ -561,7 +561,7 @@ impl LiveEngineRegistrationSource {
             })
         };
         let mut models: Vec<_> =
-            listing.data.into_iter().map(row).collect::<Option<_>>().ok_or(EngineReadError::Malformed)?;
+            rows.unwrap_or_default().into_iter().map(row).collect::<Option<_>>().ok_or(EngineReadError::Malformed)?;
         models.sort_unstable_by(|left, right| {
             (&left.provider_id, &left.model_id).cmp(&(&right.provider_id, &right.model_id))
         });

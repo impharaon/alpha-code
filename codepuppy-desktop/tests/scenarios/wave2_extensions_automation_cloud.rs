@@ -1583,12 +1583,16 @@ mod with_the_engine_of_this_repository {
         let note = format!("the note says friday with 8 letters of a key for {}", other.as_str());
         assert!(heard().contains(&note), "{}", heard());
 
-        // Switched off, its processes end and the tool is gone.
+        // Switched off, its processes end and the tool is gone. The engine closes its folders for that. One it has opened
+        // again since knows the name of the installed package, switched off (`is_free` of `composition/connectors.rs`).
         go(&mut rt, Surface::Customization);
         press(&mut rt, "customization/detail-enabled");
         wait(&mut rt, "the end of the programs", |_| {
-            let listed = |folder| engine.connector("notes", Some(folder)).unwrap().is_some();
-            programs().1 == 0 && !listed(&folder) && !listed(&other)
+            let is_off = |folder| {
+                let listed = engine.connector("notes", Some(folder)).unwrap();
+                listed.is_none_or(|notes| notes.state == ConnectorState::Disabled)
+            };
+            programs().1 == 0 && is_off(&folder) && is_off(&other)
         });
         let before = programs();
         machine.gateway.calls_next("call_gone", "execute", &read);

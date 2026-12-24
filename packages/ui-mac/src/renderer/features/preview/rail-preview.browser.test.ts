@@ -317,7 +317,17 @@ test("终端:有键盘焦点时外框换成焦点色,焦点离开就恢复;输�
         return { ring, sides: [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor], focused }
       })
     // 打开终端页签时焦点就交给终端;先把焦点拿走,量没焦点的样子。
-    const blur = () => page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    // 点进终端后,终端会稍晚再要一次焦点;机器忙时那一次落在拿走之后,量到的就还是有焦点。所以拿走后等它不再回来。
+    const blur = () =>
+      page.evaluate(async () => {
+        const output = document.querySelector("[data-codepuppy-terminal-output]")!
+        for (let quiet = 0; quiet < 4; ) {
+          const held = output.contains(document.activeElement)
+          if (held) (document.activeElement as HTMLElement).blur()
+          quiet = held ? 0 : quiet + 1
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+      })
     await blur()
     const before = await frame()
     expect(before.focused).toBe(false)

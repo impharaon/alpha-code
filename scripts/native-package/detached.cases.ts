@@ -13,7 +13,7 @@ import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, RUNTIME_MANIFEST, RUST_SDK_
 import { detachedFolder, developerFolders, openCandidate, unpack as unpackOpened } from "./detached"
 import { repository } from "./engine-runtime"
 import { NODE_VERSION } from "./node-runtime"
-import { MANIFEST_FILE, RELEASED_VERSION, TRUST_FILE, artifact, testTrust, writeRelease } from "./release"
+import { MANIFEST_FILE, RELEASED_VERSION, TRUST_FILE, artifact, publishedTrust, testTrust, writeRelease } from "./release"
 import { billedLocks, buildSbom, type RuntimeManifest } from "./sbom"
 import { linked } from "./verify-candidate"
 
@@ -251,6 +251,22 @@ onMac("a run speaks of one candidate: one that takes its place meanwhile is not 
   expect(reasons(first)).toEqual([])
   expect(() => unpackOpened(opened, join(folder, "after"))).toThrow("another candidate was put in the place of the one that was opened")
   expect(existsSync(join(folder, "after"))).toBe(false)
+})
+
+test("an application that nobody signed is released to users by no key of theirs, and as a candidate it says so", () => {
+  const out = join(folder, "a prod release")
+  const at = (file: string) => join(out, file)
+  for (const extension of ["zip", "dmg"] as const) write(at(releaseFile(extension)), extension)
+  const privateKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string
+  const publishedAt = "2026-12-24T00:00:00.000Z"
+  const nobody = { signed: false, identity: null, teamId: null, notarized: false, stapled: false }
+  const artifacts = [artifact(at(releaseFile("dmg")), "darwin", "arm64", "installer"), artifact(at(releaseFile("zip")), "darwin", "arm64", "updater-archive")]
+  const input = { out, channel: "prod", version: "0.4.0", publishedAt, artifacts, sbom: `{"components":[{}]}`, macSigning: nobody, privateKey } as const
+  const { signing } = writeRelease(input).artifacts[0]!
+  expect(signing).toEqual({ type: "apple", ...nobody })
+  // The same release, once clients trust its key.
+  expect(() => writeRelease(input, testTrust(privateKey, publishedAt))).toThrow(/R6 unsigned mac build on prod[\s\S]*R6 mac build not notarized on prod/)
+  expect(publishedTrust().keys.length).toBeGreaterThan(0)
 })
 
 onMac("what a program loads is read for every processor it is for", () => {

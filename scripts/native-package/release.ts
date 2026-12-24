@@ -89,8 +89,16 @@ export interface ReleaseInput {
   privateKey: string
 }
 
-/** Writes feeds, SBOM, manifest and signature into `out`, or throws the reasons why this is no release. */
-export function writeRelease(input: ReleaseInput) {
+/** The trust the clients out there take. No candidate is signed with a key of it. */
+export const publishedTrust = () => JSON.parse(readFileSync(join(import.meta.dirname, "../../docs/contracts/desktop-release-manifest.trust.json"), "utf8")) as ReleaseTrustDoc
+
+/**
+ * Writes feeds, SBOM, manifest and signature into `out`, or throws the reasons why this is no release. What is signed with a key of
+ * `published` reaches users, so Apple has to know the application. Any other key makes a candidate, and its manifest says that nobody
+ * signed the application.
+ */
+export function writeRelease(input: ReleaseInput, published = publishedTrust()) {
+  const keyId = keyIdOfSpkiDerB64(publicKeySpkiDerB64FromPem(input.privateKey))
   mkdirSync(input.out, { recursive: true })
   const write = (file: string, text: string | Buffer) => {
     writeFileSync(join(input.out, file), text)
@@ -116,8 +124,11 @@ export function writeRelease(input: ReleaseInput) {
     macSigning: input.macSigning,
     windowsFacts: input.windowsFacts ?? null,
     sbom: { ...write(SBOM_FILE, input.sbom), format: "CycloneDX-1.6", componentCount: components.length },
-    keyId: keyIdOfSpkiDerB64(publicKeySpkiDerB64FromPem(input.privateKey)),
-    policy: { appleTeamId: APPLE_TEAM_ID, windowsPublisherAllowlist: WINDOWS_PUBLISHER_ALLOWLIST, allowUnsignedWindowsManualDownload: false },
+    keyId,
+    policy: {
+      appleTeamId: APPLE_TEAM_ID, windowsPublisherAllowlist: WINDOWS_PUBLISHER_ALLOWLIST, allowUnsignedWindowsManualDownload: false,
+      unsignedMacCandidate: !published.keys.some((key) => key.keyId === keyId),
+    },
   })
   if (!built.ok) throw new Error(built.errors.join("\n"))
   const bytes = serializeManifest(built.manifest)

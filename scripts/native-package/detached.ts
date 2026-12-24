@@ -11,12 +11,11 @@ import { bundleFiles, machineFolders, ownFolders, runtimeManifest } from "./buil
 import { manifestProblems, type BuildId, type SdkMode } from "./builds"
 import { BILL_NAME, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
-import { MANIFEST_FILE, TRUST_FILE, releaseProblems } from "./release"
+import { MANIFEST_FILE, TRUST_FILE, publishedTrust, releaseProblems } from "./release"
 import { billedLocks, checkSbom, type RuntimeManifest } from "./sbom"
 
 const run = (command: string, args: string[], cwd = "/") => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 })
 
-const PUBLISHED_TRUST = join(repository, "docs/contracts/desktop-release-manifest.trust.json")
 /** What the product is made of. The test programs lie beside it and may be newer. */
 const PRODUCT = ["codepuppy-desktop", ":(exclude)codepuppy-desktop/tests", "packages"]
 
@@ -52,7 +51,7 @@ export function openCandidate(path: string) {
   }
   // Nothing below may be believed before this: what the manifest says counts because it is signed.
   refuse(releaseProblems(published, read(join(published, TRUST_FILE))))
-  const byPublishedTrust = releaseProblems(published, read(PUBLISHED_TRUST))
+  const byPublishedTrust = releaseProblems(published, publishedTrust())
   refuse(byPublishedTrust.length > 0 ? [] : ["a test key is trusted like the published one"])
 
   const manifest = read(join(published, MANIFEST_FILE))

@@ -1,6 +1,8 @@
 // A small host whose two use cases each have a file of their own, and that host with one defect at a time.
 import { expect, test } from "bun:test"
+import { join, resolve } from "node:path"
 import { collectHostViolations } from "./g5-host"
+import { readWorkspaceSources } from "./rules"
 
 type Tree = Map<string, string>
 type Mutation = (tree: Tree) => Tree
@@ -228,4 +230,19 @@ test("G5: a host that cannot be read passes nothing", () => {
   for (const [apply, why] of unread) expect(found(apply(tree())), why).toContainEqual(expect.stringContaining(why))
   // Every defect counts, not the first of a file.
   expect(found(both(add("drafts.rs", "type One = HostCore;"), add("drafts.rs", "type Two = CloudScope;"))(tree()))).toHaveLength(2)
+})
+
+const real = readWorkspaceSources(join(resolve(import.meta.dir, "../.."), "codepuppy-desktop"))
+test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one that reaches into another fails", () => {
+  expect(found(real)).toEqual([])
+  for (const [file, code, mark, rule] of [
+    ["automation.rs", "type Whole = Box<dyn FnOnce(&mut HostCore) + Send>;", "type Whole", "host-core-reach"],
+    ["settings.rs", "fn reach(own: &mut Own<'_, AutomationScope>) {\n    own.window(window);\n}", "fn reach", "use-case-state"],
+    ["mod.rs", "pub(crate) use self::cloud::CloudScope as Shared;", "as Shared", "use-case-state"],
+    ["conversation/sending.rs", "impl HostCore {\n    fn forget(&mut self) {\n        std::mem::take(&mut self.approvals);\n    }\n}", "mem::take", "use-case-state"],
+    ["data_clear/steps.rs", "impl HostCore {\n    fn wait(&mut self) {\n        self.lane(LaneName::Files).close();\n    }\n}", "self.lane", "host-core-reach"],
+  ] as const) {
+    const changed = add(file, code)(real)
+    expect(found(changed), file).toEqual([expect.stringContaining(rule + " " + at(changed, file, mark))])
+  }
 })

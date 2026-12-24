@@ -1277,22 +1277,6 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real convers
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
 })
 
-test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real use cases of the host stay apart, and one that reaches into another fails", () => {
-  const tree = realSources()
-  const inside = "apps/desktop/src/application/"
-  for (const [file, code, rule] of [
-    ["automation.rs", "type Whole = Box<dyn FnOnce(&mut HostCore) + Send>;", "host-core-reach"],
-    ["settings.rs", "fn reach(own: &mut Own<'_, AutomationScope>) {\n    own.window(window);\n}", "use-case-state"],
-    ["mod.rs", "pub(crate) use self::cloud::CloudScope as Shared;", "use-case-state"],
-    ["conversation/sending.rs", "impl HostCore {\n    fn forget(&mut self) {\n        std::mem::take(&mut self.approvals);\n    }\n}", "use-case-state"],
-    ["data_clear/steps.rs", "impl HostCore {\n    fn wait(&mut self) {\n        self.lane(LaneName::Files).close();\n    }\n}", "host-core-reach"],
-  ] as const) {
-    const found = collectG5Violations(appendSource(inside + file, code)(tree), rules, moduleStandards)
-    expect(found.map(item => item.rule), file).toEqual([rule])
-    expect(found[0]!.location, file).toStartWith(inside + file + ":")
-  }
-})
-
 test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real bindings only pass verdicts on, and one made in either of them fails", () => {
   const tree = realSources()
   for (const [file, code, line] of [

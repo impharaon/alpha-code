@@ -2,10 +2,11 @@
 // Builds a macOS arm64 candidate of the native desktop with everything it needs to run, and its release documents:
 //
 //   bun scripts/native-package/build-candidate.ts --out <folder outside the repository> [--channel dev|beta|prod]
-//       [--version <semver>] [--node <a standalone Node>]
+//       [--build native267|native267RustAi]
 //
-// `<out>/CodePuppyNative.app` is the application, `<out>/release/` what would be published. Nothing is published here, and the
-// manifest is signed with a key that is made for this one build and kept nowhere.
+// `<out>/<build>/CodePuppyNative.app` is the application, `<out>/<build>/release/` what would be published, so no build finds what
+// another one left. Its version is the one of the workspace, and there is no way to give it another. Nothing is published here, and
+// the manifest is signed with a key that is made for this one build and kept nowhere.
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -13,6 +14,7 @@ import { homedir } from "node:os"
 import { join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { parseMacSigningOutputs } from "../../packages/ui-mac/src/main/release-manifest"
+import { BUILDS, chooseBuild, type BuildId, type SourceTree } from "./builds"
 import {
   APP_BUNDLE,
   APP_NAME,
@@ -25,10 +27,12 @@ import {
   SBOM_FILE,
   URL_SCHEME,
   bundleDigest,
+  bundleVersion,
   engineDirectory,
   executable,
   forbiddenContents,
   missingContents,
+  versionProblems,
   type BundleFile,
   type Channel,
 } from "./candidate"
@@ -36,9 +40,17 @@ import { buildEngineRuntime, repository } from "./engine-runtime"
 import { TRUST_FILE, artifact, releaseProblems, testTrust, writeRelease } from "./release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
 
-/** The Node a candidate carries. Another one is a change of the product, made here. */
-const NODE_VERSION = "22.22.3"
 const workspace = join(repository, "codepuppy-desktop")
+const readJson = (path: string) => JSON.parse(readFileSync(join(repository, path), "utf8"))
+
+/** The version of the native client: every crate of the workspace takes it from there, and so does all that is said of a candidate. */
+export const clientVersion = () => (Bun.TOML.parse(readFileSync(join(workspace, "Cargo.toml"), "utf8")) as any).workspace.package.version as string
+
+/** What there is to choose a build from. */
+const sourceTree = (): SourceTree => ({
+  engine: readJson("packages/core/package.json").version,
+  rustSdk: readJson("scripts/native-architecture/baseline/rust-workspaces.json").classes.engineNative.registered,
+})
 
 /** The files of a bundle, by path. A link would lead out of what is signed, so there is none. */
 export function bundleFiles(bundle: string): BundleFile[] {
@@ -53,11 +65,12 @@ export const machineFolders = () => {
   return [...new Set([repository, realpathSync(repository), homedir(), ...cargo].filter((folder): folder is string => !!folder))]
 }
 
-export function runtimeManifest(engine: string, facts: Pick<RuntimeManifest, "sourceCommit" | "node" | "engine">): RuntimeManifest {
+export function runtimeManifest(engine: string, facts: Pick<RuntimeManifest, "version" | "buildId" | "sourceCommit" | "node" | "engine">): RuntimeManifest {
   const files = bundleFiles(engine)
     .filter((file) => file.path !== RUNTIME_MANIFEST)
     .map((file) => ({ path: file.path, bytes: file.bytes.length, sha256: createHash("sha256").update(file.bytes).digest("hex") }))
-  return { schemaVersion: 1, ...facts, files }
+  const { version, buildId, sourceCommit, node, engine: opencode } = facts
+  return { schemaVersion: 2, version, buildId, sdkMode: BUILDS[buildId], sourceCommit, node, engine: opencode, files }
 }
 
 const infoPlist = (channel: Channel, version: string) => `<?xml version="1.0" encoding="UTF-8"?>
@@ -72,8 +85,8 @@ const infoPlist = (channel: Channel, version: string) => `<?xml version="1.0" en
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>${APP_NAME}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${version.split("-")[0]}</string>
-  <key>CFBundleVersion</key><string>${version.split("-")[0]}</string>
+  <key>CFBundleShortVersionString</key><string>${bundleVersion(version)}</string>
+  <key>CFBundleVersion</key><string>${bundleVersion(version)}</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
@@ -122,9 +135,12 @@ async function buildDesktop(channel: Channel, target: string) {
   return join(target, "release", EXECUTABLE)
 }
 
+/** Where cargo keeps what it makes for `buildId`: a folder of its own below the one it was told of. */
+const cargoTarget = (buildId: BuildId, otherwise: string) => join(resolve(process.env.CARGO_TARGET_DIR ?? otherwise), buildId)
+
 /** Builds the test program `name` over the same release build of the desktop a candidate of `channel` carries. */
-export async function buildReleaseTest(name: string, channel: Channel) {
-  const target = resolve(process.env.CARGO_TARGET_DIR ?? join(workspace, "target"))
+export async function buildReleaseTest(name: string, channel: Channel, buildId: BuildId = "native267") {
+  const target = cargoTarget(buildId, join(workspace, "target"))
   if (!relative(repository, target).startsWith("..")) throw new Error("CARGO_TARGET_DIR lies in the repository")
   const printed = await cargoRelease(["test", "--no-run", "--test", name, "--message-format=json"], channel, target)
   const built = printed.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
@@ -145,19 +161,17 @@ function macSigning(bundle: string) {
 
 async function main() {
   const { values } = parseArgs({
-    options: { out: { type: "string" }, channel: { type: "string", default: "dev" }, version: { type: "string" }, node: { type: "string" } },
+    options: { out: { type: "string" }, channel: { type: "string", default: "dev" }, build: { type: "string" } },
   })
   if (process.platform !== "darwin" || process.arch !== "arm64") throw new Error("a macOS arm64 candidate is built on one")
   if (!values.out) throw new Error("--out names the folder to build into")
   const channel = CHANNELS.find((name) => name === values.channel)
   if (!channel) throw new Error(`--channel is one of ${CHANNELS.join(", ")}`)
-  const out = resolve(values.out)
+  const buildId = chooseBuild(values.build, sourceTree())
+  const out = join(resolve(values.out), buildId)
   if (!relative(repository, out).startsWith("..")) throw new Error("--out lies in the repository; a candidate is never built into it")
-  const node = values.node ?? Bun.which("node")
-  if (!node) throw new Error("--node names the standalone Node to carry")
 
-  const workspaceVersion = (Bun.TOML.parse(readFileSync(join(workspace, "Cargo.toml"), "utf8")) as any).workspace.package.version as string
-  const version = values.version ?? workspaceVersion
+  const version = clientVersion()
   const sourceCommit = git("rev-parse", "HEAD")
   // The bill and the manifest of one commit say one time, whenever they are made.
   const timestamp = new Date(git("show", "-s", "--format=%cI", "HEAD")).toISOString()
@@ -168,12 +182,11 @@ async function main() {
   mkdirSync(join(bundle, "Contents/MacOS"), { recursive: true })
   mkdirSync(engineDirectory(bundle), { recursive: true })
   try {
-    const target = resolve(process.env.CARGO_TARGET_DIR ?? join(out, ".cargo-target"))
+    const target = cargoTarget(buildId, join(resolve(values.out), ".cargo-target"))
     const [desktop, facts] = await Promise.all([
       buildDesktop(channel, target),
-      buildEngineRuntime({ out: engineDirectory(bundle), node, buildId: `candidate-${sourceCommit.slice(0, 12)}` }),
+      buildEngineRuntime({ out: engineDirectory(bundle), buildId, marker: `candidate-${sourceCommit.slice(0, 12)}` }),
     ])
-    if (facts.nodeVersion !== NODE_VERSION) throw new Error(`a candidate carries Node ${NODE_VERSION}, and ${node} is ${facts.nodeVersion}`)
     cpSync(desktop, executable(bundle))
     run("strip", ["-S", "-x", executable(bundle)])
     chmodSync(executable(bundle), 0o755)
@@ -181,7 +194,7 @@ async function main() {
     writeFileSync(join(bundle, "Contents/PkgInfo"), "APPL????")
     cpSync(join(repository, "packages/ui-mac/icons", channel, "icon.icns"), join(bundle, "Contents/Resources/icon.icns"))
 
-    const runtime = runtimeManifest(engineDirectory(bundle), { sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion })
+    const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion })
     writeFileSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), `${JSON.stringify(runtime, null, 2)}\n`)
     const billed = { name: APP_NAME, version, channel, timestamp, cargoLock: readFileSync(join(workspace, "Cargo.lock"), "utf8"), runtime }
     const sbom = buildSbom(billed)
@@ -191,7 +204,12 @@ async function main() {
 
     const files = bundleFiles(bundle)
     const paths = new Set(files.map((file) => file.path))
-    const problems = [...missingContents(paths), ...forbiddenContents(files, machineFolders()), ...checkSbom(sbom, billed)]
+    // The program is asked, because nothing else shows which version was compiled into it. It draws a frame nobody sees, without a
+    // key store or a network, on a data root that goes away with the staging.
+    const program = run(executable(bundle), ["--headless-smoke", "--data-root", join(staging, "asked")])
+    const plist = readFileSync(join(bundle, "Contents/Info.plist"), "utf8")
+    const versions = versionProblems(version, { program, plist, runtimeManifest: runtime.version, bill: JSON.parse(sbom).metadata.component.version })
+    const problems = [...missingContents(paths), ...forbiddenContents(files, machineFolders()), ...checkSbom(sbom, billed), ...versions]
     if (problems.length > 0) throw new Error(`this is no candidate:\n${problems.join("\n")}`)
 
     const release = join(staging, "release")
@@ -227,6 +245,8 @@ async function main() {
       platform: "macOS-arm64",
       channel,
       version,
+      buildId,
+      sdkMode: runtime.sdkMode,
       bundleId: BUNDLE_IDS[channel],
       sourceCommit,
       /** Files that differed from that commit when this was built. */

@@ -3,21 +3,22 @@
 import { afterAll, expect, test } from "bun:test"
 import { execFileSync, spawnSync } from "node:child_process"
 import { generateKeyPairSync } from "node:crypto"
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { bundleFiles, runtimeManifest } from "./build-candidate"
+import { BUILDS, ENGINE_VERSION, type BuildId } from "./builds"
 import { APP_BUNDLE, APP_NAME, BUNDLE_IDS, ENGINE_FILES, EXECUTABLE, RUNTIME_MANIFEST, SBOM_FILE, bundleDigest, engineDirectory, executable } from "./candidate"
 import { openCandidate, unpack } from "./detached"
 import { repository } from "./engine-runtime"
 import { MANIFEST_FILE, TRUST_FILE, artifact, testTrust, writeRelease } from "./release"
-import { buildSbom } from "./sbom"
+import { buildSbom, type RuntimeManifest } from "./sbom"
 
 const folder = realpathSync(mkdtempSync(join(tmpdir(), "candidate-gate-")))
 afterAll(() => rmSync(folder, { recursive: true, force: true }))
 const mark = join(folder, "it-ran")
 const git = (...args: string[]) => execFileSync("git", args, { cwd: repository, encoding: "utf8", maxBuffer: 1 << 26 })
-const [VERSION, CHANNEL] = ["0.1.0", "dev"] as const
+const [VERSION, CHANNEL] = ["1.2.3", "dev"] as const
 const write = (file: string, text: string, mode = 0o644) => {
   mkdirSync(dirname(file), { recursive: true })
   writeFileSync(file, text, { mode })
@@ -28,20 +29,37 @@ const edit = (file: string, change: (text: string) => string) => {
   writeFileSync(file, change(was), "latin1")
 }
 
-/** Builds the release and returns its bundle. `billed` is the Cargo.lock the bill is made of. */
-function candidate(name: string, billed = (lock: string) => lock) {
+interface Other {
+  /** The Cargo.lock the bill is made of. */
+  billed?: (lock: string) => string
+  /** The build that was asked for, when the engine is that of another one. */
+  asked?: BuildId
+  /** The version a part says, when it is not that of the release. */
+  plist?: string
+  runtime?: string
+  bill?: string
+  written?: string
+  /** Changes the manifest of the engine before anything is made of it. */
+  manifest?: (manifest: RuntimeManifest) => object
+}
+
+/** Builds the release and returns its bundle. Whatever `other` changes, the signature, the digests and the bill fit what was made. */
+function candidate(name: string, buildId: BuildId = "native267", other: Other = {}) {
   const out = join(folder, name)
   const bundle = join(out, APP_BUNDLE)
   const program = `#!/bin/sh\necho ran >> '${mark}'\n`
   write(executable(bundle), program, 0o755)
-  write(join(bundle, "Contents/Info.plist"), `<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${BUNDLE_IDS[CHANNEL]}</string><key>CFBundleExecutable</key><string>${EXECUTABLE}</string></dict></plist>`)
-  for (const file of Object.values(ENGINE_FILES)) write(join(engineDirectory(bundle), file), program, 0o755)
+  write(join(bundle, "Contents/Info.plist"), `<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${BUNDLE_IDS[CHANNEL]}</string><key>CFBundleExecutable</key><string>${EXECUTABLE}</string><key>CFBundleShortVersionString</key><string>${other.plist ?? VERSION}</string><key>CFBundleVersion</key><string>${other.plist ?? VERSION}</string></dict></plist>`)
+  // The engines of two builds are not the same files.
+  for (const file of Object.values(ENGINE_FILES)) write(join(engineDirectory(bundle), file), `${program}# ${buildId}\n`, 0o755)
+  if (BUILDS[buildId] === "rust") write(join(engineDirectory(bundle), "codepuppy-engine-native/codepuppy_engine_native.node"), program)
   const sourceCommit = git("rev-parse", "HEAD").trim()
-  const runtime = runtimeManifest(engineDirectory(bundle), { sourceCommit, node: "22.22.3", engine: "2.2.5" })
+  const made = runtimeManifest(engineDirectory(bundle), { version: other.runtime ?? VERSION, buildId, sourceCommit, node: "24.24.0", engine: ENGINE_VERSION })
+  const runtime = (other.manifest?.(made) ?? made) as RuntimeManifest
   write(join(engineDirectory(bundle), RUNTIME_MANIFEST), JSON.stringify(runtime))
   const timestamp = new Date(git("show", "-s", "--format=%cI", sourceCommit).trim()).toISOString()
-  const cargoLock = billed(git("show", `${sourceCommit}:codepuppy-desktop/Cargo.lock`))
-  const sbom = buildSbom({ name: APP_NAME, version: VERSION, channel: CHANNEL, timestamp, cargoLock, runtime })
+  const cargoLock = (other.billed ?? ((lock: string) => lock))(git("show", `${sourceCommit}:codepuppy-desktop/Cargo.lock`))
+  const sbom = buildSbom({ name: APP_NAME, version: other.bill ?? VERSION, channel: CHANNEL, timestamp, cargoLock, runtime })
   write(join(bundle, "Contents/Resources", SBOM_FILE), sbom)
   // As a candidate is: anybody can sign like this, so it stops nobody.
   execFileSync("codesign", ["--force", "--sign", "-", bundle], { stdio: "ignore" })
@@ -56,7 +74,7 @@ function candidate(name: string, billed = (lock: string) => lock) {
   const macSigning = { signed: false, identity: null, teamId: null, notarized: false, stapled: false }
   writeRelease({ out: release, channel: CHANNEL, version: VERSION, publishedAt: timestamp, artifacts: [artifact(image, "darwin", "arm64", "installer"), artifact(archive, "darwin", "arm64", "updater-archive")], sbom, macSigning, privateKey })
   write(join(release, TRUST_FILE), JSON.stringify(testTrust(privateKey, timestamp)))
-  write(join(out, "candidate.json"), JSON.stringify({ platform: "macOS-arm64", channel: CHANNEL, version: VERSION, sourceCommit, modified: [], bundleSha256: bundleDigest(bundleFiles(bundle)) }))
+  write(join(out, "candidate.json"), JSON.stringify({ platform: "macOS-arm64", channel: CHANNEL, version: other.written ?? VERSION, buildId: other.asked ?? buildId, sdkMode: BUILDS[other.asked ?? buildId], sourceCommit, modified: [], bundleSha256: bundleDigest(bundleFiles(bundle)) }))
   return bundle
 }
 
@@ -89,8 +107,48 @@ onMac("a candidate is opened when its release, its bill and its files hold, and 
     expect(existsSync(into), `${name}: something was unpacked`).toBe(false)
   }
   // Signed as it is, and still not the bill of the commit it names.
-  const other = candidate("bill of another lock", (lock) => `${lock}\n[[package]]\nname = "one-more"\nversion = "1.0.0"\n`)
+  const other = candidate("bill of another lock", "native267", { billed: (lock) => `${lock}\n[[package]]\nname = "one-more"\nversion = "1.0.0"\n` })
   expect(() => openCandidate(other)).toThrow(/SBOM/)
+  expect(existsSync(mark), "a program of a candidate ran").toBe(false)
+})
+
+/** Why `bundle` is not opened, one reason a line. */
+function reasons(bundle: string) {
+  try {
+    openCandidate(bundle)
+  } catch (error) {
+    return (error as Error).message.split("\n").slice(1)
+  }
+  return []
+}
+
+onMac("a candidate whose parts say another build or another version is refused, though every signature and digest holds", () => {
+  expect(reasons(candidate("rust", "native267RustAi"))).toEqual([])
+  const told: [string, BuildId, Other, string[]][] = [
+    ["the engine of the Rust build", "native267RustAi", { asked: "native267" }, ["native267 (ts) was asked for, and the engine is that of native267RustAi (rust)"]],
+    ["the engine of the TypeScript build", "native267", { asked: "native267RustAi" }, ["native267RustAi (rust) was asked for, and the engine is that of native267 (ts)"]],
+    ["no build", "native267", { manifest: ({ buildId: _, ...manifest }) => manifest }, ["the runtime manifest names the build undefined"]],
+    ["no mode", "native267", { manifest: ({ sdkMode: _, ...manifest }) => manifest }, ["the runtime manifest says that native267 asks models through undefined"]],
+    ["the other mode", "native267", { manifest: (manifest) => ({ ...manifest, sdkMode: "rust" }) }, ["the runtime manifest says that native267 asks models through rust"]],
+    ["an older manifest", "native267", { manifest: (manifest) => ({ ...manifest, schemaVersion: 1 }) }, ["the runtime manifest has the version 1, and only version 2 names its build"]],
+    ["an older engine", "native267", { manifest: (manifest) => ({ ...manifest, engine: "2.2.5" }) }, ["the runtime manifest says that native267 is made of OpenCode 2.2.5"]],
+    ["another application", "native267", { plist: "1.2.2" }, ["CFBundleShortVersionString says version 1.2.2, and the client is 1.2.3", "CFBundleVersion says version 1.2.2, and the client is 1.2.3"]],
+    ["another manifest", "native267", { runtime: "1.2.2" }, ["runtimeManifest says version 1.2.2, and the client is 1.2.3"]],
+    ["another word", "native267", { written: "1.2.2" }, ["candidate says version 1.2.2, and the client is 1.2.3"]],
+  ]
+  for (const [name, buildId, other, expected] of told) expect(reasons(candidate(name, buildId, other)), name).toEqual(expected)
+  // The bill is made again from the version of the release, so another one is not its bill either.
+  expect(reasons(candidate("another bill", "native267", { bill: "1.2.2" }))).toEqual([
+    "the SBOM is not the one its inputs give", "bill says version 1.2.2, and the client is 1.2.3",
+  ])
+})
+
+onMac("two candidates whose engines were swapped are both refused", () => {
+  const [ts, rust] = [candidate("swapped ts"), candidate("swapped rust", "native267RustAi")] as const
+  const aside = join(folder, "aside")
+  for (const [from, to] of [[ts, aside], [rust, ts], [aside, rust]] as const) renameSync(from === aside ? aside : engineDirectory(from), to === aside ? aside : engineDirectory(to))
+  expect(reasons(ts)).toContain("native267 (ts) was asked for, and the engine is that of native267RustAi (rust)")
+  expect(reasons(rust)).toContain("native267RustAi (rust) was asked for, and the engine is that of native267 (ts)")
   expect(existsSync(mark), "a program of a candidate ran").toBe(false)
 })
 

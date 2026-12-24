@@ -1,0 +1,124 @@
+// Which build a candidate is: chosen once, and then said alike by its manifest, by the engine that runs and by what the model gets.
+// The one place that runs it is `packages/ui-mac/src/main/native-architecture.fast.test.ts`.
+import { expect, test } from "bun:test"
+import { BUILDS, ENGINE_VERSION, chooseBuild, manifestProblems, runningProblems, senderOf, type BuildId, type RunningEngine, type SeenRequest } from "./builds"
+import { versionProblems } from "./candidate"
+import type { RuntimeManifest } from "./sbom"
+
+const NATIVE = "codepuppy-engine-native/codepuppy_engine_native.node"
+const SYSTEM = "/usr/lib/libSystem.B.dylib"
+
+/** A build that holds, in the form of what `driveEngine` saw of one: its manifest, its process and its requests. */
+function built(buildId: BuildId) {
+  const rust = BUILDS[buildId] === "rust"
+  const files = ["node/bin/node", "sidecar.js", "engine.mjs", "codepuppy-fence/codepuppy_fence.node", ...(rust ? [NATIVE] : [])]
+  const manifest: RuntimeManifest = {
+    schemaVersion: 2, version: "0.4.0", buildId, sdkMode: BUILDS[buildId], sourceCommit: "0".repeat(40), node: "24.24.0", engine: ENGINE_VERSION,
+    files: files.map((path) => ({ path, bytes: 1, sha256: "0".repeat(64) })),
+  }
+  const running: RunningEngine = {
+    program: "node/bin/node", node: "24.24.0", electron: null, entry: "sidecar.js",
+    mark: { buildId, sdkMode: BUILDS[buildId], engine: ENGINE_VERSION, module: "engine.mjs" },
+    libraries: [SYSTEM, "codepuppy-fence/codepuppy_fence.node", ...(rust ? [NATIVE] : [])],
+  }
+  const request: SeenRequest = { request: "POST /v1/chat/completions", userAgent: `opencode/latest/${ENGINE_VERSION}/desktop`, sentBy: BUILDS[buildId] }
+  return { manifest, running, requests: [request] }
+}
+const [ts, rust] = [built("native267"), built("native267RustAi")]
+
+test("only the build that is asked for by its name uses the Rust SDK, whatever the environment says", () => {
+  const tree = { engine: ENGINE_VERSION, rustSdk: true }
+  const before = { ...process.env }
+  Object.assign(process.env, { CODEPUPPY_SDK_MODE: "rust", CODEPUPPY_BUILD: "native267RustAi", SDK_MODE: "rust" })
+  try {
+    expect([undefined, "native267", "native267RustAi"].map((asked) => BUILDS[chooseBuild(asked, tree)])).toEqual(["ts", "ts", "rust"])
+  } finally {
+    process.env = before
+  }
+  for (const asked of ["", "rust", "legacy267", "optimizedLegacy", "toString"]) expect(() => chooseBuild(asked, tree), asked).toThrow("--build is one of native267, native267RustAi")
+})
+
+test("nothing is built on another engine, or with a Rust SDK that is not there", () => {
+  for (const asked of [undefined, "native267RustAi"]) expect(() => chooseBuild(asked, { engine: "2.2.5", rustSdk: true })).toThrow("made of OpenCode 2.6.7, and this tree has 2.2.5")
+  expect(() => chooseBuild("native267RustAi", { engine: ENGINE_VERSION, rustSdk: false })).toThrow("needs the Rust AI SDK")
+})
+
+test("a manifest names its build, and one that does not is refused", () => {
+  for (const { manifest } of [ts, rust]) expect(manifestProblems(manifest)).toEqual([])
+  const refused: [string, object | null | undefined, string][] = [
+    ["none", undefined, "version undefined"],
+    ["an older one", { ...ts.manifest, schemaVersion: 1 }, "version 1"],
+    ["no build", { ...ts.manifest, buildId: undefined }, "names the build undefined"],
+    ["another build", { ...ts.manifest, buildId: "legacy267" }, "names the build legacy267"],
+    ["no mode", { ...ts.manifest, sdkMode: undefined }, "asks models through undefined"],
+    ["the other mode", { ...ts.manifest, sdkMode: "rust" }, "asks models through rust"],
+    ["the other mode of the other build", { ...rust.manifest, sdkMode: "ts" }, "asks models through ts"],
+    ["another engine", { ...ts.manifest, engine: "2.2.5" }, "made of OpenCode 2.2.5"],
+    ["no version", { ...ts.manifest, version: "" }, "names no version"],
+    ["a Rust build without its module", { ...rust.manifest, files: ts.manifest.files }, "the files of native267RustAi lack the module"],
+    ["the module in the other build", { ...ts.manifest, files: rust.manifest.files }, "the files of native267 hold the module"],
+  ]
+  for (const [name, manifest, said] of refused) expect(manifestProblems(manifest as Partial<RuntimeManifest>), name).toEqual([expect.stringContaining(said)])
+})
+
+test("what runs and what the model gets are of the build the manifest names", () => {
+  for (const { manifest, running, requests } of [ts, rust]) expect(runningProblems(manifest, running, requests)).toEqual([])
+  const with_ = (change: Partial<RunningEngine>) => runningProblems(ts.manifest, { ...ts.running, ...change }, ts.requests)
+  const refused: [string, string[], RegExp][] = [
+    ["an engine that says nothing", with_({ mark: null }), /does not say which build/],
+    ["nothing that ran", runningProblems(ts.manifest, undefined, ts.requests), /does not say which build/],
+    ["the engine of the other build", with_({ mark: rust.running.mark }), /native267RustAi \(rust\) was loaded/],
+    ["the other mode under the same name", with_({ mark: { ...ts.running.mark!, sdkMode: "rust" } }), /native267 \(rust\) was loaded/],
+    ["an older engine", with_({ mark: { ...ts.running.mark!, engine: "2.2.5" } }), /2\.2\.5 was loaded/],
+    ["an engine from elsewhere", with_({ mark: { ...ts.running.mark!, module: "/elsewhere/engine.mjs" } }), /\/elsewhere\/engine\.mjs was loaded/],
+    ["another entry", with_({ entry: "main.js" }), /main\.js was loaded/],
+    ["the Node of a developer", with_({ program: "/opt/homebrew/bin/node" }), /\/opt\/homebrew\/bin\/node was loaded/],
+    ["another Node", with_({ node: "22.22.3" }), /on Node 22\.22\.3/],
+    ["Electron", with_({ electron: "42.3.3" }), /Electron 42\.3\.3/],
+    ["a library from elsewhere", with_({ libraries: ["/opt/homebrew/lib/libuv.dylib"] }), /libuv\.dylib was loaded/],
+    ["requests of the other SDK", runningProblems(ts.manifest, ts.running, rust.requests), /was sent through rust/],
+    ["requests of an older engine", runningProblems(ts.manifest, ts.running, [{ ...ts.requests[0]!, userAgent: "opencode/latest/2.2.5/desktop" }]), /not from OpenCode 2\.6\.7/],
+    ["no request", runningProblems(ts.manifest, ts.running, []), /no request reached the model/],
+    // The Rust part taken away: neither the module nor its requests are there, and TypeScript does not stand in for it.
+    ["a Rust build without its module", runningProblems(rust.manifest, { ...rust.running, libraries: [SYSTEM] }, rust.requests), /the Rust AI SDK was not loaded/],
+    ["a Rust build that sends through TypeScript", runningProblems(rust.manifest, rust.running, ts.requests), /was sent through ts, and native267RustAi asks through rust/],
+  ]
+  for (const [name, problems, said] of refused) {
+    expect(problems, name).toHaveLength(1)
+    expect(problems[0], name).toMatch(said)
+  }
+})
+
+test("two builds with their engines swapped are both refused", () => {
+  for (const [one, other] of [[ts, rust], [rust, ts]] as const) {
+    const said = runningProblems(one.manifest, other.running, other.requests).join("\n")
+    expect(said).toContain(`the manifest is of ${one.manifest.buildId} (${one.manifest.sdkMode}), and ${other.manifest.buildId} (${other.manifest.sdkMode}) was loaded`)
+    expect(said).toContain(`was sent through ${other.manifest.sdkMode}, and ${one.manifest.buildId} asks through ${one.manifest.sdkMode}`)
+  }
+})
+
+test("the sender of a request is known by the header only the fetch of Node writes", async () => {
+  // Taken from the request the packaged engine made on Node 24.24.0 (`driveEngine`).
+  expect(senderOf({ "user-agent": "opencode/latest/2.2.5/desktop", accept: "*/*", "accept-language": "*", "sec-fetch-mode": "cors" })).toBe("ts")
+  expect(senderOf({ "user-agent": "opencode/latest/2.6.7/desktop", accept: "text/event-stream" })).toBe("rust")
+})
+
+test("every part of a candidate says the version of the client", () => {
+  const plist = (short: string, build = short) => `<key>CFBundleShortVersionString</key><string>${short}</string>\n  <key>CFBundleVersion</key><string>${build}</string>`
+  const said = {
+    program: "headless-smoke surface=Models section=- refused-links=0 version=0.4.0 elements=42\n", plist: plist("0.4.0"),
+    runtimeManifest: "0.4.0", bill: "0.4.0", releaseManifest: "0.4.0", candidate: "0.4.0",
+  }
+  expect(versionProblems("0.4.0", said)).toEqual([])
+  const cases: [Partial<typeof said>, string][] = [
+    [{ program: said.program.replace("0.4.0", "0.1.0") }, "the program says version 0.1.0"],
+    [{ program: "headless-smoke surface=Models elements=42" }, "the program says version undefined"],
+    [{ plist: plist("0.3.10", "0.4.0") }, "CFBundleShortVersionString says version 0.3.10"],
+    [{ plist: plist("0.4.0", "1") }, "CFBundleVersion says version 1"],
+    [{ runtimeManifest: "0.1.0" }, "runtimeManifest says version 0.1.0"],
+    [{ bill: "0.1.0" }, "bill says version 0.1.0"],
+    [{ releaseManifest: "0.1.0" }, "releaseManifest says version 0.1.0"],
+    [{ candidate: "0.1.0" }, "candidate says version 0.1.0"],
+  ]
+  for (const [change, problem] of cases) expect(versionProblems("0.4.0", { ...said, ...change })).toEqual([`${problem}, and the client is 0.4.0`])
+})

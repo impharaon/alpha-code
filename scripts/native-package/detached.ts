@@ -8,7 +8,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { cpus, homedir, loadavg, release, tmpdir, totalmem } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { bundleFiles, machineFolders, runtimeManifest } from "./build-candidate"
-import { APP_BUNDLE, RUNTIME_MANIFEST, SBOM_FILE, bundleDigest, engineDirectory, type Channel } from "./candidate"
+import { manifestProblems, type BuildId, type SdkMode } from "./builds"
+import { APP_BUNDLE, APP_NAME, RUNTIME_MANIFEST, SBOM_FILE, bundleDigest, engineDirectory, versionProblems, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
 import { MANIFEST_FILE, TRUST_FILE, releaseProblems } from "./release"
 import { checkSbom, type RuntimeManifest } from "./sbom"
@@ -22,6 +23,9 @@ const PRODUCT = ["codepuppy-desktop", ":(exclude)codepuppy-desktop/tests", "pack
 export interface Candidate {
   channel: Channel
   version: string
+  /** The build that was asked for, and how it asks models. */
+  buildId: BuildId
+  sdkMode: SdkMode
   sourceCommit: string
   modified: string[]
   node: string
@@ -55,17 +59,28 @@ export function openCandidate(path: string) {
   const files = bundleFiles(bundle)
   const runtime = read(join(engineDirectory(bundle), RUNTIME_MANIFEST)) as RuntimeManifest
   const sbom = readFileSync(join(bundle, "Contents/Resources", SBOM_FILE), "utf8")
-  const { name, version } = JSON.parse(readFileSync(join(published, SBOM_FILE), "utf8")).metadata.component
+  // Before anything is read by it: an engine that does not say which build it is belongs to no candidate.
+  refuse(manifestProblems(runtime))
+  const { version }: { version: string } = manifest
+  const said = {
+    plist: readFileSync(join(bundle, "Contents/Info.plist"), "utf8"),
+    runtimeManifest: runtime.version,
+    bill: JSON.parse(readFileSync(join(published, SBOM_FILE), "utf8")).metadata.component.version as string,
+    candidate: candidate.version,
+  }
   const cargoLock = run("git", ["show", `${runtime.sourceCommit}:codepuppy-desktop/Cargo.lock`], repository)
   const archive = manifest.artifacts.find((file: { kind: string; platform: string; arch: string }) => file.kind === "updater-archive" && file.platform === "darwin" && file.arch === "arm64")
   refuse([
     ...(archive ? [] : ["the release has no archive for macOS arm64"]),
     ...(readFileSync(join(published, SBOM_FILE), "utf8") === sbom ? [] : ["the release and the application carry different bills"]),
-    ...checkSbom(readFileSync(join(published, SBOM_FILE), "utf8"), { name, version, channel: manifest.channel, timestamp: manifest.publishedAt, cargoLock, runtime }),
+    ...checkSbom(readFileSync(join(published, SBOM_FILE), "utf8"), { name: APP_NAME, version, channel: manifest.channel, timestamp: manifest.publishedAt, cargoLock, runtime }),
     ...(Bun.deepEquals(runtime, runtimeManifest(engineDirectory(bundle), runtime)) ? [] : ["the runtime manifest does not name the files that are there"]),
     ...(bundleDigest(files) === candidate.bundleSha256 ? [] : ["the bundle is not the one that was built"]),
-    ...(candidate.version === manifest.version && candidate.channel === manifest.channel && candidate.sourceCommit === runtime.sourceCommit
-      ? [] : ["candidate.json speaks of another version, channel or commit than the release"]),
+    ...versionProblems(version, said),
+    ...(candidate.buildId === runtime.buildId && candidate.sdkMode === runtime.sdkMode
+      ? [] : [`${candidate.buildId} (${candidate.sdkMode}) was asked for, and the engine is that of ${runtime.buildId} (${runtime.sdkMode})`]),
+    ...(candidate.channel === manifest.channel && candidate.sourceCommit === runtime.sourceCommit
+      ? [] : ["candidate.json speaks of another channel or commit than the release"]),
   ])
   return {
     bundle, candidate, files, runtime, manifest, published,

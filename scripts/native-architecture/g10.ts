@@ -4,7 +4,8 @@
 //   part of PROOFS.
 // - bundle-rule: the rules of `scripts/native-package/candidate.ts` refuse every sample of REFUSED and take a plain candidate.
 // - package-layout: a package has the identifiers, folders and names the native code looks for.
-// - packaging-script: the builder and the detached check use those rules, and neither takes anything from an Electron build.
+// - packaging-script: the builder and the detached check use those rules, and neither takes anything from an Electron build, a Node of
+//   whoever runs it or a version from anywhere but the workspace.
 // - release, sbom: the committed samples of a real candidate verify byte by byte, under the key of that candidate only, and the bill
 //   its signed manifest names can be made again from the lock file it was built with, which is kept among those samples.
 // - platform-evidence: a platform is called verified only by facts of a host of that platform, over artifacts its release signs for
@@ -192,10 +193,12 @@ function checkLayout(files: Map<string, string>, report: Report) {
 
 function checkScripts(scripts: Map<string, string>, report: Report) {
   const uses = {
-    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`],
+    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems("],
+    "engine-runtime.ts": ["placeNode(", "askNode("],
+    "engine-drive.ts": ["= runningProblems("],
     "verify-candidate.ts": ["forbiddenContents(", "missingContents(", "openCandidate(", "unpack(", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "lsof", `"otool"`, "ownedChildrenAfterExit"],
     // What has to hold before anything of a candidate is unpacked or started.
-    "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest("],
+    "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems("],
     "verify-t22-t25.ts": ["openCandidate(", "unpack("],
     "run-benchmarks.ts": ["openCandidate(", "unpack("],
   }
@@ -208,6 +211,9 @@ function checkScripts(scripts: Map<string, string>, report: Report) {
     // `candidate.ts` names what it refuses.
     const electron = name === "candidate.ts" ? undefined : text.match(/electron-builder|electron-vite|@electron\/|\bout\/(main|preload|renderer)\b|node_modules\/electron\/|process\.versions\.electron/)?.[0]
     if (electron) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} takes ${electron} from an Electron build`)
+    const makes = ["build-candidate.ts", "builds.ts", "engine-runtime.ts", "node-runtime.ts"].includes(name)
+    const developers = !makes ? undefined : text.match(/which\("node"\)|\bvalues\.(node|version)\b|\benv\.\w*(NODE|SDK|BUILD)\w*/)?.[0]
+    if (developers) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} takes ${developers} from whoever runs it`)
     const home = text.match(/\/Users\/(?!<)[a-z][\w.-]*\//)?.[0]
     if (home) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} names a developer's folder, ${home}`)
   }

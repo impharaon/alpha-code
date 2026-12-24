@@ -120,6 +120,14 @@ test("a package keeps the names the native code looks for", () => {
 test("the packaging scripts keep their checks and take nothing from an Electron build", () => {
   const builder = "packaging-script: build-candidate.ts"
   for (const call of ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems("]) expect(found(script("build-candidate.ts", call, "skip(")), call).toEqual([builder])
+  for (const call of ["chooseBuild(", "= clientVersion()", "= versionProblems("]) expect(found(script("build-candidate.ts", call, "skip")), call).toEqual([builder])
+  for (const [name, call] of [["engine-runtime.ts", "placeNode("], ["engine-runtime.ts", "askNode("], ["engine-drive.ts", "= runningProblems("], ["detached.ts", "refuse(manifestProblems("], ["detached.ts", "...versionProblems("]] as const)
+    expect(found(script(name, call, "skip")), `${name} ${call}`).toEqual([`packaging-script: ${name}`])
+  // Nothing of a candidate is chosen by whoever happens to build it.
+  for (const line of [`Bun.which("node")`, "values.node", "values.version", "process.env.CODEPUPPY_SDK_MODE", "process.env.CODEPUPPY_NATIVE_BUILD"]) {
+    for (const [name, at] of [["build-candidate.ts", "async function main() {"], ["engine-runtime.ts", "export async function buildEngineRuntime("]] as const)
+      expect(found(script(name, at, `const taken = ${line}\n${at}`)), `${name} ${line}`).toEqual([`packaging-script: ${name}`])
+  }
   for (const call of ["driveEngine(", "lsof", `"--engine-smoke"`]) expect(found(script("verify-candidate.ts", call, "skip")), call).toEqual(["packaging-script: verify-candidate.ts"])
   for (const line of ["packages/ui-mac/out/main/index.js", "electron-builder", "/Users/somebody/checkout/"]) {
     expect(found(script("build-candidate.ts", "async function main() {", `const taken = "${line}"\nasync function main() {`)), line).toEqual([builder])

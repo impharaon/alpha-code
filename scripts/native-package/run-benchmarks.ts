@@ -62,7 +62,7 @@ async function main() {
   const { bundle, candidate } = openCandidate(values.bundle)
   const problems = sourceProblems(candidate)
   if (problems.length > 0) throw new Error(problems.join("\n"))
-  const built = await buildReleaseTest(DRIVER, candidate.channel)
+  const built = await buildReleaseTest(DRIVER, candidate.channel, candidate.buildId)
 
   const folder = detachedFolder("native-benchmarks")
   const began = Date.now()
@@ -151,7 +151,7 @@ async function main() {
     /** Suggested, not agreed on: a comparison and no verdict. */
     candidateTargetsMs: contract.candidateMs,
     /** The other builds the contract lists. Nothing here stands in for them. */
-    notMeasured: { builds: contract.builds, platforms: ["Windows-x64"], reason: "only this candidate, with engine 2.2.5, was built and run" },
+    notMeasured: { builds: contract.builds.filter((name) => name !== candidate.buildId), platforms: ["Windows-x64"], reason: "only this candidate was built and run" },
     cold: { restarted: false, droppedFromMemory: evicted },
     /** From the start of a program to its end. The candidate draws two frames, the test program lists its tests. */
     programFileMs: Object.fromEntries(

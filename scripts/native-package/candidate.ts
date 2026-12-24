@@ -102,6 +102,34 @@ export function forbiddenContents(files: Iterable<BundleFile>, machine: readonly
   return problems
 }
 
+/** The version as an `Info.plist` gives it, which takes numbers only. */
+export const bundleVersion = (version: string) => version.split("-")[0]!
+
+/** Everything that says which version a candidate is. */
+export interface SaidVersions {
+  /** What the program printed for `--headless-smoke`; left out where nothing of the candidate may run yet. */
+  program?: string
+  /** The text of `Info.plist`. */
+  plist: string
+  runtimeManifest: string
+  bill: string
+  releaseManifest?: string
+  candidate?: string
+}
+
+/** Why what `said` holds is not all of `version`, the one the workspace gives the client. */
+export function versionProblems(version: string, said: SaidVersions): string[] {
+  const { program, plist, ...others } = said
+  const inPlist = (key: string) => plist.match(new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`))?.[1]
+  const found: [string, string | undefined, string][] = [
+    ["CFBundleShortVersionString", inPlist("CFBundleShortVersionString"), bundleVersion(version)],
+    ["CFBundleVersion", inPlist("CFBundleVersion"), bundleVersion(version)],
+    ...("program" in said ? [["the program", program?.match(/^headless-smoke .*\bversion=(\S+)/)?.[1], version] as [string, string | undefined, string]] : []),
+    ...Object.entries(others).map(([name, value]): [string, string | undefined, string] => [name, value, version]),
+  ]
+  return found.filter(([, value, expected]) => value !== expected).map(([name, value, expected]) => `${name} says version ${value}, and the client is ${expected}`)
+}
+
 /** What a macOS candidate must contain. */
 export function missingContents(paths: ReadonlySet<string>): string[] {
   const engine = [...Object.values(ENGINE_FILES), RUNTIME_MANIFEST].map((file) => `${ENGINE_DIRECTORY}/${file}`)

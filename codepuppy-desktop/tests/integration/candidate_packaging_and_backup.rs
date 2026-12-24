@@ -530,7 +530,7 @@ const files = ["sidecar.js", "engine.mjs", "node/bin/node"].map((path) => ({ pat
 const bill = (runtimeFiles) => ({
   name: "CodePuppyNative", version: "0.4.0", channel: "dev", timestamp: publishedAt,
   cargoLock: readFileSync(join(scripts, "../../codepuppy-desktop/Cargo.lock"), "utf8"),
-  runtime: { schemaVersion: 1, sourceCommit: "0".repeat(40), node: "22.22.3", engine: "2.2.5", files: runtimeFiles },
+  runtime: { schemaVersion: 2, version: "0.4.0", buildId: "native267", sdkMode: "ts", sourceCommit: "0".repeat(40), node: "24.24.0", engine: "2.6.7", files: runtimeFiles },
 })
 const [sbom, again] = [buildSbom(bill(files)), buildSbom(bill(files.toReversed()))]
 const artifacts = [

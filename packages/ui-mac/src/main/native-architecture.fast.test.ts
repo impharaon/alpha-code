@@ -24,7 +24,9 @@ import "../../../../scripts/native-architecture/g9.cases"
 import "../../../../scripts/native-architecture/g10.cases"
 import "../../../../scripts/native-architecture/t24-parity.cases"
 import "../../../../scripts/native-package/benchmarks.cases"
+import "../../../../scripts/native-package/builds.cases"
 import "../../../../scripts/native-package/detached.cases"
+import "../../../../scripts/native-package/node-runtime.cases"
 import {
   checkG11Native,
   collectG11Violations,

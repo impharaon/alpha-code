@@ -16,17 +16,24 @@
 // 找它们);electron.vite.config.ts 再把它们拷到 out/main/chunks/assets。
 import { copyFile, mkdir, readFile, rm } from "node:fs/promises"
 import path from "node:path"
+import { parseArgs } from "node:util"
 import { build } from "vite"
 import { mainConfig } from "../../cli/vite.node.config"
 import { nodeTarget } from "../../cli/src/node/target"
 import { collectNodeAssets, hashNodeAssets } from "../../cli/script/node-assets"
 import { projectDirectoryAccessSource } from "../engine/file-access-transform"
 import { transformV1MigrationSource } from "../engine/v1-migration-transform"
+import { BUILD_MARK, BUILDS, type BuildId } from "../../../scripts/native-package/builds"
 import { packageManagerScannerPlugin } from "./package-manager-build"
 import { packageManagerShellSource } from "../engine/package-manager-shell-transform"
 
 const uiMac = path.resolve(import.meta.dirname, "..")
-export const ENGINE_OUT_DIR = path.join(uiMac, "dist-engine")
+/**
+ * 默认落在 dist-engine/(旧端 main 构建从那里取)。原生候选包给 `--out`(每个构建自己的目录,互不覆盖)与 `--build`
+ * (`scripts/native-package/builds.ts` 的构建名):引擎包据此记下自己是哪一个构建,进程起来后问得到。
+ */
+const { values } = parseArgs({ options: { out: { type: "string" }, build: { type: "string" } } })
+export const ENGINE_OUT_DIR = path.resolve(values.out ?? path.join(uiMac, "dist-engine"))
 export const ENGINE_BUNDLE = "engine.mjs"
 const entry = path.join(uiMac, "engine", "engine-embed.ts")
 const v1Migration = path.resolve(uiMac, "..", "core", "src", "database", "v1-migration.bun.ts")
@@ -103,7 +110,14 @@ function engineBanner(banner: string) {
     const count = lines.filter((line) => line === statement).length
     if (count !== 1) throw new Error(`upstream node banner: expected exactly one line \`${statement}\`, found ${count}`)
   }
-  return lines.filter((line) => !CJS_SHIM.includes(line)).join("\n")
+  return [...lines.filter((line) => !CJS_SHIM.includes(line)), ...(values.build ? [buildMark(values.build)] : [])].join("\n")
+}
+function buildMark(build: string) {
+  if (!(build in BUILDS)) throw new Error(`--build is one of ${Object.keys(BUILDS).join(", ")}`)
+  // 这棵树里只有 TypeScript 的单步请求;Rust 的实现接进来时在这里按构建选,选不到就不打包,不拿 TypeScript 顶替。
+  if (BUILDS[build as BuildId] !== "ts") throw new Error(`${build} needs the Rust AI SDK, and this engine has none`)
+  const mark = JSON.stringify({ buildId: build, sdkMode: BUILDS[build as BuildId], engine: version })
+  return `globalThis[Symbol.for(${JSON.stringify(BUILD_MARK)})] = Object.freeze({ ...${mark}, module: import.meta.url })`
 }
 const output = config.build?.rollupOptions?.output as { banner?: string } & Record<string, unknown>
 config.build = {

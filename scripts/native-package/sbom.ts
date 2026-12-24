@@ -1,9 +1,14 @@
 // The CycloneDX 1.6 bill of a native candidate (design E2): every crate `Cargo.lock` pins and every file of the packaged
 // engine, each with its digest. The same inputs give the same bytes: nothing of the time or the machine of a build is in it.
 import { createHash } from "node:crypto"
+import type { BuildId, SdkMode } from "./builds"
 
 export interface RuntimeManifest {
-  schemaVersion: 1
+  schemaVersion: 2
+  /** Of the application. */
+  version: string
+  buildId: BuildId
+  sdkMode: SdkMode
   sourceCommit: string
   node: string
   engine: string

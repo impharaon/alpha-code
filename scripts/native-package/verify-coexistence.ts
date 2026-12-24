@@ -302,7 +302,7 @@ async function main() {
     const app = join(nativeFolder, "Applications", APP_BUNDLE)
     const [olderBuild, programs] = [await olderClientBuild(), await nativePrograms()]
     // After the older client, whose build uses the same folders.
-    const engine = await buildEngineRuntime({ out: engineDirectory(app), node: Bun.which("node")!, buildId: "coexistence" })
+    const engine = await buildEngineRuntime({ out: engineDirectory(app), buildId: "native267", marker: "coexistence" })
     const desktop = place(programs.desktop, executable(app))
     const worker = place(programs.worker, join(nativeFolder, "runner", NATIVE_TEST))
     const built = performance.now()

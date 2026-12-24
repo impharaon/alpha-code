@@ -13,15 +13,19 @@ import { createHash } from "node:crypto"
 import { readFileSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { parseArgs } from "node:util"
 import { TOOL_TEXT } from "../src/context-injection"
 
 const pkgDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+// `dist/` is where the desktop takes it from; `--out` is for a build that shares nothing with another one.
+const { values } = parseArgs({ options: { out: { type: "string" } } })
+const out = path.resolve(values.out ?? path.join(pkgDir, "dist"))
 process.chdir(pkgDir)
-rmSync("dist", { recursive: true, force: true })
+rmSync(out, { recursive: true, force: true })
 
 const result = await Bun.build({
   entrypoints: ["./src/plugin.ts"],
-  outdir: "./dist",
+  outdir: out,
   target: "node", // Node-compatible output; Node built-ins stay external automatically
   format: "esm",
   sourcemap: "linked",
@@ -68,11 +72,11 @@ if (!result.success) {
 // never listed.
 // #1568 AC5: `readable` = each listed tool's display identifier (`codepuppy:<action>`), declared in TOOL_TEXT.
 const manifest = {
-  moduleSha256: createHash("sha256").update(readFileSync("dist/server.js")).digest("hex"),
+  moduleSha256: createHash("sha256").update(readFileSync(path.join(out, "server.js"))).digest("hex"),
   tools: Object.keys(TOOL_TEXT).sort(),
   readable: Object.fromEntries(Object.entries(TOOL_TEXT).map(([name, text]) => [name, text.readable])),
 }
-writeFileSync("dist/bundled-tools.json", `${JSON.stringify(manifest, null, 2)}\n`)
+writeFileSync(path.join(out, "bundled-tools.json"), `${JSON.stringify(manifest, null, 2)}\n`)
 
 const outputs = result.outputs.map((o) => path.relative(pkgDir, o.path)).join(", ")
-console.log(`[@codepuppy/ext] bundled → ${outputs}, dist/bundled-tools.json`)
+console.log(`[@codepuppy/ext] bundled → ${outputs}, ${path.relative(pkgDir, path.join(out, "bundled-tools.json"))}`)

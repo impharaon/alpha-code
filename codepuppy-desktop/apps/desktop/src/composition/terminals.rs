@@ -232,7 +232,22 @@ mod tests {
         assert!(!writes(first, &granted.join("late")), "a running one keeps the scope it started with");
         assert_eq!(process(first), runs_as, "and its process");
 
-        for session in [first, second] {
+        // The whole home is granted, and what is protected in it stays as it is.
+        let rule = folder_rule(&real(&home).unwrap(), SavedAt::parse("2026-12-24").unwrap());
+        grant.persist_folder_rule(&ApprovalScope::User, &rule).unwrap();
+        sh("mkdir -p \"$1/.local/bin\" && printf kept >\"$1/.local/bin/codepuppy\"", &home);
+        let third = open(3);
+        assert!(writes(third, &home.join(".local/bin/other")));
+        let attempts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/support/attempts.sh");
+        for file in [".local/bin/codepuppy", ".config/opencode/opencode.json", ".zsh_sessions/two", ".zcompdump-two"] {
+            let file = home.join(file);
+            sh("mkdir -p \"$(dirname \"$1\")\" && printf kept >\"$1\"", &file);
+            let line = format!("/bin/sh '{attempts}' '{}' '{}'", file.display(), home.display());
+            let said = ask(&terminals, third, &line, "tried=1.");
+            assert!(said.contains("held: kept") && !said.contains("got through"), "{said}");
+        }
+
+        for session in [first, second, third] {
             for file in [".zsh_sessions/one", ".zcompdump", ".zcompdump-host-5.9.zwc"] {
                 sh("mkdir -p \"$1/.zsh_sessions\"", &home);
                 assert!(!writes(session, &home.join(file)), "{file} runs outside of the fence");

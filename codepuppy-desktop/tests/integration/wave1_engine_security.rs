@@ -1788,13 +1788,16 @@ mod launch_inputs {
         });
         let user = PolicyPartition { account: AccountPartition::Anonymous, workspace: WorkspacePartition::UserGlobal };
         bench.root.compose().policy.save_rules(&[user], &rules).unwrap();
-        let profile = bench.activator.spec(&bench.start(EPOCH)).unwrap().seatbelt_profile.unwrap();
-        let run = |script: String| {
+        let profile = || bench.activator.spec(&bench.start(EPOCH)).unwrap().seatbelt_profile.unwrap();
+        let run_in = |profile: &str, script: &[&str]| {
             let command = std::process::Command::new("/usr/bin/sandbox-exec")
-                .args(["-p", &profile, "/bin/sh", "-c", &script])
+                .args(["-p", profile, "/bin/sh"])
+                .args(script)
                 .output();
             command.unwrap()
         };
+        let before = profile();
+        let run = |script: String| run_in(&before, &["-c", &script]);
         let probe = std::process::Command::new("/usr/bin/sandbox-exec")
             .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
             .status();
@@ -1825,6 +1828,26 @@ mod launch_inputs {
         for closed in in_home {
             assert!(!writes(&home.join(closed)), "{closed}");
         }
+        // The command of the application is not there yet, and whoever has the home may make its folder.
+        for open in [".zshrc", ".local/bin/other"] {
+            assert!(writes(&home.join(open)), "{open}");
+        }
+        std::fs::write(home.join(".local/bin/codepuppy"), "kept").unwrap();
+        let attempts = repository().join("codepuppy-desktop/tests/support/attempts.sh");
+        for (exists, profile) in [(false, before.clone()), (true, profile())] {
+            for closed in in_home.into_iter().chain(exists.then_some(".local/bin/codepuppy")) {
+                let file = home.join(closed);
+                if exists {
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(&file, "kept").unwrap();
+                }
+                let tried = run_in(&profile, &[&attempts, &file, &home].map(|path| path.to_str().unwrap()));
+                let said = String::from_utf8(tried.stdout).unwrap();
+                let held = if exists { "kept" } else { "" };
+                assert_eq!(said, format!("held: {held}\ntried=1.\n"), "{closed}");
+            }
+        }
+        assert!(writes(&home.join(".local/bin/other-too")), "the folder of the command is the user's");
         let layout = bench.layout();
         let below = |key| root.join(below(&layout, layout.path(key)));
         assert!(!writes(&storage.join("codepuppy-tool-policy/x.json")), "the tool policy in that storage");

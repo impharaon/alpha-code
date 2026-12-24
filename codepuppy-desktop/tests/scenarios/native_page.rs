@@ -27,6 +27,7 @@ mod support;
 mod wave2;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
@@ -34,11 +35,13 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, Schedul
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime, write_png};
+use codepuppy_ui::system::{LoginItemPort, LoginItemState};
 use entrypoints::*;
-use feature_automation::FeatureAction as AutomationAction;
+use feature_automation::{FeatureAction as AutomationAction, TextInput};
 use feature_conversation::{COMPOSER, TIER_BUTTON};
 use production::CountingKeys;
 use serde_json::json;
@@ -82,6 +85,8 @@ fn main() {
 
     app.begins(look == "dark");
     app.shows(page);
+    // Nothing is pointed at.
+    app.rt.pointer_move(SIZE.0 / 2.0, SIZE.1 - 2.0);
     refresh(&mut app.rt);
     let (width, height, rgba) = picture::pixels(&mut app.rt, SIZE, SCALE);
     write_png(Path::new(out), width, height, &rgba).unwrap();
@@ -108,6 +113,23 @@ fn usage() {
 /// Whether `text` is drawn, in one piece or as a part of one.
 fn says(rt: &Runtime<WindowShell>, text: &str) -> bool {
     rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|drawn| drawn.contains(text)))
+}
+
+/// The entry of the application at login as the system has it at first.
+struct NotAtLogin;
+
+impl LoginItemPort for NotAtLogin {
+    fn state(&self) -> Result<LoginItemState, SystemFailure> {
+        Ok(LoginItemState::Off)
+    }
+
+    fn turn(&self, _: bool) -> Result<LoginItemState, SystemFailure> {
+        Err(SystemFailure::Unsupported)
+    }
+
+    fn open_settings(&self) -> Result<(), SystemFailure> {
+        Err(SystemFailure::Unsupported)
+    }
 }
 
 struct App<'a> {
@@ -195,8 +217,16 @@ impl App<'_> {
         self.until("the answer", |rt| says(rt, "输入法可以组字") && element(rt, "conversation/stop").is_none());
     }
 
-    /// Two automations, one of them paused, and a run of the other that has ended.
+    /// Two automations, one of them paused, and a run of the other that has ended. The program is one the system
+    /// can start at login.
     fn automates(&mut self) {
+        self.host().start_at_login_by(Arc::new(NotAtLogin));
+        go(&mut self.rt, Surface::Automations);
+        fill(&mut self.rt, TextInput::Sentence.key(), "每天 9 点汇总周报");
+        self.press("automation/new-create");
+        self.until("the automation", |rt| offers(rt, "automation/task", "汇总周报").is_some());
+        go(&mut self.rt, Surface::Conversation);
+        let made = self.host().automation_snapshot().unwrap().tasks.remove(0);
         let task = |id: &str, name: &str, enabled: bool, schedule: ScheduleSpec| AutomationTask {
             id: AutomationId::new(id).unwrap(),
             name: name.to_owned(),
@@ -209,7 +239,8 @@ impl App<'_> {
             next_due: None,
             queued: None,
         };
-        let daily = task("daily", DAILY, true, ScheduleSpec::cron("0 9 * * *").unwrap());
+        // It stays in the folder it was made in.
+        let daily = task(made.id.as_str(), DAILY, true, made.schedule);
         let id = daily.id.clone();
         let monday = ScheduleSpec::cron("0 10 * * 1").unwrap();
         self.host().upsert_automation(daily).unwrap();

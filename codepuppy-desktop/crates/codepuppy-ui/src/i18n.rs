@@ -668,7 +668,6 @@ messages! {
     CustomizationInstallDecline = "customization.install.decline" { zh: "拒绝安装", en: "Decline install" }
 
     // ── automation ──────────────────────────────────────────────────────────────────────
-    AutomationListLabel = "automation.list.label" { zh: "自动化任务", en: "Automation tasks" }
     AutomationPauseAll = "automation.pause-all" { zh: "全部暂停", en: "Pause all" }
     AutomationResumeAll = "automation.resume-all" { zh: "全部恢复", en: "Resume all" }
     AutomationNextRunLabel = "automation.next-run.label" { zh: "下次运行", en: "Next run" }
@@ -799,8 +798,6 @@ messages! {
     AutomationUpcoming = "automation.upcoming" { zh: "接下来", en: "Next" }
     AutomationCreate = "automation.create" { zh: "创建", en: "Create" }
     AutomationCreateWaits = "automation.create.waits" { zh: "选好时刻后即可创建", en: "Choose a time first" }
-    AutomationToggleFailed = "automation.toggle-failed" { zh: "开关没有生效", en: "The switch didn’t take effect" }
-    AutomationRemoveFailed = "automation.remove-failed" { zh: "删除失败", en: "It wasn’t deleted" }
     AutomationWakesFailed = "automation.wakes-failed" {
         zh: "没能让系统到点启动 Code Puppy，退出应用后不会到点运行",
         en: "The system couldn’t be told to start Code Puppy when something is due. Nothing runs while the app is closed."
@@ -841,10 +838,6 @@ messages! {
     AutomationCloudRateLimited = "automation.cloud.rate-limited" {
         zh: "操作太频繁，稍等片刻再试",
         en: "Too many requests. Wait a moment."
-    }
-    AutomationCloudQuota = "automation.cloud.quota" {
-        zh: "本账户当前时段的云端请求配额已用完，过一会儿再试",
-        en: "This account has used its cloud requests for now. Try again later."
     }
     AutomationCloudInterval = "automation.cloud.interval" {
         zh: "云端不支持此间隔，请改用本机",

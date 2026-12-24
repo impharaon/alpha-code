@@ -2473,6 +2473,23 @@ mod tests {
         }
     }
 
+    /// The table and the average say the same of a single run.
+    #[test]
+    fn the_time_one_run_took_is_the_same_wherever_it_is_said() {
+        let world = World::new("took").with_hourly();
+        let host = world.start();
+        let (_, mut rt) = open(&host);
+        rest(&host);
+        press(&mut rt, "automation/run-now");
+        drive(&host, "the run", runs_now);
+        world.engines.inbox.finish(&only_run(&host), done());
+        world.clock.advance_millis(5_600);
+        drive(&host, "its end", has_ended);
+        rest(&host);
+        let took = drawn(&mut rt, "automation/run-0-time");
+        assert_eq!((took.as_deref(), drawn(&mut rt, "automation/average").as_deref()), (Some("00:06"), Some("6 秒")));
+    }
+
     const ASK: &str = "automation/ask-model";
     const UNCLEAR: &str = "饭点前检查一下部署";
 

@@ -96,7 +96,10 @@ pub(crate) fn view(new: &NewView) -> Node {
     let create = create.blocked(new.asks_clock.then_some(Message::AutomationCreateWaits));
     let buttons = Stack::row("automation/new-buttons").justify(Justify::End).padding([12, 0, 0, 0]);
     children.push(buttons.children(nodes![cancel, create]).into());
-    PageScaffold::new("automation/new-page", Message::AutomationNew).centered().children(children).into()
+    PageScaffold::new("automation/new-page", Message::AutomationNew)
+        .centered()
+        .children(nodes![Stack::column("automation/new-parts").gap(16).children(children)])
+        .into()
 }
 
 pub(crate) fn action(new: &NewView, intent: UiIntent) -> Option<FeatureAction> {

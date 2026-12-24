@@ -2,8 +2,8 @@
 
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_ui::components::{
-    Align, Button, EmptyState, Glyph, IconButton, Ink, Item, Justify, Pressable, Segmented, Stack, Status, StatusMark,
-    Switch, Text, TextSize,
+    Align, Button, Divider, EmptyState, Glyph, IconButton, Ink, Item, Justify, Pressable, Segmented, Stack, Status,
+    StatusMark, Switch, Text, TextSize,
 };
 use codepuppy_ui::{IconName, Message, Node, UiIntent, nodes};
 
@@ -157,7 +157,7 @@ pub(crate) fn view(side: &SideView) -> Node {
 
 /// Whether the application starts when the user logs in.
 fn foot(login: Toggle, waits: bool) -> Node {
-    let words = Text::new("automation/login-words", Message::AutomationLogin).secondary();
+    let words = Text::new("automation/login-words", Message::AutomationLogin).size(TextSize::Small).secondary();
     let switch = Switch::bare(LOGIN, Message::AutomationLogin, login.is_on).busy(login.is_busy).press(LOGIN);
     let row = Stack::row("automation/login-row").one_line().align(Align::Center).justify(Justify::Between);
     let mut lines = nodes![row.children(nodes![words, switch])];
@@ -167,7 +167,8 @@ fn foot(login: Toggle, waits: bool) -> Node {
         let row = Stack::row("automation/login-allow-row").align(Align::Center).justify(Justify::Between);
         lines.push(row.children(nodes![why, allow]).into());
     }
-    Stack::column("automation/login-foot").gap(4).padding([8, 16, 12, 16]).children(lines).into()
+    let lines = Stack::column("automation/login-lines").gap(4).padding([8, 16, 12, 16]).children(lines);
+    Stack::column("automation/login-foot").gap(0).children(nodes![Divider::new("automation/login-line"), lines]).into()
 }
 
 pub(crate) fn action(side: &SideView, intent: UiIntent) -> Option<FeatureAction> {

@@ -1095,8 +1095,8 @@ impl HostCore {
 
     /// Part of what is stored is known, or it is known that it cannot be read. Once all of it is, whoever asked
     /// for models or sent on one before gets the answer.
-    fn models_known(&mut self) {
-        if !self.models.is_known() {
+    pub(super) fn models_known(&mut self) {
+        if !self.models.is_known() || self.data_clear.is_running() {
             return;
         }
         if std::mem::take(&mut self.models.is_asked) {
@@ -1109,7 +1109,8 @@ impl HostCore {
     /// arrives with [`Self::follow_engine`].
     pub(super) fn discover_models(&mut self) {
         // What the last run registered may still be on its way from the disk; the question is kept then.
-        let is_known = self.models.is_known();
+        // A clear that runs removes what an engine would be started on; it is asked behind it.
+        let is_known = self.models.is_known() && !self.data_clear.is_running();
         self.models.is_asked |= self.models.is_unknown() && !is_known;
         if !self.models.is_unknown() || !is_known {
             return;

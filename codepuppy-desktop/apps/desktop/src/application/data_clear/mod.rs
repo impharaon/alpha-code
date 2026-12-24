@@ -18,10 +18,13 @@ mod tests;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::ports::MonotonicInstant;
-use codepuppy_workspace::{ClearError, WipeAuthorization};
+use codepuppy_session::SessionService;
+use codepuppy_workspace::{ClearAbortReason, ClearError, WipeAuthorization};
 
 use super::sidecar_answers::ShutAnswers;
 use super::*;
+use crate::bindings::status::clear_error;
+use crate::windows::LeftInWindow;
 use steps::{ClearedDomains, Emptied, Quiesce, Running};
 
 /// How long a pressed clear waits for what still writes before it gives up with nothing removed, and
@@ -31,10 +34,6 @@ const CLEAR_WITHIN: Duration = Duration::from_secs(20);
 const CLEAR_RECHECK: Duration = Duration::from_millis(20);
 /// How long terminals may take to end once a data clear closed them.
 const TERMINALS_WITHIN: Duration = Duration::from_secs(3);
-/// What a window shows when the clear it pressed for did not finish; [`DesktopHost::clear_phase`] says
-/// what it stopped at.
-pub(super) const CLEAR_FAILED: HostError = HostError::OperationRefused(codepuppy_ui::Message::AutomationRunFailed);
-
 /// The one leave to wipe: held where the step that wipes and the receipt that ends the clear both reach
 /// it, also when the worker ended in between.
 type HeldWipe = Arc<Mutex<Option<WipeAuthorization>>>;
@@ -43,11 +42,19 @@ type HeldWipe = Arc<Mutex<Option<WipeAuthorization>>>;
 pub(super) struct ClearScope {
     wiper: DataRootWiper,
     clear: DataClear,
+    /// What the windows held of the data root as its removal began, until some of it was removed.
+    left: Option<Left>,
+}
+
+/// What the windows held of the data root.
+struct Left {
+    chats: SessionService,
+    windows: BTreeMap<WindowId, LeftInWindow>,
 }
 
 impl ClearScope {
     pub(super) fn start(wiper: DataRootWiper) -> Self {
-        Self { wiper, clear: DataClear::default() }
+        Self { wiper, clear: DataClear::default(), left: None }
     }
 
     /// The folder a clear empties.
@@ -88,6 +95,8 @@ struct PressedClear {
     running: Arc<Running>,
     /// Empty until nothing could write any more.
     held: HeldWipe,
+    /// Whether the data root was emptied for this clear already.
+    is_emptied: bool,
     /// How much work the host had been given as the last wipe was queued; `None` when some of it was
     /// still on its way then.
     wiped_at: Option<u64>,
@@ -109,10 +118,13 @@ pub(super) struct ClearReceipt {
 enum StepEnded {
     /// Whether every engine, terminal and answer under way has ended.
     Quiesced { quiet: bool },
+    /// Something ran again as the wipe began, so it removed nothing. `domains` is what the data root holds if
+    /// an earlier wipe of this clear had emptied it.
+    Kept { domains: Option<Box<ClearedDomains>> },
     /// The credentials went, or did not; `emptied` is what became of the data root, if it was to go.
-    Wiped { quiet: bool, credentials_gone: bool, emptied: Option<Emptied> },
-    /// The step was not done, or nobody heard its end.
-    Lost(HostError),
+    Wiped { credentials_gone: bool, emptied: Option<Emptied> },
+    /// The step was not done, for this reason if it is not that of the clear, or nobody heard its end.
+    Lost(Option<HostError>),
 }
 
 /// What goes on in the host as a receipt arrives.
@@ -135,20 +147,24 @@ enum ClearEffect {
     /// What the windows hold of the data root is forgotten, right before it is emptied: what is typed from
     /// then on is not of it. When it is emptied `again`, only what was begun in it beside goes.
     Leave { again: bool },
+    /// Nothing was removed after all: the windows have again what they forgot.
+    Return,
     /// Forget the credentials and, for a data clear, empty the data root, in the background after `pause`.
     Wipe(Wipe),
     /// The step that wipes was lost, and the lane takes no other: do here what the leave still allows.
     WipeHere { leave: WipeAuthorization, running: Arc<Running> },
     /// Show every window what is left. No engine asks anything before that.
     Show { domains: Option<Box<ClearedDomains>>, running: Arc<Running> },
-    /// Tell the window that pressed why its clear did not finish.
-    Tell(WindowId, HostError),
+    /// Tell the window that pressed why its clear did not finish; `None` is what the clear stopped at.
+    Tell(WindowId, Option<HostError>),
 }
 
 /// The wipe of a pressed clear, for the host to add what it wipes.
 struct Wipe {
     ticket: ClearTicket,
     level: ClearLevel,
+    /// Whether it empties the data root once more.
+    again: bool,
     until: Instant,
     pause: Duration,
     running: Arc<Running>,
@@ -169,6 +185,7 @@ impl PressedClear {
         ClearEffect::Wipe(Wipe {
             ticket: self.ticket(),
             level: self.level,
+            again: self.is_emptied,
             until: self.until,
             pause,
             running: Arc::clone(&self.running),
@@ -206,6 +223,7 @@ impl DataClear {
             until: at + CLEAR_WITHIN,
             running: Arc::new(running),
             held: HeldWipe::default(),
+            is_emptied: false,
             wiped_at: None,
         });
         Ok(pressed.quiesce(Duration::ZERO))
@@ -226,12 +244,17 @@ impl DataClear {
         // Put back by whatever goes on with the clear; without that it is over.
         match ended {
             StepEnded::Quiesced { quiet } => self.quiesced(pressed, quiet, around, effects),
-            StepEnded::Wiped { credentials_gone, emptied: None, .. } => {
+            StepEnded::Kept { domains } if pressed.is_emptied => self.end(pressed, false, domains, effects),
+            StepEnded::Kept { .. } => {
+                if let Some(leave) = take(&pressed.held) {
+                    self.coordinator.stopped(leave, ClearSubsystem::EngineSidecars).ok();
+                }
+                effects.extend([ClearEffect::Return, ClearEffect::Tell(ticket.window, None)]);
+            }
+            StepEnded::Wiped { credentials_gone, emptied: None } => {
                 self.end(pressed, credentials_gone, None, effects);
             }
-            StepEnded::Wiped { quiet, emptied: Some(emptied), .. } => {
-                self.emptied(pressed, quiet, emptied, around, effects);
-            }
+            StepEnded::Wiped { emptied: Some(emptied), .. } => self.emptied(pressed, emptied, around, effects),
             StepEnded::Lost(error) => {
                 match take(&pressed.held) {
                     Some(leave) => effects.push(ClearEffect::WipeHere { leave, running: pressed.running }),
@@ -266,7 +289,7 @@ impl DataClear {
             self.coordinator.report_drained(generation, subsystem, around.now).ok();
         }
         let Ok(leave) = self.coordinator.authorize_wipe(generation) else {
-            effects.push(ClearEffect::Tell(pressed.window, CLEAR_FAILED));
+            effects.push(ClearEffect::Tell(pressed.window, None));
             return;
         };
         pressed.running.ended();
@@ -284,21 +307,21 @@ impl DataClear {
     /// windows show.
     fn emptied(
         &mut self,
-        pressed: PressedClear,
-        quiet: bool,
+        mut pressed: PressedClear,
         emptied: Emptied,
         around: &Around,
         effects: &mut Vec<ClearEffect>,
     ) {
         let alone = !around.writing && !around.terminals && pressed.wiped_at == Some(around.submitted);
-        if quiet && !alone && around.at < pressed.until {
+        pressed.is_emptied = true;
+        if !alone && around.at < pressed.until {
             effects.push(ClearEffect::Leave { again: true });
             effects.push(pressed.wipe(CLEAR_RECHECK));
             self.pressed = Some(pressed);
             return;
         }
         let Emptied { removed, domains } = emptied;
-        self.end(pressed, removed && quiet && alone, Some(domains), effects);
+        self.end(pressed, removed && alone, Some(domains), effects);
     }
 
     /// Ends `pressed`, `done` or not, and has every window show what is left.
@@ -312,8 +335,17 @@ impl DataClear {
         let done = take(&pressed.held).is_some_and(|leave| self.finish(leave, done).is_ok()) && done;
         effects.push(ClearEffect::Show { domains, running: pressed.running });
         if !done {
-            effects.push(ClearEffect::Tell(pressed.window, CLEAR_FAILED));
+            effects.push(ClearEffect::Tell(pressed.window, None));
         }
+    }
+
+    /// What a window says of the clear that stopped last.
+    fn failure(&self) -> HostError {
+        let reason = match self.phase() {
+            ClearPhase::Aborted { reason, .. } => reason,
+            _ => &ClearAbortReason::Cancelled,
+        };
+        HostError::OperationRefused(clear_error(reason))
     }
 
     /// Ends the clear `leave` was given for.
@@ -341,6 +373,6 @@ impl ClearTicket {
 
     /// What is known of the step once its worker ended before it.
     const fn lost(self) -> ClearReceipt {
-        ClearReceipt { ticket: self, ended: StepEnded::Lost(HostError::Interrupted) }
+        ClearReceipt { ticket: self, ended: StepEnded::Lost(Some(HostError::Interrupted)) }
     }
 }

@@ -129,8 +129,9 @@ impl ConversationScope {
     }
 
     /// The data root is emptied: drafts, timelines, submissions and scroll positions all go. What was
-    /// written for new chats stays when it was `written_since`: it is of no chat that goes.
-    pub(super) fn cleared(&mut self, written_since: bool) {
+    /// written for new chats stays when it was `written_since`: it is of no chat that goes. Returns all there
+    /// was.
+    pub(super) fn cleared(&mut self, written_since: bool) -> SessionService {
         self.waiting.retain(|send| written_since && send.key().session.is_none());
         let before = std::mem::replace(&mut self.session, SessionService::new());
         if let Some(bindings) = self.trusted.clone() {
@@ -153,6 +154,20 @@ impl ConversationScope {
         }
         for (key, tier) in chosen_tiers {
             keep(&key, codepuppy_session::Command::SelectTier { key: key.clone(), tier });
+        }
+        before
+    }
+
+    /// The data root was not emptied after all: the chats are those of `before` again, and what was written
+    /// since is in their drafts behind what they had.
+    pub(super) fn returned(&mut self, before: SessionService) {
+        let since = std::mem::replace(&mut self.session, before);
+        for (key, draft) in &since.snapshot().drafts {
+            let had = self.session.snapshot().drafts.get(key).map_or("", |draft| draft.text.trim());
+            let text = if had.is_empty() { draft.text.clone() } else { format!("{had}\n\n{}", draft.text) };
+            if !draft.text.trim().is_empty() {
+                self.session.apply(codepuppy_session::Command::EditDraft { key: key.clone(), text }).ok();
+            }
         }
     }
 

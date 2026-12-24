@@ -216,15 +216,27 @@ impl WindowState {
         self.summary.theme = Some(self.scheme(saved).toggled(system_dark));
     }
 
-    /// Forgets everything the window typed, selected or was told after the data root was emptied;
-    /// the page it shows and its theme stay, and its chat returns to the new-chat slot.
-    pub(crate) fn reset_after_data_clear(&mut self) {
-        self.parts.forget();
+    /// Forgets everything the window typed, selected or was told as the data root is emptied; the page it
+    /// shows and its theme stay, and its chat returns to the new-chat slot. Returns what it had.
+    pub(crate) fn reset_for_data_clear(&mut self) -> LeftInWindow {
+        let left = LeftInWindow {
+            parts: self.parts.forget(),
+            session: self.chat.as_ref().and_then(|chat| chat.session.clone()),
+        };
         self.page_composing = None;
         self.presented = None;
         self.workspace_on_screen = None;
         self.job_error = None;
         self.leave_session();
+        left
+    }
+
+    /// The data root was not emptied after all: the window has what [`Self::reset_for_data_clear`] took.
+    pub(crate) fn return_after_data_clear(&mut self, left: LeftInWindow) {
+        self.parts = left.parts;
+        if let Some(chat) = self.chat.as_mut().filter(|chat| chat.session.is_none()) {
+            chat.session = left.session;
+        }
     }
 
     /// The chat of the window returns to the new-chat slot.
@@ -233,6 +245,12 @@ impl WindowState {
             chat.session = None;
         }
     }
+}
+
+/// What a window had of the data root as a clear began to empty it.
+pub(crate) struct LeftInWindow {
+    parts: WindowParts,
+    session: Option<SessionId>,
 }
 
 /// The open windows.

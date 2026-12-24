@@ -152,13 +152,16 @@ impl DesktopHost {
     /// finished. A window's poll calls it every frame.
     pub fn poll_background(&self) -> bool {
         let mut core = self.core.borrow_mut();
-        core.restore_after_frame();
-        // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
-        core.submit_due_fence();
-        core.wipe_ended_epochs();
-        for window in core.windows.ids() {
-            if core.windows.get(&window).is_some_and(|state| state.links_ready) {
-                core.open_waiting(window);
+        // What nobody asks for just now waits while a clear removes what is stored: it may write there.
+        if !core.data_clear.is_running() {
+            core.restore_after_frame();
+            // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
+            core.submit_due_fence();
+            core.wipe_ended_epochs();
+            for window in core.windows.ids() {
+                if core.windows.get(&window).is_some_and(|state| state.links_ready) {
+                    core.open_waiting(window);
+                }
             }
         }
         let mut changed = core.absorb_settings();
@@ -167,7 +170,7 @@ impl DesktopHost {
             changed |= core.absorb_jobs(ended);
         }
         changed |= core.poll_workspaces();
-        changed |= core.sweep_connectors();
+        changed |= !core.data_clear.is_running() && core.sweep_connectors();
         changed |= core.show_answered();
         changed |= core.follow_engine();
         core.follow_preview_views();

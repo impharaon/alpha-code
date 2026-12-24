@@ -78,25 +78,32 @@ impl Clearing {
     }
 }
 
-fn wiped() -> StepEnded {
+fn first_run() -> Box<ClearedDomains> {
     let fence = EpochFence {
         account_epoch: AccountEpoch::new(1),
         engine_generation: EngineGeneration::new(1),
         workspace_id: None,
     };
-    let domains = Box::new(ClearedDomains {
+    Box::new(ClearedDomains {
         engine: Err(CatalogError::Unavailable),
         custom: Ok(None),
         approvals: ApprovalDesk::new(fence, None),
         extensions: ExtensionsLook::default(),
         automation: AutomationHost::unread(Box::new(NoLedger), None, None).view(),
-    });
-    StepEnded::Wiped { quiet: true, credentials_gone: true, emptied: Some(Emptied { removed: true, domains }) }
+    })
 }
 
-fn is_told(effects: &[ClearEffect], error: &HostError) -> bool {
-    matches!(effects.last(), Some(ClearEffect::Tell(window, told)) if (*window, told) == (PRESSED_IN, error))
+fn wiped() -> StepEnded {
+    StepEnded::Wiped { credentials_gone: true, emptied: Some(Emptied { removed: true, domains: first_run() }) }
 }
+
+/// Whether the last of `effects` tells the window that pressed: `error`, or what the clear stopped at.
+fn is_told(effects: &[ClearEffect], error: Option<&HostError>) -> bool {
+    matches!(effects.last(), Some(ClearEffect::Tell(PRESSED_IN, told)) if told.as_ref() == error)
+}
+
+const NOT_STARTED: HostError = HostError::OperationRefused(codepuppy_ui::Message::SettingsClearNotStarted);
+const INCOMPLETE: HostError = HostError::OperationRefused(codepuppy_ui::Message::SettingsClearIncomplete);
 
 #[test]
 fn a_save_on_its_way_is_waited_for_and_one_beside_the_wipe_is_wiped_too() {
@@ -133,11 +140,11 @@ fn a_save_on_its_way_is_waited_for_and_one_beside_the_wipe_is_wiped_too() {
 fn a_receipt_of_a_clear_that_is_over_does_nothing_to_the_next_one() {
     let mut clearing = Clearing::new();
     let earlier = clearing.press();
-    clearing.settle(earlier, StepEnded::Lost(HostError::Interrupted));
+    clearing.settle(earlier, StepEnded::Lost(Some(HostError::Interrupted)));
     let next = clearing.press();
     assert_ne!(earlier, next);
     let phase = clearing.clear.phase().clone();
-    let late = [StepEnded::Quiesced { quiet: true }, wiped(), StepEnded::Lost(HostError::Interrupted)];
+    let late = [StepEnded::Quiesced { quiet: true }, wiped(), StepEnded::Lost(Some(HostError::Interrupted))];
     for ended in late {
         assert!(clearing.settle(earlier, ended).is_empty());
         clearing.clear.wipe_queued(earlier, Some(9));
@@ -154,15 +161,15 @@ fn a_receipt_of_a_clear_that_is_over_does_nothing_to_the_next_one() {
 fn a_lost_step_ends_the_clear_and_wipes_only_with_a_leave() {
     let mut clearing = Clearing::new();
     let ticket = clearing.press();
-    let effects = clearing.settle(ticket, StepEnded::Lost(HostError::Interrupted));
-    assert!(effects.len() == 1 && is_told(&effects, &HostError::Interrupted), "nothing is removed");
+    let effects = clearing.settle(ticket, StepEnded::Lost(Some(HostError::Interrupted)));
+    assert!(effects.len() == 1 && is_told(&effects, Some(&HostError::Interrupted)), "nothing is removed");
     let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
     assert_eq!(clearing.aborted(), Some(&stopped_at));
 
     let ticket = clearing.press();
     clearing.begin_wipe(ticket);
-    let mut effects = clearing.settle(ticket, StepEnded::Lost(HostError::Interrupted));
-    assert!(effects.len() == 2 && is_told(&effects, &HostError::Interrupted));
+    let mut effects = clearing.settle(ticket, StepEnded::Lost(Some(HostError::Interrupted)));
+    assert!(effects.len() == 2 && is_told(&effects, Some(&HostError::Interrupted)));
     let ClearEffect::WipeHere { leave, .. } = effects.remove(0) else { panic!("part of it may be gone already") };
     clearing.clear.finish(leave, false).unwrap();
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
@@ -181,8 +188,9 @@ fn a_clear_gives_up_on_what_never_comes_to_rest() {
         clearing.around.writing = writing;
         clearing.pass(CLEAR_WITHIN);
         let effects = clearing.settle(ticket, StepEnded::Quiesced { quiet });
-        assert!(effects.len() == 1 && is_told(&effects, &CLEAR_FAILED), "nothing is removed");
+        assert!(effects.len() == 1 && is_told(&effects, None), "nothing is removed");
         assert_eq!(clearing.aborted(), Some(&ClearAbortReason::SubsystemFailedToQuiesce(stopped_at)));
+        assert_eq!(clearing.clear.failure(), NOT_STARTED);
     }
 
     // Beside the wipe something is started again and again: the windows show what is left, as not done.
@@ -194,6 +202,33 @@ fn a_clear_gives_up_on_what_never_comes_to_rest() {
     let effects = clearing.settle(ticket, wiped());
     assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
+}
+
+/// Something runs again as the wipe begins. The first time nothing was removed, and the windows go on with what
+/// they had; once the data root was emptied they show what is left.
+#[test]
+fn a_wipe_that_finds_something_running_removes_nothing_and_can_be_repeated() {
+    let mut clearing = Clearing::new();
+    let ticket = clearing.press();
+    clearing.begin_wipe(ticket);
+    let effects = clearing.settle(ticket, StepEnded::Kept { domains: None });
+    assert!(matches!(&effects[..], [ClearEffect::Return, ClearEffect::Tell(..)]) && is_told(&effects, None));
+    let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
+    assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&stopped_at), NOT_STARTED));
+
+    let ticket = clearing.press();
+    clearing.begin_wipe(ticket);
+    clearing.around.submitted += 1;
+    let effects = clearing.settle(ticket, wiped());
+    assert!(matches!(&effects[..], [ClearEffect::Leave { again: true }, ClearEffect::Wipe(step)] if step.again));
+    let effects = clearing.settle(ticket, StepEnded::Kept { domains: Some(first_run()) });
+    assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
+    assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
+
+    let ticket = clearing.press();
+    clearing.begin_wipe(ticket);
+    assert!(matches!(&clearing.settle(ticket, wiped())[..], [ClearEffect::Show { .. }]));
+    assert!(matches!(clearing.clear.phase(), ClearPhase::Completed { .. }));
 }
 
 /// What a window keeps is in as many places as there are use cases; a data clear forgets all of it.
@@ -221,7 +256,7 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     let summary = core.windows.get(&window).unwrap().summary;
 
     let state = core.windows.get_mut(&window).unwrap();
-    state.reset_after_data_clear();
+    let left = state.reset_for_data_clear();
 
     let parts = &state.parts;
     assert!(parts.models().form().is_none() && parts.extensions().import_input().is_empty());
@@ -229,4 +264,11 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     assert_eq!((parts.conversation().chat_search(), parts.automation().instructions()), (None, ""));
     assert_eq!(parts.automation().selected(), None);
     assert_eq!(state.summary, summary, "the page and theme stay");
+
+    // Nothing is removed after all.
+    state.return_after_data_clear(left);
+    let parts = &state.parts;
+    assert!(parts.models().form().is_some() && !parts.extensions().import_input().is_empty());
+    assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("/project", "/project/a.png"));
+    assert_eq!((parts.conversation().chat_search(), parts.automation().instructions()), (Some("定价"), "summarise"));
 }

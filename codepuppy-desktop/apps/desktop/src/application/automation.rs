@@ -622,6 +622,11 @@ impl HostCore {
         })
     }
 
+    /// What the automations have to do by themselves. While a clear removes what is stored it stays due.
+    fn poll_automations(&mut self, woke: bool) -> bool {
+        !self.data_clear.is_running() && (self.poll_schedule(woke) | self.follow_awaited_jobs())
+    }
+
     /// Hands the next turn of the schedule to the background, when there is something to do.
     fn poll_schedule(&mut self, woke: bool) -> bool {
         // What is due is the business of the one process of the data root.
@@ -839,15 +844,13 @@ impl DesktopHost {
     /// became of it. However often it is called, a slot starts one run. Returns whether it handed
     /// anything to the background.
     pub fn poll_automation_schedule(&self) -> bool {
-        let mut core = self.core.borrow_mut();
-        core.poll_schedule(false) | core.follow_awaited_jobs()
+        self.core.borrow_mut().poll_automations(false)
     }
 
     /// The machine woke up: [`Self::poll_automation_schedule`], without the pause it otherwise makes
     /// between two looks at a run or after an engine that did not start.
     pub fn on_system_wake(&self) -> bool {
-        let mut core = self.core.borrow_mut();
-        core.poll_schedule(true) | core.follow_awaited_jobs()
+        self.core.borrow_mut().poll_automations(true)
     }
 
     /// The cloud reported `report` about a job that the engine session `session` started: accepted,

@@ -1373,9 +1373,13 @@ fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
     };
     // What the application does by itself while the user is in the other program: its loop turns.
     let given = machine.root.path.join("memory-context");
-    let holds = |text: &str| {
+    let holds = |text: &str| loop {
         let files = std::fs::read_dir(&given).unwrap().map(|file| std::fs::read_to_string(file.unwrap().path()));
-        files.map(Result::unwrap).any(|file| file.contains(text))
+        match files.collect::<Result<Vec<_>, _>>() {
+            Ok(files) => break files.iter().any(|file| file.contains(text)),
+            // One of them was replaced after it was listed.
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        }
     };
     let changed = |desk: &mut Desk, what: &str, done: &dyn Fn() -> bool| {
         let begun = Instant::now();
@@ -1785,8 +1789,7 @@ fn what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_b
         _ => Vec::new(),
     };
     desk.until("the rule", |desk| listed(desk) == ["echo c5-renamed"]);
-    let taken_back = codepuppy_ui::UiIntent::Choose { listbox: feature_settings::SAVED_RULES, index: 0 };
-    desk.host.settings_intent(desk.id(settings), taken_back).unwrap();
+    desk.press(settings, &codepuppy_ui::action_list_key(feature_settings::SAVED_RULES, 0, "revoke"));
     desk.until("the end of the rule", |desk| listed(desk).is_empty() && desk.host.pending_background_jobs() == 0);
 
     calls(&mut desk, "third", "reply-third");

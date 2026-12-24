@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test"
-import { spawnSync } from "node:child_process"
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { join } from "node:path"
 import architecture from "../../../../scripts/native-architecture/baseline/architecture.json"
 import capabilityWiring from "../../../../scripts/native-architecture/baseline/capability-wiring.json"
 import catalog from "../../../../scripts/native-architecture/baseline/contracts.json"
@@ -18,20 +17,19 @@ import { checkFoundation, type FoundationInputs } from "../../../../scripts/nati
 import { checkG6, collectG6Violations } from "../../../../scripts/native-architecture/g6"
 import { checkG7, collectG7Violations, type RuntimeInputs } from "../../../../scripts/native-architecture/g7"
 import { checkG8, collectG8Violations, G8_GATE } from "../../../../scripts/native-architecture/g8"
-// The suites of G3's wire vectors, G8, G9, G10, T08, T24 and what they stand on live beside their gates and run here, which is where the test gate looks.
+// The suites of G3's wire vectors, G8, G9, G10, T08 and what they stand on live beside their gates and run here, which is where the test gate looks.
+// Whatever starts a process or needs a folder or the history runs in native-architecture.test.ts.
 import "../../../../scripts/native-architecture/wire.cases"
 import "../../../../scripts/native-architecture/g8.test"
 import "../../../../scripts/native-architecture/g9.cases"
 import "../../../../scripts/native-architecture/g10.cases"
 import "../../../../scripts/native-architecture/t08-consumers.cases"
-import "../../../../scripts/native-architecture/t24-parity.cases"
 import "../../../../scripts/native-package/benchmarks.cases"
-import "../../../../scripts/native-package/detached.cases"
 import {
   checkG11Native,
   collectG11Violations,
+  g11FilesOf,
   readDecisionRegistry,
-  readG11Files,
 } from "../../../../scripts/native-architecture/g11"
 import {
   analyzeModule,
@@ -1487,27 +1485,6 @@ test.if(hasRealWorkspace)("impact: the module index for codepuppy-settings is de
   expect(index.tests.map(item => item.target)).toContain("codepuppy-settings")
 })
 
-test.if(hasRealWorkspace)("impact: the CLI answers the minimal settings port query with derived, non-empty output", () => {
-  const run = spawnSync(process.execPath, [join(repoRoot, "scripts/native-architecture/impact.ts"), "--port", SETTINGS_PORT], { encoding: "utf8" })
-  expect(run.status).toBe(0)
-  const output = JSON.parse(run.stdout)
-  expect(output.symbol).toBe(SETTINGS_PORT)
-  expect(output.revision.snapshot).toBe(lock.commit)
-  expect(output.tests.length).toBeGreaterThan(0)
-  const short = spawnSync(process.execPath, [join(repoRoot, "scripts/native-architecture/impact.ts"), "--port", SETTINGS_PORT, "--compact", "--workspace", join(repoRoot, "codepuppy-desktop")], { encoding: "utf8" })
-  expect(short.status).toBe(0)
-  const summary = JSON.parse(short.stdout)
-  expect(summary.revision).toEqual(output.revision)
-  expect(summary.consumer).toEqual(output.consumer)
-  expect(summary.implementers).toEqual(output.implementers)
-  expect(summary.composition).toEqual(output.composition)
-  expect(summary.fullQuery.slice(-2)).toEqual(["--workspace", join(repoRoot, "codepuppy-desktop")])
-  expect(summary.definition.at).toEqual(output.definition.at)
-  expect(summary.difference).toEqual(output.difference)
-  expect(summary.tests).toEqual([...new Set(output.tests.map((t: { command: string }) => t.command))])
-  expect(short.stdout.length).toBeLessThan(run.stdout.length)
-})
-
 const decisionRegistry = readDecisionRegistry(repoRoot)
 const CITING_FILES = [
   "codepuppy-desktop/crates/codepuppy-cloud/src/tools.rs",
@@ -1525,12 +1502,7 @@ const CITING_FILES = [
 ]
 
 test.if(hasRealWorkspace)("G11: native sources, gate scripts and probe evidence cite only decisions in force", () => {
-  const files = readG11Files(repoRoot, decisionRegistry)
-  for (const file of CITING_FILES) expect(files.has(file), file).toBe(true)
-  // No record of the native upgrade is left out, whichever task wrote it and on whatever day.
-  const records = readdirSync(join(repoRoot, "docs/verification")).filter(name => /^2026-12-2[2-9]-/.test(name))
-  expect(records.length).toBeGreaterThanOrEqual(8)
-  for (const record of records) expect(files.has("docs/verification/" + record + "/README.md"), record).toBe(true)
+  const files = new Map(CITING_FILES.map(file => [file, readFileSync(join(repoRoot, file), "utf8")]))
   expect(checkG11Native(files, decisionRegistry).cited).toBeGreaterThan(0)
 
   for (const [citation, problem] of [
@@ -1565,24 +1537,9 @@ test.if(hasRealWorkspace)("G11: native sources, gate scripts and probe evidence 
   }
 })
 
-/** A checkout with nothing in it but `files`, for the discovery of what G11 reads. */
-function checkoutOf(files: Record<string, string>) {
-  const root = mkdtempSync(join(tmpdir(), "g11-"))
-  expect(spawnSync("git", ["init", "-q", root]).status).toBe(0)
-  for (const [file, text] of Object.entries(files)) {
-    mkdirSync(dirname(join(root, file)), { recursive: true })
-    writeFileSync(join(root, file), text)
-  }
-  return root
-}
-const g11Of = (files: Record<string, string>) => {
-  const root = checkoutOf(files)
-  try {
-    return checkG11Native(readG11Files(root, decisionRegistry), decisionRegistry)
-  } finally {
-    rmSync(root, { recursive: true })
-  }
-}
+/** What G11 says of a checkout with nothing in it but `files`. That it finds them in a real one is shown in the integration layer. */
+const g11Of = (files: Record<string, string>) =>
+  checkG11Native(g11FilesOf(new Map(Object.entries(files)), decisionRegistry), decisionRegistry)
 const record = (scope: string, text: string) => `---\nkind: verification\nstatus: active\n${scope}---\n\n${text}\n`
 
 // By whose it is, on whatever day it was written: no day is named in the gate.
@@ -1645,17 +1602,20 @@ test("G11: a record that does not say whose it is fails by its name, and another
   expect(() => g11Of({ "docs/verification/2027-07-08-engine/README.md": both })).toThrow("retired")
 })
 
-test("G11: the closed list of older files holds only what is there and says nothing of the native desktop", () => {
-  expect(older.files.filter(file => !existsSync(join(repoRoot, "docs/verification", file)))).toEqual([])
-  const read = readG11Files(repoRoot, decisionRegistry)
-  expect(older.files.filter(file => read.has("docs/verification/" + file))).toEqual([])
-  // A file on it is excused from saying whose it is, not from being read once it says that it is native.
+test("G11: a file from before the native desktop is excused from saying whose it is, and nobody joins that list", () => {
+  const read = (files: Record<string, string>, listed?: string[]) => () => g11FilesOf(new Map(Object.entries(files)), decisionRegistry, listed)
+  // It is read as soon as it says that it is native.
   const listed = "docs/verification/2026-07-06-realmachine-vnext3-plan.md"
+  expect(read({ [listed]: "It works. ADR-999#runtime" })().size).toBe(0)
   expect(() => g11Of({ [listed]: record("scope: native\n", "ADR-999#runtime") })).toThrow(listed + ":7: ADR-999#runtime: unknown decision")
-  // Whatever is put beside them says it, or fails by its name. A picture has no text to cite anything in.
+  // Whatever is put beside them says it itself, or fails by its name.
   for (const file of ["docs/verification/assets/later.md", "docs/verification/2026-07-17-req103-l2/later.txt"])
-    expect(() => g11Of({ [file]: "It works. ADR-999#runtime" }), file).toThrow(`${file} does not say whose it is`)
-  expect(g11Of({ "docs/verification/assets/later.png": "\x89PNG\0ADR-999#runtime" })).toEqual({ files: 0, cited: 0 })
+    expect(read({ [file]: "It works. ADR-999#runtime" }), file).toThrow(`${file} does not say whose it is`)
+  // The list has no room: not for one more, and not for another one in the place of one.
+  const windows = "2026-12-25-windows/README.md"
+  for (const other of [[...older.files, windows], [windows, ...older.files.slice(1)], older.files.slice(1)])
+    expect(read({ ["docs/verification/" + windows]: "CodePuppyNative.app on Windows. ADR-040#all-host-code" }, other)).toThrow("was closed with 652 files")
+  expect(() => g11Of({ ["docs/verification/" + windows]: "CodePuppyNative.app on Windows. ADR-040#all-host-code" })).toThrow("retired")
 })
 
 test("G11: citations of clauses in force pass, whatever scope they name", () => {
@@ -1676,37 +1636,6 @@ test("G11: citations of clauses in force pass, whatever scope they name", () => 
   ]) {
     expect(collectG11Violations(new Map([["probe.rs", "//! " + citation]]), decisionRegistry).violations, citation).toEqual([])
   }
-})
-
-test("G11: the native check and scripts/adr.py give one verdict for every clause of the registry", () => {
-  const refs = Object.entries(decisionRegistry.decisions).flatMap(([ident, decision]) =>
-    [ident, ...[...Object.keys(decision.active_clauses), ...Object.keys(decision.retired_clauses), "absent"].map(key => ident + "#" + key)])
-  const lines = [
-    ...refs.flatMap(ref => ["", "alpha-code:", "alpha-work:", ...decisionRegistry.scopes.map(name => name + ":")].map(owner => owner + ref)),
-    ...Object.keys(decisionRegistry.external),
-    ...["～", "~", "–", "—", "-", "、", "/", ",", "，", " / ", ";", " "].flatMap(separator =>
-      ["ADR-056" + separator + "058", "ADR-033" + separator + "035", "ADR-058" + separator + "056", "ADR-059" + separator + "20261222"]),
-    "ADR-059, 060、020", "ADR-5", "ADR-010", "adr-059", "ADR-059#Runtime", "ADR-0590", "Engine:ADR-045#injection", "xADR-003",
-    "ADR-040#host-code/031", "[ADR-019#project](ADR-019-alpha-workdir.md#x)", "[ADR-019#project](ADR-020-frontend-freeze.md)",
-    "[ADR-019](ADR-019-alpha-workdir.md)",
-  ]
-  const verdicts = spawnSync("python3", ["-B", "-c", `import json, sys
-sys.path.insert(0, "scripts")
-import adr
-items = json.loads(adr.REGISTRY.read_text(encoding="utf-8"))["decisions"]
-def accepts(line):
-    try:
-        adr.check_refs(items, line, "probe", "native")
-        return True
-    except ValueError:
-        return False
-print(json.dumps([accepts(line) for line in json.load(sys.stdin)]))`],
-    { cwd: repoRoot, encoding: "utf8", input: JSON.stringify(lines) })
-  expect(verdicts.status, verdicts.stderr).toBe(0)
-  const native = lines.map(line => collectG11Violations(new Map([["probe", line]]), decisionRegistry).violations.length === 0)
-  const python = JSON.parse(verdicts.stdout) as boolean[]
-  expect(lines.filter((_, index) => native[index] !== python[index])).toEqual([])
-  expect(new Set(native).size).toBe(2)
 })
 
 // ---------------------------------------------------------------------------------------------------------------

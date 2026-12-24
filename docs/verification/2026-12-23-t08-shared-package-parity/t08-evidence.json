@@ -225,9 +225,33 @@
     "note": "the 15 core files also ran once in one shared process, where 16 tests failed; every file passes alone and none of them changed here"
   },
   "consumers": {
-    "@codepuppy/kernel": "the whole corpus",
-    "codepuppy-extensions": "the whole corpus, by a decoder of its own: cross-verified, not compiled from one source and not a Wasm artifact",
-    "ext runtime snapshot reader": "see engineReader.scope"
+    "@codepuppy/kernel": {
+      "given": "the whole corpus",
+      "definitions": 89,
+      "catalogs": 12,
+      "callbackAddresses": 51,
+      "conversions": 8,
+      "staging": 2,
+      "role": "the rules themselves"
+    },
+    "codepuppy-extensions": {
+      "given": "the whole corpus",
+      "definitions": 89,
+      "catalogs": 12,
+      "callbackAddresses": 51,
+      "conversions": 8,
+      "staging": 2,
+      "namedDifferences": 10,
+      "role": "a decoder of its own: cross-verified, not compiled from one source and not a Wasm artifact. It converts nothing and checks what the converter recorded"
+    },
+    "ext runtime snapshot reader": {
+      "given": "a part of the definitions",
+      "valid": 22,
+      "malformed": 6,
+      "skipped": 3,
+      "loaded": 25,
+      "role": "it relies on the ledger checked at install and judges nothing again"
+    }
   },
   "callbackAddressProbe": {
     "kept": false,

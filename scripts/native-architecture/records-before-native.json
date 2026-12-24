@@ -1,5 +1,6 @@
 {
- "note": "The text files of docs/verification that were there before the native desktop. They need not say whose they are; every other file has to. The list is closed: whatever a later file stands beside, it says so itself, by `scope:` in its front matter, or belongs into a record that does.",
+ "note": "The text files that docs/verification had at the commit `at`, before the native desktop. They need not say whose they are; every other file has to, whatever it stands beside: by `scope:` in its front matter, or in a record whose README.md does. The list is closed, and g11.ts holds its digest.",
+ "at": "897d6bb311415221632edbd1f34fcb511349f82f",
  "files": [
   "2026-07-06-realmachine-vnext3-plan.md",
   "2026-07-07-shipped-verification-matrix.md",

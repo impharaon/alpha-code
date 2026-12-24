@@ -1,82 +1,94 @@
 ---
 id: VERIFY-2026-12-23-t06-opencode-267-port
-title: "T06：OpenCode 2.6.7 接管移植与受管嵌入实测"
+title: "T06：OpenCode 2.6.7 并入与受管引擎实测"
 kind: verification
 status: active
-summary: "在隔离分支把 Code Puppy 接管面移植到 OpenCode 2.6.7，并在 Node 22.22.3 与 Electron Node 24.15.0 实跑受管引擎；列出 ADR-037 / ADR-022 仍待 owner 决定的事项。"
+summary: "OpenCode 2.6.7 已按官方提交并入 0.4.0 的整合分支：受管引擎、完整桌面旅程、旧数据库升级与出网代理的实测，以及 16 个暂不装的插件与实验开关的逐项结论。"
 owners: [owner]
-last_reviewed: 2026-12-23
+last_reviewed: 2026-12-24
 ---
 
-# T06：OpenCode 2.6.7 接管移植与受管嵌入实测
+# T06：OpenCode 2.6.7 并入与受管引擎实测
 
-日期 2026-12-23，Refs impharaon/alpha-work#366。全部工作只在本地分支 `spike/t06-opencode-267-port`：没有推送，没有并入 `alpha`，生产引擎仍是 2.2.5。机器可读证据见 [t06-evidence.json](t06-evidence.json)。
+Refs impharaon/alpha-work#366。机器可读证据见 [t06-evidence.json](t06-evidence.json)。2026-12-23 的首版记录写在移植分支上，那时还没有合并；本版按 2026-12-24 的整合分支重写。
 
 | 输入 | 值 |
 | --- | --- |
-| 基线 | `6901d04a065630197b3fbd5612fdaffb2a9570f6`（= `origin/alpha`） |
-| 目标上游 | OpenCode v2.6.7 `adc701182843aa571988547015c31c3117d3b82f` |
-| 原上游父 | `33f94fce967367888bd3108682b22d557c119102`，引擎 2.2.5 |
-| 实测引擎 | `packages/ui-mac/dist-engine/engine.mjs`，sha256 `b52b065a844f…`，由 `123fa68432` 的源码构建；其后的提交只改登记表与文档 |
+| 分支 | `feat/native-u30-engine267`，从 `51a1d49303`（引擎 2.2.5）起 |
+| 官方上游 | OpenCode v2.6.7 `adc701182843aa571988547015c31c3117d3b82f`，是合并提交 `ecd2c2889c` 的真实父提交 |
+| 实测引擎 | `packages/ui-mac/dist-engine/engine.mjs`，sha256 `e3422d1ba2f0…`，由 `31df7a6656` 的源码构建 |
+| 运行时 | 独立 Node 24.24.0（不是 Electron） |
 
 ## 结论
 
-**移植可用，但还不能并入 `alpha`。**
-
-- 2.6.7 引擎连同 `@codepuppy/ext` 在产品实际使用的 Electron 42.3.3（Node 24.15.0）上 26 项全过。
-- 同一份引擎在 Node 22.22.3 上 24/26：2.6.7 需要 Node 24 以上。
-- Rust `codepuppy-desktop` 的受管引擎握手通过，桌面侧一行未改。它连的是本树从源码起的引擎，不是打包后的 `engine.mjs`。
-- 91 条 Code Puppy 权威登记全部守住（判据 `packages/ext/src/policy/authority-registry.test.ts`，5 过 0 败）。
-- north-star 守卫与 `bin/check --static` 为红。原因是这次移植没有合并提交，见「红项」。
-- 切换仍需 owner 按 ADR-037#switch 单独授权，见「仍被挡住的事」。
+- 2.6.7 已经并入分支，祖先关系真实，62 条接管逐条核过，没有未登记的上游文件被改或删。
+- Rust 桌面用真实引擎走完整套旅程：装好的引擎目录、真围栏、独立 Node 24，两次启动，全过。
+- 2.2.5 写的数据库升级、续聊、中断后恢复都通过。升级后的文件没有给旧引擎打开过。
+- 首版移植漏了两处真问题，本版已修：引擎的远程请求全部失败；桌面在刚打开的文件夹里会顶掉用户自己的同名连接器。
+- owner 批准的是并入（U-29）。**切换生产引擎没有获批**，本分支也没有切换。
 
 ## 实测
 
-探针只起一次沙箱，再用两个 Node 分别驱动构建好的引擎。
+### 桌面旅程（受管入口）
+
+`candidate_core_journey` 从桌面的真实窗口驱动 `buildEngineRuntime` 装出的引擎目录。它用两个先后启动的桌面进程，每个各带一个引擎进程，模型都在本机。
+
+| 要求 | 看到的结果 |
+| --- | --- |
+| 握手、扩展就绪 | 引擎与扩展都就绪后才可用；扩展缺席时引擎拒绝就绪 |
+| 唯一订阅 | 引擎端口上只有一条事件连接，断开后只补回一条 |
+| 断流只读对账 | 回答中途断开，错过的部分从历史补回，没有重发提示词 |
+| 工具与审批 | 允许一次、长期允许、预先写进引擎的授权不生效 |
+| 连接器 | 导入后经 Code Mode 调用，并向用户提问 |
+| 第二条消息、重开、续聊 | 第二次启动找回会话、权限档与模型，继续对话；模型收到完整历史 |
+| 退出 | 两次都没有留下子进程 |
+
+用时 33 秒加 3 秒；2.2.5 的同一旅程是 31 秒。
+
+握手测试 `the_engine_of_this_repository_works_through_every_port` 另外守住两件事，都用真引擎：
+
+- **配置优先级**：用户文件里的设置会被读到，但平台模型地址以 Code Puppy 的为准。
+- **刚打开的文件夹**：第一次问就得到用户自己的连接器与完整模型列表。
+
+### 引擎场景
+
+`probe/run.ts` 在独立 Node 24 上 35 项全过，含首版的 26 项。Node 22 上失败的两项（AI SDK 适配器的一轮对话、经 Code Mode 调连接器）在这里通过。
 
 ```bash
 (cd packages/ui-mac && bun scripts/build-engine.ts) && (cd packages/ext && bun scripts/build.ts)
-bun docs/verification/2026-12-23-t06-opencode-267-port/probe/run.ts out.json
+T06_ONLY=node24 T06_NODE24=<node 24> bun docs/verification/2026-12-23-t06-opencode-267-port/probe/run.ts out.json
 ```
 
-| 观察 | Electron Node 24.15.0 | Node 22.22.3 |
-| --- | --- | --- |
-| 通过 | 26 / 26 | 24 / 26 |
-| `/api/info` 版本 | 2.6.7 | 2.6.7 |
-| 起监听用时 | 978 ms | 2117 ms |
-| 插件 | 59 个，全部 active，含 `codepuppy.ext` | 同左 |
-| 口令：无 / 错 / 对 | 401 / 401 / 200 | 同左 |
-| 已允许项目的 `.codepuppy` 连接器（ADR-049） | 启动并连上 | 同左 |
-| 未允许项目的同一连接器（ADR-049） | 不列出，也不启动 | 同左 |
-| 项目自带的 `opencode.json` | 不读 | 不读 |
-| 写文件：允许一次 / 拒绝 | 写入 / 不写入，调用以错误结束 | 同左 |
-| shell 与终端 | 都在执行围栏内（ADR-051） | 同左 |
-| 在非登记位置引用平台密钥（I-20） | 读到空值 | 同左 |
-| 上游自动化接口（`automations: false`） | 403 | 403 |
-| 审批未答时关引擎 | 退出码 0，约 2 秒，无残留进程 | 同左 |
-| 重启后被打断的调用 | 不会自己执行 | 同左 |
-| AI SDK 适配器的一轮对话 | 正常 | **失败** |
-| 经 Code Mode 调连接器 | 正常 | **失败** |
+2.6.7 需要 Node 24 以上：`psychoscript 0.20.0` 使用 `Float16Array`，`packages/core/src/aisdk.ts` 使用 `Promise.try`。没有为 Node 22 打补丁。
 
-Rust 握手：在 `codepuppy-desktop` 下运行 `CODEPUPPY_TEST_FULL_ENGINE=1 cargo test --offline --locked -p codepuppy-engine the_engine_of_this_repository -- --nocapture`，1 过 0 败，2.42 秒。
+### 数据库 59 → 79
 
-### Node 22 与 24 的差别（P0-01）
+`probe/generate-225.ts` 在 `51a1d49303` 的导出目录里用真实 2.2.5 引擎写出 16 个会话、214 条消息，关闭时还留着一个没答的审批。`probe/migration.ts` 每次都从这份文件的副本开始。
 
-1. **Code Mode 的程序全部失败**：`Cannot read properties of undefined (reading 'BYTES_PER_ELEMENT')`。`packages/codemode/package.json:32` 依赖 `psychoscript 0.20.0`，它声明 Node ≥ 24 并使用 `Float16Array`。2.2.5 在 Node 22 上正常。
-2. **经 AI SDK 适配器的对话全部失败**：`Promise.try is not a function`，见 `packages/core/src/aisdk.ts:290`、`:291`。`packages/core/src/mcp/socket-client.ts:64` 也用它，2.2.5 时就有。
-3. 只有 Node 22 打印 SQLite 实验性提示。两边 SQLite 都是 3.51.3。
+| 情形 | 结果 |
+| --- | --- |
+| 正常升级 | 59 条变 79 条；表、列、索引与 2.6.7 新建的库一致；`integrity_check` 为 ok |
+| 会话内容 | 16 个会话与 2.2.5 自己重开同一文件时看到的完全相同 |
+| 升级后 | 没有任何东西自己执行；续聊带着原来的历史；写文件仍先询问；含图片与压缩的会话、子会话都正常 |
+| 在 20 个新迁移的每一个里 `SIGKILL` | 没有一个做到一半；文件完好；下次启动从断点继续，结果与一次做完相同 |
+| 某个迁移失败 | 启动停止；之前的保留，它和之后的都没有；排除原因后下次启动补完 |
 
-没有为 Node 22 打补丁。产品宿主是 Electron 的 Node 24，不受影响；凡是用系统 Node 22 起引擎的开发或 CI 路径，切换前要先升级。
+迁移失败时，错误只写出失败的语句，不写是哪个迁移；要从 `migration` 表看停在哪。
 
-## 接管清点
+## 本次修掉的真问题
 
-接管清单 62 条（移植前 64）：`environment/environment.ts` 随上游改到 `environment/index.ts`；`core/test/mcp.test.ts` 与 `mcp-oauth.test.ts` 被上游删除，Code Puppy 的用例移到 `packages/core/test/codepuppy-mcp-client.test.ts` 与 `codepuppy-mcp-oauth.test.ts`。完整清单在 [`scripts/north-star-guard.sh`](../../../scripts/north-star-guard.sh) 的 `UPSTREAM_EXCLUDES`。
+**1. 引擎的请求不再走出网策略代理。** 桌面在加载引擎前把 Node 的全局出口换成策略代理。2.6.7 自带一份 npm `undici`（为客户端证书），它一加载就把出口换回直连。macOS 的围栏只放行代理端口，所以这些请求全部失败（`ENOTFOUND`），没有外泄；没有围栏的平台则会绕过策略。
 
-`bash docs/verification/2026-12-23-t06-opencode-267-port/probe/takeover-diff.sh` 用守卫自己的规则对照 2.6.7：62 条接管、117 个自有文件，**没有未登记的上游文件被改或删**。脚本仍退出 1，因为有 14 个新增的测试样本没带自有标记；它们早已在 `origin/alpha` 上。
+- 守卫：`packages/ui-mac/src/main/net-failure-real-stack.test.ts`。2.2.5 是 5/5，2.6.7 修前 2/5，修后 5/5。
+- 修法：构建时让自带的那份只用自己的位置（`packages/ui-mac/engine/undici-dispatcher-transform.ts`）。上游改了写法或不再自带，构建就失败。
+- 首版探针没发现，是因为它的模型都在本机，不经代理。
 
-### 移植中修掉的真实缺陷
+**2. 刚打开的文件夹先答空列表。** 2.6.7 的服务端不再等插件装完。Rust 桌面据此以为连接器名字没人用，装上扩展包的，把用户自己的同名连接器顶掉。
 
-这些都是照搬 2.6.7 会让用户碰到的退步，已在 Code Puppy 一侧修好并有用例守住：
+- 守卫：`engine_connectors` 的「刚打开的文件夹」用例与上面的握手测试，去掉等待后都转红。
+- 修法：找不到时，等该文件夹列出插件再问一次，最多 5 秒（`find_in_folder`）。
+
+首版已修、仍由用例守住的：
 
 | 现象 | 修法 |
 | --- | --- |
@@ -86,55 +98,51 @@ Rust 握手：在 `codepuppy-desktop` 下运行 `CODEPUPPY_TEST_FULL_ENGINE=1 ca
 | Code Mode 子调用编号对不上，审批卡住或拒绝丢失 | `packages/core/src/tool.ts:480` 起 |
 | 模型超时丢失原因；非登录类服务的 401 误报需要登录；旧协议握手丢掉 MCP Apps 声明；会话不存在的错误改名后识别不到；`patch` 后没有语言诊断；扩展包子任务的轮数上限提示丢失；`provider/model#variant` 不识别 | 见分支提交 |
 
-ADR-051 的引擎直接读写点普查（`scripts/execution-file-sites.tsv`）新登记 56 处、删去 16 处搬走的。新增的都是引擎固定位置、只读元数据，或已在文件工作进程之后；没有发现由模型给路径而绕过围栏的。
+## 暂不装的能力
 
-## ADR-037 能力清点
+2.6.7 新带来的 16 个插件与 28 个开关逐项有结论，写在 [`upstream-perception-dispositions.ts`](../../../packages/ui-mac/src/main/upstream-perception-dispositions.ts)，由同名测试守住。每项只有三种：与现行决定冲突、还没验证、可用但等 owner 决定。暂不装不等于永久拒绝。
 
-| 轴 | 2.6.7 的答案 | 依据 |
+| 结论 | 插件 | 开关 |
 | --- | --- | --- |
-| 凭证面 | 有。内存凭据表照常供给；131 个供应商入口在缺凭据时零放行；续期热应用、401/403/503 各自具名 | `packages/ai/src/route/auth.ts:83`、`packages/core/src/mcp/client.ts:893`；探针 I-20 项；`stored-credentials`、`token-hot-apply`、`platform-credential-error` 用例 |
-| 工具运行时 | 有。MCP、Code Mode、shell、终端都实跑；Node 22 不可用 | `packages/core/src/mcp/index.ts:562`、`packages/core/src/tool.ts:480` |
-| 插件钩子挂载点 | 有。旧钩子都在；新增的 3 个已归类 | `packages/ext/src/context-injection.ts:942` 起；`plugin-host` 144 过 0 败 |
-| 事件 / 投影面 | 有。旧事件一个不少；新增 `experimental.job.updated`、`project.updated`、`session.step.first-token` | `packages/ui-mac/src/renderer/services/engine-events.ts:356` |
-| 持久化面 | **缺项。** 新库可用，重开会话历史完整。2.6.7 多 20 个数据库迁移（59 → 79），**没有拿 2.2.5 用过的真实数据库验证升级**，也没有验证升级后能否退回 2.2.5 | `packages/core/src/database/migration/` |
-| 审批 / 权限面 | 有。四档权限、会话内允许、审批超时、拒绝都实跑 | `packages/core/src/permission.ts:254`、`:285`、`:429`；`composer-tier-matrix`、`permission-ask-timeout` 用例 |
+| 可用，等 owner 决定 | 会话搜索及其设置（随 `sqlite_fts`） | `codemode_shell_timeout`、`compaction_jobs`、`sqlite_fts` |
+| 还没验证 | `video-generate`、`classify`、`session-interrupt`、`codemode-agents` | `media_blob`、`session_asset`、`artifacts`、`subagent_join`、`codemode_agents`、`idle_compaction`、`mcp_apps` |
+| 冲突 | 自动化三项（ADR-022）、`env-secret`（ADR-050）、`cancel` 与 `wait`（ADR-033）、`cd`、`machine`、`cross-session`（ADR-051）、`config.identity`（ADR-039） | 其余 |
 
-按 ADR-037 决策 3，持久化一格目前算缺项，补齐前不能切换。决策 4 要求的「从用户入口驱动、改回去必须转红」的专用行为闸，本次也没有做。
+- `sqlite_fts` 会搜索并读出所有项目的会话，不询问。
+- `cross-session` 实测能让一个必须先问才能写的会话，另起一个不问就写的会话。
+- `codemode-agents` 的 `llm()` 直接发模型请求，不经过扩展的四个请求钩子。
 
-## ADR-022 自动化
+自动化仍只由桌面调度（ADR-022）：注入 `automations: false`，接口实测 403，模型看不到自动化工具，重启后被打断的调用不会自己执行。
 
-- 注入 `automations: false`（`packages/ui-mac/src/main/codepuppy-config-injection.ts:259`），并移除 `opencode.tool.automation`。
-- 2.6.7 启动时仍会拉起 `Automation.Service.run`（`packages/server/src/process.ts:205`）；接口实测 403，模型也看不到自动化工具。
-- 本地定时任务仍只由桌面调度；重启后被打断的调用不会自己执行。
+## 接管清点
 
-## 仍被挡住的事
+接管清单 62 条，见 [`scripts/north-star-guard.sh`](../../../scripts/north-star-guard.sh) 的 `UPSTREAM_EXCLUDES`。`probe/takeover-diff.sh` 用守卫自己的规则对照 2.6.7：62 条接管、131 个自有文件、0 个未登记，退出 0。
 
-以下都需要 owner 明确授权，本次没有取得，也没有代为决定：
+ADR-037 六个轴现在都有答案。首版的缺项是持久化，由上面的数据库一节补上。
 
-1. **ADR-037#switch**：把 2.6.7 并入 `origin/alpha` 需要独立 Issue、独立 PR 和独立 ADR，并先补齐持久化一格与行为闸。
-2. **ADR-022#schedule**：确认切换后引擎自带的自动化继续关闭、定时只归桌面。
-3. **ADR-048#sovereignty**：2.6.7 新增能力默认被挡在外面，逐项等 owner 决定。名单见 `packages/ui-mac/src/main/codepuppy-config-injection.ts:141` 的 `HELD_UPSTREAM_PLUGINS`（16 项）。
-   - 其中跨会话工具有安全问题：`packages/core/src/tool/plugin/cross-session.ts:131` 的 `session.prompt` 没有权限检查，可以借别的会话的权限档执行，绕过 ADR-051。建议保持关闭。
-   - 另有 MCP 连接共享、MCP Apps 与事件、连接器自带技能、项目覆盖配置、机器配对、身份标识等实验开关，均为关。
-   - `full_codemode` 必须保持关：它的持久路径仍用子调用编号，会让审批对不上。
-4. **正式合并**：本分支按文件树移植，没有 2.6.7 的祖先关系（合并命令不在本次授权内）。真正合入要走受审的上游合并。
+## 检查
 
-## 红项
+| 检查 | 结果 |
+| --- | --- |
+| `bin/check --static`（含 north-star、普查、类型、文档） | 退出 0，12 步全过；只有模块体积的提醒 |
+| `bun scripts/native-architecture/check.ts`（G1–G11、T24） | 退出 0；G4 按 `adc7011828` 重新推导 109 份清单 |
+| `bash scripts/assert-upstream-ancestor.sh adc7011828` | 退出 0 |
+| `packages/ui-mac` 登记的接管用例 | 逐组跑过，红的都已查明并修好 |
+| 移植改过的生产文件的 TypeScript 相关用例 | 四组共 1455 过、15 败；15 个逐一查明（多数是夹具没跟上 2.6.7，或同进程的替身互相影响），修好后单独复跑全过 |
+| 本次改动的 Rust 相关用例 | 引擎连接 16、端口 26，桌面连接器 14、入口 13、按需引擎 21、扩展与自动化 14，全过；clippy 与 fmt 无告警 |
 
-| 检查 | 结果 | 原因与等价核对 |
-| --- | --- | --- |
-| `bash scripts/north-star-guard.sh` | 退出 1 | 没有合并提交，守卫把整棵 2.6.7 当成本地改动。等价核对见 `takeover-diff.sh` |
-| `bin/check --static` | 退出 1，12 步中 4 步红 | 第 1、3、8 步同因：上游父仍被认作 2.2.5。第 3 步扫上游二进制，535 秒未完，由执行方手动停掉。普查步是真缺口，已修并复跑通过 |
-| 第 3 步，上游父改为 2.6.7 | 退出 0，0.6 秒 | 4751 个文件无 NUL |
-| 第 8 步，只看与 2.6.7 不同的文档 | 退出 0 | 70 条坏链接全在 OpenCode 自己的文档里 |
-| `python3 scripts/adr.py --check` | 退出 0 | 60 条 ADR，51 条有效条款 |
-| `bun scripts/native-architecture/check.ts` | 退出 0 | |
-
-没有放宽任何一条检查。
+`wave2_extensions_automation_cloud` 里关掉导入程序的那一步原本有先后竞争，2.2.5 上也有：引擎正好重开文件夹时，会把已安装扩展包的名字列为「已关」，而用例只认「不在」。现在两种都认；进程结束、工具消失、不再启动的判据没有变。
 
 上游自带的用例里有一批按 Code Puppy 的既定决定就该红：项目级保存的审批与会话行放行不生效（I-05、I-13）、不加载远程配置（I-13 L3）、会话所选模型优先于命令（#1560）。其中 `permission.test.ts`、`tool-shell.test.ts` 与 `permission-saved.test.ts` 的已逐条钉在 `packages/ext/src/policy/session-grant-upstream-reds.cases.ts`；`environments`、`session-permission-decline`、`command`、`command-subagent` 里的没有钉。
 
-`affected-tests --list` 判为「全部测试」，因此改按依赖关系逐个点名相关文件。各组结果见证据文件；没有跑整包测试，也没有跑 PR 门。
+没有跑整包测试，也没有跑 PR 门。
+
+## 没有证明的
+
+- 真实用户的 2.2.5 数据库没有用过，只用了生成的。升级后退回 2.2.5 不在范围内。
+- 供应商的新设置 `tls`（客户端证书）自带出口，不走出网策略代理，按围栏规则推断会连不出去。没有实测，也没有界面能设它。
+- `scripts/native-sdk-probe` 用的是旧的模型 API，在本分支上不能编译，由 SDK 一线处理。
+- 终端探针有过一次原因不明的超时，之后没有再出现。
 
 ## 其他要知道的变化
 
@@ -143,8 +151,6 @@ ADR-051 的引擎直接读写点普查（`scripts/execution-file-sites.tsv`）�
 - 解析不了的 shell 命令现在会询问，以前直接失败。
 - 引擎升级后，已登记过的 OAuth 客户端下次登录会重新登记一次。
 - 写文件被拒后模型会多跑两轮。这是扩展侧的旧问题，2.2.5 相同：`packages/ext/src/secret-mask.ts:191` 起。未在本次修改。
-- 模型底表要写成 `export const bundled = "{}"`（`packages/ui-mac/scripts/build-engine.ts:61`）；任务书里的字面量 `{}` 会让引擎起不来。
 - 引擎包里带着 `@anthropic-ai/claude-agent-sdk` 和第二份 ripgrep。插件运行时已移除，体积未处理。
 - 上游 OpenCode / Report 技能文本改动较大，Code Puppy 据其整理的技能可能要重新核对。
-- Rust 桌面读助手、模型等列表时，2.6.7 冷启动会先答空列表。握手测试没有覆盖这一点，切换前要核对。
 - ADR-047、ADR-051 正文仍写旧路径 `environment/environment.ts`，作为历史没有改写。

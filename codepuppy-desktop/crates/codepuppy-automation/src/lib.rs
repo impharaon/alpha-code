@@ -22,6 +22,7 @@ pub mod cron;
 pub mod local_time;
 pub mod runner;
 pub mod schedule;
+pub mod words;
 
 pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
@@ -31,6 +32,7 @@ pub use runner::{
     run_id_for,
 };
 pub use schedule::{Busy, CatchUpPolicy, DueAction, DueDecision, DueSlot, OverlapPolicy, ScheduleSpec, evaluate};
+pub use words::{Said, SaidTime, read_schedule};
 
 use codepuppy_contracts::entities::{
     AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,

@@ -139,6 +139,7 @@ try {
 
   // A provider that asks for a certificate, behind a proxy that asks for a name.
   const certificate = Object.fromEntries(await Promise.all(Object.entries({ native267: ts, native267RustAi: rust }).map(async ([build, host]) => [build, await clientCertificate({ host, root: root(`certificate-${build}`) })] as const)))
+  expect("a request with a client certificate goes through the proxy of the environment and shows the certificate to the provider", Object.values(certificate).every(({ holds }) => holds), certificate)
 
   // The two SDKs beside each other on every recording and on everything a request can hold.
   mkdirSync(at("roots"), { recursive: true })
@@ -167,7 +168,6 @@ try {
     sideBySide: { stepsAskedThroughTheModule, stepsNotClosed, comparisons, equal, differences, apis },
     capabilityInventory: capabilityInventory(repo),
     notVerified: [
-      ...(Object.values(certificate).every(({ holds }) => holds) ? [] : ["A request with a client certificate goes past the proxy of the environment, with either SDK: `packages/core/src/effect/client-tls` has a connection of its own. `client-certificate.ts` is the case."]),
       "Providers and gateways outside this machine. `live/run.ts` is the command for that, and what it finds is not in this receipt.",
       "Windows, and the packaged candidate. Its builder takes the module in and proves what runs (T23, T25).",
       "Production still asks its models through TypeScript (ADR-037#switch).",

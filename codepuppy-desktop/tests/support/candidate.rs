@@ -22,10 +22,11 @@ use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
-use codepuppy_desktop::{CompositionProfile, DesktopHost, HostSeams, compose_for_profile};
+use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, compose_for_profile};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
 use codepuppy_storage::packages_db::PackageInstall;
+use codepuppy_ui::Locale;
 use serde_json::{Value, json};
 
 use crate::entrypoints::{Asked, NOW, Platform, PlatformState, Reply, World, exchange, serve};
@@ -521,6 +522,11 @@ impl Machine {
     /// The Production host as the application starts it, with the activator it starts engines with. No
     /// window is open yet, and no project chosen.
     pub fn start(&self) -> (DesktopHost, Arc<ManagedEngineActivator>) {
+        self.start_in(Locale::EnUs)
+    }
+
+    /// The same on a computer whose language is `locale`.
+    pub fn start_in(&self, locale: Locale) -> (DesktopHost, Arc<ManagedEngineActivator>) {
         let world = &self.world;
         let service = || Some(world.platform.url.clone());
         let limits = ManagedLimits { start: ENGINE_PATIENCE, ..ManagedLimits::DEFAULT };
@@ -557,7 +563,7 @@ impl Machine {
             },
         };
         let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();
-        (composed.desktop_host(world.config(None)), activator)
+        (composed.desktop_host(HostConfig { locale, ..world.config(None) }), activator)
     }
 
     /// The processes of this computer that run this engine, by their command lines.

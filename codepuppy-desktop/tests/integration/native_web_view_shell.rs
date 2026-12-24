@@ -45,6 +45,7 @@ use codepuppy_ui::UiIntent;
 use codepuppy_ui::host::{AppHandle, Env};
 use entrypoints::{PATIENCE, World, opened, sign_in};
 use feature_account::{CLOSE_WALLET_COMMAND, FeatureAction, OPEN_WALLET_COMMAND};
+use supervised::is_screen_locked;
 use support::VIEWPORT;
 
 const PREVIEW: &str = "a_preview_is_drawn_in_its_place_while_its_page_is_shown";
@@ -173,12 +174,6 @@ fn until(what: &str, mut holds: impl FnMut() -> bool) {
         assert!(Instant::now() < end, "{what}");
         thread::sleep(Duration::from_millis(15));
     }
-}
-
-/// Whether the screen is locked: it shows no window then, and the system has none drawn.
-fn is_screen_locked() -> bool {
-    let console = Command::new("/usr/sbin/ioreg").args(["-n", "Root", "-d1"]).output().unwrap();
-    String::from_utf8_lossy(&console.stdout).contains("\"IOConsoleLocked\" = Yes")
 }
 
 /// Waits until a drawn window shows `what`, which it has to. On a locked screen this is not looked at, and

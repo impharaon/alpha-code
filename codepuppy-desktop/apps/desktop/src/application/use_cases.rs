@@ -13,9 +13,22 @@ pub(super) trait WindowPart: Default + 'static {
     fn forget(&mut self) -> Self {
         std::mem::take(self)
     }
+
+    /// The data root was not emptied after all: what [`Self::forget`] returned is there again, except where the
+    /// window typed or chose something since. `stayed` is whether it is still in the folder it was in then.
+    fn take_back(&mut self, left: Self, stayed: bool);
 }
 
-impl WindowPart for () {}
+impl WindowPart for () {
+    fn take_back(&mut self, (): Self, _: bool) {}
+}
+
+/// Puts `left` back into a field of a window that has nothing in it now.
+pub(super) fn put_back(now: &mut String, left: String) {
+    if now.is_empty() {
+        *now = left;
+    }
+}
 
 /// The state of a use case.
 pub(super) trait UseCase: Sized + 'static {
@@ -119,6 +132,11 @@ macro_rules! use_cases {
             /// The data root is emptied. Returns what was there.
             #[must_use]
             pub(crate) fn forget(&mut self) -> Self { Self { $($state: self.$state.forget(),)+ } }
+
+            /// It was not emptied after all: `left` is what was there.
+            pub(crate) fn take_back(&mut self, left: Self, stayed: bool) {
+                $(self.$state.take_back(left.$state, stayed);)+
+            }
         }
 
         $(

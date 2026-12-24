@@ -273,6 +273,10 @@ pub trait EngineActivatorPort: Send + Sync {
     /// that runs or starts now is not up to date from here on ([`Self::refresh_models`]). An activator that
     /// does not fence its engines has nothing to give up.
     fn folder_taken_back(&self) {}
+    /// Whether the engine still has a folder of that kind open.
+    fn has_a_folder_taken_back(&self, _instance: EngineInstanceId) -> bool {
+        false
+    }
 }
 
 /// Hears that the engine of a generation ended by itself. Called from the activator's own threads.
@@ -686,7 +690,11 @@ pub struct LazyEngine {
     taken_back: Mutex<BTreeSet<UnattendedQuestion>>,
     /// Whose keys, and which data root, tell the models without an engine.
     at_rest: Option<(Arc<AccountLink>, ResolvedDataLayout)>,
+    /// Has the engine that runs know what is switched on for a folder ([`Self::prepare_folders_with`]).
+    folders: OnceLock<Box<PrepareFolder>>,
 }
+
+type PrepareFolder = dyn Fn(&CanonicalDirectory) + Send + Sync;
 
 /// A question of a run nobody attends: the engine that asks, the session it asks for and its id.
 type UnattendedQuestion = (EngineGeneration, SessionId, ElicitationRequestId);
@@ -801,6 +809,7 @@ impl LazyEngine {
             unattended: Mutex::new(BTreeMap::new()),
             taken_back: Mutex::new(BTreeSet::new()),
             at_rest: None,
+            folders: OnceLock::new(),
         }
     }
 
@@ -826,6 +835,22 @@ impl LazyEngine {
     /// files, so it is never called from a frame, and only once the stored credentials were restored.
     pub fn stored_models(&self) -> StoredModels {
         self.at_rest.as_ref().map(|(account, layout)| account.stored_models(layout)).unwrap_or_default()
+    }
+
+    /// Has `prepare` called for a folder before a prompt or a run goes there, once the engine runs. A step the
+    /// engine begins takes the tools it knows at that moment, and what is switched on it knows only once it was
+    /// told: whatever goes out later than that finds it. It runs off the frame and may wait for the engine.
+    pub fn prepare_folders_with(&self, prepare: impl Fn(&CanonicalDirectory) + Send + Sync + 'static) {
+        // The composition hands it over once.
+        self.folders.set(Box::new(prepare)).ok();
+    }
+
+    /// Work is about to begin in `folder`, or in the engine's own.
+    pub(crate) fn prepare(&self, engine: &EngineRuntimePorts, folder: Option<&CanonicalDirectory>) {
+        let own = || engine.live.connection()?.default_directory();
+        if let (Some(prepare), Some(folder)) = (self.folders.get(), folder.or_else(own)) {
+            prepare(folder);
+        }
     }
 
     /// Hands `answers` to what starts the engines, before the first of them is started.
@@ -933,10 +958,35 @@ impl LazyEngine {
         }
     }
 
-    /// The user took a folder back that was open for good. The engine that runs keeps its fence and what it
-    /// works on; the next request that finds it idle replaces it.
+    /// The user took a folder back that was open for good. An engine that has work keeps its fence and goes on;
+    /// the next request that finds it idle replaces it. One that nothing needs ends now, with the processes it
+    /// runs inside that fence.
     pub fn folder_taken_back(&self) {
         self.activator.folder_taken_back();
+        let running: Vec<_> = {
+            let instances = self.generations.instances();
+            let known = instances.values().map(|instance| (instance.key.clone(), instance.generation, instance.engine));
+            known.collect()
+        };
+        for (key, generation, engine) in running {
+            if engine.is_some_and(|engine| self.activator.has_a_folder_taken_back(engine)) {
+                // Whether anything holds it is decided as it is stopped.
+                self.registry.expire_idle(&key, generation).ok();
+            }
+        }
+    }
+
+    /// Whether the engine that runs for `purpose` still has a folder open the user took back. Work nobody
+    /// attends does not begin on it.
+    pub(crate) fn has_a_folder_taken_back(&self, purpose: EnginePurpose) -> bool {
+        let running = self.key(purpose).ok().and_then(|key| self.generations.of_key(&key));
+        running.is_some_and(|(.., instance)| self.activator.has_a_folder_taken_back(instance))
+    }
+
+    /// The same of the engine of `generation`.
+    pub(crate) fn has_a_folder_taken_back_in(&self, generation: EngineGeneration) -> bool {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.is_some_and(|engine| self.activator.has_a_folder_taken_back(engine))
     }
 
     /// Stops the engine of `key` if it would call models the way the account did before, or write where the
@@ -1121,6 +1171,23 @@ impl LazyEngine {
         self.with_engine_at_work(demand, |engine| engine.live.connection().map(call)).ok().flatten()
     }
 
+    /// The same for what is to work inside the fence of the engine: one that still has a folder open the user
+    /// took back is waited for until it has done its work, for as long as one start may take.
+    pub fn on_connection_inside_the_fence<T>(
+        &self,
+        demand: EngineDemand,
+        call: impl FnOnce(&EngineConnectionHandle) -> T,
+    ) -> Option<T> {
+        if !self.has_a_folder_taken_back(demand.purpose) {
+            return self.on_connection(demand, call);
+        }
+        let held = match self.request(LeaseOwner::Application, demand).ok()? {
+            EngineAnswer::Ready(held) => held,
+            EngineAnswer::Starting(starting) => self.wait(&starting).ok()?,
+        };
+        self.try_using(held, |engine| engine.live.connection().map(call)).ok().flatten()
+    }
+
     /// Runs `call` on the connection to the engine of `generation`. `None` once that engine is gone:
     /// none is started in its place.
     pub fn on_connection_of<T>(
@@ -1154,6 +1221,7 @@ impl LazyEngine {
         earlier: Option<&SentCommand>,
     ) -> PromptReceipt {
         self.try_using(held, |engine| {
+            self.prepare(engine, Some(&submission.directory));
             // Held before the prompt is sent: an engine may report the end of a short turn before it
             // answers the prompt that started it.
             let message = &submission.message_id;
@@ -1632,8 +1700,11 @@ fn unanswered<E>() -> MutationFailure<E> {
 impl PromptTransportPort for LazyEngine {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
         let demand = EngineDemand::user("conversation.send");
-        self.with_engine(demand, |engine| engine.prompts.submit(submission))
-            .unwrap_or_else(|_| PromptAdmission::Rejected { failure: unanswered() })
+        let submit = |engine: &EngineRuntimePorts| {
+            self.prepare(engine, Some(&submission.directory));
+            engine.prompts.submit(submission)
+        };
+        self.with_engine(demand, submit).unwrap_or_else(|_| PromptAdmission::Rejected { failure: unanswered() })
     }
 
     fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
@@ -1797,6 +1868,7 @@ impl LazyAutomation {
 impl AutomationEnginePort for LazyAutomation {
     fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
         self.call(|engine| {
+            self.engine.prepare(engine, request.workspace_directory.as_ref());
             let staged = engine.automation.stage(request);
             if !matches!(staged, Err(MutationFailure::Definite { .. })) {
                 self.engine.turn_started_in(&request.staged.session_id, engine.generation);

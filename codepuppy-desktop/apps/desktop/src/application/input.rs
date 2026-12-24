@@ -542,8 +542,8 @@ impl DesktopHost {
         true
     }
 
-    /// Routes a key: typed text and backspace edit the focused draft, settings text field, picker
-    /// search or page text field; other keys run the command bound to them in the user's keybinds.
+    /// Takes a key for the text that has the focus: typed text and backspace edit the draft, settings text
+    /// field, picker search or page text field. Any other key is left to [`Self::run_key`].
     pub fn handle_key(&self, window: WindowId, event: &KeyEvent, focused: Option<&str>) -> bool {
         let plain = !(event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo);
         if plain
@@ -583,16 +583,7 @@ impl DesktopHost {
                 return true;
             }
         }
-        let typing = self.draft_focused(window, focused);
-        let registry = {
-            let core = self.core.borrow();
-            let settings = core.settings.shared_snapshot();
-            match &settings.ui {
-                Some(ui) => CommandRegistry::from_overrides(&ui.value.keybinds),
-                None => CommandRegistry::with_defaults(),
-            }
-        };
-        if typing && plain {
+        if plain && self.draft_focused(window, focused) {
             let action = match &event.key {
                 Key::Text(text) => Some(ModelsAction::AppendDraft(text.clone())),
                 Key::Backspace => Some(ModelsAction::DeleteBackward),
@@ -604,6 +595,12 @@ impl DesktopHost {
                 return true;
             }
         }
+        false
+    }
+
+    /// Runs the command bound to a key in the user's keybinds, if there is one.
+    pub(crate) fn run_key(&self, window: WindowId, event: &KeyEvent) -> bool {
+        let registry = CommandRegistry::from_overrides(&self.keybinds());
         match registry.lookup(event, KeyPlatform::current()) {
             Some(Command::ConversationStop) if !self.core.borrow().has_to_stop(window) => false,
             Some(command) => {
@@ -626,7 +623,7 @@ pub(super) mod tests {
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_platform::{ManagedChild, ProcessSpec};
-    use codepuppy_ui::host::{A11yRole, Mods, Runtime};
+    use codepuppy_ui::host::{A11yRole, Runtime};
     use feature_automation::INSTRUCTIONS_INPUT_KEY;
     use feature_conversation::{ATTACHMENT_INPUT, CHAT_SEARCH, COMPOSER, elicitation_input};
     use feature_models::CustomProviderField;
@@ -1055,7 +1052,7 @@ pub(super) mod tests {
         rt.frame(0.0);
         let after = drawn(&rt);
         // What neither font has, such as Chinese, is drawn in another one before and after.
-        assert!(before.contains("Inter") && !after.contains("Inter"), "{before:?} and {after:?}");
+        assert!(before.contains("System Font") && !after.contains("System Font"), "{before:?} and {after:?}");
     }
 
     #[test]
@@ -1218,6 +1215,45 @@ pub(super) mod tests {
             host.open_chat_session(window, became.session.clone()).unwrap();
         });
         assert_eq!((attached(&host, &became).len(), attached(&host, &slot)), (1, vec![String::from("留在新会话.txt")]));
+    }
+
+    /// Another new chat may have become a session meanwhile, or the window may have gone on to one: the file is of
+    /// the new chat it was dropped on, whatever that has become.
+    #[test]
+    fn a_file_dropped_on_a_new_chat_goes_to_what_that_chat_became_and_to_no_other() {
+        let host = host("drop-became");
+        let folder = Folder::new("drop-became");
+        let (mut rt, beside) = (live(&host, Surface::Conversation), live(&host, Surface::Conversation));
+        let (window, other) = (rt.state.window(), beside.state.window());
+        let write = |window, text: &str| {
+            host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+        };
+        let start = |host: &DesktopHost, window| {
+            let slot = host.draft_key(window).unwrap();
+            let directory = host.chat(window).unwrap().directory;
+            host.core.borrow_mut().send_and_admit(window, &slot, directory);
+            host.draft_key(window).unwrap()
+        };
+        write(other, "另一个窗口先发");
+        let slot = host.draft_key(window).unwrap();
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("留在这里.txt")], |host, window| {
+            let theirs = start(host, other);
+            host.open_chat_session(window, theirs.session).unwrap();
+        });
+        let shown = host.draft_key(window).unwrap();
+        assert_eq!((attached(&host, &shown), attached(&host, &slot)), (vec![], vec![String::from("留在这里.txt")]));
+
+        // Its own first message left, and it is in the next new chat by now.
+        host.open_chat_session(window, None).unwrap();
+        write(window, "这一条先发");
+        let became = std::cell::RefCell::new(None);
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("跟着走.txt")], |host, window| {
+            became.replace(Some(start(host, window)));
+            host.conversation_action(window, ConversationAction::NewChat).unwrap();
+        });
+        let became = became.take().unwrap();
+        assert_eq!(attached(&host, &became), ["跟着走.txt"], "the other one left with the message");
+        assert_eq!((host.draft_key(window), attached(&host, &slot)), (Some(slot.clone()), vec![]));
     }
 
     /// An open composition is of the chat it was begun in. The input method may end it after the window went to

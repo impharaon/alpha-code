@@ -12,8 +12,8 @@ use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_session::{
-    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, UnsentTexts,
-    classify_attachment,
+    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, StartedChat,
+    UnsentTexts, classify_attachment,
 };
 use codepuppy_ui::Message;
 
@@ -50,6 +50,26 @@ pub(super) struct ConversationScope {
     /// What each folder has for a message to name, as the engine said last.
     offers: BTreeMap<CanonicalDirectory, FolderOffers>,
     usages: ChatUsages,
+    /// Why the last send of a chat went nowhere, until it is read there or the chat sends again.
+    unsent: BTreeMap<DraftKey, Unsent>,
+    /// The new chats that became sessions in this run, in that order.
+    became: Vec<StartedChat>,
+}
+
+/// Why a message went nowhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Unsent {
+    /// It never left.
+    Stopped(SendNotice),
+    /// What its window would have been told at once, had it still been in that chat.
+    Refused(HostError),
+}
+
+/// What the conversations had of the data root as a clear began to empty it.
+pub(super) struct LeftChats {
+    session: SessionService,
+    usages: ChatUsages,
+    unsent: BTreeMap<DraftKey, Unsent>,
 }
 
 /// What a window keeps of the conversation page.
@@ -59,8 +79,6 @@ pub(crate) struct ConversationWindow {
     attachment_input: String,
     /// What the input method composes for a draft.
     composing: Option<Composition>,
-    /// A send that never reached the session domain (blocked, or no engine).
-    unsent: Option<SendNotice>,
     /// The tier selector of the conversation page is open.
     choosing_tier: bool,
     /// What the window searches the past chats for; `None` while their list is closed.
@@ -94,7 +112,21 @@ struct Composition {
     text: String,
 }
 
-impl WindowPart for ConversationWindow {}
+impl WindowPart for ConversationWindow {
+    /// How a composition that was open goes on is said by the input method.
+    fn take_back(&mut self, left: Self, _: bool) {
+        put_back(&mut self.attachment_input, left.attachment_input);
+        self.choosing_tier |= left.choosing_tier;
+        self.chat_search = self.chat_search.take().or(left.chat_search);
+        self.turned_cards.extend(left.turned_cards);
+        self.list.take_back(left.list);
+        self.chooses_files = self.chooses_files.take().or(left.chooses_files);
+        self.context_of = self.context_of.take().or(left.context_of);
+        self.info = self.info.take().or(left.info.and_then(ChatInfo::again));
+        self.exports = self.exports.take().or(left.exports);
+        self.opens = self.opens.take().or(left.opens);
+    }
+}
 
 impl ConversationWindow {
     pub(crate) const fn attachment_input(&self) -> &str {
@@ -112,10 +144,6 @@ impl ConversationWindow {
         self.composing.as_ref().filter(|open| !open.text.is_empty()).map(|open| open.at)
     }
 
-    pub(crate) const fn unsent(&self) -> Option<SendNotice> {
-        self.unsent
-    }
-
     pub(crate) fn chat_search(&self) -> Option<&str> {
         self.chat_search.as_deref()
     }
@@ -131,6 +159,8 @@ pub(super) enum ConversationEffect {
     Drain,
     /// `text` belongs to the draft of `key` again, unless something was typed there since.
     GiveBack { key: DraftKey, text: String },
+    /// A message of the chat `key` was refused, and its draft holds another one by now.
+    Refused { key: DraftKey, error: HostError },
     /// What an earlier run kept of what was typed and not sent.
     UnsentRead(UnsentTexts),
     /// A search for files is over, and more may have been typed since.
@@ -178,12 +208,37 @@ impl ConversationScope {
         self.waiting.len()
     }
 
+    /// Why the last send of the chat `key` went nowhere.
+    pub(super) fn unsent(&self, key: &DraftKey) -> Option<&Unsent> {
+        self.unsent.get(key)
+    }
+
+    /// The user read why the last send of the chat `key` went nowhere.
+    pub(super) fn unsent_read(&mut self, key: &DraftKey) {
+        self.unsent.remove(key);
+    }
+
+    /// What `asked` is by now, when `before` new chats had become sessions as it was asked: the session the new
+    /// chat of that slot became next, or what it was.
+    fn became_since(&self, asked: &DraftKey, before: usize) -> DraftKey {
+        let since = self.became.get(before..).unwrap_or_default();
+        let session = since.iter().find(|started| started.slot == *asked).map(|started| started.session.clone());
+        DraftKey { session: session.or_else(|| asked.session.clone()), ..asked.clone() }
+    }
+
+    /// The data root was emptied, and the sessions with it.
+    pub(super) fn chats_erased(&mut self) {
+        self.became.clear();
+    }
+
     /// The data root is emptied: drafts, timelines, submissions and scroll positions all go. What was
     /// written for new chats stays when it was `written_since`: it is of no chat that goes. Returns all there
     /// was.
-    pub(super) fn cleared(&mut self, written_since: bool) -> SessionService {
+    pub(super) fn cleared(&mut self, written_since: bool) -> LeftChats {
         self.waiting.retain(|send| written_since && send.key().session.is_none());
-        self.usages.forget();
+        let usages = self.usages.forget();
+        let unsent = self.unsent.clone();
+        self.unsent.retain(|key, _| written_since && key.session.is_none());
         let before = std::mem::replace(&mut self.session, SessionService::new());
         // There are none left, which nobody has to be asked for.
         self.session.apply(codepuppy_session::Command::ChatsListed(codepuppy_session::ChatListing::default())).ok();
@@ -209,21 +264,19 @@ impl ConversationScope {
         for (key, tier) in chosen_tiers {
             keep(&key, codepuppy_session::Command::SelectTier { key: key.clone(), tier });
         }
-        before
+        LeftChats { session: before, usages, unsent }
     }
 
-    /// The data root was not emptied after all: the chats are those of `before` again, and what was written
-    /// since is in their drafts behind what they had.
-    pub(super) fn returned(&mut self, before: SessionService) {
-        let since = std::mem::replace(&mut self.session, before);
+    /// The data root was not emptied after all: the chats are those of `before` again, with what was written,
+    /// attached and chosen since.
+    pub(super) fn returned(&mut self, before: LeftChats) {
+        let LeftChats { session, usages, mut unsent } = before;
+        self.usages.take_back(usages);
+        unsent.append(&mut self.unsent);
+        self.unsent = unsent;
+        let since = std::mem::replace(&mut self.session, session);
+        self.session.go_on_after(since);
         self.kept.is_uncertain();
-        for (key, draft) in &since.snapshot().drafts {
-            let had = self.session.snapshot().drafts.get(key).map_or("", |draft| draft.text.trim());
-            let text = if had.is_empty() { draft.text.clone() } else { format!("{had}\n\n{}", draft.text) };
-            if !draft.text.trim().is_empty() {
-                self.session.apply(codepuppy_session::Command::EditDraft { key: key.clone(), text }).ok();
-            }
-        }
     }
 
     /// Keeps the outcome of `control`. A transcript nobody makes has failed: its file is sent as it is.
@@ -294,19 +347,26 @@ impl ConversationScope {
 }
 
 impl Own<'_, ConversationScope> {
-    /// What is composed in the new chat of `slot` is composed in `session`, which it is from now on.
-    fn composition_follows(&mut self, slot: &DraftKey, session: &SessionId) {
+    /// The new chat of `slot` is `session` from now on, with what is said of it and composed in it.
+    fn chat_became(&mut self, slot: DraftKey, session: SessionId) {
+        let key = DraftKey { session: Some(session.clone()), ..slot.clone() };
         if let Some(open) = self.window(slot.window).and_then(|part| part.composing.as_mut())
-            && open.of.as_ref() == Some(slot)
+            && open.of.as_ref() == Some(&slot)
         {
-            open.of = Some(DraftKey { session: Some(session.clone()), ..slot.clone() });
+            open.of = Some(key.clone());
         }
+        if let Some(why) = self.unsent.remove(&slot) {
+            self.unsent.insert(key, why);
+        }
+        self.became.push(StartedChat { slot, session });
     }
 
-    /// `window` says why its last send went nowhere, or that nothing stopped it.
-    fn say_unsent(&mut self, window: WindowId, notice: Option<SendNotice>) {
-        if let Some(part) = self.window(window) {
-            part.unsent = notice;
+    /// Why the last send of the chat `key` went nowhere, or that nothing stopped it. A window that closed has
+    /// no chat to say it in.
+    fn say_unsent(&mut self, key: DraftKey, why: Option<Unsent>) {
+        match why {
+            Some(why) if self.is_open(key.window) => drop(self.unsent.insert(key, why)),
+            _ => drop(self.unsent.remove(&key)),
         }
     }
 
@@ -369,6 +429,7 @@ impl HostCore {
                     self.write_draft(key, text)?;
                 }
             }
+            ConversationEffect::Refused { key, error } => self.tell_of_send(key, error),
             ConversationEffect::UnsentRead(texts) => self.unsent_texts_read(texts),
             ConversationEffect::LookForFiles(window) => {
                 self.windows.redraw(window);
@@ -413,6 +474,7 @@ impl HostCore {
             // Discarding a draft cannot fail.
             self.conversation.session.apply(codepuppy_session::Command::DiscardDraft { key }).ok();
         }
+        self.conversation.unsent.retain(|key, _| key.window != window);
     }
 
     /// `window` typed `text` as the path of a file to attach.
@@ -427,11 +489,6 @@ impl HostCore {
         if let Some(query) = self.own::<ConversationScope>().window(window).and_then(|part| part.chat_search.as_mut()) {
             *query = text;
         }
-    }
-
-    /// The user read why the last send of `window` went nowhere.
-    pub(super) fn unsent_read(&mut self, window: WindowId) {
-        self.own::<ConversationScope>().say_unsent(window, None);
     }
 
     /// The input method composes `text` in `window`: what is open goes on in its draft, or another composition is
@@ -549,7 +606,9 @@ impl HostCore {
     pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
         self.windows.redraw_chat(&session);
         let turn = TurnChange::of(&event);
+        let name = self.conversation.snapshot().chat_name(&session);
         let outcome = self.conversation.session.apply_live_event(session.clone(), event);
+        self.show_new_name(&session, name.as_deref());
         // Only what the timeline took is news: a repeated or late event says nothing about the turn
         // that runs now.
         if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
@@ -566,6 +625,14 @@ impl HostCore {
         outcome
     }
 
+    /// Every window lists the chats of all folders by name, and shows it when `session` is not named `before` any
+    /// more.
+    fn show_new_name(&mut self, session: &SessionId, before: Option<&str>) {
+        if self.conversation.snapshot().chat_name(session).as_deref() != before {
+            self.kernel.redraw();
+        }
+    }
+
     /// Merges the history the engine returned for `session`. The end or the start of a turn may be
     /// among what the stream missed, so the turn is taken from the merged timeline.
     pub(super) fn history_arrived(
@@ -575,7 +642,9 @@ impl HostCore {
     ) -> Result<MergeReport, HostError> {
         self.windows.redraw_chat(&session);
         let generation = snapshot.generation;
+        let name = self.conversation.snapshot().chat_name(&session);
         let report = self.conversation.session.apply_history(session.clone(), snapshot)?;
+        self.show_new_name(&session, name.as_deref());
         let timeline = self.conversation.snapshot().timelines.get(&session);
         match timeline.map(SessionTimeline::status) {
             Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
@@ -655,21 +724,8 @@ impl HostCore {
         DropTarget {
             draft: self.draft_key(window),
             account_epoch: self.fence().account_epoch,
-            sessions: self.conversation.snapshot().admitted.keys().cloned().collect(),
+            started: self.conversation.became.len(),
         }
-    }
-
-    /// The draft that files dropped on `target` go to, with `window` in the chat `shown` by now: the one
-    /// they were dropped on, or the one of the session that a new chat became since. Without a folder
-    /// open there was none, and it is the first chat the window has.
-    fn dropped_on(&self, target: &DropTarget, shown: Option<&DraftKey>) -> Option<DraftKey> {
-        let Some(asked) = &target.draft else { return shown.cloned() };
-        let admitted = &self.conversation.snapshot().admitted;
-        let became = shown.filter(|now| {
-            let started = |session| admitted.contains_key(session) && !target.sessions.contains(session);
-            asked.session.is_none() && now.workspace == asked.workspace && now.session.as_ref().is_some_and(started)
-        });
-        Some(became.unwrap_or(asked).clone())
     }
 
     /// Attaches `files` to the chat they were dropped on, whichever chat `window` is in by now. The
@@ -681,7 +737,9 @@ impl HostCore {
         files: Vec<PathBuf>,
     ) -> Result<(), HostError> {
         let shown = self.draft_key(window);
-        let key = self.dropped_on(target, shown.as_ref());
+        // Without a folder open they were dropped on no chat, and it is the first one the window has.
+        let asked = target.draft.as_ref().map(|asked| self.conversation.became_since(asked, target.started));
+        let key = asked.or_else(|| shown.clone());
         let stays = key == shown;
         if stays {
             self.switch_surface(window, Surface::Conversation);
@@ -837,13 +895,18 @@ impl HostCore {
         self.start_engine_for(window, owner, "conversation.open", Wanted::History(session.clone()))
     }
 
-    pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
+    pub(super) fn conversation_props(
+        &self,
+        window: WindowId,
+        state: &WindowState,
+        settings: &SettingsSnapshot,
+    ) -> feature_conversation::ViewProps {
         let (key, part) = (self.draft_key(window), state.parts.conversation());
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
         let approval = self.approvals.view().shown_in(state);
         let snapshot = self.conversation.snapshot();
-        // The committed preference, which every frame reads again: an edit applies once it landed.
-        let general = ui_value(&self.settings.shared_snapshot()).general;
+        // The committed preference: an edit applies once it landed.
+        let general = ui_value(settings).general;
         let show_reasoning = general.show_reasoning_summaries;
         let preedit = part.preedit(key.as_ref()).map(str::to_owned);
         let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit, show_reasoning);
@@ -992,8 +1055,9 @@ impl HostCore {
     /// The question a press in `window` is about: the one it shows, unless its last frame drew another.
     fn pressed_elicitation(&self, window: WindowId) -> Option<ElicitationRequestId> {
         let shown = self.elicitation_in(window)?.prompt.id.clone();
-        let drawn = self.windows.get(&window)?.presented.as_ref();
-        drawn.is_none_or(|drawn| drawn.elicitation.as_ref() == Some(&shown)).then_some(shown)
+        let state = self.windows.get(&window)?;
+        let is_pressed = state.presented.is_none() || state.pressed(|drawn| drawn.elicitation.as_ref()) == Some(&shown);
+        is_pressed.then_some(shown)
     }
 
     /// Tells the engine what the user made of the question `window` shows, once and off this thread. The
@@ -1078,10 +1142,10 @@ impl DesktopHost {
         let (scroll, action) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let mut props = core.conversation_props(window, state);
-            if let Some(drawn) = &state.presented {
+            let mut props = core.conversation_props(window, state, &core.settings.shared_snapshot());
+            if state.presented.is_some() {
                 // The press was made on the list as it was drawn.
-                props.chats.clone_from(&drawn.chats);
+                props.chats = state.pressed(|drawn| drawn.chats.as_ref()).cloned();
             }
             let scroll = feature_conversation::scroll_intent(&props, intent);
             (scroll, feature_conversation::intent_action(&props, intent))
@@ -1102,7 +1166,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
         let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let page = core.conversation_props(window, state);
+        let page = core.conversation_props(window, state, &core.settings.shared_snapshot());
         let anchor = conversation_binding::anchor_after(&page, core.conversation.snapshot(), &session, scroll);
         let viewport = ViewportKey { window, session };
         core.conversation.session.apply(codepuppy_session::Command::SetScrollAnchor { viewport, anchor })?;

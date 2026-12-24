@@ -24,7 +24,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
-use codepuppy_platform::proxy::DirectDialer;
+use codepuppy_platform::proxy::UserProxyDialer;
 use codepuppy_platform::system::SystemFailure;
 use codepuppy_platform::system::files::{Handed, SystemFiles, SystemFilesPort};
 use codepuppy_platform::web_surface::{
@@ -109,7 +109,8 @@ impl HostSeams {
         let mut run = [0_u8; 16];
         OsSecretSource.fill(&mut run).ok();
         let documents = PolicyJsonStores::new(&resolved, Arc::new(PlatformWriteHardening));
-        let egress = EgressDesk::new(documents, Arc::clone(&clock), Arc::clone(&ids), Arc::new(DirectDialer), run);
+        let egress =
+            EgressDesk::new(documents, Arc::clone(&clock), Arc::clone(&ids), Arc::new(UserProxyDialer::default()), run);
         Ok(HostSeams {
             ids,
             clock,
@@ -685,6 +686,10 @@ impl WalletPagePort for WalletSurface {
 
 // ── construction ─────────────────────────────────────────────────────────────────────────────
 
+/// The name of the entries of this application in the system's key store. A clear leaves them, which the settings
+/// page says with this name ([`codepuppy_ui::Message::SettingsClearKeepsKey`]).
+pub const KEY_SERVICE: &str = "com.tide.codepuppy.desktop";
+
 /// The key store entry of the data root of `layout`: neither channels nor data roots share a key. The root a
 /// channel has by itself is named after the channel, any other also after its own path.
 fn key_label(layout: &DataRootLayout) -> Result<KeyStoreLabel, CompositionError> {
@@ -702,7 +707,7 @@ fn key_label(layout: &DataRootLayout) -> Result<KeyStoreLabel, CompositionError>
         let digest = codepuppy_platform::crypto::sha256(root.as_os_str().as_encoded_bytes()).to_hex();
         format!("{channel}.{}", digest.get(..16).unwrap_or_default())
     };
-    KeyStoreLabel::new("com.tide.codepuppy.desktop", account)
+    KeyStoreLabel::new(KEY_SERVICE, account)
         .map_err(|_| CompositionError::MissingProvider { capability: "account.sign-in", port: "CredentialSealer" })
 }
 
@@ -892,6 +897,14 @@ mod tests {
     fn account(channel: BuildChannel, root: &Path) -> String {
         let root = codepuppy_contracts::layout::DataRoot::new(root).unwrap();
         key_label(&DataRootLayout { channel, root }).unwrap().account().to_owned()
+    }
+
+    #[test]
+    fn the_page_that_clears_names_the_entry_that_stays() {
+        for locale in [codepuppy_ui::Locale::ZhCn, codepuppy_ui::Locale::EnUs] {
+            let said = codepuppy_ui::I18nCatalog::new(locale).text(codepuppy_ui::Message::SettingsClearKeepsKey);
+            assert!(said.contains(KEY_SERVICE), "{said}");
+        }
     }
 
     #[test]

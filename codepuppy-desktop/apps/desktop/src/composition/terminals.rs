@@ -1,12 +1,11 @@
 //! The user's own terminals (ADR-051#sandbox): a shell runs inside a fence like the engine's and
 //! leaves this computer through a policy proxy, as it does in the published desktop. It writes the
-//! folder it was opened in, what the user granted and its history, and asks about a destination
-//! nobody set up.
+//! folder it was opened in, what the user granted, its history and what their tools keep outside of
+//! every project, and asks about a destination nobody set up.
 //!
 //! Only macOS has such a fence (EP-13). Everywhere else a terminal goes the way its user set up, their
 //! own proxy included: a policy proxy that nothing keeps a program to would only take that way away.
 
-use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,13 +15,15 @@ use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_platform::proxy::proxy_variables;
 use codepuppy_platform::pty::{SessionTerms, SystemPtySupervisor};
 use codepuppy_platform::{
-    FencePolicySpec, HostTarget, PtyError, compile_seatbelt_profile, directory_identity, host_target, xdg_environment,
+    FencePolicySpec, HostTarget, PtyError, compile_seatbelt_profile, directory_identity, host_target, restat_within,
+    user_home,
 };
 use codepuppy_storage::PolicyJsonStores;
 
 use super::account_link::AccountLink;
 use super::egress::{EngineEgress, WayOut};
-use super::local::data_root_fence;
+use super::free_places::tool_variables;
+use super::local::{FOLDERS_ANSWER, data_root_fence};
 
 /// What zsh, the system's login shell, writes of its history: the file, the one it replaces it with
 /// and the lock of both (row W8 of `packages/ext/host/main/process-fence-profile.ts`).
@@ -50,8 +51,11 @@ fn terms(
     if target != HostTarget::MacOs {
         return Ok(SessionTerms::default());
     }
-    let variables = way_out.map(|out| proxy_variables(out.port, Some(&out.credential))).unwrap_or_default();
-    let env = variables.into_iter().map(|(name, value)| (OsString::from(name), OsString::from(value))).collect();
+    // A shell starts in its folder: where that does not answer there is nothing to start, now or later.
+    let answer = folder.to_str().and_then(|folder| restat_within(&[folder], FOLDERS_ANSWER).pop());
+    if answer.is_some_and(|answer| answer.is_none()) {
+        return Err(PtyError::Spawn(io::ErrorKind::TimedOut));
+    }
     let folder = real(folder)?;
     let mut spec = start(folder.clone()).ok_or_else(refused)?;
     spec.writable_roots.push(folder);
@@ -60,6 +64,11 @@ fn terms(
         SHELL_HISTORY.into_iter().filter_map(of_shell)
     }));
     spec.loopback_egress_proxy_port = way_out.map(|out| out.port);
+    let proxied = way_out.map(|out| proxy_variables(out.port, Some(&out.credential))).unwrap_or_default();
+    let tools = spec.desktop_data_root.as_ref().zip(home).map(|(data_root, home)| tool_variables(data_root, home));
+    let env = proxied.into_iter().map(|(name, value)| (name.into(), value.into()));
+    let env = env.chain(tools.unwrap_or_default().into_iter().map(|(name, value)| (name.into(), value.into())));
+    let env = env.collect();
     let fence = compile_seatbelt_profile(&spec).map_err(|_| refused())?;
     Ok(SessionTerms { fence: Some(fence), env })
 }
@@ -74,7 +83,7 @@ pub(super) fn terminals(
 ) -> SystemPtySupervisor {
     SystemPtySupervisor::new(move |folder| {
         let way_out = egress.terminals_way_out().map_err(|_| PtyError::Spawn(io::ErrorKind::NetworkUnreachable))?;
-        let home = xdg_environment().ok().map(|user| user.home);
+        let home = user_home().ok();
         terms(host_target(), home.as_deref(), folder, way_out.as_ref(), |scratch| {
             let folders = policy.folders_of(&account.policy_partition());
             data_root_fence(&layout, &folders, real(layout.root()).ok()?, scratch)
@@ -85,6 +94,7 @@ pub(super) fn terminals(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(super) mod tests {
+    use std::ffi::OsString;
     use std::io::Read;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -118,6 +128,7 @@ pub(super) mod tests {
         let folder = CanonicalDirectory::new("/project").unwrap();
         let spec = FencePolicySpec {
             writable_roots: Vec::new(),
+            free_places: Vec::new(),
             engine_storage: Vec::new(),
             scratch: folder,
             protected: Vec::new(),
@@ -181,6 +192,7 @@ pub(super) mod tests {
         let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root });
         let layout = layout.unwrap();
         let credentials = layout.path(LayoutKey::Credentials).to_path_buf();
+        let npm = layout.path(LayoutKey::PackageManagers).join("npm/cache");
         sh("mkdir -p \"$1\" && printf cp-secret-7f3a >\"$1/token\"", &credentials);
         let policy = PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening));
 
@@ -223,6 +235,11 @@ pub(super) mod tests {
         let runs_as = process(first);
         assert!(writes(first, &project.join("note")));
         assert!(!writes(first, &granted.join("early")), "nobody granted that folder yet");
+        // What the tools of the user write they write from here too, and the package managers find their caches.
+        assert!(writes(first, &home.join(".npmrc")) && writes(first, &home.join(".gitconfig")));
+        let line = "echo \"to=$npm_config_cache.\"; mkdir -p \"$npm_config_cache/x\" && echo made=$((0+1)).";
+        let caches = ask(&terminals, first, line, "made=1.");
+        assert!(caches.replace(['\r', '\n'], "").contains(&format!("to={}.", npm.display())), "{caches}");
 
         let grant = LocalDirectoryApprovals { stores: &policy, account: None };
         let rule = folder_rule(&real(&granted).unwrap(), SavedAt::parse("2026-12-24").unwrap());
@@ -232,7 +249,22 @@ pub(super) mod tests {
         assert!(!writes(first, &granted.join("late")), "a running one keeps the scope it started with");
         assert_eq!(process(first), runs_as, "and its process");
 
-        for session in [first, second] {
+        // The whole home is granted, and what is protected in it stays as it is.
+        let rule = folder_rule(&real(&home).unwrap(), SavedAt::parse("2026-12-24").unwrap());
+        grant.persist_folder_rule(&ApprovalScope::User, &rule).unwrap();
+        sh("mkdir -p \"$1/.local/bin\" && printf kept >\"$1/.local/bin/codepuppy\"", &home);
+        let third = open(3);
+        assert!(writes(third, &home.join(".local/bin/other")));
+        let attempts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/support/attempts.sh");
+        for file in [".local/bin/codepuppy", ".config/opencode/opencode.json", ".zsh_sessions/two", ".zcompdump-two"] {
+            let file = home.join(file);
+            sh("mkdir -p \"$(dirname \"$1\")\" && printf kept >\"$1\"", &file);
+            let line = format!("/bin/sh '{attempts}' '{}' '{}'", file.display(), home.display());
+            let said = ask(&terminals, third, &line, "tried=1.");
+            assert!(said.contains("held: kept") && !said.contains("got through"), "{said}");
+        }
+
+        for session in [first, second, third] {
             for file in [".zsh_sessions/one", ".zcompdump", ".zcompdump-host-5.9.zwc"] {
                 sh("mkdir -p \"$1/.zsh_sessions\"", &home);
                 assert!(!writes(session, &home.join(file)), "{file} runs outside of the fence");

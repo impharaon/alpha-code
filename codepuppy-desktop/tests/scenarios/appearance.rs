@@ -17,7 +17,6 @@ mod support;
 mod wave2;
 
 use codepuppy_contracts::layout::LayoutKey;
-use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{ColorMode, Command, Message, Node};
@@ -159,7 +158,7 @@ fn a_scheme_that_could_not_be_saved_changes_no_window_and_can_be_picked_again() 
     let allow = |mode| std::fs::set_permissions(&world.root.path, std::fs::Permissions::from_mode(mode)).unwrap();
     allow(0o500);
     press(&mut first, SYSTEM);
-    let refused = Some(Message::settings_error(SettingsWriteError::WriteFailed).key());
+    let refused = Some(Message::AppDataNoPermission.key());
     until(&mut first, "the refusal", |rt| says(rt, "settings/error") == refused);
     allow(0o700);
     assert_eq!((looks(&mut first), looks(&mut second)), (ColorMode::Light, ColorMode::Dark));

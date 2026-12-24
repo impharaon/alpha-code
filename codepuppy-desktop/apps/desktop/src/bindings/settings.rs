@@ -4,19 +4,24 @@
 //! domain.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
-use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError};
+use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority};
 use codepuppy_models::{ModelRecoveryAction, Snapshot as ModelsSnapshot, preferred_model_ref};
-use codepuppy_settings::{CapabilityDocument, DocumentState, SettingsService, Snapshot as SettingsSnapshot};
+use codepuppy_settings::{
+    CapabilityDocument, CapabilityEditError, DocumentState, DomainError as SettingsError, SettingsService,
+    Snapshot as SettingsSnapshot,
+};
 use codepuppy_ui::host::KeyPlatform;
-use codepuppy_ui::{ShortcutReport, ThemeChoice};
+use codepuppy_ui::{Message, ShortcutReport, ThemeChoice};
 use feature_settings::{
-    CapabilityDocumentStatus, CapabilityDocumentView, DocumentHealth, EndpointKind, FeatureAction as SettingsAction,
-    MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ModelOption, SavedRuleView, SettingsSectionTab,
-    SettingsTextField, ViewProps as SettingsProps,
+    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, DocumentHealth, EndpointKind,
+    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ModelOption,
+    SavedRuleView, SettingsSectionTab, SettingsTextField, ViewProps as SettingsProps,
 };
 
-use crate::application::WindowMemory;
+use super::status;
+use crate::application::{HostError, WindowMemory};
 use crate::composition::{SettingsPortsBox, short_revision};
 
 /// The notification sounds that ship with the desktop, in the order the page offers them. The
@@ -78,8 +83,8 @@ pub type DesktopSettings = SettingsService<SettingsPortsBox>;
 pub enum SettingsEffect {
     /// The domain accepted the request (`changed` is false when the value was already current).
     Committed { changed: bool },
-    /// The domain refused it; the page shows the reason.
-    Refused(SettingsWriteError),
+    /// It was not made; the page shows the reason.
+    Refused(HostError),
 }
 
 pub const fn health(state: DocumentState) -> DocumentHealth {
@@ -107,7 +112,8 @@ fn new_chat_options(models: &ModelsSnapshot) -> Vec<ModelOption> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSettings {
     pub section: SettingsSectionTab,
-    pub last_error: Option<SettingsWriteError>,
+    /// Why the window's last edit was refused.
+    pub refused: Option<HostError>,
     /// The scheme picked in the window while the settings could not be read.
     pub unsaved_scheme: Option<ThemeChoice>,
     pub memory: MemoryProjectionView,
@@ -116,6 +122,8 @@ pub struct WindowSettings {
     pub saved_rules: Vec<SavedRuleView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
+    /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
+    pub keychain: bool,
     pub clearing: bool,
     /// What the window typed into text fields and has not applied.
     pub text_drafts: BTreeMap<SettingsTextField, String>,
@@ -123,15 +131,21 @@ pub struct WindowSettings {
     pub composing: Option<(SettingsTextField, String)>,
 }
 
-/// The capability document as one window shows it: `stored` as last read, and the window's own `typed`
-/// text, which may be on its way to the disk.
+/// The capability document in `file` as one window shows it: `stored` as last read, and the window's own
+/// `typed` text, which may be on its way to the disk.
 pub fn capability_view(
-    stored: &Result<CapabilityDocument, SettingsWriteError>,
+    stored: &Result<CapabilityDocument, CapabilityEditError>,
     typed: Option<&String>,
     saving: bool,
+    file: &Path,
 ) -> CapabilityDocumentView {
-    let Ok(stored) = stored else {
-        return CapabilityDocumentView { status: CapabilityDocumentStatus::Unavailable, text: String::new() };
+    let problem = |reason| Some(CapabilityProblemView { reason, file: file.display().to_string() });
+    let stored = match stored {
+        Ok(stored) => stored,
+        Err(error) => {
+            let (status, text) = (CapabilityDocumentStatus::Unavailable, String::new());
+            return CapabilityDocumentView { status, text, problem: problem(status::capability_error(error)) };
+        }
     };
     let text = typed.unwrap_or(&stored.text).clone();
     let status = if saving {
@@ -141,7 +155,19 @@ pub fn capability_view(
     } else {
         CapabilityDocumentStatus::Edited
     };
-    CapabilityDocumentView { status, text }
+    // It is the text of this page that mends it.
+    let problem = if stored.is_usable { None } else { problem(Message::SettingsCapabilityBroken) };
+    CapabilityDocumentView { status, text, problem }
+}
+
+/// What the page says of the window's last edit, which `refused` kept from being made. The document it asks
+/// to repair may be whole again by now, repaired in another window: then it is one that changed.
+fn last_error(refused: &HostError, health: DocumentHealth) -> Message {
+    let needs_repair = matches!(refused, HostError::Settings(SettingsError::DocumentCorrupt));
+    if needs_repair && health == DocumentHealth::Healthy {
+        return Message::SettingsErrorRevisionConflict;
+    }
+    status::window_error(refused)
 }
 
 /// Full page props from the published snapshots and the window's own state. `models` is the
@@ -161,10 +187,11 @@ pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: Windo
         capability: window.capability,
         saved_rules: window.saved_rules,
         os_sandbox: window.os_sandbox,
+        keychain: window.keychain,
         clearing: window.clearing,
         needs_credit: models.selected_recovery() == Some(ModelRecoveryAction::ShowExistingBillingEntry),
         revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
-        last_error: window.last_error,
+        last_error: window.refused.as_ref().map(|refused| last_error(refused, health(settings.state))),
         unsaved_scheme: window.unsaved_scheme,
         new_chat_options: new_chat_options(models),
         sound_options: BUILT_IN_SOUNDS.iter().map(|sound| (*sound).to_owned()).collect(),
@@ -215,7 +242,7 @@ pub fn apply(
             };
             match service.patch_endpoints(&patch) {
                 Ok(snapshot) => (SettingsEffect::Committed { changed: true }, snapshot.ui),
-                Err(error) => (SettingsEffect::Refused(error.code()), None),
+                Err(error) => (SettingsEffect::Refused(error.into()), None),
             }
         }
     }
@@ -235,15 +262,16 @@ fn committed(
 ) -> (SettingsEffect, Option<SettingsAuthority>) {
     match result {
         Ok(success) => (SettingsEffect::Committed { changed: success.changed }, Some(success.authority)),
-        Err(rejection) => (SettingsEffect::Refused(rejection.code), None),
+        Err(rejection) => (SettingsEffect::Refused(SettingsError::from(rejection).into()), None),
     }
 }
 
 /// The memory section of the settings page, as one window shows it.
 pub fn memory_view(memory: &WindowMemory) -> MemoryProjectionView {
     let Some(base) = &memory.base else {
+        let reason = memory.unread.as_ref().map_or(Message::SettingsMemoryUnavailable, status::window_error);
         return MemoryProjectionView {
-            status: MemoryProjectionStatus::Unavailable,
+            status: MemoryProjectionStatus::Unavailable(reason),
             text: String::new(),
             candidates: Vec::new(),
         };
@@ -252,6 +280,8 @@ pub fn memory_view(memory: &WindowMemory) -> MemoryProjectionView {
         MemoryProjectionStatus::Conflict
     } else if memory.writing > 0 {
         MemoryProjectionStatus::Pending
+    } else if let Some(refused) = memory.refused.error() {
+        MemoryProjectionStatus::NotSaved(status::window_error(refused))
     } else {
         MemoryProjectionStatus::Synced
     };
@@ -281,6 +311,16 @@ mod tests {
         assert_eq!(endpoint_patch(&current, &SettingsAction::SetFontSize(14)), None);
     }
 
+    /// Trying again never helps a damaged document, and it is no matter of this window alone who repairs it.
+    #[test]
+    fn a_damaged_document_is_to_be_repaired_until_it_is() {
+        let damaged = HostError::Settings(SettingsError::DocumentCorrupt);
+        for health in [DocumentHealth::UiInvalid, DocumentHealth::Corrupt] {
+            assert_eq!(last_error(&damaged, health), Message::SettingsErrorNeedsRepair, "{health:?}");
+        }
+        assert_eq!(last_error(&damaged, DocumentHealth::Healthy), Message::SettingsErrorRevisionConflict);
+    }
+
     #[test]
     fn only_a_chosen_model_without_credit_is_answered_with_the_account_page() {
         use codepuppy_contracts::entities::AccountEpoch;
@@ -290,12 +330,13 @@ mod tests {
             let models = ModelsSnapshot { selected_invalid, ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
             let window = WindowSettings {
                 section: SettingsSectionTab::Models,
-                last_error: None,
+                refused: None,
                 unsaved_scheme: None,
                 memory: memory_view(&WindowMemory::default()),
                 capability: None,
                 saved_rules: Vec::new(),
                 os_sandbox: true,
+                keychain: true,
                 clearing: false,
                 text_drafts: BTreeMap::new(),
                 composing: None,

@@ -21,6 +21,15 @@ pub(super) struct ComposerList {
     files: FileSearch,
 }
 
+impl ComposerList {
+    /// Where the keys were and at which text it was closed in `left`, unless it was closed at one since.
+    pub(super) fn take_back(&mut self, left: Self) {
+        if self.closed_at.is_none() {
+            (self.closed_at, self.marked) = (left.closed_at, left.marked);
+        }
+    }
+}
+
 #[derive(Default)]
 struct FileSearch {
     /// What `found` was found for, and where.

@@ -27,10 +27,7 @@ use super::extensions_host::{
 use super::local_import::read_import;
 use super::receipts::nothing;
 use super::*;
-use crate::runtime::CacheCounters;
 use crate::windows::PageTextField;
-
-mod capabilities;
 
 /// The extensions ledger and where it opens from; page presses change it on the background lane.
 pub(super) struct ExtensionsScope {
@@ -51,8 +48,6 @@ pub(super) struct ExtensionsScope {
     fetching: usize,
     /// The presses that wait for an install another one began.
     joined: Vec<(Press, AwaitedInstall)>,
-    /// What the installed packages offer, for sends.
-    capabilities: CapabilityCache,
     /// How often a window pressed for something that is answered later.
     presses: u64,
 }
@@ -72,7 +67,17 @@ pub struct CustomizationWindow {
     said: Option<Message>,
 }
 
-impl WindowPart for CustomizationWindow {}
+impl WindowPart for CustomizationWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        put_back(&mut self.import_input, left.import_input);
+        self.waiting.extend(left.waiting);
+        self.said = self.said.take().or(left.said);
+        // What was typed is of the entry that is selected.
+        if self.selected.is_none() && self.channel == CustomizationChannel::default() {
+            (self.channel, self.selected, self.option_drafts) = (left.channel, left.selected, left.option_drafts);
+        }
+    }
+}
 
 impl CustomizationWindow {
     pub const fn channel(&self) -> CustomizationChannel {
@@ -204,7 +209,6 @@ impl ExtensionsScope {
             swept: None,
             fetching: 0,
             joined: Vec::new(),
-            capabilities: CapabilityCache::default(),
             presses: 0,
         }
     }
@@ -240,6 +244,14 @@ impl ExtensionsScope {
     fn look_again(&mut self) {
         let look = self.lock().look();
         self.show(look);
+    }
+
+    /// Shows what a look at the host found, unless a later one is shown already.
+    fn show(&mut self, look: ExtensionsLook) {
+        let ExtensionsLook { number, view } = look;
+        if number > self.seen {
+            (self.seen, self.view) = (number, view);
+        }
     }
 
     /// The lane for what a plugin needs of the outside besides its files: theirs, or `beside` while those of
@@ -668,7 +680,8 @@ impl HostCore {
     /// Runs an extensions change on the UI thread after the worker finished, and publishes it.
     pub(super) fn extensions_inline<T>(&mut self, act: impl FnOnce(&mut ExtensionsHost, &dyn ClockPort) -> T) -> T {
         self.finish_jobs();
-        let clock = Arc::clone(&self.kernel.clock);
+        let (clock, writes) = (Arc::clone(&self.kernel.clock), Arc::clone(&self.kernel.writes));
+        let _writing = writes.enter(|_| {});
         let (result, look) = act_and_look(&self.extensions.host, |host| act(host, clock.as_ref()));
         self.extensions.show(look);
         self.kernel.redraw();
@@ -908,7 +921,13 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            feature_customization::intent_action(&core.customization_props(window, state), intent)
+            let mut props = core.customization_props(window, state);
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.customization());
+            if let Some(drawn) = drawn {
+                // What was typed counts as it is now.
+                props = feature_customization::ViewProps { import_path: props.import_path, ..drawn.clone() };
+            }
+            feature_customization::intent_action(&props, intent)
         };
         match action {
             Some(action) => self.customization_action(window, action),
@@ -1140,9 +1159,9 @@ impl DesktopHost {
         self.core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(loaded));
     }
 
-    /// What reading and reusing the capability snapshot cost so far.
-    pub fn capability_counters(&self) -> CacheCounters {
-        self.core.borrow().extensions.capabilities.counters()
+    /// How many package manifests were read from the ledger so far. A send reads none.
+    pub fn manifest_scans(&self) -> u64 {
+        self.core.borrow().extensions.lock().manifest_scans()
     }
 
     /// What the engine adapter knows about a connector.
@@ -1948,7 +1967,7 @@ mod tests {
         let desk = Desk::new("alone");
         let mut rt = desk.start_alone();
         press(&mut rt, "customization/refresh");
-        assert_eq!(failure(&rt), Some(Message::AppOperationFailed.key()));
+        assert_eq!(failure(&rt), Some(Message::AppServiceMissing.key()));
         assert_eq!(notice(&rt), None);
     }
 
@@ -2827,6 +2846,9 @@ mod tests {
                     }
                 }
                 until(&mut rt, &case, |_| desk.web.times(&offer.address()) > fetched);
+                // Its files do not come yet, so whoever holds it from now on came to wait for it.
+                let holds = |rt: &Runtime<WindowShell>| host(rt).core.borrow().extensions_host().who_hold_the_install();
+                let before = holds(&rt);
                 match then {
                     Page(window) => press_install(&rt, window),
                     Chat => {
@@ -2835,10 +2857,9 @@ mod tests {
                         chats.push(std::thread::spawn(move || answers.answer(&engine(), &request)));
                     }
                 }
-                let asked = std::time::Instant::now();
                 until(&mut rt, &case, |rt| {
                     assert!(page(rt).find("customization/request").is_none(), "{case}: nobody is asked again");
-                    asked.elapsed() > Duration::from_millis(150)
+                    holds(rt) > before
                 });
                 desk.web.stall(None);
                 settle(&mut rt);

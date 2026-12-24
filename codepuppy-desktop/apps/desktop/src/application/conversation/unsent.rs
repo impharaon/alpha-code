@@ -40,6 +40,8 @@ impl ConversationScope {
             waiting: Vec::new(),
             offers: BTreeMap::new(),
             usages: ChatUsages::default(),
+            unsent: BTreeMap::new(),
+            became: Vec::new(),
         };
         if !is_staged {
             let texts = scope.kept.store.read();

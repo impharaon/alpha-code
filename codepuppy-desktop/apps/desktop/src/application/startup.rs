@@ -162,7 +162,8 @@ impl HostCore {
             LaneName::Host => self.restore_extensions(),
             LaneName::Automation => self.restore_schedule(),
             LaneName::Account => self.restore_account(),
-            LaneName::Decision
+            LaneName::Request(_)
+            | LaneName::Decision
             | LaneName::Prompt
             | LaneName::Control
             | LaneName::Cloud
@@ -378,6 +379,9 @@ impl HostCore {
         self.kernel.has_ended = true;
         let mut left = LeftWork::default();
         self.end_settings(&mut left);
+        let waiting = self.end_look_ups();
+        left.count(&waiting);
+        self.absorb_jobs(waiting);
         for lane in LaneName::ALL {
             let ended = self.lane(lane).end();
             left.count(&ended);

@@ -50,6 +50,7 @@ use codepuppy_session::tool_display::{
 };
 use codepuppy_session::{AttachmentRef, MediaKind, PrefetchKey, TranscriptPrefetchState};
 use codepuppy_storage::PolicyDocument;
+use codepuppy_ui::components::Markdown;
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, approval_part_key};
 use feature_conversation::{COMPOSER, TimelineScroll};
@@ -83,11 +84,11 @@ fn badge(page: &Node, key: &str) -> Option<String> {
     }
 }
 
-/// What the body or title of a timeline row reads. An answer has its links in it.
+/// What the body or title of a timeline row reads. An answer is Markdown.
 fn said<'a>(page: &'a Node, row: &str) -> Option<&'a str> {
     match page.find(&format!("{row}:body")) {
-        Some(Node::Text { text, .. } | Node::LinkedText { text, .. }) => Some(text),
-        _ => None,
+        Some(Node::Text { text, .. }) => Some(text),
+        other => <&Markdown>::try_from(other?).ok().map(|answer| answer.text.as_str()),
     }
 }
 

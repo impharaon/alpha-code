@@ -21,10 +21,12 @@ pub trait WriteHardening: Send + Sync {
 /// Maximum number of exclusive temporary names tried before giving up.
 const TEMP_ATTEMPTS: u32 = 64;
 
-pub(crate) fn classify(error: &io::Error) -> StorageFailure {
+/// The kind of `error`, which decides what gets the user out of it.
+pub fn classify(error: &io::Error) -> StorageFailure {
     match error.kind() {
         ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => StorageFailure::PermissionDenied,
-        ErrorKind::IsADirectory | ErrorKind::NotADirectory => StorageFailure::NotAFile,
+        // A file where a folder belongs is there already when the folder is made.
+        ErrorKind::IsADirectory | ErrorKind::NotADirectory | ErrorKind::AlreadyExists => StorageFailure::NotAFile,
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => StorageFailure::StorageFull,
         ErrorKind::Interrupted => StorageFailure::Interrupted,
         _ => StorageFailure::Other,

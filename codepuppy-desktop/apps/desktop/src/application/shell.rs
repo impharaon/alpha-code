@@ -49,7 +49,17 @@ pub(crate) struct ShellWindow {
     before_settings: Option<Surface>,
 }
 
-impl WindowPart for ShellWindow {}
+impl WindowPart for ShellWindow {
+    /// What a dialog had asked of the engine went on without it.
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.expanded.extend(left.expanded);
+        self.shows_archived |= left.shows_archived;
+        self.revealed = self.revealed.take().or(left.revealed);
+        self.dialog = self.dialog.take().or(left.dialog.filter(|dialog| !dialog.is_busy));
+        self.notice = self.notice.or(left.notice);
+        self.before_settings = self.before_settings.or(left.before_settings);
+    }
+}
 
 impl ShellWindow {
     pub(crate) const fn expanded(&self) -> &BTreeSet<CanonicalDirectory> {
@@ -190,9 +200,10 @@ impl HostCore {
     }
 
     /// Hands the changes of the arrangement to the lane that writes them; what it does not take is offered
-    /// again on the next poll.
+    /// again on the next poll, and so it is once a clear is over: until then it may remove what is stored.
     fn write_arrangement(&mut self) {
-        if !self.shell.is_known || self.shell.is_writing || self.shell.unwritten.is_empty() {
+        let is_due = self.shell.is_known && !self.shell.is_writing && !self.shell.unwritten.is_empty();
+        if !is_due || self.data_clear.is_running() {
             return;
         }
         let (store, changes) = (self.shell.app_state.clone(), self.shell.unwritten.clone());

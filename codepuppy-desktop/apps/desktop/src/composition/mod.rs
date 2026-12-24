@@ -54,6 +54,7 @@ pub mod account_link;
 pub mod connectors;
 pub mod egress;
 pub mod engine;
+mod free_places;
 pub mod local;
 pub mod managed_engine;
 mod pinned_files;
@@ -356,7 +357,17 @@ impl Composition {
         let host = DesktopHost::assemble(parts, config);
         host.connect_capability_editor(self.capability_service());
         if let Some(engines) = engines {
-            engines.answer_with(host.sidecar_answers());
+            let answers = host.sidecar_answers();
+            // Weakly: what runs the connectors holds the engines.
+            let launcher = customization.as_ref().and_then(|services| services.launcher.as_ref()).map(Arc::downgrade);
+            if let Some(launcher) = launcher {
+                let answers = answers.clone();
+                engines.prepare_folders_with(move |folder| {
+                    let (Some(launcher), Some(on)) = (launcher.upgrade(), answers.connectors_on()) else { return };
+                    launcher.prepare(folder, &on);
+                });
+            }
+            engines.answer_with(answers);
         }
         if let Some(desk) = egress_desk {
             host.serve_egress(desk);

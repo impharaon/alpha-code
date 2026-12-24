@@ -993,6 +993,37 @@ mod tests {
         assert!(!changed(one));
     }
 
+    /// The folder an attach landed in is told by the attach. A window may be shown its other folder right behind it,
+    /// which parks this one, and the picture the outcome ends with names only what is open.
+    #[test]
+    fn an_attach_names_its_folder_though_the_window_is_shown_another_by_then() {
+        let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+        let window = WindowId::new(1);
+        let first = attach(&service, "/repo", 1);
+        // An attach goes past the terminals between the registry and that picture.
+        let terminals = service.terminals();
+        let outcome = std::thread::scope(|scope| {
+            let command = Command::Attach {
+                owner: ServerOwner::Managed,
+                endpoint: None,
+                directory: String::from("/next"),
+                window,
+            };
+            let next = scope.spawn(|| service.handle(command));
+            while service.snapshot().open.len() < 2 {
+                std::thread::yield_now();
+            }
+            service.registry().switch_active(&first, window).unwrap();
+            drop(terminals);
+            next.join().unwrap().unwrap()
+        });
+        let attached = outcome.attached.unwrap();
+        assert!(outcome.snapshot.open.iter().all(|open| open.id != attached.workspace));
+        assert_eq!(attached.directory.as_str(), "/next");
+        service.handle(Command::SwitchActive { workspace: attached.workspace, window }).unwrap();
+        assert_eq!(service.snapshot().open.len(), 1);
+    }
+
     #[test]
     fn what_a_window_left_running_is_heard_until_it_leaves_the_folder_for_good() {
         let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());

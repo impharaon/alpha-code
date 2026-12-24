@@ -177,6 +177,7 @@ pub struct Segmented {
     pub chosen: Option<usize>,
     pub is_small: bool,
     pub is_wide: bool,
+    pub(crate) is_quiet: bool,
 }
 
 impl Segmented {
@@ -189,7 +190,14 @@ impl Segmented {
         chosen: impl Into<Chosen>,
     ) -> Segmented {
         let (items, chosen) = (super::item::items(items), chosen.into().0);
-        Segmented { key: key.into(), label: label.into(), items, chosen, is_small: false, is_wide: false }
+        let (key, label) = (key.into(), label.into());
+        Segmented { key, label, items, chosen, is_small: false, is_wide: false, is_quiet: false }
+    }
+
+    /// As the review of changes has it: small, the chosen one neither heavier nor with a line around it.
+    pub(crate) fn quiet(mut self) -> Segmented {
+        self.is_quiet = true;
+        self
     }
 
     with! {
@@ -221,14 +229,18 @@ impl Part for Segmented {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
-        let (height, side, size) =
-            if self.is_small { (22.0, 8.0, TextSize::Caption) } else { (26.0, 10.0, TextSize::Small) };
+        let (height, side, corner, size) = match (self.is_quiet, self.is_small) {
+            (true, _) => (22.6, 10.0, radius::XS, TextSize::Caption),
+            (false, true) => (22.0, 8.0, radius::SM, TextSize::Caption),
+            (false, false) => (26.0, 10.0, radius::SM, TextSize::Small),
+        };
         let segments = self.items.iter().enumerate().map(|(index, item)| {
             let is_on = self.chosen == Some(index);
             let is_usable = item.gate.is_usable();
             let (ink, weight) = match (is_usable, is_on) {
                 (false, _) => (palette.text_disabled, Weight::Regular),
-                (true, true) => (palette.text_primary, Weight::Medium),
+                (true, true) if !self.is_quiet => (palette.text_primary, Weight::Medium),
+                (true, true) => (palette.text_primary, Weight::Regular),
                 (true, false) => (palette.text_secondary, Weight::Regular),
             };
             let hovered = |el: El| if is_usable { el.group_color(palette.text_primary.color()) } else { el };
@@ -250,7 +262,7 @@ impl Part for Segmented {
                 .gap(6.0)
                 .px(side)
                 .py(draw.inset(height, size))
-                .radius(radius::SM)
+                .radius(corner)
                 .max_w_full()
                 .hover_group_pointer()
                 .children(item.lead(draw, ink).map(hovered))
@@ -262,8 +274,8 @@ impl Part for Segmented {
             };
             let segment = if self.is_wide { segment.grow(1.0).flex_basis(0.0).shrink() } else { segment };
             let segment = if is_on {
-                let ground = segment.fill(palette.panel_background.color());
-                outlined(raised(ground, draw.theme.shadows.xs), palette.divider)
+                let ground = raised(segment.fill(palette.panel_background.color()), draw.theme.shadows.xs);
+                if self.is_quiet { ground } else { outlined(ground, palette.divider) }
             } else {
                 soft(segment)
             };
@@ -286,7 +298,7 @@ impl Part for Segmented {
             .flex_wrap()
             .gap(2.0)
             .padding(2.0)
-            .radius(radius::MD)
+            .radius(if self.is_quiet { radius::SM } else { radius::MD })
             .max_w_full()
             .fill(palette.muted_background.color());
         let group = match entry_key(self.key.as_str(), &self.items, self.chosen) {

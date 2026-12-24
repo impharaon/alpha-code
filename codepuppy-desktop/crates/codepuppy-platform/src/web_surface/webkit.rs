@@ -5,7 +5,7 @@
 //! Three rules hold for all of it, and each block says what else it relies on.
 //! - **Main thread.** AppKit and WebKit are used there only. Orders come through the main queue, WebKit
 //!   calls its delegates on the main thread, and [`host`] looks where it is. Only [`draws`], [`storage`],
-//!   [`remove_store`] and [`give`] run elsewhere, and they touch no view.
+//!   [`stores`], [`remove_store`] and [`give`] run elsewhere, and they touch no view.
 //! - **Messages.** Every message goes to an object of the class that documents it, with the argument and
 //!   result types of the macOS 13.3 SDK or newer. What needs a newer system is asked for in [`draws`]
 //!   first, and a missing object ends the function that needs it.
@@ -16,13 +16,13 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
@@ -38,14 +38,14 @@ use rune_objc::{
 };
 
 use super::page::{
-    Answer, BRIDGE, CapturedImage, Order, Page, PageEvents, Place, StoreId, Verdict, bridge_script, judge, store_id,
+    Answer, BRIDGE, CapturedImage, Order, Page, PageEvents, Place, StoreId, Verdict, bridge_script, judge,
 };
 use super::partitioned::app_origin_of;
 use super::{
     CaptureFrame, HTML_PREVIEW_SCHEME, MCP_APP_SCHEME, NetworkAccess, SessionCookie, SurfacePlacement, SurfacePolicy,
     WebSurfaceHandle,
 };
-use crate::crypto::encode_hex;
+use crate::crypto::decode_hex;
 use crate::proxy::PROXY_USER;
 
 type Object = Retained<AnyObject>;
@@ -53,9 +53,9 @@ type Object = Retained<AnyObject>;
 /// How long the removal of a storage waits for the views that used it to end, and how often it asks.
 const REMOVED_WITHIN: Duration = Duration::from_secs(2);
 const RETRY_REMOVAL: Duration = Duration::from_millis(50);
-/// What a page loaded goes to the cache on the disk up to a second later, even when its view is closed and
-/// its storage removed by then. That long after the last view nothing is written any more.
-const WRITTEN_WITHIN: Duration = Duration::from_millis(1_500);
+/// How long it waits for the processes that write to the storage to end. One does at once when its view closes,
+/// but not before it ran for two seconds, and later on a machine with much to do.
+const ENDED_WITHIN: Duration = Duration::from_secs(5);
 /// A page whose process ends again sooner than this stays empty.
 const REVIVE_EVERY: Duration = Duration::from_secs(10);
 /// The size of a view that has no place yet, in points.
@@ -96,6 +96,7 @@ unsafe extern "C" {
     fn dispatch_after_f(when: u64, queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn dispatch_time(from: u64, nanoseconds: i64) -> u64;
     fn pthread_main_np() -> c_int;
+    fn kill(process: c_int, signal: c_int) -> c_int;
 }
 
 /// A web view that is open.
@@ -104,6 +105,8 @@ struct View {
     events: Option<Arc<dyn PageEvents>>,
     view: Object,
     store: Object,
+    /// What `store` is on the disk by, if it is there.
+    stored: Option<StoreId>,
     placement: SurfacePlacement,
     page: Option<Rc<Page>>,
     /// The navigation that loads `page`. WebKit names it when it tells how one ended, which may still be
@@ -291,13 +294,16 @@ pub(super) fn give(order: Order) {
 
 fn execute(order: Order) {
     match order {
-        Order::Create { handle, policy, events } => {
-            if let Some((view, store)) = create(&policy) {
+        Order::Create { handle, policy, store: stored, events } => {
+            if let Some((view, store)) = create(&policy, stored) {
+                if let Some(stored) = stored {
+                    writers(stored, |writers| writers.unknown += 1);
+                }
                 let placement = SurfacePlacement::Detached;
                 let (page, navigation, keyboard, revived) = (None, None, Keyboard::default(), None);
-                let zoom = PageZoom::default();
+                let (policy, zoom) = (*policy, PageZoom::default());
                 let open =
-                    View { policy: *policy, events, view, store, placement, page, navigation, keyboard, revived, zoom };
+                    View { policy, events, view, store, stored, placement, page, navigation, keyboard, revived, zoom };
                 VIEWS.with_borrow_mut(|views| views.insert(handle, open));
             }
         }
@@ -317,23 +323,83 @@ fn execute(order: Order) {
     }
 }
 
-/// Removes the storage `store`, whose last view closed at `closed` if this run had one, and waits until it
-/// is gone for good. Never from the main thread, which does it. Returns whether nothing is left: without an
-/// application nobody removes what another run left there.
-pub(super) fn remove_store(store: StoreId, closed: Option<Instant>) -> bool {
+/// Who may write to a storage. No view does: each has a process of the system for the network, which keeps the
+/// storage and the cache. It may still make a folder that was removed when the view is long closed: it writes what
+/// came for a page a second later, and whenever it has its turn. Only its end is the end of that.
+#[derive(Default)]
+struct Writers {
+    /// The views that are open, and those closed whose process the system has not named yet.
+    unknown: usize,
+    /// The processes of the closed ones.
+    processes: BTreeSet<c_int>,
+}
+
+/// The storages this run had a view on, until nobody writes to them any more.
+static WRITERS: Mutex<BTreeMap<StoreId, Writers>> = Mutex::new(BTreeMap::new());
+
+fn writers(store: StoreId, change: impl FnOnce(&mut Writers)) {
+    change(WRITERS.lock().unwrap_or_else(PoisonError::into_inner).entry(store).or_default());
+}
+
+/// Whether somebody may still write to `store`.
+fn is_written(store: StoreId) -> bool {
+    let mut all = WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(writers) = all.get_mut(&store) else { return false };
+    // SAFETY: signal 0 is none: this only asks whether the process is there.
+    writers.processes.retain(|process| unsafe { kill(*process, 0) } == 0);
+    let is_written = writers.unknown > 0 || !writers.processes.is_empty();
+    if !is_written {
+        all.remove(&store);
+    }
+    is_written
+}
+
+/// Notes which process writes to `store`, called `stored` on the disk, for a view that is closed now. One that is
+/// just being started has no number yet: `store` is kept until it has, but not after `deadline`. One that stays
+/// without a number may always write. A system that names no process leaves it to the look at the disk.
+fn leave(stored: StoreId, store: Object, deadline: Instant) {
+    // SAFETY: the storage is asked whether it knows the private methods before it gets them. Neither starts a
+    // process.
+    let process: Option<c_int> = unsafe {
+        let known: bool = msg_send![store.as_ptr(), respondsToSelector: sel!(_networkProcessExists)];
+        let known = known && msg_send![store.as_ptr(), respondsToSelector: sel!(_networkProcessIdentifier)];
+        let exists = known && msg_send![store.as_ptr(), _networkProcessExists];
+        exists.then(|| msg_send![store.as_ptr(), _networkProcessIdentifier])
+    };
+    match process {
+        Some(..=0) if Instant::now() < deadline => {
+            between_events(RETRY_REMOVAL, move || leave(stored, store, deadline));
+        }
+        Some(..=0) => {}
+        process => writers(stored, |writers| {
+            writers.unknown -= 1;
+            writers.processes.extend(process);
+        }),
+    }
+}
+
+/// Removes the storage `store` and waits until it is gone for good: what is there by now at once, and what was
+/// written meanwhile when nobody writes any more. Never from the main thread, which does it. Returns
+/// whether the disk shows nothing of it and nobody can change that: without an application nobody removes what
+/// another run left there.
+pub(super) fn remove_store(store: StoreId) -> bool {
     match APPLICATION.load(Ordering::Acquire) {
         RUNS if is_main_thread() => return false,
         RUNS => {}
-        // Nothing this run asked for was ever drawn.
-        NONE => return !is_stored(store),
-        _ => return closed.is_none() && !is_stored(store),
+        _ => return !is_written(store) && !is_stored(store),
     }
-    let late = closed.map(|closed| (closed + WRITTEN_WITHIN).saturating_duration_since(Instant::now()));
-    is_removed(store)
-        && late.filter(|late| !late.is_zero()).is_none_or(|late| {
-            thread::sleep(late);
-            is_removed(store)
-        })
+    let is_ended = || {
+        let deadline = Instant::now() + ENDED_WITHIN;
+        while is_written(store) {
+            if Instant::now() > deadline || has_ended() {
+                return false;
+            }
+            thread::sleep(RETRY_REMOVAL);
+        }
+        true
+    };
+    // The system says that all is removed even if somebody wrote meanwhile. The disk says what is there.
+    is_removed(store) && is_ended() && (!is_stored(store) || is_removed(store) && !is_stored(store))
 }
 
 /// Has `store` removed. The system refuses while a view that used it is still closing, so it is asked
@@ -364,15 +430,23 @@ fn has_ended() -> bool {
 
 /// Whether the system has something on the disk under `store`. What cannot be looked at may be there.
 fn is_stored(store: StoreId) -> bool {
-    let Some(storage) = storage() else { return true };
-    let id = encode_hex(&store);
-    match fs::read_dir(storage.join("WebsiteDataStore")) {
-        Ok(mut stores) => stores.any(|found| match found {
-            Ok(found) => found.file_name().to_string_lossy().replace('-', "").eq_ignore_ascii_case(&id),
-            Err(_) => true,
-        }),
-        Err(error) => error.kind() != io::ErrorKind::NotFound,
-    }
+    stores().map_or(true, |stores| stores.iter().any(|(found, _)| *found == store))
+}
+
+/// Every storage the system has on the disk for this application, and its folder there.
+pub(super) fn stores() -> io::Result<Vec<(StoreId, PathBuf)>> {
+    let storage = storage().ok_or(io::ErrorKind::NotFound)?;
+    let folders = match fs::read_dir(storage.join("WebsiteDataStore")) {
+        Ok(folders) => folders,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let folders = folders.map(|folder| Ok(folder?.path())).collect::<io::Result<Vec<PathBuf>>>()?;
+    let id = |folder: &Path| {
+        let name = folder.file_name()?.to_str()?.replace('-', "");
+        decode_hex(&name)?.try_into().ok()
+    };
+    Ok(folders.into_iter().filter_map(|folder| Some((id(&folder)?, folder))).collect())
 }
 
 /// The folder with every storage of this application: the system names it after the bundle or, for a program
@@ -450,12 +524,12 @@ fn address_of(request: *mut AnyObject) -> String {
     }
 }
 
-/// The storage of a page under `policy`: the wallet's own on the disk, or one in memory that is gone
-/// with the view, behind the proxy of the view if it has one.
-fn data_store(policy: &SurfacePolicy) -> Option<Object> {
+/// The storage of a page under `policy`: the wallet's own, `stored` on the disk, or one in memory that is
+/// gone with the view, behind the proxy of the view if it has one.
+fn data_store(policy: &SurfacePolicy, stored: Option<StoreId>) -> Option<Object> {
     let stores = class(c"WKWebsiteDataStore")?;
-    if policy.partition.persistent {
-        let id = uuid(store_id(&policy.partition.name))?;
+    if let Some(stored) = stored {
+        let id = uuid(stored)?;
         // SAFETY: `draws` found the method before the surface was opened.
         return unsafe { Retained::retain_raw(msg_send![stores, dataStoreForIdentifier: id.as_ptr()]) };
     }
@@ -527,9 +601,9 @@ fn switch_off(preferences: *mut AnyObject, profile: WebSurfaceProfile) -> Option
     quiet.then_some(())
 }
 
-/// A new web view under `policy`, in no window, and its storage.
-fn create(policy: &SurfacePolicy) -> Option<(Object, Object)> {
-    let (configuration, store, delegate) = (new(c"WKWebViewConfiguration")?, data_store(policy)?, delegate()?);
+/// A new web view under `policy`, in no window, and its storage, which is `stored` on the disk if it is there.
+fn create(policy: &SurfacePolicy, stored: Option<StoreId>) -> Option<(Object, Object)> {
+    let (configuration, store, delegate) = (new(c"WKWebViewConfiguration")?, data_store(policy, stored)?, delegate()?);
     let (wallet, app) = (WebSurfaceProfile::WalletSession, WebSurfaceProfile::McpAppSandbox);
     let size = match &policy.capture {
         Some(capture) => NSSize::new(f64::from(capture.css_width), f64::from(capture.css_height)),
@@ -744,6 +818,9 @@ fn destroy(handle: WebSurfaceHandle) {
         let (): () = msg_send![closed.view.as_ptr(), setNavigationDelegate: NIL];
         let (): () = msg_send![closed.view.as_ptr(), setUIDelegate: NIL];
         let (): () = msg_send![closed.view.as_ptr(), removeFromSuperview];
+    }
+    if let Some(stored) = closed.stored {
+        leave(stored, closed.store, Instant::now() + ENDED_WITHIN);
     }
 }
 

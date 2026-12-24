@@ -57,6 +57,8 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         is_selected: key == window.mode,
         is_last: key == "nav/settings",
     });
+    let column =
+        |body, width, label, edge_label| ColumnSlot { body, width, most: 480.0, label, edge_label, focus_return: None };
     let answer = action_button("dialog/yes", "Yes", true, true, &theme, |_: &mut Window| {});
     let frame = WindowFrame {
         modes_label: "Modes",
@@ -67,10 +69,14 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         tools: None,
         rail_toggle: Some(RailToggle { key: "nav/workspace", label: "Rail", is_open: window.rail.is_some() }),
         // A sidebar scrolls by itself, between its head and its foot.
-        sidebar: window.sidebar.map(|width| (sidebar(rows("sidebar")), width)),
+        sidebar: window.sidebar.map(|width| column(sidebar(rows("sidebar")), width, "Left", "Resize left")),
         page: PageSlot { key: window.mode, body: rows("page"), is_subtle: false },
-        rail: window.rail.map(|width| (rows("rail"), width)),
-        notice: window.has_notice.then(|| (text("It failed").key("notice/text"), "Close")),
+        rail: window.rail.map(|width| column(rows("rail"), width, "Right", "Resize right")),
+        notice: window.has_notice.then(|| NoticeSlot {
+            body: text("It failed").key("notice/text"),
+            close_label: "Close",
+            focus_return: None,
+        }),
         dialog: window.has_dialog.then_some(answer),
     };
     window_frame(frame, &theme, |window: &mut Window, intent| {

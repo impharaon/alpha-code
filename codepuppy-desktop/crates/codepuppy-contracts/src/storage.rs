@@ -41,6 +41,12 @@ pub enum StorageFailure {
     StorageFull,
     #[error("the operation was interrupted")]
     Interrupted,
+    /// What is stored is no document of this build. It is left as it is and never written over.
+    #[error("the stored document cannot be used")]
+    Unreadable,
+    /// The operating system's key store did not seal what may not be stored in the clear.
+    #[error("no key store is available")]
+    KeyStoreUnavailable,
     #[error("the storage operation failed")]
     Other,
 }

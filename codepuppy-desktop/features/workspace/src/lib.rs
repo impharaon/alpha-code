@@ -1574,11 +1574,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Terminal { terminal: TERMINAL_SCREEN_KEY, act } if open => props
             .selected_terminal()
             .map(|terminal| FeatureAction::ActOnTerminal { lease: terminal.lease.clone(), act }),
-        UiIntent::Choose { .. }
-        | UiIntent::Link { .. }
-        | UiIntent::Placed { .. }
-        | UiIntent::Terminal { .. }
-        | UiIntent::Diff { .. } => None,
+        UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }
 }
 

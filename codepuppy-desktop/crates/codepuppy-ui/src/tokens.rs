@@ -1,6 +1,6 @@
 //! The design tokens of the released client, value for value. `packages/ui-mac/src/renderer/
-//! design-system/tokens.css` is the authority: a test reads it and fails when a value differs or a
-//! token is missing here.
+//! design-system/tokens.css` is the authority: a test reads the copy of it in `tests/samples/look`
+//! and fails when a value differs or a token is missing here.
 //!
 //! What differs between the two looks is in [`Palette`] and [`Shadows`]; a theme picks the right one.
 //! Everything else is a constant. The sizes of text are those of [`crate::Typography`], which scales

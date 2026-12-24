@@ -1,6 +1,6 @@
 # codepuppy-ui
 
-The design system of the native client: the look of the released client in Rust. `packages/ui-mac/src/renderer/codepuppy-ui/tokens.css` decides every value (a test compares them one by one) and `packages/ui-mac/src/renderer/design-system` every component and state. Nothing is designed here; what differs from the released client is a defect.
+The design system of the native client: the look of the released client in Rust. `packages/ui-mac/src/renderer/codepuppy-ui/tokens.css` decides every value (a test compares them one by one with the copy in `tests/samples/look`, and one beside the released client compares the copy with the file of today) and `packages/ui-mac/src/renderer/design-system` every component and state. Nothing is designed here; what differs from the released client is a defect.
 
 ## A page
 

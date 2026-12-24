@@ -1,4 +1,5 @@
-//! Holds the tokens to those of the released client while both clients exist.
+//! Holds the tokens to those of the released client, as its files were taken into `tests/samples/look`. Beside that
+//! client a test holds the copies to its files of today (`native-architecture.test.ts`).
 
 use std::collections::BTreeMap;
 
@@ -9,8 +10,8 @@ use crate::theme::{ColorMode, DEFAULT_FONT_SIZE, Typography};
 use rune::{CubicBezier, Easing};
 
 /// The one file that declares tokens, and the one that hands them to the older pages.
-const DECLARATIONS: &str = include_str!("../../../../../packages/ui-mac/src/renderer/design-system/tokens.css");
-const FORWARDER: &str = include_str!("../../../../../packages/ui-mac/src/renderer/codepuppy-ui/tokens.css");
+const DECLARATIONS: &str = include_str!("../../../../tests/samples/look/design-system/tokens.css");
+const FORWARDER: &str = include_str!("../../../../tests/samples/look/codepuppy-ui/tokens.css");
 
 /// The value of a token, whichever way it is written.
 #[derive(Clone, Debug, PartialEq)]

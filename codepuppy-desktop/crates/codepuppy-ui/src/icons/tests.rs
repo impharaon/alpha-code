@@ -1,12 +1,12 @@
-//! Holds the drawings to those of the released client while both clients exist.
+//! Holds the drawings to those of the released client, as its files were taken into `tests/samples/look`.
 
 use rune::rune_a11y::Role;
 use rune::{Env, Runtime, row};
 
 use super::*;
 
-const LINES_AND_BRANDS: &str = include_str!("../../../../../packages/ui-mac/src/renderer/design-system/icon-paths.ts");
-const VENDORS: &str = include_str!("../../../../../packages/ui-mac/src/renderer/design-system/provider-marks.ts");
+const LINES_AND_BRANDS: &str = include_str!("../../../../tests/samples/look/design-system/icon-paths.ts");
+const VENDORS: &str = include_str!("../../../../tests/samples/look/design-system/provider-marks.ts");
 
 /// The entries `"name": …"drawing"` of the table `name`, with their quotes taken off.
 fn table(source: &str, name: &str) -> Vec<(String, String)> {

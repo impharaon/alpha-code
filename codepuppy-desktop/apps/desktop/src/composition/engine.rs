@@ -45,8 +45,8 @@ use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    ControlFailure, ElicitationReply, EngineControl, EngineControlPort, ListedChat, PromptReceipt, PromptReconcilePort,
-    PromptTransportPort, ReconcileOutcome, send_prepared,
+    ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReceipt,
+    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, send_prepared,
 };
 
 use super::PlatformWriteHardening;
@@ -110,10 +110,10 @@ pub trait EngineLivePort: Send + Sync {
     fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError>;
     /// The approvals `session` waits for. Waits for the engine, so never on the UI thread.
     fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError>;
-    /// The conversations the engine keeps in `directory`, the latest first. Waits for the engine, so never
-    /// on the UI thread.
-    fn chats(&self, directory: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
-        self.connection().ok_or(EngineReadError::Refused)?.list_chats(directory)
+    /// Every project the engine keeps with the conversations in it. Waits for the engine, so never on the UI
+    /// thread.
+    fn chats(&self) -> Result<ChatListing, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.list_chats()
     }
     /// The questions that wait for an answer in `directory`. Waits for the engine, so never on the UI thread.
     fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
@@ -1299,14 +1299,10 @@ impl LazyEngine {
         self.try_using(held, call).ok()
     }
 
-    /// The conversations the engine of `generation` keeps in `directory`; `None` once that engine is gone.
-    /// Never on the UI thread.
-    pub fn chats(
-        &self,
-        directory: &CanonicalDirectory,
-        generation: EngineGeneration,
-    ) -> Option<Result<Vec<ListedChat>, EngineReadError>> {
-        self.on_live_of(generation, "conversation.chats", |live| live.chats(directory))
+    /// The projects and conversations the engine of `generation` keeps; `None` once that engine is gone. Never
+    /// on the UI thread.
+    pub fn chats(&self, generation: EngineGeneration) -> Option<Result<ChatListing, EngineReadError>> {
+        self.on_live_of(generation, "conversation.chats", |live| live.chats())
     }
 
     /// The questions that wait for an answer in `directory` on the engine of `generation`; `None` once that

@@ -369,10 +369,30 @@ impl HostCore {
         waiting.map(|(session, _)| session.clone()).collect()
     }
 
-    /// The engine listed the past chats of `directory`.
-    pub(super) fn chats_heard(&mut self, directory: CanonicalDirectory, chats: Vec<codepuppy_session::ListedChat>) {
+    /// The engine listed its projects and chats.
+    pub(super) fn chats_heard(&mut self, listing: codepuppy_session::ChatListing) {
         // Hearing of them cannot fail.
-        self.conversation.session.apply(codepuppy_session::Command::ChatsListed { directory, chats }).ok();
+        self.conversation.session.apply(codepuppy_session::Command::ChatsListed(listing)).ok();
+    }
+
+    /// The chat `session` is called `name` from now on.
+    pub(super) fn chat_renamed(&mut self, session: SessionId, name: String) {
+        self.kernel.redraw();
+        self.conversation.session.apply(codepuppy_session::Command::ChatRenamed { session, name }).ok();
+    }
+
+    /// The engine does not have the chat `session` any more, or the user put it away. A window that shows it
+    /// begins a new one.
+    pub(super) fn chat_gone(&mut self, session: SessionId) {
+        self.kernel.redraw();
+        for window in self.windows.ids() {
+            if let Some(chat) = self.windows.get_mut(&window).and_then(|state| state.chat.as_mut())
+                && chat.session.as_ref() == Some(&session)
+            {
+                chat.session = None;
+            }
+        }
+        self.conversation.session.apply(codepuppy_session::Command::ChatGone { session }).ok();
     }
 
     /// The engine that runs asks the user something.
@@ -398,6 +418,8 @@ impl HostCore {
         // that runs now.
         if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
             self.follow_turn(&session, turn);
+            // It went on just now, which decides where it stands among the others.
+            self.server.chats_changed();
             if matches!(turn, TurnChange::Ended(_)) {
                 self.archive_turns(&session);
             }
@@ -659,7 +681,7 @@ impl HostCore {
         }
         props.attachment_input.clone_from(&part.attachment_input);
         props.chats = self.past_chats(state);
-        props.chats_loading = state.chat.as_ref().is_some_and(|chat| self.server.lists_chats_of(&chat.directory));
+        props.chats_loading = self.server.is_listing_chats();
         props.chat_query = part.chat_search.clone().unwrap_or_default();
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {

@@ -1,5 +1,6 @@
 //! Read-only views of a session: its whole history with what is queued and running, and the
-//! approvals it waits for; and of a folder: its sessions, and the questions that wait there.
+//! approvals it waits for; of a folder: the questions that wait there; and of the engine: its projects with
+//! the conversations in them.
 //!
 //! The read order makes the history safe to merge: the place in the event stream is taken first,
 //! then the inbox is read before the messages. A prompt delivered in between is found in both and
@@ -8,7 +9,7 @@
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
-use codepuppy_session::{HistorySnapshot, LastAgent, LastModel, ListedChat};
+use codepuppy_session::{ChatListing, HistorySnapshot, LastAgent, LastModel, ListedChat, ListedProject};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
@@ -140,18 +141,18 @@ fn model_of(message_id: &MessageId, info: &Value) -> Option<LastModel> {
     Some(LastModel { message_id: message_id.clone(), model: reference, variant })
 }
 
-/// The conversations of `directory`, the latest first: no subagent's session, none the user archived, none
-/// an automation ran in, and none in which nothing was ever said.
-pub(super) fn list(
-    connection: &EngineConnectionHandle,
-    directory: &CanonicalDirectory,
-) -> Result<Vec<ListedChat>, EngineReadError> {
-    let directory = connection.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
+/// Every project with its conversations: no subagent's session, none the user archived, none an automation ran
+/// in, none in which nothing was ever said, and none in a folder that has no name here. The engine answers it
+/// from what it stored and opens no folder for it.
+pub(super) fn list(connection: &EngineConnectionHandle) -> Result<ChatListing, EngineReadError> {
+    let projects = read(connection, &EngineRequest::get(&["api", "project"]))?;
+    let projects = projects.as_array().ok_or(EngineReadError::Malformed)?;
+    let projects = projects.iter().filter_map(|project| listed_project(connection, project)).collect();
+    let default_folder = connection.default_directory().cloned();
     let mut chats = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
         let request = EngineRequest::get(&["api", "session"])
-            .query("directory", &directory)
             .query("parentID", "null")
             .query("archived", "false")
             .query("order", "desc")
@@ -162,25 +163,51 @@ pub(super) fn list(
         };
         let page = read(connection, &request)?;
         let sessions = page.get("data").and_then(Value::as_array).ok_or(EngineReadError::Malformed)?;
-        chats.extend(sessions.iter().filter_map(listed_chat));
+        chats.extend(sessions.iter().filter_map(|info| listed_chat(connection, info)));
         cursor = page.get("cursor").and_then(|cursor| text(cursor, "next")).map(str::to_owned);
         if cursor.is_none() || sessions.is_empty() {
-            return Ok(chats);
+            return Ok(ChatListing { projects, chats, default_folder });
         }
     }
     Err(EngineReadError::Malformed)
 }
 
-fn listed_chat(info: &Value) -> Option<ListedChat> {
+/// The folder the engine calls the project of everything that is in no repository.
+const NO_REPOSITORY: &str = "/";
+
+fn listed_project(connection: &EngineConnectionHandle, info: &Value) -> Option<ListedProject> {
+    let id = text(info, "id")?.to_owned();
+    let folder = match text(info, "canonical")? {
+        NO_REPOSITORY => None,
+        folder => Some(connection.directories().to_host(folder).ok()?),
+    };
+    let name = text(info, "name").filter(|name| !name.trim().is_empty()).map(str::to_owned);
+    Some(ListedProject { id, folder, name })
+}
+
+/// Whether `metadata` is that of a session an automation runs in.
+pub(crate) fn is_of_a_run(metadata: Option<&Value>) -> bool {
+    metadata.is_some_and(|metadata| metadata.get(RUN_METADATA_KEY).is_some())
+}
+
+fn listed_chat(connection: &EngineConnectionHandle, info: &Value) -> Option<ListedChat> {
     let time = info.get("time")?;
     let title = text(info, "title").filter(|title| !title.trim().is_empty());
-    let of_a_run = info.get("metadata").is_some_and(|metadata| metadata.get(RUN_METADATA_KEY).is_some());
     let ever_ran = time.get("busy").or_else(|| time.get("idle")).is_some();
-    if of_a_run || title.is_some_and(|title| title.starts_with(UNATTENDED_TITLE)) || (title.is_none() && !ever_ran) {
+    if is_of_a_run(info.get("metadata"))
+        || title.is_some_and(|title| title.starts_with(UNATTENDED_TITLE))
+        || (title.is_none() && !ever_ran)
+    {
         return None;
     }
     let updated_ms = time.get("updated").and_then(Value::as_u64)?;
-    Some(ListedChat { session: SessionId::new(text(info, "id")?).ok()?, title: title.map(str::to_owned), updated_ms })
+    Some(ListedChat {
+        session: SessionId::new(text(info, "id")?).ok()?,
+        title: title.map(str::to_owned),
+        updated_ms,
+        directory: connection.directories().to_host(text(info.get("location")?, "directory")?).ok()?,
+        project: text(info, "projectID").map(str::to_owned),
+    })
 }
 
 pub(super) fn fetch(

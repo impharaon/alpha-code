@@ -3,9 +3,9 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_session::ExecutionStatus;
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, SessionTimeline};
 use codepuppy_session::tool_display::TrustedToolBindings;
+use codepuppy_session::{ExecutionStatus, ListedProject};
 use serde_json::{Value, json};
 
 use super::*;
@@ -297,22 +297,33 @@ fn a_history_says_which_agent_the_last_prompt_of_the_user_went_to() {
 
 /// P0-07: the sessions are as the engine lists them (`Session.Info`, `packages/schema/src/session.ts`).
 #[test]
-fn the_conversations_of_a_folder_are_listed_page_by_page_without_what_is_none() {
+fn the_projects_and_conversations_are_listed_page_by_page_without_what_is_none() {
     let info = |id: usize, title: Option<&str>| {
         let time = json!({ "created": 1, "updated": 10_000 - id, "busy": 2 });
-        json!({ "id": format!("ses_{id:03}"), "title": title, "location": { "directory": "/work/a" }, "time": time })
+        let location = json!({ "directory": if id.is_multiple_of(2) { "/work/a" } else { "/work/a/sub" } });
+        json!({ "id": format!("ses_{id:03}"), "projectID": "prj_a", "title": title, "location": location, "time": time })
     };
     let mut sessions: Vec<Value> = (0..230).map(|id| info(id, Some("chat"))).collect();
     sessions[1] = info(1, None);
     sessions[2] = info(2, Some("⏱ 自动化 · brief"));
     sessions[3]["metadata"] = json!({ "codepuppyAutomationRunId": "run_1" });
     sessions[4] = json!({ "id": "ses_004", "location": {}, "time": { "created": 1, "updated": 1 } });
+    let projects = json!([
+        { "id": "prj_a", "canonical": "/work/a", "name": " ", "sandboxes": [], "time": {} },
+        { "id": "global", "canonical": "/", "sandboxes": [], "time": {} },
+        { "id": "prj_b", "canonical": "/work/b", "name": "小店", "sandboxes": [], "time": {} },
+        { "canonical": "/work/without-an-id" },
+    ]);
     let server = LoopbackServer::start(move |request| {
         let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+        if path == "/api/project" {
+            return Reply::Json(200, projects.clone());
+        }
         assert_eq!(path, "/api/session");
-        for asked in ["directory=%2Fwork%2Fa", "parentID=null", "archived=false", "order=desc", "limit=200"] {
+        for asked in ["parentID=null", "archived=false", "order=desc", "limit=200"] {
             assert!(query.split('&').any(|part| part == asked), "{asked} in {query}");
         }
+        assert!(!query.contains("directory="), "a folder that is named is opened: {query}");
         let from = query.split("cursor=").nth(1).map_or(0, |cursor| cursor.parse::<usize>().unwrap());
         let page: Vec<_> = sessions.iter().skip(from).take(200).collect();
         let next = (from + 200 < sessions.len()).then(|| (from + 200).to_string());
@@ -320,10 +331,24 @@ fn the_conversations_of_a_folder_are_listed_page_by_page_without_what_is_none() 
     });
     let connections = EngineConnections::new();
     let handle = connections.open(external(&server, 1)).unwrap();
-    let chats = handle.list_chats(&CanonicalDirectory::new("/work/a").unwrap()).unwrap();
+    let listing = handle.list_chats().unwrap();
+    let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
+    let known = |id: &str, path: Option<&str>, name: Option<&str>| ListedProject {
+        id: id.to_owned(),
+        folder: path.map(folder),
+        name: name.map(str::to_owned),
+    };
+    let projects = [
+        known("prj_a", Some("/work/a"), None),
+        known("global", None, None),
+        known("prj_b", Some("/work/b"), Some("小店")),
+    ];
+    assert_eq!((listing.projects.as_slice(), listing.default_folder), (projects.as_slice(), None));
+    let chats = listing.chats;
     let shown: Vec<_> = chats.iter().take(3).map(|chat| (chat.session.as_str(), chat.title.as_deref())).collect();
     assert_eq!(shown, [("ses_000", Some("chat")), ("ses_001", None), ("ses_005", Some("chat"))]);
-    assert_eq!((chats.len(), chats[0].updated_ms, server.lines().len()), (227, 10_000, 2));
+    assert_eq!((chats.len(), chats[0].updated_ms, server.lines().len()), (227, 10_000, 3));
+    assert_eq!((&chats[1].directory, chats[1].project.as_deref()), (&folder("/work/a/sub"), Some("prj_a")));
 }
 
 #[test]

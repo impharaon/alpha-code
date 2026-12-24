@@ -278,6 +278,17 @@ pub enum EngineLiveNotification {
     },
     /// The registered models may have changed.
     ModelsChanged,
+    /// A conversation or a project came or went that no event here describes: they are to be listed again.
+    ChatsChanged,
+    /// The conversation `session` is called `name` from now on.
+    ChatRenamed {
+        session: SessionId,
+        name: String,
+    },
+    /// The conversation `session` was deleted or put away.
+    ChatGone {
+        session: SessionId,
+    },
     /// Nothing follows.
     Closed {
         reason: SubscriptionEnd,

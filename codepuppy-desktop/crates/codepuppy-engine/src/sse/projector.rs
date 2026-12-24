@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{ApprovalSource, EngineApproval, EngineElicitation, EngineLiveNotification};
+use crate::connection::history::is_of_a_run;
 use crate::connection::{DirectoryRefusal, DirectoryTranslator};
 use crate::session_shapes::{
     ToolDisplay, ToolDisplays, TurnTracker, delivered_message, delivery_of, error_part_id, error_payload,
@@ -232,6 +233,7 @@ impl EventProjector {
             "model.updated" | "provider.updated" | "integration.updated" | "models-dev.refreshed" => {
                 vec![EngineLiveNotification::ModelsChanged]
             }
+            "project.updated" => vec![EngineLiveNotification::ChatsChanged],
             _ => {
                 let Some(session_kind) = kind.strip_prefix("session.") else { return Vec::new() };
                 let Some(session) = text(data, "sessionID").and_then(|id| SessionId::new(id).ok()) else {
@@ -268,9 +270,21 @@ impl EventProjector {
             "message.content.updated" | "revert.committed" => {
                 return vec![history_required()];
             }
+            "created" => {
+                // What a subagent or an automation works in is no conversation of the user.
+                let is_listed = data.get("parentID").is_none() && !is_of_a_run(data.get("metadata"));
+                return is_listed.then_some(EngineLiveNotification::ChatsChanged).into_iter().collect();
+            }
+            "unarchived" | "moved" => return vec![EngineLiveNotification::ChatsChanged],
+            "renamed" => {
+                let name = text(data, "title").map(str::to_owned);
+                let renamed = |name| EngineLiveNotification::ChatRenamed { session: session.clone(), name };
+                return name.map(renamed).into_iter().collect();
+            }
+            "archived" => return vec![EngineLiveNotification::ChatGone { session: session.clone() }],
             "deleted" => {
                 self.sessions.remove(session.as_str());
-                return Vec::new();
+                return vec![EngineLiveNotification::ChatGone { session: session.clone() }];
             }
             _ => state.apply(kind, event, data, &mut self.displays),
         };

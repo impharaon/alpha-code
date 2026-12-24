@@ -586,11 +586,9 @@ impl Machine {
         (composed.desktop_host(config), activator)
     }
 
-    /// What earlier runs left in the data root: the models the engine registered and the catalog the
-    /// platform sent.
+    /// What earlier runs left in the data root: the catalog the platform sent.
     fn ran_before(&self) {
         let composition = self.root.compose();
-        write_engine_models(&composition, &[(PLATFORM, "fable")]);
         let mut catalog = serde_json::from_str::<Value>(MODEL_CATALOG).unwrap()["value"].take();
         let mut model = catalog["data"][0].take();
         model["id"] = json!("fable");

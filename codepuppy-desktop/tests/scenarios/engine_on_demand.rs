@@ -71,18 +71,17 @@ fn save_own_key(host: &DesktopHost) {
     host.account_changed();
 }
 
-/// A signed-in host over `root` whose last engine run registered the platform model.
+/// A signed-in host over `root`, whose engine registers the platform model once it runs.
 fn signed_in_host(root: &TempRoot, outside: &Outside) -> (DesktopHost, WindowId, Runtime<WindowShell>) {
     signed_in_host_with(root, outside, &[(PLATFORM, "fable")])
 }
 
-/// [`signed_in_host`] whose last engine run registered `models`.
+/// [`signed_in_host`] whose engine registers `models`.
 fn signed_in_host_with(
     root: &TempRoot,
     outside: &Outside,
     models: &[(&str, &str)],
 ) -> (DesktopHost, WindowId, Runtime<WindowShell>) {
-    write_engine_models(&root.compose(), models);
     outside.engine.registers(models);
     let host = outside.start(root);
     let (window, rt) = open_drawn(&host, Surface::Models);
@@ -607,7 +606,6 @@ fn shown(host: &DesktopHost, session: &SessionId) -> (usize, Option<ExecutionSta
 fn what_a_real_engine_reports_reaches_the_timeline_and_the_end_of_a_turn_lets_the_engine_go() {
     let (root, folder) = (TempRoot::new("c4-live", BuildChannel::Dev), TempRoot::new("c4-live-app", BuildChannel::Dev));
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     let (activator, instance) = managed(&root, &folder, &eventful_engine());
     let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;

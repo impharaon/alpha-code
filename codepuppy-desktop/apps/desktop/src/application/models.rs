@@ -17,11 +17,13 @@ use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_contracts::models::{EngineModelFacts, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+use codepuppy_models::custom_providers::CustomProviderError;
 use codepuppy_models::{
     ChatChoice, PlatformCatalogV4, SavedDefault, SessionBinding, decode_model_catalog_v4, keyed_byok_providers,
 };
 use codepuppy_platform::CatalogFetchError;
 use codepuppy_session::ModelPick;
+use codepuppy_storage::CustomProvidersInvalid;
 use codepuppy_ui::Message;
 use feature_models::{CustomProviderField, CustomProviderForm, FormProblem};
 
@@ -53,10 +55,10 @@ pub enum CustomListState {
     NotStored,
     /// The document was read and is the models domain's list.
     Loaded,
-    /// A document exists that this build cannot accept (it fails the published reader's checks, or
-    /// an endpoint is not admitted); it is left untouched and edits are refused.
-    StoredUnread,
-    /// The document could not be read at all; edits are refused.
+    /// The document fails the published reader's checks, or an endpoint of it is not admitted. It is left
+    /// untouched and edits are refused until the user has it set aside.
+    Damaged,
+    /// The document could not be read, or is of a later version; edits are refused. A save reads it again.
     Unreadable,
 }
 
@@ -148,6 +150,8 @@ pub(super) enum ModelsEffect {
     KeyEdited { edit: KeyEdit, stored: Result<(), HostError> },
     /// The endpoint document was read.
     Restored { custom: StoredCustomProviders },
+    /// The endpoint document was read for the save of the form of `window`.
+    ReadToSave { window: WindowId, custom: StoredCustomProviders },
     /// Nobody heard what is in it.
     RestoreLost,
     /// What an engine registered for this account was looked up, when the engine had said so `seen` times.
@@ -202,9 +206,32 @@ fn unheard() -> WrittenCustomList {
     })
 }
 
-/// Why a key store failed is not something the window can say in more detail.
-fn key_refused<T, E>(stored: Result<T, E>) -> Result<(), HostError> {
-    stored.map(|_| ()).map_err(|_| HostError::OperationRefused(Message::SettingsErrorWriteFailed))
+/// The list `stored` holds, with the keys of `keyed`; `None` without a document. Else what is wrong with it.
+fn list_in(stored: &StoredCustomProviders, keyed: &[ProviderId]) -> Result<Option<CustomProvidersV1>, CustomListState> {
+    match stored {
+        Ok(None) => Ok(None),
+        Ok(Some(document)) => {
+            models_binding::custom_list_of(document, keyed).map(Some).map_err(|_| CustomListState::Damaged)
+        }
+        // A document of a later version is whole.
+        Err(
+            CustomProvidersDocumentError::Storage(_)
+            | CustomProvidersDocumentError::Invalid(CustomProvidersInvalid::UnsupportedVersion),
+        ) => Err(CustomListState::Unreadable),
+        Err(CustomProvidersDocumentError::Invalid(_)) => Err(CustomListState::Damaged),
+    }
+}
+
+/// What the form says of a save that ended with `error`: that nothing is stored, unless nobody can tell.
+const fn problem_after(error: &HostError) -> FormProblem {
+    match error {
+        HostError::Interrupted
+        | HostError::CustomProvidersNotSaved(None)
+        | HostError::Account(AccountError::CredentialStore(MutationFailure::Ambiguous { .. })) => {
+            FormProblem::Unconfirmed
+        }
+        _ => FormProblem::NotSaved,
+    }
 }
 
 impl ModelsScope {
@@ -323,15 +350,20 @@ impl ModelsScope {
     /// The endpoint list the next change starts from: the one queued for saving, else the models
     /// domain's. A list that could not be read is never replaced.
     fn latest_custom_list(&self) -> Result<CustomProvidersV1, HostError> {
-        match (&self.custom.pending, self.custom.list) {
-            (Some(pending), _) => Ok(pending.clone()),
-            (None, CustomListState::NotRead | CustomListState::StoredUnread | CustomListState::Unreadable) => {
-                Err(HostError::CustomProvidersUnreadable)
-            }
-            (None, CustomListState::Loaded) => Ok(self.service.snapshot().custom_providers.clone().unwrap_or_default()),
-            // The first endpoint creates the document.
-            (None, CustomListState::NotStored) => Ok(CustomProvidersV1::default()),
+        if let Some(pending) = &self.custom.pending {
+            return Ok(pending.clone());
         }
+        let refusal = match self.custom.list {
+            CustomListState::Loaded => {
+                return Ok(self.service.snapshot().custom_providers.clone().unwrap_or_default());
+            }
+            // The first endpoint creates the document.
+            CustomListState::NotStored => return Ok(CustomProvidersV1::default()),
+            CustomListState::NotRead => CustomProviderError::NotLoaded,
+            CustomListState::Damaged => CustomProviderError::Damaged,
+            CustomListState::Unreadable => CustomProviderError::Unreadable,
+        };
+        Err(HostError::Models(ModelsError::CustomProvider(refusal)))
     }
 
     /// Whether no engine ever said which models it offers.
@@ -370,6 +402,10 @@ impl HostCore {
             ModelsEffect::FormEnded { save, stored } => return self.custom_form_ended(&save, stored),
             ModelsEffect::KeyEdited { edit, stored } => return self.provider_key_edited(&edit, stored),
             ModelsEffect::Restored { custom } => self.endpoints_restored(custom),
+            ModelsEffect::ReadToSave { window, custom } => {
+                self.endpoints_restored(custom);
+                return self.save_typed_endpoint(window);
+            }
             ModelsEffect::RegistrationRead { found, seen } => {
                 // What an engine said meanwhile is newer.
                 self.registration_read((seen == self.server.registrations()).then_some(found));
@@ -654,7 +690,7 @@ impl HostCore {
         let service = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
         let (window, unheard) = (edit.window, edit.clone());
         let store = move || -> Settle<ModelsScope> {
-            let stored = key_refused(service.apply(command));
+            let stored = service.apply(command).map(|_| ()).map_err(HostError::Account);
             Box::new(move |_, _, effects| {
                 effects.look_again(ModelsEffect::KeyEdited { edit, stored });
                 None
@@ -678,9 +714,9 @@ impl HostCore {
             let saved =
                 |form: &CustomProviderForm| edit.save.is_some_and(|seq| form.is_saving(Some(&edit.provider), seq));
             part.form = match part.form.take() {
-                Some(form) if saved(&form) => ended.is_err().then_some(CustomProviderForm {
+                Some(form) if saved(&form) => ended.as_ref().err().map(|error| CustomProviderForm {
                     saving: None,
-                    problem: Some(FormProblem::NotSaved),
+                    problem: Some(problem_after(error)),
                     ..form
                 }),
                 open => open,
@@ -763,9 +799,45 @@ impl HostCore {
         Ok(())
     }
 
-    /// Saves what `window` typed into its form: the endpoint, then its key when one was typed. A field
-    /// the models domain does not admit is named and nothing is written.
+    /// Saves what `window` typed into its form. Stored endpoints that are not known, because the start has
+    /// not read them or could not, are read first.
     fn save_custom_form(&mut self, window: WindowId) -> Result<(), HostError> {
+        let is_known = !matches!(self.models.custom.list, CustomListState::NotRead | CustomListState::Unreadable);
+        if is_known || self.models.custom.pending.is_some() {
+            return self.save_typed_endpoint(window);
+        }
+        let store = self.models.custom.store.clone();
+        let read = move || -> Settle<ModelsScope> {
+            let custom = store.read_document();
+            Box::new(move |_, _, effects| {
+                effects.look_again(ModelsEffect::ReadToSave { window, custom });
+                None
+            })
+        };
+        Ok(self.submit(Job::on(LaneName::Host, read).asked_in(window))?)
+    }
+
+    /// Has a damaged endpoint document kept as a copy and taken away, so that the next endpoint starts a new
+    /// one. What was typed stays in its form.
+    fn repair_endpoints(&mut self, window: WindowId) -> Result<(), HostError> {
+        let store = self.models.custom.store.clone();
+        let repair = move || -> Settle<ModelsScope> {
+            // Another window may have done it and saved an endpoint since.
+            let is_damaged = list_in(&store.read_document(), &[]) == Err(CustomListState::Damaged);
+            let aside = if is_damaged { store.set_aside() } else { Ok(()) };
+            let custom = store.read_document();
+            Box::new(move |_, _, effects| {
+                effects.look_again(ModelsEffect::Restored { custom });
+                let failure = aside.err()?;
+                Some(HostError::CustomProvidersNotSaved(Some(CustomProvidersDocumentError::Storage(failure))))
+            })
+        };
+        Ok(self.submit(Job::on(LaneName::Host, repair).asked_in(window))?)
+    }
+
+    /// Writes the endpoint `window` typed, then its key when there is one. A field the models domain does not
+    /// admit is named and nothing is written.
+    fn save_typed_endpoint(&mut self, window: WindowId) -> Result<(), HostError> {
         let Some(form) = self.own::<ModelsScope>().form(window).cloned().filter(|form| form.saving.is_none()) else {
             return Ok(());
         };
@@ -820,7 +892,8 @@ impl HostCore {
         let (provider, window) = (save.provider.clone(), save.window);
         let lost = save.clone();
         let store = move || -> Settle<ModelsScope> {
-            let stored = key_refused(service.apply(codepuppy_account::Command::SetByokKey { provider, api_key }));
+            let stored = service.apply(codepuppy_account::Command::SetByokKey { provider, api_key });
+            let stored = stored.map(|_| ()).map_err(HostError::Account);
             Box::new(move |_, _, effects| {
                 effects.settle(ModelsEffect::FormEnded { save, stored });
                 None
@@ -840,10 +913,10 @@ impl HostCore {
         if let Some(part) = self.own::<ModelsScope>().window(save.window) {
             let form = part.form.take();
             part.form = form.filter(|form| ended.is_err() || !form.is_saving(None, save.seq));
-            if let (Err(_), Some(form)) = (&ended, part.form.as_mut()) {
+            if let (Err(error), Some(form)) = (&ended, part.form.as_mut()) {
                 if form.is_saving(None, save.seq) {
                     form.saving = None;
-                    form.problem = Some(FormProblem::NotSaved);
+                    form.problem = Some(problem_after(error));
                 }
                 if !exists && form.editing.as_ref() == Some(&save.provider) {
                     form.editing = None;
@@ -857,7 +930,7 @@ impl HostCore {
     }
 
     /// Forgets the key of every endpoint of `before` that `now` no longer has. The newest window says
-    /// when a key could not be removed.
+    /// why a key could not be removed.
     fn forget_removed_keys(&mut self, before: &CustomProvidersV1, now: &CustomProvidersV1) {
         let keyed = self.keyed_providers();
         let gone = before.entries().iter().map(|entry| &entry.provider_id);
@@ -868,9 +941,9 @@ impl HostCore {
         }
         let window = self.windows.newest();
         let forget = move || -> Settle<ModelsScope> {
-            let remove = |provider| service.apply(codepuppy_account::Command::RemoveByokKey { provider });
-            let failed = gone.into_iter().map(remove).filter(Result::is_err).count() > 0;
-            Box::new(move |_, _, _| failed.then_some(HostError::OperationRefused(Message::SettingsErrorWriteFailed)))
+            let remove = |provider| service.apply(codepuppy_account::Command::RemoveByokKey { provider }).err();
+            let failures: Vec<AccountError> = gone.into_iter().filter_map(remove).collect();
+            Box::new(move |_, _, _| failures.into_iter().next().map(HostError::Account))
         };
         if let (Err(error), Some(window)) = (self.submit(Job::on(LaneName::Account, forget).asked_in(window)), window) {
             self.windows.tell(window, error.into());
@@ -1122,16 +1195,11 @@ impl HostCore {
     }
 
     fn take_custom_document(&mut self, stored: StoredCustomProviders) {
-        let keyed = self.keyed_providers();
-        self.models.custom.list = match stored {
-            Ok(None) => CustomListState::NotStored,
-            Ok(Some(document)) => match models_binding::custom_list_of(&document, &keyed) {
-                Ok(list) => return self.take_custom_list(list),
-                Err(_) => CustomListState::StoredUnread,
-            },
-            Err(CustomProvidersDocumentError::Invalid(_)) => CustomListState::StoredUnread,
-            Err(CustomProvidersDocumentError::Storage(_)) => CustomListState::Unreadable,
-        };
+        match list_in(&stored, &self.keyed_providers()) {
+            Ok(Some(list)) => self.take_custom_list(list),
+            Ok(None) => self.models.custom.list = CustomListState::NotStored,
+            Err(state) => self.models.custom.list = state,
+        }
     }
 
     pub(super) fn models_props(
@@ -1156,6 +1224,7 @@ impl HostCore {
         props.picker = state.summary.picker_open.then(|| feature_models::PickerProps {
             byok_providers: keyed.map(|keyed| models_binding::byok_rows(keyed)).unwrap_or_default(),
             form: state.parts.models().form.clone(),
+            is_custom_damaged: self.models.custom.list == CustomListState::Damaged,
             ..models_binding::picker_props(models, &state.parts.models().picker_query)
         });
         props
@@ -1258,6 +1327,7 @@ impl DesktopHost {
             }
             PickerAction::SaveCustomProvider => core.save_custom_form(window)?,
             PickerAction::CancelCustomProvider => part.form = None,
+            PickerAction::RepairCustomProviders => core.repair_endpoints(window)?,
             PickerAction::EditByokKey(provider) => {
                 let open = part.form.take();
                 let open = open.filter(|form| form.built_in.as_ref() == Some(&provider));
@@ -1280,9 +1350,7 @@ impl DesktopHost {
             CustomProviderEdit::SetEnabled { provider_id, enabled } => core.toggle_custom(provider_id, enabled)?,
             CustomProviderEdit::SetCredential { .. } => {
                 // A key flag follows the BYOK key table; it is never edited by hand.
-                return Err(HostError::Models(ModelsError::CustomProvider(
-                    codepuppy_models::custom_providers::CustomProviderError::NotLoaded,
-                )));
+                return Err(HostError::Models(ModelsError::CustomProvider(CustomProviderError::NotLoaded)));
             }
             edit => {
                 core.submit_custom_edit(None, edit)?;

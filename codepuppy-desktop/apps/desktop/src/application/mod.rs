@@ -240,8 +240,6 @@ pub enum HostError {
     Models(#[from] ModelsError),
     #[error(transparent)]
     Settings(#[from] SettingsError),
-    #[error("the stored custom endpoint document cannot be read, so it is left unchanged")]
-    CustomProvidersUnreadable,
     #[error(transparent)]
     Busy(#[from] TaskSubmitError),
     #[error("the engine refused a prompt whose draft was replaced since: {0:?}")]

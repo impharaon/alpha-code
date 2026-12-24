@@ -205,8 +205,8 @@ messages! {
         en: "Your saved endpoints can’t be read, so nothing was saved. The file was left as it was."
     }
     ModelsCustomDamaged = "models.custom.damaged" {
-        zh: "自定义节点文件已损坏，没有保存。修复会先备份原文件，再重新开始",
-        en: "The endpoint file is damaged, so nothing was saved. Repair backs up the file first, then starts a new one."
+        zh: "自定义节点文件已损坏，没有改动。修复会先备份原文件，再重新开始",
+        en: "The endpoint file is damaged and was left as it was. Repair backs up the file first, then starts a new one."
     }
     ModelsCustomRepair = "models.custom.repair" { zh: "修复节点文件", en: "Repair endpoint file" }
     ModelsByokLabel = "models.byok.label" { zh: "内置服务商密钥", en: "Built-in provider keys" }

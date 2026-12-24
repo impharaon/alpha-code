@@ -884,6 +884,25 @@ fn a_late_answer_leaves_the_next_name_alone() {
     }
 }
 
+/// What the search could not look through is said beside what it found, with the way to try again.
+#[test]
+fn a_search_that_found_something_still_says_what_it_could_not_look_through() {
+    let (world, _, _roots) = world_with_projects("shell-search-part", 1);
+    world.engine.state().files = vec![String::from("docs/shop.md")];
+    world.engine.state().unsearched = true;
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
+    let failed = |rt: &Runtime<WindowShell>| shows_words(rt, "Project files could not be searched");
+    search(&mut rt, "shop");
+    until(&mut rt, "the failure beside the chat", failed);
+    assert!(found(&rt)[0].starts_with("Shop 0, "), "{:?}", found(&rt));
+    world.engine.state().unsearched = false;
+    press_only(&mut rt, &format!("{PALETTE}:retry"));
+    until(&mut rt, "the file", |rt| found(rt).iter().any(|name| name.starts_with("shop.md, ")));
+    assert!(!failed(&rt) && element(&rt, &format!("{PALETTE}:retry")).is_none());
+}
+
 /// Whether anything drawn reads `words`.
 fn shows_words(rt: &Runtime<WindowShell>, words: &str) -> bool {
     rt.elements().into_iter().any(|info| info.text.as_deref() == Some(words))

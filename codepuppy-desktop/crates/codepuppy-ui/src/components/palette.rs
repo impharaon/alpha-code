@@ -16,7 +16,7 @@ pub(super) mod rank;
 
 use rank::{PaletteGroup, PaletteItem, marked};
 
-/// What stands there while nothing is found.
+/// What stands there while nothing is found. That a part could not be searched stands below the entries as well.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PaletteState {
     /// Nothing is searched for yet.
@@ -188,16 +188,39 @@ impl CommandPalette {
         lines
     }
 
+    fn again(&self, is_busy: bool) -> Button {
+        let again = Button::new(format!("{}:retry", self.key), Message::CommonRetry).sm().busy(is_busy);
+        again.press(self.sends.retry)
+    }
+
+    /// What stands below the entries while a part of the search is missing.
+    fn missing(&self, draw: &Draw<'_>) -> Option<El> {
+        let PaletteState::Failed { is_busy } = self.state else { return None };
+        if self.rows.is_empty() {
+            return None;
+        }
+        let words = draw.word(Message::PaletteFailed);
+        let words = draw.words(words, TextSize::Label, Weight::Regular, draw.palette().text_secondary);
+        let line = row()
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .px(16.0)
+            .py(draw.inset(44.0, TextSize::Label))
+            .border_sides([1.0, 0.0, 0.0, 0.0], draw.palette().border_faint.color())
+            .child(words)
+            .child(rest(10.0))
+            .child(self.again(is_busy).draw(draw));
+        Some(line)
+    }
+
     fn nothing(&self, draw: &Draw<'_>) -> El {
         let key = self.key;
         let (words, again) = match self.state {
             PaletteState::Start => (Message::PaletteStart, None),
             PaletteState::Searching => (Message::PaletteSearching, None),
             PaletteState::Nothing => (Message::PaletteNothing, None),
-            PaletteState::Failed { is_busy } => {
-                let again = Button::new(format!("{key}:retry"), Message::CommonRetry).sm().busy(is_busy);
-                (Message::PaletteFailed, Some(again.press(self.sends.retry)))
-            }
+            PaletteState::Failed { is_busy } => (Message::PaletteFailed, Some(self.again(is_busy))),
         };
         let state = EmptyState::new(format!("{key}:state"), words).icon(IconName::Search);
         state.actions(again.into_iter().map(Into::into).collect()).draw(draw)
@@ -281,6 +304,7 @@ impl Part for CommandPalette {
             .max_h_full()
             .child(self.field(draw))
             .child(body)
+            .children(self.missing(draw))
             .child(foot)
             .on_key_handler(rune::KeyHandler::from_erased(move |state, event, _| {
                 let step = match event.key {

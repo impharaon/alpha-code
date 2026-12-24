@@ -463,6 +463,24 @@ fn the_search_follows_a_pointer_that_moves() {
     assert_eq!(sent(&mut rt), [choose("test/search", 1)]);
 }
 
+/// A part that could not be searched takes nothing from what the others found.
+#[test]
+fn a_search_that_is_not_whole_says_so_below_what_it_found() {
+    let mut rt = window(nodes![found(0).state(PaletteState::Failed { is_busy: false })]);
+    let said = |rt: &Runtime<Window>| {
+        let mut elements = rt.elements().into_iter();
+        elements.find(|info| info.text.as_deref() == Some("没能搜索项目文件")).map(|info| info.rect[1])
+    };
+    let (_, last) = rt.find(&palette_row_key("test/search", 1)).expect("the last entry");
+    assert!(said(&rt) > Some(last));
+    press_at(&mut rt, "test/search:retry");
+    assert_eq!(sent(&mut rt), [UiIntent::Command("sample.retry")]);
+    for state in [PaletteState::Searching, PaletteState::Nothing] {
+        show(&mut rt, nodes![found(0).state(state)]);
+        assert_eq!(said(&rt), None);
+    }
+}
+
 #[test]
 fn a_search_without_entries_says_why() {
     let states = [

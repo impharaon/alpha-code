@@ -439,23 +439,39 @@ fn data_store(policy: &SurfacePolicy) -> Option<Object> {
     }
     // SAFETY: returns a new storage in memory.
     let store: Object = unsafe { Retained::retain_raw(msg_send![stores, nonPersistentDataStore]) }?;
-    if let NetworkAccess::LoopbackProxy { port, token, .. } = &policy.network {
-        let [port, token] =
-            [port.to_string(), token.expose_secret().clone()].map(|text| std::ffi::CString::new(text).ok());
-        let (port, token, user) = (port?, token?, std::ffi::CString::new(PROXY_USER).ok()?);
-        // SAFETY: the functions have the signatures of their headers, the strings live through the calls,
-        // and `create` functions return owned objects. The array keeps the configuration.
-        unsafe {
-            let endpoint = Retained::from_retained(nw_endpoint_create_host(c"127.0.0.1".as_ptr(), port.as_ptr()))?;
-            let proxy = Retained::from_retained(PROXY_FUNCTIONS.connect?(endpoint.as_ptr(), NIL))?;
-            PROXY_FUNCTIONS.credential?(proxy.as_ptr(), user.as_ptr(), token.as_ptr());
-            // A proxy that does not answer is no reason to go without it.
-            PROXY_FUNCTIONS.failover?(proxy.as_ptr(), false);
-            let proxies: *mut AnyObject = msg_send![class(c"NSArray")?, arrayWithObject: proxy.as_ptr()];
-            let (): () = msg_send![store.as_ptr(), setProxyConfigurations: proxies];
-        }
+    match &policy.network {
+        NetworkAccess::LoopbackProxy { port, token, .. } => put_behind_proxy(&store, *port, token.expose_secret())?,
+        // Nothing is behind it. A system without the functions leaves the page to its rules and switches.
+        NetworkAccess::None => put_behind_proxy(&store, NOBODY, "").unwrap_or_default(),
+        NetworkAccess::PinnedOrigin(_) => {}
     }
     Some(store)
+}
+
+/// A port of this machine nobody answers on: it is reserved, and only the system itself could take it.
+const NOBODY: u16 = 1;
+
+/// Sends everything a page asks for from `store` to the proxy on `port`, and nowhere if that does not answer.
+/// Only what is on this machine itself the system asks directly, whatever the proxy: there the rules of the
+/// page are the wall.
+fn put_behind_proxy(store: &Object, port: u16, token: &str) -> Option<()> {
+    let [port, token, user] = [&port.to_string(), token, PROXY_USER].map(|text| std::ffi::CString::new(text).ok());
+    let (port, token, user) = (port?, token?, user?);
+    // SAFETY: the functions have the signatures of their headers and are there with the one of the storage,
+    // the strings live through the calls, and `create` functions return owned objects. The array keeps the
+    // configuration.
+    unsafe {
+        let ProxyFunctions { connect, credential, failover } = &PROXY_FUNCTIONS;
+        let (connect, credential, failover) = ((*connect)?, (*credential)?, (*failover)?);
+        let endpoint = Retained::from_retained(nw_endpoint_create_host(c"127.0.0.1".as_ptr(), port.as_ptr()))?;
+        let proxy = Retained::from_retained(connect(endpoint.as_ptr(), NIL))?;
+        credential(proxy.as_ptr(), user.as_ptr(), token.as_ptr());
+        // A proxy that does not answer is no reason to go without it.
+        failover(proxy.as_ptr(), false);
+        let proxies: *mut AnyObject = msg_send![class(c"NSArray")?, arrayWithObject: proxy.as_ptr()];
+        let (): () = msg_send![store.as_ptr(), setProxyConfigurations: proxies];
+    }
+    Some(())
 }
 
 /// What a document has the system do for a page it only announces: connect to its host, and look the host

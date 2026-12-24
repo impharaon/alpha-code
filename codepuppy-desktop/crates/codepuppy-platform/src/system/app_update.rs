@@ -7,8 +7,13 @@
 //! nothing is fetched or put in place unless it is asked for, and no older release is ever taken.
 //!
 //! Every call may take as long as the network and the disk need: it is made on a lane.
+//!
+//! Known limit: one fault leaves an application that starts, two at once may not. When the new application
+//! does not come up and its helper is killed before it put the old one back, or when a disk cannot exchange
+//! two folders in one step and the helper is killed between its two moves, the old application is still on
+//! the disk beside it and has to be put back by hand. The updater of the released client gives no more.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -53,7 +58,8 @@ pub trait AppUpdatePort: Send + Sync {
     /// The release that is ready to be put in place, also one an earlier process prepared.
     fn prepared(&self) -> Option<ReleaseVersion>;
     /// Has the prepared release put in place and opened with the arguments of this process, as soon as
-    /// this process has ended. Its caller quits the application next.
+    /// this process has ended. Its caller quits the application next. Asked again for the same release it
+    /// says what it said the first time, and does nothing more.
     fn install_after_quit(&self) -> Result<(), UpdateFailure>;
     /// What became of the installation an earlier process asked for, when it failed. Said once.
     fn take_failed_installation(&self) -> Option<FailedInstallation>;
@@ -260,7 +266,7 @@ impl AppUpdates {
                 return Ok(());
             }
             let left = release.size_bytes.checked_sub(from);
-            let mut file = OpenOptions::new().create(true).append(true).open(archive).map_err(SystemFailure::from)?;
+            let mut file = begun(archive).map_err(SystemFailure::from)?;
             let mut there = from;
             let mut write = |part: &[u8]| {
                 file.write_all(part).map_err(SystemFailure::from)?;
@@ -344,9 +350,21 @@ impl From<Cut> for UpdateFailure {
     }
 }
 
-/// The bytes of a file; one that is not there has none.
+/// The bytes of a file; what is not there, or is no file itself, has none.
 fn length(path: &Path) -> u64 {
-    fs::metadata(path).map_or(0, |file| file.len())
+    fs::symlink_metadata(path).ok().filter(fs::Metadata::is_file).map_or(0, |file| file.len())
+}
+
+/// The file `archive`, to go on at its end, or a new one. A link somebody left under its name is taken away
+/// and not followed.
+fn begun(archive: &Path) -> io::Result<File> {
+    match fs::symlink_metadata(archive) {
+        Ok(there) if there.is_file() => return OpenOptions::new().append(true).open(archive),
+        Ok(_) => fs::remove_file(archive)?,
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        Err(_) => {}
+    }
+    OpenOptions::new().append(true).create_new(true).open(archive)
 }
 
 /// Whether `archive` has exactly the signed size and digest of `release`.

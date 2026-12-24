@@ -230,6 +230,11 @@ mod macos {
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
 
+    #[link(name = "Network", kind = "framework")]
+    unsafe extern "C" {
+        fn nw_proxy_config_get_failover_allowed(proxy: *mut AnyObject) -> bool;
+    }
+
     impl Container {
         /// Whether a document in it may have hosts looked up that it only names. Nothing else shows that:
         /// the system's own resolver asks for them.
@@ -248,6 +253,20 @@ mod macos {
                     CStr::from_ptr(key) == c"LinkDNSPrefetchEnabled"
                         && msg_send![preferences, _isEnabledForFeature: feature]
                 })
+            })
+        }
+
+        /// Whether all that the page in it asks another machine for goes to one proxy, or nowhere if that
+        /// does not answer. The case of the MCP App shows that the system keeps to it.
+        fn is_behind_a_proxy(self) -> bool {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let configuration: *mut AnyObject = msg_send![view, configuration];
+                let store: *mut AnyObject = msg_send![configuration, websiteDataStore];
+                let proxies: *mut AnyObject = msg_send![store, proxyConfigurations];
+                let count: usize = msg_send![proxies, count];
+                count == 1 && !nw_proxy_config_get_failover_allowed(msg_send![proxies, firstObject])
             })
         }
 
@@ -686,6 +705,7 @@ mod macos {
         desk.shows(BLUE);
         assert_eq!(site.connections(), 0, "a preview reaches no network: {:?}", site.requests("/"));
         assert!(!host.container.looks_names_up());
+        assert!(host.container.is_behind_a_proxy(), "its rules and that switch are the only wall");
         assert_eq!(host.heard.left.lock().unwrap().len(), 0, "nor does it send the user there");
         assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and it keeps nothing");
         let processes = BTreeSet::from_iter(host.container.process());
@@ -759,7 +779,7 @@ mod macos {
         let destinations: BTreeSet<String> = asked.lock().unwrap().iter().cloned().collect();
         assert_eq!(destinations, BTreeSet::from([String::from("api.example.com:443")]), "only what it declared");
         site.is_asked(HANDSHAKE, 1);
-        assert!(!host.container.looks_names_up());
+        assert!(!host.container.looks_names_up() && host.container.is_behind_a_proxy());
         assert_eq!(stranger.connections(), 0, "and nothing goes around the proxy: {:?}", stranger.requests("/"));
 
         host.carrier.accept_app_message(shown).unwrap();

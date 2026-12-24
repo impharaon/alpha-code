@@ -62,7 +62,9 @@ fn application(folder: &Path, identifier: &str, version: &str, payload: usize) -
     fs::create_dir_all(contents.join("MacOS")).unwrap();
     fs::create_dir_all(contents.join("Resources")).unwrap();
     let program = contents.join("MacOS/Check");
-    fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    // Started as the helper of an update it only says so.
+    let script = format!("#!/bin/sh\n[ $# = 0 ] || echo \"$1\" >> '{}'\nexit 0\n", folder.join("helpers").display());
+    fs::write(&program, script).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let noise = std::iter::repeat_with(|| {
@@ -228,6 +230,56 @@ fn a_release_is_fetched_from_where_it_broke_off_and_is_ready_at_the_next_start()
     assert_eq!(third.prepared(), ReleaseVersion::parse("1.1.0"));
     assert_eq!(third.take_failed_installation(), None);
     is_as_it_was(&app);
+}
+
+#[test]
+fn a_release_is_handed_over_once_however_often_that_is_asked_for() {
+    let root = Folder::new();
+    let [here, there] = ["here", "there"].map(|name| root.path.join(name));
+    let app = application(&here, IDENTIFIER, "1.0.0", 0);
+    let archive = archived(&application(&there, IDENTIFIER, "1.1.0", 1000));
+    let (text, signature) = manifest(&NEWER, &archive);
+    let server = TestServer::start(vec![whole(&text), whole(&signature), file(&archive, archive.len())]);
+    let updated = updates(&app, &root.path.join("updates"), &[&server]);
+    assert_eq!(updated.install_after_quit(), Err(SystemFailure::Gone.into()), "nothing is ready");
+    let release = updated.check().unwrap().unwrap();
+    updated.prepare(&release, &mut |_| true).unwrap();
+    std::thread::scope(|scope| {
+        let asked = [(); 3].map(|()| scope.spawn(|| updated.install_after_quit()));
+        assert_eq!(asked.map(|one| one.join().unwrap()), [Ok(()), Ok(()), Ok(())]);
+    });
+    assert_eq!(updated.install_after_quit(), Ok(()));
+    // It is also started once to be warm, which waits for nothing.
+    let helpers = || {
+        let started = fs::read_to_string(there.join("helpers")).unwrap_or_default();
+        started.lines().filter(|started| *started == "--apply-update").count()
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while helpers() == 0 && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(helpers(), 1);
+}
+
+/// The name of a download is known before it: what is there under it is no file of ours to go on with.
+#[test]
+fn a_release_is_fetched_through_no_link() {
+    let root = Folder::new();
+    let [here, there] = ["here", "there"].map(|name| root.path.join(name));
+    let (app, folder) = (application(&here, IDENTIFIER, "1.0.0", 0), root.path.join("updates"));
+    let archive = archived(&application(&there, IDENTIFIER, "1.1.0", 1000));
+    let (text, signature) = manifest(&NEWER, &archive);
+    let server = TestServer::start(vec![whole(&text), whole(&signature), file(&archive, archive.len())]);
+    let updated = updates(&app, &folder, &[&server]);
+    let release = updated.check().unwrap().unwrap();
+    let other = root.path.join("other");
+    fs::write(&other, "").unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink(&other, folder.join(format!("{}.download", release.digest.to_hex()))).unwrap();
+    updated.prepare(&release, &mut |_| true).unwrap();
+    assert_eq!(length(&other), 0, "it was written somewhere else");
+    assert_eq!(updated.prepared(), ReleaseVersion::parse("1.1.0"));
 }
 
 #[test]

@@ -7,13 +7,13 @@ use codepuppy_contracts::models::{
     SelectedInvalidReason,
 };
 
-use super::{PLATFORM, catalog, mid, mref, pid};
+use super::{Chat, PLATFORM, catalog, mid, mref, pid};
 use crate::catalog_wire::ProviderProtocol;
 use crate::custom_providers::{
     BaseUrlRejection, CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError,
     CustomProvidersV1, classify_base_url,
 };
-use crate::service::{AccountFacts, CatalogFacts, ModelsService};
+use crate::service::{AccountFacts, CatalogFacts};
 use crate::{CatalogError, Command, DomainError, EngineModelsSnapshot, RegistrationSource, Snapshot};
 
 pub(super) fn entry(id: &str, models: &[&str]) -> CustomProviderEntryV1 {
@@ -149,8 +149,8 @@ fn signed_out() -> AccountFacts {
     AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true }
 }
 
-fn service(registered: Vec<EngineModelRef>, local_keyed: &[&str]) -> ModelsService {
-    let mut models = ModelsService::new(Box::new(Registered(registered)), AccountEpoch::new(1));
+fn service(registered: Vec<EngineModelRef>, local_keyed: &[&str]) -> Chat {
+    let mut models = Chat::new(Box::new(Registered(registered)), AccountEpoch::new(1));
     models.refresh().unwrap();
     models
         .apply(Command::CatalogChanged(CatalogFacts {
@@ -178,7 +178,7 @@ fn signing_out_never_blocks_an_enabled_custom_or_byok_model() {
     models
         .apply(Command::CustomProvidersChanged(CustomProvidersV1::new(vec![entry("lab", &["qwen"])]).unwrap()))
         .unwrap();
-    let snapshot = models.apply(Command::Select(custom("lab", "qwen"))).unwrap().clone();
+    let snapshot = models.pick(custom("lab", "qwen")).clone();
     assert_eq!(snapshot.selected_invalid, None);
     assert_eq!(snapshot.preflight, None);
     assert_eq!(snapshot.send_block, None);
@@ -206,7 +206,7 @@ fn a_usable_endpoint_is_offered_before_registration_and_held_until_it_registers(
     assert!(offered.selectable);
     assert!(offered.traits.as_ref().is_some_and(|traits| traits.image_input));
     assert_eq!(snapshot.default, DefaultResolution::Wait, "an empty engine list is not ready for defaults yet");
-    let snapshot = models.apply(Command::Select(custom("lab", "qwen-vl"))).unwrap();
+    let snapshot = models.pick(custom("lab", "qwen-vl"));
     assert_eq!(snapshot.selected_invalid, None);
     assert_eq!(snapshot.preflight, Some(PreflightBlockReason::ByokNotRegistered));
     assert!(snapshot.executable_target.is_none());
@@ -217,7 +217,7 @@ fn disabling_or_removing_an_endpoint_is_a_definite_fact_and_re_projects() {
     let mut models = service(vec![mref("lab", "qwen"), mref("home", "llama")], &[]);
     let list = CustomProvidersV1::new(vec![entry("lab", &["qwen"]), entry("home", &["llama"])]).unwrap();
     let first = models.apply(Command::CustomProvidersChanged(list)).unwrap().custom_projection;
-    models.apply(Command::Select(custom("lab", "qwen"))).unwrap();
+    models.pick(custom("lab", "qwen"));
     let disabled = models
         .apply(Command::EditCustomProviders(CustomProviderEdit::SetEnabled { provider_id: pid("lab"), enabled: false }))
         .unwrap()

@@ -1,5 +1,5 @@
 //! Windows: the window scope (ADR-059 `LifecycleScope::Window`). Each window keeps its own page,
-//! theme, locale, model choice, picker, page selections, typed drafts, input-method composition and
+//! theme, locale, picker, page selections, typed drafts, input-method composition and
 //! the leases it holds. Nothing here is a business fact: every window reads the domains' published
 //! facts, so a commit in one window is what every window shows on its next frame, while what one
 //! window types or selects never reaches another.
@@ -11,10 +11,10 @@ use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationId, CanonicalDirectory, ElicitationRequestId, PartId,
     SessionId, WindowId, WorkspaceId,
 };
-use codepuppy_contracts::models::{ModelKey, ReasoningVariantId};
 use codepuppy_contracts::primitives::{LeaseOwner, Redacted, ResourceLease};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
+use codepuppy_session::ModelPick;
 use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::{DeepLinkRoute, MemoryError, MemoryProjection};
 use feature_customization::{CustomizationChannel, ItemRef};
@@ -254,10 +254,8 @@ pub(crate) struct WindowState {
     pub(crate) memory: WindowMemory,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
-    /// The model this window's user chose; without one the window sends on the default.
-    pub(crate) selected_model: Option<ModelKey>,
-    /// The reasoning variant this window's user asked for; it applies while the model lists it.
-    pub(crate) selected_variant: Option<ReasoningVariantId>,
+    /// The model picked while the window had no chat yet: the first new chat it gets takes it over.
+    pub(crate) early_pick: Option<ModelPick>,
     /// What the window typed into the open model picker's search field.
     pub(crate) picker_query: String,
     /// The custom endpoint the window is adding or editing; `None` while its form is closed.
@@ -324,8 +322,7 @@ impl WindowState {
             saved_rules: None,
             memory: WindowMemory::default(),
             chat,
-            selected_model: None,
-            selected_variant: None,
+            early_pick: None,
             picker_query: String::new(),
             custom_provider_form: None,
             workspace_folder_input: String::new(),
@@ -406,8 +403,7 @@ impl WindowState {
     pub(crate) fn reset_after_data_clear(&mut self) {
         self.memory = WindowMemory::default();
         self.saved_rules = None;
-        self.selected_model = None;
-        self.selected_variant = None;
+        self.early_pick = None;
         self.picker_query.clear();
         self.custom_provider_form = None;
         self.workspace_folder_input.clear();

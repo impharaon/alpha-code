@@ -89,6 +89,7 @@ impl HostCore {
         &self,
         state: &WindowState,
         settings: &SettingsSnapshot,
+        models: &ModelsSnapshot,
     ) -> feature_settings::ViewProps {
         let window = WindowSettings {
             section: state.section,
@@ -102,8 +103,7 @@ impl HostCore {
             text_drafts: state.text_drafts.clone(),
             composing: state.composing.clone(),
         };
-        let models = self.models.snapshot_for(state.selected_model.as_ref(), state.selected_variant.as_ref());
-        settings_binding::props(settings, &models, window)
+        settings_binding::props(settings, models, window)
     }
 
     // ── the capability document ──────────────────────────────────────────────────────────────
@@ -761,7 +761,7 @@ impl DesktopHost {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            feature_settings::intent_action(&core.settings_props(state, &settings), intent)
+            feature_settings::intent_action(&core.settings_props(state, &settings, &core.window_models(window)), intent)
         };
         match action {
             Some(action) => self.settings_action(window, action),

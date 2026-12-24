@@ -211,7 +211,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     assert!(element(&rt, feature_models::SEARCH_KEY).is_some(), "the picker's search field is drawn");
     press(&mut rt, "models/picker-option-custom");
     let custom = model_key(ModelSource::Custom, "lab", "qwen");
-    assert_eq!(host_of(&rt).models_snapshot().executable_target.as_ref(), Some(&custom));
+    assert_eq!(host_of(&rt).window_models(window).executable_target.as_ref(), Some(&custom));
 
     // A new chat: the window composes in the workspace's new-chat slot; no session exists yet.
     let host = host_of(&rt);
@@ -515,6 +515,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         execution: HistoryExecution::Running { turn_id: Some(turn.clone()) },
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     let report = host_of(&rt).session_history(session.clone(), history).unwrap();
     assert_eq!(report.user_messages, vec![user_message.clone()]);
@@ -732,7 +733,7 @@ fn custom_endpoints_are_saved_read_back_at_start_and_the_chosen_reasoning_varian
     let window = shell.window();
     let mut rt = runtime(shell, false);
     host_of(&rt).picker_action(window, PickerAction::SelectVariant(Some(high.clone()))).unwrap();
-    assert_eq!(host_of(&rt).models_snapshot().variant.as_ref(), Some(&high));
+    assert_eq!(host_of(&rt).window_models(window).variant.as_ref(), Some(&high));
     refresh(&mut rt);
     press(&mut rt, COMPOSER);
     type_text(&mut rt, "用高推理档位回答");

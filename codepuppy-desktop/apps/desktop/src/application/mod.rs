@@ -1086,10 +1086,14 @@ impl DesktopHost {
         self.core.borrow().settings.snapshot()
     }
 
-    /// The models domain's published snapshot. Its selection is the last pick of any window; what a
-    /// window shows and sends on is resolved from its own choice.
+    /// The models domain's published snapshot: what a new chat nobody picked a model for runs on.
     pub fn models_snapshot(&self) -> ModelsSnapshot {
         self.core.borrow().models.snapshot().clone()
+    }
+
+    /// The same facts resolved for the chat `window` shows: what its pages show and its sends run on.
+    pub fn window_models(&self, window: WindowId) -> ModelsSnapshot {
+        self.core.borrow().window_models(window)
     }
 
     pub fn session_snapshot(&self) -> SessionSnapshot {
@@ -1097,7 +1101,7 @@ impl DesktopHost {
     }
 
     /// The summary of the published snapshots: a second read-only consumer of both projections. Each
-    /// window's status bar shows the summary of its own model choice.
+    /// window's status bar shows the summary of its own chat's model.
     pub fn status(&self) -> StatusSummary {
         let core = self.core.borrow();
         status_binding::summary(core.models.snapshot(), &core.settings.shared_snapshot())

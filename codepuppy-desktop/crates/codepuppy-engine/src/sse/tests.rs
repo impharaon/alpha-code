@@ -321,6 +321,7 @@ fn a_turn_reads_the_same_from_the_live_stream_and_from_the_history() {
         execution: codepuppy_session::timeline::HistoryExecution::Idle,
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     stored.apply_history(snapshot, &TrustedToolBindings::default());
     assert_eq!(shown(&live), shown(&stored));

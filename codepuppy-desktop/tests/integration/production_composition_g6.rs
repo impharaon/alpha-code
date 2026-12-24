@@ -288,6 +288,7 @@ fn conversation_approval(run: &Run) -> Acquired {
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     host.session_history(session.clone(), history).map_err(failed("the history was refused"))?;
     host.open_chat_session(run.window, Some(session.clone())).map_err(failed("no chat"))?;

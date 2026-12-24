@@ -645,7 +645,7 @@ fn the_account_page_shows_live_status_and_tasks_and_reads_them_again_on_a_press(
     // Nobody pressed anything: the sign-in itself read the status, and models can be used.
     assert_eq!(balance(&rt), yuan(100_000));
     assert_eq!(badge(&rt, "account/membership"), Some(Message::AccountMembershipActive.key()));
-    assert_eq!(host_of(&rt).models_snapshot().send_block, None);
+    assert_eq!(host_of(&rt).window_models(entrypoints::id_of(&rt)).send_block, None);
     assert!(element(&rt, "account/cloud-empty").is_some());
     let blocked = ModerationVerdict::BlockedByModeration {
         source: ContentBlockSource::LocalKeywords,
@@ -1128,10 +1128,11 @@ fn ep06_a_key_saved_through_the_link_is_sealed_and_in_force_at_once_and_a_remove
         .unwrap();
     models.apply(ModelsCommand::CatalogChanged(catalog())).unwrap();
     let picked = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
-    models.apply(ModelsCommand::Select(picked.clone())).unwrap();
+    let chat = codepuppy_models::ChatChoice { explicit: Some(picked.clone()), ..Default::default() };
     let mut judged = |status: &ByokKeyStatus, engine: &[(&str, &str)]| {
         models.apply(ModelsCommand::ConfiguredByokChanged(status.configured.clone())).unwrap();
-        models.apply(ModelsCommand::EngineFactsArrived(ready(engine))).unwrap().clone()
+        models.apply(ModelsCommand::EngineFactsArrived(ready(engine))).unwrap();
+        models.snapshot_for(&chat)
     };
     let without = link.byok_status();
     assert!(without.configured.is_empty());
@@ -1432,7 +1433,7 @@ fn rt01_a_cold_start_has_the_stored_models_and_says_what_each_lacks_without_an_e
         let paid = codepuppy_models::AccountFacts { epoch, ..support::signed_in() };
         models.apply(ModelsCommand::AccountFactsArrived(paid)).unwrap();
         models.apply(ModelsCommand::StoredModelsArrived(stored)).unwrap();
-        models.apply(ModelsCommand::Select(pick.clone())).unwrap().clone()
+        models.snapshot_for(&codepuppy_models::ChatChoice { explicit: Some(pick.clone()), ..Default::default() })
     };
     let (link, host, epoch) = start();
     assert_eq!(host.account_snapshot().unwrap().auth_state, AuthState::SignedIn);
@@ -1915,7 +1916,7 @@ fn p0_03_each_of_the_three_routes_streams_a_whole_answer_and_a_missing_key_never
         entrypoints::fill(&mut rt, feature_conversation::COMPOSER, "without a key");
         press(&mut rt, "conversation/send");
         entrypoints::until(&mut rt, "the refusal", |rt| host_of(rt).pending_background_jobs() == 0);
-        let snapshot = host_of(&rt).models_snapshot();
+        let snapshot = host_of(&rt).window_models(entrypoints::id_of(&rt));
         assert_eq!(snapshot.selected.as_ref(), Some(unkeyed));
         assert!(matches!(snapshot.send_block, Some(SendBlockReason::Selected(_))), "{:?}", snapshot.send_block);
         assert_eq!((world.engine.prompts_of("without a key"), calls()), (0, [1, 0, 0]));

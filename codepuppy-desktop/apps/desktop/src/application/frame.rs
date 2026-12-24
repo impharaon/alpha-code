@@ -37,7 +37,7 @@ impl HostCore {
             }
             Surface::Customization => feature_customization::view(&self.customization_props(window, state)),
             Surface::Automations => feature_automation::view(&self.automation_props(state)),
-            Surface::Settings => feature_settings::view(&self.settings_props(state, settings)),
+            Surface::Settings => feature_settings::view(&self.settings_props(state, settings, models)),
             Surface::Account => feature_account::view(&self.account_props(settings)),
         };
         if let Some((field, preedit)) = &state.page_composing {

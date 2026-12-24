@@ -146,7 +146,7 @@ pub fn capability_view(
 }
 
 /// Full page props from the published snapshots and the window's own state. `models` is the
-/// resolution of the window's own choice.
+/// resolution of the chat the window shows.
 pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: WindowSettings) -> SettingsProps {
     let ui = settings.ui.as_ref().map(|authority| authority.value.clone());
     let shortcuts = ShortcutReport::new(

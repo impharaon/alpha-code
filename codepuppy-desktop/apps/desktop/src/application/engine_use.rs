@@ -38,6 +38,15 @@ impl HostCore {
         true
     }
 
+    /// The first prompt of the new chat of `slot`, if it waits for the engine, goes on waiting as the
+    /// prompt of the session it starts.
+    pub(super) fn leave_waiting_send(&mut self, slot: &DraftKey) {
+        if let Some(waiting) = self.server.starting.iter_mut().find(|send| &send.key == slot) {
+            self.session.leave_unsent_chat(&mut waiting.prepared);
+            waiting.key.clone_from(waiting.prepared.key());
+        }
+    }
+
     /// Sends `prepared` on the engine, which starts if it does not run. Returns at once.
     pub(super) fn send_on_demand(
         &mut self,

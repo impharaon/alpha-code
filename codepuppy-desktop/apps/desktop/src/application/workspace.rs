@@ -646,6 +646,7 @@ impl HostCore {
         typed.clone_from(&page.typed);
         let previewed = page.previewed.clone();
         state.workspace_view = unpark_page(page, tab);
+        self.take_early_pick(window);
         if let Some(left) = current.filter(|left| self.views_of(&left.workspace).next().is_none()) {
             // Whoever comes back looks at the folder as it is then.
             self.workspace.facts.remove(&left.workspace);
@@ -2268,7 +2269,8 @@ mod tests {
 
         let (host, window) = start(None);
         assert_eq!(host.chat(window).map(|chat| chat.directory), Some(folder.directory()));
-        assert_eq!(host.core.borrow().window_models(window).selected, Some(model));
+        assert_eq!(host.app_state().unwrap().state().window.selected_model, Some(model), "as the one used last");
+        assert_eq!(host.window_models(window).selected, None, "which is nobody's choice in this run");
     }
 
     #[test]
@@ -2857,6 +2859,7 @@ mod tests {
             execution: codepuppy_session::timeline::HistoryExecution::Idle,
             inbox: Vec::new(),
             last_agent: None,
+            last_model: None,
         };
         host.core.borrow_mut().history_arrived(SessionId::new("ses_run").unwrap(), history).unwrap();
         host.open_preview(window, block("msg_report:text:0")).unwrap();

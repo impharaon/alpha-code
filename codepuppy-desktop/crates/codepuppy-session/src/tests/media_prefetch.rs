@@ -216,7 +216,7 @@ fn a_file_is_on_the_draft_while_it_is_read_and_its_digest_starts_the_transcript_
     // The new chat becomes a session meanwhile: what was attached since moves along.
     let session = codepuppy_contracts::entities::SessionId::new("ses_1").unwrap();
     let bound = key(1, Some("ses_1"));
-    sessions.bind_submissions(&slot, &session);
+    sessions.bind_chat(&slot, &session);
     assert!(!sessions.snapshot().drafts.contains_key(&slot));
     sessions.apply(read(Some(digest(0x06)))).unwrap();
     assert_eq!(sessions.take_effects(), [start(0x06, &video(), MediaKind::Video)]);
@@ -238,7 +238,7 @@ fn a_transcript_under_way_follows_its_draft_into_the_session_a_new_chat_became()
     let slot = key(1, None);
     attach(&mut sessions, &slot, audio(), 0x08);
     sessions.take_effects();
-    sessions.bind_submissions(&slot, &codepuppy_contracts::entities::SessionId::new("ses_1").unwrap());
+    sessions.bind_chat(&slot, &codepuppy_contracts::entities::SessionId::new("ses_1").unwrap());
     sessions.apply(Command::DiscardDraft { key: slot }).unwrap();
     assert!(sessions.take_effects().is_empty(), "the transcript is not cancelled");
     assert!(sessions.snapshot().media.held_by(&key(1, Some("ses_1")), &audio().url).is_some());

@@ -113,7 +113,7 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     refresh(&mut rt1);
     press(&mut rt1, "models/picker");
     press(&mut rt1, "models/picker-option-byok");
-    assert_eq!(host.models_snapshot().selected, Some(model_key(ModelSource::Byok, BYOK, "deepseek-chat")));
+    assert_eq!(host.window_models(id1).selected, Some(model_key(ModelSource::Byok, BYOK, "deepseek-chat")));
     press(&mut rt1, DRAFT_KEY);
     type_text(&mut rt1, "按跟进设置发送");
     press(&mut rt1, "models/send");
@@ -280,6 +280,7 @@ fn the_committed_reasoning_preference_shows_and_hides_summaries_in_every_convers
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     let session = SessionId::new("ses_reasoning").unwrap();
     let chat = |host: &DesktopHost| {

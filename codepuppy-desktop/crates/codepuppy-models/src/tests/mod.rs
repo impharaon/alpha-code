@@ -10,9 +10,11 @@ mod variants;
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
+use codepuppy_contracts::entities::AccountEpoch;
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ModelKey, ProviderId, ReasoningVariantId};
 
 use crate::resolve::{ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog};
+use crate::{ChatChoice, Command, DomainError, ModelsService, RegistrationSource, Snapshot};
 
 pub(crate) const PLATFORM: &str = "codepuppy";
 
@@ -58,4 +60,51 @@ pub(crate) fn engine_with_proxy() -> Vec<EngineModelRef> {
 
 pub(crate) fn engine_with_ds() -> Vec<EngineModelRef> {
     vec![mref("deepseek", "deepseek-chat")]
+}
+
+/// The models domain with one chat over it, as the host has them: the chat keeps what was picked in it and
+/// is resolved anew after every fact.
+pub(crate) struct Chat {
+    pub models: ModelsService,
+    pub choice: ChatChoice,
+    seen: Snapshot,
+}
+
+impl Chat {
+    pub fn new(source: Box<dyn RegistrationSource>, epoch: AccountEpoch) -> Self {
+        let models = ModelsService::new(source, epoch);
+        Self { seen: models.snapshot().clone(), choice: ChatChoice::default(), models }
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.seen
+    }
+
+    fn resolve(&mut self) -> &Snapshot {
+        self.seen = self.models.snapshot_for(&self.choice);
+        &self.seen
+    }
+
+    pub fn refresh(&mut self) -> Result<&Snapshot, DomainError> {
+        let read = self.models.refresh().map(|_| ());
+        let seen = self.resolve();
+        read.map(|()| seen)
+    }
+
+    pub fn apply(&mut self, command: Command) -> Result<&Snapshot, DomainError> {
+        self.models.apply(command)?;
+        Ok(self.resolve())
+    }
+
+    /// The user picks `model` for the chat. A variant asked for before stays only if the model lists it.
+    pub fn pick(&mut self, model: ModelKey) -> &Snapshot {
+        self.choice.explicit = Some(model);
+        self.choice.variant = self.models.snapshot_for(&self.choice).variant;
+        self.resolve()
+    }
+
+    pub fn ask_variant(&mut self, variant: &str) -> &Snapshot {
+        self.choice.variant = Some(var(variant));
+        self.resolve()
+    }
 }

@@ -1526,7 +1526,7 @@ mod with_the_engine_of_this_repository {
         let platform = ("models/picker-option-platform", "DeepSeek V4 Flash");
         wait(&mut rt, "the platform's models", |rt| offers(rt, platform.0, platform.1).is_some());
         choose(&mut rt, platform.0, platform.1);
-        wait(&mut rt, "the model", |rt| host_of(rt).models_snapshot().send_block.is_none());
+        wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
         go(&mut rt, Surface::Workspace);
         fill(&mut rt, "workspace/folder-input", folder.as_str());
         press(&mut rt, "workspace/choose");

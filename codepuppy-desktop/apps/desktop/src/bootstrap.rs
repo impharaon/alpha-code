@@ -312,7 +312,7 @@ pub fn production_host(data_root: Option<&Path>, workspace: Option<&Path>) -> Re
 pub fn launch_config(workspace: Option<&Path>) -> Result<HostConfig, LaunchError> {
     let workspace = workspace.map(chosen_folder).transpose()?;
     let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
-    Ok(HostConfig { workspace, account, catalog: CatalogFacts::default(), locale: Locale::ZhCn })
+    Ok(HostConfig { workspace, account, catalog: CatalogFacts::shipped(), locale: Locale::ZhCn })
 }
 
 /// Builds the desktop host of the headless smoke run, through the one composition path every host

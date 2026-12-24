@@ -61,7 +61,7 @@ fn journey(
 
     Observed {
         settings: host.settings_snapshot(),
-        models: host.models_snapshot(),
+        models: host.window_models(models_id),
         session: host.session_snapshot(),
         presented: vec![host.presented(models_id).unwrap(), host.presented(settings_id).unwrap()],
         drawn: vec![rendered(&models_rt), rendered(&settings_rt)],

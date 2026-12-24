@@ -1,11 +1,11 @@
 //! Models binding: projects the models and session domains into the picker/composer page and
 //! checks its sends. A send runs only on the executable target the models domain resolved for the
-//! window's choice; without one it stops with the domain's block reason. Only a send with a target
+//! chat; what blocks it is the domain's reason. Only a send with a target
 //! reaches the session domain, which submits once and never resends on its own.
 
 use codepuppy_contracts::entities::IdError;
 use codepuppy_contracts::models::{
-    EngineModelFacts, EngineModelRef, ModelId, ProviderId, ReasoningVariantId, SendBlockReason,
+    EngineModelFacts, EngineModelRef, ModelId, ModelKey, ProviderId, ReasoningVariantId, SendBlockReason,
 };
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::session::PromptDelivery;
@@ -71,7 +71,7 @@ pub fn props(
                 selectable: choice.selectable,
             })
             .collect(),
-        selected: models.selected.clone(),
+        selected: models.chat_model().cloned(),
         selected_invalid: models.selected_invalid,
         preflight: models.preflight,
         picker_open,
@@ -92,11 +92,12 @@ pub enum SendCheck {
     Nothing,
     /// Stopped before the session domain; the draft and the selection are untouched.
     Blocked(SendBlockReason),
-    /// It goes out on exactly this model and reasoning variant.
-    Ready { model: EngineModelRef, variant: Option<ReasoningVariantId> },
+    /// It goes out on exactly this model and reasoning variant. Without a model it names none, and the
+    /// engine goes on with the one the session has.
+    Ready { model: Option<EngineModelRef>, variant: Option<ReasoningVariantId> },
 }
 
-/// Checks a send of `draft` from a window whose choice resolved to `models`. Without the models
+/// Checks a send of `draft` from a chat whose model resolved to `models`. Without the models
 /// domain's executable target it never reaches the session domain. The reasoning variant is the one
 /// resolved for exactly this target: a variant the target does not list was already dropped there.
 pub fn check_send(models: &ModelsSnapshot, draft: &str) -> SendCheck {
@@ -104,7 +105,7 @@ pub fn check_send(models: &ModelsSnapshot, draft: &str) -> SendCheck {
         return SendCheck::Nothing;
     }
     match models.send_target() {
-        Ok(model) => SendCheck::Ready { model: model.engine_ref(), variant: models.variant.clone() },
+        Ok(model) => SendCheck::Ready { model: model.map(ModelKey::engine_ref), variant: models.variant.clone() },
         Err(reason) => SendCheck::Blocked(reason),
     }
 }
@@ -147,7 +148,7 @@ pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::Pic
                 reasoning: choice.traits.as_ref().is_some_and(|traits| traits.reasoning),
             })
             .collect(),
-        selected: models.selected.clone(),
+        selected: models.chat_model().cloned(),
         query: query.to_owned(),
         variant_choices: models.variant_choices.clone(),
         variant: models.variant.clone(),

@@ -748,7 +748,7 @@ impl Desk {
         self.press(window, "models/picker");
         self.press(window, "models/picker-option-platform");
         let picked = model_key(ModelSource::Platform, PLATFORM, "fable");
-        assert_eq!(self.host.models_snapshot().selected, Some(picked));
+        assert_eq!(self.host.window_models(self.id(window)).selected, Some(picked));
         self.press(window, Surface::Conversation.tab_key());
     }
 

@@ -400,7 +400,7 @@ fn an_account_and_models(run: &mut Run) {
     run.wait("the own model", |rt| offers(rt, "models/picker-option-custom", LARGE).is_some());
     trace("a custom provider", &json!({ "provider": "my-lab", "model": LARGE }));
     choose(&mut run.rt, "models/picker-option-platform", FLASH);
-    assert_eq!(run.host.models_snapshot().send_block, None);
+    assert_eq!(run.host.window_models(id_of(&run.rt)).send_block, None);
 }
 
 /// The folder the user works in: a picture is shown as pixels and a document by its pages.
@@ -782,8 +782,8 @@ fn the_first_start(machine: &Machine, shared: &Shared) {
 }
 
 /// The next start. Before it has an engine it shows what the first one left: the font, the account, the
-/// models with the one that was chosen, and the folder. The chat is found in the list of the past ones, in
-/// the tier it was left in, and goes on.
+/// models with the one used last first, and the folder. The chat is found in the list of the past ones, in
+/// the tier and on the model it was left with, and goes on.
 fn the_next_start(machine: &Machine, shared: &Shared) {
     let calls = machine.gateway.calls();
     let (host, activator) = machine.start();
@@ -791,11 +791,11 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
     let mut run = Run { machine, host, activator, rt };
     assert_eq!(run.host.presented(id_of(&run.rt)).unwrap().font_size, FONT_SIZE);
     assert_eq!(account_of(&run.host).as_deref(), Some(SUBJECT));
-    let models = run.host.models_snapshot();
-    let selected = models.selected.clone().unwrap();
-    assert_eq!((selected.source, selected.model_id.as_str()), (ModelSource::Custom, LARGE));
+    let models = run.host.window_models(id_of(&run.rt));
+    let last_used = &models.choices.first().unwrap().key;
+    assert_eq!((last_used.source, last_used.model_id.as_str()), (ModelSource::Custom, LARGE), "it leads the list");
+    assert_eq!(models.selected, None, "and is chosen for no new chat");
     go(&mut run.rt, Surface::Models);
-    assert_eq!(text_of(&run.rt, "models/selected").as_deref(), Some(LARGE));
     for (source, name) in [(ModelSource::Platform, FLASH), (ModelSource::Custom, LARGE)] {
         let known = models.choices.iter().find(|choice| choice.key.source == source && choice.name == name);
         assert!(known.is_some(), "{name}: {:?}", models.choices);
@@ -808,7 +808,7 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
     assert_eq!(machine.engine_processes(), Vec::<String>::new(), "nothing of that needs an engine");
     trace(
         "restored without an engine",
-        &json!({ "fontSize": FONT_SIZE, "account": SUBJECT, "model": LARGE, "workspace": true, "engineProcesses": 0 }),
+        &json!({ "fontSize": FONT_SIZE, "account": SUBJECT, "lastUsedModel": LARGE, "workspace": true, "engineProcesses": 0 }),
     );
 
     // The list of the models has them as soon as it is opened, while an engine is asked what it has now.

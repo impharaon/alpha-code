@@ -10,6 +10,7 @@
    "packages": "7f88762aadc9a7afb2f9f33996c9c31f386eb2ae"
   },
   "bundleSha256": "b00780870487989adbab8a631bfc2edb1f4e28b0b9202e827ff0e521f3e780e9",
+  "platform": "macOS-arm64",
   "version": "0.1.0",
   "channel": "dev",
   "engine": "2.2.5",

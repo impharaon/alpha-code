@@ -1,10 +1,14 @@
 // What makes a T25 report no record of the matrix, one change at a time. The one place that runs it is
 // `packages/ui-mac/src/main/native-architecture.fast.test.ts`.
 import { expect, test } from "bun:test"
-import { POPULATIONS, SPANS, cell, contract, percentile, reportProblems, summary, type Measured, type Report, type Start } from "./benchmarks"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
+import { INPUT_SHA256, POPULATIONS, SPANS, carriedProblems, cell, contract, percentile, ranOf, reportProblems, standing, subjectOf, summary, type Measured, type Report, type Start } from "./benchmarks"
+import { ENGINE_DIRECTORY, RUNTIME_MANIFEST, bundleDigest } from "./candidate"
 
 const measured = (population: Measured["population"], value: number): Measured => ({
   population,
+  engine: { source: "candidate", entry: "/tmp/0/app/CodePuppyNative.app/Contents/Resources/runtimes/engine/sidecar.js" },
   found: { installed: { ...population }, connectorsKnownToTheEngine: population.connectors, connectorsStarted: 0 },
   milestones: { ProcessEntry: 0, FirstFrame: value },
   durationsMs: { frame: value, interactive: value, admission: value, permissionContext: value, shutdown: value },
@@ -23,9 +27,22 @@ const starts = contract.startup as Start[]
 const cellsOf = (raw: Report["raw"]) =>
   POPULATIONS.flatMap((population) => starts.map((start) => cell(population, start, raw.filter((one) => one.population.plugins === population.plugins && one.population.connectors === population.connectors && one.start === start))))
 
+/** Two packages of one commit. The first is the one of 2026-12-23; of the second build the plan keeps the first eight digits. */
+const [FIRST, REBUILT] = ["b00780870487989adbab8a631bfc2edb1f4e28b0b9202e827ff0e521f3e780e9", "3086249b".padEnd(64, "0")]
+const PROGRAM = "d".repeat(64)
+const ENGINE = { engine: "2.6.7", buildId: "native267", sdkMode: "ts" }
+const subject = {
+  platform: "macOS-arm64",
+  ...ENGINE,
+  sourceCommit: "a".repeat(40),
+  productTrees: { "codepuppy-desktop": "b".repeat(40), packages: "c".repeat(40) },
+  bundleSha256: FIRST,
+}
+
 function report(): Report {
-  const raw = POPULATIONS.flatMap((population) => starts.flatMap((start) => [30, 10, 20].map((value, run) => ({ population, start, run, measured: measured(population, value) }))))
-  return { timingGate: "Uncalibrated", minimumRuns: 3, runsPerCell: 3, spans: structuredClone(SPANS), candidate: { sourceCommit: "" }, cells: cellsOf(raw), raw }
+  const raw = POPULATIONS.flatMap((population) => starts.flatMap((start) => [30, 10, 20].map((value, run) => ({ population, start, run, ran: { bundleSha256: FIRST, testProgramSha256: PROGRAM, inputSha256: INPUT_SHA256, ...ENGINE }, measured: measured(population, value) }))))
+  const candidate = { ...structuredClone(subject), build: "release", testProgramSha256: PROGRAM }
+  return { schemaVersion: 2, machine: { platform: "macOS-arm64" }, timingGate: "Uncalibrated", minimumRuns: 3, runsPerCell: 3, spans: structuredClone(SPANS), candidate, cells: cellsOf(raw), raw }
 }
 
 /** What is said about the report after `change`. */
@@ -114,4 +131,100 @@ test("a run that is missing, doubled, failed or of no cell is named", () => {
   expect(consistent((raw) => void Object.assign(raw[0]!, { measured: undefined, failure: "ended with 1" }))).toContain("0 cold, run 0: it failed: ended with 1")
   expect(consistent((raw) => void raw.push({ ...raw[0]!, population: { plugins: 5, connectors: 0, providers: 0 } }))).toContain("1 runs belong to no cell")
   expect(spoiled((one) => void (one.runsPerCell = 20))).toContain("the report says 20")
+})
+
+test("numbers belong to the package they were measured on, and to no other of the same source", () => {
+  const kept = report()
+  expect(standing(kept, subject)).toEqual({ problems: [], code: "of this package" })
+  // Built again from the same commit: what the source shows is still true, and is called what it is.
+  expect(standing(kept, { ...subject, bundleSha256: REBUILT })).toEqual({
+    problems: [`was measured on bundleSha256 ${FIRST}, and this is ${REBUILT}`],
+    code: "reused: the product trees are equal",
+  })
+  // A squash gives the commit another name and leaves the trees.
+  const squashed = standing(kept, { ...subject, sourceCommit: "e".repeat(40), bundleSha256: REBUILT })
+  expect([squashed.problems.length, squashed.code]).toEqual([2, "reused: the product trees are equal"])
+
+  const others: [object, string][] = [
+    [{ platform: "windows-x64" }, "was measured on platform macOS-arm64, and this is windows-x64"],
+    [{ engine: "2.2.5" }, "was measured on engine 2.6.7, and this is 2.2.5"],
+    [{ engine: undefined }, "was measured on engine 2.6.7, and this is undefined"],
+    [{ buildId: "native267RustAi" }, "was measured on buildId native267, and this is native267RustAi"],
+    [{ sdkMode: "rust" }, "was measured on sdkMode ts, and this is rust"],
+    [{ sourceCommit: "e".repeat(40) }, "was measured on sourceCommit aaaa"],
+    [{ productTrees: { ...subject.productTrees, packages: "f".repeat(40) } }, "was measured on the trees "],
+    [{ productTrees: undefined }, "and these are undefined"],
+  ]
+  for (const [change, said] of others) expect(standing(kept, { ...subject, ...change } as typeof subject).problems.join("\n")).toContain(said)
+  const moved = { ...subject, bundleSha256: REBUILT, productTrees: { ...subject.productTrees, packages: "f".repeat(40) } }
+  expect(standing(kept, moved).code).toBe("none: the product trees differ")
+})
+
+test("a report under another digest, platform, program or input is not what its runs ran", () => {
+  const runs = (change: (run: NonNullable<Report["raw"][number]["ran"]>) => void) => spoiled((one) => one.raw.slice(0, 2).forEach((run) => change(run.ran!)))
+  // The name at the top is replaced and the numbers stay: `standing` would take it for the rebuilt package.
+  const relabelled = report()
+  relabelled.candidate.bundleSha256 = REBUILT
+  expect(standing(relabelled, { ...subject, bundleSha256: REBUILT }).problems).toEqual([])
+  expect(reportProblems(relabelled)).toEqual(["30 runs were of the package b0078087…, and the report is of 3086249b…"])
+
+  expect(runs((ran) => void (ran.bundleSha256 = REBUILT))).toBe("2 runs were of the package 3086249b…, and the report is of b0078087…")
+  expect(runs((ran) => void (ran.testProgramSha256 = "e".repeat(64)))).toBe("2 runs were of the test program eeeeeeee…, and the report is of dddddddd…")
+  expect(runs((ran) => void (ran.inputSha256 = "e".repeat(64)))).toStartWith("2 runs were of the input eeeeeeee…")
+  // Nor does another engine or build at the top make the runs into runs of it.
+  for (const [name, other, said] of [
+    ["engine", "2.2.5", "the engine 2.6.7, and the report is of 2.2.5"],
+    ["buildId", "native267RustAi", "the build native267, and the report is of native267RustAi"],
+    ["sdkMode", "rust", "the mode ts, and the report is of rust"],
+  ] as const) {
+    expect(spoiled((one) => void (one.candidate[name] = other))).toBe(`30 runs were of ${said}`)
+    expect(runs((ran) => void (ran[name] = other))).toStartWith("2 runs were of the ")
+    expect(runs((ran) => void delete (ran as Partial<typeof ran>)[name])).toContain(" undefined, and the report is of ")
+    expect(spoiled((one) => void [one.candidate, ...one.raw.map((run) => run.ran!)].forEach((all) => delete (all as Partial<typeof all>)[name]))).toContain(`30 runs were of the ${{ engine: "engine", buildId: "build", sdkMode: "mode" }[name]} undefined`)
+  }
+  expect(spoiled((one) => void delete one.raw[0]!.ran)).toContain("1 runs were of the package undefined")
+  expect(spoiled((one) => void delete (one.candidate as Partial<Report["candidate"]>).testProgramSha256)).toContain("the digest of the test program is undefined")
+  expect(spoiled((one) => void (one.machine.platform = "windows-x64"))).toBe("a package for macOS-arm64 was measured on windows-x64")
+  expect(spoiled((one) => void (one.candidate.build = "debug"))).toBe("it was measured on a debug build")
+  expect(spoiled((one) => void (one.schemaVersion = 3))).toBe("the report has the version 3")
+  // The engine that answered was the one inside the package.
+  expect(last((run) => void (run.engine.source = "repository"))).toContain("and not a candidate's")
+  expect(last((run) => void (run.engine.entry = "/work/packages/ui-mac/out/sidecar.js"))).toContain("and not a candidate's")
+})
+
+test("the report of 2026-12-23 stays whole and is carried to no package, its own included", () => {
+  const folder = join(import.meta.dir, "../../docs/verification/2026-12-22-c6-t24-t25-t26-readiness")
+  const kept = JSON.parse(readFileSync(join(folder, "t25-benchmarks.json"), "utf8")) as Report
+  expect(reportProblems(kept)).toEqual([])
+  const productTrees = JSON.parse(readFileSync(join(folder, "readiness-report.json"), "utf8")).candidate.productTrees
+  const itself = standing({ ...kept, candidate: { ...kept.candidate, productTrees } }, { ...kept.candidate, productTrees })
+  expect(itself).toEqual({ problems: ["does not say of its runs which package they ran, so its numbers cannot be carried to one"], code: "of this package" })
+  // Whoever writes a report now says it: a version 2 without it is refused.
+  expect(reportProblems({ ...kept, schemaVersion: 2 }).join("\n")).toContain("30 runs were of the package undefined, and the report is of b0078087…")
+})
+
+test("a run is of the copy it was given, and its engine is the one that copy holds", () => {
+  const manifest = (engine: object) => ({ path: `${ENGINE_DIRECTORY}/${RUNTIME_MANIFEST}`, bytes: Buffer.from(JSON.stringify({ schemaVersion: 2, ...engine, files: [] })) })
+  const program = { path: "Contents/MacOS/codepuppy-desktop", bytes: Buffer.from("one") }
+  const files = [program, manifest(ENGINE)]
+  expect(ranOf(files, PROGRAM)).toEqual({ bundleSha256: bundleDigest(files), testProgramSha256: PROGRAM, inputSha256: INPUT_SHA256, ...ENGINE })
+  // One changed byte is another package, and another manifest another engine.
+  const changed = [{ ...program, bytes: Buffer.from("two") }, manifest({ ...ENGINE, engine: "2.2.5" })]
+  expect(ranOf(changed, PROGRAM)).toMatchObject({ bundleSha256: bundleDigest(changed), engine: "2.2.5" })
+  expect(bundleDigest(changed)).not.toBe(bundleDigest(files))
+  expect(() => ranOf([program], PROGRAM)).toThrow("has no runtime-manifest.json")
+  // What a note beside the package says of its engine does not count.
+  const { engine: _, buildId: __, sdkMode: ___, productTrees, ...noted } = subject
+  expect(subjectOf({ ...noted, engine: "2.2.5" }, { ...ENGINE }, productTrees)).toEqual(subject)
+})
+
+test("numbers are shown for a package when they are a record and its own, and every reason against it is said", () => {
+  expect(carriedProblems(report(), subject)).toEqual([])
+  const spoilt = report()
+  spoilt.timingGate = "Calibrated"
+  expect(carriedProblems(spoilt, { ...subject, engine: "2.2.5" })).toEqual([
+    "T25: the timing gate is Calibrated, and nothing calibrated it",
+    "T25 was measured on engine 2.6.7, and this is 2.2.5",
+    "T25 has to be measured on this package. Evidence of its code is of this package",
+  ])
 })

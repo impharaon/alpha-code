@@ -18,10 +18,10 @@
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { POPULATIONS, SPANS, cell, cellName, contract, reportProblems, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
-import { buildReleaseTest } from "./build-candidate"
+import { POPULATIONS, SPANS, cell, cellName, contract, ranOf, reportProblems, subjectOf, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
+import { buildReleaseTest, bundleFiles } from "./build-candidate"
 import { executable } from "./candidate"
-import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, openCandidate, place, sourceProblems, unpack } from "./detached"
+import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, openCandidate, place, productTrees, sourceProblems, unpack } from "./detached"
 
 const DRIVER = "candidate_runtime_benchmarks"
 /** The other tests of the program are about its own means of looking. */
@@ -59,7 +59,7 @@ async function main() {
   if (!values.bundle) throw new Error("--bundle names the application to measure")
   const runs = Number(values.runs)
   if (!Number.isInteger(runs) || runs < contract.minimumRuns) throw new Error(`--runs is a whole number from ${contract.minimumRuns}`)
-  const { bundle, candidate } = openCandidate(values.bundle)
+  const { bundle, candidate, runtime } = openCandidate(values.bundle)
   const problems = sourceProblems(candidate)
   if (problems.length > 0) throw new Error(problems.join("\n"))
   const built = await buildReleaseTest(DRIVER, candidate.channel)
@@ -95,13 +95,13 @@ async function main() {
         const here = join(folder, `${run}-${cellName(population)}`)
         // One process fills the data root; the measured ones are of another copy.
         const filler = place(built, join(here, "fill", "driver"))
-        driver = filler.sha256
         const order = (step: string, starts: number) => (spawnedAtMs: number) => ({
           CODEPUPPY_CANDIDATE_APP: join(here, "app/CodePuppyNative.app"),
           CODEPUPPY_BENCHMARK_RUN: JSON.stringify({ step, folder: here, ...population, starts, spawnedAtMs }),
         })
         mkdirSync(join(here, "app"), { recursive: true })
         cpSync(unpacked, join(here, "app/CodePuppyNative.app"), { recursive: true })
+        const copy = bundleFiles(join(here, "app/CodePuppyNative.app"))
         const filled = await start([filler.path, "--exact", RUN_TEST], here, order("fill", 0))
         if (filled.code !== 0 || !filled.out.includes(" 1 passed;")) throw new Error(`the data root of ${cellName(population)} was not filled:\n${filled.out}${filled.err}`)
 
@@ -116,6 +116,8 @@ async function main() {
         }
 
         const measuring = place(built, join(here, "run", "driver"))
+        driver = measuring.sha256
+        const ran = ranOf(copy, measuring.sha256)
         evicted.push(dropFromMemory(here))
         for (const [starts, begins] of (contract.startup as Start[]).entries()) {
           const { code, out, err, timedOut } = await start([measuring.path, "--exact", RUN_TEST, "--nocapture"], here, order("measure", starts + 1))
@@ -123,7 +125,7 @@ async function main() {
           const measured = line && (JSON.parse(line.slice(line.indexOf(MEASURED) + MEASURED.length)) as Measured)
           const left = leftIn(here)
           const failure = timedOut ? `not done after ${PATIENCE_MS} ms` : code !== 0 || !measured ? `ended with ${code}: ${err.slice(-2_000)}` : left.length > 0 ? `left ${left.join("; ")}` : undefined
-          raw.push({ population, start: begins, run, ...(timedOut ? { timedOut } : {}), ...(failure ? { failure } : { measured: measured as Measured }) })
+          raw.push({ population, start: begins, run, ran, ...(timedOut ? { timedOut } : {}), ...(failure ? { failure } : { measured: measured as Measured }) })
           console.error(`${run + 1}/${runs} ${cellName(population)} ${begins}: ${failure ?? `first frame ${Math.round((measured as Measured).durationsMs.frame!)} ms`}`)
         }
         rmSync(here, { recursive: true, force: true })
@@ -137,12 +139,12 @@ async function main() {
     all.filter((one) => one.population === population && one.start === begins)
   const each = POPULATIONS.flatMap((population) => (contract.startup as Start[]).map((begins) => ({ population, begins })))
   const report = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     contract: "scripts/native-architecture/baseline/runtime-benchmarks.json",
     measuredAt: new Date(began).toISOString(),
     tookSeconds: Math.round((Date.now() - began) / 1_000),
     machine: { ...machine, loadAverageAtTheEnd: machineFacts().loadAverage },
-    candidate: { ...candidate, build: "release", testProgramSha256: driver },
+    candidate: { ...subjectOf(candidate, runtime, productTrees(candidate.sourceCommit)), build: "release", testProgramSha256: driver },
     minimumRuns: contract.minimumRuns,
     runsPerCell: runs,
     timingGate: contract.timingGate,

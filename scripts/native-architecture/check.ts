@@ -12,6 +12,7 @@ import { checkG11Native, readDecisionRegistry, readG11Files } from "./g11"
 import { checkG5, checkManifests, checkPolicy, checkRepoManifestLocations, readWorkspaceSources } from "./rules"
 import { directory, verifySnapshot } from "./snapshot"
 import { readInventory, verifyUpstreamInventory } from "./upstream-inventory"
+import { checkT08 } from "./t08-consumers"
 import { T24_MUTATIONS, missedMutations, verifyT24Parity } from "./verify-t24-parity"
 import { checkWire, readWireInputs } from "./wire"
 
@@ -61,7 +62,9 @@ const g7 = files.size ? checkG7(files, rules, runtime) : undefined
 const g8 = files.size ? checkG8(files, rules) : undefined
 const g9 = files.size ? checkG9(readG9Options(root)) : undefined
 const g10 = files.size ? checkG10(files, readG10Inputs(root)) : undefined
-const g11 = checkG11Native(readG11Files(root), readDecisionRegistry(root))
+const registry = readDecisionRegistry(root)
+const g11 = checkG11Native(readG11Files(root, registry), registry)
+const t08 = checkT08()
 const t24 = verifyT24Parity()
 assert(t24.ok, "T24/EP-14 parity failed:\n" + t24.errors.join("\n"))
 const missed = missedMutations()
@@ -93,7 +96,10 @@ if (g10) {
     Object.entries(g10.platforms).map(([name, status]) => name + " " + status).join(", "))
 }
 console.log("G11 native decision citations in force:", g11.cited, "in", g11.files, "files")
+console.log("T08 shared packages: the kernel and the desktop on", t08.definitions, "definitions with", t08.differences, "named differences, the engine's snapshot reader on",
+  t08.reader.valid, "valid and", t08.reader.malformed, "malformed ones, of which it reads", t08.reader.loaded)
 const { surfaces, entrypoints, upstreamGroups, activeAuthorities, candidate } = t24.summary
 console.log("T24 parity:", surfaces, "surfaces,", entrypoints, "entry points,", upstreamGroups, "upstream groups and", activeAuthorities,
-  "authorities,", T24_MUTATIONS.length, "deletions caught. ⑥ and ⑦ are of candidate", candidate.sourceCommit.slice(0, 10) + ",",
-  candidate.current ? "built from these sources" : "built from other sources than these")
+  "authorities,", T24_MUTATIONS.length, "deletions, exchanges and placeholders caught. ⑥ and ⑦ are of candidate", candidate.sourceCommit.slice(0, 10) + ",",
+  "package", candidate.bundleSha256.slice(0, 10) + ",", candidate.current ? "built from these sources" : "built from other sources than these",
+  `(evidence of this code: ${candidate.codeEvidence})`)

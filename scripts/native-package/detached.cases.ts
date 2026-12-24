@@ -108,3 +108,17 @@ onMac("each script that runs a candidate ends before it unpacks or starts one th
   }
   expect(existsSync(mark), "a program of a candidate ran").toBe(false)
 }, 30_000)
+
+onMac("numbers of another package are refused by the script itself, before anything of this one is unpacked or started", () => {
+  const bundle = candidate("numbers")
+  const kept = join(folder, "kept-benchmarks.json")
+  const report = JSON.parse(readFileSync(join(repository, "docs/verification/2026-12-22-c6-t24-t25-t26-readiness/t25-benchmarks.json"), "utf8"))
+  write(kept, JSON.stringify({ ...report, timingGate: "Calibrated" }))
+  const temporary = join(folder, "temporary of the numbers")
+  mkdirSync(temporary)
+  const { status, stderr } = spawnSync(process.execPath, [join(import.meta.dir, "verify-t22-t25.ts"), "--bundle", bundle, "--benchmarks", kept], { encoding: "utf8", env: { ...process.env, TMPDIR: temporary } })
+  expect(status, stderr).not.toBe(0)
+  for (const said of [`T25 was measured on bundleSha256 ${report.candidate.bundleSha256}`, "T25 has to be measured on this package", "T25: the timing gate is Calibrated"]) expect(stderr).toContain(said)
+  expect(readdirSync(temporary)).toEqual([])
+  expect(existsSync(mark), "a program of a candidate ran").toBe(false)
+}, 30_000)

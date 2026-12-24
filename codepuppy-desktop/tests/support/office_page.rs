@@ -1,8 +1,21 @@
 //! The page that lays out Office documents, for the tests that have a view show one.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 
-/// The files of the page, as the package has them.
+/// The files of the page as a package has them, built out of their source once for this program.
 pub fn office_page() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/samples/office-preview").canonicalize().unwrap()
+    static PAGE: OnceLock<PathBuf> = OnceLock::new();
+    let build = || {
+        let ext = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ext").canonicalize().unwrap();
+        let page = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("office-page-{}", std::process::id()));
+        let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
+        let built =
+            Command::new(bun).args(["scripts/build-office-page.ts", "--out"]).arg(&page).current_dir(ext).output();
+        let built = built.expect("bun builds the page");
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        page
+    };
+    PAGE.get_or_init(build).clone()
 }

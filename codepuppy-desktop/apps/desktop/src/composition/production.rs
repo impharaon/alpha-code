@@ -509,7 +509,8 @@ impl PreviewViewsPort for PaneViews {
 /// The page that lays out Office documents, which is packaged with the application around `executable`. A
 /// package without it shows their text.
 fn office_page(executable: &Path) -> Option<PathBuf> {
-    let page = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes)).join("office-preview");
+    let runtimes = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes));
+    let page = runtimes.join("engine").join("office-page");
     page.join("host.html").is_file().then_some(page)
 }
 

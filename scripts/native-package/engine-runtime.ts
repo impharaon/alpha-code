@@ -161,6 +161,8 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
       bundle(sidecar, input.out, "sidecar", node),
       bundle(join(ext, "host/main/execution-file-worker.ts"), input.out, "execution-file-worker", node),
     ])
+    const { buildOfficePage } = await import("../../packages/ext/scripts/build-office-page")
+    await buildOfficePage(at(dirname(ENGINE_FILES.officePage)))
     // Declares what is there: this candidate carries no Office, video or computer-use server.
     mkdirSync(dirname(at(ENGINE_FILES.office)), { recursive: true })
     writeFileSync(at(ENGINE_FILES.office), `${JSON.stringify({ formats: {} }, null, 2)}\n`)

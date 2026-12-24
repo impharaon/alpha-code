@@ -1,14 +1,14 @@
 // #1964 / #1977 / 231 页(design §4.12)—— Office 版式宿主页:构建期 worker 改写、图表能力同版自检、
-// 图表样式表写进宿主页、图表落定判定。真 Chromium 跑真构建产物的端到端判据在 office-preview.scenario.test.ts
+// 图表样式表写进宿主页、图表落定判定。真 Chromium 跑真构建产物的端到端判据在 office-page.scenario.test.ts
 // (它要本机装 Chrome 并现场打包,不进 PR 门的 integration 层)。
 
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { assertPptxChartsPinned, patchPptxWorker, withChartStyles } from "../../scripts/build-office-preview"
+import { assertPptxChartsPinned, patchPptxWorker, withChartStyles } from "../scripts/build-office-page"
 
-const PACKAGE_ROOT = path.resolve(import.meta.dir, "../..")
+const PACKAGE_ROOT = path.resolve(import.meta.dir, "..")
 const REAL_WORKER = path.join(PACKAGE_ROOT, "node_modules/@file-viewer/pptx/dist/worker/pptx.worker.js")
 
 /** 只取出项目符号函数来跑:与 worker 里那一段同形的最小源,改写后求值。 */
@@ -171,7 +171,7 @@ describe("#1926 宿主页缩放控制器", () => {
     document.body.append(target)
     let width = initialWidth
     Object.defineProperty(target, "clientWidth", { get: () => width, configurable: true })
-    const viewer = new (PptxViewer as unknown as new (b: ArrayBuffer, t: HTMLElement, o: object) => InstanceType<typeof PptxViewer>)(
+    const viewer = new (PptxViewer as unknown as new (b: ArrayBuffer, t: HTMLElement, o: object) => import("@file-viewer/pptx").PptxViewer)(
       new ArrayBuffer(0),
       target,
       { fitMode: "contain", zoomPercent: 100 },

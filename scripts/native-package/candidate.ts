@@ -40,6 +40,11 @@ export const ENGINE_FILES = {
   ext: "codepuppy-ext/server.js",
   extManifest: "codepuppy-ext/bundled-tools.json",
   office: "office-mcp/tools.json",
+  // The page that lays out Office documents (`composition/production.rs`), which `packages/ext/scripts/build-office-page.ts` builds.
+  officePage: "office-page/host.html",
+  officePageScript: "office-page/app.js",
+  officePageSlides: "office-page/pptx.worker.js",
+  officePageSheets: "office-page/sheet.worker.js",
 } as const
 
 /** The one native module the Rust AI SDK comes in, by its place in a packaged engine: its loader opens it beside `engine.mjs`. */

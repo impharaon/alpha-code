@@ -48,6 +48,7 @@ export const G10_EVIDENCE = dirname(receiptOf("g10-evidence.json"))
 export const G10_BENCHMARKS = receiptOf("t25-benchmarks.json")
 const SCRIPTS = "scripts/native-package"
 const APP = "apps/desktop"
+const PRODUCTION = `${APP}/src/composition/production.rs`
 const DATA_ROOT = "crates/codepuppy-platform/src/data_root.rs"
 const ENGINE = "apps/desktop/src/composition/managed_engine.rs"
 
@@ -217,6 +218,8 @@ function checkLayout(files: Map<string, string>, report: Report) {
   for (const path of ["engine", ENGINE_FILES.node, ENGINE_FILES.entry, ENGINE_FILES.fence, dirname(ENGINE_FILES.ext), ENGINE_FILES.office]) {
     if (!install.includes(path.split("/").map(part => `.join("${part}")`).join(""))) report("package-layout", path, ENGINE + ":1", `the desktop does not look for ${path} in an installed engine`)
   }
+  const page = dirname(ENGINE_FILES.officePage)
+  if (!files.get(PRODUCTION)?.includes(`.join("engine").join("${page}")`)) report("package-layout", page, PRODUCTION + ":1", `the desktop does not look for ${page} in an installed engine`)
 }
 
 function checkScripts(scripts: Map<string, string>, report: Report) {

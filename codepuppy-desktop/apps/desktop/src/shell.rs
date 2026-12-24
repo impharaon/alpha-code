@@ -24,8 +24,8 @@ use codepuppy_ui::host::{
     Titlebar, Tx, WindowSpec, col, open_window,
 };
 use codepuppy_ui::{
-    ApprovalEscapeOutcome, Column, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message, ModeButton,
-    NativeSlots, Node, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts, name_menus,
+    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message,
+    ModeButton, NativeSlots, Node, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts, name_menus,
     press_scope, render_node, render_node_in, window_frame,
 };
 use feature_settings::SettingsTextField;
@@ -646,7 +646,13 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 label: catalog.text(if rail_open { Message::FrameRailHide } else { Message::FrameRailShow }),
                 is_open: rail_open,
             };
-            let sidebar = drawn.remove(&Place::Sidebar).filter(|_| columns.shows(Column::Sidebar, in_chat));
+            let mut beside = |place, column, label, edge_label| {
+                let body = drawn.remove(&place).filter(|_| columns.shows(column, in_chat))?;
+                let (label, edge_label) = (catalog.text(label), catalog.text(edge_label));
+                Some(ColumnSlot { body, width: columns.width(column, in_chat), label, edge_label })
+            };
+            let sidebar = beside(Place::Sidebar, Column::Sidebar, Message::FrameSidebar, Message::FrameSidebarResize);
+            let rail = beside(Place::Rail, Column::Rail, Message::FrameRail, Message::FrameRailResize);
             let frame = WindowFrame {
                 modes_label: catalog.text(Message::NavLabel),
                 modes: &shell.modes(surface, &catalog),
@@ -655,13 +661,13 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 title: &title,
                 tools: drawn.remove(&Place::Tools),
                 rail_toggle: in_chat.then_some(toggle),
-                sidebar: sidebar.map(|sidebar| (sidebar, columns.width(Column::Sidebar, in_chat))),
+                sidebar,
                 page: PageSlot {
                     key: surface.tab_key(),
                     body: page,
                     is_subtle: surface.mode() == SurfaceMode::Settings,
                 },
-                rail: drawn.remove(&Place::Rail).map(|rail| (rail, columns.width(Column::Rail, in_chat))),
+                rail,
                 notice: drawn.remove(&Place::Notices).map(|notice| (notice, catalog.text(Message::FrameNoticeClose))),
                 dialog: drawn.remove(&Place::Dialog),
             };

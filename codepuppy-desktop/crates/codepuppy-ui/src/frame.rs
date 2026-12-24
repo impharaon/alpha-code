@@ -143,6 +143,15 @@ pub struct PageSlot<'a> {
     pub is_subtle: bool,
 }
 
+/// A column beside the page.
+pub struct ColumnSlot<'a> {
+    pub body: El,
+    pub width: f32,
+    /// How the column is read, and how the line that sizes it.
+    pub label: &'a str,
+    pub edge_label: &'a str,
+}
+
 /// What a window draws, by its places. A place without anything takes no room.
 pub struct WindowFrame<'a> {
     /// Names the list of modes.
@@ -156,11 +165,9 @@ pub struct WindowFrame<'a> {
     /// The right end of the title bar, before the toggle of the rail.
     pub tools: Option<El>,
     pub rail_toggle: Option<RailToggle<'a>>,
-    /// The sidebar with its width.
-    pub sidebar: Option<(El, f32)>,
+    pub sidebar: Option<ColumnSlot<'a>>,
     pub page: PageSlot<'a>,
-    /// The right rail with its width.
-    pub rail: Option<(El, f32)>,
+    pub rail: Option<ColumnSlot<'a>>,
     /// What became of something, and how the button that closes it is read.
     pub notice: Option<(El, &'a str)>,
     pub dialog: Option<El>,
@@ -176,7 +183,7 @@ where
     let colours = colours(theme);
     let on_intent = Rc::new(on_intent);
     let WindowFrame { modes_label, modes, account, controls_end, title, tools, rail_toggle, .. } = frame;
-    let sidebar_width = frame.sidebar.as_ref().map_or(0.0, |(_, width)| *width);
+    let sidebar_width = frame.sidebar.as_ref().map_or(0.0, |sidebar| sidebar.width);
     let title_from = (MODE_BAR_WIDTH + sidebar_width + 16.0).max(controls_end + 8.0);
     let bar = title_bar(title, title_from, tools, rail_toggle, theme, &on_intent);
 
@@ -190,27 +197,29 @@ where
         .fill(theme.palette.canvas.color())
         .border(1.0, colours.divider.color())
         .clip_rounded(SURFACE_RADIUS);
-    if let Some((sidebar, width)) = frame.sidebar {
-        let edge = edge(SIDEBAR_EDGE_KEY, Column::Sidebar, width, &on_intent);
+    if let Some(sidebar) = frame.sidebar {
+        let edge = edge(SIDEBAR_EDGE_KEY, Column::Sidebar, &sidebar, &on_intent);
         surface = surface.child(
             col()
                 .key(SIDEBAR_KEY)
                 .role(Role::Group.aria())
-                .w(width)
+                .label(sidebar.label)
+                .w(sidebar.width)
                 .h_full()
                 .border_sides([0.0, 1.0, 0.0, 0.0], colours.divider.color())
-                .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(sidebar))
+                .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(sidebar.body))
                 .child(edge),
         );
     }
     surface = surface.child(page(frame.page, theme));
-    if let Some((rail, width)) = frame.rail {
-        let edge = edge(RAIL_EDGE_KEY, Column::Rail, width, &on_intent);
+    if let Some(rail) = frame.rail {
+        let edge = edge(RAIL_EDGE_KEY, Column::Rail, &rail, &on_intent);
         surface = surface.child(
             col()
                 .key(RAIL_KEY)
                 .role(Role::Group.aria())
-                .w(width)
+                .label(rail.label)
+                .w(rail.width)
                 .h_full()
                 .border_sides([0.0, 0.0, 0.0, 1.0], colours.divider.color())
                 .child(
@@ -220,7 +229,7 @@ where
                         .grow(1.0)
                         .min_h(0.0)
                         .scroll(ScrollSpec::default())
-                        .child(col().w_full().padding(theme.space(3)).child(rail)),
+                        .child(col().w_full().padding(theme.space(3)).child(rail.body)),
                 )
                 .child(edge),
         );
@@ -416,15 +425,16 @@ fn page(page: PageSlot<'_>, theme: &DesktopTheme) -> El {
 }
 
 /// The line between a column and the page. Dragging it, or an arrow key on it, sizes the column.
-fn edge<S, F>(key: &'static str, column: Column, width: f32, on_intent: &Rc<F>) -> El
+fn edge<S, F>(key: &'static str, column: Column, slot: &ColumnSlot<'_>, on_intent: &Rc<F>) -> El
 where
     S: 'static,
     F: Fn(&mut S, FrameIntent) + 'static,
 {
-    let (from_drag, from_key) = (Rc::clone(on_intent), Rc::clone(on_intent));
+    let (from_drag, from_key, width) = (Rc::clone(on_intent), Rc::clone(on_intent), slot.width);
     // The sidebar grows to the right, the rail to the left.
     let grows = if column == Column::Sidebar { 1.0 } else { -1.0 };
-    let line = el().key(key).role("separator").focusable(true).w(6.0).cursor(Cursor::ResizeColumn);
+    let line = el().key(key).role("separator").label(slot.edge_label).focusable(true).w(6.0);
+    let line = line.cursor(Cursor::ResizeColumn);
     let line = match column {
         Column::Sidebar => line.pin(None, Some(0.0), Some(-3.0), Some(0.0)),
         Column::Rail => line.pin(Some(-3.0), Some(0.0), None, Some(0.0)),

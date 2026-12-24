@@ -60,6 +60,7 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         is_selected: key == window.mode,
         is_last: key == "nav/settings",
     });
+    let column = |body, width, label, edge_label| ColumnSlot { body, width, label, edge_label };
     let answer = action_button("dialog/yes", "Yes", true, true, &theme, |_: &mut Window| {});
     let frame = WindowFrame {
         modes_label: "Modes",
@@ -69,9 +70,9 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         title: "A chat",
         tools: None,
         rail_toggle: Some(RailToggle { key: "nav/workspace", label: "Rail", is_open: window.rail.is_some() }),
-        sidebar: window.sidebar.map(|width| (rows("sidebar"), width)),
+        sidebar: window.sidebar.map(|width| column(rows("sidebar"), width, "Left", "Resize left")),
         page: PageSlot { key: window.mode, body: rows("page"), is_subtle: false },
-        rail: window.rail.map(|width| (rows("rail"), width)),
+        rail: window.rail.map(|width| column(rows("rail"), width, "Right", "Resize right")),
         notice: window.has_notice.then(|| (text("It failed").key("notice/text"), "Close")),
         dialog: window.has_dialog.then_some(answer),
     };

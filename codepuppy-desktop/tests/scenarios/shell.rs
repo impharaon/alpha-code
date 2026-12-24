@@ -22,10 +22,11 @@ use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::windows::WINDOW_SIZE;
 use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell};
 use codepuppy_ui::frame::{
-    ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_KEY, SIDEBAR_KEY, TITLE_BAR_KEY, TITLE_KEY,
+    ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_EDGE_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY,
+    TITLE_BAR_KEY, TITLE_KEY,
 };
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
-use codepuppy_ui::list_item_key;
+use codepuppy_ui::{Locale, list_item_key};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
 use feature_settings::SettingsSectionTab;
@@ -201,6 +202,23 @@ fn a_press_fails(world: &World, rt: &mut Runtime<WindowShell>) {
     press(rt, "customization/refresh");
     press(rt, Surface::Conversation.tab_key());
     assert!(element(rt, NOTICES_KEY).is_some(), "it says so in the corner");
+}
+
+/// What can have the focus is read by its name, in the language of the window it is in.
+#[test]
+fn what_takes_the_focus_is_named_in_the_language_of_its_window() {
+    let world = World::new("shell-names");
+    let host = world.start();
+    let zh = ["左栏", "调整左栏宽度", "右栏", "调整右栏宽度", "未登录"];
+    let en = ["Left sidebar", "Resize the left sidebar", "Right sidebar", "Resize the right sidebar", "Not signed in"];
+    for (locale, names) in [(Locale::EnUs, en), (Locale::ZhCn, zh)] {
+        let opened_in = host.open_window_with(Surface::Conversation, locale, None);
+        let mut rt = opened(opened_in.headless(WINDOW_SIZE, Env::new(false, 2.0)));
+        press(&mut rt, Surface::Workspace.tab_key());
+        let named = [SIDEBAR_KEY, SIDEBAR_EDGE_KEY, RAIL_KEY, RAIL_EDGE_KEY, ACCOUNT_KEY];
+        assert_eq!(named.map(|key| label_of(&rt, key).unwrap_or_default()), names);
+        assert_accessible(&rt);
+    }
 }
 
 /// A text takes the keys that write in it, the space bar and Return as well, before they press anything. What

@@ -107,6 +107,10 @@ messages! {
     FrameRailShow = "app.rail.show" { zh: "展开右栏", en: "Show the right sidebar" }
     FrameRailHide = "app.rail.hide" { zh: "收起右栏", en: "Hide the right sidebar" }
     FrameNoticeClose = "app.notice.close" { zh: "关闭", en: "Close" }
+    FrameSidebar = "app.sidebar" { zh: "左栏", en: "Left sidebar" }
+    FrameSidebarResize = "app.sidebar.resize" { zh: "调整左栏宽度", en: "Resize the left sidebar" }
+    FrameRail = "app.rail" { zh: "右栏", en: "Right sidebar" }
+    FrameRailResize = "app.rail.resize" { zh: "调整右栏宽度", en: "Resize the right sidebar" }
     FrameAvatarSignedOut = "app.avatar.signed-out" { zh: "我", en: "Me" }
     AccountSignedOut = "account.signed-out" { zh: "未登录", en: "Not signed in" }
     AppOperationFailed = "app.operation.failed" { zh: "操作没有完成，请重试", en: "That didn’t work. Try again." }

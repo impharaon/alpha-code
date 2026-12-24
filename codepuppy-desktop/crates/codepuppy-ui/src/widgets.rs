@@ -317,6 +317,7 @@ pub fn composer_box<S: 'static>(
         });
     let edited = col()
         .key(key)
+        .label(label)
         .focusable(true)
         .active_descendant(key)
         .w_full()

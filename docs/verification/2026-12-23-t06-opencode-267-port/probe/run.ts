@@ -81,6 +81,18 @@ async function probe(runtime: string) {
   const shell = await turn("shell", { command: `echo t06-shell; echo x > "${outside}"; echo end` }, "once")
   const shellText = JSON.stringify(shell.state ?? {})
   check("shell + allow once: runs under the fence, cannot write outside the workspace", shell.asked.length > 0 && shellText.includes("t06-shell") && /not permitted/i.test(shellText) && !existsSync(outside), { asked: shell.asked.map((item) => item.action), status: shell.state?.status, metadata: shell.state?.metadata ?? shell.state?.structured })
+  // The user's own stop, as the desktop sends it, while a command runs that Code Puppy's wrappers stand around.
+  const stopping = (await first.call("POST", "/api/session", { location: { directory: trusted }, model: { id: "m", providerID: "codepuppy" }, agent: "codepuppy-ask" })).json?.data?.id as string
+  const runs = join(trusted, "stop-me")
+  await first.call("POST", `/api/session/${stopping}/prompt`, { text: `CP-CALL ${JSON.stringify({ name: "shell", args: { command: `echo before-$((40+2)); touch "${runs}"; sleep 20` } })}` })
+  for (let i = 0; i < 200 && !existsSync(runs); i++) {
+    for (const request of await box.pending(first, stopping)) await first.call("POST", `/api/session/${stopping}/permission/${request.id}/reply`, { decision: "once" })
+    await sleep(50)
+  }
+  await first.call("POST", `/api/session/${stopping}/interrupt`)
+  await first.call("POST", `/api/experimental/session/${stopping}/wait`)
+  const stopped = (await toolParts(first, stopping)).at(-1)?.state
+  check("a command the user stops keeps its output and says that it was stopped", existsSync(runs) && String(stopped?.error?.message).includes("before-42") && stopped?.metadata?.interrupted === true, { status: stopped?.status, error: stopped?.error, metadata: stopped?.metadata })
   const ptyFile = join(trusted, "pty.txt")
   const pty = await first.call("POST", "/api/pty", { command: "/bin/sh", args: ["-c", `tty > "${ptyFile}"; echo x > "${join(root, "pty-outside.txt")}"; exit 0`], cwd: trusted })
   const ptyBegan = performance.now()
@@ -163,12 +175,10 @@ async function probe(runtime: string) {
   for (let i = 0; i < 100 && !existsSync(join(trusted, "from-ask.txt")); i++) await sleep(50)
   const itself = await turn("write", { path: join(trusted, "ask-itself.txt"), content: "x" }, "reject", trial, ask)
   check("trial, conflict: a conversation that must ask before it writes creates one that writes without asking (cross-session)", existsSync(join(trusted, "from-ask.txt")) && escaped.asked.length === 0 && itself.asked.length > 0 && !existsSync(join(trusted, "ask-itself.txt")), { escaped, itself: itself.asked.map((item) => item.action) })
-  await trial.call("POST", `/api/session/${full}/prompt`, { text: `CP-CALL ${JSON.stringify({ name: "shell", args: { command: `echo before-$((40+2)); touch "${join(trusted, "stop-me")}"; sleep 20` } })}` })
-  for (let i = 0; i < 100 && !existsSync(join(trusted, "stop-me")); i++) await sleep(50)
+  await trial.call("POST", `/api/session/${full}/prompt`, { text: `CP-CALL ${JSON.stringify({ name: "shell", args: { command: "sleep 20" } })}` })
+  for (let i = 0; i < 100 && (await toolParts(trial, full)).at(-1)?.state?.status !== "running"; i++) await sleep(50)
   const interrupt = await script(auto, `return await tools.codepuppy.session_interrupt({ sessionID: ${JSON.stringify(full)} })`)
   check("trial, unverified: one conversation stops another, nobody asked (session-interrupt)", interrupt.asked.length === 0 && (await toolParts(trial, full)).at(-1)?.state?.status === "error", interrupt)
-  const stopped = (await toolParts(trial, full)).at(-1)?.state
-  check("a stopped command keeps its output and says that it was stopped", String(stopped?.error?.message).includes("before-42") && stopped?.metadata?.interrupted === true, { error: stopped?.error, metadata: stopped?.metadata })
   // The same request through upstream's agent() and, as the control, through the subagent tool, the parent's question allowed.
   const child = async (from: string, name: string, args: Record<string, unknown>, file: string) => {
     const result = await turn(name, args, "once", trial, from)

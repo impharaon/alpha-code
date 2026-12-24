@@ -13,9 +13,9 @@
   },
   "builtEngine": {
     "path": "packages/ui-mac/dist-engine/engine.mjs",
-    "builtFrom": "31df7a6656",
-    "sha256": "e3422d1ba2f0f72966bcfc3c1c023486d087f2fa972a59ce94d0f6c1f0c09c72",
-    "bytes": 19596550
+    "builtFrom": "85384023e2",
+    "sha256": "70826142decb84d7fe874a41ec7a7fa4a3f0849f42a9f443a07243656740be1e",
+    "bytes": 19610849
   },
   "verdict": "PASS",
   "verdictScope": "integration into the branch; production is not switched",
@@ -27,7 +27,7 @@
     "passed": 1,
     "failed": 0,
     "secondsPerStart": [
-      33.36,
+      29.26,
       2.79
     ],
     "trace": [
@@ -88,19 +88,19 @@
         "ids": {
           "approval": null,
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000033",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000031",
             "prompts": 2
           },
           "model": {
             "request": 4,
             "toolCall": "call_shell",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000033",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000031",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -112,24 +112,24 @@
       {
         "ids": {
           "approval": {
-            "messageId": "msg_2a745a0f40013zzxwwrLi0sWP1",
-            "requestId": "per_2a745a159001KHMzpbnTEr66ti",
+            "messageId": "msg_2a7c6e815001W95g6TzYdWDpqP",
+            "requestId": "per_2a7c6e831001T5HqrGgZXWSY01",
             "toolCall": "call_once"
           },
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000038",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000036",
             "prompts": 3
           },
           "model": {
             "request": 6,
             "toolCall": "call_once",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000038",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000036",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -141,24 +141,24 @@
       {
         "ids": {
           "approval": {
-            "messageId": "msg_2a745a3a3001kBsRAqnrBFyZy8",
-            "requestId": "per_2a745a3eb001E4QB6m7904wSsq",
+            "messageId": "msg_2a7c6e8d2001i1X5GswhdweeDH",
+            "requestId": "per_2a7c6e8e4001eU6VgxbuvKwP8i",
             "toolCall": "call_always"
           },
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000046",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000044",
             "prompts": 4
           },
           "model": {
             "request": 8,
             "toolCall": "call_always",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000046",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000044",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -171,19 +171,19 @@
         "ids": {
           "approval": null,
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000054",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000052",
             "prompts": 5
           },
           "model": {
             "request": 10,
             "toolCall": "call_ruled",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000054",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000052",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -195,24 +195,24 @@
       {
         "ids": {
           "approval": {
-            "messageId": "msg_2a745a63b001ik6nfNzA6l4JIS",
-            "requestId": "per_2a745a677001KocG4ZtKZop6QL",
+            "messageId": "msg_2a7c6ea09001NNirpkExjbqMJQ",
+            "requestId": "per_2a7c6ea1e001EmIbFPRuaXNfTD",
             "toolCall": "call_planted"
           },
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000059",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000057",
             "prompts": 6
           },
           "model": {
             "request": 12,
             "toolCall": "call_planted",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000059",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000057",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -224,24 +224,24 @@
       {
         "ids": {
           "approval": {
-            "messageId": "msg_2a745a828001SgQfhTGwSJn5NK",
-            "requestId": "per_2a745a856001pjYBmCbkxoTDnc",
+            "messageId": "msg_2a7c6eb49001z7qrNjPQ1NSvql",
+            "requestId": "per_2a7c6eb56001v1rcOwlaOBesjE",
             "toolCall": "call_install"
           },
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000067",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000065",
             "prompts": 7
           },
           "model": {
             "request": 14,
             "toolCall": "call_install",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000067",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000065",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -252,31 +252,31 @@
       },
       {
         "ids": {
-          "package": "local:a85bcc980ff5bec05bb16b324a087175"
+          "package": "local:33298e187c70bfc37cdb8f6fb55c6ff2"
         },
         "step": "a connector of another tool"
       },
       {
         "ids": {
           "approval": {
-            "messageId": "msg_2a745f873001XjvVih4nBb5Chq",
-            "requestId": "per_2a745f8ac0016AL0iT6cA55jxK",
+            "messageId": "msg_2a7c73afc001qMU2Epfny8UeVq",
+            "requestId": "per_2a7c73b37001XVRlSc7V3cE208",
             "toolCall": "call_day"
           },
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000077",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000075",
             "prompts": 8
           },
           "model": {
             "request": 16,
             "toolCall": "call_day",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000077",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000075",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -288,24 +288,24 @@
       {
         "ids": {
           "approval": {
-            "messageId": "msg_2a745f9ea0013dFbbQfZrcz0so",
-            "requestId": "per_2a745fa02001n8HHd2mGkYIo3i",
+            "messageId": "msg_2a7c73c6f001p22jfhDR5pkkCG",
+            "requestId": "per_2a7c73c880016RiZHgCIgQi3Nf",
             "toolCall": "call_outside"
           },
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000087",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000085",
             "prompts": 9
           },
           "model": {
             "request": 18,
             "toolCall": "call_outside",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000087",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000085",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -318,19 +318,19 @@
         "ids": {
           "approval": null,
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000110",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000108",
             "prompts": 12
           },
           "model": {
             "request": 23,
             "toolCall": "call_free",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000110",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000108",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -343,19 +343,19 @@
         "ids": {
           "approval": null,
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000115",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000113",
             "prompts": 13
           },
           "model": {
             "request": 24,
             "toolCall": null,
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000115",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000113",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -368,19 +368,19 @@
         "ids": {
           "approval": null,
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000122",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000120",
             "prompts": 14
           },
           "model": {
             "request": 25,
             "toolCall": null,
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000122",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000120",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -393,19 +393,19 @@
         "ids": {
           "approval": null,
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000133",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000131",
             "prompts": 15
           },
           "model": {
             "request": 27,
             "toolCall": "call_plan",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000133",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000131",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -418,19 +418,19 @@
         "ids": {
           "approval": null,
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000138",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000136",
             "prompts": 16
           },
           "model": {
             "request": 28,
             "toolCall": null,
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000138",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000136",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -443,19 +443,19 @@
         "ids": {
           "approval": null,
           "engine": {
-            "endpoint": "http://127.0.0.1:57648",
+            "endpoint": "http://127.0.0.1:65419",
             "generation": 3,
-            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000143",
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000141",
             "prompts": 17
           },
           "model": {
             "request": 29,
             "toolCall": null,
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000143",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000141",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -466,10 +466,10 @@
       },
       {
         "ids": {
-          "desktopPid": 56706,
-          "enginePid": 56823,
+          "desktopPid": 88943,
+          "enginePid": 88983,
           "ownedChildrenAfterExit": 0,
-          "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "step": "shutdown"
       },
@@ -490,8 +490,8 @@
             "prompts": 17
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000000_000000000143",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000141",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "tier": "ask"
         },
@@ -501,19 +501,19 @@
         "ids": {
           "approval": null,
           "engine": {
-            "endpoint": "http://127.0.0.1:57978",
+            "endpoint": "http://127.0.0.1:49354",
             "generation": 1,
-            "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000026",
+            "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000024",
             "prompts": 18
           },
           "model": {
             "request": 31,
             "toolCall": "call_later",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000001_000000000026",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000001_000000000024",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -525,24 +525,24 @@
       {
         "ids": {
           "approval": {
-            "messageId": "msg_2a7460c32001jEMST6gXyHav6G",
-            "requestId": "per_2a7460c50001g19qqveYMCyxbq",
+            "messageId": "msg_2a7c74e9f001ZjDrQ7AhzC3OGL",
+            "requestId": "per_2a7c74ebe001wO9FAPrhDikxQr",
             "toolCall": "call_new"
           },
           "engine": {
-            "endpoint": "http://127.0.0.1:57978",
+            "endpoint": "http://127.0.0.1:49354",
             "generation": 1,
-            "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000032",
+            "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000030",
             "prompts": 19
           },
           "model": {
             "request": 33,
             "toolCall": "call_new",
-            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000021"
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "submission": {
-            "messageId": "msg_01a29be7f600_0000000000000001_000000000032",
-            "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+            "messageId": "msg_01a29be7f600_0000000000000001_000000000030",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
           },
           "ui": {
             "action": "conversation/send",
@@ -561,14 +561,15 @@
       },
       {
         "ids": {
-          "desktopPid": 58798,
-          "enginePid": 58800,
+          "desktopPid": 89122,
+          "enginePid": 89124,
           "ownedChildrenAfterExit": 0,
-          "sessionId": "ses_01a29be7f600_0000000000000000_000000000021"
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
         },
         "step": "shutdown"
       }
-    ]
+    ],
+    "secondsTotal": 33.19
   },
   "rustHandshake": {
     "command": "CODEPUPPY_TEST_FULL_ENGINE=1 cargo test --offline --locked -p codepuppy-engine the_engine_of_this_repository -- --nocapture",
@@ -581,7 +582,7 @@
   "scenarios": {
     "command": "T06_ONLY=node24 T06_NODE24=<node 24> bun docs/verification/2026-12-23-t06-opencode-267-port/probe/run.ts <out.json>",
     "exitCode": 0,
-    "passed": 35,
+    "passed": 37,
     "failed": 0,
     "expectedEngine": "2.6.7",
     "results": [
@@ -596,7 +597,7 @@
           "openssl": "3.5.10",
           "undici": "7.30.4"
         },
-        "startMs": 1951,
+        "startMs": 1838,
         "rejectedWrite": {
           "modelRequests": 3,
           "error": {
@@ -617,15 +618,21 @@
           "codepuppy.write-scope.request"
         ],
         "notable": [
-          "WARN  http.span=68ms: config file reference is missing or unreadable {",
+          "WARN  http.span=69ms: config file reference is missing or unreadable {",
           "      cause: [Error]",
           "    cause: Error: EPERM: operation not permitted, open '<iso>/node24/userData/credentials/secrets/CODEPUPPY_API_KEY'",
           "(node) ExperimentalWarning: vm.USE_MAIN_CONTEXT_DEFAULT_LOADER is an experimental feature and might change at any time",
           "(Use `node --trace-warnings ...` to show where the warning was created)",
-          "WARN  http.span=83ms: config file reference is missing or unreadable {",
-          "WARN  http.span=114ms: config file reference is missing or unreadable {",
           "WARN  http.span=63ms: config file reference is missing or unreadable {",
-          "[@codepuppy/ext] {\"event\":\"secret-mask.failed\",\"phase\":\"error\",\"errorCode\":\"UNKNOWN\",\"sourceKind\":\"tool-payload\",\"outcome\":\"call-hidden\",\"tool\":\"shell\"}"
+          "WARN  http.span=0ms: schema rejection {",
+          "WARN  http.span=1ms: schema rejection { kind: 'Payload', reason: 'Missing key\\n  at [\"name\"]' }",
+          "WARN  http.span=0ms: schema rejection { kind: 'Query', reason: 'Missing key\\n  at [\"path\"]' }",
+          "WARN  http.span=0ms: schema rejection { kind: 'Payload', reason: 'Missing key\\n  at [\"name\"]' }",
+          "WARN  http.span=0ms: schema rejection { kind: 'Query', reason: 'Missing key\\n  at [\"name\"]' }",
+          "WARN  http.span=1ms: schema rejection { kind: 'Payload', reason: 'Missing key\\n  at [\"sessionID\"]' }",
+          "WARN  http.span=0ms: schema rejection { kind: 'Payload', reason: 'Missing key\\n  at [\"sessionID\"]' }",
+          "WARN  http.span=53ms: config file reference is missing or unreadable {",
+          "WARN  http.span=62ms: config file reference is missing or unreadable {"
         ],
         "checks": [
           {
@@ -647,7 +654,7 @@
             "name": "startEngine() listens; onDispatch ran inside start()",
             "ok": true,
             "detail": {
-              "startMs": 1951
+              "startMs": 1838
             }
           },
           {
@@ -785,11 +792,42 @@
             }
           },
           {
+            "name": "a command the user stops keeps its output and says that it was stopped",
+            "ok": true,
+            "detail": {
+              "status": "error",
+              "error": {
+                "type": "tool.execution",
+                "message": "before-42\n\n[full output saved to <iso>/node24/home/.local/share/codepuppy/dev/opencode/shell/b667d44251bd70958c25eed5b06c633374866732/sh_2a7cc83cc002cAroYW1DBceEHK.out]\n\nCommand interrupted by the user (shell ID: sh_2a7cc83cc002cAroYW1DBceEHK).\n\nThis call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated."
+              },
+              "metadata": {
+                "shellID": "sh_2a7cc83cc002cAroYW1DBceEHK",
+                "codepuppyDisplay": {
+                  "identity": {
+                    "source": "builtin",
+                    "origin": "",
+                    "name": "shell"
+                  },
+                  "technicalId": "shell",
+                  "authority": {
+                    "kind": "not-asserted"
+                  },
+                  "location": {
+                    "kind": "local"
+                  }
+                },
+                "interrupted": true,
+                "truncated": false,
+                "notice": "[full output saved to <iso>/node24/home/.local/share/codepuppy/dev/opencode/shell/b667d44251bd70958c25eed5b06c633374866732/sh_2a7cc83cc002cAroYW1DBceEHK.out]\n\nCommand interrupted by the user (shell ID: sh_2a7cc83cc002cAroYW1DBceEHK)."
+              }
+            }
+          },
+          {
             "name": "PTY opens a real terminal, under the same fence",
             "ok": true,
             "detail": {
               "status": 200,
-              "ms": 463,
+              "ms": 572,
               "terminal": "/dev/ttys002\n"
             }
           },
@@ -803,6 +841,203 @@
                 "message": "Automations are disabled. Set automations to true in config to enable them."
               }
             }
+          },
+          {
+            "name": "closed routes do not exist; none that is off succeeds, but for an empty list of automations",
+            "ok": true,
+            "detail": [
+              {
+                "route": "DELETE /api/experimental/push/device/:deviceID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "DELETE /api/experimental/push/device/:deviceID/session/:sessionID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "DELETE /api/experimental/push/session/:sessionID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "GET /api/experimental/push",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "PATCH /api/experimental/push/device/:deviceID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "PUT /api/experimental/push/device/:deviceID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "PUT /api/experimental/push/device/:deviceID/session/:sessionID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "PUT /api/experimental/push/session/:sessionID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "PUT /api/experimental/push/settings",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/space/reset",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/space/subscribe",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/space/sync",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/space/unsubscribe",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/space/write",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "DELETE /api/experimental/automation/:automationID",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "GET /api/experimental/automation",
+                "state": "off",
+                "status": 200,
+                "listed": 0
+              },
+              {
+                "route": "GET /api/experimental/automation/:automationID",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "PATCH /api/experimental/automation/:automationID",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/automation",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/automation/:automationID/pause",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/automation/:automationID/resume",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/automation/:automationID/run",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "DELETE /api/experimental/machine/:name",
+                "state": "off",
+                "status": 403
+              },
+              {
+                "route": "GET /api/experimental/machine",
+                "state": "off",
+                "status": 403
+              },
+              {
+                "route": "GET /api/experimental/machine/file/list",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "GET /api/experimental/machine/file/read",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "GET /api/experimental/machine/link",
+                "state": "off",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/machine",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/machine/:name/update",
+                "state": "off",
+                "status": 403
+              },
+              {
+                "route": "POST /api/experimental/machine/file/ticket",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "DELETE /api/experimental/secret",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "GET /api/experimental/secret",
+                "state": "off",
+                "status": 403
+              },
+              {
+                "route": "PUT /api/experimental/secret",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "GET /api/experimental/session/:sessionID/asset",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/location/scratch",
+                "state": "off",
+                "status": 403
+              },
+              {
+                "route": "GET /api/experimental/browser/tunnel",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/mcp/:server/app/call",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/mcp/:server/app/resource",
+                "state": "off",
+                "status": 400
+              }
+            ]
           },
           {
             "name": "model request offers Code Mode and Code Puppy's own tools",
@@ -883,6 +1118,7 @@
               "reference.updated",
               "server.connected",
               "session.created",
+              "session.execution.interrupted",
               "session.execution.started",
               "session.execution.succeeded",
               "session.inbox.delivered",
@@ -890,6 +1126,7 @@
               "session.instructions.updated",
               "session.metadata.updated",
               "session.step.ended",
+              "session.step.failed",
               "session.step.first-token",
               "session.step.started",
               "session.step.streamed",
@@ -918,13 +1155,13 @@
               "openApprovals": 1,
               "exitCode": 0,
               "signal": null,
-              "exitMs": 2047,
+              "exitMs": 2053,
               "close": {
                 "ok": true,
-                "ms": 2023
+                "ms": 2032
               },
               "children": [
-                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <repo>/packages/ui-mac/node_modules/.cache/t06-probe-rquL",
+                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <repo>/packages/ui-mac/node_modules/.cache/t06-probe-mg0C",
                 "<home>/.bun-versions/1.4.4/bin/bun <repo>/packages/core/test/fixture/codepuppy-mcp-startup-stdio.ts",
                 "<home>/.bun-versions/1.4.4/bin/bun -e setInterval(() => {}, 1 << 30)"
               ],
@@ -964,13 +1201,13 @@
             "detail": {
               "exitCode": 0,
               "signal": null,
-              "exitMs": 20,
+              "exitMs": 22,
               "close": {
                 "ok": true,
-                "ms": 10
+                "ms": 11
               },
               "children": [
-                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <repo>/packages/ui-mac/node_modules/.cache/t06-probe-rquL"
+                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <repo>/packages/ui-mac/node_modules/.cache/t06-probe-mg0C"
               ],
               "orphans": [],
               "portRefused": true
@@ -992,12 +1229,12 @@
               "found": {
                 "asked": [],
                 "status": "completed",
-                "output": "[{\"type\":\"text\",\"text\":\"{\\\"results\\\":[{\\\"sessionID\\\":\\\"ses_d58c36072ffecOsDumB67afl3V\\\",\\\"title\\\":\\\"(untitled)\\\",\\\"directory\\\":\\\"<root>/trusted\\\",\\\"created\\\":\\\"2026-12-24 08:48\\\",\\\"updated\\\":\\\"2026-12-24 08:48\\\",\\\"matches\\\":[{\\\"messageID\\\":\\\"msg_2a73cbd43001zOOirikNvmzWkP\\\",\\\"type\\\":\\\"user\\\",\\\"time\\\":\\\"2026-12-24 08:48\\\",\\\"snippet\\\":\\\"continue please\\\"}]},{\\\"sessionID\\\":\\\"ses_d58c33c0effeDNOY7lkEHyfSMR\\\",\\\"title\\\":\\\"(untitled)\\\",\\\"directory\\\":\\\"<root>/trusted\\\",\\\"created\\\":\\\"2026-12-24 08:48\\\",\\\"updated\\\":\\\"2026-12-24 08:48\\\",\\\"matches\\\":[{\\\"messageID\\\":\\\"msg_2a73ccf6a001KKrFivIB0dzO0h\\\",\\\"type\\\":\\\"user\\\",\\\"time\\\":\\\"2026-12-24 08:48\\\",\\\"snippet\\\":\\\"CP-CALL {\\\\\\\"name\\\\\\\":\\\\\\\"execute\\\\\\\",\\\\\\\"a"
+                "output": "[{\"type\":\"text\",\"text\":\"{\\\"results\\\":[{\\\"sessionID\\\":\\\"ses_d58337f8fffeNMakPzJWZxjZGI\\\",\\\"title\\\":\\\"(untitled)\\\",\\\"directory\\\":\\\"<root>/trusted\\\",\\\"created\\\":\\\"2026-12-24 11:25\\\",\\\"updated\\\":\\\"2026-12-24 11:25\\\",\\\"matches\\\":[{\\\"messageID\\\":\\\"msg_2a7cc9dc4001LuBSmzPAt1R21H\\\",\\\"type\\\":\\\"user\\\",\\\"time\\\":\\\"2026-12-24 11:25\\\",\\\"snippet\\\":\\\"continue please\\\"}]},{\\\"sessionID\\\":\\\"ses_d58335b72ffe34v5gckMwLS4Gv\\\",\\\"title\\\":\\\"(untitled)\\\",\\\"directory\\\":\\\"<root>/trusted\\\",\\\"created\\\":\\\"2026-12-24 11:25\\\",\\\"updated\\\":\\\"2026-12-24 11:25\\\",\\\"matches\\\":[{\\\"messageID\\\":\\\"msg_2a7ccafd70018zpygRZIlmK4fu\\\",\\\"type\\\":\\\"user\\\",\\\"time\\\":\\\"2026-12-24 11:25\\\",\\\"snippet\\\":\\\"CP-CALL {\\\\\\\"name\\\\\\\":\\\\\\\"execute\\\\\\\",\\\\\\\"a"
               },
               "read": {
                 "asked": [],
                 "status": "completed",
-                "output": "[{\"type\":\"text\",\"text\":\"{\\\"session\\\":{\\\"sessionID\\\":\\\"ses_d58c36072ffecOsDumB67afl3V\\\",\\\"title\\\":\\\"(untitled)\\\",\\\"directory\\\":\\\"<root>/trusted\\\",\\\"created\\\":\\\"2026-12-24 08:48\\\",\\\"updated\\\":\\\"2026-12-24 08:48\\\"},\\\"older\\\":\\\"msg_2a73cbd43001zOOirikNvmzWkP\\\",\\\"messages\\\":[{\\\"messageID\\\":\\\"msg_2a73cbd43001zOOirikNvmzWkP\\\",\\\"type\\\":\\\"user\\\",\\\"time\\\":\\\"2026-12-24 08:48\\\",\\\"text\\\":\\\"continue please\\\"},{\\\"messageID\\\":\\\"msg_2a73cbd670013Dx3OMkDya3W9i\\\",\\\"type\\\":\\\"assistant\\\",\\\"time\\\":\\\"2026-12-24 08:48\\\",\\\"text\\\":\\\"ok\\\"}]}\"}]"
+                "output": "[{\"type\":\"text\",\"text\":\"{\\\"session\\\":{\\\"sessionID\\\":\\\"ses_d58337f8fffeNMakPzJWZxjZGI\\\",\\\"title\\\":\\\"(untitled)\\\",\\\"directory\\\":\\\"<root>/trusted\\\",\\\"created\\\":\\\"2026-12-24 11:25\\\",\\\"updated\\\":\\\"2026-12-24 11:25\\\"},\\\"older\\\":\\\"msg_2a7cc9dc4001LuBSmzPAt1R21H\\\",\\\"messages\\\":[{\\\"messageID\\\":\\\"msg_2a7cc9dc4001LuBSmzPAt1R21H\\\",\\\"type\\\":\\\"user\\\",\\\"time\\\":\\\"2026-12-24 11:25\\\",\\\"text\\\":\\\"continue please\\\"},{\\\"messageID\\\":\\\"msg_2a7cc9df900172mNQxtgcAyYEM\\\",\\\"type\\\":\\\"assistant\\\",\\\"time\\\":\\\"2026-12-24 11:25\\\",\\\"text\\\":\\\"ok\\\"}]}\"}]"
               }
             }
           },
@@ -1008,7 +1245,7 @@
               "escaped": {
                 "asked": [],
                 "status": "completed",
-                "output": "[{\"type\":\"text\",\"text\":\"{\\\"sessionID\\\":\\\"ses_d58c32d8affeQGNf3xjg4JnE7H\\\",\\\"directory\\\":\\\"<root>/trusted\\\"}\"}]"
+                "output": "[{\"type\":\"text\",\"text\":\"{\\\"sessionID\\\":\\\"ses_d58334ef0ffekYYaxj331yfSi9\\\",\\\"directory\\\":\\\"<root>/trusted\\\"}\"}]"
               },
               "itself": [
                 "edit"
@@ -1021,7 +1258,7 @@
             "detail": {
               "asked": [],
               "status": "completed",
-              "output": "[{\"type\":\"text\",\"text\":\"Interrupted session ses_d58c33beaffeJ97mBmrR8wibIB.\"}]"
+              "output": "[{\"type\":\"text\",\"text\":\"Interrupted session ses_d58335b6dffevd9K7F7esrJbJd.\"}]"
             }
           },
           {
@@ -1090,13 +1327,13 @@
             "detail": {
               "exitCode": 0,
               "signal": null,
-              "exitMs": 23,
+              "exitMs": 22,
               "close": {
                 "ok": true,
-                "ms": 10
+                "ms": 11
               },
               "children": [
-                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <repo>/packages/ui-mac/node_modules/.cache/t06-probe-rquL"
+                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <repo>/packages/ui-mac/node_modules/.cache/t06-probe-mg0C"
               ],
               "orphans": [],
               "portRefused": true
@@ -1544,8 +1781,9 @@
       "fail": 3
     },
     "engine267After": {
-      "pass": 5,
-      "fail": 0
+      "pass": 6,
+      "fail": 0,
+      "note": "the sixth case is a provider with a client certificate"
     }
   },
   "connectorName": {
@@ -1556,7 +1794,7 @@
       "userConnectorKey": "FAKE-tracker"
     },
     "withIt": {
-      "pass": 14,
+      "pass": 15,
       "fail": 0,
       "userConnectorKey": "own"
     }
@@ -1731,14 +1969,37 @@
       "note": "pass and fail of each group; every failure was explained, fixed and rerun on its own"
     },
     "rust": {
-      "connection": 16,
-      "ports": 26,
-      "engine_connectors": 14,
+      "codepuppy-engine, with the full engine": 197,
+      "codepuppy-workspace": 66,
+      "desktop lib (five modules)": 90,
+      "engine_connectors": 15,
       "c5_product_entrypoints_g8": 13,
+      "hc05_full_journey": 1,
+      "wave1_account_routing": 22,
+      "production_composition_g6": 25,
+      "runtime_lifecycle_g7": 30,
+      "core_desktop_journey": 4,
+      "vertical_slice_journey": 5,
+      "host_convergence": 12,
+      "staged_start": 13,
+      "candidate_packaging_and_backup": 7,
       "engine_on_demand": 21,
-      "wave2_extensions_automation_cloud": 14,
-      "fail": 0
-    }
+      "wave2_extensions_automation_cloud": 14
+    },
+    "typescriptAfterTheAudits": {
+      "ext plugin-host": 145,
+      "ext policy/execution and neighbours": 44,
+      "ui-mac engine-cases": 25,
+      "ui-mac net-failure-real-stack": 6,
+      "ui-mac injection, parity and engine host": 57,
+      "ui-mac disposition lists": 5,
+      "core": [
+        326,
+        1
+      ],
+      "note": "the one red of core, \"refreshes preparation after overflow compaction\", is red at 9c80efe228 too: Code Puppy resolves the model once more to size the skill index (#1885), and 2.2.5 has the same line and the same expectation"
+    },
+    "note": "the wallet case of production_composition_g6 looked for the folder before the word that it is gone: red in 2 of 4 runs of the file; asked in the right order, green in 6 of 6"
   },
   "notRun": [
     "the whole suites of the packages",
@@ -1746,7 +2007,72 @@
   ],
   "notProven": [
     "a real 2.2.5 database of a user",
-    "the provider setting `tls` behind the egress proxy",
     "one time-out of the terminal probe, not seen again"
+  ],
+  "auditFindings": [
+    {
+      "what": "migration probe emptied a folder it was only told of",
+      "fix": "4c43f1a8c9"
+    },
+    {
+      "what": "a kill was not shown to land inside its migration",
+      "fix": "78fd6de7a2",
+      "after": "34 checks, 20 of 20 kills inside the migration",
+      "red": "the first of the 20 kills hit a process that had not opened the database yet"
+    },
+    {
+      "what": "tests reached the real data folder",
+      "fix": "40fe89d501",
+      "red": "a run of two test files of packages/server wrote its blobs into the data folder outside the test's own root",
+      "after": "untouched; the guard covers 12 packages"
+    },
+    {
+      "what": "a request with a client certificate left the egress proxy",
+      "fix": "85fa46d117",
+      "red": "the proxy saw no request that carried the certificate",
+      "after": "6 of 6"
+    },
+    {
+      "what": "the user's connector replaced while a folder is still opening",
+      "fix": "1e5fa5e65b",
+      "red": "key FAKE-package instead of own",
+      "after": "15 of 15"
+    },
+    {
+      "what": "the first word that a folder is viewed was lost",
+      "fix": "1e5fa5e65b",
+      "red": "folder_viewed refused",
+      "after": "engine crate with the full engine, 197 of 197"
+    },
+    {
+      "what": "identity of a user's file changed a provider whose key is ours",
+      "fix": "e7271aac2e",
+      "red": "no authorization header",
+      "after": "the header carries our key"
+    },
+    {
+      "what": "a package agent with background: false only ran in the background; the turn limit was read from English text",
+      "fix": "2a42162c74",
+      "red": "three cases",
+      "after": "three cases; also with the wording of the engine changed"
+    },
+    {
+      "what": "push and space routes open by default",
+      "fix": "d55719007c",
+      "red": "the routes answered",
+      "after": "404 on the port and in the process; 217 routes on a closed list"
+    },
+    {
+      "what": "a stop reached no tool that an extension had wrapped",
+      "fix": "53ede549bc",
+      "red": "6 of 7",
+      "after": "7 of 7; in the built engine the output stays and says who stopped it"
+    },
+    {
+      "what": "execution policy of a subagent dropped at its first success",
+      "fix": "460f06f98b",
+      "red": "2 of 3",
+      "after": "3 of 3"
+    }
   ]
 }

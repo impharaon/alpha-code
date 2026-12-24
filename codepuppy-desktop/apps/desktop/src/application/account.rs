@@ -18,11 +18,14 @@ use std::time::Instant;
 use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration};
 use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AccountId;
+use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_platform::WalletOwner;
 use codepuppy_platform::web_surface::WebsiteSession;
 use codepuppy_ui::Message;
 
 use super::*;
+use crate::bindings::status;
 
 /// The account domain of a host and its sign-in seams.
 struct AccountHost {
@@ -218,7 +221,7 @@ pub(super) enum AccountDone {
     Started { edition: AccountEditionChoice, nonce: String },
     Cancelled,
     SignedOut,
-    SignedIn { stored: bool },
+    SignedIn { not_kept: Option<MutationFailure<StorageFailure>> },
 }
 
 /// What a change of the sign-in works with, on whichever thread it runs.
@@ -248,7 +251,7 @@ impl AccountSeams {
                 let exchange = self.service.accept_pkce_callback(callback)?;
                 let grant = self.gateway.exchange(&exchange)?;
                 let applied = self.service.complete_sign_in(exchange.expected_epoch, grant)?;
-                Ok(AccountDone::SignedIn { stored: applied.persisted.is_ok() })
+                Ok(AccountDone::SignedIn { not_kept: applied.persisted.err() })
             }
         }
     }
@@ -374,6 +377,7 @@ impl HostCore {
         let Some(account) = self.account.host.as_mut() else { return Err(HostError::AccountUnavailable) };
         let snapshot = account.service.snapshot();
         let restored = matches!(ended, Ok(AccountDone::Restored { .. }));
+        let mut not_kept = None;
         let outcome = match ended {
             Ok(AccountDone::Started { edition, nonce }) => {
                 account.edition = edition;
@@ -388,7 +392,10 @@ impl HostCore {
                 self.account.wipe = EpochWipe::Due;
                 None
             }
-            Ok(AccountDone::SignedIn { stored }) => Some(LinkOutcome::SignedIn { stored }),
+            Ok(AccountDone::SignedIn { not_kept: failure }) => {
+                not_kept = failure;
+                Some(LinkOutcome::SignedIn { stored: not_kept.is_none() })
+            }
             Ok(AccountDone::Cancelled) => {
                 account.pending_nonce = None;
                 return Ok(None);
@@ -411,11 +418,11 @@ impl HostCore {
         if restored {
             self.restore_stored_models();
         }
-        if outcome == Some(LinkOutcome::SignedIn { stored: false }) {
+        if let Some(failure) = not_kept {
             // The account works until the application ends; the user hears that it was not kept.
             // The link belongs to no window, so the newest one says it.
             if let Some(window) = self.windows.newest() {
-                self.windows.tell(window, HostError::OperationRefused(Message::SettingsErrorWriteFailed));
+                self.windows.tell(window, HostError::OperationRefused(status::sign_in_not_kept(&failure)));
             }
         }
         if snapshot.auth_state == AuthState::SignedIn {

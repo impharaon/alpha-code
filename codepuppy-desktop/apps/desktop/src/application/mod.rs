@@ -216,6 +216,8 @@ pub enum HostError {
     #[error("no memory is available")]
     MemoryUnavailable,
     #[error(transparent)]
+    Memory(#[from] codepuppy_workspace::MemoryError),
+    #[error(transparent)]
     Clear(#[from] ClearError),
     #[error("the window has no chat workspace")]
     NoWorkspace,
@@ -237,6 +239,8 @@ pub enum HostError {
     Cloud(#[from] codepuppy_cloud::DomainError),
     #[error("no cloud connection is available")]
     CloudOffline,
+    #[error("this build has no way to the cloud")]
+    CloudNotConnected,
     #[error(transparent)]
     Preview(#[from] codepuppy_preview::DomainError),
     #[error(transparent)]
@@ -245,6 +249,8 @@ pub enum HostError {
     Models(#[from] ModelsError),
     #[error(transparent)]
     Settings(#[from] SettingsError),
+    #[error(transparent)]
+    Capability(#[from] codepuppy_settings::CapabilityEditError),
     #[error(transparent)]
     Busy(#[from] TaskSubmitError),
     #[error("the engine refused a prompt whose draft was replaced since: {0:?}")]

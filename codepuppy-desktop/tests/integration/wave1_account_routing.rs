@@ -1086,7 +1086,7 @@ fn a_sign_in_that_could_not_be_stored_says_so() {
     let link = format!("codepuppy://auth/callback?state={nonce}&code=code-a");
     assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SignedIn { stored: false });
     refresh(&mut rt);
-    assert_eq!(notice(&rt), Some(HostNotice::Says(Message::SettingsErrorWriteFailed)));
+    assert_eq!(notice(&rt), Some(HostNotice::Says(Message::AccountNotKeptKeychain)));
     assert!(!composition.layout.path(LayoutKey::Auth).exists());
 }
 

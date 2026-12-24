@@ -19,7 +19,9 @@ impl PolicyJsonStores {
     pub fn rules(&self) -> Result<CapabilityRulesDocument, StorageFailure> {
         match self.read(PolicyDocument::CapabilityRules)? {
             RawReadOutcome::Missing => Ok(CapabilityRulesDocument::default()),
-            RawReadOutcome::Bytes(bytes) => CapabilityRulesDocument::decode(&bytes).map_err(|_| StorageFailure::Other),
+            RawReadOutcome::Bytes(bytes) => {
+                CapabilityRulesDocument::decode(&bytes).map_err(|_| StorageFailure::Unreadable)
+            }
         }
     }
 

@@ -598,21 +598,22 @@ impl HostCore {
         match listed {
             Some(Ok(chats)) => self.chats_heard(directory, chats),
             Some(Err(EngineReadError::Refused | EngineReadError::Malformed | EngineReadError::SessionNotFound)) => {
-                self.chats_unlisted(&directory, ControlFailure::Refused);
+                let unread = HostError::OperationRefused(codepuppy_ui::Message::ConversationSessionsUnread);
+                self.chats_unlisted(&directory, &unread);
             }
             Some(Err(EngineReadError::Unavailable(_) | EngineReadError::Opening)) | None => {
-                self.chats_unlisted(&directory, ControlFailure::EngineOffline);
+                self.chats_unlisted(&directory, &ControlFailure::EngineOffline.into());
             }
         }
     }
 
-    fn chats_unlisted(&mut self, directory: &CanonicalDirectory, failure: ControlFailure) {
+    fn chats_unlisted(&mut self, directory: &CanonicalDirectory, failure: &HostError) {
         for window in self.windows.ids() {
             let state = self.windows.get(&window);
             let searches = state.filter(|state| state.parts.conversation().chat_search().is_some());
             let folder = searches.and_then(|state| state.chat.as_ref()).map(|chat| &chat.directory);
             if folder == Some(directory) {
-                self.windows.tell(window, failure.into());
+                self.windows.tell(window, failure.clone());
             }
         }
     }
@@ -652,15 +653,17 @@ impl HostCore {
         let Some(SessionRead { history, approvals }) = read else {
             return self.history_unread(&session, ControlFailure::EngineOffline.into());
         };
+        // It is there, and this build could not make a conversation of it.
+        let unread = || HostError::OperationRefused(codepuppy_ui::Message::ConversationUnread);
         let merged = match history {
-            Ok(snapshot) => self.history_arrived(session.clone(), snapshot).map_err(|_| ControlFailure::Refused.into()),
+            Ok(snapshot) => self.history_arrived(session.clone(), snapshot).map_err(|_| unread()),
             Err(EngineReadError::SessionNotFound) => {
                 Err(HostError::OperationRefused(codepuppy_ui::Message::ConversationRejectedSessionGone))
             }
             Err(EngineReadError::Unavailable(_) | EngineReadError::Opening) => {
                 Err(ControlFailure::EngineOffline.into())
             }
-            Err(EngineReadError::Refused | EngineReadError::Malformed) => Err(ControlFailure::Refused.into()),
+            Err(EngineReadError::Refused | EngineReadError::Malformed) => Err(unread()),
         };
         match merged {
             Ok(report) => {
@@ -1342,7 +1345,10 @@ mod tests {
                     Err(EngineReadError::SessionNotFound),
                     HostError::OperationRefused(codepuppy_ui::Message::ConversationRejectedSessionGone),
                 ),
-                (Err(EngineReadError::Malformed), ControlFailure::Refused.into()),
+                (
+                    Err(EngineReadError::Malformed),
+                    HostError::OperationRefused(codepuppy_ui::Message::ConversationUnread),
+                ),
                 (
                     Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(AmbiguousCause::Timeout))),
                     ControlFailure::EngineOffline.into(),
@@ -1494,7 +1500,8 @@ mod tests {
         assert_eq!((listed(&host, window), loading(&host)), (Some(Vec::new()), true));
         settle(&host);
         assert_eq!((listed(&host, window), loading(&host)), (Some(Vec::new()), false));
-        assert_eq!(host.job_error(window), Some(ControlFailure::Refused.into()), "it says why there is none");
+        let unread = HostError::OperationRefused(codepuppy_ui::Message::ConversationSessionsUnread);
+        assert_eq!(host.job_error(window), Some(unread), "it says why there is none");
         press(&host, window, feature_conversation::CHATS_BUTTON);
 
         let kept = |id: &str, title: Option<&str>, updated_ms| ListedChat {

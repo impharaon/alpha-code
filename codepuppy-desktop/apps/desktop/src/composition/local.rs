@@ -34,13 +34,14 @@ use codepuppy_permissions::rules::CapabilityRule;
 use codepuppy_platform::fence::{is_there, real_path};
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
-    FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, restat_directory,
-    xdg_environment,
+    ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
+    restat_directory, xdg_environment,
 };
 use codepuppy_preview::{
     AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
 };
 use codepuppy_settings::SettingsService;
+use codepuppy_storage::io::classify;
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, write_durable};
 use codepuppy_workspace::{
     DirectoryRequest, DomainError as WorkspaceError, IdentityOptions, MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR,
@@ -553,17 +554,23 @@ impl MemoryContext {
     /// Whose memories were written here before, by this run or an earlier one: a project that is closed
     /// now may still have a chat that runs. `None` when nothing ever was.
     fn written_before(&self) -> Result<Option<Vec<MemoryContextKey>>, MutationFailure<StorageFailure>> {
-        let unlisted = || MutationFailure::definite(StorageFailure::Other);
+        let unlisted = |error: &io::Error| MutationFailure::definite(classify(error));
         let folder = match codepuppy_platform::directory_identity(&self.folder) {
             Ok(folder) => folder.canonical,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(unlisted()),
+            Err(error) => return Err(unlisted(&error)),
         };
-        let root = CanonicalDirectory::new(folder.to_string_lossy()).map_err(|_| unlisted())?;
+        let root = CanonicalDirectory::new(folder.to_string_lossy())
+            .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
         // Every one of them: a file that was passed over would go on telling what it holds.
         let all = BTreeMap::from([(String::new(), usize::MAX)]);
         let listed = codepuppy_platform::filesystem::list_tree_with_limits(&root, &BTreeSet::new(), &all, usize::MAX)
-            .map_err(|_| unlisted())?;
+            .map_err(|error| match error {
+            ContainmentError::Io(kind) => unlisted(&kind.into()),
+            ContainmentError::Missing | ContainmentError::Outside | ContainmentError::NotAFile => {
+                MutationFailure::definite(StorageFailure::Other)
+            }
+        })?;
         let key = |name: &str| match read_raw(&folder.join(name)) {
             Ok(RawReadOutcome::Bytes(bytes)) => MemoryContextKey::of_file(&String::from_utf8_lossy(&bytes)),
             _ => None,

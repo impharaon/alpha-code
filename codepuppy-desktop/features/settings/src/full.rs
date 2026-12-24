@@ -7,8 +7,7 @@
 use codepuppy_contracts::models::SelectedInvalidReason;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{
-    CodePuppySettings, EndpointOverridesV1, GeneralSettings, NotificationSettings, SettingsWriteError, SoundSettings,
-    TitlebarPosition,
+    CodePuppySettings, EndpointOverridesV1, GeneralSettings, NotificationSettings, SoundSettings, TitlebarPosition,
 };
 use std::collections::BTreeMap;
 
@@ -586,8 +585,10 @@ pub enum MemoryProjectionStatus {
     Pending,
     /// The memory changed elsewhere since it was shown; saving would overwrite that change.
     Conflict,
-    /// It cannot be read.
-    Unavailable,
+    /// The last edit was not written, for this reason. The text is still the window's.
+    NotSaved(Message),
+    /// It cannot be read, for this reason.
+    Unavailable(Message),
 }
 
 /// An agent-proposed memory waiting for the user (never part of the editable text).
@@ -614,12 +615,12 @@ impl MemoryProjectionView {
             MemoryProjectionStatus::Synced => Message::SettingsMemorySynced,
             MemoryProjectionStatus::Pending => Message::SettingsMemoryPending,
             MemoryProjectionStatus::Conflict => Message::SettingsMemoryConflict,
-            MemoryProjectionStatus::Unavailable => Message::SettingsMemoryUnavailable,
+            MemoryProjectionStatus::NotSaved(reason) | MemoryProjectionStatus::Unavailable(reason) => reason,
         }
     }
 
     const fn can_save(&self) -> bool {
-        matches!(self.status, MemoryProjectionStatus::Synced)
+        matches!(self.status, MemoryProjectionStatus::Synced | MemoryProjectionStatus::NotSaved(_))
     }
 }
 
@@ -642,6 +643,16 @@ pub struct CapabilityDocumentView {
     pub status: CapabilityDocumentStatus,
     /// The text shown and edited (the window's own once the user types).
     pub text: String,
+    /// Why what is stored has no effect or cannot be shown.
+    pub problem: Option<CapabilityProblemView>,
+}
+
+/// What is wrong with the stored capability document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityProblemView {
+    pub reason: Message,
+    /// The file it is in, to be opened wherever the user mends it.
+    pub file: String,
 }
 
 impl std::fmt::Debug for CapabilityDocumentView {
@@ -698,7 +709,7 @@ pub struct ViewProps {
     /// The model this window would send on waits for a membership or wallet balance.
     pub needs_credit: bool,
     pub revision: Option<String>,
-    pub last_error: Option<SettingsWriteError>,
+    pub last_error: Option<Message>,
     /// The scheme picked in this window while the document could not be read. It holds here only.
     pub unsaved_scheme: Option<ThemeChoice>,
     pub new_chat_options: Vec<ModelOption>,
@@ -742,7 +753,7 @@ impl ViewProps {
     /// Whether `field` takes typing now.
     pub fn editable(&self, field: SettingsTextField) -> bool {
         match field {
-            SettingsTextField::Memory => self.memory.status != MemoryProjectionStatus::Unavailable,
+            SettingsTextField::Memory => !matches!(self.memory.status, MemoryProjectionStatus::Unavailable(_)),
             // What is being written is what the window shows until the write lands.
             SettingsTextField::Capability => self.capability.as_ref().is_some_and(|document| {
                 matches!(document.status, CapabilityDocumentStatus::Stored | CapabilityDocumentStatus::Edited)
@@ -1232,18 +1243,17 @@ fn permissions(props: &ViewProps) -> Vec<Node> {
 /// The capability document as text and its save button. A refused save shows where every refused edit
 /// of the page does.
 fn capability(props: &ViewProps, document: &CapabilityDocumentView) -> Vec<Node> {
-    let mut nodes = vec![text_field(
+    let mut nodes = Vec::new();
+    if let Some(CapabilityProblemView { reason, file }) = &document.problem {
+        nodes.push(Node::Alert { key: "settings/capability-problem", message: reason.key() });
+        nodes.push(Node::Text { key: "settings/capability-file", text: file.clone() });
+    }
+    nodes.push(text_field(
         props,
         SettingsTextField::Capability,
         Message::SettingsCapabilityLabel,
         Message::SettingsCapabilityLabel,
-    )];
-    if document.status == CapabilityDocumentStatus::Unavailable {
-        nodes.push(Node::Alert {
-            key: "settings/capability-unavailable",
-            message: Message::SettingsErrorReadFailed.key(),
-        });
-    }
+    ));
     nodes.push(apply_button(
         "settings/capability-save",
         Message::SettingsCapabilityApply,
@@ -1284,9 +1294,9 @@ fn memory(props: &ViewProps, ui: Option<&CodePuppySettings>, projection: &Memory
         MemoryProjectionStatus::Synced | MemoryProjectionStatus::Pending => {
             Node::Notice { key: "settings/memory-status", message: status }
         }
-        MemoryProjectionStatus::Conflict | MemoryProjectionStatus::Unavailable => {
-            Node::Alert { key: "settings/memory-status", message: status }
-        }
+        MemoryProjectionStatus::Conflict
+        | MemoryProjectionStatus::NotSaved(_)
+        | MemoryProjectionStatus::Unavailable(_) => Node::Alert { key: "settings/memory-status", message: status },
     });
     nodes.push(text_field(
         props,
@@ -1497,13 +1507,8 @@ pub fn view(props: &ViewProps) -> Node {
     if let Some(revision) = &props.revision {
         children.push(Node::Text { key: "settings/revision", text: revision.clone() });
     }
-    if let Some(error) = props.last_error {
-        // Trying again later does not help a document that has to be repaired first.
-        let message = match error {
-            SettingsWriteError::ReadFailed if repairable(props.health) => Message::SettingsErrorNeedsRepair,
-            error => Message::settings_error(error),
-        };
-        children.push(Node::Alert { key: "settings/error", message: message.key() });
+    if let Some(reason) = props.last_error {
+        children.push(Node::Alert { key: "settings/error", message: reason.key() });
     }
     children.extend(at_the_end);
     Node::Column { key: "settings/root", children }

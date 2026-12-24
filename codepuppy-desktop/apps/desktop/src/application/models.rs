@@ -223,14 +223,14 @@ fn list_in(stored: &StoredCustomProviders, keyed: &[ProviderId]) -> Result<Optio
 }
 
 /// What the form says of a save that ended with `error`: that nothing is stored, unless nobody can tell.
-const fn problem_after(error: &HostError) -> FormProblem {
+fn problem_after(error: &HostError) -> FormProblem {
     match error {
         HostError::Interrupted
         | HostError::CustomProvidersNotSaved(None)
         | HostError::Account(AccountError::CredentialStore(MutationFailure::Ambiguous { .. })) => {
             FormProblem::Unconfirmed
         }
-        _ => FormProblem::NotSaved,
+        error => FormProblem::NotSaved(crate::bindings::status::window_error(error)),
     }
 }
 
@@ -2060,7 +2060,8 @@ mod tests {
         write(&root.document_path().join("in-the-way"), b"");
         page.press("models/custom-save");
         let form = page.form().unwrap();
-        assert_eq!((form.problem, form.editing.clone()), (Some(FormProblem::NotSaved), None));
+        let blocked = FormProblem::NotSaved(codepuppy_ui::Message::AppDataBlocked);
+        assert_eq!((form.problem, form.editing.clone()), (Some(blocked), None));
         assert_eq!((form.id.as_str(), form.api_key.expose_secret().as_str()), ("my-lab", API_KEY));
         assert!(keyed(&host).is_empty(), "no key without its endpoint");
         root.clear();
@@ -2079,7 +2080,8 @@ mod tests {
         page.fill_in();
         page.press("models/custom-save");
         let form = page.form().unwrap();
-        assert_eq!((form.problem, root.stored().len()), (Some(FormProblem::NotSaved), 1));
+        let locked = FormProblem::NotSaved(codepuppy_ui::Message::AppKeychainUnavailable);
+        assert_eq!((form.problem, root.stored().len()), (Some(locked), 1));
         assert_eq!(form.editing, Some(ProviderId::new("my-lab").unwrap()), "the endpoint exists by now");
         assert_eq!(form.api_key.expose_secret(), API_KEY);
         assert!(host.job_error(page.window).is_some() && !page.said.contains(API_KEY));
@@ -2247,7 +2249,8 @@ mod tests {
         page.press("models/picker");
         page.save_key("models/byok-missing#0", API_KEY);
         let form = page.form().unwrap();
-        assert_eq!((form.problem, form.saving), (Some(FormProblem::NotSaved), None));
+        let locked = FormProblem::NotSaved(codepuppy_ui::Message::AppKeychainUnavailable);
+        assert_eq!((form.problem, form.saving), (Some(locked), None));
         assert_eq!(form.api_key.expose_secret(), API_KEY, "it can be saved again");
         assert!(host.job_error(page.window).is_some() && page.shows("models/custom-problem"));
         assert!(keyed(&host).is_empty() && listed(&page, "models/byok-configured").is_empty());

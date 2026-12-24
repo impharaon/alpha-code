@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import {
   IPC_FAMILIES,
+  NEEDED,
   SYSTEM_CALLBACKS,
   type T24Manifest,
   T24_MANIFEST,
@@ -23,6 +24,7 @@ import {
   shownOnCandidate,
   verifyT24Parity,
 } from "./verify-t24-parity"
+import { registeredTests } from "./ts-tests"
 import { AUTHORITIES, type Binding, CALLBACKS, COMMANDS, IPC, SURFACES, UPSTREAM } from "./t24-bindings"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
 import readiness from "../../docs/verification/2026-12-22-c6-t24-t25-t26-readiness/readiness-report.json"
@@ -93,6 +95,7 @@ const SECTIONS = {
   authorities: "authority",
   ep14Corrections: "EP-14 correction",
 } as const
+const CITED = ["nativeSourceFiles", "requiredSymbols", "verificationTests"]
 const rowsOf = (manifest: T24Manifest, section: keyof typeof SECTIONS) => manifest[section] as unknown as Row[]
 /** The order of a list says nothing here. */
 const same = (left: unknown, right: unknown) => {
@@ -145,8 +148,13 @@ describe("what stands in a row belongs to it", () => {
           const { errors } = verifyT24Parity(manifest)
           for (const [left, right] of changed) {
             const [one, other] = [real[left]!.id, real[right]!.id]
-            if (!errors.some((error) => [one, other].some((id) => error.startsWith(`${SECTIONS[section]} ${id} `))))
-              unnoticed.push(`${field} of ${one} and ${other}`)
+            // Each of the two has what is not its own, and one that is named does not speak for the other. Only what is cited for one
+            // may support the other as well: two that share the test they are proven by, or a source.
+            const silent = [one, other].filter(
+              (id) => !errors.some((error) => error.startsWith(`${SECTIONS[section]} ${id} `)),
+            )
+            if (silent.length > (CITED.includes(field) ? 1 : 0))
+              unnoticed.push(`${field} of ${one} and ${other}: nothing about ${silent.join(" and ")}`)
           }
         }
       }
@@ -156,30 +164,60 @@ describe("what stands in a row belongs to it", () => {
     120_000,
   )
 
-  test("no row claims a level above what its tests show", () => {
-    const levels = ["②", "③", "④", "⑤", "⑥", "⑦"]
-    for (const section of Object.keys(SECTIONS) as (keyof typeof SECTIONS)[]) {
+  // A list that is not there, is empty or holds nothing is an error of its row, and no crash of the verifier.
+  test.each(
+    Object.entries(NEEDED).flatMap(([section, fields]) =>
+      fields.map((field) => [field, section as keyof typeof NEEDED] as const),
+    ),
+  )("no %s of %s is missing or empty unnoticed", (field, section) => {
+    for (const value of [undefined, null, [], [""], [null], [{}]]) {
       const manifest = structuredClone(T24_MANIFEST)
-      const rows = rowsOf(manifest, section).filter((row) => row.evidenceLevel)
-      const shown = new Map(rows.map((row) => [row.id, row.evidenceLevel as string]))
-      // One level up at a time, until each was refused.
-      for (let round = 0; round < levels.length && shown.size; round++) {
-        for (const row of rows)
-          if (shown.has(row.id)) row.evidenceLevel = levels[levels.indexOf(row.evidenceLevel as string) + 1] ?? "⑧"
-        const { errors } = verifyT24Parity(manifest)
-        for (const { id } of rows)
-          if (
-            errors.some(
-              (error) => error.startsWith(`${SECTIONS[section]} ${id} `) && /claims|evidence level/.test(error),
-            )
-          )
-            shown.delete(id)
+      const rows = rowsOf(manifest, section).filter((row) => field in row)
+      expect(rows.length).toBeGreaterThan(0)
+      for (const row of rows) {
+        if (value === undefined) delete row[field]
+        else row[field] = value
       }
-      expect([...shown.keys()]).toEqual([])
+      const { errors } = verifyT24Parity(manifest)
+      expect(rows.filter(({ id }) => !errors.some((error) => error.startsWith(`${SECTIONS[section]} ${id} `)))).toEqual(
+        [],
+      )
     }
   })
 
-  test("every word of a binding is said by a test its row cites", () => {
+  // Every level on its own, so that the first one above what a row has earned is refused, and with it each one after that. A row may
+  // claim less than its test shows: quitting is shown on a window, and the menu that says it never was.
+  test("no row claims a level above what the test shows that it is proven by", () => {
+    const levels = ["②", "③", "④", "⑤", "⑥", "⑦"]
+    const [highest, understated]: string[][] = [[], []]
+    for (const section of Object.keys(SECTIONS) as (keyof typeof SECTIONS)[]) {
+      const claimed = rowsOf(T24_MANIFEST, section).filter((row) => row.evidenceLevel)
+      const refused = levels.map((level) => {
+        const manifest = structuredClone(T24_MANIFEST)
+        for (const row of rowsOf(manifest, section)) if (row.evidenceLevel) row.evidenceLevel = level
+        const { errors } = verifyT24Parity(manifest)
+        return new Set(
+          claimed
+            .filter(({ id }) =>
+              errors.some((error) => error.startsWith(`${SECTIONS[section]} ${id} `) && /\bclaims\b/.test(error)),
+            )
+            .map(({ id }) => id),
+        )
+      })
+      for (const { id, evidenceLevel } of claimed) {
+        const first = refused.findIndex((ids) => ids.has(id))
+        if (first < 0) highest!.push(id)
+        const earned = first < 0 ? levels.length : first
+        if (levels.indexOf(evidenceLevel as string) < earned - 1) understated!.push(`${id} up to ${levels[earned - 1]}`)
+        expect(refused.slice(earned).every((ids) => ids.has(id))).toBe(true)
+      }
+    }
+    // Nothing is above the run of a detached candidate, and this is the one row such a run proves.
+    expect(highest).toEqual(["engine-data-config-sovereignty"])
+    expect(understated).toEqual(["app.standard up to ④"])
+  })
+
+  test("every word of a binding is said by a test its row cites beside its proof", () => {
     const tables = {
       surfaces: SURFACES,
       ipc: IPC,
@@ -189,10 +227,10 @@ describe("what stands in a row belongs to it", () => {
       authorities: AUTHORITIES,
     }
     const unused = Object.entries(tables).flatMap(([section, table]) =>
-      Object.entries(table as Record<string, Binding>).flatMap(([id, { seen }]) => {
+      Object.entries(table as Record<string, Binding>).flatMap(([id, { seen = [] }]) => {
         const row = rowsOf(T24_MANIFEST, section as keyof typeof SECTIONS).find((row) => row.id === id)
         if (!row) return [`${section} ${id} is no row`]
-        const tests = (row.verificationTests as string[] | undefined) ?? []
+        const tests = ((row.verificationTests as string[] | undefined) ?? []).filter((test) => test !== row.provenBy)
         return seen.filter((word) => !tests.some((name) => says(name, word))).map((word) => `${id}: ${word}`)
       }),
     )
@@ -221,7 +259,7 @@ describe("the negative checks", () => {
     const scenarios = "codepuppy-desktop/tests/scenarios"
     const journey = `${scenarios}/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one`
     const program = "scripts/native-package/verify-candidate.ts::codepuppy-identity.md"
-    const one = { sourceCommit: "a", bundleSha256: "b0078087" }
+    const one = { sourceCommit: "a", bundleSha256: "b0078087", platform: "macOS-arm64", engine: "2.2.5" }
     const rebuilt = { ...one, bundleSha256: "3086249b" }
     const ran = (status: string) => () => ({
       status,
@@ -233,9 +271,17 @@ describe("the negative checks", () => {
     expect(shownOnCandidate(journey, { ...one, sourceCommit: "b" }, ran("passed"))).toBeNull()
     expect(shownOnCandidate(program, one, ran("verified-detached-candidate"))).toBe("⑦")
     expect(shownOnCandidate(program, one, ran("unverified"))).toBeNull()
-    // The same source, built again, is another package.
-    expect(shownOnCandidate(journey, rebuilt, ran("passed"))).toBeNull()
-    expect(shownOnCandidate(program, rebuilt, ran("verified-detached-candidate"))).toBeNull()
+    // The same source, built again, is another package, and so is one for another system or with another engine or build of it.
+    for (const other of [
+      rebuilt,
+      { ...one, platform: "windows-x64" },
+      { ...one, engine: "2.6.7" },
+      { ...one, buildId: "native267" },
+      { ...one, sdkMode: "rust-ai" },
+    ]) {
+      expect(shownOnCandidate(journey, other, ran("passed"))).toBeNull()
+      expect(shownOnCandidate(program, other, ran("verified-detached-candidate"))).toBeNull()
+    }
     // Nor does it count for what stands beside it in the same file.
     for (const other of [
       `${scenarios}/candidate_core_journey.rs`,
@@ -261,9 +307,15 @@ describe("the negative checks", () => {
   })
 
   test("a candidate without its commit or its trees is an error, and so are trees that are not those of the commit", () => {
-    const { sourceCommit, productTrees, bundleSha256 } = readiness.candidate
-    const errors = (said: unknown) => verifyT24Parity(undefined, said).errors
-    expect(errors({ sourceCommit, productTrees, bundleSha256 })).toEqual([])
+    const { sourceCommit, productTrees, bundleSha256, platform, engine } = readiness.candidate
+    // What it is no candidate of is said first; the rows that rest on it fall with it.
+    const errors = (said: object | null) =>
+      verifyT24Parity(undefined, said && { platform, engine, ...said }).errors.filter((error) =>
+        error.startsWith("candidate."),
+      )
+    expect(verifyT24Parity(undefined, { sourceCommit, productTrees, bundleSha256, platform, engine }).errors).toEqual(
+      [],
+    )
     for (const bad of [
       undefined,
       null,
@@ -283,8 +335,13 @@ describe("the negative checks", () => {
         ])
     }
     expect(errors({ sourceCommit, productTrees })).toEqual([expect.stringContaining("candidate.bundleSha256")])
+    for (const name of ["platform", "engine"])
+      for (const bad of [undefined, "", 7])
+        expect(errors({ sourceCommit, productTrees, bundleSha256, [name]: bad })).toEqual([
+          expect.stringContaining(`candidate.${name}`),
+        ])
     expect(errors({ sourceCommit })).toHaveLength(3)
-    expect(errors(null)).toHaveLength(4)
+    expect(errors(null)).toHaveLength(6)
 
     // Any commit of this checkout has trees to compare; the candidate's own is not in every clone.
     const git = (object: string) =>
@@ -316,7 +373,15 @@ describe("the negative checks", () => {
       )
   })
 
-  test("evidence of another package, platform or number under the name of the candidate is named", () => {
+  test("the candidate of another system has none of the runs", () => {
+    const { errors } = verifyT24Parity(undefined, { ...readiness.candidate, platform: "windows-x64" })
+    for (const file of ["t22-evidence.json", "t25-benchmarks.json", "g10-evidence.json"])
+      expect(errors).toContainEqual(
+        expect.stringMatching(new RegExp(`${file} is of the platform macOS-arm64, and .* speaks of windows-x64`)),
+      )
+  })
+
+  test("evidence of another package, platform, engine or number under the name of the candidate is named", () => {
     const folder = "docs/verification/2026-12-22-c6-t24-t25-t26-readiness"
     const errors = (file: string, change: (facts: any) => void) =>
       packageErrors(readiness.candidate, (path) => {
@@ -333,13 +398,62 @@ describe("the negative checks", () => {
       expect.stringContaining(`${folder}/t22-evidence.json is of the sourceCommit 3333`),
     ])
     expect(errors("t22-evidence.json", ({ candidate }) => (candidate.platform = "windows-x64"))).toEqual([
-      "the runs of the candidate are of windows-x64 and macOS-arm64",
+      expect.stringMatching(/t22-evidence\.json is of the platform windows-x64, and .* speaks of macOS-arm64$/),
     ])
+    // The engine is what most of the numbers are about, and the manifest inside of the package says which one it is.
+    const RUNTIME = "docs/verification/2026-12-22-t09-t23-candidate-g10/release/runtime-manifest.json"
+    for (const file of [`${folder}/t25-benchmarks.json`, `${folder}/t22-evidence.json`, RUNTIME])
+      for (const [name, value] of Object.entries({ engine: "2.6.7", buildId: "native267RustAi", sdkMode: "rust-ai" }))
+        expect(errors(file, (facts) => ((facts.candidate ?? facts)[name] = value))).toContainEqual(
+          expect.stringMatching(
+            new RegExp(`${file} is of the ${name} ${value}, and .*readiness-report.json speaks of`),
+          ),
+        )
+    // A copy beside the measured report may say what it likes; no number is taken from it.
+    expect(errors("readiness-report.json", ({ benchmarks }) => (benchmarks.file = "alternate.json"))).toEqual([
+      `${folder}/readiness-report.json takes its numbers from alternate.json, and the measured report is ${folder}/t25-benchmarks.json`,
+    ])
+    // And the measured one is held to what its own runs saw, whatever it sums them up to.
+    expect(errors("t25-benchmarks.json", ({ raw }) => (raw[0].failure = "it hung"))).toContainEqual(
+      expect.stringMatching(/t25-benchmarks\.json .*it failed: it hung/),
+    )
     // The report repeats numbers; they are the measured ones or none.
     expect(errors("readiness-report.json", ({ benchmarks }) => (benchmarks.cells[1].p50Ms.warmFrame = 5))).toEqual([
-      `benchmarks.cells/1 of ${folder}/readiness-report.json is not what t25-benchmarks.json measured`,
+      `benchmarks.cells/1 of ${folder}/readiness-report.json is not what ${folder}/t25-benchmarks.json measured`,
     ])
     expect(errors("readiness-report.json", ({ benchmarks }) => benchmarks.cells.pop())).toHaveLength(2)
+  })
+
+  test("only what a TypeScript file registers is a test of it", () => {
+    const source = [
+      'import { it as check } from "bun:test"',
+      '// test("in a comment", () => {})',
+      'const table = { "in a table": { action: "x" } }',
+      'const text = `test("in a text", () => {})`',
+      'describe("in a group", () => { test("in a group of tests", () => { used() }) })',
+      'describe("an empty group", () => {})',
+      'test.skip("left out", () => {})',
+      'test.todo("not written")',
+      'test.each([1, 2])("for each %s", () => { used() })',
+      "const probe = (name: string) => test(name, () => { used() })",
+      'probe("through a helper")',
+      'other("not a test", () => {})',
+    ].join("\n")
+    const found = registeredTests(source, join(import.meta.dir, "sample.test.ts")).map(({ name }) => name)
+    for (const name of ["in a group of tests", "for each %s", "through a helper"]) expect(found).toContain(name)
+    for (const name of [
+      "in a comment",
+      "in a table",
+      "in a text",
+      "an empty group",
+      "left out",
+      "not written",
+      "not a test",
+    ])
+      expect(found).not.toContain(name)
+    // The bindings name every command, and none of them is a test there.
+    const bindings = join(import.meta.dir, "t24-bindings.ts")
+    expect(registeredTests(readFileSync(bindings, "utf8"), bindings)).toEqual([])
   })
 
   test("a mutation the verifier lets through is reported", () => {

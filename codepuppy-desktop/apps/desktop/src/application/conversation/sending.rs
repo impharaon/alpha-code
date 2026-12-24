@@ -26,8 +26,10 @@ pub(super) struct WaitingSend {
     /// Whose message it is: it goes out for nobody else.
     epoch: AccountEpoch,
     prepared: PreparedPrompt,
-    /// What its chat brought to the choice of the model; `None` once the model is decided.
-    asked: Option<ChatChoice>,
+    /// What its chat brought to the choice of the model.
+    asked: ChatChoice,
+    /// Whether it has the model it goes out on, by what was known of the models then.
+    is_decided: bool,
     /// The start of the engine it waits for. Without one it waits for something else to be known.
     starting: Option<StartingEngine>,
     /// An engine answered it already, so another one would know no better which models there are.
@@ -157,15 +159,15 @@ impl HostCore {
         // What waits goes first, and what is known of its model by now is what this one is compared with.
         self.follow_waiting_sends();
         let asked = self.chat_choice(&key, settings);
-        let (model, variant, asked) = match self.checked(&key, &asked, self.message_written(&key)) {
+        let (model, variant, is_decided) = match self.checked(&key, &asked, self.message_written(&key)) {
             Some(SendCheck::Nothing) => return Ok(()),
-            Some(SendCheck::Ready { model, variant }) => (model, variant, None),
+            Some(SendCheck::Ready { model, variant }) => (model, variant, true),
             Some(SendCheck::Blocked(reason)) if !(an_engine_may_help(reason) && self.server.engine().is_some()) => {
                 self.own::<ConversationScope>().say_unsent(window, Some(SendNotice::Blocked(reason)));
                 return Ok(());
             }
             None | Some(SendCheck::Blocked(_)) => {
-                (asked.explicit.as_ref().map(ModelKey::engine_ref), asked.variant.clone(), Some(asked))
+                (asked.explicit.as_ref().map(ModelKey::engine_ref), asked.variant.clone(), false)
             }
         };
         self.own::<ConversationScope>().say_unsent(window, None);
@@ -180,7 +182,8 @@ impl HostCore {
             Err(error) => return Err(error.into()),
         };
         let epoch = self.account.epoch();
-        self.go_on_with(WaitingSend { window, epoch, prepared, asked, starting: None, is_answered: false }, None)
+        let send = WaitingSend { window, epoch, prepared, asked, is_decided, starting: None, is_answered: false };
+        self.go_on_with(send, None)
     }
 
     /// Whether the message `text` of the chat `key`, which brought `asked` to the choice of its model, can go out
@@ -204,6 +207,21 @@ impl HostCore {
             && !self.models.is_unknown()
             && self.is_reading_account_status();
         (!is_open).then_some(checked)
+    }
+
+    /// [`Self::checked`] for `send`. The model it was decided for stays as long as there is one: what a chat
+    /// nobody picked a model in would go on with may be another one by now, and is asked for only without it.
+    fn checked_send(&self, send: &WaitingSend) -> Option<SendCheck> {
+        let submission = send.prepared.submission();
+        if let Some(model) = submission.model.clone().filter(|_| send.is_decided) {
+            let (session, variant) = (Some(SessionBinding::Model(model)), submission.variant.clone());
+            let decided = ChatChoice { session, variant, ..ChatChoice::default() };
+            let checked = self.checked(send.key(), &decided, &submission.text);
+            if !matches!(checked, Some(SendCheck::Blocked(_))) {
+                return checked;
+            }
+        }
+        self.checked(send.key(), &send.asked, &submission.text)
     }
 
     /// Checks the last submission of `key` read-only, on the prompt lane. Never resends.
@@ -255,7 +273,8 @@ impl HostCore {
     }
 
     /// Goes on with `send` as far as it gets now; `heard` is what the engine it waits for answered. Until its
-    /// model is known and an engine runs it waits, and returns at once.
+    /// model is known and an engine runs it waits, and returns at once. What was known before an engine ran is
+    /// what the one before registered, so the engine that takes it is asked whether it has the model.
     fn go_on_with(&mut self, mut send: WaitingSend, heard: Option<EnginePoll>) -> Result<(), HostError> {
         let engine = self.server.engine().cloned();
         let mut hold = None;
@@ -267,7 +286,6 @@ impl HostCore {
             (Some(EnginePoll::Ready(held)), Some(engine)) => {
                 hold = Some(EngineHold::new(Arc::clone(engine), held));
                 (send.starting, send.is_answered) = (None, true);
-                // What it registered decides which model the message goes out on.
                 self.take_over_engine();
             }
             (Some(EnginePoll::Failed(error)), _) => {
@@ -285,27 +303,35 @@ impl HostCore {
             return Ok(());
         }
         loop {
-            if let Some(asked) = &send.asked {
-                match self.checked(send.key(), asked, &send.prepared.submission().text) {
+            if !send.is_decided || hold.is_some() {
+                let checked = self.checked_send(&send);
+                let is_silent = matches!(
+                    checked,
+                    None | Some(
+                        SendCheck::Nothing
+                            | SendCheck::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady))
+                    )
+                );
+                match checked {
+                    Some(SendCheck::Ready { model, variant }) => {
+                        self.conversation.session.decide_model(&mut send.prepared, model, variant);
+                        send.is_decided = true;
+                    }
+                    // Nothing is said against what was decided.
+                    _ if send.is_decided && is_silent => {}
                     None | Some(SendCheck::Nothing) => {
                         self.conversation.waiting.push(send);
                         return Ok(());
                     }
-                    Some(SendCheck::Ready { model, variant }) => {
-                        self.conversation.session.decide_model(&mut send.prepared, model, variant);
-                        send.asked = None;
-                    }
                     Some(SendCheck::Blocked(reason)) => {
-                        if send.is_answered || engine.is_none() || !an_engine_may_help(reason) {
+                        if send.is_decided || send.is_answered || engine.is_none() || !an_engine_may_help(reason) {
                             self.come_back(send, SendNotice::Blocked(reason));
                             return Ok(());
                         }
                     }
                 }
             }
-            let is_blocked = send.asked.is_some();
-            if let (Some(hold), false) = (hold.take(), is_blocked) {
-                self.take_over_engine();
+            if let (Some(hold), true) = (hold.take(), send.is_decided) {
                 return self.hand_over(send, move |submission| hold.send(submission));
             }
             let Some(engine) = &engine else {
@@ -319,7 +345,7 @@ impl HostCore {
             self.retire_outdated_engine();
             let demand = EngineDemand::user("conversation.send");
             // Before it is known what the message goes out on, the engine is asked for that first.
-            let demand = if is_blocked { EngineDemand { subject: demand.subject, ..DISCOVERY } } else { demand };
+            let demand = if send.is_decided { demand } else { EngineDemand { subject: demand.subject, ..DISCOVERY } };
             match engine.request(LeaseOwner::Window { id: send.window }, demand) {
                 Ok(EngineAnswer::Ready(held)) => {
                     hold = Some(EngineHold::new(Arc::clone(engine), held));

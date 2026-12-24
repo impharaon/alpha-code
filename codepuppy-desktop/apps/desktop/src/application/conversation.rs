@@ -54,8 +54,8 @@ pub(super) struct ConversationScope {
 pub(crate) struct ConversationWindow {
     /// The attachment path the window typed and has not attached.
     attachment_input: String,
-    /// The input method's open composition in this window's draft.
-    preedit: Option<String>,
+    /// What the input method composes for a draft.
+    composing: Option<Composition>,
     /// A send that never reached the session domain (blocked, or no engine).
     unsent: Option<SendNotice>,
     /// The tier selector of the conversation page is open.
@@ -78,6 +78,15 @@ pub(crate) struct ConversationWindow {
     opens: Option<String>,
 }
 
+/// A composition of the input method.
+#[derive(Default)]
+struct Composition {
+    /// The draft it was begun in, whatever chat the window goes to; `None` without a folder open.
+    of: Option<DraftKey>,
+    /// Empty once it ended: what it comes to is said with that, before the window is polled again.
+    text: String,
+}
+
 impl WindowPart for ConversationWindow {}
 
 impl ConversationWindow {
@@ -85,8 +94,10 @@ impl ConversationWindow {
         self.attachment_input.as_str()
     }
 
-    pub(crate) fn preedit(&self) -> Option<&str> {
-        self.preedit.as_deref()
+    /// What is composed for the draft of `key`.
+    pub(crate) fn preedit(&self, key: Option<&DraftKey>) -> Option<&str> {
+        let open = self.composing.as_ref().filter(|open| open.of.as_ref() == key)?;
+        (!open.text.is_empty()).then_some(open.text.as_str())
     }
 
     pub(crate) const fn unsent(&self) -> Option<SendNotice> {
@@ -277,6 +288,15 @@ impl ConversationScope {
 }
 
 impl Own<'_, ConversationScope> {
+    /// What is composed in the new chat of `slot` is composed in `session`, which it is from now on.
+    fn composition_follows(&mut self, slot: &DraftKey, session: &SessionId) {
+        if let Some(open) = self.window(slot.window).and_then(|part| part.composing.as_mut())
+            && open.of.as_ref() == Some(slot)
+        {
+            open.of = Some(DraftKey { session: Some(session.clone()), ..slot.clone() });
+        }
+    }
+
     /// `window` says why its last send went nowhere, or that nothing stopped it.
     fn say_unsent(&mut self, window: WindowId, notice: Option<SendNotice>) {
         if let Some(part) = self.window(window) {
@@ -408,10 +428,31 @@ impl HostCore {
         self.own::<ConversationScope>().say_unsent(window, None);
     }
 
-    /// The input method composes `composing` in the draft of `window`.
-    pub(super) fn compose_draft(&mut self, window: WindowId, composing: Option<String>) {
+    /// The input method composes `text` in `window`: what is open goes on in its draft, or another composition is
+    /// begun in the draft of now.
+    pub(super) fn compose_draft(&mut self, window: WindowId, text: String) {
+        let now = self.draft_key(window);
         if let Some(part) = self.own::<ConversationScope>().window(window) {
-            part.preedit = composing;
+            if part.composing.as_ref().is_none_or(|open| open.text.is_empty()) && !text.is_empty() {
+                part.composing = Some(Composition { of: now, ..Composition::default() });
+            }
+            if let Some(open) = part.composing.as_mut() {
+                open.text = text;
+            }
+        }
+    }
+
+    /// The input method composes for no draft of `window` any more.
+    pub(super) fn drop_composition(&mut self, window: WindowId) {
+        if let Some(part) = self.own::<ConversationScope>().window(window) {
+            part.composing = None;
+        }
+    }
+
+    /// What the input method had to say of a composition that ended was said.
+    fn settle_composition(&mut self, window: WindowId) {
+        if let Some(part) = self.own::<ConversationScope>().window(window) {
+            part.composing.take_if(|open| open.text.is_empty());
         }
     }
 
@@ -759,8 +800,8 @@ impl HostCore {
         // The committed preference, which every frame reads again: an edit applies once it landed.
         let general = ui_value(&self.settings.shared_snapshot()).general;
         let show_reasoning = general.show_reasoning_summaries;
-        let mut props =
-            conversation_binding::props(snapshot, key.as_ref(), approval, part.preedit.clone(), show_reasoning);
+        let preedit = part.preedit(key.as_ref()).map(str::to_owned);
+        let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit, show_reasoning);
         if self.waits_to_send(window) {
             props.submission = feature_conversation::SubmissionState::Held;
         }
@@ -951,6 +992,22 @@ fn control_job(engine: Arc<LazyEngine>, window: Option<WindowId>, control: Engin
 }
 
 impl DesktopHost {
+    /// `window` is polled: the events before that were handed over together.
+    pub(crate) fn settle_composition(&self, window: WindowId) {
+        self.core.borrow_mut().settle_composition(window);
+    }
+
+    /// The input method writes `text`: into the draft it was composed in, or into the one of now when nothing was.
+    pub(super) fn write_composed(&self, window: WindowId, text: &str) {
+        let mut core = self.core.borrow_mut();
+        core.mark(StartupMilestone::InputReady);
+        let composed = core.own::<ConversationScope>().window(window).and_then(|part| part.composing.take());
+        if let Some(key) = composed.and_then(|composed| composed.of).or_else(|| core.draft_key(window)) {
+            // A refused edit leaves the draft as it was.
+            core.append_draft(&key, text).ok();
+        }
+    }
+
     /// A press on the conversation page.
     pub fn conversation_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let (scroll, action) = {

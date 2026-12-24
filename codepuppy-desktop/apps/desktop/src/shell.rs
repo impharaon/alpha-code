@@ -800,6 +800,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     for launch in shell.host.later_launches() {
         shell.take_launch(launch);
     }
+    shell.host.settle_composition(shell.window);
     shell.host.follow_terminal_focus(shell.window, tx.focused());
     shell.host.run_due_work();
     for ask in shell.host.take_asks(shell.window) {

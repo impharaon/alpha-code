@@ -35,10 +35,17 @@ const seen = (messages: Message[]) => messages.map((message) => ({ id: message.i
 const before = journal(source)
 const fresh = ids.filter((id) => !before.includes(id))
 
+// The folder every scenario starts over in: this run's own, whatever the snapshot says. A conversation keeps the absolute path
+// of its project, so a snapshot from any other root is refused before anything is touched; its path is only ever compared.
+const own = join(iso, "user")
+/** The generator's machine again, empty, under this run's own root. */
+async function startOver() {
+  if (snapshot.root !== own) throw new Error(`the snapshot was made in ${snapshot.root}, this run works in ${own}: start it with T06_ROOT=${dirname(snapshot.root)}`)
+  rmSync(own, { recursive: true, force: true })
+  return sandbox("node24", "user")
+}
 async function open(name: string) {
-  rmSync(snapshot.root, { recursive: true, force: true })
-  const box = await sandbox("node24", snapshot.root.slice(iso.length + 1))
-  if (box.root !== snapshot.root) throw new Error(`T06_ROOT must be the generator's: ${snapshot.root}`)
+  const box = await startOver()
   mkdirSync(dirname(box.storage.dataHome), { recursive: true })
   rmSync(box.storage.dataHome, { recursive: true, force: true })
   cpSync(join(from, "dataHome"), box.storage.dataHome, { recursive: true })
@@ -90,8 +97,7 @@ async function goesOn(box: Sandbox, check: (name: string, ok: boolean, detail?: 
 const results = []
 try {
   // The shape of a file 2.6.7 creates itself: the upgraded one has to end the same.
-  rmSync(snapshot.root, { recursive: true, force: true })
-  const empty = await sandbox("node24", snapshot.root.slice(iso.length + 1))
+  const empty = await startOver()
   const created = await empty.boot()
   await empty.active(created, empty.trusted)
   await empty.stop(created)

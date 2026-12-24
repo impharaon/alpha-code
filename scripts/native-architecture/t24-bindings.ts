@@ -502,7 +502,7 @@ export const IPC: Record<string, Binding> = {
     proof: {
       says: [
         'rail::of_folder(&mut rt, Message::WorkspaceReviewAll);',
-        '["-one", "+two"]',
+        'assert!(is_in(&rt, "one") && is_in(&rt, "two"), "what went and what came");',
         'press(&mut rt, &change(0, "stage"));',
         '"git has it staged"',
       ],

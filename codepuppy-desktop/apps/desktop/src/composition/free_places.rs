@@ -34,7 +34,7 @@ pub(super) struct FreePlaces {
     pub caches: Vec<CanonicalDirectory>,
 }
 
-/// Where each place was when it was first seen.
+/// Where each place was when it was first seen, and what had to be made for it when it was last.
 #[derive(Default, Serialize, Deserialize)]
 struct Bindings {
     places: Vec<Binding>,
@@ -44,6 +44,7 @@ struct Bindings {
 struct Binding {
     listed: OpenPlace,
     real: OpenPlace,
+    missing: Vec<String>,
 }
 
 /// Where the tools of the user whose home is `home` keep what is theirs.
@@ -76,7 +77,7 @@ impl ToolPlaces {
     }
 
     /// Those that are open around what is `listed` as protected. Where a drive has not answered `limit` after
-    /// the look began, each place is where it was when it was first seen.
+    /// the look began, each place is where it was when it was first seen, and what was missing then still is.
     pub fn open_in(self, layout: &ResolvedDataLayout, listed: &ProtectedRoots, limit: Duration) -> FreePlaces {
         self.open(self.sought.within(limit), layout, listed)
     }
@@ -94,7 +95,7 @@ impl ToolPlaces {
         };
         let found = found.unwrap_or_else(|| {
             let known = bound.places.iter().cloned();
-            known.map(|Binding { listed, real }| FoundPlace { listed, real, missing: Vec::new() }).collect()
+            known.map(|Binding { listed, real, missing }| FoundPlace { listed, real, missing }).collect()
         });
         let (home, caches, kept) = (&self.homes.home, cargo_caches(&self.homes.home), kept_by_cargo(&self.homes.home));
         let real_home = real_path(home).unwrap_or_else(|| home.clone());
@@ -104,17 +105,20 @@ impl ToolPlaces {
         // The caches lie beside what must not be reached through one of them.
         let leads_astray = |cache: &Path| of_cargo.iter().any(|own| own.starts_with(cache) || cache.starts_with(own));
 
-        let (mut seen, mut open) = (Vec::new(), FreePlaces::default());
+        let (mut seen, mut was_made, mut open) = (Vec::new(), false, FreePlaces::default());
         for FoundPlace { listed: place, real, missing } in found {
             let is_cache = caches.contains(&place);
             let is_closed = kept.contains(&place) || is_cache && leads_astray(Path::new(real.path()));
             if is_closed || !listed.may_be_free(&real, &real_home) {
                 continue;
             }
-            match bound.places.iter().find(|binding| binding.listed == place) {
+            match bound.places.iter_mut().find(|binding| binding.listed == place) {
                 Some(binding) if binding.real != real => continue,
-                Some(_) => {}
-                None => seen.push(Binding { listed: place, real: real.clone() }),
+                Some(binding) => {
+                    was_made |= binding.missing != missing;
+                    binding.missing.clone_from(&missing);
+                }
+                None => seen.push(Binding { listed: place, real: real.clone(), missing: missing.clone() }),
             }
             open.places.extend(missing.into_iter().map(OpenPlace::File));
             if is_cache {
@@ -123,7 +127,7 @@ impl ToolPlaces {
                 open.places.push(real);
             }
         }
-        if seen.is_empty() {
+        if seen.is_empty() && !was_made {
             return open;
         }
         let new: Vec<_> = seen.iter().map(|binding| binding.real.clone()).collect();
@@ -448,9 +452,11 @@ mod tests {
         sh("chmod 700 \"$1/data\"", base);
         let seen = of(tools.open(found, &bench.layout, &listed));
         let silent = of(tools.open(None, &bench.layout, &listed));
-        assert!(silent.contains(&format!("{}/home/dotfiles/zshrc", bench.base)));
-        assert!(silent.contains(&format!("{}/home/.cargo/registry", bench.base)));
-        assert!(silent.iter().all(|place| seen.contains(place)));
+        // With them what has to be made on the way to one.
+        for name in ["dotfiles/zshrc", ".cargo/registry", ".yarn/bin", ".yarn"] {
+            assert!(silent.contains(&format!("{}/home/{name}", bench.base)), "{name}: {silent:?}");
+        }
+        assert_eq!(silent, seen);
     }
 
     #[test]

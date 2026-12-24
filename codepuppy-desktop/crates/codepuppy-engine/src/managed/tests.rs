@@ -394,7 +394,8 @@ fn a_failed_start_says_why_and_leaves_no_process() {
     // Writes its own frame: the bridge announces no address but the one of the start.
     let elsewhere = bench.entry(
         "import { writeSync } from 'node:fs'\n\
-         const ready = { v: 1, generation: 4, requestId: 1, kind: 'ready', engineVersion: '1', listenUrl: 'http://127.0.0.1:9' }\n\
+         const ready = { v: 1, generation: 4, requestId: 1, kind: 'ready', engineVersion: '1', listenUrl: 'http://127.0.0.1:9', \
+         runtime: { node: '1', program: '/node', build: null } }\n\
          const payload = Buffer.from(JSON.stringify(ready))\n\
          const head = Buffer.from([1, 0, 0, 0, payload.length])\n\
          process.parentPort.on('message', () => writeSync(1, Buffer.concat([head, payload])))",

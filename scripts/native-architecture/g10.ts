@@ -74,8 +74,8 @@ const PROOFS: Proof[] = [
     text: /feedBridgeProblems[\s\S]*checkSbom|checkSbom[\s\S]*feedBridgeProblems/,
   },
   {
-    subject: "bundled-engine", settles: "the real program runs the engine of its own package on a clean root",
-    words: ["install_engine", "env_clear"], asserts: ["success", "canonicalize"], text: /^--engine-smoke$/,
+    subject: "bundled-engine", settles: "the real program runs the engine of its own package and no other",
+    words: ["install_engine", "leave_another_engine", "env_clear"], asserts: ["success", "canonicalize"], text: /^--engine-smoke$/,
   },
 ]
 
@@ -211,13 +211,13 @@ function checkScripts(scripts: Map<string, string>, report: Report) {
     "build-candidate.ts": ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems("],
     "engine-runtime.ts": ["placeNode(", "askNode("],
     "engine-drive.ts": ["= runningProblems("],
-    "verify-candidate.ts": ["forbiddenContents(", "missingContents(", "openCandidate(", "unpack(", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "lsof", `"otool"`, "ownedChildrenAfterExit"],
+    "verify-candidate.ts": ["forbiddenContents(", "missingContents(", "openCandidate(", "unpack(", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "lsof", `"otool"`, "ownedChildrenAfterExit", "smokeProblems(", "strayEngine("],
     // What has to hold before anything of a candidate is unpacked or started.
     "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems(", "...identityProblems("],
     "verify-t22-t25.ts": ["openCandidate(", "unpack("],
     "run-benchmarks.ts": ["openCandidate(", "unpack("],
     // Who is replaced and who takes the place, and what is seen before a released client is started and before it installs.
-    "verify-upgrade.ts": ["unpack(values.bundle", "= identityProblems(", `"a keychain is in reach"`, "= await offer(native, true)", "request.targetBundleURL", "!request.launchAfterInstallation"],
+    "verify-upgrade.ts": ["unpack(values.bundle", "= identityProblems(", `"a keychain is in reach"`, "= await offer(native, true)", "smokeProblems(", "request.targetBundleURL", "!request.launchAfterInstallation"],
   }
   for (const [name, calls] of Object.entries(uses)) {
     const text = scripts.get(name) ?? ""

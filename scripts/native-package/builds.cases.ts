@@ -1,7 +1,7 @@
 // Which build a candidate is: chosen once, and then said alike by its manifest, by the engine that runs and by what the model gets.
 // The one place that runs it is `packages/ui-mac/src/main/native-architecture.fast.test.ts`.
 import { expect, test } from "bun:test"
-import { BUILDS, ENGINE_VERSION, chooseBuild, manifestProblems, runningProblems, senderOf, type BuildId, type RunningEngine, type SeenRequest } from "./builds"
+import { BUILDS, ENGINE_VERSION, chooseBuild, manifestProblems, runningProblems, senderOf, smokeProblems, type BuildId, type RunningEngine, type SeenRequest } from "./builds"
 import { versionProblems } from "./candidate"
 import type { RuntimeManifest } from "./sbom"
 
@@ -87,6 +87,24 @@ test("what runs and what the model gets are of the build the manifest names", ()
     expect(problems, name).toHaveLength(1)
     expect(problems[0], name).toMatch(said)
   }
+})
+
+test("the program of an application runs the Node and the engine of that application", () => {
+  const folder = "/tmp/app/Code Puppy.app/Contents/Resources/runtimes/engine"
+  // As the program prints it (`EngineSummary` in `bootstrap.rs`).
+  const printed = `engine-smoke version=2.6.7 build=native267 sdk=ts node=24.24.0 pid=4711 stopped=true program=${folder}/node/bin/node entry=${folder}/sidecar.js`
+  expect(smokeProblems(ts.manifest, folder, printed)).toEqual([])
+  const elsewhere = "/tmp/home/Library/Application Support/com.tide.codepuppy.native/runtimes/engine"
+  const refused: [string, string, string[]][] = [
+    ["an engine in the data root", printed.replaceAll(folder, elsewhere), ["program", "entry"]],
+    ["the Node of a developer", printed.replace(`${folder}/node/bin/node`, "/opt/homebrew/bin/node"), ["program"]],
+    ["another Node", printed.replace("24.24.0", "22.22.3"), ["node"]],
+    ["another engine", printed.replace("2.6.7", "2.2.5"), ["version"]],
+    ["the other build", printed.replace("native267 sdk=ts", "native267RustAi sdk=rust"), ["build", "sdk"]],
+    ["an engine that says no build", printed.replace("native267 sdk=ts", "- sdk=-"), ["build", "sdk"]],
+  ]
+  for (const [name, said, wrong] of refused) expect(smokeProblems(ts.manifest, folder, said).map((problem) => problem.match(/with the (\w+)/)?.[1]), name).toEqual(wrong)
+  for (const said of ["", printed.replace("stopped=true", "stopped=false"), "engine-smoke version=2.6.7 pid=1 stopped=true entry=/a/sidecar.js"]) expect(smokeProblems(ts.manifest, folder, said)).toEqual([expect.stringContaining("did not start")])
 })
 
 test("two builds with their engines swapped are both refused", () => {

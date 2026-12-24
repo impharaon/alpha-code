@@ -2,8 +2,10 @@
 //! own supervisor (ADR-059#runtime, ADR-061#rust, design §4.9 RT-04, RT-07..RT-11).
 //!
 //! Building the activator looks at nothing and writes nothing. A start looks for the installed
-//! files each time, so an installation that arrives later is found by the next request: first in the
-//! data root, then in the resources the application was packaged with. It then
+//! files each time, so an installation that arrives later is found by the next request. An application runs
+//! what it was packaged with and nothing else, whatever lies in its data root: only what is in the
+//! package was checked and signed. The data root carries the engine of a program that is part of no
+//! application, as in development. A start then
 //! prepares the engine's own directories, compiles the fence of this data root and hands both to
 //! [`ManagedEngineSupervisor`], with the model route and the credentials of the account the engine is
 //! started for. What the engine only reads (its instructions, its configuration, the models of the
@@ -79,7 +81,7 @@ use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening, owned};
 use crate::application::approval_desk::WriteFence;
 use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
-use crate::runtime::{StartFailure, StopReport};
+use crate::runtime::{AcquireError, StartFailure, StopReport};
 
 /// How often a start under way looks whether anybody still waits for it.
 const CANCEL_POLL: Duration = Duration::from_millis(10);
@@ -140,7 +142,7 @@ impl EngineInstall {
     }
 
     /// The installation packaged with the application around `executable`, under the same names.
-    /// `None` when there is no such program.
+    /// `None` for a program that is part of no application.
     pub fn packaged(executable: &Path) -> Option<Self> {
         packaged_resources(executable).map(|own| Self::in_runtimes(&own.join(relative_path(LayoutKey::Runtimes))))
     }
@@ -160,13 +162,23 @@ impl EngineInstall {
         }
     }
 
+    /// What a start needs and does not find now.
+    pub fn missing(&self) -> Option<MissingEngine> {
+        let (ManagedNodeRuntime::Node(program) | ManagedNodeRuntime::ElectronAsNode(program)) = &self.runtime;
+        let fence = (host_target() == HostTarget::MacOs).then_some(&self.fence_addon);
+        let ext = self.ext_plugin.as_ref().map(|ext| ext.join("server.js"));
+        let mut files = [Some(&self.entry), fence, ext.as_ref()].into_iter().flatten();
+        match (program.is_file(), files.clone().all(|file| file.is_file())) {
+            (true, true) => None,
+            (true, false) => Some(MissingEngine::Files),
+            (false, _) if files.any(|file| file.is_file()) => Some(MissingEngine::Node),
+            (false, _) => Some(MissingEngine::Whole),
+        }
+    }
+
     /// Whether everything a start needs is there now.
     pub fn is_materialized(&self) -> bool {
-        let (ManagedNodeRuntime::Node(program) | ManagedNodeRuntime::ElectronAsNode(program)) = &self.runtime;
-        program.is_file()
-            && self.entry.is_file()
-            && (host_target() != HostTarget::MacOs || self.fence_addon.is_file())
-            && self.ext_plugin.as_ref().is_none_or(|ext| ext.join("server.js").is_file())
+        self.missing().is_none()
     }
 
     /// The skills that come with this installation, beside its entry; `None` for one without any.
@@ -178,6 +190,36 @@ impl EngineInstall {
     fn pinned_files(&self, layout: &ResolvedDataLayout) -> PinnedFiles {
         let manifest = self.entry.with_file_name(PINNED_FILES_MANIFEST);
         PinnedFiles::new(manifest, layout.path(LayoutKey::PinnedFiles).to_path_buf())
+    }
+}
+
+/// What of an installation is not there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingEngine {
+    /// All of it.
+    Whole,
+    /// The Node that runs the engine.
+    Node,
+    /// A file of the engine itself, of its fence or of its extension.
+    Files,
+}
+
+impl MissingEngine {
+    const ALL: [Self; 3] = [Self::Whole, Self::Node, Self::Files];
+
+    /// What a start that failed for it says.
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Whole => "engine-not-installed",
+            Self::Node => "engine-node-missing",
+            Self::Files => "engine-files-missing",
+        }
+    }
+
+    /// What was missing for the start that ended with `error`, if that was the reason.
+    pub fn of(error: &AcquireError) -> Option<Self> {
+        let AcquireError::StartFailed(failure) = error else { return None };
+        Self::ALL.into_iter().find(|missing| missing.code() == failure.code.as_str())
     }
 }
 
@@ -740,8 +782,6 @@ pub struct ManagedEngineActivator {
     /// What the engines read first of all.
     instructions: PerceptionFiles,
     config: ManagedEngineConfig,
-    /// The installation the application was packaged with, for a data root that carries none.
-    packaged: Option<EngineInstall>,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
     /// The one its supervisor tells the time by.
@@ -1061,17 +1101,20 @@ const fn broken_by(cause: &StartError) -> Option<TripReason> {
 }
 
 impl ManagedEngineActivator {
-    /// The activator of the installation the data root carries, or else of the one this application was
-    /// packaged with. The switches of the operator come from `read_variable`.
+    /// The activator of the installation this application was packaged with. A program that is part of no
+    /// application runs the one its data root carries. The switches of the operator come from
+    /// `read_variable`.
     pub fn bundled(
         layout: &DataRootLayout,
         roots: &EngineStorageRoots,
         read_variable: impl Fn(&str) -> Option<String>,
         ownership: &RootOwnership,
     ) -> Result<Self, CompositionError> {
-        let config = ManagedEngineConfig::bundled(&resolve_data_layout(layout)?).switched_by(read_variable);
-        let packaged = own_executable().and_then(|program| EngineInstall::packaged(&program));
-        Ok(Self { packaged, ..Self::new(layout, roots, config, ownership)? })
+        let mut config = ManagedEngineConfig::bundled(&resolve_data_layout(layout)?).switched_by(read_variable);
+        if let Some(own) = own_executable().and_then(|program| EngineInstall::packaged(&program)) {
+            config.install = own;
+        }
+        Self::new(layout, roots, config, ownership)
     }
 
     /// The activator of an explicitly configured installation, and of no other. Only the one process of
@@ -1111,7 +1154,6 @@ impl ManagedEngineActivator {
             instructions: PerceptionFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             layout,
             config,
-            packaged: None,
             egress: OnceLock::new(),
             clock,
             next: AtomicU64::new(0),
@@ -1124,12 +1166,10 @@ impl ManagedEngineActivator {
         self.supervisor.process(purpose).filter(|process| process.state() != RuntimeState::Dormant)
     }
 
-    /// The installation a start of now uses, or `None` when no engine is installed.
-    pub fn installed(&self) -> Option<&EngineInstall> {
-        [Some(&self.config.install), self.packaged.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|install| install.is_materialized())
+    /// The installation a start of now uses.
+    fn installed(&self) -> Result<&EngineInstall, StartFailure> {
+        let install = &self.config.install;
+        install.missing().map_or(Ok(install), |missing| Err(StartFailure::clean(missing.code())))
     }
 
     fn prepare(&self) -> Result<Prepared, StartFailure> {
@@ -1277,7 +1317,7 @@ impl ManagedEngineActivator {
     }
 
     fn plan(&self, start: &EngineStart) -> Result<Plan, StartFailure> {
-        let install = self.installed().ok_or_else(|| StartFailure::clean("engine-not-installed"))?;
+        let install = self.installed()?;
         let prepared = self.prepare()?;
         let way_out = match self.egress.get() {
             Some(egress) => egress.way_out(start)?,

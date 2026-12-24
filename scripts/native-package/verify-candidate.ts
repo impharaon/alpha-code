@@ -31,6 +31,7 @@ import {
   type BundleFile,
   type Channel,
 } from "./candidate"
+import { smokeProblems } from "./builds"
 import { detachedFolder, developerFolders, openCandidate, unpack } from "./detached"
 import { REPLY, driveEngine } from "./engine-drive"
 import { repository } from "./engine-runtime"
@@ -152,6 +153,17 @@ function olderClient(home: string, channel: Channel) {
   }
 }
 
+/** Puts an engine that must not run where the data root of a channel would carry one: its Node leaves a mark and ends. */
+function strayEngine(dataRoot: string) {
+  const at = (name: string) => join(dataRoot, "runtimes/engine", name)
+  for (const file of Object.values(ENGINE_FILES)) {
+    mkdirSync(dirname(at(file)), { recursive: true })
+    writeFileSync(at(file), "{}")
+  }
+  writeFileSync(at(ENGINE_FILES.node), `#!/bin/sh\n: > "$0.ran"\nexit 9\n`, { mode: 0o755 })
+  return () => existsSync(`${at(ENGINE_FILES.node)}.ran`)
+}
+
 /** Reports what a watched run touched that is not its own. */
 export function foreign(what: string, watched: Watched, folder: string, developer: readonly string[]) {
   const electron = [...watched.seen.map((one) => one.program), ...watched.opened].filter((name) => /Electron|app\.asar|Chromium/i.test(name))
@@ -218,12 +230,14 @@ async function main() {
     for (const { code, out, err } of starts) expect(code === 0 && /^headless-smoke surface=\w+ .* elements=[1-9]\d*$/.test(out), `the headless start ended with ${code}: ${out} ${err}`)
     expect(new Set(starts.map((one) => one.out)).size === 1, "a restart draws another window")
 
+    // On a clean data root, and on one that carries an engine of its own.
+    const strayRan = strayEngine(elsewhere)
     const engineWatch = watch(folder)
-    const smoke = await desktop("--engine-smoke")
+    const smokes = []
+    for (const args of [[], ["--data-root", elsewhere]]) smokes.push(await desktop("--engine-smoke", ...args))
     const smokeSeen = foreign("the engine of the desktop", await engineWatch.end(), folder, developer)
-    const entry = join(engineDirectory(app), ENGINE_FILES.entry)
-    const said = smoke.out.match(/^engine-smoke version=(\S+) pid=\d+ stopped=true entry=(.*)$/)
-    expect(smoke.code === 0 && said?.[1] === runtime.engine && said[2] === entry, `the packaged engine did not start: ${smoke.out} ${smoke.err}`)
+    for (const { code, out, err } of smokes) for (const problem of smokeProblems(runtime, engineDirectory(app), out)) expect(false, `${problem} (exit ${code}) ${err}`)
+    expect(smokes.every((one) => one.code === 0) && !strayRan(), "the engine of a data root was started")
     expect(!existsSync(join(dataRoot, "runtimes/engine")), "an engine was put into the data root")
 
     // Everything in the home that was not there before is the channel's own root or the folder for new projects.
@@ -282,7 +296,10 @@ async function main() {
       execution: {
         installedFrom: archive.slice(published.length + 1),
         headless: { starts: starts.length, exit: Math.max(...starts.map((one) => one.code)), said: starts[0]!.out, developerFolders: "refused by the kernel", ...headlessSeen },
-        engine: { exit: smoke.code, version: said?.[1], entry: `${appBundle(channel)}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`, ...smokeSeen },
+        engine: {
+          exit: Math.max(...smokes.map((one) => one.code)), starts: smokes.length, version: runtime.engine, node: runtime.node, buildId: runtime.buildId, sdkMode: runtime.sdkMode,
+          entry: `${appBundle(channel)}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`, engineOfTheDataRoot: "not started", ...smokeSeen,
+        },
         session: { ...turn, ...turnSeen },
         dataRoot: { name: DATA_ROOTS[channel], layers, homeEntries: entries, filesOutside: strays.length, instructions: { folder: INSTRUCTIONS, files: [IDENTITY, BEHAVIOR], ...instructions } },
         olderClient: beside,

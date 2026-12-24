@@ -12,6 +12,7 @@ use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, IdError, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+use codepuppy_engine::sidecar_wire::EngineRuntime;
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_platform::{
     ArrivedLaunch, DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, LaunchReceipt, RootOwnership,
@@ -328,8 +329,8 @@ fn process_variable(name: &str) -> Option<String> {
 }
 
 /// What starts the engine of this build when something first needs it: the engine adapter's own
-/// supervisor, on the installation this channel's data root carries or this application was packaged
-/// with, under the switches of the operator.
+/// supervisor, on the installation this application was packaged with, under the switches of the operator.
+/// A program that is part of no application runs the one this channel's data root carries.
 fn engine_activator(
     layout: &DataRootLayout,
     roots: &EngineStorageRoots,
@@ -466,16 +467,21 @@ pub struct EngineSummary {
     pub entry: PathBuf,
     /// The version the engine gave of itself.
     pub version: String,
+    /// The Node and the build it says it is.
+    pub runtime: EngineRuntime,
     /// The engine's process, which is gone by now.
     pub pid: u32,
 }
 
 impl std::fmt::Display for EngineSummary {
-    /// One line for the smoke run's stdout, e.g. `engine-smoke version=2.2.5 pid=4711 stopped=true
-    /// entry=/Applications/…/sidecar.js`.
+    /// One line for the smoke run's stdout, e.g. `engine-smoke version=2.6.7 build=native267 sdk=ts
+    /// node=24.24.0 pid=4711 stopped=true program=/Applications/…/node entry=/Applications/…/sidecar.js`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { entry, version, pid } = self;
-        write!(f, "engine-smoke version={version} pid={pid} stopped=true entry={}", entry.display())
+        let Self { entry, version, runtime: EngineRuntime { node, program, build }, pid } = self;
+        let (build, sdk) = build.as_ref().map_or(("-", "-"), |build| (&build.build_id, &build.sdk_mode));
+        let (program, entry) = (program.display(), entry.display());
+        write!(f, "engine-smoke version={version} build={build} sdk={sdk} node={node} pid={pid} stopped=true ")?;
+        write!(f, "program={program} entry={entry}")
     }
 }
 
@@ -497,13 +503,13 @@ pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchErro
     let ports = activator.activate_engine(&start).map_err(LaunchError::Engine)?;
     let answered = activator.process(EnginePurpose::Interactive).and_then(|process| {
         let info = process.connection()?.handshake().ok()?;
-        Some((info.version, process.pid()))
+        Some((info.version, process.runtime()?, process.pid()))
     });
     if activator.deactivate_engine(ports.instance, ENGINE_SMOKE_DRAIN_MS) != StopReport::Released {
         return Err(LaunchError::EngineLeft);
     }
-    let (version, pid) = answered.ok_or(LaunchError::EngineSilent)?;
-    Ok(EngineSummary { entry, version, pid })
+    let (version, runtime, pid) = answered.ok_or(LaunchError::EngineSilent)?;
+    Ok(EngineSummary { entry, version, runtime, pid })
 }
 
 /// Runs the desktop: a real window, one headless frame for `--headless-smoke`, or one start of the

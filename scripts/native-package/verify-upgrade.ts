@@ -27,7 +27,8 @@ import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { archiveApplication, assembleApplication, buildDesktop, bundleFiles, cargoTarget, clientVersion } from "./build-candidate"
-import { APP_IDS, DATA_ROOTS, appBundle, executable, identityProblems, releaseFile, type Channel } from "./candidate"
+import { APP_IDS, DATA_ROOTS, RUNTIME_MANIFEST, appBundle, engineDirectory, executable, identityProblems, releaseFile, type Channel } from "./candidate"
+import { smokeProblems } from "./builds"
 import { detachedFolder, developerFolders, unpack } from "./detached"
 import { repository } from "./engine-runtime"
 import { artifact, feedBridgeProblems, feedName, updaterFeed } from "./release"
@@ -330,7 +331,9 @@ async function main() {
     for (const { exitCode, text } of starts) hold(exitCode === 0 && text.includes(`version=${version}`), `the native client ended with ${exitCode}: ${text}`)
     // The engine puts its programs into a sandbox of its own, which cannot be made inside of another.
     const engine = values.bundle ? ask(executable(installed), ["--engine-smoke"], environment) : undefined
-    hold(!engine || (engine.exitCode === 0 && engine.text.startsWith("engine-smoke ")), `the engine of the native client ended with ${engine?.exitCode}: ${engine?.text}`)
+    const runtime = JSON.parse(values.bundle ? readFileSync(join(engineDirectory(installed), RUNTIME_MANIFEST), "utf8") : "null")
+    const wrong = engine ? smokeProblems(runtime, engineDirectory(installed), engine.text) : []
+    hold(!engine || (engine.exitCode === 0 && wrong.length === 0), `the engine of the native client ended with ${engine?.exitCode}: ${wrong.join("; ")}`)
     // Without an engine nothing is written yet.
     hold(existsSync(nativeData) ? (statSync(nativeData).mode & 0o777) === 0o700 : !engine, "the native client made no data root that is its own")
     hold(Bun.deepEquals(digests(olderData), left), "the native client changed the data of the released one")

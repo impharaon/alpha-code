@@ -1,6 +1,8 @@
 // The two engines a native candidate can carry, and what has to agree about the one it does carry (design §6.11). Whoever makes a
 // candidate chooses the build once, by the argument of the builder; everything after that only says what it finds. No setting, no
 // variable of an environment and no second attempt chooses again.
+import { join } from "node:path"
+import { ENGINE_FILES } from "./candidate"
 import type { RuntimeManifest } from "./sbom"
 
 /** Who asks the model in each build. Only the build that is named for it uses the Rust SDK. */
@@ -73,6 +75,18 @@ export function manifestProblems(manifest: Partial<RuntimeManifest> | null | und
     // Said by the files too, so a build without its module is known before it runs.
     ...((files ?? []).some((file) => RUST_SDK.test(file.path)) === (BUILDS[buildId] === "rust") ? [] : [`the files of ${buildId} ${BUILDS[buildId] === "rust" ? "lack" : "hold"} the module of the Rust AI SDK`]),
   ]
+}
+
+/**
+ * Why what the program of an application printed for `--engine-smoke` is not one start and end of the engine `manifest` names, out of
+ * the folder `engine` of that application. The engine says from the inside what it runs in, so another one that was found first shows.
+ */
+export function smokeProblems(manifest: RuntimeManifest, engine: string, printed: string): string[] {
+  const said = printed.match(/^engine-smoke version=(\S+) build=(\S+) sdk=(\S+) node=(\S+) pid=\d+ stopped=true program=(.*) entry=(.*)$/)
+  if (!said) return [`the engine of the application did not start: ${printed}`]
+  const { engine: version, buildId, sdkMode, node } = manifest
+  const own = { version, build: buildId, sdk: sdkMode, node, program: join(engine, ENGINE_FILES.node), entry: join(engine, ENGINE_FILES.entry) }
+  return Object.entries(own).flatMap(([name, expected], at) => (said[at + 1] === expected ? [] : [`the application ran an engine with the ${name} ${said[at + 1]}, and its own has ${expected}`]))
 }
 
 /** Why the engine that ran, and what the model got from it, are not what `manifest` says. */

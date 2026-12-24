@@ -12,6 +12,7 @@ use codepuppy_session::{Draft, PreparedPrompt, StartedChat};
 
 use super::*;
 use crate::composition::engine::{EngineAnswer, EnginePoll, StartingEngine};
+use crate::composition::managed_engine::MissingEngine;
 use crate::runtime::AcquireError;
 
 /// A send pressed before it was known which models there are.
@@ -299,9 +300,9 @@ impl HostCore {
     }
 
     /// The engine did not come up: nothing was sent and the draft is as it was.
-    fn not_sent(&mut self, window: WindowId, _error: &AcquireError) {
+    fn not_sent(&mut self, window: WindowId, error: &AcquireError) {
         self.kernel.redraw();
-        self.own::<ConversationScope>().say_unsent(window, Some(SendNotice::EngineOffline));
+        self.own::<ConversationScope>().say_unsent(window, Some(engine_notice(error)));
     }
 
     /// Settles one waiting prompt by how its request for the engine ended.
@@ -365,6 +366,16 @@ impl HostCore {
             self.engine_answered(&engine, send, answer);
         }
         self.follow_engine();
+    }
+}
+
+/// What the window says when no engine came up. With a part of the application gone, asking again would not
+/// help.
+fn engine_notice(error: &AcquireError) -> SendNotice {
+    match MissingEngine::of(error) {
+        Some(MissingEngine::Node) => SendNotice::NodeMissing,
+        Some(MissingEngine::Files | MissingEngine::Whole) => SendNotice::EngineIncomplete,
+        None => SendNotice::EngineOffline,
     }
 }
 

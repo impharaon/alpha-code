@@ -883,12 +883,19 @@ fn family_one_sidecar_messages_decode_and_fatal_errors_are_scrubbed() {
         1,
         1,
         "ready",
-        json!({ "listenUrl": "http://127.0.0.1:4096", "engineVersion": "2.2.6" }),
+        json!({
+            "listenUrl": "http://127.0.0.1:4096",
+            "engineVersion": "2.2.6",
+            "runtime": { "node": "24.1.0", "program": "/app/node", "build": { "buildId": "native", "sdkMode": "ts" } },
+        }),
     ))
     .unwrap();
-    assert!(
-        matches!(ready.message, SidecarInbound::Ready(SidecarReady { ref engine_version, .. }) if engine_version == "2.2.6")
-    );
+    let SidecarInbound::Ready(SidecarReady { engine_version, runtime, .. }) = &ready.message else {
+        panic!("{ready:?}")
+    };
+    let build = EngineBuild { build_id: "native".into(), sdk_mode: "ts".into() };
+    let said = EngineRuntime { node: "24.1.0".into(), program: "/app/node".into(), build: Some(build) };
+    assert_eq!((engine_version.as_str(), runtime), ("2.2.6", &said));
     assert_eq!(ready.message.method(), None);
     let heartbeat =
         decode_inbound(&inbound(1, 2, "engine.heartbeat", json!({ "monotonicMs": 10, "activeTurns": 2 }))).unwrap();

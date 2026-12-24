@@ -174,6 +174,41 @@ fn an_engine_that_does_not_start_leaves_nothing_sent_and_the_next_press_asks_aga
     assert!(!says_engine_offline(&host, window));
 }
 
+/// AC-21: whoever is told to connect again when a part of the application is gone tries that for ever.
+#[test]
+fn a_part_of_the_application_that_is_gone_is_named_in_the_window() {
+    let root = TempRoot::new("c4-part-gone", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = signed_in_host(&root, &outside);
+    let says = || match host.page(window).unwrap().find("models/send-blocked") {
+        Some(Node::Alert { message, .. }) => Some(*message),
+        _ => None,
+    };
+    let parts = [
+        ("engine-node-missing", Message::ConversationNodeMissing),
+        ("engine-files-missing", Message::ConversationEngineIncomplete),
+        ("engine-not-installed", Message::ConversationEngineIncomplete),
+    ];
+    // The engine was whole before, so it is known which models it has.
+    host.models_action(window, ModelsAction::TogglePicker).unwrap();
+    poll_until(&host, "the models", |host| host.models_snapshot().engine.facts != EngineModelFacts::NotReady);
+    host.models_action(window, ModelsAction::TogglePicker).unwrap();
+    poll_until(&host, "the idle stop", |_| {
+        outside.idle();
+        outside.engine.stop_count() == 1
+    });
+    for (starts, (code, message)) in (2..).zip(parts) {
+        outside.engine.fail_next_start(code);
+        press_send(&host, window, "keep me");
+        poll_until(&host, "the refusal", |host| {
+            outside.engine.start_count() == starts && host.pending_background_jobs() == 0
+        });
+        assert_eq!(says(), Some(message.key()), "{code}");
+        assert_eq!(host.draft(window), "keep me");
+    }
+    assert!(outside.engine.prompts.submitted().is_empty());
+}
+
 #[test]
 fn two_windows_share_one_start_and_a_closed_window_takes_nothing_from_the_other() {
     let root = TempRoot::new("c4-two-windows", BuildChannel::Dev);

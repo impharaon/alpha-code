@@ -452,3 +452,42 @@ fn a_file_that_is_not_read_and_a_document_that_is_not_converted_are_two_reasons(
     until(&mut rt, "the pages", |rt| shows_text(rt, "会议纪要"));
     assert_eq!(reason(&rt), None);
 }
+
+/// A file that is not attached is not a run that failed. The path is in its field again, so that the same
+/// press attaches it once the file is there, may be read, or is one.
+#[test]
+fn a_file_that_could_not_be_attached_says_why_and_keeps_its_path() {
+    let world = World::new("reasons-attach");
+    let folder = &world.folder.path;
+    write(&folder.join("closed.mp3"), b"no tune");
+    allow(&folder.join("closed.mp3"), 0o000);
+    let pipe = folder.join("pipe.txt");
+    assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&pipe).status().unwrap().success());
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation);
+    fill(&mut rt, COMPOSER, "typed before");
+    let field = feature_conversation::ATTACHMENT_INPUT;
+    let mends: [(&str, Message, &dyn Fn()); 3] = [
+        ("later.txt", Message::WorkspaceFileGone, &|| write(&folder.join("later.txt"), b"here")),
+        ("closed.mp3", Message::WorkspaceFileNoPermission, &|| allow(&folder.join("closed.mp3"), 0o600)),
+        ("pipe.txt", Message::ConversationAttachmentUnusable, &|| {
+            std::fs::remove_file(&pipe).unwrap();
+            write(&pipe, b"a file now");
+        }),
+    ];
+    let chips = |rt: &Runtime<WindowShell>| {
+        (0..9).take_while(|index| node(rt, &format!("conversation/chip-{index}")).is_some()).count()
+    };
+    for (attached, (name, reason, mend)) in mends.into_iter().enumerate() {
+        assert_eq!(chips(&rt), attached);
+        fill(&mut rt, field, name);
+        press(&mut rt, feature_conversation::ATTACH);
+        until(&mut rt, "a reason", |rt| failure(rt).is_some());
+        assert_eq!(failure(&rt), Some(reason), "{name}");
+        assert_eq!((value(&rt, field).as_str(), value(&rt, COMPOSER).as_str()), (name, "typed before"));
+        mend();
+        press(&mut rt, feature_conversation::ATTACH);
+        until(&mut rt, "the attachment", |rt| chips(rt) == attached + 1);
+        assert_eq!(value(&rt, field), "");
+    }
+}

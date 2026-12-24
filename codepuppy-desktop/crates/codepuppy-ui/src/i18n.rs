@@ -751,6 +751,10 @@ messages! {
     }
     ConversationSteered = "conversation.steered" { zh: "已插入当前回答", en: "Added to the current answer" }
     ConversationStop = "conversation.stop" { zh: "停止回答", en: "Stop answering" }
+    ConversationAttachmentUnusable = "conversation.attachment.unusable" {
+        zh: "这不是可以添加的文件，请选择其他文件",
+        en: "This isn’t a file you can attach. Choose another one."
+    }
     ConversationAttach = "conversation.attachment.add" { zh: "添加附件", en: "Add attachment" }
     ConversationRemoveAttachment = "conversation.attachment.remove" { zh: "移除附件", en: "Remove attachment" }
     ConversationAttachmentLoading = "conversation.attachment.loading" { zh: "正在读取附件…", en: "Reading the attachment…" }

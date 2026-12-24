@@ -9,10 +9,9 @@ use crate::bindings::sidebar::{CHATS_SHOWN, ChatList, Projects};
 use crate::navigation::TrailStep;
 
 impl HostCore {
-    /// What stands left of the page of `state`.
-    pub(super) fn sidebar(&self, state: &WindowState) -> Sidebar {
+    /// What stands left of the page of `state` under `settings`.
+    pub(super) fn sidebar(&self, state: &WindowState, settings: &SettingsSnapshot) -> Sidebar {
         let surface = state.summary.surface;
-        let settings = self.settings.shared_snapshot();
         let keybinds = settings.ui.as_ref().map(|ui| ui.value.keybinds.clone()).unwrap_or_default();
         let keys = CommandRegistry::from_overrides(&keybinds).spec(Command::ChatSearch, KeyPlatform::current());
         let sidebar = match surface.mode() {

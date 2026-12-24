@@ -29,7 +29,7 @@ impl HostCore {
             Surface::Automations => Some(PresentedPage::Automations(Box::new(self.automation_props(state)))),
             Surface::Conversation | Surface::Workspace | Surface::Account => None,
         };
-        let sidebar = self.sidebar(state);
+        let sidebar = self.sidebar(state, settings);
         let drawing = Drawing {
             window,
             state,

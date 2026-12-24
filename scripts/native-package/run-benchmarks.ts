@@ -21,7 +21,7 @@ import { parseArgs } from "node:util"
 import { ENGINE_SPANS, POPULATIONS, SPANS, cell, cellName, contract, ranOf, reportProblems, subjectOf, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
 import { buildReleaseTest, bundleFiles } from "./build-candidate"
 import { executable } from "./candidate"
-import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, openCandidate, place, productTrees, sourceProblems, unpack } from "./detached"
+import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, madeFrom, openCandidate, place, sourceProblems, unpack } from "./detached"
 
 const DRIVER = "candidate_runtime_benchmarks"
 /** The other tests of the program are about its own means of looking. */
@@ -64,6 +64,7 @@ async function main() {
   const problems = sourceProblems(candidate)
   if (problems.length > 0) throw new Error(problems.join("\n"))
   const built = await buildReleaseTest(DRIVER, candidate.channel, candidate.buildId)
+  const made = madeFrom(candidate)
 
   const folder = detachedFolder("native-benchmarks")
   const began = Date.now()
@@ -139,7 +140,7 @@ async function main() {
   const of = <T extends { population: Population; start: Start }>(all: T[], population: Population, begins: Start) =>
     all.filter((one) => one.population === population && one.start === begins)
   const each = POPULATIONS.flatMap((population) => (contract.startup as Start[]).map((begins) => ({ population, begins })))
-  const subject = subjectOf(candidate, runtime, productTrees(candidate.sourceCommit))
+  const subject = subjectOf(candidate, runtime, made)
   const report = {
     schemaVersion: 3,
     contract: "scripts/native-architecture/baseline/runtime-benchmarks.json",
@@ -147,6 +148,8 @@ async function main() {
     tookSeconds: Math.round((Date.now() - began) / 1_000),
     machine: { ...machine, loadAverageAtTheEnd: machineFacts().loadAverage },
     candidate: { ...subject, build: "release", testProgramSha256: driver },
+    /** What became of the one case that is a run, by its name. */
+    cases: { [`codepuppy-desktop/tests/scenarios/${DRIVER}.rs::${RUN_TEST}`]: raw.every((one) => !one.failure) ? "ok" : "FAILED" },
     minimumRuns: contract.minimumRuns,
     runsPerCell: runs,
     timingGate: contract.timingGate,

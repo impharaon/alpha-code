@@ -25,8 +25,10 @@ export interface Subject extends Engine {
   /** Which application it is: its name, and so where its engine lies, is that of its channel. */
   channel?: Channel
   sourceCommit: string
-  /** The trees of the product at that commit, by folder. A squashed commit is gone, its trees are not. */
+  /** The ids of all it was made from at that commit, by path (`INPUTS`). A squashed commit is gone, they are not. */
   productTrees?: Record<string, string>
+  /** What of it lay there otherwise when this package was tried: the programs that try it can be newer. */
+  changedInputs?: string[]
   bundleSha256: string
 }
 /** What one run was given, taken from its own copies before it began. */
@@ -44,8 +46,8 @@ export const otherPackage = (one: Named | undefined, other: Named | undefined) =
 
 const engineOf = ({ engine, buildId, sdkMode }: Engine): Engine => ({ engine, buildId, sdkMode })
 /** The package at hand: its digests as `candidate` notes them, and its engine as `runtime`, the manifest inside of it, says. */
-export const subjectOf = <T extends Omit<Subject, keyof Engine>>(candidate: T, runtime: Engine, productTrees: Record<string, string>) =>
-  ({ ...candidate, ...engineOf(runtime), productTrees })
+export const subjectOf = <T extends Omit<Subject, keyof Engine>>(candidate: T, runtime: Engine, made: Pick<Subject, "productTrees" | "changedInputs">) =>
+  ({ ...candidate, ...engineOf(runtime), ...made })
 /** What a run is given: `files`, the copy of the application it starts, and the program that drives it. */
 export function ranOf(files: readonly BundleFile[], testProgramSha256: string): Ran {
   const runtime = files.find((file) => file.path === `${ENGINE_DIRECTORY}/${RUNTIME_MANIFEST}`)

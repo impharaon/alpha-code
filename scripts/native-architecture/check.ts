@@ -15,7 +15,7 @@ import { checkG5, checkManifests, checkPolicy, checkRepoManifestLocations, readW
 import { directory, verifySnapshot } from "./snapshot"
 import { readInventory, verifyUpstreamInventory } from "./upstream-inventory"
 import { checkT08 } from "./t08-consumers"
-import { T24_MUTATIONS, missedMutations, verifyT24Parity } from "./verify-t24-parity"
+import { T24_MUTATIONS, UNPROVEN, missedMutations, verifyT24Parity } from "./verify-t24-parity"
 import { checkWire, readWireInputs } from "./wire"
 
 const root = resolve(import.meta.dir, "../..")
@@ -107,6 +107,5 @@ console.log("T08 shared packages: the kernel and the desktop on", t08.definition
   t08.reader.valid, "valid and", t08.reader.malformed, "malformed ones, of which it reads", t08.reader.loaded)
 const { surfaces, entrypoints, upstreamGroups, activeAuthorities, candidate } = t24.summary
 console.log("T24 parity:", surfaces, "surfaces,", entrypoints, "entry points,", upstreamGroups, "upstream groups and", activeAuthorities,
-  "authorities,", T24_MUTATIONS.length, "deletions, exchanges and placeholders caught. ⑥ and ⑦ are of candidate", candidate.sourceCommit.slice(0, 10) + ",",
-  "package", candidate.bundleSha256.slice(0, 10) + ",", candidate.current ? "built from these sources" : "built from other sources than these",
-  `(evidence of this code: ${candidate.codeEvidence})`)
+  "authorities,", T24_MUTATIONS.length, "deletions, exchanges and placeholders caught.", candidate.unproven, "of", candidate.entries, `entries are ${UNPROVEN}:`,
+  candidate.sourceCommit.slice(0, 10) + ", package", candidate.bundleSha256.slice(0, 10) + ", built from", candidate.current ? "what lies here" : "other inputs than lie here")

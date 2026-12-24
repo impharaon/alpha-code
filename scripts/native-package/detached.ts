@@ -11,12 +11,13 @@ import { bundleFiles, machineFolders, ownFolders, runtimeManifest } from "./buil
 import { manifestProblems, type BuildId, type SdkMode } from "./builds"
 import { BILL_NAME, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
+import { changedInputs, inputsAt } from "./inputs"
 import { MANIFEST_FILE, TRUST_FILE, publishedTrust, releaseProblems } from "./release"
 import { billedLocks, checkSbom, type RuntimeManifest } from "./sbom"
 
 const run = (command: string, args: string[], cwd = "/") => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 })
 
-/** What the product is made of. The test programs lie beside it and may be newer. */
+/** What the product is made of. The test programs lie beside it and may be newer, which the record of a run says (`changedInputs`). */
 const PRODUCT = ["codepuppy-desktop", ":(exclude)codepuppy-desktop/tests", "packages"]
 
 export interface Candidate {
@@ -117,17 +118,15 @@ export type Opened = ReturnType<typeof openCandidate>
  * candidate's library linked into that program, so another source would prove nothing about the candidate.
  */
 export function sourceProblems(candidate: Candidate) {
-  const git = (...args: string[]) => run("git", args, repository).split("\n").filter(Boolean)
-  const changed = [...git("diff", "--name-only", candidate.sourceCommit, "--", ...PRODUCT), ...git("ls-files", "--others", "--exclude-standard", "--", ...PRODUCT)]
   return [
     ...candidate.modified.map((file) => `the candidate was built with changes in no commit: ${file}`),
-    ...changed.map((file) => `${file} is not what the candidate was built from`),
+    ...changedInputs(repository, candidate.sourceCommit, PRODUCT).map((file) => `${file} is not what the candidate was built from`),
   ]
 }
 
-/** The trees of the product at `commit`, by folder. They stay what they are when the commit is squashed. */
-export const productTrees = (commit: string) =>
-  Object.fromEntries(PRODUCT.filter((path) => !path.startsWith(":")).map((path) => [path, run("git", ["rev-parse", `${commit}:${path}`], repository).trim()]))
+/** What the record of a run names beside the package: the content of all it was made from, and what of it was another when it ran. */
+export const madeFrom = ({ sourceCommit }: Pick<Candidate, "sourceCommit">) =>
+  ({ productTrees: inputsAt(repository, sourceCommit), changedInputs: changedInputs(repository, sourceCommit) })
 
 /** The folders of whoever built this, as the file system names them. */
 export const developerFolders = () =>

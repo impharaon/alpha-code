@@ -276,7 +276,7 @@ test("a run is of the copy it was given, and its engine is the one that copy hol
   expect(() => ranOf([program], PROGRAM)).toThrow("has no runtime-manifest.json")
   // What a note beside the package says of its engine does not count.
   const { engine: _, buildId: __, sdkMode: ___, productTrees, ...noted } = subject
-  expect(subjectOf({ ...noted, engine: "2.2.5" }, { ...ENGINE }, productTrees)).toEqual(subject)
+  expect(subjectOf({ ...noted, engine: "2.2.5" }, { ...ENGINE }, { productTrees })).toEqual(subject)
 })
 
 test("numbers are shown for a package when they are a record and its own, and every reason against it is said", () => {

@@ -17,6 +17,8 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::time::{Duration, Instant};
+
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::models::{SelectedInvalidReason, SendBlockReason};
 use codepuppy_contracts::settings::SettingsWriteError;
@@ -24,7 +26,9 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::Message;
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, NEW_CHAT};
+use feature_conversation::{COMPOSER, FeatureAction as ConversationAction, NEW_CHAT};
+use feature_models::FeatureAction as ModelsAction;
+use feature_settings::FeatureAction as SettingsAction;
 use production::account_of;
 use support::*;
 
@@ -212,6 +216,35 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     press(&mut rt, "conversation/send");
     until(&mut rt, "the turn", |_| world.engine.prompts_of("never on another model") > 0);
     world.nothing_left_this_computer();
+}
+
+/// Another window sends right after the default was saved, before the host has heard of that: what is saved
+/// counts, for the model as for everything else of the message.
+#[test]
+fn a_message_sent_as_soon_as_a_default_is_saved_runs_on_it() {
+    let world = World::new("choice-saved-now");
+    let host = world.start();
+    let mut first = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut first, "acct_a");
+    save_default(&mut first, FLASH_NAME);
+    let mut second = window(&host, Surface::Conversation);
+    assert_eq!(shown(&host, &mut second), FLASH_NAME);
+
+    let saved = || host.settings_snapshot().ui.map(|ui| ui.value.models.new_chat);
+    let pro = SettingsAction::SetNewChatModel(format!("{PLATFORM}/{PRO}"));
+    host.settings_action(id_of(&first), pro).unwrap();
+    // The writer thread has saved it. No window looked again, so its receipt is still to be read.
+    let deadline = Instant::now() + PATIENCE;
+    while saved() != Some(format!("{PLATFORM}/{PRO}")) {
+        assert!(Instant::now() < deadline, "{:?}", saved());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let text = "right after it was saved";
+    host.conversation_action(id_of(&second), ConversationAction::EditDraft(text.to_owned())).unwrap();
+    host.models_action(id_of(&second), ModelsAction::Send).unwrap();
+    until(&mut second, "the prompt", |_| world.engine.prompts_of(text) > 0);
+    let session = world.engine.session_of(text);
+    assert_eq!(world.engine.state().chats[&session].model["id"], PRO);
 }
 
 /// A default that could not be saved is none: the page says so, and new chats run on the one before.

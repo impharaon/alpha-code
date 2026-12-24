@@ -10,16 +10,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId};
-use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostEnvironment, WindowShell};
+use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, WindowShell};
+use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{
     AccountFacts, ByokCatalogProvider, ByokModelMeta, CatalogError, CatalogFacts, CatalogModel, EngineModelsSnapshot,
-    ModelCatalog, RegistrationSource,
+    ModelCatalog, RegisteredFor, RegistrationSource,
 };
 use codepuppy_permissions::directory_fence::{DirectoryTargets, ProtectedRoots};
 use codepuppy_platform::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
@@ -108,17 +109,13 @@ pub fn write(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
-/// Writes the engine models file of `composition` (`{provider: {models: {model: {}}}}`).
+/// Leaves `models` in the data root of `composition` as what an engine registered. For a host without an
+/// engine of its own, which does not ask what it registered them for. The application leaves its own.
 pub fn write_engine_models(composition: &Composition, models: &[(&str, &str)]) {
-    let mut providers: BTreeMap<&str, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
-    for (provider, model) in models {
-        providers.entry(provider).or_default().insert((*model).to_owned(), serde_json::json!({}));
-    }
-    let document: serde_json::Map<String, serde_json::Value> = providers
-        .into_iter()
-        .map(|(provider, models)| (provider.to_owned(), serde_json::json!({ "models": models })))
-        .collect();
-    write(composition.layout.path(LayoutKey::EngineModels), &serde_json::to_vec_pretty(&document).unwrap());
+    let models: Vec<_> = models.iter().map(|(provider, model)| model_ref(provider, model)).collect();
+    let anything = RegisteredFor { account: None, configuration: Sha256Digest::hash_bytes(b"") };
+    let record = FileRegistrationSource::new(&composition.layout, GENERATION);
+    record.keep(&anything, &models, &PlatformWriteHardening).unwrap();
 }
 
 /// Settings storage held in memory, with the same contract as the settings file store.

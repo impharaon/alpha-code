@@ -37,7 +37,6 @@ use std::time::Duration;
 use candidate::*;
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
-use codepuppy_contracts::models::{PreflightBlockReason, SendBlockReason};
 use codepuppy_desktop::composition::managed_engine::EngineInstall;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::timeline::ExecutionStatus;
@@ -320,19 +319,10 @@ impl<'a> Run<'a> {
         self.host.chat(id_of(&self.rt)).unwrap().session.expect("the chat has its session")
     }
 
-    /// Types `text` and presses send. A window that does not know yet which models there are says so and keeps
-    /// the text: it is pressed again when they are known.
+    /// Types `text` and presses send, once.
     fn send(&mut self, text: &str) {
         fill(&mut self.rt, COMPOSER, text);
         press_only(&mut self.rt, "conversation/send");
-        let block = |rt: &Runtime<WindowShell>| host_of(rt).window_models(id_of(rt)).send_block;
-        if let Some(reason) = block(&self.rt) {
-            assert_eq!(reason, SendBlockReason::Preflight(PreflightBlockReason::NotReady));
-            assert_eq!(value(&self.rt, COMPOSER), text);
-            println!("the first press of this start sent nothing: {reason:?}");
-            self.wait("the models an engine has", |rt| block(rt).is_none());
-            press_only(&mut self.rt, "conversation/send");
-        }
     }
 
     /// Sends `text` and waits for the answer `reply` and the end of its turn. The one request the model server

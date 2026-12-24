@@ -50,6 +50,10 @@ pub const ATTACHED_FILES: &str = "conversation/attached-files";
 pub const ATTACH_COMMAND: &str = "conversation.attachment.add";
 const ATTACH_ROW: &str = "conversation/attach-row";
 const DOCK: &str = "conversation/dock";
+/// Says that the message waits for the engine and goes out by itself.
+pub const HELD: &str = "conversation/held";
+/// The button that ends the running answer, or takes a message back that still waits.
+pub const STOP: &str = "conversation/stop";
 const TIER_BAR: &str = "conversation/tier-bar";
 /// The button next to the chat's tier; it opens and closes the selector.
 pub const TIER_BUTTON: &str = "conversation/tier-button";
@@ -80,6 +84,9 @@ pub const CHATS: &str = "conversation/sessions";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmissionState {
     Idle,
+    /// The message waits for the engine, or for the models it offers, and goes out by itself. Until
+    /// then it can be taken back like a running answer; the draft stays editable and may be sent too.
+    Held,
     Sending,
     /// The outcome is unknown: it is checked read-only and never resent automatically, so sending
     /// waits; the draft stays editable.
@@ -322,7 +329,13 @@ impl ViewProps {
 
     /// A definite refusal sent nothing, so the draft may be sent again; an unconfirmed send may not.
     fn can_send(&self) -> bool {
-        matches!(self.submission, SubmissionState::Idle | SubmissionState::Refused) && !self.draft.trim().is_empty()
+        matches!(self.submission, SubmissionState::Idle | SubmissionState::Held | SubmissionState::Refused)
+            && !self.draft.trim().is_empty()
+    }
+
+    /// Whether there is a running answer to end, or a message that waits to take back.
+    fn can_stop(&self) -> bool {
+        self.running() || self.submission == SubmissionState::Held
     }
 
     /// Whether the attachment field names a file.
@@ -425,6 +438,7 @@ pub enum FeatureAction {
     Send,
     /// Send while a turn runs, explicitly queued or steering it.
     SendWith(PromptDelivery),
+    /// End the running answer, or take back the message that still waits.
     Stop,
     /// Check read-only whether the last send was accepted.
     ReconcileNow,
@@ -717,7 +731,9 @@ fn dock_node(props: &ViewProps) -> Node {
         let can_follow = props.can_send() && props.running();
         children.push(button(Command::ConversationSendQueue, can_follow, "conversation/send-queue"));
         children.push(button(Command::ConversationSendSteer, can_follow, "conversation/send-steer"));
-        children.push(button(Command::ConversationStop, props.running(), "conversation/stop"));
+    }
+    if props.can_stop() || props.execution == ExecutionView::Stopping {
+        children.push(button(Command::ConversationStop, props.can_stop(), STOP));
     }
     if props.submission == SubmissionState::Reconciling {
         children.push(button(Command::ConversationReconcile, true, "conversation/reconcile"));
@@ -868,6 +884,9 @@ pub fn view(props: &ViewProps) -> Node {
         SubmissionState::Refused => {
             children.push(Node::Alert { key: "conversation/rejected", message: Message::ConversationRejected.key() });
         }
+        SubmissionState::Held => {
+            children.push(Node::Notice { key: HELD, message: Message::ConversationHeld.key() });
+        }
         SubmissionState::Idle | SubmissionState::Sending => {}
     }
     children.extend(attachments_node(props));
@@ -903,7 +922,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             Command::ConversationSendSteer => {
                 (props.can_send() && props.running()).then_some(FeatureAction::SendWith(PromptDelivery::Steer))
             }
-            Command::ConversationStop => props.running().then_some(FeatureAction::Stop),
+            Command::ConversationStop => props.can_stop().then_some(FeatureAction::Stop),
             Command::ConversationReconcile => {
                 (props.submission == SubmissionState::Reconciling).then_some(FeatureAction::ReconcileNow)
             }

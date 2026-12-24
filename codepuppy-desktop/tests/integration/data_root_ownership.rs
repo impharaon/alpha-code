@@ -42,7 +42,7 @@ use codepuppy_desktop::{
 };
 use codepuppy_platform::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance, claim_root};
 use codepuppy_ui::host::{App, Env};
-use feature_settings::SettingsSectionTab;
+use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
 use processes::{ENDS_WITHIN, Started, open_application};
 use production::*;
 use serde_json::{Value, json};
@@ -73,6 +73,9 @@ const TASK: &str = "CODEPUPPY_OWNERSHIP_TASK";
 /// It runs an engine.
 const ENGINE: &str = "CODEPUPPY_OWNERSHIP_ENGINE";
 
+/// Tells it to clear its data, as a press on the settings page does. Any other line is an hour that passes.
+const CLEAR: &str = "clear";
+
 /// Before each line it says.
 const SAYS: &str = "says ";
 
@@ -101,6 +104,8 @@ struct Played {
     engine: RefCell<Option<Arc<ManagedEngineActivator>>>,
     /// What the test tells it.
     asked: Receiver<String>,
+    /// It was told to clear its data.
+    clears: Cell<bool>,
     said: RefCell<Value>,
 }
 
@@ -120,6 +125,7 @@ impl Played {
             host: Rc::default(),
             engine: RefCell::default(),
             asked,
+            clears: Cell::default(),
             said: RefCell::default(),
         }
     }
@@ -131,10 +137,16 @@ impl Played {
         }
     }
 
-    /// The hours the test let pass. `false` once it asked this process to quit.
+    /// Does what the test asked since. `false` once it asked this process to quit.
     fn obeys(&self) -> bool {
         loop {
             match self.asked.try_recv() {
+                Ok(asked) if asked == CLEAR => {
+                    self.clears.set(true);
+                    let host = self.host.borrow();
+                    let host = host.as_ref().unwrap();
+                    host.settings_action(host.open_windows()[0].window(), SettingsAction::ClearData).unwrap();
+                }
                 Ok(_) => self.outside.clock.advance_millis(3_600_000),
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => return false,
@@ -209,7 +221,10 @@ impl Played {
                 window.frame(0.1);
             });
             host.schedule_l2_restore();
-            claims += host.tick_automations().unwrap();
+            // This writes at once, which the application never does by itself: a clear could not keep it away.
+            if !self.clears.get() {
+                claims += host.tick_automations().unwrap();
+            }
             host.run_due_work();
             self.say(self.state(&host, claims));
             std::thread::sleep(Duration::from_millis(5));
@@ -232,6 +247,7 @@ impl Played {
             "runs": host.automation_snapshot().map(|snapshot| snapshot.runs.len()),
             "executed": self.outside.engine.inbox.execution_count(),
             "engine": engine.map(|engine| engine.pid()),
+            "clear": format!("{:?}", host.clear_phase()),
         })
     }
 
@@ -325,6 +341,10 @@ impl Player {
 
     fn an_hour_passes(&mut self) {
         writeln!(self.process.0.stdin.as_mut().unwrap(), "an hour").unwrap();
+    }
+
+    fn clears(&mut self) {
+        writeln!(self.process.0.stdin.as_mut().unwrap(), "{CLEAR}").unwrap();
     }
 
     /// Dies as it is, without a word.
@@ -435,6 +455,35 @@ fn signal(pid: u64, name: &str) {
 
 fn runs(pid: u64) -> bool {
     Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().unwrap().success()
+}
+
+/// The engine a test left running on purpose. It ends with the test, whatever that came to.
+struct Leftover(u64);
+
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        if runs(self.0) {
+            signal(self.0, "-KILL");
+        }
+    }
+}
+
+/// Lets a process of `test` start one of the `engines` on `root` and die. That engine does not find out that
+/// nobody runs it any more.
+fn leave_an_engine(test: &str, root: &TempRoot, engines: &Path) -> Leftover {
+    std::fs::write(engines.with_file_name("hang"), "").unwrap();
+    let mut owner = Player::start(test, root, &[(ENGINE, "real")]);
+    let left = Leftover(owner.until("its engine", |said| said["engine"].is_u64())["engine"].as_u64().unwrap());
+    let deadline = Instant::now() + PATIENCE;
+    while !engines.with_file_name("hangs").exists() {
+        assert!(Instant::now() < deadline, "the engine does not hang");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::remove_file(engines.with_file_name("hang")).unwrap();
+    owner.dies();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(runs(left.0), "the engine ended by itself and this test shows nothing");
+    left
 }
 
 // ── the tests ───────────────────────────────────────────────────────────────────────────────
@@ -615,28 +664,37 @@ fn the_engine_of_a_process_that_died_ends_before_another_starts() {
     }
     let root = TempRoot::new("ownership-engine", BuildChannel::Dev);
     let engines = install_engine(&root);
-    std::fs::write(engines.with_file_name("hang"), "").unwrap();
-    let test = "the_engine_of_a_process_that_died_ends_before_another_starts";
-    let mut owner = Player::start(test, &root, &[(ENGINE, "real")]);
-    let left = owner.until("its engine", |said| said["engine"].is_u64())["engine"].as_u64().unwrap();
-    // It does not find out that nobody runs it any more.
-    let deadline = Instant::now() + PATIENCE;
-    while !engines.with_file_name("hangs").exists() {
-        assert!(Instant::now() < deadline, "the engine does not hang");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::fs::remove_file(engines.with_file_name("hang")).unwrap();
-    owner.dies();
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(runs(left), "the engine ended by itself and this test shows nothing");
+    let left = leave_an_engine("the_engine_of_a_process_that_died_ends_before_another_starts", &root, &engines);
 
     let run = without_a_window(&root.path, "--engine-smoke");
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    assert!(!runs(left), "the engine of the process that died still runs");
+    assert!(!runs(left.0), "the engine of the process that died still runs");
     let started = starts(&engines);
     assert_eq!(started.len(), 2);
-    assert_eq!((started[0].0, &started[1].1), (left, &Vec::new()), "two engines ran on one data root");
+    assert_eq!((started[0].0, &started[1].1), (left.0, &Vec::new()), "two engines ran on one data root");
     assert!(!runs(started[1].0));
+}
+
+/// The next process never needs an engine and clears its data: the one that was left writes there no more
+/// by the time anything goes.
+#[test]
+fn the_engine_of_a_process_that_died_ends_before_its_data_is_cleared() {
+    if plays() {
+        return;
+    }
+    let root = TempRoot::new("ownership-clear", BuildChannel::Dev);
+    let engines = install_engine(&root);
+    let test = "the_engine_of_a_process_that_died_ends_before_its_data_is_cleared";
+    let left = leave_an_engine(test, &root, &engines);
+
+    let mut next = Player::start(test, &root, &[]);
+    next.until("the next process", |said| said["hosts"] == 1);
+    next.settled();
+    next.clears();
+    next.until("the clear", |said| said["clear"].as_str().is_some_and(|phase| phase.starts_with("Completed")));
+    assert!(!runs(left.0), "the data is gone and the engine of the process that died still runs");
+    assert_eq!(written(&root.path), [], "nothing of it is written again");
+    next.quits();
 }
 
 /// A place that cannot be told from another is not opened: nobody knows who else writes there.

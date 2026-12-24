@@ -1275,7 +1275,6 @@ fn an_engine_process_that_asks_for_one_kind_of_item_gets_no_other() {
     let node = std::env::split_paths(&path).map(|folder| folder.join("node")).find(|file| file.is_file());
     let node = node.expect("the live test needs `node` on PATH");
     let world = World::new("g8-kinds");
-    write_engine_models(&world.root.compose(), &[(BYOK, "deepseek-chat")]);
     let folder = std::fs::canonicalize(&world.folder.path).unwrap();
     let guard = host_code("guard");
     let ask = |id: u32, kind: &str| json!({ "type": "codepuppy.hub.status.request", "id": id, "directory": folder, "kind": kind });
@@ -1319,15 +1318,8 @@ fn an_engine_process_that_asks_for_one_kind_of_item_gets_no_other() {
     let host = world.compose_on(activator.clone(), instance).desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Models);
     install_plugin(&world, &host, &guard);
+    // Nobody knows yet which models there are: the engine is asked.
     press(&mut rt, "models/picker");
-    // The user's own key of the provider, which is the first one listed.
-    press(&mut rt, "models/byok-missing#0:edit");
-    fill(&mut rt, "models/custom-key", "sk-own");
-    press(&mut rt, "models/byok-save");
-    until(&mut rt, "the key", |rt| rt.find("models/byok-configured#0:edit").is_some());
-    press(&mut rt, "models/picker-option-byok");
-    fill(&mut rt, "models/draft", "hello engine");
-    press(&mut rt, "models/send");
     until(&mut rt, "the engine", |_| activator.process(EnginePurpose::Interactive).is_some());
     let told = || -> Vec<Value> {
         let output = activator.process(EnginePurpose::Interactive).unwrap().output();

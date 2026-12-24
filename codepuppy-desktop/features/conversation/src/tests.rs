@@ -146,6 +146,7 @@ fn every_state_validates_and_resolves_in_both_locales() {
         },
         ViewProps { execution: ExecutionView::Stopping, ..busy_with_approval() },
         ViewProps { submission: SubmissionState::Refused, draft: String::from("hi"), ..ViewProps::new(None) },
+        ViewProps { submission: SubmissionState::Held, draft: String::from("hi"), ..ViewProps::new(None) },
         ViewProps { choosing_tier: true, os_sandbox: false, ..ViewProps::new(None) },
         ViewProps { timeline: vec![command_card(Some(true)), command_card(Some(false))], ..ViewProps::new(None) },
     ];
@@ -168,6 +169,26 @@ fn send_is_disabled_while_an_outcome_is_reconciled() {
     assert!(matches!(tree.find("conversation/reconcile"), Some(Node::Button { enabled: true, .. })));
     assert_eq!(intent_action(&props, UiIntent::Command("conversation.send")), None);
     assert_eq!(intent_action(&props, UiIntent::Command("conversation.reconcile")), Some(FeatureAction::ReconcileNow));
+}
+
+#[test]
+fn a_message_that_waits_for_the_engine_says_so_and_can_be_taken_back() {
+    let idle = ViewProps { draft: String::from("hi"), ..ViewProps::new(None) };
+    let (send, stop) = (UiIntent::Command("conversation.send"), UiIntent::Command("conversation.stop"));
+    assert!(view(&idle).find(HELD).is_none() && view(&idle).find(STOP).is_none());
+    assert_eq!(intent_action(&idle, stop), None);
+
+    let held = ViewProps { submission: SubmissionState::Held, ..idle };
+    let mut rt = runtime(&held, Locale::ZhCn);
+    assert_eq!(element(&rt, HELD).label.as_deref(), Some("引擎正在启动，就绪后自动发送"));
+    assert_eq!(press(&mut rt, STOP), Some(stop));
+    assert_eq!(intent_action(&held, stop), Some(FeatureAction::Stop));
+    // What was typed since is sent like any other message.
+    assert_eq!(press(&mut rt, "conversation/send"), Some(send));
+    assert_eq!(intent_action(&held, send), Some(FeatureAction::Send));
+    let emptied = ViewProps { draft: String::new(), ..held };
+    assert_eq!(intent_action(&emptied, send), None);
+    assert_eq!(intent_action(&emptied, stop), Some(FeatureAction::Stop), "also with nothing left in the composer");
 }
 
 #[test]

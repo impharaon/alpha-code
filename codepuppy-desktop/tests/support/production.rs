@@ -97,11 +97,20 @@ pub struct ScriptedLive {
     pub read: Mutex<Vec<SessionId>>,
     /// The folders it was told a window has open.
     pub viewed: Mutex<Vec<CanonicalDirectory>>,
+    /// While set, every history waits its turn here before it is read.
+    gate: Mutex<Option<Arc<StepGate>>>,
 }
 
 impl ScriptedLive {
     pub fn report(&self, report: EngineLiveNotification) {
         self.reports.lock().unwrap().push_back(report);
+    }
+
+    /// Holds every later read of a history at a gate the test steps.
+    pub fn hold_histories(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
     }
 }
 
@@ -112,6 +121,10 @@ impl EngineLivePort for ScriptedLive {
 
     fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
         self.read.lock().unwrap().push(session.clone());
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
         self.histories.lock().unwrap().get(session).cloned().ok_or(EngineReadError::SessionNotFound)
     }
 

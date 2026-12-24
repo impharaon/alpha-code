@@ -13,25 +13,28 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codepuppy_account::AuthState;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, WindowId};
-use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 use codepuppy_ui::Message;
-use codepuppy_workspace::{ClearAbortReason, ClearPhase, ClearSubsystem};
+use codepuppy_workspace::{ClearAbortReason, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_conversation::FeatureAction as ConversationAction;
 use feature_settings::{FeatureAction as SettingsAction, FontSlot};
+use feature_workspace::FeatureAction as WorkspaceAction;
 use production::*;
 use support::*;
 
@@ -39,10 +42,29 @@ const SUBJECT: &str = "acct_user_1";
 /// What a window shows of a clear that did not finish.
 const FAILED: HostError = HostError::OperationRefused(Message::AutomationRunFailed);
 
+fn hourly_brief(outside: &Outside) -> AutomationTask {
+    AutomationTask {
+        id: AutomationId::new("brief").unwrap(),
+        name: String::from("brief"),
+        prompt: String::from("写一份晨报"),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 60 },
+        overlap: OverlapPolicy::Skip,
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor: outside.clock.now_utc(),
+        next_due: None,
+        queued: None,
+    }
+}
+
 /// Terminals that run nothing. A shutdown leaves `left`; one that finds `told` waits for the test first.
+/// After the one that finds `returns`, another one runs that does not end.
 #[derive(Default)]
 struct Terminals {
     left: AtomicUsize,
+    returns: AtomicBool,
+    /// How many shutdowns began.
+    looks: AtomicUsize,
     told: Mutex<Option<Receiver<()>>>,
 }
 
@@ -68,10 +90,16 @@ impl PtySupervisor for Terminals {
     }
 
     fn shutdown(&self, _: Instant) -> usize {
-        if let Some(told) = self.told.lock().unwrap().take() {
+        let told = self.told.lock().unwrap().take();
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        if let Some(told) = told {
             told.recv().expect("the test lets the terminals end");
         }
-        self.left.load(Ordering::SeqCst)
+        let left = self.left.load(Ordering::SeqCst);
+        if self.returns.swap(false, Ordering::SeqCst) {
+            self.left.store(1, Ordering::SeqCst);
+        }
+        left
     }
 }
 
@@ -102,6 +130,40 @@ fn clear(host: &DesktopHost, window: WindowId) -> ClearPhase {
     host.settings_action(window, SettingsAction::ClearData).unwrap();
     poll_until(host, "the clear", is_over);
     host.clear_phase()
+}
+
+/// Presses for a data clear in `window` and stops it as it begins to remove. It goes on once what this
+/// returns was told.
+fn hold_the_wipe(host: &DesktopHost, window: WindowId, terminals: &Terminals) -> Sender<()> {
+    let (mut tell, told) = channel();
+    *terminals.told.lock().unwrap() = Some(told);
+    let before = terminals.looks.load(Ordering::SeqCst);
+    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    // It may look at the terminals more than once before it removes anything, and does as it begins to.
+    for looks in before + 1.. {
+        poll_until(host, "the next step of the clear", |_| terminals.looks.load(Ordering::SeqCst) == looks);
+        if matches!(host.clear_phase(), ClearPhase::Wiping { .. }) {
+            break;
+        }
+        let (next, told) = channel();
+        *terminals.told.lock().unwrap() = Some(told);
+        tell.send(()).unwrap();
+        tell = next;
+    }
+    tell
+}
+
+/// Every file below `folder` with what is in it.
+fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(folder).into_iter().flatten().map(Result::unwrap) {
+        let path = entry.path();
+        match fs::read_dir(&path) {
+            Ok(_) => found.extend(files(&path)),
+            Err(_) => drop(found.insert(path.clone(), fs::read(&path).unwrap_or_default())),
+        }
+    }
+    found
 }
 
 fn is_empty(root: &TempRoot) -> bool {
@@ -137,6 +199,85 @@ fn the_first_choice_after_a_clear_is_saved_like_any_other() {
     drop((rt, host));
     let (reopened, _, _rt) = start(&outside, &root, &Arc::default());
     assert_eq!(reopened.settings_snapshot().ui.unwrap().value.appearance, saved);
+}
+
+/// Everything had ended, and something runs again as the clear begins to remove: nothing goes while that
+/// may still write. The clear can be asked for again, and then it finishes.
+#[test]
+fn a_clear_that_finds_something_running_again_removes_nothing_and_can_be_repeated() {
+    let root = TempRoot::new("clear-returns", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::new(Terminals { returns: AtomicBool::new(true), ..Terminals::default() });
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    sign_in(&host, &outside, window, SUBJECT);
+    host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
+    host.flush_settings();
+    let layout = root.compose().layout;
+    let kept = || [LayoutKey::Settings, LayoutKey::Auth].map(|key| fs::read(layout.path(key)).ok());
+    let before = kept();
+    assert!(before.iter().all(Option::is_some));
+
+    let ended = clear(&host, window);
+    assert_eq!(kept(), before, "{ended:?}");
+    assert!(matches!(ended, ClearPhase::Aborted { .. }), "{ended:?}");
+    assert_eq!(host.job_error(window), Some(FAILED));
+    assert_eq!(account_of(&host).as_deref(), Some(SUBJECT));
+    assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 19);
+
+    terminals.left.store(0, Ordering::SeqCst);
+    assert!(matches!(clear(&host, window), ClearPhase::Completed { .. }) && is_empty(&root));
+    assert_eq!(account_of(&host), None);
+}
+
+/// What goes on by itself in the application writes nothing while a clear removes: not what engines read of
+/// the memory, which follows the settings, the open folders and a clock, and not a task that is due. The
+/// files the clear has removed by then stay away.
+#[test]
+fn nothing_is_written_by_itself_while_a_clear_removes_and_no_private_memory_comes_back() {
+    const NOTE: &str = "only for me";
+    let root = TempRoot::new("clear-memory", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let memory = root.compose().memory;
+    memory.commit_memory(&MemoryScope::UserPrivate, None, format!("- [x] {NOTE}\n").as_bytes()).unwrap();
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let carried = root.path.join(MEMORY_CONTEXT_DIR);
+    let says = |folder: &Path| files(folder).into_values().any(|bytes| String::from_utf8_lossy(&bytes).contains(NOTE));
+    poll_until(&host, "the memory engines read", |_| says(&carried));
+    host.upsert_automation(hourly_brief(&outside)).unwrap();
+    let (other, rt) = open_drawn(&host, Surface::Settings);
+    let folder = fs::canonicalize(&outside.folder.path).unwrap().join("other");
+    fs::create_dir_all(&folder).unwrap();
+    let opens = WorkspaceAction::OpenDirectory { path: folder.to_str().unwrap().to_owned() };
+    host.workspace_action(other, opens).unwrap();
+    poll_until(&host, "the other folder", |host| {
+        host.chat(other).is_some_and(|chat| chat.directory.as_str().ends_with("/other"))
+            && host.pending_background_jobs() == 0
+    });
+
+    let wipe = hold_the_wipe(&host, window, &terminals);
+    // As far as the clear has come when these files are gone.
+    fs::remove_dir_all(&carried).unwrap();
+    let before = files(&root.path);
+    drop(rt);
+    host.close_window(other);
+    outside.clock.advance_millis(3_600_000);
+    // Longer than the memory is left alone for.
+    let until = Instant::now() + Duration::from_millis(1_500);
+    while Instant::now() < until {
+        host.run_due_work();
+        assert!(!says(&carried), "the private memory was written again");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let after = files(&root.path);
+    let changed: Vec<_> = after.iter().filter(|(path, bytes)| before.get(*path) != Some(*bytes)).collect();
+    assert!(changed.is_empty(), "written meanwhile: {:?}", changed.iter().map(|(path, _)| path).collect::<Vec<_>>());
+
+    wipe.send(()).unwrap();
+    poll_until(&host, "the clear", is_over);
+    assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+    host.flush_background();
+    assert!(is_empty(&root));
 }
 
 /// The browser comes back while the data root is emptied: that sign-in is part of what goes, in memory as
@@ -219,19 +360,7 @@ fn a_run_a_wake_was_starting_is_recorded_before_the_data_root_is_emptied_and_goe
     let root = TempRoot::new("clear-wake", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, window, _rt) = start(&outside, &root, &Arc::default());
-    let brief = AutomationTask {
-        id: AutomationId::new("brief").unwrap(),
-        name: String::from("brief"),
-        prompt: String::from("写一份晨报"),
-        enabled: true,
-        schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
-        catch_up: CatchUpPolicy::SkipMissed,
-        anchor: outside.clock.now_utc(),
-        next_due: None,
-        queued: None,
-    };
-    host.upsert_automation(brief).unwrap();
+    host.upsert_automation(hourly_brief(&outside)).unwrap();
     host.flush_background();
     let handing_over = outside.engine.inbox.hold();
     outside.clock.advance_millis(3_600_000);
@@ -261,7 +390,7 @@ fn a_clear_that_could_not_finish_says_so_after_an_account_change_and_finishes_th
     let root = TempRoot::new("clear-resume", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (tell, told) = channel();
-    let terminals = Arc::new(Terminals { left: AtomicUsize::new(1), told: Mutex::new(None) });
+    let terminals = Arc::new(Terminals { left: AtomicUsize::new(1), ..Terminals::default() });
     let (host, window, _rt) = start(&outside, &root, &terminals);
     sign_in(&host, &outside, window, SUBJECT);
     host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();

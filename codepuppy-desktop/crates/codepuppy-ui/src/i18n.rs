@@ -731,6 +731,10 @@ messages! {
         zh: "消息可能已保存但未确认，正在只读核实",
         en: "The message may be saved but isn’t confirmed yet. Checking without resending it."
     }
+    ConversationHeld = "conversation.held" {
+        zh: "引擎正在启动，就绪后自动发送",
+        en: "The engine is starting. Your message goes out once it’s ready."
+    }
     ConversationRejected = "conversation.rejected" {
         zh: "这条消息没有发送，草稿已保留，可以修改后重新发送",
         en: "This message wasn’t sent. Your draft is kept; edit it or send it again."

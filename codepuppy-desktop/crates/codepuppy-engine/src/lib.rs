@@ -23,7 +23,7 @@ pub mod storage;
 #[cfg(test)]
 mod test_support;
 
-pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, ReplayCatalogAdapter, decode_engine_models};
+pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, RegistersFor, ReplayCatalogAdapter};
 pub use client::{
     ClientTimeouts, EndpointError, EngineEndpoint, EngineHttpClient, EngineInfo, EventCursor, ExchangeFailure,
     HandshakeError, NotSentReason,

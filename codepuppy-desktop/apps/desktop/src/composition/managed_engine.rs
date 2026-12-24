@@ -1518,9 +1518,13 @@ impl EngineActivatorPort for ManagedEngineActivator {
             clock,
         };
         let connection = Arc::new(connection);
-        let registration =
-            LiveEngineRegistrationSource::new(connection.as_ref().clone(), spec.default_directory.clone())
-                .with_models_file(&self.layout);
+        let mut registration =
+            LiveEngineRegistrationSource::new(connection.as_ref().clone(), spec.default_directory.clone());
+        if let Some(account) = self.desk.credentials.account.get().cloned() {
+            let layout = self.layout.clone();
+            registration =
+                registration.with_models_file(&self.layout, Arc::new(move || account.registers_for(&layout)));
+        }
         let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
         lock(&self.running).insert(instance, Running { purpose: start.purpose, known: Arc::clone(&known) });
         Ok(EngineRuntimePorts {

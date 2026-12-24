@@ -667,7 +667,6 @@ mod conversation {
     #[test]
     fn a_chat_opened_again_reads_its_history_once_and_starts_the_engine_that_holds_it() {
         let root = TempRoot::new("c5-reopen", BuildChannel::Dev);
-        write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
         let outside = Outside::new(CountingEngine::managed());
         let host = outside.start(&root);
         let mut rt = runtime(host.open_window(Surface::Conversation), false);

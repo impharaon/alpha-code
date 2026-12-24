@@ -25,6 +25,7 @@ use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, ProviderId,
     ReasoningVariantId, SelectedInvalidReason, SendBlockReason,
 };
+use codepuppy_contracts::primitives::Sha256Digest;
 
 pub use catalog_wire::{
     BYOK_ADAPTERS, ByokAdapter, ByokCatalogEntryV2, ByokCatalogV2, ByokModelV2, CatalogWireError, MinPlan, Modality,
@@ -67,9 +68,26 @@ pub enum CatalogError {
     Invalid,
 }
 
-/// Read-only source of engine registration facts (live engine adapter or replay adapter).
+/// What an engine registers its models for. What it registered for another account or another
+/// configuration says nothing about the engine that would start now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisteredFor {
+    /// The account, by the name its rules are kept under; `None` while nobody is signed in.
+    pub account: Option<String>,
+    /// Of everything else that decides which models there are.
+    pub configuration: Sha256Digest,
+}
+
+/// Source of engine registration facts (live engine adapter or replay adapter).
 pub trait RegistrationSource: Send + Sync {
     fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError>;
+
+    /// Keeps what the engine that runs registered, together with what it registered that for, so that
+    /// the next run knows it before its engine starts. Without such an engine nothing is kept. It
+    /// writes a file, so it is never called from a frame.
+    fn keep(&self) -> Result<(), CatalogError> {
+        Ok(())
+    }
 }
 
 /// The models domain needs registration facts only.

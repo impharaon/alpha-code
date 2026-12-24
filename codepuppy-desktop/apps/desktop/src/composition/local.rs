@@ -416,6 +416,10 @@ impl RegistrationSource for SharedRegistration {
     fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
         self.0.snapshot()
     }
+
+    fn keep(&self) -> Result<(), CatalogError> {
+        self.0.keep()
+    }
 }
 
 /// The host clock handed to services that take a clock by value.

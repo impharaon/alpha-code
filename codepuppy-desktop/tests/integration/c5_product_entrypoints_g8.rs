@@ -257,7 +257,8 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Pro");
     let pro = model_key(ModelSource::Platform, PLATFORM, "deepseek-v4-pro");
     assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro.clone()));
-    assert_eq!(host.window_models(id_of(&rt)).send_block, None);
+    // Another account has another engine, which the open picker has just started.
+    until(&mut rt, "the models of its engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
     go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-models");
     choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Pro");

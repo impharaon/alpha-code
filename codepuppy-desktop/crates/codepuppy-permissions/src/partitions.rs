@@ -161,8 +161,11 @@ impl CapabilityRulesDocument {
     /// Takes every grant `which` is true of out of `partition`. Returns whether there was one.
     fn take_out(&mut self, partition: &PolicyPartition, which: impl Fn(&CapabilityGrant) -> bool) -> bool {
         let gone: Vec<_> = self.grants_for(partition).iter().filter(|grant| which(grant)).cloned().collect();
-        gone.into_iter()
-            .fold(false, |removed, grant| self.remove(partition, &PolicySelector::Capability(grant)) || removed)
+        let mut removed = false;
+        for grant in gone {
+            removed |= self.remove(partition, &PolicySelector::Capability(grant));
+        }
+        removed
     }
 }
 
@@ -255,7 +258,7 @@ mod tests {
         document.save(&newer, &[test, list]).unwrap();
         // Another copy of the repository has the engine's name of it, and what it allows is its own.
         let copy = partition_of(&project("prj_2"), None).unwrap();
-        document.save(&[copy.clone()], &[command("cargo test").1]).unwrap();
+        document.save(std::slice::from_ref(&copy), &[command("cargo test").1]).unwrap();
         // It is the file every reader of its format reads.
         document = CapabilityRulesDocument::decode(&document.encode().unwrap()).unwrap();
 

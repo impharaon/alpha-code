@@ -800,6 +800,14 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     for launch in shell.host.later_launches() {
         shell.take_launch(launch);
     }
+    let focused = tx.focused().map(str::to_owned);
+    if shell.host.leave_composition(shell.window, focused.as_deref())
+        && let Some(at) = focused
+    {
+        // Rune has the system end a composition once the keyboard moves, and has no call for it alone. Asked for,
+        // the keyboard goes to the box of a text through what a screen reader finds there.
+        tx.focus(at, tx.focus_visible());
+    }
     shell.host.settle_composition(shell.window);
     shell.host.follow_terminal_focus(shell.window, tx.focused());
     shell.host.run_due_work();
@@ -820,6 +828,10 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
 /// Input method events for the text fields the window draws itself.
 fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     let focused = tx.focused();
+    if shell.host.composed_at(shell.window).is_some_and(|at| focused != Some(at)) {
+        // The system ended it as the keyboard went, which is what it says now.
+        shell.host.leave_composition(shell.window, focused);
+    }
     if shell.host.ime_in_terminal(shell.window, event, focused) {
         return true;
     }

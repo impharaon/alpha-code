@@ -26,8 +26,8 @@ impl HostCore {
         };
         let mut nodes: BTreeMap<Place, Node> =
             Place::ALL.into_iter().filter_map(|place| Some((place, self.draw(place, &drawing)?))).collect();
-        if let Some((field, preedit)) = &state.page_composing {
-            nodes.values_mut().for_each(|node| node.show_composition(field, preedit));
+        if let Some(open) = &state.page_composing {
+            nodes.values_mut().for_each(|node| node.show_composition(open.field, &open.shown));
         }
         Some(Places { nodes, workspace, sidebar })
     }

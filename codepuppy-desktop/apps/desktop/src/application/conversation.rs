@@ -83,6 +83,10 @@ pub(crate) struct ConversationWindow {
 struct Composition {
     /// The draft it was begun in, whatever chat the window goes to; `None` without a folder open.
     of: Option<DraftKey>,
+    /// The key of the box it was begun at.
+    at: &'static str,
+    /// The system was told to end it.
+    ends: bool,
     /// Empty once it ended: what it comes to is said with that, before the window is polled again.
     text: String,
 }
@@ -98,6 +102,11 @@ impl ConversationWindow {
     pub(crate) fn preedit(&self, key: Option<&DraftKey>) -> Option<&str> {
         let open = self.composing.as_ref().filter(|open| open.of.as_ref() == key)?;
         (!open.text.is_empty()).then_some(open.text.as_str())
+    }
+
+    /// The key of the box something is composed at for a draft.
+    pub(crate) fn composed_at(&self) -> Option<&'static str> {
+        self.composing.as_ref().filter(|open| !open.text.is_empty()).map(|open| open.at)
     }
 
     pub(crate) const fn unsent(&self) -> Option<SendNotice> {
@@ -432,9 +441,11 @@ impl HostCore {
     /// begun in the draft of now.
     pub(super) fn compose_draft(&mut self, window: WindowId, text: String) {
         let now = self.draft_key(window);
+        let is_chat = self.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Conversation);
+        let at = if is_chat { feature_conversation::COMPOSER } else { feature_models::DRAFT_KEY };
         if let Some(part) = self.own::<ConversationScope>().window(window) {
             if part.composing.as_ref().is_none_or(|open| open.text.is_empty()) && !text.is_empty() {
-                part.composing = Some(Composition { of: now, ..Composition::default() });
+                part.composing = Some(Composition { of: now, at, ..Composition::default() });
             }
             if let Some(open) = part.composing.as_mut() {
                 open.text = text;
@@ -447,6 +458,25 @@ impl HostCore {
         if let Some(part) = self.own::<ConversationScope>().window(window) {
             part.composing = None;
         }
+    }
+
+    /// Whether the box `window` composes at is of the draft `now` instead of the one it was begun in. Said once: the
+    /// system is told then to end the composition, and what it had to say before it heard that is of the old draft.
+    pub(super) fn ends_for(&mut self, window: WindowId, now: &DraftKey) -> bool {
+        self.own::<ConversationScope>().window(window).and_then(|part| part.composing.as_mut()).is_some_and(|open| {
+            let is_other = !open.text.is_empty() && open.of.as_ref().is_some_and(|of| of != now);
+            is_other && !std::mem::replace(&mut open.ends, true)
+        })
+    }
+
+    /// Takes what `window` composes for a draft that the keyboard is not in `now`, with that draft.
+    pub(super) fn leave_draft(&mut self, window: WindowId, now: Option<&DraftKey>) -> Option<(DraftKey, String)> {
+        let is_left = |open: &mut Composition| {
+            !open.text.is_empty() && open.of.as_ref().is_some_and(|of| open.ends || Some(of) != now)
+        };
+        let left = self.own::<ConversationScope>().window(window)?.composing.take_if(is_left)?;
+        self.windows.redraw(window);
+        Some((left.of?, left.text))
     }
 
     /// What the input method had to say of a composition that ended was said.
@@ -896,6 +926,26 @@ impl HostCore {
         let asked = self.elicitation_in(window).filter(|asked| asked.is_open())?;
         let (_, asked_for) = asked.active().into_iter().find(|(index, _)| *index == field)?;
         Some((PageTextField::Elicitation(field), asked.typed(&asked_for.key).to_owned()))
+    }
+
+    /// The question on the page of `window` the field keyed `key` is of.
+    pub(super) fn question_at(&self, window: WindowId, key: &str) -> Option<ElicitationRequestId> {
+        self.elicitation_text(window, key)?;
+        Some(self.elicitation_in(window)?.prompt.id.clone())
+    }
+
+    /// Adds `typed` to the field keyed `key` of the question `id`, whichever chat a window shows.
+    pub(super) fn type_answer(&mut self, id: ElicitationRequestId, key: &str, typed: &str) {
+        let asked = self.conversation.snapshot().elicitations.get(&id);
+        let text = asked.zip(feature_conversation::elicitation_field(key)).and_then(|(asked, field)| {
+            let (_, asked_for) = asked.active().into_iter().find(|(index, _)| *index == field)?;
+            Some((field, format!("{}{}", asked.typed(&asked_for.key), input::single_line(typed))))
+        });
+        // One that is over meanwhile takes nothing.
+        let Some((field, text)) = text else { return };
+        let edit = ElicitationEdit::Type(text);
+        self.conversation.session.apply(codepuppy_session::Command::EditElicitation { id, field, edit }).ok();
+        self.kernel.redraw();
     }
 
     /// Fills in the field at index `field` of the question `window` shows.

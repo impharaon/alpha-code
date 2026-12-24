@@ -261,6 +261,11 @@ impl RootOwnership {
         Self(Arc::new(Owned { root: root.clone(), notes, children, _hold: hold }))
     }
 
+    /// The data root this is about, where the path it was claimed by led to then.
+    pub fn directory(&self) -> &Path {
+        &self.0.root.canonical
+    }
+
     /// Whether `path` leads to the data root this is about.
     pub fn is_of(&self, path: &Path) -> bool {
         let Owned { root, .. } = &*self.0;

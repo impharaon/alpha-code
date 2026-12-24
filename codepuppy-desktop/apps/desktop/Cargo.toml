@@ -150,6 +150,13 @@ path = "../../tests/scenarios/on_screen_t05.rs"
 harness = false
 test = false
 
+# It draws one page into a file for `scripts/native-package/shot.ts`, which names it.
+[[test]]
+name = "native_page"
+path = "../../tests/scenarios/native_page.rs"
+harness = false
+test = false
+
 [[test]]
 name = "candidate_packaging_and_backup"
 path = "../../tests/integration/candidate_packaging_and_backup.rs"

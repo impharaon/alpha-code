@@ -61,17 +61,27 @@ macOS 26.3.1 arm64、Bun 1.4.4、Rust 1.100.1。连续三次全部通过，每�
 | 条件 | 证明 | 结论 |
 | --- | --- | --- |
 | G1 | `multi_window_settings` 的 `two_windows_and_background_requesters_…`、`the_engine_keeps_its_last_good_config_…`；`codepuppy-settings` 的 `a_stale_submission_…`；`projection` 的 `malformed_commas_…`；门禁用例 `G1: all 68 live LAYER_LAYOUT paths…` | 通过 |
-| G2 | 重叠归属：门禁用例 `G2 & G3: authority overlap…`。退役 ID：试改绑定，`t00_baseline` 与快照校验都拒绝 | 部分。另写默认解析见「架构反例」 |
+| G2 | 重叠归属：门禁用例 `G2 & G3: authority overlap…`。退役 ID：试改绑定，`t00_baseline` 与快照校验都拒绝。另写默认解析：见「架构反例」 | 通过 |
 | G3 | `wire.cases.ts` 的枚举增减、契约分级、未答复不查等反例；`host_convergence` 的 `a_send_that_is_not_taken_…`；本场景 B | 通过 |
-| G4 | 页面依赖存储、业务依赖 Rune、契约反向依赖：试改均被拒绝。改名与条件编译：门禁用例 `G4 R5 & E6…`、`G4 E5…`。端口替换：`port_swap` | 部分。重复订阅见「架构反例」 |
+| G4 | 页面依赖存储、业务依赖 Rune、契约反向依赖：试改均被拒绝。改名与条件编译：门禁用例 `G4 R5 & E6…`、`G4 E5…`。端口替换：`port_swap`。重复订阅：见「架构反例」 | 通过 |
 | 固定可构建边界 | macOS：在空目录离线构建整个工作区通过，41 秒。上游 SHA、Rune 与依赖：`check.ts`、`t00_baseline` | 部分。Windows 构建**缺** |
 | 原生纵向样板 | 无头窗口：`vertical_slice_journey`（中文输入、明暗、选择器、BYOK、阻止发送、草稿）、`port_swap` | 部分。两端屏幕上的真实窗口都**缺** |
 | 设置跨窗与重启 | `two_windows_and_background_requesters_…`（queue→steer、字号、更新器、缩放、端点、换渠道）、`channel_isolation`、本场景 A | 通过 |
-| 决定权反例 | 重叠与退役同 G2。投影不改用户文件：`the_engine_keeps_its_last_good_config_…`。审批：`foundation_proof_c5` 的四档权限用例 | 部分。旧端绕过审批的执行样本没有重跑 |
-| 架构反例 | 第二个页面入口、重复端口、缺失能力映射、改名绕过均被拒绝 | 部分，**缺两项**：在应用、绑定或页面里加一个自选默认模型的函数，在应用里另建一条事件订阅，试改后 G1～G8 都放行。单条事件流只有运行时证明：`every_subscriber_shares_one_stream`、`foundation_proof_c5` |
+| 决定权反例 | 重叠与退役同 G2。投影不改用户文件：`the_engine_keeps_its_last_good_config_…`。审批：`foundation_proof_c5` 的四档权限用例。绕过审批：旧端样本与原生重放，见表后 | 通过 |
+| 架构反例 | 第二个页面入口、重复端口、缺失能力映射、改名绕过均被拒绝。自选默认模型：门禁用例 `G5: only the models domain…`，18 种写法被拒绝，8 种合法写法放行。第二条事件订阅：`G5: the engine's events have one subscription…`，12 种写法被拒绝，运行时另有 `every_subscriber_shares_one_stream`。两者加进真实源码的应用、绑定、装配和页面后同样被拒绝：`G5: in the real tree…`。关掉这两条规则，三个用例都失败 | 通过 |
 | 可复制的交接 | 命令见上。第二个只读使用点是 `DesktopHost::status`（`vertical_slice_journey`），影响范围由 `impact.ts` 的用例覆盖 | 通过 |
 
-因此 T05 在本修订上**还不能整项关闭**。
+G2、G4、决定权反例和架构反例原有的三个缺口在 `b656573c04` 上补齐，产品代码与 `8cac805288` 相同。`native-architecture.fast.test.ts` 232 个用例和 `check.ts` 在那里通过。
+
+**绕过审批**　计划没有写明是哪一份旧端样本。这里取执行权限设计 EP-03 列出的[引擎库植入样本](../../../packages/ui-mac/src/main/engine-db-records.engine.cases.ts)：往引擎数据库写入一条已存批准、一条会话放行规则和一个带连接器的 wellknown 来源。
+
+- 旧端样本重跑，3 条通过。
+- 原生端由 [candidate_core_journey](../../../codepuppy-desktop/tests/scenarios/candidate_core_journey.rs) 重放同样三种植入，经正式装配、窗口按键和仓内引擎，通过，35 秒。写入批准和放行规则后，下一条命令仍弹出审批卡，拒绝后没有执行。植入的连接器没有启动。
+- 反向验证：临时让引擎采用会话行里的放行规则，命令不经审批直接执行，原生用例失败。已还原。
+
+仓内引擎从源码启动，不进围栏。对话里的命令在围栏内也能写入这个数据库，这一段只有旧端样本证明。候选包上的重放仍归 T16。
+
+还缺两项：Windows 构建，以及 macOS 和 Windows 屏幕上的真实窗口。因此 T05 **还不能整项关闭**。
 
 ## 没有证明的
 

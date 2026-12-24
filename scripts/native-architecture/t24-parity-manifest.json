@@ -72,7 +72,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
       "evidenceLevel": "⑤",
       "status": "partial-with-gap",
-      "gap": "输入框里不能切换目录，也没有草稿标签页。"
+      "gap": "新建对话时，输入框里不能切换目录，也没有草稿标签页。"
     },
     {
       "id": "route.session",

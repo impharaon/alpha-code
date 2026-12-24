@@ -78,7 +78,7 @@ export const SURFACES: Record<string, Binding> = {
         'let session = desk.host.chat(one).unwrap().session.expect("the chat has its session");',
       ],
     },
-    seen: ["NEW_CHAT"],
+    seen: ["NEW_CHAT", "NEW_CHAT_KEY"],
     says: { gap: "新建对话" },
   },
   "route.session": {

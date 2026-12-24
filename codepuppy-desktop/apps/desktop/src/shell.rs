@@ -745,9 +745,9 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
                 shell.host.frame_intent(shell.window, intent);
             })
-            // While an input method has something open, for whichever chat, Rune passes over [`typed_key`]: what
-            // is typed is heard here. A key that one left has changed nothing, and is left here again.
-            .on_key(typed_key)
+            // While an input method has something open, for whichever chat, Rune asks no window but only what has
+            // the focus: what is typed is heard here. A key that was left has changed nothing, and is left again.
+            .on_key_preview(typed_key)
             .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
                 if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
                     return;

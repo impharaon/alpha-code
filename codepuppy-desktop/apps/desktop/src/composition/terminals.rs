@@ -16,13 +16,14 @@ use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_platform::proxy::proxy_variables;
 use codepuppy_platform::pty::{SessionTerms, SystemPtySupervisor};
 use codepuppy_platform::{
-    FencePolicySpec, HostTarget, PtyError, compile_seatbelt_profile, directory_identity, host_target, xdg_environment,
+    FencePolicySpec, HostTarget, PtyError, compile_seatbelt_profile, directory_identity, host_target, restat_within,
+    xdg_environment,
 };
 use codepuppy_storage::PolicyJsonStores;
 
 use super::account_link::AccountLink;
 use super::egress::{EngineEgress, WayOut};
-use super::local::data_root_fence;
+use super::local::{FOLDERS_ANSWER, data_root_fence};
 
 /// What zsh, the system's login shell, writes of its history: the file, the one it replaces it with
 /// and the lock of both (row W8 of `packages/ext/host/main/process-fence-profile.ts`).
@@ -52,6 +53,11 @@ fn terms(
     }
     let variables = way_out.map(|out| proxy_variables(out.port, Some(&out.credential))).unwrap_or_default();
     let env = variables.into_iter().map(|(name, value)| (OsString::from(name), OsString::from(value))).collect();
+    // A shell starts in its folder: where that does not answer there is nothing to start, now or later.
+    let answer = folder.to_str().and_then(|folder| restat_within(&[folder], FOLDERS_ANSWER).pop());
+    if answer.is_some_and(|answer| answer.is_none()) {
+        return Err(PtyError::Spawn(io::ErrorKind::TimedOut));
+    }
     let folder = real(folder)?;
     let mut spec = start(folder.clone()).ok_or_else(refused)?;
     spec.writable_roots.push(folder);

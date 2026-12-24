@@ -35,7 +35,7 @@ use codepuppy_platform::fence::{is_there, real_path};
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
     FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, restat_directory,
-    xdg_environment,
+    restat_within, xdg_environment,
 };
 use codepuppy_preview::{
     AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
@@ -206,6 +206,23 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoo
     pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(real_path)
 }
 
+/// How long a fence waits for the folders the user granted.
+pub(super) const FOLDERS_ANSWER: Duration = Duration::from_secs(2);
+
+/// Which of `folders`, which the user granted, are open: those that still are what they were then, as `found`
+/// says. One whose drive does not answer stays granted. What is known of it is its real path of that time, and a
+/// fence goes by real paths: whatever a link leads to by now is open by its own path or not at all.
+fn still_opened(
+    folders: &[CanonicalDirectory],
+    found: Vec<Option<Result<DirectoryStat, DirectoryStatFailure>>>,
+    listed: &ProtectedRoots,
+) -> impl Iterator<Item = CanonicalDirectory> {
+    folders.iter().zip(found).filter_map(|(folder, found)| match found {
+        Some(found) => found.ok()?.still_opened(folder.as_str(), listed),
+        None => (!listed.closes(folder)).then(|| folder.clone()),
+    })
+}
+
 /// The fence everything that works for the user in this data root starts from: it writes `scratch`,
 /// the temporary folders and `folders`, which the user granted. The data root, whose real folder is
 /// `data_root`, stays read-only, what is protected stays closed in every folder that is granted and
@@ -237,11 +254,9 @@ pub(super) fn data_root_fence_of(
     let listed = protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home);
     let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
     let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().ok()?;
-    for folder in folders.iter().map(CanonicalDirectory::as_str) {
-        let found = restat_directory(folder).ok();
-        if let Some(folder) = found.and_then(|found| found.still_opened(folder, &listed))
-            && !writable_roots.contains(&folder)
-        {
+    let looked: Vec<_> = folders.iter().map(CanonicalDirectory::as_str).collect();
+    for folder in still_opened(folders, restat_within(&looked, FOLDERS_ANSWER), &listed) {
+        if !writable_roots.contains(&folder) {
             writable_roots.push(folder);
         }
     }
@@ -624,6 +639,18 @@ mod tests {
         let storage = codepuppy_engine::resolve_engine_storage(&layout, &roots, None).unwrap();
         let configuration = sorted(vec![at(&storage.config), at(&storage.data.join(TOOL_POLICY_FOLDER))]);
         assert_eq!(listed.configuration(), configuration);
+    }
+
+    /// The drive of a folder the user granted may be away when an engine or a terminal starts.
+    #[test]
+    fn a_granted_folder_that_does_not_answer_stays_open_by_its_real_path_and_a_protected_one_closed() {
+        let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
+        let listed = ProtectedRoots::new(vec![folder("/data")]);
+        let [silent, moved, missing, own] = ["/share/project", "/work/link", "/work/gone", "/data/engine"].map(folder);
+        let elsewhere = DirectoryStat { canonical_dir: folder("/elsewhere"), device_id: 1, inode_id: 2 };
+        let found = vec![None, Some(Ok(elsewhere)), Some(Err(DirectoryStatFailure::Missing)), None];
+        let open: Vec<_> = still_opened(&[silent.clone(), moved, missing, own], found, &listed).collect();
+        assert_eq!(open, [silent]);
     }
 
     #[test]

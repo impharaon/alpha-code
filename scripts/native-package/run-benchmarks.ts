@@ -29,7 +29,7 @@ const RUN_TEST = "a_run_measures_every_duration_and_counts_every_invariant_as_ze
 /** Begins the line that holds what a run measured. */
 const MEASURED = "T25-RUN "
 const PATIENCE_MS = 180_000
-const REPORT_FILE = "t25-benchmarks.json"
+export const REPORT_FILE = "t25-benchmarks.json"
 
 const now = () => performance.timeOrigin + performance.now()
 

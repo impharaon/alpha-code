@@ -8,8 +8,9 @@
 //! starts is the world around them ([`scene`]): the models, the platform, the key store and the folder. A start
 //! knows of the one before it what lies on the disk, and which sessions to expect there.
 //!
-//! The engine is the one of this repository. In front of its port stands a [door](DOOR), which writes down what the
-//! engine is asked and can be told to break the network: nothing in the host is replaced for that.
+//! The engine is the one of this repository, or that of a candidate (`tests/support/candidate.rs`). In front of its
+//! port stands a [door](DOOR), which writes down what the engine is asked and can be told to break the network:
+//! nothing in the host is replaced for that.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -180,10 +181,9 @@ impl Shared {
         Door { log: self.folder.join("asked-of-the-engine"), away: self.folder.join("away") }
     }
 
-    /// The engine of this repository behind its door.
+    /// The engine behind its door.
     fn engine(&self) -> EngineInstall {
-        let (engine, source) = engine_of(&self.folder);
-        assert_eq!(source, "repository", "these scenes are about the engine of the sources");
+        let (engine, _) = engine_of(&self.folder);
         let Door { log, away } = self.door();
         let entry = self.folder.join("app/door.ts");
         let names = json!([engine.entry, log, away]);

@@ -1597,6 +1597,17 @@ const NATIVE_PLACES: Record<string, (citation: string) => Record<string, string>
     "docs/verification/2027-05-06-without-a-readme/facts.json": JSON.stringify({ by: "scripts/native-package/verify-candidate.ts", rule: text }),
   }),
   "docs/verification/native-without-a-date.md": text => ({ "docs/verification/native-without-a-date.md": record("scope: shared\n", text) }),
+  // Beside what was there before the native desktop, a new file is its own.
+  "docs/verification/assets/native-proof.md": text => ({ "docs/verification/assets/native-proof.md": record("scope: native\n", text) }),
+  "docs/verification/2026-07-17-req103-l2/facts.json": text => ({
+    "docs/verification/2026-07-17-req103-l2/facts.json": JSON.stringify({ by: "scripts/native-package/verify-candidate.ts", rule: text }),
+  }),
+  // What the engine loads is of the desktop, in whatever language: `managed.rs` embeds this one.
+  "codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs": text => ({
+    "codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs": "// " + text,
+  }),
+  "codepuppy-desktop/crates/x/testdata/generate.ts": text => ({ "codepuppy-desktop/crates/x/testdata/generate.ts": "// " + text }),
+  "codepuppy-desktop/Info.plist": text => ({ "codepuppy-desktop/Info.plist": `<!-- ${text} -->` }),
   "scripts/native-package/sbom.ts": text => ({ "scripts/native-package/sbom.ts": "// " + text }),
   "scripts/native-sdk-probe/t12-client.rs": text => ({ "scripts/native-sdk-probe/t12-client.rs": "// " + text }),
   "scripts/native-tomorrow/run.ts": text => ({ "scripts/native-tomorrow/run.ts": "// " + text }),
@@ -1621,7 +1632,7 @@ test("G11: a record that does not say whose it is fails by its name, and another
   const named = /docs\/verification\/2027-07-08-somebody does not say whose it is/
   for (const header of ["", "scope:\n", "scope: nativ\n"])
     expect(() => g11Of({ "docs/verification/2027-07-08-somebody/README.md": record(header, "It works.") }), header).toThrow(named)
-  expect(() => g11Of({ "docs/verification/2027-07-08-somebody/shot.txt": "It works." })).toThrow(named)
+  expect(() => g11Of({ "docs/verification/2027-07-08-somebody/shot.txt": "It works." })).toThrow("2027-07-08-somebody/shot.txt does not say whose it is")
 
   // Another line's record, a record from before the native desktop, and a native record that another one replaced.
   const retired = "Required by ADR-040#all-host-code"
@@ -1634,21 +1645,17 @@ test("G11: a record that does not say whose it is fails by its name, and another
   expect(() => g11Of({ "docs/verification/2027-07-08-engine/README.md": both })).toThrow("retired")
 })
 
-test("G11: the closed list of older records hides nothing native", () => {
-  const listed = spawnSync("git", ["ls-files", "-z", "--", ...older.records.map(name => "docs/verification/" + name)], { cwd: repoRoot, encoding: "utf8" })
-  const files = listed.stdout.split("\0").filter(Boolean)
-  expect(new Set(files.map(file => file.split("/")[2]))).toEqual(new Set(older.records))
-  // Were they not on it, each would have to say whose it is, and none would be read as native.
-  const copies = Object.fromEntries(files.filter(file => /\.(md|json|ts|txt)$/.test(file)).map(file =>
-    [file.replace(/^docs\/verification\/([^/]+)/, (_, name: string) => "docs/verification/copy-of-" + name), readFileSync(join(repoRoot, file), "utf8")]))
-  const said = (() => {
-    try {
-      return g11Of(copies)
-    } catch (error) {
-      return String(error)
-    }
-  })()
-  for (const name of new Set(Object.keys(copies).map(file => file.split("/")[2]))) expect(said, name).toContain(`docs/verification/${name} does not say whose it is`)
+test("G11: the closed list of older files holds only what is there and says nothing of the native desktop", () => {
+  expect(older.files.filter(file => !existsSync(join(repoRoot, "docs/verification", file)))).toEqual([])
+  const read = readG11Files(repoRoot, decisionRegistry)
+  expect(older.files.filter(file => read.has("docs/verification/" + file))).toEqual([])
+  // A file on it is excused from saying whose it is, not from being read once it says that it is native.
+  const listed = "docs/verification/2026-07-06-realmachine-vnext3-plan.md"
+  expect(() => g11Of({ [listed]: record("scope: native\n", "ADR-999#runtime") })).toThrow(listed + ":7: ADR-999#runtime: unknown decision")
+  // Whatever is put beside them says it, or fails by its name. A picture has no text to cite anything in.
+  for (const file of ["docs/verification/assets/later.md", "docs/verification/2026-07-17-req103-l2/later.txt"])
+    expect(() => g11Of({ [file]: "It works. ADR-999#runtime" }), file).toThrow(`${file} does not say whose it is`)
+  expect(g11Of({ "docs/verification/assets/later.png": "\x89PNG\0ADR-999#runtime" })).toEqual({ files: 0, cited: 0 })
 })
 
 test("G11: citations of clauses in force pass, whatever scope they name", () => {

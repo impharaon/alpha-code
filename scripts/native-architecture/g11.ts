@@ -18,14 +18,8 @@ type Citation = { owner?: string; ref: string; broken?: string }
 
 const REGISTRY = "docs/decisions/adr-registry.json"
 const INDEX = "docs/decisions/DECISIONS.md"
-/** Git pathspecs of every source, gate and script of the native desktop. */
-const SOURCES = [
-  ":(glob)codepuppy-desktop/**/*.rs",
-  ":(glob)codepuppy-desktop/**/*.toml",
-  ":(glob)codepuppy-desktop/**/*.md",
-  ":(glob)scripts/native-*/**",
-  ":(glob)scripts/*native*",
-]
+/** Git pathspecs of what belongs to the native desktop: its workspace, its gates and its scripts. Each text file there is read, of any kind. */
+const SOURCES = [":(glob)codepuppy-desktop/**", ":(glob)scripts/native-*/**", ":(glob)scripts/*native*"]
 /** Every file or folder in it is one verification record: its documents and the machine-readable evidence beside them. */
 const RECORDS = "docs/verification"
 /** What only a record of the native desktop speaks of: its sources, its scripts and its specification. */
@@ -46,11 +40,17 @@ export function readDecisionRegistry(root: string): DecisionRegistry {
   return { external, decisions, scopes: read(REGISTRY.replace(/\.json$/, ".schema.json")).$defs.scope.enum }
 }
 
-/** The files at `pathspecs`, tracked or new, by repository path. */
-function list(root: string, pathspecs: string[]) {
+/** The text files at `pathspecs`, tracked or new, by repository path. A picture or a document in bytes cites nothing. */
+function textsAt(root: string, pathspecs: string[]) {
   const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...pathspecs],
     { cwd: root, encoding: "utf8", maxBuffer: 1 << 26 })
-  return [...new Set(listed.split("\0"))].filter(file => file && existsSync(join(root, file)))
+  const files = new Map<string, string>()
+  for (const file of new Set(listed.split("\0"))) {
+    if (!file || !existsSync(join(root, file))) continue
+    const text = readFileSync(join(root, file), "utf8")
+    if (!text.includes("\0")) files.set(file, text)
+  }
+  return files
 }
 
 /**
@@ -68,19 +68,25 @@ function isCurrentNative(name: string, files: Map<string, string>, scopes: strin
 
 /** The files G11 reads, keyed by repository path. Throws the name of every record that does not say whose it is. */
 export function readG11Files(root: string, { scopes }: Pick<DecisionRegistry, "scopes">) {
-  const read = (paths: string[]) => new Map(paths.map(file => [file, readFileSync(join(root, file), "utf8")]))
-  const files = read(list(root, SOURCES))
-  const older = new Set(before.records)
+  const files = textsAt(root, SOURCES)
+  // The README.md of a record speaks for all of it. Where there is none, or one from before the native desktop, every file is its own.
+  const older = new Set(before.files)
+  const written = textsAt(root, [RECORDS])
+  const records = Map.groupBy(written, ([path]) => {
+    const file = path.slice(RECORDS.length + 1)
+    const place = file.split("/")[0]!
+    const spokenFor = written.has(`${RECORDS}/${place}/README.md`) && !older.has(`${place}/README.md`) && !older.has(file)
+    return spokenFor ? place : file
+  })
   const unowned: string[] = []
-  for (const [name, paths] of Map.groupBy(list(root, [RECORDS]), file => file.split("/")[2]!)) {
-    if (older.has(name)) continue
-    const record = read(paths)
+  for (const [name, texts] of records) {
+    const record = new Map(texts)
     const current = isCurrentNative(name, record, scopes)
-    if (current === undefined) unowned.push(`${RECORDS}/${name}`)
+    if (current === undefined && !older.has(name)) unowned.push(`${RECORDS}/${name}`)
     if (current) for (const [file, text] of record) files.set(file, text)
   }
   assert(unowned.length === 0, "G11 cannot tell which record to read:\n" + unowned.map(name =>
-    `  ${name} does not say whose it is: write \`scope: native\`, or one of ${scopes.join(", ")}, in its front matter`).join("\n"))
+    `  ${name} does not say whose it is: write \`scope: native\`, or one of ${scopes.join(", ")}, in its front matter, or keep it in a record that does`).join("\n"))
   return files
 }
 

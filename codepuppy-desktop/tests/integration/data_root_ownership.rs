@@ -21,6 +21,7 @@ mod wave2;
 
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
@@ -40,7 +41,9 @@ use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostConfig, HostEnvironment, HostSeams, LaunchMode, LaunchOptions, Surface,
     WaitingWindow, WindowShell, claim_data_root, compose_for_profile, launch_config, run_at,
 };
-use codepuppy_platform::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance, claim_root};
+use codepuppy_platform::{
+    ELECTRON_DATA_DIRS, HandedLaunch, InstanceClaim, RunningInstance, claim_instance, claim_root,
+};
 use codepuppy_ui::host::{App, Env};
 use feature_settings::SettingsSectionTab;
 use processes::{ENDS_WITHIN, Started, open_application};
@@ -637,6 +640,40 @@ fn the_engine_of_a_process_that_died_ends_before_another_starts() {
     assert_eq!(started.len(), 2);
     assert_eq!((started[0].0, &started[1].1), (left, &Vec::new()), "two engines ran on one data root");
     assert!(!runs(started[1].0));
+}
+
+/// The data of the released client is not this application's. It is refused with a window and without one, by
+/// its name and through a link, before anything there is taken over, and stays as it is.
+#[test]
+fn the_data_root_of_the_released_client_is_never_taken_over() {
+    let computer = TempRoot::new("ownership-released", BuildChannel::Dev);
+    let released = ELECTRON_DATA_DIRS.map(|name| computer.path.join(name));
+    for root in &released {
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("default.dat"), "its settings").unwrap();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let link = computer.path.join("link");
+    std::os::unix::fs::symlink(&released[0], &link).unwrap();
+    let seen = || {
+        let modes =
+            released.iter().map(|root| std::fs::metadata(root).unwrap().permissions().mode()).collect::<Vec<_>>();
+        (written(&computer.path), modes, std::fs::read_dir(&released[0]).unwrap().count())
+    };
+    let before = seen();
+    let below = [released[1].join("nested"), link.clone(), link.join("not-there-yet")];
+    for root in released.iter().chain(&below) {
+        for mode in ["--headless-smoke", "--engine-smoke"] {
+            let run = without_a_window(root, mode);
+            let error = String::from_utf8_lossy(&run.stderr);
+            assert_eq!(run.status.code(), Some(1), "{mode} on {}: {error}", root.display());
+            assert!(error.contains("the data root lies inside the live Electron client's root"), "{mode}: {error}");
+        }
+        let mut window = open_application(Path::new(PROGRAM), root.to_str().unwrap(), &[]);
+        let ended = window.ended(ENDS_WITHIN, || {}).expect("it opened on the data of the released client");
+        assert_eq!(ended.code(), Some(1), "{}", root.display());
+        assert_eq!(seen(), before, "{} was changed", root.display());
+    }
 }
 
 /// A place that cannot be told from another is not opened: nobody knows who else writes there.

@@ -14,8 +14,8 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_platform::{
-    DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, RootOwnership, RunningInstance, claim_instance,
-    claim_root, directory_identity, host_target, prepare_channel_root,
+    DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, RootOwnership, RootPreparationError, RunningInstance,
+    claim_instance, claim_root, directory_identity, host_target, prepare_channel_root,
 };
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{App, Env, single_instance, url_schemes};
@@ -275,9 +275,13 @@ pub fn claim_data_root(options: &LaunchOptions) -> Result<InstanceClaim, LaunchE
     Ok(claim)
 }
 
-/// Runs `claim` on the data root of `layout`, which is there from now on where it can be.
+/// Runs `claim` on the data root of `layout`, which is there from now on where it can be. One of the released
+/// client is refused before anybody claims it. Whatever else is wrong with a root shows when it is used.
 fn on_prepared_root<T>(layout: &DataRootLayout, claim: impl FnOnce(&Path) -> io::Result<T>) -> Result<T, LaunchError> {
     let prepared = prepare_channel_root(layout);
+    if let Err(released @ RootPreparationError::ElectronRoot(_)) = prepared {
+        return Err(LaunchError::DataRoot(released.to_string()));
+    }
     claim(layout.root.as_path()).map_err(|error| {
         let reason = prepared.map_or_else(|refused| refused.to_string(), |()| error.to_string());
         LaunchError::DataRoot(reason)

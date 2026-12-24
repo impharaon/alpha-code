@@ -2,7 +2,7 @@
 //! This is the only place that reads the home directory and XDG variables.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutError, XdgEnvironment};
 
@@ -68,16 +68,24 @@ pub enum RootPreparationError {
     NotOwnerOnly,
 }
 
+/// The live Electron client root `path` lies in, as it is spelled. The names are compared
+/// case-insensitively because the default macOS volume is case-insensitive.
+fn electron_root(path: &Path) -> Option<&'static str> {
+    path.components().find_map(|component| {
+        let name = component.as_os_str().to_string_lossy();
+        ELECTRON_DATA_DIRS.into_iter().find(|electron| name.eq_ignore_ascii_case(electron))
+    })
+}
+
 /// Creates the channel data root and restricts it to the current user. A root inside a live
-/// Electron client root is refused before anything is created (AC-16, BR-16); the names are
-/// compared case-insensitively because the default macOS volume is case-insensitive.
+/// Electron client root, by its name or through a link, is refused before anything is created
+/// (AC-16, BR-16).
 pub fn prepare_channel_root(layout: &DataRootLayout) -> Result<(), RootPreparationError> {
     let root = layout.root.as_path();
-    for component in root.components() {
-        let name = component.as_os_str().to_string_lossy();
-        if let Some(electron) = ELECTRON_DATA_DIRS.iter().find(|electron| name.eq_ignore_ascii_case(electron)) {
-            return Err(RootPreparationError::ElectronRoot(electron));
-        }
+    // Of a root that is not there yet, the directory it would be made in.
+    let leads_to = root.ancestors().find_map(|directory| directory.canonicalize().ok());
+    if let Some(electron) = electron_root(root).or_else(|| electron_root(&leads_to?)) {
+        return Err(RootPreparationError::ElectronRoot(electron));
     }
     std::fs::create_dir_all(root).map_err(|error| RootPreparationError::Io(error.kind()))?;
     restrict_directory_to_owner(root).map_err(|error| RootPreparationError::Io(error.kind()))?;

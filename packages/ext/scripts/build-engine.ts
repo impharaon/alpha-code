@@ -80,7 +80,8 @@ const config = mainConfig({
 let undiciCopies = 0
 let certificateSenders = 0
 config.plugins = [
-  ...(buildId && BUILDS[buildId] === "rust" ? [rustAiSdk()] : []),
+  // Its package has no Vite of its own, so what its resolver gives back is typed as unknown there.
+  ...(buildId && BUILDS[buildId] === "rust" ? [rustAiSdk() as NonNullable<typeof config.plugins>[number]] : []),
   packageManagerScannerPlugin(),
   {
     name: "codepuppy:v1-migration-on-node",

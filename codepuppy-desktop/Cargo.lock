@@ -180,6 +180,8 @@ dependencies = [
  "codepuppy-permissions",
  "codepuppy-preview",
  "codepuppy-workspace",
+ "raw-window-handle",
+ "rune-objc",
  "serde",
  "serde_json",
  "thiserror",

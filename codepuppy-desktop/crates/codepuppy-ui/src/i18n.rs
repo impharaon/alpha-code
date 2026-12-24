@@ -188,6 +188,10 @@ messages! {
     SettingsThemeSystem = "settings.theme.system" { zh: "跟随系统", en: "Match system" }
     SettingsThemeLight = "settings.theme.light" { zh: "浅色", en: "Light" }
     SettingsThemeDark = "settings.theme.dark" { zh: "深色", en: "Dark" }
+    SettingsThemeUnsaved = "settings.theme.unsaved" {
+        zh: "没有保存，只在这个窗口生效",
+        en: "Not saved. Applies to this window only."
+    }
     SettingsAutoSaveLabel = "settings.auto-save.label" { zh: "自动保存", en: "Auto-save" }
     SettingsNewChatModelLabel = "settings.new-chat-model.label" { zh: "新对话默认模型", en: "Default model for new chats" }
     SettingsNewChatModelAutomatic = "settings.new-chat-model.automatic" { zh: "自动", en: "Automatic" }

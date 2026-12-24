@@ -134,7 +134,7 @@ impl DesktopHost {
             return Frame::Closed { locale: core.locale, theme: look.with_fonts(&ui.appearance) };
         };
         let summary = state.summary;
-        let scheme = summary.theme.unwrap_or(ui.appearance.color_scheme);
+        let scheme = state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme));
         let theme = DesktopTheme::for_env(scheme, env, ui.appearance.font_size).with_fonts(&ui.appearance);
         let page = page.unwrap_or(Node::Column { key: "app/empty", children: Vec::new() });
         let account_epoch = account_epoch.unwrap_or(published_epoch);

@@ -687,6 +687,8 @@ pub struct ViewProps {
     pub needs_credit: bool,
     pub revision: Option<String>,
     pub last_error: Option<SettingsWriteError>,
+    /// The scheme picked in this window while the document could not be read. It holds here only.
+    pub unsaved_scheme: Option<ThemeChoice>,
     pub new_chat_options: Vec<ModelOption>,
     /// Sound ids the page offers; a committed sound outside the list is shown too.
     pub sound_options: Vec<String>,
@@ -1093,8 +1095,27 @@ fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>) -> Vec<Node> {
             ],
         });
     }
-    // While the document cannot be read every window follows the system, unless it was switched.
-    nodes.push(theme_control(ui.map_or(ThemeChoice::System, |ui| ui.appearance.color_scheme)));
+    let unsaved = props.unsaved_scheme.filter(|_| ui.is_none());
+    let saved = ui.map(|ui| ui.appearance.color_scheme);
+    nodes.push(theme_control(saved.or(unsaved).unwrap_or_default()));
+    if unsaved.is_some() {
+        nodes.push(Node::Row {
+            key: "settings/theme-unsaved-row",
+            children: vec![
+                Node::Badge {
+                    key: "settings/theme-unsaved",
+                    tone: Tone::Warning,
+                    label: ChoiceLabel::Message(Message::SettingsThemeUnsaved.key()),
+                },
+                Node::Button {
+                    key: "settings/theme-repair",
+                    message: Message::SettingsRepair.key(),
+                    command: Command::SettingsRepair.id_str(),
+                    enabled: repairable(props.health),
+                },
+            ],
+        });
+    }
     nodes
 }
 

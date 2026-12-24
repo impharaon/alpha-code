@@ -165,7 +165,7 @@ impl DesktopHost {
             }
             CommandRoute::ToggleTheme => {
                 let mut core = self.core.borrow_mut();
-                let saved = ui_value(&core.settings.shared_snapshot()).appearance.color_scheme;
+                let saved = core.settings.shared_snapshot().ui.as_ref().map(|ui| ui.value.appearance.color_scheme);
                 let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
                 state.switch_scheme(saved);
                 core.generation += 1;
@@ -190,7 +190,12 @@ impl DesktopHost {
             CommandRoute::CollapseApproval => return self.core.borrow_mut().collapse_approval(window),
             CommandRoute::NewWindow => {
                 let WindowSummary { locale, theme, .. } = self.window(window).ok_or(HostError::UnknownWindow)?;
-                self.open_window_with(Surface::Models, locale, theme);
+                let opened = self.open_window_with(Surface::Models, locale, theme).window();
+                let mut core = self.core.borrow_mut();
+                let unsaved_scheme = core.windows.get(&window).and_then(|state| state.unsaved_scheme);
+                if let Some(state) = core.windows.get_mut(&opened) {
+                    state.unsaved_scheme = unsaved_scheme;
+                }
             }
         }
         Ok(())

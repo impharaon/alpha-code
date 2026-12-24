@@ -1,0 +1,181 @@
+//! Where what the user allowed for good counts: for whom, and in which project (EP-11).
+//!
+//! The document is shared with the extension of the engine, which looks a call up under the engine's own
+//! name of the project (`policyWorkspace` of `packages/ext/src/policy/index.ts`). This desktop names
+//! projects its own way. A rule of a project is therefore kept under both names, counts only while it is
+//! under both, and is taken back under both. The caller says what the engine calls the project.
+
+use codepuppy_contracts::entities::{AccountId, ApprovalScope, ProjectId};
+use codepuppy_contracts::primitives::Sha256Digest;
+
+use crate::fingerprint::ApprovalFacts;
+use crate::rules::{
+    AccountPartition, CapabilityGrant, CapabilityRulesDocument, PolicyPartition, PolicySelector, WorkspacePartition,
+};
+
+/// Whose rules those of the signed-in `account` are: the name the host saves them under, and the one an
+/// engine is told as it starts and looks them up by. The id itself is personal and stays with the host.
+pub fn policy_account(account: &AccountId) -> Option<AccountPartition> {
+    let name = format!("acct:{}", Sha256Digest::hash_bytes(account.as_str().as_bytes()).to_hex());
+    // A name of this form is always an id. If it were not, nothing is saved as if nobody was signed in.
+    AccountId::new(name).ok().map(|account_id| AccountPartition::Account { account_id })
+}
+
+/// The partition a persistent approval scope is saved in, under `account`.
+pub fn partition_of(scope: &ApprovalScope, account: Option<&AccountId>) -> Option<PolicyPartition> {
+    let workspace = match scope {
+        ApprovalScope::Project { project_id, .. } => WorkspacePartition::Project { project_id: project_id.clone() },
+        ApprovalScope::User => WorkspacePartition::UserGlobal,
+        ApprovalScope::Once | ApprovalScope::Session => return None,
+    };
+    let account = match account {
+        Some(account) => policy_account(account)?,
+        None => AccountPartition::Anonymous,
+    };
+    Some(PolicyPartition { account, workspace })
+}
+
+/// Every partition a persistent approval is kept in under `account`. One of a project is kept under this
+/// desktop's name of it and under `engines`, what the engine calls it. `engines` is `None` where the
+/// engine has no project of its own, whose rules it keeps with those of every other place: what is allowed
+/// in one project is not saved there.
+pub fn partitions_of(
+    scope: &ApprovalScope,
+    account: Option<&AccountId>,
+    engines: Option<ProjectId>,
+) -> Vec<PolicyPartition> {
+    let Some(own) = partition_of(scope, account) else { return Vec::new() };
+    let engines = engines.filter(|_| matches!(scope, ApprovalScope::Project { .. }));
+    let engines = engines.map(|project_id| PolicyPartition {
+        account: own.account.clone(),
+        workspace: WorkspacePartition::Project { project_id },
+    });
+    [own].into_iter().chain(engines).collect()
+}
+
+impl CapabilityRulesDocument {
+    /// Whether the user allowed the call `facts` state for good in the project kept in `partitions`: under
+    /// every name of it, or it was taken back under one of them.
+    pub fn remembers_in(&self, partitions: &[PolicyPartition], facts: &ApprovalFacts) -> bool {
+        !partitions.is_empty() && partitions.iter().all(|partition| self.remembers(partition, facts))
+    }
+
+    /// What is allowed in any of `partitions`, each action and resource once.
+    pub fn grants_in(&self, partitions: &[PolicyPartition]) -> Vec<&CapabilityGrant> {
+        let mut grants: Vec<&CapabilityGrant> = Vec::new();
+        for grant in partitions.iter().flat_map(|partition| self.grants_for(partition)) {
+            if !grants.iter().any(|known| (&known.action, &known.resource) == (&grant.action, &grant.resource)) {
+                grants.push(grant);
+            }
+        }
+        grants
+    }
+
+    /// Takes the grant of `action` for `resource` out of every one of `partitions`. Returns whether it was
+    /// in any.
+    pub fn take_back(&mut self, partitions: &[PolicyPartition], action: &str, resource: &str) -> bool {
+        let mut removed = false;
+        for partition in partitions {
+            let saved = self.grants_for(partition).iter();
+            let grant =
+                saved.clone().find(|grant| (grant.action.as_str(), grant.resource.as_str()) == (action, resource));
+            if let Some(grant) = grant.cloned() {
+                removed |= self.remove(partition, &PolicySelector::Capability(grant));
+            }
+        }
+        removed
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
+
+    use super::*;
+    use crate::fingerprint::ApprovalAction;
+    use crate::rules::{CapabilityRule, SavedAt};
+
+    fn account(name: &str) -> AccountId {
+        AccountId::new(name).unwrap()
+    }
+
+    fn named(name: &str) -> Option<ProjectId> {
+        Some(ProjectId::new(name).unwrap())
+    }
+
+    fn project(name: &str) -> ApprovalScope {
+        ApprovalScope::Project { project_id: ProjectId::new(name).unwrap(), workspace_key: "wsp".to_owned() }
+    }
+
+    fn command(line: &str) -> (ApprovalFacts, CapabilityRule) {
+        let facts = ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new("builtin::shell").unwrap(),
+            origin: ToolOrigin::Builtin,
+            namespace: None,
+            action: ApprovalAction::Shell { program: "cargo".to_owned() },
+            normalized_resources: vec![line.to_owned()],
+            binding_evidence_digest: None,
+            workspace_directory: None,
+            target_identity: None,
+        };
+        let rule = CapabilityRule::from(CapabilityGrant {
+            action: "shell".to_owned(),
+            resource: line.to_owned(),
+            exact: true,
+            saved_at: SavedAt::parse("2026-12-24").unwrap(),
+        });
+        (facts, rule)
+    }
+
+    #[test]
+    fn a_rule_counts_for_its_own_account_and_project_and_is_taken_back_under_every_name() {
+        let (one, other) = (account("one"), account("other"));
+        let mine = partitions_of(&project("prj_1"), Some(&one), named("engine-1"));
+        assert_eq!(mine.len(), 2);
+        assert!(!format!("{mine:?}").contains("\"one\""), "the id stays with the host");
+        let (facts, rule) = command("cargo test");
+        let mut document = CapabilityRulesDocument::default();
+        for partition in &mine {
+            document.upsert(partition, rule.clone()).unwrap();
+        }
+        assert!(document.remembers_in(&mine, &facts));
+        assert!(!document.remembers_in(&mine, &command("cargo test --all").0), "only this very command");
+        for elsewhere in [
+            partitions_of(&project("prj_1"), Some(&other), named("engine-1")),
+            partitions_of(&project("prj_1"), None, named("engine-1")),
+            partitions_of(&project("prj_2"), Some(&one), named("engine-2")),
+            // The same folder under another name of the engine: the user is asked again.
+            partitions_of(&project("prj_1"), Some(&one), named("engine-2")),
+            partitions_of(&ApprovalScope::User, Some(&one), named("engine-1")),
+            Vec::new(),
+        ] {
+            assert!(!document.remembers_in(&elsewhere, &facts), "{elsewhere:?}");
+        }
+
+        assert_eq!(document.grants_in(&mine).len(), 1, "one rule, whatever it is kept under");
+        assert!(document.take_back(&mine, "shell", "cargo test"));
+        assert!(!document.take_back(&mine, "shell", "cargo test"));
+        assert_eq!(document, CapabilityRulesDocument::default());
+    }
+
+    #[test]
+    fn a_rule_that_is_gone_under_one_name_counts_no_more() {
+        let mine = partitions_of(&project("prj_1"), None, named("engine-1"));
+        let (facts, rule) = command("ls");
+        let mut document = CapabilityRulesDocument::default();
+        document.upsert(&mine[0], rule).unwrap();
+        assert!(!document.remembers_in(&mine, &facts));
+    }
+
+    #[test]
+    fn only_a_persistent_scope_is_kept_and_only_a_project_has_a_name_with_the_engine() {
+        for passing in [ApprovalScope::Once, ApprovalScope::Session] {
+            assert_eq!(partitions_of(&passing, None, named("engine-1")), []);
+        }
+        let everywhere = partition_of(&ApprovalScope::User, None).unwrap();
+        assert_eq!(partitions_of(&ApprovalScope::User, None, named("engine-1")), [everywhere]);
+        let without = partitions_of(&project("prj_1"), None, None);
+        assert_eq!(without, [partition_of(&project("prj_1"), None).unwrap()], "the engine has no project for it");
+    }
+}

@@ -20,6 +20,7 @@ use codepuppy_models::{
     AccountFacts, ByokCatalogProvider, ByokModelMeta, CatalogError, CatalogFacts, CatalogModel, EngineModelsSnapshot,
     ModelCatalog, RegistrationSource,
 };
+use codepuppy_permissions::directory_fence::{DirectoryTargets, ProtectedRoots};
 use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
@@ -31,6 +32,11 @@ pub const PLATFORM: &str = "codepuppy";
 pub const BYOK: &str = "deepseek-byok";
 
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// The target of a card about the one directory `path`, as it is now.
+pub fn identified(path: &str) -> Option<DirectoryTargets> {
+    DirectoryTargets::identify(&[path.to_owned()], &ProtectedRoots::default(), codepuppy_platform::restat_directory)
+}
 
 /// A data root for one test. Dropping it removes only a folder that it made itself.
 pub struct TempRoot {

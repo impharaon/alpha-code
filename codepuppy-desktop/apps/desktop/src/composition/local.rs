@@ -1,19 +1,17 @@
 //! The production adapters that need nothing but this machine and the data root: preview
-//! authorisation of workspace files, the directory-write identity re-check with its fence truth and
-//! folder rules, the capability rules every remembered approval is saved in, the files a running
-//! engine reads its memories from, and the port shims the workspace and memory domains are assembled
-//! over.
+//! authorisation of workspace files, the ports a directory-write decision is made over, the files a
+//! running engine reads its memories from, and the port shims the workspace and memory domains are
+//! assembled over.
 //!
 //! None of them decides a product rule: the preview domain decides what may open, the permissions
-//! domain what a decision releases. These only resolve real paths, stat them and write the V1
-//! documents the engine's fence and policy read.
+//! domain what a decision releases and where it counts. The storage writes the documents the engine's
+//! fence and policy read, and the engine adapter says what the engine calls a project.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{
     AccountId, ApprovalScope, CanonicalDirectory, PreviewResourceRef, ProjectId, ServerOwner, WorkspaceId,
@@ -21,36 +19,33 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{
-    AmbiguousCause, EpochFence, MutationFailure, ResourceLease, RevisionToken, Sha256Digest, UtcTimestamp,
+    AmbiguousCause, EpochFence, MutationFailure, ResourceLease, RevisionToken, UtcTimestamp,
 };
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::settings::MemorySettings;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::directory_fence::{
-    DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, DirectoryTargets,
-    FenceGrantFailure,
+    DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
 };
-use codepuppy_permissions::fingerprint::ApprovalFacts;
+use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
-use codepuppy_permissions::rules::{
-    AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, WorkspacePartition,
-};
+use codepuppy_permissions::rules::CapabilityRule;
 use codepuppy_platform::fence::real_path;
 use codepuppy_platform::{
-    FencePolicySpec, FenceTarget, ManagedChild, PlatformPreviewReader, ProcessSpec, PtyError, PtySessionHandle,
-    PtySupervisor, xdg_environment,
+    FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, restat_directory,
+    xdg_environment,
 };
 use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
 use codepuppy_settings::SettingsService;
-use codepuppy_storage::{PolicyDocument, PolicyJsonStores, read_raw, relative_path, write_durable};
+use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, write_durable};
 use codepuppy_workspace::{
     DirectoryRequest, DomainError as WorkspaceError, IdentityOptions, MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR,
     MEMORY_CONTEXT_LIMIT_FILE, MemoryCommitError, MemoryContextKey, MemoryPorts, MemoryScope, MemoryService,
     WorkspaceFsPorts, WorkspaceService, memory_context_limit, resolve_location,
 };
-use serde::{Deserialize, Serialize};
 
-use super::engine::{DirectoryOpened, LazyEngine};
+use super::engine::{DirectoryOpened, EngineDemand, LazyEngine};
 use super::{PlatformWriteHardening, SettingsPortsBox};
 
 /// The directory of every open workspace, as the host attached it. The preview adapter reads it on
@@ -151,266 +146,29 @@ pub fn workspace_file_reader() -> PlatformPreviewReader {
     PlatformPreviewReader::default().with_ceiling(MAX_PREVIEW_BYTES)
 }
 
-/// Whose rules those of the signed-in `account` are: the name the host saves them under, and the one an
-/// engine is told as it starts and looks them up by. The id itself is personal and stays with the host.
-pub fn policy_account(account: &AccountId) -> Option<AccountPartition> {
-    let name = format!("acct:{}", Sha256Digest::hash_bytes(account.as_str().as_bytes()).to_hex());
-    // A name of this form is always an id. If it were not, nothing is saved as if nobody was signed in.
-    AccountId::new(name).ok().map(|account_id| AccountPartition::Account { account_id })
-}
+/// What the engine calls the projects of folders, for the rules both keep of them.
+#[derive(Clone, Debug, Default)]
+pub struct EngineProjects(Option<Arc<LazyEngine>>);
 
-/// The policy partition a persistent approval scope is saved in, under `account`.
-pub fn partition_of(scope: &ApprovalScope, account: Option<&AccountId>) -> Option<PolicyPartition> {
-    let workspace = match scope {
-        ApprovalScope::Project { project_id, .. } => WorkspacePartition::Project { project_id: project_id.clone() },
-        ApprovalScope::User => WorkspacePartition::UserGlobal,
-        ApprovalScope::Once | ApprovalScope::Session => return None,
-    };
-    let account = match account {
-        Some(account) => policy_account(account)?,
-        None => AccountPartition::Anonymous,
-    };
-    Some(PolicyPartition { account, workspace })
-}
-
-/// Every partition a persistent approval of a call in `directory` is kept in under `account`: the one
-/// under this host's own name of the project and the one the extension of the engine looks it up in,
-/// which goes by the engine's name (`policyWorkspace` of `packages/ext/src/policy/index.ts`). It may ask
-/// git, so never from a frame.
-pub fn partitions_of(
-    scope: &ApprovalScope,
-    account: Option<&AccountId>,
-    directory: Option<&CanonicalDirectory>,
-) -> Vec<PolicyPartition> {
-    let Some(own) = partition_of(scope, account) else { return Vec::new() };
-    let known = directory.filter(|_| matches!(scope, ApprovalScope::Project { .. })).and_then(engine_project);
-    let engines = known.map(|project_id| PolicyPartition {
-        account: own.account.clone(),
-        workspace: WorkspacePartition::Project { project_id },
-    });
-    [own].into_iter().chain(engines).collect()
-}
-
-/// The id the engine gives the project of `directory` (`Project.resolve` of `packages/core/src/project.ts`):
-/// the origin of its repository, the id the repository keeps, its first commit, or the folder itself
-/// outside a repository. `None` where the engine has no project of its own for it, whose rules it keeps
-/// with those of every other place: what is allowed in one project is not saved there.
-pub fn engine_project(directory: &CanonicalDirectory) -> Option<ProjectId> {
-    let real = real_path(directory.as_str()).unwrap_or_else(|| directory.as_str().to_owned());
-    let store = |folder: &Path| [".git", ".hg"].map(|name| folder.join(name)).into_iter().find(|store| store.exists());
-    let id = match Path::new(&real).ancestors().find_map(store) {
-        None => sha1_hex(&format!("directory:{real}")),
-        Some(store) if store.ends_with(".hg") => kept_project(store.parent()?, ".hg")?,
-        Some(store) => {
-            let git = |arguments: &[&str]| git_answers(store.parent()?, arguments);
-            let origin = git(&["remote", "get-url", "origin"]).and_then(|url| remote_name(&url));
-            let origin = origin.map(|name| sha1_hex(&format!("git-remote:{name}")));
-            let kept = || kept_project(store.parent()?, git(&["rev-parse", "--git-common-dir"])?.trim());
-            let first = || git(&["rev-list", "--max-parents=0", "HEAD"])?.lines().min().map(str::to_owned);
-            origin.or_else(kept).or_else(first)?
-        }
-    };
-    ProjectId::new(id).ok()
-}
-
-/// The id the repository in `folder` keeps in its own `store`.
-fn kept_project(folder: &Path, store: &str) -> Option<String> {
-    let kept = folder.join(format!("{store}/opencode"));
-    let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(&kept) else { return None };
-    let kept = String::from_utf8(bytes).ok()?.trim().to_owned();
-    (!kept.is_empty()).then_some(kept)
-}
-
-/// `host/path` of the remote `url`, the same however it is reached; `None` for one on this computer.
-fn remote_name(url: &str) -> Option<String> {
-    let (head, rest) = url.trim().split_once(':')?;
-    let of_a_scheme = |character: char| character.is_ascii_alphanumeric() || "+-.".contains(character);
-    let (host, path) = if head.starts_with(|first: char| first.is_ascii_alphabetic()) && head.chars().all(of_a_scheme) {
-        let address = rest.strip_prefix("//").filter(|_| !head.eq_ignore_ascii_case("file"))?;
-        let (authority, path) = address.split_once('/')?;
-        let host = authority.rsplit('@').next()?;
-        let port = host.rfind(':').filter(|at| !host[*at..].contains(']'));
-        (port.map_or(host, |at| &host[..at]), path.split(['?', '#']).next()?)
-    } else {
-        // `user@host:path`, as ssh is told it.
-        (head.split_once('@').map_or(head, |(_, host)| host), rest)
-    };
-    let path = path.trim_start_matches('/');
-    let path = path.strip_suffix(".git").or_else(|| path.strip_suffix(".git/")).unwrap_or(path).trim_end_matches('/');
-    (!host.is_empty() && !host.contains('/') && !path.is_empty()).then(|| format!("{}/{path}", host.to_lowercase()))
-}
-
-/// How long git may take to say something about a repository.
-const GIT_ANSWER: Duration = Duration::from_secs(5);
-
-/// What git says in `folder`; `None` when it refuses, is missing or does not answer in time.
-fn git_answers(folder: &Path, arguments: &[&str]) -> Option<String> {
-    const PASSED: [&str; 12] = [
-        "HOME",
-        "PATH",
-        "USER",
-        "TMPDIR",
-        "XDG_CONFIG_HOME",
-        "SYSTEMROOT",
-        "USERPROFILE",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "TEMP",
-    ];
-    let quiet = ProcessSpec::new("git", folder).inherit_env(&PASSED).env("GIT_OPTIONAL_LOCKS", "0");
-    let spec = arguments.iter().fold(quiet.env("LC_ALL", "C"), |spec, argument| spec.arg(*argument));
-    let mut child = ManagedChild::spawn(&spec).ok()?;
-    drop(child.take_stdin());
-    // Each of the answers asked for fits the pipe.
-    let mut answer = child.take_stdout()?;
-    let deadline = Instant::now() + GIT_ANSWER;
-    let status = loop {
-        match child.try_status().ok()? {
-            Some(status) => break status,
-            None if Instant::now() >= deadline => {
-                child.stop(Duration::ZERO);
-                return None;
-            }
-            None => thread::sleep(Duration::from_millis(2)),
-        }
-    };
-    let mut said = String::new();
-    answer.read_to_string(&mut said).ok()?;
-    status.success().then_some(said)
-}
-
-/// SHA-1 of `text` in hex, which is what the engine names projects by. It protects nothing here.
-fn sha1_hex(text: &str) -> String {
-    let mut message = text.as_bytes().to_vec();
-    let bits = (message.len() as u64) * 8;
-    message.push(0x80);
-    // The length ends the last block.
-    message.resize((message.len() + 8).next_multiple_of(64) - 8, 0);
-    message.extend(bits.to_be_bytes());
-    let mut state = [0x6745_2301_u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
-    for block in message.as_chunks::<64>().0 {
-        let mut words: Vec<u32> = block.as_chunks::<4>().0.iter().map(|word| u32::from_be_bytes(*word)).collect();
-        for at in 16..80 {
-            words.push((words[at - 3] ^ words[at - 8] ^ words[at - 14] ^ words[at - 16]).rotate_left(1));
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = state;
-        for (at, word) in words.iter().enumerate() {
-            let (mixed, constant) = match at / 20 {
-                0 => ((b & c) | (!b & d), 0x5a82_7999),
-                1 => (b ^ c ^ d, 0x6ed9_eba1),
-                2 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-                _ => (b ^ c ^ d, 0xca62_c1d6_u32),
-            };
-            let next = a.rotate_left(5).wrapping_add(mixed).wrapping_add(e).wrapping_add(constant).wrapping_add(*word);
-            (e, d, c, b, a) = (d, c, b.rotate_left(30), a, next);
-        }
-        for (kept, added) in state.iter_mut().zip([a, b, c, d, e]) {
-            *kept = kept.wrapping_add(added);
-        }
+impl EngineProjects {
+    /// As the engine `engine` runs says it; `None` for a host without engines.
+    pub const fn new(engine: Option<Arc<LazyEngine>>) -> Self {
+        Self(engine)
     }
-    state.iter().map(|word| format!("{word:08x}")).collect()
-}
 
-/// Whether the user allowed the call `facts` state for good in `partition`. A document this build
-/// cannot read allows nothing: the user is asked.
-pub fn is_remembered(stores: &PolicyJsonStores, partition: &PolicyPartition, facts: &ApprovalFacts) -> bool {
-    let Ok(RawReadOutcome::Bytes(bytes)) = stores.read(PolicyDocument::CapabilityRules) else { return false };
-    CapabilityRulesDocument::decode(&bytes).is_ok_and(|document| document.remembers(partition, facts))
-}
-
-/// [`persist_rules_in`] one partition.
-pub fn persist_rules(
-    stores: &PolicyJsonStores,
-    partition: &PolicyPartition,
-    rules: Vec<CapabilityRule>,
-) -> Result<(), MutationFailure<StorageFailure>> {
-    persist_rules_in(stores, std::slice::from_ref(partition), rules)
-}
-
-/// Saves `rules` in each of `partitions` of the V1 capability rules document at once, in the bytes V1
-/// writes. A document this build cannot read is never overwritten; a rule the document cannot state is
-/// refused before anything is written.
-pub fn persist_rules_in(
-    stores: &PolicyJsonStores,
-    partitions: &[PolicyPartition],
-    rules: Vec<CapabilityRule>,
-) -> Result<(), MutationFailure<StorageFailure>> {
-    let refused = || MutationFailure::definite(StorageFailure::Other);
-    let mut document = match stores.read(PolicyDocument::CapabilityRules).map_err(MutationFailure::definite)? {
-        RawReadOutcome::Missing => CapabilityRulesDocument::default(),
-        RawReadOutcome::Bytes(bytes) => CapabilityRulesDocument::decode(&bytes).map_err(|_| refused())?,
-    };
-    for rule in rules {
-        for partition in partitions {
-            document.upsert(partition, rule.clone()).map_err(|_| refused())?;
-        }
+    /// See [`codepuppy_engine::project_of`]. None is started to say it.
+    pub fn name(&self, directory: &CanonicalDirectory) -> Option<ProjectId> {
+        let demand = EngineDemand {
+            policy: ActivationPolicy::OnEvent,
+            reason: ActivationReason::RequiredHook,
+            ..EngineDemand::user("permissions.project")
+        };
+        let running = self.0.as_ref().and_then(|engine| Some((engine, engine.running_generation()?)));
+        let told = running.and_then(|(engine, generation)| {
+            engine.on_connection_of(generation, demand, |engine| codepuppy_engine::project_of(directory, Some(engine)))
+        });
+        told.unwrap_or_else(|| codepuppy_engine::project_of(directory, None))
     }
-    let bytes = document.encode().map_err(|_| refused())?;
-    stores.commit(PolicyDocument::CapabilityRules, &bytes)
-}
-
-/// One writable location of the fence truth (`WritableLocationTruth` in
-/// `process-fence-workspaces.ts`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WritableLocation {
-    source_path: String,
-    target_path: String,
-    kind: LocationKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum LocationKind {
-    Directory,
-    File,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WritableLocations {
-    v: u32,
-    entries: Vec<WritableLocation>,
-}
-
-const WRITE_LOCATIONS_VERSION: u32 = 1;
-
-/// Adds `directories` to the fence's writable locations (`state/fence/write-locations.json`) in one
-/// write, which only the desktop writes and the engine's fence planner reads at its next revision. A
-/// truth this build cannot read is never overwritten.
-fn add_write_locations(
-    stores: &PolicyJsonStores,
-    directories: &[CanonicalDirectory],
-) -> Result<(), MutationFailure<FenceGrantFailure>> {
-    let refused = || MutationFailure::definite(FenceGrantFailure::Refused);
-    let mut truth = match stores.read(PolicyDocument::WriteLocations).map_err(|_| refused())? {
-        RawReadOutcome::Missing => WritableLocations { v: WRITE_LOCATIONS_VERSION, entries: Vec::new() },
-        RawReadOutcome::Bytes(bytes) => match serde_json::from_slice::<WritableLocations>(&bytes) {
-            Ok(truth) if truth.v == WRITE_LOCATIONS_VERSION => truth,
-            _ => return Err(refused()),
-        },
-    };
-    let known = truth.entries.len();
-    for path in directories.iter().map(CanonicalDirectory::as_str) {
-        if !truth.entries.iter().any(|entry| entry.source_path == path && entry.kind == LocationKind::Directory) {
-            truth.entries.push(WritableLocation {
-                source_path: path.to_owned(),
-                target_path: path.to_owned(),
-                kind: LocationKind::Directory,
-            });
-        }
-    }
-    if truth.entries.len() == known {
-        return Ok(());
-    }
-    let mut bytes = serde_json::to_vec_pretty(&truth).map_err(|_| refused())?;
-    bytes.push(b'\n');
-    stores.commit(PolicyDocument::WriteLocations, &bytes).map_err(|failure| match failure {
-        MutationFailure::Definite { .. } => refused(),
-        MutationFailure::Ambiguous { correlation_id, cause } => MutationFailure::Ambiguous { correlation_id, cause },
-    })
 }
 
 /// The system's temporary folders, which the engine, a shell and the tools they run write (rows W11
@@ -431,7 +189,7 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoo
     let policy = format!("{}/data/opencode/{TOOL_POLICY_FOLDER}", relative_path(LayoutKey::Opencode));
     let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
     let credentials = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad].map(relative_path);
-    let home = home.and_then(|home| Some(stat_directory(home.to_str()?).ok()?.canonical_dir));
+    let home = home.and_then(|home| Some(restat_directory(home.to_str()?).ok()?.canonical_dir));
     let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), ProtectedRoots::with_home);
     listed.followed(real_path)
 }
@@ -468,9 +226,10 @@ pub(super) fn data_root_fence_of(
     let listed = protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home);
     let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
     let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().ok()?;
-    let on_record = granted_write_locations(policy);
+    let on_record = policy.granted_write_locations();
     for folder in on_record.iter().map(String::as_str).chain(opened.iter().map(CanonicalDirectory::as_str)) {
-        if let Some(folder) = still_open(folder, &listed)
+        let found = restat_directory(folder).ok();
+        if let Some(folder) = found.and_then(|found| found.still_opened(folder, &listed))
             && !writable_roots.contains(&folder)
         {
             writable_roots.push(folder);
@@ -488,63 +247,6 @@ pub(super) fn data_root_fence_of(
     })
 }
 
-/// The directories the fence truth lets the engine write. A truth that cannot be read grants nothing.
-fn granted_write_locations(stores: &PolicyJsonStores) -> Vec<String> {
-    let Ok(RawReadOutcome::Bytes(bytes)) = stores.read(PolicyDocument::WriteLocations) else { return Vec::new() };
-    let truth = serde_json::from_slice::<WritableLocations>(&bytes).ok();
-    let entries = truth.filter(|truth| truth.v == WRITE_LOCATIONS_VERSION).map(|truth| truth.entries);
-    let directories = entries.into_iter().flatten().filter(|entry| entry.kind == LocationKind::Directory);
-    directories.map(|entry| entry.target_path).collect()
-}
-
-/// The folder the user opened as `path`, only while that still is the real directory it was then and is
-/// not `protected` itself.
-fn still_open(path: &str, protected: &ProtectedRoots) -> Option<CanonicalDirectory> {
-    let found = stat_directory(path).ok()?.canonical_dir;
-    (found.as_str() == path && !protected.closes(&found)).then_some(found)
-}
-
-/// What a stat of `path` found now, as the permissions domain compares it.
-pub fn stat_directory(path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
-    match codepuppy_platform::directory_identity(Path::new(path)) {
-        Ok(identity) => {
-            let canonical_dir = CanonicalDirectory::new(identity.canonical.to_string_lossy().into_owned())
-                .map_err(|_| DirectoryStatFailure::Unreadable)?;
-            Ok(DirectoryStat { canonical_dir, device_id: identity.device, inode_id: identity.inode })
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(DirectoryStatFailure::Missing),
-        Err(_) => Err(DirectoryStatFailure::Unreadable),
-    }
-}
-
-/// The identity a directory-write card shows: the path the engine asked for, the real directory it
-/// resolves to and its `(device, inode)` now. `None` when it cannot be identified.
-fn identity_of(requested_path: &str) -> Option<DirectoryTargetIdentity> {
-    let stat = stat_directory(requested_path).ok()?;
-    Some(DirectoryTargetIdentity {
-        requested_path: requested_path.to_owned(),
-        canonical_dir: stat.canonical_dir,
-        device_id: stat.device_id,
-        inode_id: stat.inode_id,
-        is_protected_subpath: false,
-    })
-}
-
-/// The target of a card about the one directory `requested_path`.
-pub fn identify_directory(requested_path: &str) -> Option<DirectoryTargets> {
-    identity_of(requested_path).map(DirectoryTargets::from)
-}
-
-/// The targets of a card about every one of `requested_paths`, with what `protected` says of each. `None`
-/// when any of them cannot be identified: the card then stands for no folder rather than for some.
-pub(crate) fn identify_directories(requested_paths: &[String], protected: &ProtectedRoots) -> Option<DirectoryTargets> {
-    let identified = |requested_path: &String| {
-        let target = identity_of(requested_path)?;
-        Some(DirectoryTargetIdentity { is_protected_subpath: protected.protects(&target), ..target })
-    };
-    DirectoryTargets::new(requested_paths.iter().map(identified).collect::<Option<_>>()?)
-}
-
 /// The directory-write ports of one decision: the real re-stat, the fence truth and the folder rule
 /// saved in the deciding account's partition.
 pub struct LocalDirectoryApprovals<'a> {
@@ -554,7 +256,7 @@ pub struct LocalDirectoryApprovals<'a> {
 
 impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
     fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
-        stat_directory(requested_path)
+        restat_directory(requested_path)
     }
 
     fn grant_fence_directories(
@@ -562,7 +264,12 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
         directories: &[CanonicalDirectory],
         _fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-        add_write_locations(self.stores, directories)
+        self.stores.grant_write_locations(directories).map_err(|failure| match failure {
+            MutationFailure::Definite { .. } => MutationFailure::definite(FenceGrantFailure::Refused),
+            MutationFailure::Ambiguous { correlation_id, cause } => {
+                MutationFailure::Ambiguous { correlation_id, cause }
+            }
+        })
     }
 
     fn persist_folder_rules(
@@ -572,7 +279,7 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let partition =
             partition_of(scope, self.account.as_ref()).ok_or(MutationFailure::definite(StorageFailure::Other))?;
-        persist_rules(self.stores, &partition, rules.to_vec())
+        self.stores.save_rules(std::slice::from_ref(&partition), rules)
     }
 }
 
@@ -622,11 +329,13 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         scope: &ApprovalScope,
         rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        let partitions = partitions_of(scope, self.local.account.as_ref(), self.project.as_ref());
+        let projects = EngineProjects::new(self.engine.clone());
+        let engines = self.project.as_ref().and_then(|directory| projects.name(directory));
+        let partitions = partitions_of(scope, self.local.account.as_ref(), engines);
         if partitions.is_empty() {
             return Err(MutationFailure::definite(StorageFailure::Other));
         }
-        persist_rules_in(self.local.stores, &partitions, rules.to_vec())
+        self.local.stores.save_rules(&partitions, rules)
     }
 }
 
@@ -900,30 +609,6 @@ mod tests {
         let storage = codepuppy_engine::resolve_engine_storage(&layout, &roots, None).unwrap();
         let configuration = sorted(vec![at(&storage.config), at(&storage.data.join(TOOL_POLICY_FOLDER))]);
         assert_eq!(listed.configuration(), configuration);
-    }
-
-    #[test]
-    fn a_project_is_named_as_the_engine_names_it() {
-        assert_eq!(sha1_hex(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(sha1_hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        for length in [55, 56, 63, 64, 119, 120] {
-            assert_eq!(sha1_hex(&"a".repeat(length)).len(), 40, "{length}");
-        }
-        assert_eq!(sha1_hex(&"a".repeat(64)), "0098ba824b5c16427bd7a1122a5a442a25ec644d");
-        assert_eq!(sha1_hex(&"a".repeat(56)), "c2db330f6083854c99d4b5bfb6e8f29f201be699");
-        // The forms `Project.resolve` takes for one remote.
-        for url in [
-            "https://github.com/Owner/repo.git",
-            "https://user:token@GitHub.com:443/Owner/repo.git/",
-            "ssh://git@github.com:22/Owner/repo",
-            "git@github.com:Owner/repo.git",
-            " https://github.com/Owner/repo/?x=1 ",
-        ] {
-            assert_eq!(remote_name(url).as_deref(), Some("github.com/Owner/repo"), "{url}");
-        }
-        for own in ["file:///srv/repo.git", "/srv/repo.git", "../repo", "https://github.com/", "host:repo", ""] {
-            assert_eq!(remote_name(own), None, "{own}");
-        }
     }
 
     #[test]

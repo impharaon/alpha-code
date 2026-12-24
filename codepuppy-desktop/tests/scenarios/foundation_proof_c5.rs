@@ -64,7 +64,6 @@ use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
-use codepuppy_desktop::composition::local::{partition_of, persist_rules};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{ResourceKind, ShutdownReport, StartFailure, StopReport};
@@ -76,6 +75,7 @@ use codepuppy_engine::{
     ClientTimeouts, ConnectionPhase, EngineApproval, EngineConnectionHandle, EngineEndpoint, EngineHttpClient,
     EngineLiveNotification, EngineReadError, HandshakeError, ManagedLimits, ManagedNodeRuntime, UnattendedDelivery,
 };
+use codepuppy_permissions::partitions::partition_of;
 use codepuppy_permissions::rules::CapabilityRulesDocument;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionsError};
 use codepuppy_session::timeline::{ExecutionStatus, HistorySnapshot, MessageRole};
@@ -1702,7 +1702,8 @@ fn what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks
     let rules = CapabilityRulesDocument::decode(&saved).unwrap();
     let rules = rules.rules_for(&partition_of(&scope, Some(&account)).unwrap());
     assert_eq!(rules.len(), 1);
-    persist_rules(&composition.policy, &partition_of(&ApprovalScope::User, Some(&account)).unwrap(), rules).unwrap();
+    let everywhere = partition_of(&ApprovalScope::User, Some(&account)).unwrap();
+    composition.policy.save_rules(&[everywhere], &rules).unwrap();
     let before = asked();
     calls(&mut desk, "third", "reply-third");
     desk.replied(chat, "reply-third");
@@ -1711,6 +1712,70 @@ fn what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks
     assert_eq!(machine.model.turns().last().unwrap().texts("tool"), ["c5-always\n"; 3], "each of them ran");
     assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), desk.frame_waits()), (1, (0, 0)));
     println!("path C: the rules are kept under {told}, the engine asked {before} times for 3 calls");
+    let (report, _) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+}
+
+/// A project is called what the engine that runs calls it. A repository that got its remote while its
+/// folder was open has another name for whoever looks at it anew; what the user takes back is gone under
+/// the one the engine goes by.
+#[test]
+fn what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_by_an_earlier_name() {
+    let machine = Machine::new("c5-renamed");
+    machine.ran_before();
+    let composition = machine.root.compose();
+    let ask = json!({ "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] });
+    write(composition.layout.path(LayoutKey::Config), ask.to_string().as_bytes());
+    let project = machine.project();
+    let git = |arguments: &[&str]| {
+        let user = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+        let ran = Command::new("git").current_dir(project.as_str()).args(user).args(arguments).output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    };
+    git(&["init", "--quiet"]);
+    git(&["commit", "--quiet", "--allow-empty", "-m", "first"]);
+    let (host, _activator) = machine.start();
+    let mut desk = Desk::new(host, &machine);
+    let chat = desk.open(Surface::Models);
+    desk.settle();
+    desk.begin_chat(&machine, chat);
+    let card = |part: &str| approval_part_key("conversation/approval", part);
+    let asked = || machine.traffic.asked_in.lock().unwrap().len();
+    let calls = |desk: &mut Desk, id: &'static str, reply: &'static str| {
+        let input = json!({ "command": "echo c5-renamed", "description": "say it" });
+        machine.model.answers_next(Answer::Calls { id, tool: "shell", input });
+        machine.model.answers_next(Answer::Whole(reply));
+        desk.send(chat, id);
+    };
+    calls(&mut desk, "first", "reply-first");
+    desk.until("the card", |desk| desk.drawn(chat, &card("allow-always")));
+    desk.press(chat, &card("allow-always"));
+    desk.replied(chat, "reply-first");
+    calls(&mut desk, "second", "reply-second");
+    desk.replied(chat, "reply-second");
+    let before = asked();
+
+    git(&["remote", "add", "origin", "git@github.com:owner/repo.git"]);
+    let settings = desk.open(Surface::Settings);
+    let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Permissions);
+    desk.host.settings_action(desk.id(settings), page).unwrap();
+    let listed = |desk: &Desk| match desk.host.page(desk.id(settings)).unwrap().find(feature_settings::SAVED_RULES) {
+        Some(codepuppy_ui::Node::ActionList { entries, .. }) => entries.clone(),
+        _ => Vec::new(),
+    };
+    desk.until("the rule", |desk| listed(desk) == ["echo c5-renamed"]);
+    let taken_back = codepuppy_ui::UiIntent::Choose { listbox: feature_settings::SAVED_RULES, index: 0 };
+    desk.host.settings_intent(desk.id(settings), taken_back).unwrap();
+    desk.until("the end of the rule", |desk| listed(desk).is_empty() && desk.host.pending_background_jobs() == 0);
+
+    calls(&mut desk, "third", "reply-third");
+    desk.until("the card of the call that is not allowed any more", |desk| {
+        assert!(!desk.rows(chat).iter().any(|row| row == "reply-third"), "it ran and nobody was asked");
+        desk.drawn(chat, &card("deny"))
+    });
+    assert_eq!(asked(), before + 1, "the engine asked");
+    desk.press(chat, &card("allow-once"));
+    desk.replied(chat, "reply-third");
     let (report, _) = desk.end(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
 }

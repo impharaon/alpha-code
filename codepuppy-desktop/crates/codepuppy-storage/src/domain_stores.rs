@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
 use codepuppy_contracts::layout::{CloudStateFile, LayoutKey, ResolvedDataLayout};
@@ -186,11 +186,13 @@ impl PolicyDocument {
     }
 }
 
-/// Every [`PolicyDocument`] of one data root.
+/// Every [`PolicyDocument`] of one data root. A clone writes the same documents, one change at a time.
 #[derive(Clone)]
 pub struct PolicyJsonStores {
     layout: ResolvedDataLayout,
     hardening: Arc<dyn WriteHardening>,
+    /// Held from the read of a document to its commit, by whoever changes a part of what is in it.
+    pub(crate) changing: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for PolicyJsonStores {
@@ -201,7 +203,7 @@ impl std::fmt::Debug for PolicyJsonStores {
 
 impl PolicyJsonStores {
     pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
-        Self { layout: layout.clone(), hardening }
+        Self { layout: layout.clone(), hardening, changing: Arc::default() }
     }
 
     pub fn path(&self, document: PolicyDocument) -> &Path {

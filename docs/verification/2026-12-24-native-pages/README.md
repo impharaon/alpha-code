@@ -16,9 +16,9 @@ last_reviewed: 2026-12-24
 ## 出图
 
 ```sh
-bun scripts/native-package/shot.ts released <页|all> <light|dark|both>
-bun scripts/native-package/shot.ts native   <页|all> <light|dark|both>
-bun scripts/native-package/shot.ts sheet    <页|all>
+bun scripts/native-pages/shot.ts released <页|all> <light|dark|both>
+bun scripts/native-pages/shot.ts native   <页|all> <light|dark|both>
+bun scripts/native-pages/shot.ts sheet    <页|all>
 ```
 
 页名：`home` `chat` `composer` `model-picker` `approval` `settings` `account` `extensions` `automations`。

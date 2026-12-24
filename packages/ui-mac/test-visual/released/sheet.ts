@@ -1,4 +1,4 @@
-// 把同一页的四张截图拼成一张:左正式版、右原生端,上浅色、下深色。平时经 `bun scripts/native-package/shot.ts sheet …`。
+// 把同一页的四张截图拼成一张:左正式版、右原生端,上浅色、下深色。平时经 `bun scripts/native-pages/shot.ts sheet …`。
 // 运行:`bun test-visual/released/sheet.ts <out.png> <页名> <正式版浅色> <原生端浅色> <正式版深色> <原生端深色>`。
 import { readFileSync } from "node:fs"
 import { launch } from "./browser"

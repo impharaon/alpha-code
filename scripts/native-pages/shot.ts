@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 // Puts a page of the released client beside the same page of the native one, at the same size, with the same data:
 //
-//   bun scripts/native-package/shot.ts released <page|all> <light|dark|both>
-//   bun scripts/native-package/shot.ts native   <page|all> <light|dark|both>
-//   bun scripts/native-package/shot.ts sheet    <page|all>
+//   bun scripts/native-pages/shot.ts released <page|all> <light|dark|both>
+//   bun scripts/native-pages/shot.ts native   <page|all> <light|dark|both>
+//   bun scripts/native-pages/shot.ts sheet    <page|all>
 //
 // `sheet` puts the pictures the other two made side by side, released left, native right, light above dark. They all lie in
 // `CODEPUPPY_SHOTS` or, without it, in `~/.cache/cp-native-u30/shots/pages`, each with a `.txt` that has the place and the size of

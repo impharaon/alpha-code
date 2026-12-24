@@ -236,7 +236,10 @@ fn only_the_shell_that_was_given_the_proof_gets_a_command_run() {
     // It says only now which shell it is, so another one that has the proof waits as well.
     let other = shell(&lease, &proof(&lease, 0), &["brew", "list"]);
     assert!(engine.bind(&lease.execution_id, right.id()));
-    denied(other);
+    let (said, complaint, code) = ended(other);
+    // Whichever of the two is looked at first.
+    let refusals = ["unauthorized", "node-consumed"].map(|why| format!("codepuppy package-manager: {why}\n"));
+    assert!(said.is_empty() && refusals.contains(&complaint) && code == Some(126), "{said}{complaint}{code:?}");
     assert_eq!(ended(right).2, Some(7));
     // A copy of the helper is another file, whatever it says.
     let lease = engine.authorize(vec![bench.command("a", "brew", &["list"])]).unwrap();

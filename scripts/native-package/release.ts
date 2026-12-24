@@ -32,6 +32,8 @@ export const MANIFEST_FILE = MANIFEST_ASSET
 export const TRUST_FILE = "test-trust.json"
 /** Where the evidence of a verified candidate lies in its folder, and the documents it speaks of. */
 export const EVIDENCE_FILE = "g10-evidence.json"
+/** What became of a released client that updated itself to the candidate (`verify-upgrade.ts`). */
+export const UPGRADE_FILE = "upgrade-evidence.json"
 export const SAMPLES = "release"
 
 export const feedName = (channel: Channel, platform: ArtifactPlatform) => `${FEED_PREFIX[channel]}${platform === "darwin" ? "-mac" : ""}.yml`

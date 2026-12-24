@@ -23,6 +23,7 @@ import {
   packageErrors,
   READINESS,
   RUNTIME,
+  UPGRADE,
   says,
   shownOnCandidate,
   verifyT24Parity,
@@ -279,7 +280,7 @@ describe("the negative checks", () => {
     const scenarios = "codepuppy-desktop/tests/scenarios"
     const journey = `${scenarios}/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one`
     const program = "scripts/native-package/verify-candidate.ts::codepuppy-identity.md"
-    const one = { sourceCommit: "a", bundleSha256: "b0078087", platform: "macOS-arm64", engine: "2.2.5" }
+    const one = { sourceCommit: "a", bundleSha256: "b0078087", platform: "macOS-arm64", engine: "2.6.7", buildId: "native267", sdkMode: "ts" }
     const rebuilt = { ...one, bundleSha256: "3086249b" }
     const ran = (status: string) => () => ({
       status,
@@ -295,9 +296,9 @@ describe("the negative checks", () => {
     for (const other of [
       rebuilt,
       { ...one, platform: "windows-x64" },
-      { ...one, engine: "2.6.7" },
-      { ...one, buildId: "native267" },
-      { ...one, sdkMode: "rust-ai" },
+      { ...one, engine: "2.2.5" },
+      { ...one, buildId: "native267RustAi" },
+      { ...one, sdkMode: "rust" },
     ]) {
       expect(shownOnCandidate(journey, other, ran("passed"))).toBeNull()
       expect(shownOnCandidate(program, other, ran("verified-detached-candidate"))).toBeNull()
@@ -327,15 +328,15 @@ describe("the negative checks", () => {
   })
 
   test("a candidate without its commit or its trees is an error, and so are trees that are not those of the commit", () => {
-    const { sourceCommit, productTrees, bundleSha256, platform, engine } = readiness.candidate
+    const { sourceCommit, productTrees, bundleSha256, platform, engine, buildId, sdkMode } = readiness.candidate
     // What it is no candidate of is said first; the rows that rest on it fall with it.
     const errors = (said: object | null) =>
       verifyT24Parity(undefined, said && { platform, engine, ...said }).errors.filter((error) =>
         error.startsWith("candidate."),
       )
-    expect(verifyT24Parity(undefined, { sourceCommit, productTrees, bundleSha256, platform, engine }).errors).toEqual(
-      [],
-    )
+    expect(
+      verifyT24Parity(undefined, { sourceCommit, productTrees, bundleSha256, platform, engine, buildId, sdkMode }).errors,
+    ).toEqual([])
     for (const bad of [
       undefined,
       null,
@@ -387,15 +388,15 @@ describe("the negative checks", () => {
   test("a package built again from the same source keeps nothing that ran on the first one", () => {
     const rebuilt = "3086249b".padEnd(64, "0")
     const { errors } = verifyT24Parity(undefined, { ...readiness.candidate, bundleSha256: rebuilt })
-    for (const file of ["t22-evidence.json", "t25-benchmarks.json", "g10-evidence.json"])
+    for (const file of ["t22-evidence.json", "t25-benchmarks.json", "g10-evidence.json", "upgrade-evidence.json"])
       expect(errors).toContainEqual(
-        expect.stringMatching(new RegExp(`${file} is of the bundleSha256 b0078087\\w+, and .* speaks of ${rebuilt}`)),
+        expect.stringMatching(new RegExp(`${file} is of the bundleSha256 ${readiness.candidate.bundleSha256}, and .* speaks of ${rebuilt}`)),
       )
   })
 
   test("the candidate of another system has none of the runs", () => {
     const { errors } = verifyT24Parity(undefined, { ...readiness.candidate, platform: "windows-x64" })
-    for (const file of ["t22-evidence.json", "t25-benchmarks.json", "g10-evidence.json"])
+    for (const file of ["t22-evidence.json", "t25-benchmarks.json", "g10-evidence.json", "upgrade-evidence.json"])
       expect(errors).toContainEqual(
         expect.stringMatching(new RegExp(`${file} is of the platform macOS-arm64, and .* speaks of windows-x64`)),
       )
@@ -413,7 +414,11 @@ describe("the negative checks", () => {
     // One of the three is replaced, and the report about them is not.
     expect(errors("t25-benchmarks.json", ({ candidate }) => (candidate.bundleSha256 = "3".repeat(64)))).toEqual([
       expect.stringContaining(`${folder}/t25-benchmarks.json is of the bundleSha256 3333`),
+      expect.stringContaining("t25-benchmarks.json 30 runs were of the package"),
     ])
+    expect(errors("upgrade-evidence.json", (facts) => delete facts.candidate)).toContainEqual(
+      expect.stringMatching(/upgrade-evidence\.json is of the bundleSha256 undefined, and /),
+    )
     expect(errors("t22-evidence.json", ({ candidate }) => (candidate.sourceCommit = "3".repeat(40)))).toEqual([
       expect.stringContaining(`${folder}/t22-evidence.json is of the sourceCommit 3333`),
     ])
@@ -421,8 +426,8 @@ describe("the negative checks", () => {
       expect.stringMatching(/t22-evidence\.json is of the platform windows-x64, and .* speaks of macOS-arm64$/),
     ])
     // The engine is what most of the numbers are about, and the manifest inside of the package says which one it is.
-    for (const file of [`${folder}/t25-benchmarks.json`, `${folder}/t22-evidence.json`, RUNTIME])
-      for (const [name, value] of Object.entries({ engine: "2.6.7", buildId: "native267RustAi", sdkMode: "rust-ai" }))
+    for (const file of [`${folder}/t25-benchmarks.json`, `${folder}/t22-evidence.json`, RUNTIME, UPGRADE])
+      for (const [name, value] of Object.entries({ engine: "2.2.5", buildId: "native267RustAi", sdkMode: "rust" }))
         expect(errors(file, (facts) => ((facts.candidate ?? facts)[name] = value))).toContainEqual(
           expect.stringMatching(
             new RegExp(`${file} is of the ${name} ${value}, and .*readiness-report.json speaks of`),

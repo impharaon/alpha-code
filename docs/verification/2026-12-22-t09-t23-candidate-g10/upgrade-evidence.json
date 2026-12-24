@@ -1,0 +1,121 @@
+{
+  "schemaVersion": 1,
+  "candidate": {
+    "schemaVersion": 1,
+    "platform": "macOS-arm64",
+    "channel": "prod",
+    "version": "0.4.0",
+    "buildId": "native267",
+    "sdkMode": "ts",
+    "bundleId": "com.tide.codepuppy",
+    "sourceCommit": "3dcb4f2cde08b45b8bdb1c379e18b10ed3ac1052",
+    "modified": [],
+    "node": "24.24.0",
+    "engine": "2.6.7",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "bun": "1.4.4",
+    "desktopBytes": 49350528,
+    "bundleBytes": 240937712,
+    "files": 56,
+    "bundleSha256": "3ea33e4f2a247cda42f83f0bb769c1dfc5e67badc5a6ffd2a4c7ed7c867ad915",
+    "sbom": {
+      "components": 179,
+      "sha256": "fe331406af86c5ce782fb0cb2858210912c15f93df49ff7bc56c2454b3f6bb3e"
+    },
+    "manifest": {
+      "keyId": "a586c59aab1cfb12f77faefc0a94790a1b957855160076fa57438f3666e79109",
+      "testKey": true
+    },
+    "macSigning": {
+      "signed": false,
+      "identity": null,
+      "teamId": null,
+      "notarized": false,
+      "stapled": false
+    },
+    "productTrees": {
+      "codepuppy-desktop": "dc4e2ab2278b517f698617d202e1992bc1c1b0d2",
+      "packages": "4cd13cc90b9884eca675b94dc4cf61350488b73a"
+    }
+  },
+  "released": {
+    "version": "0.3.10",
+    "electron": "42.3.3",
+    "requirement": "identifier \"com.tide.codepuppy\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = RQX6X6A635",
+    "electronUpdater": "6.8.9",
+    "archiveSha256": "b9362dcdd1a0bd21329b6592b82dce58dbfa80d9293856174f7c939de5c93b1f"
+  },
+  "native": {
+    "version": "0.4.0",
+    "channel": "prod",
+    "holds": "the application of the candidate",
+    "bundleId": "com.tide.codepuppy",
+    "program": "Code Puppy"
+  },
+  "underTest": {
+    "bundleId": "com.tide.codepuppy.upgrade-check",
+    "signature": "ad hoc",
+    "requirement": "identifier \"com.tide.codepuppy.upgrade-check\""
+  },
+  "anotherIdentifier": {
+    "refused": "Could not locate update bundle for com.tide.codepuppy.upgrade-check within file:///var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-2AamM8/home/Library/Caches/com.tide.codepuppy.upgrade-check.ShipIt/update.hyEQwpL/",
+    "installedUnchanged": true
+  },
+  "rehearsal": {
+    "reached": "The operation couldn’t be completed. (CFErrorDomainLaunchd error 4.)",
+    "askedForAKeychainOrAFile": false
+  },
+  "update": {
+    "requests": [
+      "/impharaon/alpha-code/releases.atom",
+      "/api/v3/repos/impharaon/alpha-code/releases/latest",
+      "/impharaon/alpha-code/releases/download/v0.4.0/latest-mac.yml",
+      "/impharaon/alpha-code/releases/download/v0.4.0/codepuppy-mac-arm64.zip",
+      "/impharaon/alpha-code/releases/download/v0.4.0/codepuppy-mac-arm64.zip.blockmap"
+    ],
+    "offered": "0.4.0",
+    "samePath": "Code Puppy.app",
+    "filesNow": 56,
+    "installerStartsClient": false,
+    "startableApplications": 1,
+    "times": 2
+  },
+  "start": {
+    "said": "headless-smoke surface=Models section=General refused-links=0 version=0.4.0 elements=94",
+    "again": true,
+    "engine": "engine-smoke version=2.6.7 build=native267 sdk=ts node=24.24.0 pid=89361 stopped=true program=/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-2AamM8/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/node/bin/node entry=/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-2AamM8/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/sidecar.js"
+  },
+  "data": {
+    "released": "com.tide.codepuppy",
+    "files": 7,
+    "changed": 0,
+    "comparedAfter": [
+      "a refused update",
+      "an update that did not come to its end",
+      "each of two updates",
+      "each start of the native client"
+    ],
+    "closedToNative": {
+      "window": "the kernel ends whoever reads it",
+      "engine": "its folder is closed"
+    },
+    "native": "com.tide.codepuppy.native",
+    "home": [
+      "com.tide.codepuppy",
+      "com.tide.codepuppy.native"
+    ]
+  },
+  "preferences": {
+    "writtenByReleased": [
+      "AppleTextDirection",
+      "NSForceRightToLeftWritingDirection",
+      "NSTreatUnknownArgumentsAsOpen"
+    ],
+    "addedByNative": []
+  },
+  "tracesRemoved": [
+    "~/Library/Preferences/com.tide.codepuppy.upgrade-check.plist",
+    "$TMPDIR/com.tide.codepuppy.upgrade-check.ShipIt.g6z9oQEB",
+    "$TMPDIR/com.tide.codepuppy.upgrade-check.ShipIt.URRmnqLE"
+  ]
+}

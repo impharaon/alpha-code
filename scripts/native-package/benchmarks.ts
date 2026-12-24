@@ -198,7 +198,7 @@ export function cell(population: Population, start: Start, runs: readonly Run[])
 export type Cell = ReturnType<typeof cell>
 
 export interface Report {
-  /** Since 2 every run says what it ran. The report of 2026-12-23 is a 1: its numbers are read as they are and carried nowhere. */
+  /** Since 2 every run says what it ran. */
   schemaVersion: number
   machine: { platform: string }
   timingGate: string
@@ -215,9 +215,8 @@ export interface Report {
 const total = (parts: object) => Object.values(parts).reduce((sum: number, part) => sum + (typeof part === "number" ? part : NaN), 0)
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value ?? null)) as unknown
 
-/** Where the engine of the package of `report` lies. The report of 2026-12-23 was measured before a candidate took the name of the released client. */
-const packagedEntry = ({ schemaVersion, candidate }: Report) =>
-  `/${schemaVersion === 1 ? "CodePuppyNative.app" : candidate?.channel && appBundle(candidate.channel)}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`
+/** Where the engine of the package of `report` lies. */
+const packagedEntry = ({ candidate }: Report) => `/${candidate?.channel && appBundle(candidate.channel)}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`
 const SHA256 = /^[0-9a-f]{64}$/
 const short = (digest: unknown) => (typeof digest === "string" && SHA256.test(digest) ? `${digest.slice(0, 8)}…` : String(digest))
 
@@ -226,12 +225,11 @@ function ranProblems({ schemaVersion, machine, candidate, raw = [] }: Report) {
   const problems: string[] = []
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   const { bundleSha256, testProgramSha256, engine, buildId, sdkMode } = candidate ?? {}
-  expect(schemaVersion === 1 || schemaVersion === 2, `the report has the version ${schemaVersion}`)
+  expect(schemaVersion === 2, `the report has the version ${schemaVersion}`)
   expect(candidate?.platform && machine?.platform === candidate.platform, `a package for ${candidate?.platform} was measured on ${machine?.platform}`)
   expect(candidate?.build === "release", `it was measured on a ${candidate?.build} build`)
   for (const [what, digest] of Object.entries({ package: bundleSha256, "test program": testProgramSha256 })) expect(SHA256.test(digest ?? ""), `the digest of the ${what} is ${digest}`)
   expect(engine, "the report does not say which engine is in its package")
-  if (schemaVersion === 1) return problems
   expect(CHANNELS.some((channel) => channel === candidate?.channel), `the report is of the channel ${candidate?.channel}`)
   for (const [what, name, wanted] of [
     ["the package", "bundleSha256", bundleSha256],
@@ -260,7 +258,6 @@ export function standing(report: Report, candidate: Subject): Standing {
   const code = measured.bundleSha256 === candidate.bundleSha256 ? "of this package" : equal ? "reused: the product trees are equal" : "none: the product trees differ"
   const problems = otherPackage(measured, candidate).map(({ name, is, not }) => `was measured on ${name} ${is}, and this is ${not}`)
   if (!equal) problems.push(`was measured on the trees ${JSON.stringify(trees[0])}, and these are ${JSON.stringify(trees[1])}`)
-  if (report.schemaVersion === 1) problems.push("does not say of its runs which package they ran, so its numbers cannot be carried to one")
   return { problems, code }
 }
 

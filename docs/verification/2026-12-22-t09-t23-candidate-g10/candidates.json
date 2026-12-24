@@ -1,0 +1,118 @@
+{
+  "candidates": [
+    {
+      "build": "native267",
+      "sourceCommit": "3dcb4f2cde08b45b8bdb1c379e18b10ed3ac1052",
+      "modified": [],
+      "bundleBytes": 240937712,
+      "desktopBytes": 49350528,
+      "files": 56,
+      "zipBytes": 81555955,
+      "dmgBytes": 81058528,
+      "bundleSha256": "3ea33e4f2a247cda42f83f0bb769c1dfc5e67badc5a6ffd2a4c7ed7c867ad915"
+    },
+    {
+      "build": "native267RustAi",
+      "sourceCommit": "3dcb4f2cde08b45b8bdb1c379e18b10ed3ac1052",
+      "modified": [],
+      "bundleBytes": 245476589,
+      "desktopBytes": 49350528,
+      "files": 57,
+      "zipBytes": 83575190,
+      "dmgBytes": 83072062,
+      "bundleSha256": "15ec32c52e40ffdd309748041c3918fcbe1bc5e576953cc65292e602a2c4f416"
+    }
+  ],
+  "steps": [
+    {
+      "build": "native267",
+      "step": "build",
+      "held": true,
+      "seconds": 31
+    },
+    {
+      "build": "native267",
+      "step": "verify",
+      "held": true,
+      "seconds": 42
+    },
+    {
+      "build": "native267",
+      "step": "upgrade",
+      "held": true,
+      "seconds": 107
+    },
+    {
+      "build": "native267RustAi",
+      "step": "build",
+      "held": true,
+      "seconds": 23
+    },
+    {
+      "build": "native267RustAi",
+      "step": "verify",
+      "held": true,
+      "seconds": 28
+    },
+    {
+      "build": "native267RustAi",
+      "step": "upgrade",
+      "held": true,
+      "seconds": 113
+    },
+    {
+      "build": "native267",
+      "step": "benchmarks",
+      "held": true,
+      "seconds": 407
+    },
+    {
+      "build": "native267",
+      "step": "journey-1",
+      "held": true,
+      "seconds": 37
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-1",
+      "held": true,
+      "seconds": 36
+    },
+    {
+      "build": "native267",
+      "step": "journey-2",
+      "held": true,
+      "seconds": 35
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-2",
+      "held": true,
+      "seconds": 38
+    },
+    {
+      "build": "native267",
+      "step": "journey-3",
+      "held": true,
+      "seconds": 36
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-3",
+      "held": true,
+      "seconds": 36
+    },
+    {
+      "build": "native267",
+      "step": "journey-4",
+      "held": true,
+      "seconds": 42
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-4",
+      "held": true,
+      "seconds": 41
+    }
+  ]
+}

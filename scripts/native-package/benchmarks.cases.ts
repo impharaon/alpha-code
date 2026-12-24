@@ -3,6 +3,7 @@
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
+import { receiptOf } from "../native-architecture/records"
 import { ENGINE_SPANS, INPUT_SHA256, POPULATIONS, SPANS, carriedProblems, cell, contract, percentile, ranOf, reportProblems, standing, subjectOf, summary, type Measured, type Report, type Start } from "./benchmarks"
 import { CHANNELS, ENGINE_DIRECTORY, RUNTIME_MANIFEST, appBundle, bundleDigest } from "./candidate"
 
@@ -222,10 +223,9 @@ test("a report under another digest, platform, program or input is not what its 
     expect(last((run) => void (run.engine.entry = entry)), entry).toContain("and not a candidate's")
 })
 
-test("the engine that answered is that of the application its channel has, and the former name is of the former report only", () => {
-  const ranBy = (channel: (typeof CHANNELS)[number], bundle: string, schemaVersion = 2) => {
+test("the engine that answered is that of the application its channel has", () => {
+  const ranBy = (channel: (typeof CHANNELS)[number], bundle: string) => {
     const one = report()
-    Object.assign(one, { schemaVersion })
     one.candidate.channel = channel
     for (const run of one.raw) run.measured!.engine.entry = `/tmp/0/app/${bundle}/${ENGINE_DIRECTORY}/sidecar.js`
     return reportProblems(one)
@@ -238,19 +238,17 @@ test("the engine that answered is that of the application its channel has, and t
   // One run is enough: here the last one was answered by an application beside the candidate.
   expect(last((run) => void (run.engine.entry = `/tmp/0/app/Code Puppy Beta.app/${ENGINE_DIRECTORY}/sidecar.js`))).toContain("and not a candidate's")
   expect(spoiled((one) => void delete (one.candidate as { channel?: string }).channel)).toContain("the report is of the channel undefined")
-  expect(ranBy("prod", "CodePuppyNative.app", 1)).toEqual([])
-  expect(ranBy("prod", appBundle("prod"), 1)).toHaveLength(30)
 })
 
-test("the report of 2026-12-23 stays whole and is carried to no package, its own included", () => {
-  const folder = join(import.meta.dir, "../../docs/verification/2026-12-22-c6-t24-t25-t26-readiness")
-  const kept = JSON.parse(readFileSync(join(folder, "t25-benchmarks.json"), "utf8")) as Report
+test("the kept report is whole, and its numbers are those of its own package and of no other", () => {
+  const kept = JSON.parse(readFileSync(join(import.meta.dir, "../..", receiptOf("t25-benchmarks.json")), "utf8")) as Report
   expect(reportProblems(kept)).toEqual([])
-  const productTrees = JSON.parse(readFileSync(join(folder, "readiness-report.json"), "utf8")).candidate.productTrees
-  const itself = standing({ ...kept, candidate: { ...kept.candidate, productTrees } }, { ...kept.candidate, productTrees })
-  expect(itself).toEqual({ problems: ["does not say of its runs which package they ran, so its numbers cannot be carried to one"], code: "of this package" })
-  // Whoever writes a report now says it: a version 2 without it is refused.
-  expect(reportProblems({ ...kept, schemaVersion: 2 }).join("\n")).toContain("30 runs were of the package undefined, and the report is of b0078087…")
+  expect(standing(kept, kept.candidate)).toEqual({ problems: [], code: "of this package" })
+  const rebuilt = { ...kept.candidate, bundleSha256: "0".repeat(64) }
+  expect(standing(kept, rebuilt)).toEqual({ problems: [expect.stringContaining("was measured on bundleSha256")], code: "reused: the product trees are equal" })
+  // Without what each run says it ran, the numbers are nobody's.
+  for (const run of kept.raw) delete run.ran
+  expect(reportProblems(kept).join("\n")).toContain("30 runs were of the package undefined")
 })
 
 test("a run is of the copy it was given, and its engine is the one that copy holds", () => {

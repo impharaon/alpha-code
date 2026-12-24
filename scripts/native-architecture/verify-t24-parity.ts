@@ -15,7 +15,8 @@ import { isDeepStrictEqual } from "node:util"
 import { SHORTCUTS } from "../../packages/ui-mac/src/renderer/features/settings/keybinds"
 import { codepuppyDesktopMenu } from "../../packages/ui-mac/src/shared/desktop-menu-policy"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
-import { type Engine, otherPackage, reportProblems, type Subject } from "../native-package/benchmarks"
+import { type Engine, otherPackage, type Population, reportProblems, type Subject } from "../native-package/benchmarks"
+import { UPGRADE_FILE } from "../native-package/release"
 import { G10_BENCHMARKS, G10_EVIDENCE } from "./g10"
 import { isOfReplaced, receiptOf, RECORDS } from "./records"
 import {
@@ -44,6 +45,8 @@ export const READINESS = receiptOf("readiness-report.json")
 const READINESS_FOLDER = dirname(READINESS)
 /** The manifest inside the candidate, as G10 keeps it beside its release: it says which engine that package has. */
 export const RUNTIME = `${G10_EVIDENCE}/release/runtime-manifest.json`
+/** What became of a released client that updated itself to the candidate. G10 judges it, and here is asked which candidate that was. */
+export const UPGRADE = `${G10_EVIDENCE}/${UPGRADE_FILE}`
 /** The commit whose readiness report split the authorities and said what EP-14 corrects. Later reports replace it. */
 const REPORTED_AT = "939bd1ecc0d04e5f42c2b8a9c4b4ed92c54cbe9f"
 const COMMANDS = `${NATIVE}/crates/codepuppy-ui/src/commands.rs`
@@ -633,6 +636,43 @@ function candidateErrors(said: any): string[] {
   ]
 }
 
+/** One population and one way to start, by the medians of its runs. */
+type Cell = {
+  population: Population
+  start: string
+  runs: number
+  failures: number
+  timeouts: number
+  p50Ms: Record<string, number | string>
+  loopbackObservedP50Ms: Record<string, number | string>
+  invariantsAllZero: boolean
+}
+/** What the readiness report repeats of the measured report `matrix`: the medians of each cell, and that nothing was broken in it. */
+export function numbersOf(matrix: any): { runs: number; cells: Cell[] } {
+  const p50 = (times: Record<string, any>) =>
+    Object.fromEntries(
+      Object.entries(times).map(([name, time]) => [
+        name,
+        typeof time === "string" ? time : Math.round(time.p50 * 10) / 10,
+      ]),
+    )
+  return {
+    runs: matrix.raw.length,
+    cells: matrix.cells.map((cell: any) => ({
+      population: cell.population,
+      start: cell.start,
+      runs: cell.runs,
+      failures: cell.failures,
+      timeouts: cell.timeouts,
+      p50Ms: p50(cell.durationsMs),
+      loopbackObservedP50Ms: p50(cell.loopbackObservedMs),
+      invariantsAllZero: Object.values(cell.zeroPerRun)
+        .flat()
+        .every((count) => count === 0),
+    })),
+  }
+}
+
 /**
  * That everything run on a candidate was run on the package `said`, with the engine that is inside of it, and that the report repeats
  * its numbers as they were measured. There is one measured report, the one G10 judges: whatever repeats a number takes it from there.
@@ -644,6 +684,7 @@ export function packageErrors(said: Package, read: (file: string) => any = json)
   for (const [evidence, on] of [
     ...Object.values(CANDIDATE_RUNS).map(({ evidence, of }) => [evidence, of(read(evidence)).on] as const),
     [RUNTIME, inside(read(RUNTIME))] as const,
+    [UPGRADE, read(UPGRADE).candidate] as const,
   ])
     for (const { name, is, not } of otherPackage(on, said))
       errors.push(`${evidence} is of the ${name} ${is}, and ${READINESS} speaks of ${not}`)
@@ -653,26 +694,8 @@ export function packageErrors(said: Package, read: (file: string) => any = json)
     errors.push(`${READINESS} takes its numbers from ${benchmarks.file}, and the measured report is ${G10_BENCHMARKS}`)
   const matrix = read(G10_BENCHMARKS)
   for (const problem of measuredProblems(matrix)) errors.push(`${G10_BENCHMARKS} ${problem}`)
-  const p50 = (times: Record<string, any>) =>
-    Object.fromEntries(
-      Object.entries(times).map(([name, time]) => [
-        name,
-        typeof time === "string" ? time : Math.round(time.p50 * 10) / 10,
-      ]),
-    )
-  const repeated: unknown[] = matrix.cells.map((cell: any) => ({
-    population: cell.population,
-    start: cell.start,
-    runs: cell.runs,
-    failures: cell.failures,
-    timeouts: cell.timeouts,
-    p50Ms: p50(cell.durationsMs),
-    loopbackObservedP50Ms: p50(cell.loopbackObservedMs),
-    invariantsAllZero: Object.values(cell.zeroPerRun)
-      .flat()
-      .every((count) => count === 0),
-  }))
-  if (benchmarks.cells.length !== repeated.length || benchmarks.runs !== matrix.raw.length)
+  const { runs, cells: repeated } = numbersOf(matrix)
+  if (benchmarks.cells.length !== repeated.length || benchmarks.runs !== runs)
     errors.push(`${READINESS} has other cells or runs than ${G10_BENCHMARKS}`)
   for (const [at, cell] of repeated.entries())
     if (!isDeepStrictEqual(cell, benchmarks.cells[at]))

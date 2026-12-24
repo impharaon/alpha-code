@@ -1,9 +1,9 @@
-version: 0.1.0
+version: 0.4.0
 files:
-  - url: CodePuppyNative-0.1.0-mac-arm64.dmg
-    sha512: dKMsoDlP1XBMzvYuiq+OTQ21VATGrrMQe8rN+uKS6Cau0a/G3AdXWP7btwsEwY3hxX8O04qURD8sf8eF6DQqWw==
-    size: 73872870
-  - url: CodePuppyNative-0.1.0-mac-arm64.zip
-    sha512: Vqp4Ykyn38N6EZn61ih5uyaYD9jjcyLSDwdsRIVcWui896zyb+2uE8o3/w6U7jchhaTIRCy3A48bN9GV2E/CHQ==
-    size: 74150719
-releaseDate: '2026-12-23T16:51:17.000Z'
+  - url: codepuppy-mac-arm64.dmg
+    sha512: q0NKBwnlArzcYNiIX/LA2gp7H+3ILCvD0Tz/nJd+YCKn0Knhh28WoUEtpr0GKoYLAMFpVnZwq8rRgJEQ2//x2w==
+    size: 81058528
+  - url: codepuppy-mac-arm64.zip
+    sha512: QnoU3riWEHq/8F6IUw/+agGRgFH4H0FND1oumJCgzg7xTmRd8FU8UUrpl6p+MMkPbtW21Pi5LyQuufftv3l7Hw==
+    size: 81555955
+releaseDate: '2026-12-24T15:52:38.000Z'

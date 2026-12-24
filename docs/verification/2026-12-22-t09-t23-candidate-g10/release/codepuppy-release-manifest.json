@@ -1,20 +1,20 @@
 {
   "schema": "codepuppy.release.manifest.v1",
-  "channel": "dev",
-  "version": "0.1.0",
-  "releaseTag": "v0.1.0",
+  "channel": "prod",
+  "version": "0.4.0",
+  "releaseTag": "v0.4.0",
   "repo": "impharaon/alpha-code",
-  "publishedAt": "2026-12-23T16:51:17.000Z",
-  "keyId": "67f0834ca3033beeae13dff81b3b2990b230cd68f3639bc974e59f8a4d775eb3",
+  "publishedAt": "2026-12-24T15:52:38.000Z",
+  "keyId": "a586c59aab1cfb12f77faefc0a94790a1b957855160076fa57438f3666e79109",
   "artifacts": [
     {
-      "filename": "CodePuppyNative-0.1.0-mac-arm64.dmg",
+      "filename": "codepuppy-mac-arm64.dmg",
       "platform": "darwin",
       "arch": "arm64",
       "kind": "installer",
-      "size": 73872870,
-      "sha512": "dKMsoDlP1XBMzvYuiq+OTQ21VATGrrMQe8rN+uKS6Cau0a/G3AdXWP7btwsEwY3hxX8O04qURD8sf8eF6DQqWw==",
-      "sha256": "f7f194671d47c48f406c4a7cbd2224cbd2f16b4cee2136f45def48f30e33da8d",
+      "size": 81058528,
+      "sha512": "q0NKBwnlArzcYNiIX/LA2gp7H+3ILCvD0Tz/nJd+YCKn0Knhh28WoUEtpr0GKoYLAMFpVnZwq8rRgJEQ2//x2w==",
+      "sha256": "4d7deb8528ab04143adbd64da649292adda57700facb9822eeb469f7bdbd9d5b",
       "signing": {
         "type": "apple",
         "signed": false,
@@ -25,13 +25,13 @@
       }
     },
     {
-      "filename": "CodePuppyNative-0.1.0-mac-arm64.zip",
+      "filename": "codepuppy-mac-arm64.zip",
       "platform": "darwin",
       "arch": "arm64",
       "kind": "updater-archive",
-      "size": 74150719,
-      "sha512": "Vqp4Ykyn38N6EZn61ih5uyaYD9jjcyLSDwdsRIVcWui896zyb+2uE8o3/w6U7jchhaTIRCy3A48bN9GV2E/CHQ==",
-      "sha256": "26b52cb837d5f25ed5e0bb5164a8e1bd0be2a1b8c068e3ed4dd097d7767ff9c4",
+      "size": 81555955,
+      "sha512": "QnoU3riWEHq/8F6IUw/+agGRgFH4H0FND1oumJCgzg7xTmRd8FU8UUrpl6p+MMkPbtW21Pi5LyQuufftv3l7Hw==",
+      "sha256": "d3f61d57c4873ffd547a7234147de333e1e19a2a1f6a74217ba757656094120a",
       "signing": {
         "type": "apple",
         "signed": false,
@@ -46,17 +46,17 @@
     "feeds": [
       {
         "filename": "latest-mac.yml",
-        "size": 392,
-        "sha256": "52266013432ffb04f2dfda853351697f1a43d526b1dfcfe568668b08b7b167ba",
-        "version": "0.1.0"
+        "size": 368,
+        "sha256": "32435134752268906b8ef83ddc63d745dfbb837f820724c720e4802f705eb156",
+        "version": "0.4.0"
       }
     ]
   },
   "sbom": {
     "filename": "sbom.cdx.json",
-    "size": 60887,
-    "sha256": "3a6935f711c30c508367fa38a4ac7fc587d9d1757db5fd69dd710adb37f37caa",
+    "size": 62347,
+    "sha256": "fe331406af86c5ce782fb0cb2858210912c15f93df49ff7bc56c2454b3f6bb3e",
     "format": "CycloneDX-1.6",
-    "componentCount": 175
+    "componentCount": 179
   }
 }

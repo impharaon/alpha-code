@@ -9,6 +9,7 @@
 //   whoever runs it or a version from anywhere but the workspace.
 // - release, sbom: the committed samples of a real candidate verify byte by byte, under the key of that candidate only, and the bill
 //   its signed manifest names can be made again from the lock file it was built with, which is kept among those samples.
+// - upgrade: a released client of the same identity updated itself to that version, and none of its data changed.
 // - platform-evidence: a platform is called verified only by facts of a host of that platform, over artifacts its release signs for
 //   that platform, with no process left behind.
 // - benchmarks: the committed T25 report is of a committed candidate, and everything `scripts/native-package/benchmarks.ts` asks of
@@ -23,11 +24,11 @@ import { RELEASE_CHANNELS, verifyReleaseManifestBytes, type ReleaseManifestV1 } 
 import { receiptOf } from "./records"
 import { APP_IDS, BILL_NAME, DATA_ROOTS, ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, RUNTIME_MANIFEST, SBOM_FILE, forbiddenContents, missingContents } from "../native-package/candidate"
 import { reportProblems } from "../native-package/benchmarks"
-import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
+import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, UPGRADE_FILE, feedBridgeProblems } from "../native-package/release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
 import { type GateTest, readGateTests } from "./gate-tests"
 
-export type G10Rule = "gate-test" | "proof" | "bundle-rule" | "package-layout" | "packaging-script" | "release" | "sbom" | "platform-evidence" | "benchmarks"
+export type G10Rule = "gate-test" | "proof" | "bundle-rule" | "package-layout" | "packaging-script" | "release" | "sbom" | "upgrade" | "platform-evidence" | "benchmarks"
 export type G10Violation = { rule: G10Rule; subject: string; location: string; message: string }
 export type G10Inputs = {
   /** `scripts/native-package/*.ts` by file name. */
@@ -157,6 +158,7 @@ export function collectG10Violations(files: Map<string, string>, inputs: G10Inpu
   checkLayout(files, report)
   checkScripts(inputs.scripts, report)
   const manifest = checkRelease(files, inputs, report)
+  if (manifest) checkUpgrade(inputs, manifest, report)
   const platforms = checkPlatforms(files, inputs, manifest, report)
   checkBenchmarks(inputs.benchmarks, report)
   return { violations, tests: running.length, platforms }
@@ -268,7 +270,7 @@ function checkRelease(files: Map<string, string>, inputs: G10Inputs, report: Rep
   for (const feed of manifest.updater.feeds) {
     const text = sample(feed.filename)
     if (!text || sha256(text) !== feed.sha256) report("release", feed.filename, at(feed.filename), "the feed is not the one the manifest names")
-    else for (const problem of feedBridgeProblems({ feed: text.toString("utf8"), platform: feed.filename.endsWith("-mac.yml") ? "darwin" : "win32", artifacts: manifest.artifacts })) report("release", feed.filename, at(feed.filename), problem)
+    else for (const problem of feedBridgeProblems({ feed: text.toString("utf8"), platform: feed.filename.endsWith("-mac.yml") ? "darwin" : "win32", artifacts: manifest.artifacts, installed: readUpgrade(inputs)?.released?.version })) report("release", feed.filename, at(feed.filename), problem)
   }
   if (manifest.updater.feeds.length === 0) report("release", "feed", at(MANIFEST_FILE), "the release has no feed")
 
@@ -284,6 +286,19 @@ function checkRelease(files: Map<string, string>, inputs: G10Inputs, report: Rep
   if (sha256(bill) !== manifest.sbom.sha256) report("sbom", "candidate", at(MANIFEST_FILE), "the bill the signed manifest names is not the one the inputs of the candidate give")
   return manifest
 }
+
+/** Checks what became of a released client that updated itself to the candidate. That it was this very package is T24's to say. */
+function checkUpgrade(inputs: G10Inputs, manifest: ReleaseManifestV1, report: Report) {
+  const say = (subject: string, message: string) => report("upgrade", subject, `${inputs.folder}/${UPGRADE_FILE}`, message)
+  const seen = readUpgrade(inputs)
+  if (!seen) return say("record", "nobody says what becomes of a released client")
+  const { released, native, update, data } = seen
+  const own = APP_IDS[manifest.channel]
+  if (native?.bundleId !== own || !String(released?.requirement).includes(`identifier "${own}"`)) say("identity", `the released client takes an update for ${released?.requirement}, and this one is ${native?.bundleId}`)
+  if (!released?.version || update?.offered !== manifest.version || update.startableApplications !== 1) say("exchange", `${released?.version} was offered ${update?.offered}, and ${update?.startableApplications} applications can be started after it`)
+  if (!(data?.files > 0) || data.changed !== 0) say("data", `${data?.changed} of ${data?.files} files of the released client changed`)
+}
+const readUpgrade = (inputs: G10Inputs) => JSON.parse(inputs.evidence.get(UPGRADE_FILE)?.toString("utf8") ?? "null")
 
 /**
  * The lock file the candidate was built from. The dependencies go on after a candidate, and then it is the copy kept with the

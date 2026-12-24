@@ -149,6 +149,40 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `CollapsibleGroup::new(key, title)` | Anything folded under one line: `.detail(..) .meta(..) .children(..) .open_at_first()`. |
 | `ApprovalDockCard::new(key, title)` | What the engine asks: `.risk(..) .children(nodes![ApprovalTarget::new(key, target)]) .deny(..) .allow_once(..) .allow_always(..) .pending(..) .provenance(nodes![ApprovalProvenance::new(..)])`. |
 
+### Answers
+
+`Markdown::new(key, text)` draws what a model wrote: paragraphs, headings, lists, quotes, tables, links, and code in colours with a button that copies it. A selection goes over all of it and is copied as text, with the marks of lists and tabs between cells.
+
+```rust
+use codepuppy_ui::components::{Markdown, markdown_link};
+use codepuppy_ui::{Node, UiIntent, nodes};
+
+const ANSWER: &str = "chat/answer";
+
+fn answer(text: &str, is_streaming: bool) -> Node {
+    Markdown::new(ANSWER, text).streaming(is_streaming).into()
+}
+
+/// The address of the link that was pressed.
+fn link(text: &str, intent: &UiIntent) -> Option<String> {
+    match intent {
+        UiIntent::Choose { listbox: ANSWER, index } => markdown_link(text, *index),
+        _ => None,
+    }
+}
+
+let text = "See [the theme](src/theme.rs) or https://example.com.";
+assert_eq!(answer(text, true).validate(), Ok(()));
+let pressed = UiIntent::Choose { listbox: ANSWER, index: 0 };
+assert_eq!(link(text, &pressed).as_deref(), Some("src/theme.rs"));
+```
+
+- While `.streaming(true)` the page hands over the longer text and only the last block is made again; the blocks before it keep their place. An answer that did not change is not made again, so a page may hand over all it shows on every run. It is still laid out with the page: a page of many long answers hands over those in sight.
+- The page decides where a link leads: an address of the web, a `mailto:`, a file of the project (`docs/plan.md`, `src/main.rs:12`) or a place in the answer (`#..`).
+- It is at most 760 points wide, brings its room above and below, and is cut at 60 000 letters.
+
+Other than in the released client, on purpose: links have the colour they have in documents and not the blue of the browser; code has colours and a button that copies it; the boxes of tasks (`[x]`) and what a footnote says are shown as they were written, where the released client loses them. Missing: see the end.
+
 ### Keys of the parts
 
 | Key | Of |
@@ -162,6 +196,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `{key}:cancel`, `{key}:submit`, `{key}:error` | The parts of a `Form`. |
 | `{key}:loading`, `{key}:failed`, `{key}:retry` | The phases of `async_boundary`. |
 | `{key}#{row}`, `{key}:head{column}` | A row and a head of a `DataTable`. |
+| `{key}:block{n}`, `{key}:block{n}:copy`, `{key}:link{n}` | A block of a `Markdown`, the button that copies its code, and a link by its number. |
 
 ## Colours and sizes
 
@@ -193,13 +228,16 @@ cargo build -p codepuppy-ui --example gallery --features rune/tooling --locked -
 "$CARGO_TARGET_DIR/debug/examples/gallery" --snap out.png --scene settings --settle --size 760x1000 --scale 2 --theme dark
 ```
 
-No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `nodes`.
+No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `answer`, `edges`, `written`, `nodes`.
 
 ## Not here
 
 | In the design system | State |
 | --- | --- |
-| `CodeBlock`, `CodeView`, `CopyButton`, `DiffViewer`, `Prose`, `Callout` | Come with Markdown and code. |
+| `CodeBlock` with a head, `CodeView`, `DiffViewer`, `Prose`, `Callout` | Missing. The preview of a file uses them. |
+| Of an answer: drawn formulas, diagrams, charts, tables of data, callouts, pictures, places in a recording | Missing. A formula and a block of `mermaid`, `chart`, `datatable` or `callout` is shown as it was written, a picture is a link to it. |
+| Of an answer: lines of a paragraph evened out (`text-wrap: pretty`) | Missing. Rune evens out all texts of a window or none. |
+| The letters of `codepuppy-ui/base.css`: digits of one width, straight sixes and nines, PingFang's slanted comma | Only in answers. The released client has them on all its older pages: chat, home, composer, extensions. |
 | `ToolCallCard`, `TerminalView`, `ProvenanceBadge`, `ComposerSurface`, `AttachmentChip`, `QueuedInputsBar`, `ComposerTray` | The timeline and the composer. |
 | `AppShell`, `Avatar`, `ContextualSidebar`, `ResizableRail`, `SplitPane`, `StartupScreen` | The frame of the window. |
 | `Tree` | Missing. The panel of files uses it. |

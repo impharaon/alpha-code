@@ -3,8 +3,8 @@
 
 use codepuppy_ui::components::{
     AlertDialog, Badge, BadgeLook, Button, ButtonLook, Checkbox, Checked, ConsentDialog, ConsentItem, ContextMenu,
-    Dialog, Divider, Figure, Glyph, IconButton, Ink, InlineEdit, Item, KeyHints, Loader, LogoSize, Mark, Menu,
-    MenuItem, Meter, NumberStepper, Place, Popover, Pressable, RadioGroup, Risk, RiskTag, SearchField, Segmented,
+    Dialog, Divider, Figure, Glyph, IconButton, Ink, InlineEdit, Item, KeyHints, Loader, LogoSize, Mark, Markdown,
+    Menu, MenuItem, Meter, NumberStepper, Place, Popover, Pressable, RadioGroup, Risk, RiskTag, SearchField, Segmented,
     Select, Sheet, ShortcutField, Skeleton, Slider, Spacer, Stack, StackedMeter, Status, StatusMark, Switch, Tabs,
     Text, TextArea, TextField, TextSize, Toast, ToastLook, Toasts, Tooltip, UploadRing,
 };
@@ -14,10 +14,13 @@ use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
 mod patterns;
 
 /// The names of the pages.
-pub const SCENES: [&str; 19] = [
+pub const SCENES: [&str; 22] = [
     "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet", "notices",
-    "settings", "form", "catalog", "process", "approval", "page", "table", "nodes",
+    "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges", "written", "nodes",
 ];
+
+/// An answer that is being written.
+const WRITTEN: &str = "先看目录里有什么：\n\n```sh\nls -la\n";
 
 pub struct Gallery {
     pub scene: &'static str,
@@ -59,6 +62,9 @@ impl Gallery {
             "approval" => patterns::approval(),
             "page" => patterns::page(self.is_on),
             "table" => patterns::table(),
+            "answer" => nodes![Markdown::new("gallery/answer", include_str!("answer.txt"))],
+            "edges" => nodes![Markdown::new("gallery/edges", include_str!("edges.txt"))],
+            "written" => nodes![Markdown::new("gallery/written", WRITTEN).streaming(true)],
             "nodes" => patterns::plain(self.chosen, self.is_on),
             _ => Vec::new(),
         };

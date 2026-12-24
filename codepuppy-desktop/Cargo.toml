@@ -42,8 +42,9 @@ codepuppy-engine = { path = "crates/codepuppy-engine" }
 codepuppy-platform = { path = "crates/codepuppy-platform" }
 codepuppy-storage = { path = "crates/codepuppy-storage" }
 
-# External crates. Every anomalyco/rune crate shares one git URL and rev (E5); only the two
-# crates the design system renders with are declared (`rune-kit-core` carries an upstream look).
+# External crates. Every anomalyco/rune crate shares one git URL and rev (E5); only the crates the
+# design system draws with are declared (`rune-kit-core` carries an upstream look, `rune-markdown` is
+# the parser alone).
 # Rune features: real window surfaces (Metal, WGSL, CPU fallback), the desktop shell, text editing
 # and input methods, selection, the accessibility tree and platform accessibility, embedded fonts,
 # PNG (the letters of the system's emoji font are PNG pictures: without it they stay blank), AAT (the
@@ -56,6 +57,7 @@ rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "cpu-boot", "desktop-shell", "a11y-tree", "accessibility", "embedded-fonts", "text-edit", "text-selection", "virtual-list", "png", "aat"] }
 rune-objc = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 rune-headless = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

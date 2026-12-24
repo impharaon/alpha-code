@@ -61,13 +61,16 @@ fn nothing_leaves_the_window_at_any_size_of_text() {
             for font_size in [8, 14, 28, 72] {
                 let rt = drawn(scene, locale, font_size);
                 // What has neither a key nor words is paint, cut off at the edge of what it is on. The rows of
-                // a table scroll sideways in their place.
+                // a table and the lines of code scroll sideways in their place.
                 let all = rt.elements();
-                let in_a_table = |info: &ElementInfo| {
-                    let mut above = std::iter::successors(info.parent, |at| all[*at].parent);
-                    above.any(|at| all[at].key.as_deref().is_some_and(|key| key.ends_with(":rows")))
+                let scrolls_sideways = |info: &ElementInfo| {
+                    let above = std::iter::successors(info.parent, |at| all[*at].parent);
+                    above
+                        .filter_map(|at| all[at].key.as_deref())
+                        .any(|key| key.ends_with(":rows") || key.ends_with(":lines"))
                 };
-                let shown = all.iter().filter(|info| (info.key.is_some() || info.text.is_some()) && !in_a_table(info));
+                let is_shown = |info: &ElementInfo| info.key.is_some() || info.text.is_some();
+                let shown = all.iter().filter(|info| is_shown(info) && !scrolls_sideways(info));
                 outside.extend(
                     shown.filter(|info| info.rect[0] < -0.5 || info.rect[0] + info.rect[2] > WINDOW.0 + 0.5).map(
                         |info| {

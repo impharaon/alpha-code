@@ -869,6 +869,8 @@ messages! {
     EditCopy = "menu.edit.copy" { zh: "复制", en: "Copy" }
     EditPaste = "menu.edit.paste" { zh: "粘贴", en: "Paste" }
     EditSelectAll = "menu.edit.select-all" { zh: "全选", en: "Select All" }
+    LinkOpen = "menu.link.open" { zh: "打开链接", en: "Open Link" }
+    LinkCopy = "menu.link.copy" { zh: "复制链接", en: "Copy Link" }
     WindowMinimize = "menu.window.minimize" { zh: "最小化", en: "Minimize" }
     WindowClose = "menu.window.close" { zh: "关闭窗口", en: "Close Window" }
 
@@ -889,6 +891,9 @@ messages! {
     CommonPressKeys = "common.press-keys" { zh: "按下新的组合", en: "Press the new keys" }
     CommonChoose = "common.choose" { zh: "请选择", en: "Choose" }
     CommonLocation = "common.location" { zh: "位置", en: "Location" }
+    CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }
+    CodeCopy = "code.copy" { zh: "复制代码", en: "Copy code" }
+    AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
     StatusIdle = "status.idle" { zh: "空闲", en: "Idle" }
     StatusPending = "status.pending" { zh: "等待中", en: "Waiting" }

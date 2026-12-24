@@ -242,6 +242,7 @@ dependencies = [
  "codepuppy-contracts",
  "rune",
  "rune-headless",
+ "rune-markdown",
 ]
 
 [[package]]
@@ -750,6 +751,11 @@ source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884
 [[package]]
 name = "rune-layout"
 version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
+
+[[package]]
+name = "rune-markdown"
+version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
 
 [[package]]

@@ -442,6 +442,8 @@ const fn menu_label(label: Label<'_>) -> Option<Message> {
         Label::Copy => Some(Message::EditCopy),
         Label::Paste => Some(Message::EditPaste),
         Label::SelectAll => Some(Message::EditSelectAll),
+        Label::OpenLink => Some(Message::LinkOpen),
+        Label::CopyLink => Some(Message::LinkCopy),
         Label::Minimize => Some(Message::WindowMinimize),
         Label::Close => Some(Message::WindowClose),
         Label::Menu(name) => match name.as_bytes() {
@@ -700,6 +702,7 @@ mod tests {
         assert_eq!(menus, [Some("文件"), Some("编辑"), Some("视图"), Some("窗口")]);
         let edit = [Label::Undo, Label::Redo, Label::Cut, Label::Copy, Label::Paste, Label::SelectAll].map(named);
         assert_eq!(edit, [Some("撤销"), Some("重做"), Some("剪切"), Some("复制"), Some("粘贴"), Some("全选")]);
+        assert_eq!([Label::OpenLink, Label::CopyLink].map(named), [Some("打开链接"), Some("复制链接")]);
         assert_eq!([Label::Minimize, Label::Close].map(named), [Some("最小化"), Some("关闭窗口")]);
         assert_eq!(named(Label::Menu("Help")), None, "a menu that is not ours keeps its name");
         for menu in DesktopMenu::ALL {

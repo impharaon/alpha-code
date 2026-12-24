@@ -82,11 +82,13 @@ mod approval;
 mod badge;
 mod button;
 mod catalog;
+mod code;
 mod dialog;
 mod field;
 mod form;
 mod item;
 mod layout;
+mod markdown;
 mod menu;
 mod notice;
 mod page;
@@ -112,6 +114,7 @@ pub use form::{Fieldset, Form, FormField};
 pub use item::{Chosen, Item, ListKey};
 pub use keys::{KeyHints, ShortcutField};
 pub use layout::{Align, Divider, Glyph, Ink, Justify, LogoSize, Spacer, Stack, Text, TextSize, Weight};
+pub use markdown::{Markdown, markdown_link};
 pub use menu::{ContextMenu, Menu, MenuEntry, MenuItem, menu_item_key};
 pub use notice::{Banner, EmptyState, FilterBar, FilterChip, InlineNotice, Phase, async_boundary};
 pub use page::{Breadcrumb, Crumb, PageScaffold};
@@ -334,7 +337,7 @@ components! {
     AlertDialog, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Badge, Banner, Breadcrumb, Button, CatalogCard,
     Checkbox, CollapsibleGroup, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow, Divider, EmptyState,
     EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, InlineEdit,
-    InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Menu, Meter, NumberStepper, PageScaffold, Popover,
+    InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Markdown, Menu, Meter, NumberStepper, PageScaffold, Popover,
     Pressable, RadioGroup, RiskTag, SearchField, Segmented, Select, SettingGroup, SettingRow, Sheet, ShortcutField,
     Skeleton, Slider, Spacer, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, Tabs, Text, TextArea, TextField,
     Toasts, Tooltip, UploadRing,

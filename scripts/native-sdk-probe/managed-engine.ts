@@ -6,28 +6,28 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { createRequire } from "node:module"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { normalizeEngineConfigDocument } from "../../../../packages/core/src/config/codepuppy-document-check"
-import { publishRuntimeTrust } from "../../../../packages/ext/test/runtime-fixture"
-import { packageManagerScannerCode } from "../../../../packages/ui-mac/scripts/package-manager-build"
-import { buildFenceAddon } from "../../../../packages/ui-mac/scripts/build-fence-addon"
-import type { CodePuppyModelConfig } from "../../../../packages/ui-mac/src/main/codepuppy-models"
-import { credentialLayout, readCredentialTable, secretFilePath, secretFileRef } from "../../../../packages/ui-mac/src/main/codepuppy-secret-files"
-import { buildPackageManagerControlReply } from "../../../../packages/ui-mac/src/main/codepuppy-sidecar-messages"
-import { engineAuthorization } from "../../../../packages/ui-mac/src/main/engine-authorization"
-import { writeEngineConfigForFork } from "../../../../packages/ui-mac/src/main/engine-explicit-config"
-import { resolveEngineStoragePaths } from "../../../../packages/ui-mac/src/main/engine-paths"
-import { startEgressPolicyProxy } from "../../../../packages/ui-mac/src/main/network-egress-proxy"
-import { trialCompileProfile } from "../../../../packages/ui-mac/src/main/process-fence-compile"
-import { planProcessFence } from "../../../../packages/ui-mac/src/main/process-fence-plan"
-import { projectTrustIdentity } from "../../../../packages/ui-mac/src/main/project-trust-truth"
-import { sidecarEgressProxyEnv } from "../../../../packages/ui-mac/src/main/sidecar-env"
-import { layoutPaths } from "../../../../packages/ui-mac/src/main/user-data-layout"
-import { testBootstrap } from "../../../../packages/ui-mac/test-component/codepuppy-bootstrap-fixture"
-import { writeScopeReplyWithoutFence } from "../../../../packages/ui-mac/test-component/codepuppy-engine"
-import { packageStoreFixture } from "../../../../packages/ui-mac/test-component/package-store-fixture"
+import { normalizeEngineConfigDocument } from "../../packages/core/src/config/codepuppy-document-check"
+import { publishRuntimeTrust } from "../../packages/ext/test/runtime-fixture"
+import { packageManagerScannerCode } from "../../packages/ui-mac/scripts/package-manager-build"
+import { buildFenceAddon } from "../../packages/ui-mac/scripts/build-fence-addon"
+import { credentialLayout, customProviderSecretName, readCredentialTable, secretFilePath, secretFileRef } from "../../packages/ui-mac/src/main/codepuppy-secret-files"
+import { CUSTOM_PROVIDER_TRUTH_VERSION, customProviderTruthPath, type CustomProviderRecord } from "../../packages/ui-mac/src/main/custom-provider-truth"
+import { buildPackageManagerControlReply } from "../../packages/ui-mac/src/main/codepuppy-sidecar-messages"
+import { engineAuthorization } from "../../packages/ui-mac/src/main/engine-authorization"
+import { writeEngineConfigForFork } from "../../packages/ui-mac/src/main/engine-explicit-config"
+import { resolveEngineStoragePaths } from "../../packages/ui-mac/src/main/engine-paths"
+import { startEgressPolicyProxy } from "../../packages/ui-mac/src/main/network-egress-proxy"
+import { trialCompileProfile } from "../../packages/ui-mac/src/main/process-fence-compile"
+import { planProcessFence } from "../../packages/ui-mac/src/main/process-fence-plan"
+import { projectTrustIdentity } from "../../packages/ui-mac/src/main/project-trust-truth"
+import { sidecarEgressProxyEnv } from "../../packages/ui-mac/src/main/sidecar-env"
+import { layoutPaths } from "../../packages/ui-mac/src/main/user-data-layout"
+import { testBootstrap } from "../../packages/ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { writeScopeReplyWithoutFence } from "../../packages/ui-mac/test-component/codepuppy-engine"
+import { packageStoreFixture } from "../../packages/ui-mac/test-component/package-store-fixture"
 import type { DriverInput } from "./driver"
 
-export const repo = resolve(import.meta.dir, "../../../..")
+export const repo = resolve(import.meta.dir, "../..")
 const mac = join(repo, "packages/ui-mac")
 const requireMac = createRequire(join(mac, "package.json"))
 const EXT = join(repo, "packages/ext/dist")
@@ -51,7 +51,7 @@ export function sandbox() {
  * Builds the engine with the product's own script into `out`. `plugin` is a module whose default export makes one Vite
  * plugin for that folder; it is added in front of the script's own, by the two lines a build of this kind needs there.
  */
-export function buildEngine(out: string, plugin?: string) {
+export function buildEngine(out: string, plugin?: string, env: Record<string, string> = {}) {
   if (process.env.PROBE_BOX && existsSync(join(out, "engine.mjs"))) return { ok: true, output: "kept" }
   const script = join(mac, "scripts/build-engine.ts")
   const preload = join(out, "..", `build-${randomUUID()}.ts`)
@@ -70,7 +70,7 @@ export function buildEngine(out: string, plugin?: string) {
       return { contents, loader: "ts" }
     })
   } })\n`)
-  const built = spawnSync(process.execPath, ["--preload", preload, script], { cwd: mac, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+  const built = spawnSync(process.execPath, ["--preload", preload, script], { cwd: mac, env: { ...process.env, ...env }, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
   rmSync(preload)
   return { ok: built.status === 0, output: built.stdout + built.stderr }
 }
@@ -107,9 +107,12 @@ export type Options = {
   root: string
   /** Where the platform's gateway answers. */
   platform: string
-  /** Keys by the name of their secret file; the platform's is always there. */
-  secrets?: Record<string, string>
-  models?: (secret: (name: string) => string) => CodePuppyModelConfig
+  /** Models by provider, in the words of the engine's configuration. What the app says of one stays unless it is said here. */
+  models?: Record<string, Record<string, object>>
+  /** Keys of the user for providers the app ships, by the name of the key (`byok-adapters.ts`), and where each answers here. */
+  keys?: Record<string, { key: string; provider: string; baseURL: string }>
+  /** Servers the user added, each with its key if there is one. */
+  custom?: Array<CustomProviderRecord & { key?: string }>
   /** The source of a plugin of the user's. */
   plugin?: string
   /** More environment for the engine's process. */
@@ -137,7 +140,12 @@ async function prepare({ host, root, ...options }: Options) {
   const globalRoot = ledger.paths.engine
   const env = { HOME: home, XDG_DATA_HOME: join(home, ".local/share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData }
   const storage = resolveEngineStoragePaths({ packaged: false, channel: "dev", env, home, userDataPath: userData })
-  for (const [name, value] of Object.entries({ CODEPUPPY_API_KEY: PLATFORM_KEY, ...options.secrets })) {
+  const { keys = {}, custom = [] } = options
+  const secrets = { CODEPUPPY_API_KEY: PLATFORM_KEY, ...Object.fromEntries(Object.entries(keys).map(([name, { key }]) => [name, key])), ...Object.fromEntries(custom.flatMap(({ id, key }) => (key === undefined ? [] : [[customProviderSecretName(id), key]]))) }
+  const truth = customProviderTruthPath(userData)
+  mkdirSync(dirname(truth), { recursive: true })
+  writeFileSync(truth, JSON.stringify({ v: CUSTOM_PROVIDER_TRUTH_VERSION, providers: custom.map(({ key: _, ...record }) => record) }))
+  for (const [name, value] of Object.entries(secrets)) {
     const file = secretFilePath(userData, name)
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, value, { mode: 0o600 })
@@ -148,7 +156,7 @@ async function prepare({ host, root, ...options }: Options) {
     extPlugin: EXT, extBundledManifest: join(EXT, "bundled-tools.json"),
     platform: { credentialRef: secretFileRef(userData, "CODEPUPPY_API_KEY"), modelProxyBaseURL: options.platform },
     policyAccount: `acct:${createHash("sha256").update("engine-sdk").digest("hex")}`,
-    engine: { modelsFetch: false, filewatcher: false },
+    engine: { modelsFetch: false as const, filewatcher: false },
   }
   writeEngineConfigForFork(testBootstrap(bootstrap), readCredentialTable(credentialLayout({ userDataPath: userData }).tables), normalizeEngineConfigDocument)
   if (!existsSync(join(workspace, ".git"))) spawnSync("git", ["init", "-q"], { cwd: workspace })
@@ -175,7 +183,8 @@ async function prepare({ host, root, ...options }: Options) {
   }
   const input: DriverInput = {
     bootstrap, profile: plan.profile, worker: join(host, "driver/execution-file-worker.js"), password: PASSWORD, plugin,
-    models: options.models?.((name) => secretFileRef(userData, name)) ?? { enabled_providers: [], provider: {} },
+    models: options.models ?? { codepuppy: { m: { name: "m" } } },
+    addresses: Object.fromEntries(Object.values(keys).map(({ provider, baseURL }) => [provider, baseURL])),
   }
   const file = at("input.json")
   writeFileSync(file, JSON.stringify(input), { mode: 0o600 })
@@ -256,8 +265,9 @@ export async function managedEngine(options: Options) {
 
   return {
     ready, log, events, workspace, call, storage,
-    session: async (model: { providerID: string; id: string; variant?: string }, title: string | undefined = "probe", agent = "codepuppy-ask") => {
-      const created = await call("POST", "/api/session", { location: { directory: workspace }, model, agent, ...(title === undefined ? {} : { title }) })
+    /** `null` leaves the session without a name, and the engine asks a model for one. */
+    session: async (model: { providerID: string; id: string; variant?: string }, title: string | null = "probe", agent = "codepuppy-ask") => {
+      const created = await call("POST", "/api/session", { location: { directory: workspace }, model, agent, ...(title === null ? {} : { title }) })
       if (created.status !== 200) throw new Error(`no session: ${JSON.stringify(created)}`)
       return created.json.data.id as string
     },
@@ -278,8 +288,8 @@ export async function managedEngine(options: Options) {
       return asked
     },
     messages: async (id: string) => ((await call("GET", `/api/session/${id}/message?order=asc&limit=200`)).json?.data ?? []) as Message[],
-    /** The native files the process has loaded. */
-    libraries: async () => { marks.delete("libraries"); child.kill("SIGUSR2"); return (await marked("libraries")) as string[] },
+    /** The native files the process has loaded, and what the module of the Rust AI SDK counted if it is one of them. */
+    sdk: async () => { marks.delete("sdk"); child.kill("SIGUSR2"); return (await marked("sdk")) as { libraries: string[]; file?: string; opened?: number; held?: number } },
     stop: async () => {
       listening.abort()
       child.kill("SIGTERM")

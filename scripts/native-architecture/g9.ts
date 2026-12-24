@@ -1,21 +1,22 @@
 // G9 (ADR-061#rust, ADR-037#switch, ADR-048#sovereignty, ADR-060#boundaries): where Rust comes from, what the desktop
-// links and loads, and what the T12 verification of the local Rust AI SDK may claim. While
-// rust-workspaces.json says engineNative.registered=false, there is no native model module: no manifest, no loader, no
-// link and no claim that production uses one. The desktop itself never calls a model; the managed engine does.
+// links and loads, and what the T12 verification of the Rust AI SDK may claim. The module of the SDK exists only as
+// rust-workspaces.json registers it: this package at this path, ours, opened by the managed engine alone and linked by
+// no desktop crate. The desktop itself never calls a model; the managed engine does.
 //
-// These are static checks. That a request leaves once and a cancelled one closes its socket is measured by
-// scripts/native-sdk-probe/verify-t12.ts; G9 checks that its receipt is complete, current and honest.
+// These are static checks. That each step leaves once, through the module, and a cancelled one closes its socket is
+// measured by scripts/native-sdk-probe/verify-t12.ts; G9 checks that its receipt is complete, current and honest.
 import assert from "node:assert/strict"
-import { execFileSync, spawnSync } from "node:child_process"
+import { execFileSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { MANIFEST, PACKAGE, nativeModuleProblems, readNativeModule, type NativeModule } from "./engine-native"
 import { checkRepoManifestLocations, findMatchingClose, lexRust, readWorkspaceSources, stripCfgTestTokens } from "./rules"
 import type { Layer, Policy, RustToken } from "./rules"
 import { lineOf, testOnlyFiles } from "./rust-items"
 import { directory } from "./snapshot"
 import { readInventory, type RustWorkspaces, type UpstreamInventory } from "./upstream-inventory"
 
-export const T12_EVIDENCE = "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json"
+export const T12_EVIDENCE = "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json"
 export const T12_HARNESS = "scripts/native-sdk-probe"
 /** The only status AC-03 may have before production is switched by a change of its own (ADR-037#switch). */
 export const AC03_PENDING = "isolated-verified-pending-adr037-production-switch"
@@ -24,8 +25,8 @@ export const SWITCH_AXES = ["credentials", "toolRuntime", "pluginHooks", "events
 
 /** The one engine-native module ADR-061#rust leaves room for; a registration must match it in every part. */
 const NATIVE = {
-  candidatePackage: "codepuppy-engine-native",
-  candidateManifest: "packages/codepuppy-engine-native/Cargo.toml",
+  candidatePackage: PACKAGE,
+  candidateManifest: MANIFEST,
   loader: "managed-engine",
   desktopLink: false,
 } as const
@@ -54,10 +55,10 @@ export type G9Options = {
   manifests: ReadonlyArray<{ file: string; raw: string }>
   /** The native sources, by their path in the workspace, as `readWorkspaceSources` returns them. */
   files: ReadonlyMap<string, string>
-  /** Product files that name the engine-native module, by their path from the root. */
-  nativeReferences: readonly string[]
-  /** The T12 receipt as committed, and the digest of every file of the harness as it is now. */
-  evidence: { raw: string | undefined; harness: Record<string, string> }
+  /** Who owns the engine-native module and what names it. */
+  native: NativeModule
+  /** The T12 receipt as committed, and the digest of every file it speaks for as it is now. */
+  evidence: { raw: string | undefined; inputs: Record<string, string> }
 }
 
 type Report = (check: G9Check, message: string) => void
@@ -83,21 +84,12 @@ export function readG9Options(root = resolve(import.meta.dir, "../..")): G9Optio
     inventory: readInventory(),
     manifests: listed("Cargo.toml", "**/Cargo.toml").map(file => ({ file, raw: readFileSync(join(root, file), "utf8") })),
     files: readWorkspaceSources(join(root, policy.workspace)),
-    nativeReferences: findNativeReferences(root, policy.workspace),
+    native: readNativeModule(root, policy.workspace),
     evidence: {
       raw: existsSync(evidence) ? readFileSync(evidence, "utf8") : undefined,
-      harness: Object.fromEntries(listed(T12_HARNESS).map(file =>
-        [file, new Bun.CryptoHasher("sha256").update(readFileSync(join(root, file))).digest("hex")])),
+      inputs: t12Inputs(root),
     },
   }
-}
-
-function findNativeReferences(root: string, workspace: string) {
-  const found = spawnSync("git", ["grep", "-lzE", "--untracked", "codepuppy[-_]engine[-_]native", "--",
-    "packages", workspace, ":(exclude,glob)**/*.test.ts"], { cwd: root, encoding: "utf8" })
-  // 1 is git's way to say that nothing matched.
-  assert(found.status === 0 || found.status === 1, "G9 cannot search for the engine-native module: " + found.stderr)
-  return found.stdout.split("\0").filter(Boolean)
 }
 
 export function collectG9Violations(options: G9Options) {
@@ -108,6 +100,7 @@ export function collectG9Violations(options: G9Options) {
   checkSources(options, report)
   const classes = checkManifestClasses(options, layers, report)
   checkClosure(options, layers, report)
+  checkNativeModule(options, report)
   const sources = checkRustSources(options, report)
   checkEvidence(options, report)
   return { violations, classes, desktop: layers.size, sources }
@@ -260,12 +253,17 @@ function pathTo(edges: Map<string, Set<string>>, start: string, wanted: Set<stri
 
 // ── actual-loader and desktop-model-dispatch ────────────────────────────────────────────────
 
-function checkRustSources({ policy, rustWorkspaces, files, nativeReferences }: G9Options, report: Report) {
-  if (!rustWorkspaces.classes.engineNative.registered) {
-    for (const file of nativeReferences) {
-      report("actual-loader", file + " names " + NATIVE.candidatePackage + " while engineNative.registered=false: no loader is registered")
-    }
+function checkNativeModule({ rustWorkspaces, native }: G9Options, report: Report) {
+  if (rustWorkspaces.classes.engineNative.registered) {
+    for (const { check, message } of nativeModuleProblems(native)) report(check, message)
+    return
   }
+  for (const file of native.sources.keys()) {
+    report("actual-loader", file + " names " + NATIVE.candidatePackage + " while engineNative.registered=false: no loader is registered")
+  }
+}
+
+function checkRustSources({ policy, files }: G9Options, report: Report) {
   let sources = 0
   const tests = testOnlyFiles(new Map(files))
   for (const [file, raw] of files) {
@@ -307,113 +305,127 @@ function stringsOf(tokens: RustToken[], file: string) {
 
 // ── t12-evidence ────────────────────────────────────────────────────────────────────────────
 
-const PROVIDERS = ["anthropic", "google"] as const
-/** Where each route sends its request. The endpoint of the verification answers 404 anywhere else. */
+/** Where each route sends its request. The user's own server speaks the Messages API, and its path is part of the address the user gave. */
 export const T12_ROUTES = {
   platform: "POST /v1/chat/completions",
-  anthropic: "POST /v1/messages?beta=true",
-  google: "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
-  // The prefix is part of the address the user gave.
-  custom: "POST /lab/v1/chat/completions",
+  byok: "POST /minimax/v1/chat/completions",
+  custom: "POST /lab/v1/messages",
 } as const
-/** The calls that left the SDK and reached the endpoint exactly once: the route of each and what it was answered with. */
-const SINGLE_SENDS: Array<[path: string, route: string, answeredWith: number | null]> = [
-  ["scenarios.platformGateway", T12_ROUTES.platform, 200],
-  ...PROVIDERS.flatMap(provider => Object.entries({ explicitKey: 200, authNone: 200, status429: 429, status503: 503 })
-    .map(([call, status]): [string, string, number] => ["scenarios.byok." + provider + "." + call, T12_ROUTES[provider], status])),
-  ["scenarios.customEndpoint", T12_ROUTES.custom, 200],
-  ["scenarios.cancellation.midStream", T12_ROUTES.custom, 200],
-  ["scenarios.cancellation.beforeHeaders", T12_ROUTES.custom, null],
-]
-/** What else the receipt has to say, by its place. */
+/** The turns the managed engine ran over each route, and what each of its requests was answered with: `null` before any answer. */
+export const T12_TURNS = {
+  text: [200],
+  "tool and next step": [200, 200],
+  "tool and next step, once more": [200, 200],
+  "a tool with a long result": [200, 200],
+  "a tool that fails": [200, 200],
+  "a tool that has to be approved": [200, 200],
+  "a tool that is refused": [200, 200],
+  "401": [401],
+  "400": [400],
+  // The engine sums the conversation up and asks again.
+  "400, too long": [400, 200, 200],
+  "429, then the answer": [429, 200],
+  "503, then the answer": [503, 200],
+  "an error in the answer": [200],
+  "the answer stops early": [200, 200],
+  "the connection breaks": [200, 200],
+  "a frame that is no JSON": [200],
+  "cancelled in the answer": [200],
+  "cancelled before the answer": [null],
+  "a session without a name": [200, 200],
+  "a hook answers by itself": [],
+  "a hook changes the request": [200],
+  "a hook changes the answer": [200],
+} as const satisfies Record<string, readonly (number | null)[]>
+const ROUTES = Object.keys(T12_ROUTES) as Array<keyof typeof T12_ROUTES>
+const REQUESTS = ROUTES.length * Object.values(T12_TURNS).reduce((sum, answers) => sum + answers.length, 0)
+const BUILDS = { native267: "ts", native267RustAi: "rust" } as const
+/** What the receipt has to say, by its place. */
 const FACTS: Record<string, unknown> = {
-  schema: 1,
+  schema: 2,
   task: "T12",
   "upstream.crate": SDK,
   "upstream.packagesOutsideUpstreamLock": 0,
   "transport.kind": "loopback-tcp",
   "transport.sendsToOtherHosts": 0,
-  "scenarios.platformGateway.correlationIdOnTheWire": true,
-  "scenarios.platformGateway.credentialOnTheWire": true,
-  "scenarios.platformGateway.credentialBeforeRewrite": false,
-  "scenarios.platformGateway.toolCalls.0.name": "get_weather",
-  "scenarios.customEndpoint.credentialOnTheWire": true,
-  "scenarios.cancellation.midStream.serverObservedDisconnectBeforeChunk2": true,
-  "scenarios.cancellation.beforeHeaders.serverObservedDisconnectBeforeHeaders": true,
-  "scenarios.reversal.outboundRequestsPerTurn": 1,
-  "scenarios.reversal.duplicateTurnRequests": 0,
-  "scenarios.reversal.nativeReferences": 0,
-  ...Object.fromEntries(["midStream", "beforeHeaders"].flatMap(call =>
-    ["leakedSockets", "leakedTasks"].map(key => ["scenarios.cancellation." + call + "." + key, 0]))),
-  ...Object.fromEntries(PROVIDERS.flatMap(provider => {
-    const at = "scenarios.byok." + provider
-    return [
-      [at + ".explicitKey.credentialOnTheWire", true], [at + ".explicitKey.ambientKeyOnTheWire", false],
-      [at + ".authNone.credentialOnTheWire", false], [at + ".authNone.ambientKeyOnTheWire", false],
-      // What the SDK made of the refusal, beside what the endpoint sent.
-      [at + ".status429.status", 429], [at + ".status429.retryable", true], [at + ".status429.retryAfterMs", 1000],
-      [at + ".status503.status", 503], [at + ".status503.retryable", true], [at + ".status503.retryAfterMs", null],
-    ]
-  })),
-  // The observations that show the checks above can fail.
-  "controls.wrongRoute.request": "POST /v1/chat/completions",
-  "controls.wrongRoute.answeredWith": 404,
-  "controls.wrongRoute.status": 404,
-  "controls.wrongRoute.text": "",
-  "controls.twoCalls.outboundRequests": 2,
-  "controls.keyFromEnvironment.ambientKeyOnTheWire": true,
-  "controls.heldWithoutCancel.serverObservedDisconnect": false,
+  ...Object.fromEntries(Object.entries(BUILDS).flatMap(([build, sdkMode]) => [
+    ["builds." + build + ".sdkMode", sdkMode],
+    ["builds." + build + ".requests", REQUESTS],
+    ["builds." + build + ".requestsElsewhere", 0],
+    ["builds." + build + ".withoutKey.requests", 0],
+  ])),
+  "builds.native267.module": null,
+  "builds.native267RustAi.module": "assets/" + PACKAGE + ".node",
+  // One step of each route is answered by a hook of the user and not sent.
+  "builds.native267RustAi.stepsAsked": REQUESTS + ROUTES.length,
+  "builds.native267RustAi.stepsNotClosed": 0,
+  // Taken away, the Rust part leaves nothing that could ask a model.
+  "withoutTheModule.noModule.started": false,
+  "withoutTheModule.noModule.requests": 0,
+  "withoutTheModule.noCargo.built": false,
+  "sideBySide.stepsNotClosed": 0,
 }
-const WITH_USAGE = ["scenarios.platformGateway", ...PROVIDERS.map(provider => "scenarios.byok." + provider + ".explicitKey"), "scenarios.customEndpoint"]
 
-function checkEvidence({ policy, rustWorkspaces, evidence }: G9Options, report: Report) {
+/** The files a receipt speaks for: the adapter, its crate and what measured them. The command for real providers is not among them. */
+export function t12Inputs(root = resolve(import.meta.dir, "../..")): Record<string, string> {
+  const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", T12_HARNESS, "packages/" + PACKAGE], { cwd: root, encoding: "utf8" })
+  return Object.fromEntries(listed.split("\0")
+    .filter(file => file && !file.startsWith(T12_HARNESS + "/live/") && !file.startsWith("packages/" + PACKAGE + "/test/") && existsSync(join(root, file))).sort()
+    .map(file => [file, new Bun.CryptoHasher("sha256").update(readFileSync(join(root, file))).digest("hex")]))
+}
+
+function checkEvidence({ policy, evidence }: G9Options, report: Report) {
   const fail = (message: string) => report("t12-evidence", message)
-  if (evidence.raw === undefined) return fail("there is no " + T12_EVIDENCE + "; run bun " + T12_HARNESS + "/verify-t12.ts")
+  if (evidence.raw === undefined) return fail("there is no " + T12_EVIDENCE + "; run bun " + T12_HARNESS + "/verify-t12.ts " + T12_EVIDENCE)
   let receipt: unknown
   try {
     receipt = JSON.parse(evidence.raw)
   } catch (cause) {
     return fail(T12_EVIDENCE + " is no JSON: " + (cause as Error).message)
   }
-  const at = (path: string) => path.split(".").reduce<unknown>((value, key) => (value as Record<string, unknown> | undefined)?.[key], receipt)
-  const expect = (path: string, wanted: unknown) => {
-    const actual = at(path)
-    if (actual !== wanted) fail(path + " is " + JSON.stringify(actual) + ", not " + JSON.stringify(wanted))
+  const at = (...path: string[]) => path.reduce<unknown>((value, key) => (value as Record<string, unknown> | null | undefined)?.[key], receipt)
+  const same = (path: string[], wanted: unknown) => {
+    const [actual, expected] = [at(...path), wanted].map(value => JSON.stringify(value))
+    if (actual !== expected) fail(path.join(".") + " is " + actual + ", not " + expected)
   }
 
-  expect("upstream.revision", policy.pins.opencode)
-  for (const [path, route, answeredWith] of SINGLE_SENDS) {
-    expect(path + ".outboundRequests", 1)
-    expect(path + ".sdkSends", 1)
-    expect(path + ".request", route)
-    expect(path + ".answeredWith", answeredWith)
-  }
-  for (const [path, wanted] of Object.entries(FACTS)) expect(path, wanted)
-  for (const path of WITH_USAGE) {
-    const usage = at(path + ".usage") as Record<string, unknown> | undefined
-    if (!["input", "output", "total"].every(key => Number.isInteger(usage?.[key]) && Number(usage?.[key]) > 0)) {
-      fail(path + ".usage lacks input, output or total tokens")
+  same(["upstream", "revision"], policy.pins.opencode)
+  for (const [path, wanted] of Object.entries(FACTS)) same(path.split("."), wanted)
+  for (const route of ROUTES) for (const [turn, answers] of Object.entries(T12_TURNS)) {
+    const place = ["turns", route + ": " + turn]
+    for (const build of Object.keys(BUILDS)) {
+      same([...place, build, "answeredWith"], answers)
+      same([...place, build, "keyed"], true)
+      if (turn.startsWith("cancelled")) same([...place, build, "hungUp"], [true])
     }
+    same([...place, "same"], true)
   }
-  const deltas = at("scenarios.platformGateway.toolInputDeltas")
-  if (!Number.isInteger(deltas) || Number(deltas) < 1) fail("scenarios.platformGateway.toolInputDeltas counts no part of a tool's input: " + JSON.stringify(deltas))
+  for (const build of Object.keys(BUILDS)) same(["crossing", build, "sameNextRequest"], ROUTES)
+  if (!(Number(at("sideBySide", "comparisons")) > 0)) fail("sideBySide.comparisons compares nothing")
   if (!/^[0-9a-f]{40}$/.test(String(at("codepuppyRevision")))) fail("codepuppyRevision is no full commit id")
 
-  // A receipt speaks for the harness that wrote it.
-  const measured = at("harness") as Record<string, string> | undefined
-  for (const file of new Set([...Object.keys(evidence.harness), ...Object.keys(measured ?? {})])) {
-    if (evidence.harness[file] !== measured?.[file]) fail(file + " changed after the receipt was written; run bun " + T12_HARNESS + "/verify-t12.ts")
+  // A receipt speaks for the files that made it.
+  const measured = at("inputs") as Record<string, string> | undefined
+  for (const file of new Set([...Object.keys(evidence.inputs), ...Object.keys(measured ?? {})])) {
+    if (evidence.inputs[file] !== measured?.[file]) fail(file + " changed after the receipt was written; run bun " + T12_HARNESS + "/verify-t12.ts " + T12_EVIDENCE)
   }
 
-  const registered = rustWorkspaces.classes.engineNative.registered
-  if (at("scenarios.reversal.engineNativeRegistered") !== registered) {
-    fail("the receipt was written with engineNative.registered=" + at("scenarios.reversal.engineNativeRegistered") + " and it is " + registered)
+  // Which engine ships is a decision of its own (ADR-037#switch), and this receipt is not it.
+  if (at("ac03Status") !== AC03_PENDING) {
+    fail("ac03Status claims " + JSON.stringify(at("ac03Status")) + ", but production still calls models through TypeScript, so it is " + AC03_PENDING)
   }
-  if (!registered && at("ac03Status") !== AC03_PENDING) {
-    fail("ac03Status claims " + JSON.stringify(at("ac03Status")) + " while engineNative.registered=false: production still calls models through TypeScript, so it is " + AC03_PENDING)
+  const proofs = at("switchAxes") as Record<string, unknown> | undefined
+  if (Object.keys(proofs ?? {}).sort().join() !== [...SWITCH_AXES].sort().join()) {
+    fail("the receipt proves " + (Object.keys(proofs ?? {}).join(", ") || "nothing") + ", not the six axes of ADR-037#switch")
+  }
+  for (const axis of Object.keys(proofs ?? {})) {
+    same(["switchAxes", axis, "isolatedProof"], "passed")
+    // A check that was never seen to fail proves nothing.
+    const fails = at("switchAxes", axis, "reversal", "fails")
+    if (!Array.isArray(fails) || fails.length === 0) fail("nothing failed when switch axis " + axis + " was broken on purpose")
   }
 
-  const axes = at("capabilityInventory.axes") as Record<string, { today?: unknown; target?: unknown; open?: unknown }> | undefined
+  const axes = at("capabilityInventory", "axes") as Record<string, { today?: unknown; target?: unknown; open?: unknown }> | undefined
   if (Object.keys(axes ?? {}).sort().join() !== [...SWITCH_AXES].sort().join()) {
     fail("the capability inventory answers " + (Object.keys(axes ?? {}).join(", ") || "nothing") + ", not the six axes of ADR-037#switch")
   }
@@ -426,8 +438,8 @@ function checkEvidence({ policy, rustWorkspaces, evidence }: G9Options, report: 
     }
   }
   const open = Object.values(axes ?? {}).some(answer => typeof answer.open === "string" && answer.open)
-  if (at("capabilityInventory.switchAllowed") !== false && (open || !registered)) fail("the inventory allows a switch with open gaps (ADR-037#switch)")
-  if (/\bsk-[a-z0-9]|Bearer (?!<redacted)/i.test(evidence.raw)) fail("the receipt contains a credential instead of <redacted>")
+  if (at("capabilityInventory", "switchAllowed") !== false && open) fail("the inventory allows a switch with open gaps (ADR-037#switch)")
+  if (/\bsk-[a-z0-9]|Bearer (?!<redacted)/i.test(evidence.raw)) fail("the receipt contains a credential")
 }
 
 if (import.meta.main) {

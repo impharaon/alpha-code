@@ -2,27 +2,29 @@
 // credentials, configuration injection, the real extension, then startEngine() of the built engine.mjs.
 // `managed-engine.ts` bundles it for the standalone Node; `engine-embed` stays external and is the built engine.
 import { readFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import { pathToFileURL } from "node:url"
-import { publishProviderAllowList, providerAllowList } from "../../../../packages/ext/src/provider-allow"
-import { registerRuntimePluginFixture } from "../../../../packages/plugin/test/runtime-plugin-fixture"
-import { injectCodePuppyConfig } from "../../../../packages/ui-mac/src/main/codepuppy-config-injection"
-import { engineModelConfig, type CodePuppyModelConfig } from "../../../../packages/ui-mac/src/main/codepuppy-models"
-import { withEngineAuthorization } from "../../../../packages/ui-mac/src/main/engine-authorization"
-import { engineProjectTrust } from "../../../../packages/ui-mac/src/main/engine-project-trust"
-import { buildEngineServerOptions } from "../../../../packages/ui-mac/src/main/engine-server-options"
-import { installExecutionHost } from "../../../../packages/ui-mac/src/main/execution-host"
-import { publishInProcessEngine } from "../../../../packages/ui-mac/src/main/in-process-engine"
-import { publishTestBootstrap } from "../../../../packages/ui-mac/test-component/codepuppy-bootstrap-fixture"
-import { handOverCredentials } from "../../../../packages/ui-mac/test-component/credential-table"
-import { codepuppyBootstrap } from "../../../../packages/util/src/codepuppy-bootstrap"
+import { registerRuntimePluginFixture } from "../../packages/plugin/test/runtime-plugin-fixture"
+import { injectCodePuppyConfig } from "../../packages/ui-mac/src/main/codepuppy-config-injection"
+import { withEngineAuthorization } from "../../packages/ui-mac/src/main/engine-authorization"
+import { engineProjectTrust } from "../../packages/ui-mac/src/main/engine-project-trust"
+import { buildEngineServerOptions } from "../../packages/ui-mac/src/main/engine-server-options"
+import { installExecutionHost } from "../../packages/ui-mac/src/main/execution-host"
+import { publishInProcessEngine } from "../../packages/ui-mac/src/main/in-process-engine"
+import { publishTestBootstrap } from "../../packages/ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { handOverCredentials } from "../../packages/ui-mac/test-component/credential-table"
+import type { Native } from "../../packages/codepuppy-engine-native/engine/native"
+import { codepuppyBootstrap } from "../../packages/util/src/codepuppy-bootstrap"
 
 export type DriverInput = {
   bootstrap: Parameters<typeof publishTestBootstrap>[0]
   profile: string
   worker: string
   password: string
-  /** Nodes of the user, in the shape main projects them from; the platform's comes from the injection. */
-  models: CodePuppyModelConfig
+  /** Models by provider, in the words of the engine's configuration. The platform has no others here: its table comes from a catalog this folder does not have. */
+  models: Record<string, Record<string, object>>
+  /** Where a provider answers instead of at its real address. The app knows only the real one of a provider it ships. */
+  addresses: Record<string, string>
   /** A plugin that stands for one of the user's. */
   plugin?: string
 }
@@ -39,18 +41,21 @@ handOverCredentials(paths.userData)
 const injection = injectCodePuppyConfig(paths.userData, paths.extPlugin!, "stable", paths.userConfig ?? null)
 if (!injection.ok) throw new Error(injection.error.message)
 const content = JSON.parse(injection.config.content) as { providers: Record<string, any>; policies: unknown[]; plugins: string[] }
-// The sandbox has no applied platform catalog, so the platform's own table of models is empty.
-content.providers.codepuppy!.models = { m: { name: "m" } }
-const own = engineModelConfig(input.models)
-Object.assign(content.providers, own.providers)
-content.policies.push(...own.policies.filter((policy) => policy.effect === "allow"))
-publishProviderAllowList([...providerAllowList()!, ...input.models.enabled_providers])
+const provider = (id: string) => {
+  if (!content.providers[id]) throw new Error(`the engine is not given the provider ${id}`)
+  return content.providers[id]
+}
+provider("codepuppy").models = {}
+for (const [id, models] of Object.entries(input.models)) {
+  for (const [name, model] of Object.entries(models)) provider(id).models[name] = { ...provider(id).models[name], ...model }
+}
+for (const [id, baseURL] of Object.entries(input.addresses)) provider(id).settings.baseURL = baseURL
 if (input.plugin) {
   content.plugins.push(input.plugin)
   registerRuntimePluginFixture(input.plugin)
 }
 await import(pathToFileURL(`${paths.extPlugin!}/server.js`).href)
-const { startEngine, ENGINE_VERSION } = await import("../../../../packages/ui-mac/engine/engine-embed")
+const { startEngine, ENGINE_VERSION } = await import("../../packages/ui-mac/engine/engine-embed")
 const engine = await startEngine(
   buildEngineServerOptions({
     hostname: "127.0.0.1", port: 0, password: input.password, engineVersion: ENGINE_VERSION,
@@ -63,7 +68,11 @@ const engine = await startEngine(
 )
 process.on("SIGTERM", () => void engine.close().then(() => execution.close()).finally(() => process.exit(0)))
 process.on("SIGUSR2", () => {
-  process.report.excludeNetwork = true
-  mark("libraries", (process.report.getReport() as { sharedObjects: string[] }).sharedObjects)
+  Object.assign(process.report, { excludeNetwork: true })
+  const libraries = (process.report.getReport() as { sharedObjects: string[] }).sharedObjects
+  const file = libraries.find((name) => name.endsWith("codepuppy-engine-native.node"))
+  // The module the engine has loaded, not another one: a library is in a process once.
+  const module = file ? (createRequire(import.meta.url)(file) as Native) : undefined
+  mark("sdk", { libraries, file, opened: module?.opened(), held: module?.held() })
 })
 mark("ready", { url: engine.url, engineVersion: ENGINE_VERSION, node: process.versions.node, modules: process.versions.modules, electron: process.versions.electron ?? null })

@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { readNativeModule } from "./engine-native"
 import { checkFoundation } from "./foundation"
 import { checkG6 } from "./g6"
 import { checkG7 } from "./g7"
@@ -45,7 +46,7 @@ const repoManifests = manifests
   .split("\0")
   .filter(Boolean)
   .map(file => ({ file, raw: readFileSync(join(root, file), "utf8") }))
-checkRepoManifestLocations(repoManifests, policy.workspace, rules.layers, { inventory, rustWorkspaces })
+checkRepoManifestLocations(repoManifests, policy.workspace, rules.layers, { inventory, rustWorkspaces, native: readNativeModule(root, policy.workspace) })
 
 const files = readWorkspaceSources(workspace)
 if (files.size) {

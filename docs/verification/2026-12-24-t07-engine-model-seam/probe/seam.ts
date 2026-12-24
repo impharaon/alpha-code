@@ -4,8 +4,8 @@
 // there. Each runs the same turns on the standalone Node 24 against a model of this process. packages/ext/dist must be built.
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { buildEngine, hostFiles, managedEngine, NODE, repo, sandbox, type ManagedEngine } from "./managed-engine"
-import { modelEndpoint, type Answer, type Seen } from "./model-endpoint"
+import { buildEngine, hostFiles, managedEngine, NODE, repo, sandbox, type ManagedEngine } from "../../../../scripts/native-sdk-probe/managed-engine"
+import { modelEndpoint, type Answer, type Seen } from "../../../../scripts/native-sdk-probe/model-endpoint"
 
 const chunk = (delta: object, finish: string | null = null, more: object = {}) =>
   `data: ${JSON.stringify({ id: "chatcmpl-seam", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }], ...more })}\n\n`

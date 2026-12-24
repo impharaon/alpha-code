@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join, posix } from "node:path"
 import { layoutPaths } from "../../packages/ui-mac/src/main/user-data-layout"
 import type baseline from "./baseline/architecture.json"
+import { nativeModuleProblems, type NativeModule } from "./engine-native"
 import type { RustWorkspaces, UpstreamInventory } from "./upstream-inventory"
 
 export { checkG5, collectG5Violations } from "./g5"
@@ -255,7 +256,12 @@ export function checkPolicy(policy: Policy, contracts: Record<string, { writer: 
 }
 
 /** Every Rust manifest outside the desktop workspace and how it was classified (ADR-061). */
-export type ManifestSources = { inventory: UpstreamInventory; rustWorkspaces: RustWorkspaces }
+export type ManifestSources = {
+  inventory: UpstreamInventory
+  rustWorkspaces: RustWorkspaces
+  /** Who owns and who loads the engine-native module; without it no manifest of one passes. */
+  native?: NativeModule
+}
 
 // Classifies each manifest outside codepuppy-desktop by its exact (path, package) pair against the inventory of the
 // pinned upstream tree. A path prefix is never enough: an unknown manifest, a renamed upstream package, an upstream
@@ -286,8 +292,14 @@ export function checkRepoManifestLocations(
       assert(pkgName === native.candidatePackage && entry.file === native.candidateManifest,
         "G4 engine-native candidate " + label + " does not match the registered pair " + native.candidatePackage +
           " @ " + native.candidateManifest)
-      assert.fail("G4 engine-native candidate " + label + ": registration also requires the " + native.loader +
-        " loader and " + native.ownershipCheck + " self-ownership checks, which this gate does not implement yet")
+      assert(sources.native, "G4 engine-native candidate " + label + ": registration also requires the " + native.loader +
+        " loader and " + native.ownershipCheck + " self-ownership checks, and nothing was read for them")
+      assert(!byPath.has(entry.file) && !byPackage.has(pkgName),
+        "G4 engine-native candidate " + label + " is of the pinned upstream " + pinned + ", not of ours")
+      const problems = nativeModuleProblems(sources.native)
+      assert(problems.length === 0,
+        "G4 engine-native candidate " + label + ":\n" + problems.map(problem => "  " + problem.message).join("\n"))
+      continue
     }
     assert(!layers.has(pkgName) && !/^(?:codepuppy-|feature-)/.test(pkgName),
       "G4 native package outside " + workspace + ": " + label + " is an escaped desktop member")

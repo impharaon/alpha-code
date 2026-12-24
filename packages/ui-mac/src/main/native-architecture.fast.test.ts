@@ -2018,7 +2018,7 @@ test.if(hasRealWorkspace)("G6: the window of the application runs Production and
 
 test.if(hasRealWorkspace)("G6: building the Production host is not enough, the window has to run on it", () => {
   const built = "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;"
-  const shown = "Ok(host.open_window(Surface::Models).app(WINDOW_TITLE))"
+  const shown = "let mut window = host.open_window(Surface::Models);"
   const other = "desktop_host(&run()?, None)?"
   const cases: Array<[string, Mutation]> = [
     ["built and dropped", edit(BOOTSTRAP, built, `let _ = ${built.slice("let host = ".length)}\n    let host = ${other};`)],
@@ -2030,7 +2030,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
     ["another host beside it", edit(BOOTSTRAP, shown, `let _second = ${other};\n    ${shown}`)],
     ["a host of the composition beside it", edit(BOOTSTRAP, shown, `let _second = run()?.desktop_host(launch_config(None)?, HostEnvironment::default());\n    ${shown}`)],
     ["opened and never run", edit(BOOTSTRAP, "application(options, &[], instance)?.run(),", "drop(application(options, &[], instance)?),")],
-    ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n    Ok(${other}.open_window(Surface::Models).app(WINDOW_TITLE))`)],
+    ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n    let mut window = ${other}.open_window(Surface::Models);`)],
     ["a host the gate cannot follow", edit(BOOTSTRAP, built, "let host = choose_host!(options);")],
     ["a window beside it the gate cannot follow", edit(BOOTSTRAP, shown, `choose_host!(options).open_window(Surface::Models);\n    ${shown}`)],
     ["no window at all", edit(BOOTSTRAP, "        LaunchMode::Window => {", "        LaunchMode::Window => headless_smoke(options).map(|_| ()),\n        _ if false => {")],
@@ -2042,7 +2042,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
   }
   const renamed = chain(
     edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;\n    let kept = app;`),
-    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    " + shown, "hand_over_links(&kept, &options.deep_links);\n    let window = kept.open_window(Surface::Models);\n    Ok(window.app(WINDOW_TITLE))"))
+    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    " + shown, "hand_over_links(&kept, &options.deep_links);\n    let mut window = kept.open_window(Surface::Models);"))
   expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
 }, 20_000)
 

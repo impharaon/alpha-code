@@ -12,6 +12,7 @@ use codepuppy_account::{
 use codepuppy_cloud::{JobPhase, RunActivity, RunPhase};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_models::AccountFacts;
+use codepuppy_ui::{I18nCatalog, Message};
 use feature_account::{
     AccountEditionChoice, AccountMembershipBadge, AccountRouteChoice, AccountViewState, CloudRunBadge, CloudRunSummary,
     ViewProps as AccountProps,
@@ -107,6 +108,18 @@ pub fn props(
         (None, false) => AccountViewState::SignedOut,
     };
     AccountProps { state, cloud_runs: Vec::new(), wallet: None, edition, manual_endpoints: manual }
+}
+
+/// What the avatar of the frame shows and is read as: the first letter of the account and its name.
+pub fn avatar(snapshot: Option<&AccountSnapshot>, catalog: &I18nCatalog) -> (String, String) {
+    let summary = snapshot.and_then(|snapshot| snapshot.summary.as_ref());
+    let name = summary.map(|summary| [&summary.display_name, &summary.masked_phone_or_email]);
+    match name.and_then(|names| names.into_iter().find(|name| !name.trim().is_empty())) {
+        Some(name) => (name.trim().chars().take(1).flat_map(char::to_uppercase).collect(), name.clone()),
+        None => {
+            (catalog.text(Message::FrameAvatarSignedOut).to_owned(), catalog.text(Message::AccountSignedOut).to_owned())
+        }
+    }
 }
 
 /// The facts the models domain decides availability with. Like the desktop baseline, a

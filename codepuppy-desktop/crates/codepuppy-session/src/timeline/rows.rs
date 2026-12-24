@@ -193,6 +193,11 @@ impl Messages {
 
 /// What a page shows. Reasoning has rows only for a page with `reasoning`.
 impl SessionTimeline {
+    /// The messages, the first one first. Only those that are taken are looked at.
+    pub fn from_the_first(&self) -> impl Iterator<Item = &TimelineMessage> {
+        self.messages.list.iter().inspect(|_| self.messages.visits.count(1))
+    }
+
     pub fn row_count(&self, reasoning: bool) -> usize {
         self.messages.before(self.messages.list.len()).shown(reasoning)
     }

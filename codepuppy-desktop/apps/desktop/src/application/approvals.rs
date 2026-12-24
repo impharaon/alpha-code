@@ -453,7 +453,7 @@ impl HostCore {
         let state = self.windows.get(&window)?;
         let (key, card) = self.upload_card(window)?;
         let shown = match &state.presented {
-            Some(presented) => match presented.page.find("conversation/approval") {
+            Some(presented) => match presented.find("conversation/approval") {
                 Some(Node::ApprovalBanner { title, scope_detail, .. }) => {
                     (title, scope_detail) == (&card.title, &card.scope_detail)
                 }

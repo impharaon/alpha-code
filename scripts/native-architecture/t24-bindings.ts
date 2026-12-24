@@ -84,14 +84,14 @@ export const SURFACES: Record<string, Binding> = {
     says: { gap: "并排" },
   },
   "shell.sidebar": {
-    action: "NavTab",
+    action: "Sidebar",
     proof: {
       says: [
-        "tab_to(&mut rt, selected);",
-        'assert_eq!(host.window(id_of(&rt)).unwrap().surface, surface, "the arrows lead to it");',
+        "go_by_keyboard(&mut rt, surface);",
+        'assert!(host.shows(id_of(&rt), surface), "Tab leads to it");',
       ],
     },
-    seen: ["tab_key", "Surface::ALL"],
+    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "CHATS_KEY"],
     absent: ["rename_session", "delete_session"],
     says: { gap: "会话树" },
   },
@@ -836,13 +836,14 @@ export const COMMANDS: Record<string, Binding> = {
     published: /^role:(about|hide|hideOthers|unhide|quit)$/,
   },
   "sidebar.toggle": {
-    action: "NavTab",
+    action: "Columns",
     proof: {
       says: [
-        "tab_to(&mut rt, selected);",
-        'assert_eq!(host.window(id_of(&rt)).unwrap().surface, surface, "the arrows lead to it");',
+        "go_by_keyboard(&mut rt, surface);",
+        'assert!(host.shows(id_of(&rt), surface), "Tab leads to it");',
       ],
     },
+    seen: ["columns("],
     says: { gap: "左栏" },
     published: /^(sidebar|rail)\.toggle$/,
   },
@@ -1208,8 +1209,8 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     action: "DesktopTheme",
     proof: {
       says: [
-        "let tab = a11y_node(&rt, surface.tab_key()).unwrap();",
-        "(A11yRole::Tab, Some(true))",
+        "let way = a11y_node(&rt, surface.tab_key()).unwrap();",
+        'assert_eq!((way.role(), is_shown), (A11yRole::Button, Some(true)), "{surface:?}");',
         "pages.push(rendered(&rt));",
       ],
     },

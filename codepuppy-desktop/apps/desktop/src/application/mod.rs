@@ -13,8 +13,8 @@ use codepuppy_account::{
 };
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationRunId, CanonicalDirectory, ContentDigest,
-    EngineGeneration, MessageId, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId, WindowId,
-    WorkspaceId,
+    EngineGeneration, MessageId, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId,
+    SurfaceMode, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{EngineModelRef, ModelKey};
@@ -33,6 +33,7 @@ use codepuppy_models::{
 };
 use codepuppy_platform::web_surface::EpochWipeReport;
 use codepuppy_platform::{ProxyFence, PtySupervisor, RunningInstance, SecretSource};
+use codepuppy_preview::NativeBounds;
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
     PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, SessionTimeline,
@@ -44,7 +45,9 @@ use codepuppy_storage::{
     CustomProvidersDocumentV1, DataRootWiper, ExtensionRuntimeSnapshotStore, app_state_revision,
 };
 use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, KeyPlatform};
-use codepuppy_ui::{Command, CommandRegistry, DesktopTheme, Locale, Node, StartupTimeline, ThemeChoice, UiIntent};
+use codepuppy_ui::{
+    Column, Command, CommandRegistry, DesktopTheme, Locale, Message, Node, StartupTimeline, ThemeChoice, UiIntent,
+};
 use codepuppy_workspace::{
     AppStateCommand, AppStateDocument, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
     Command as WorkspaceCommand, DataClearCoordinator, DeepLinkError, DeepLinkQueue, DeepLinkRoute, IdentityOptions,
@@ -64,7 +67,8 @@ use crate::bindings::conversation as conversation_binding;
 use crate::bindings::customization as customization_binding;
 use crate::bindings::models::{self as models_binding, SendCheck};
 use crate::bindings::settings::{self as settings_binding, DesktopSettings, WindowSettings};
-use crate::bindings::status::{self as status_binding, StatusSummary};
+use crate::bindings::sidebar::{self as sidebar_binding, Sidebar, SidebarTarget};
+use crate::bindings::status as status_binding;
 use crate::bindings::workspace::{self as workspace_binding, WorkspaceSources};
 use crate::commands::{CommandRoute, route as command_route};
 use crate::composition::account_link::{AccountFactsSource, CatalogFeedPort};
@@ -103,6 +107,7 @@ use self::engine_events::{EngineEffect, ServerScope};
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::kernel::{Kernel, LaneName};
 use self::models::{ModelsEffect, ModelsScope, ModelsStart, ModelsWindow};
+use self::pages::{Drawing, Place};
 use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::startup::StagedStart;
@@ -129,9 +134,11 @@ mod links;
 mod local_import;
 pub(crate) mod memory_worker;
 mod models;
+pub(crate) mod pages;
 mod receipts;
 mod settings;
 pub(crate) mod settings_writer;
+mod sidebar;
 mod sidecar_answers;
 pub mod startup;
 mod use_cases;
@@ -526,13 +533,6 @@ impl DesktopHost {
 
     pub fn session_snapshot(&self) -> SessionSnapshot {
         self.core.borrow().conversation.snapshot().clone()
-    }
-
-    /// The summary of the published snapshots: a second read-only consumer of both projections. Each
-    /// window's status bar shows the summary of its own chat's model.
-    pub fn status(&self) -> StatusSummary {
-        let core = self.core.borrow();
-        status_binding::summary(core.models.snapshot(), &core.settings.shared_snapshot())
     }
 
     pub fn timeline(&self) -> StartupTimeline {

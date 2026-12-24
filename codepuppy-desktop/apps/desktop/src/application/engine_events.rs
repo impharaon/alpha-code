@@ -1557,7 +1557,7 @@ mod tests {
         let first = host.chat(window).unwrap().session;
         press(&host, window, feature_conversation::NEW_CHAT);
         press(&host, window, feature_conversation::CHATS_BUTTON);
-        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        assert!(matches!(host.present(window, Env::new(false, 1.0), 1280.0), frame::Frame::Open(_)));
         // Another window starts one meanwhile, which takes the first place.
         send(&host, &engine, other, "第二个");
         assert_eq!(listed(&host, window).unwrap()[0], "第二个");
@@ -1953,13 +1953,13 @@ mod tests {
 
         // A press answers the question that was drawn, never the one that took its place.
         host.elicitation_asked(question("frm_5", "global"));
-        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        assert!(matches!(host.present(window, Env::new(false, 1.0), 1280.0), frame::Frame::Open(_)));
         host.elicitation_settled(id("frm_5"), ElicitationResolution::Cancelled { message: None });
         host.elicitation_asked(question("frm_6", "global"));
         host.conversation_action(window, ConversationAction::CancelElicitation).unwrap();
         settle(&host);
         assert_eq!(told(), []);
-        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        assert!(matches!(host.present(window, Env::new(false, 1.0), 1280.0), frame::Frame::Open(_)));
         press(&host, window, ELICITATION_CANCEL);
         settle(&host);
         assert_eq!(told().len(), 1);

@@ -8,24 +8,27 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, ElicitationRequestId, SessionId, WindowId, WorkspaceId,
+    AccountEpoch, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
-use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
+use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
 use feature_models::CustomProviderField;
 
 use crate::application::approval_desk::PresentedApproval;
+use crate::application::pages::Place;
 use crate::application::{HostError, WindowParts};
+use crate::bindings::sidebar::Sidebar;
 use crate::navigation::Surface;
 
 /// Window size of a real window, in points.
-pub const WINDOW_SIZE: (f32, f32) = (960.0, 720.0);
+pub const WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
 
 /// The window-local choices of one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowSummary {
+    /// The page in the middle. The workspace is never here: it stands beside the chat.
     pub surface: Surface,
     /// What the window was switched to for now; without it the window follows the settings.
     pub theme: Option<ThemeChoice>,
@@ -55,18 +58,25 @@ pub struct Presented {
     pub account_epoch: AccountEpoch,
     pub followup: PromptDelivery,
     pub font_size: u32,
-    /// The page tree rendered in the body.
-    pub page: Node,
-    /// The status bar tree rendered under the body.
-    pub status: Node,
+    /// What the window drew, by the place it stood in.
+    pub places: BTreeMap<Place, Node>,
     /// The approval card the window drew, if any: its buttons decide exactly this request.
     pub approval: Option<PresentedApproval>,
     /// The question the window drew, if any: its card settles exactly this one.
     pub elicitation: Option<ElicitationRequestId>,
     /// The past chats the window listed: a press finds its chat by position.
     pub chats: Option<Vec<feature_conversation::ChatView>>,
-    /// What the page was drawn from while it was the workspace page.
+    /// Where the entries of the sidebar led.
+    pub sidebar: Sidebar,
+    /// What the rail beside the chat was drawn from while it was open.
     pub workspace: Option<Arc<PresentedWorkspace>>,
+}
+
+impl Presented {
+    /// The node keyed `key`, wherever in the window it stood.
+    pub fn find(&self, key: &str) -> Option<&Node> {
+        self.places.values().find_map(|node| node.find(key))
+    }
 }
 
 /// The chat a window shows: its workspace, that workspace's directory and the session slot
@@ -137,6 +147,8 @@ impl PageTextField {
 /// Everything one window owns.
 pub(crate) struct WindowState {
     pub(crate) summary: WindowSummary,
+    /// The columns beside the page.
+    pub(crate) columns: Columns,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
     /// The input method's open composition in a page text field or the picker's search, as it shows,
@@ -168,6 +180,7 @@ impl WindowState {
     pub(crate) fn new(summary: WindowSummary, chat: Option<ChatSlot>) -> WindowState {
         WindowState {
             summary,
+            columns: Columns::default(),
             chat,
             page_composing: None,
             links_ready: false,
@@ -182,9 +195,26 @@ impl WindowState {
         }
     }
 
-    /// The page text field keyed `key` with its text, when the page the window shows has it now.
+    /// Whether the window shows the page `surface` now: in the middle, or beside the chat.
+    pub(crate) fn shows(&self, surface: Surface) -> bool {
+        match surface {
+            Surface::Workspace => self.columns.shows(Column::Rail, self.is_in_chat()),
+            page => self.summary.surface == page,
+        }
+    }
+
+    /// Whether the window is in the chat mode, which alone has the rail.
+    pub(crate) fn is_in_chat(&self) -> bool {
+        self.summary.surface.mode() == SurfaceMode::Chat
+    }
+
+    /// The page text field keyed `key` with its text, when a page the window shows has it now.
     pub(crate) fn page_text(&self, key: &str) -> Option<(PageTextField, &str)> {
-        match self.summary.surface {
+        Surface::ALL.into_iter().filter(|page| self.shows(*page)).find_map(|page| self.text_on(page, key))
+    }
+
+    fn text_on(&self, page: Surface, key: &str) -> Option<(PageTextField, &str)> {
+        match page {
             Surface::Models => {
                 let form = self.parts.models().form()?;
                 let field = CustomProviderField::from_key(key)?;
@@ -357,7 +387,7 @@ impl WindowManager {
 
     /// The open windows on the page `surface`.
     pub(crate) fn on_page(&self, surface: Surface) -> Vec<WindowId> {
-        let shown = self.windows.iter().filter(|(_, state)| state.summary.surface == surface);
+        let shown = self.windows.iter().filter(|(_, state)| state.shows(surface));
         shown.map(|(window, _)| *window).collect()
     }
 

@@ -1126,8 +1126,20 @@ pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
 
 /// Shows `surface` in the window by its tab.
 pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
-    press(rt, surface.tab_key());
-    assert_eq!(host_of(rt).window(id_of(rt)).unwrap().surface, surface);
+    let shown = |rt: &Runtime<WindowShell>| host_of(rt).shows(id_of(rt), surface);
+    match surface {
+        // Pages of the settings: their entries are in the sidebar there.
+        Surface::Models | Surface::Account if element(rt, surface.tab_key()).is_none() => {
+            press(rt, Surface::Settings.tab_key());
+        }
+        // The toggle of the rail is beside the chat, and closes it when it is open.
+        Surface::Workspace => press(rt, Surface::Conversation.tab_key()),
+        _ => {}
+    }
+    if surface != Surface::Workspace || !shown(rt) {
+        press(rt, surface.tab_key());
+    }
+    assert!(shown(rt), "{surface:?}");
 }
 
 /// Clicks into `field` and types `text` with the keyboard.

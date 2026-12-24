@@ -305,7 +305,7 @@ fn the_wallet(
     window.press(OPEN_WALLET_COMMAND);
     let mut seen = shows("the page is as large as its place", || last().size.1 == 480 && last().size.0 != 800);
     if seen {
-        assert!((600..960).contains(&last().size.0), "it is as wide as the page of the window: {:?}", last());
+        assert!((600..984).contains(&last().size.0), "it is as wide as the page of the window: {:?}", last());
     }
     until("the balance is read again after a page of the wallet", || status() > read_before);
     until("another website opens in the browser", || {

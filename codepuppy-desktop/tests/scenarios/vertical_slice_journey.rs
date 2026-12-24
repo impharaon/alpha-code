@@ -97,9 +97,9 @@ fn journey(locale: Locale, system_dark: bool) {
     assert_eq!(models.preflight, Some(PreflightBlockReason::ByokNotRegistered));
     assert!(!host.window(id1).unwrap().picker_open);
 
-    // The status bar reads both projections as they are.
-    assert_eq!(status_of(&host, id1), Message::preflight(PreflightBlockReason::ByokNotRegistered).key());
-    assert_eq!(host.status().followup, PromptDelivery::Queue);
+    // The window knows why nothing can be sent before anybody tries.
+    assert_eq!(blocked_in(&host, id1), Some(Message::preflight(PreflightBlockReason::ByokNotRegistered)));
+    assert_eq!(host.presented(id1).unwrap().followup, PromptDelivery::Queue);
 
     // mod+enter sends with the follow-up preference; the preflight stops it before the transport.
     key(&mut rt1, Key::Enter, Mods::CMD);
@@ -158,7 +158,7 @@ fn journey(locale: Locale, system_dark: bool) {
     assert_eq!(host.window_models(id1).preflight, None);
     assert!(!has_key(&host.page(id1).unwrap(), "models/send-blocked"));
     assert!(element(&rt1, "models/send-blocked").is_none());
-    assert_eq!(status_of(&host, id1), Message::StatusReady.key());
+    assert_eq!(blocked_in(&host, id1), None);
 
     // First send: unknown outcome. Sent once, checked read-only once, nothing resent.
     press(&mut rt1, "models/send");
@@ -201,9 +201,9 @@ fn journey(locale: Locale, system_dark: bool) {
     refresh(&mut rt2);
     assert_eq!(text_of(&rt2, "models/draft:text").as_deref(), Some(WINDOW2_DRAFT));
 
-    // Both windows render the same status tree from the same projections.
+    // Both windows show the same models from the same projection.
     refresh(&mut rt1);
-    assert_eq!(host.presented(id1).unwrap().status, host.presented(id2).unwrap().status);
+    assert_eq!(blocked_in(&host, id1), blocked_in(&host, id2));
     let timeline = host.timeline();
     for milestone in [
         StartupMilestone::ProcessEntry,
@@ -250,12 +250,9 @@ fn without_an_engine_a_send_says_nothing_was_sent_and_keeps_the_draft() {
 
 /// One window over a host whose engine registered `models`, with an admitting transport.
 /// The data root it lives in is returned too: it must outlive the host.
-/// What the status bar of `window` said of its model in the last frame.
-fn status_of(host: &DesktopHost, window: WindowId) -> &'static str {
-    match host.presented(window).unwrap().status.find("app/status-models") {
-        Some(Node::Notice { message, .. }) => message,
-        other => panic!("{other:?}"),
-    }
+/// Why nothing can be sent from `window` now.
+fn blocked_in(host: &DesktopHost, window: WindowId) -> Option<Message> {
+    host.window_models(window).send_block.map(Message::send_block)
 }
 
 fn blocked_send_host(
@@ -299,7 +296,6 @@ fn a_directory_refresh_that_removes_the_provider_blocks_the_send_and_keeps_the_s
         alert_message(&host.page(id).unwrap(), "models/send-blocked"),
         Some(Message::selected_invalid(SelectedInvalidReason::ProviderGone).key())
     );
-    assert_eq!(status_of(&host, id), Message::selected_invalid(SelectedInvalidReason::ProviderGone).key());
     // The selection stays, and stays on screen with its explanation.
     assert_eq!(host.window_models(id).selected.as_ref(), Some(&custom));
     assert_eq!(text_of(&rt, "models/selected").as_deref(), Some("lab/qwen"));

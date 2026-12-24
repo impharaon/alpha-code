@@ -334,7 +334,7 @@ fn the_task_runs_and_shows_its_report(world: &World, host: &DesktopHost, rt: &mu
     assert_eq!(badge(rt, "automation/last-run"), Some(Message::AutomationRunSucceeded.key()));
     press(rt, "automation/view-report");
     until(rt, "the report", |rt| node(rt, "workspace/preview-text").is_some());
-    assert_eq!(host.window(id_of(rt)).unwrap().surface, Surface::Workspace, "the window goes where the report is");
+    assert!(host.shows(id_of(rt), Surface::Workspace), "the window goes where the report is");
     assert_eq!(value(rt, "workspace/preview-text"), "一切正常");
     assert_eq!((world.engine.prompts_of("巡检项目"), runs_of(host).len()), (1, 1), "nothing ran twice");
 }

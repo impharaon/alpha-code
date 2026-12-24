@@ -1792,7 +1792,7 @@ mod tests {
 
     /// Why the last press failed, as the window says it.
     fn failure(rt: &Runtime<WindowShell>) -> Option<&'static str> {
-        match host(rt).presented(rt.state.window()).unwrap().status.find(WINDOW_ERROR_KEY)? {
+        match host(rt).presented(rt.state.window()).unwrap().find(WINDOW_ERROR_KEY)? {
             Node::Alert { message, .. } => Some(message),
             other => panic!("{other:?}"),
         }

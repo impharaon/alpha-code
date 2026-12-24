@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 
+use codepuppy_platform::package_managers::Variables;
 use codepuppy_platform::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES, proxy_variables};
 use codepuppy_platform::{HostTarget, ProcessSpec, host_target};
 
@@ -43,14 +44,43 @@ const PASSED: &[&str] = &[
 /// Without these Node, `cmd.exe` and their children do not run on Windows.
 const PASSED_ON_WINDOWS: &[&str] = &["SystemRoot", "COMSPEC", "PATHEXT", "APPDATA", "windir"];
 
+/// What a package manager runs with that this process starts for a shell of the engine.
+pub struct OutsideVariables {
+    /// Brew and the commands of the extensions: what the shell has, the caches of its tools included.
+    pub of_the_engine: Variables,
+    /// An installer: the user's own, so that it installs where they would find it.
+    pub of_the_user: Variables,
+}
+
+/// The environments outside the fence of the engine of `spec`.
+pub fn outside_variables(spec: &ManagedEngineSpec) -> OutsideVariables {
+    outside(spec, |name| std::env::var_os(name))
+}
+
+fn outside(spec: &ManagedEngineSpec, ambient: impl Fn(&str) -> Option<OsString>) -> OutsideVariables {
+    const USERS: [&str; 3] = ["XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"];
+    let named = |all: Vec<(&'static str, OsString)>| -> Variables {
+        all.into_iter().map(|(name, value)| (name.into(), value)).collect()
+    };
+    let mut of_the_engine = named(variables(spec, &ambient));
+    let caches = spec.package_manager_environment.entries();
+    of_the_engine.extend(caches.map(|(name, place)| (name.into(), place.into())));
+    let mut of_the_user = named(passed(&ambient));
+    of_the_user.insert("HOME".into(), spec.home.clone().into());
+    of_the_user.extend(USERS.into_iter().filter_map(|name| Some((name.into(), ambient(name)?))));
+    OutsideVariables { of_the_engine, of_the_user }
+}
+
+/// What passes of this process's own environment, which `ambient` reads.
+fn passed(ambient: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
+    let system = if host_target() == HostTarget::Windows { PASSED_ON_WINDOWS } else { &[] };
+    PASSED.iter().chain(system).filter_map(|name| ambient(name).map(|value| (*name, value))).collect()
+}
+
 /// The environment of the engine process; `ambient` reads this process's own.
 fn variables(spec: &ManagedEngineSpec, ambient: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
     let windows = host_target() == HostTarget::Windows;
-    let mut all: Vec<(&'static str, OsString)> = Vec::new();
-    let system = if windows { PASSED_ON_WINDOWS } else { &[] };
-    for name in PASSED.iter().chain(system) {
-        all.extend(ambient(name).map(|value| (*name, value)));
-    }
+    let mut all = passed(&ambient);
     all.push(("HOME", spec.home.clone().into()));
     if windows {
         all.push(("USERPROFILE", spec.home.clone().into()));
@@ -100,8 +130,10 @@ pub(super) fn process(spec: &ManagedEngineSpec, bridge: &str) -> ProcessSpec {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use super::super::PackageManagerEnvironment;
     use super::super::tests::spec;
     use super::*;
+    use crate::sidecar_wire::tests::storage;
 
     fn read(all: &[(&str, OsString)], name: &str) -> Option<String> {
         all.iter().find(|(known, _)| *known == name).map(|(_, value)| value.to_str().unwrap().to_owned())
@@ -157,6 +189,29 @@ mod tests {
             assert_eq!(read(&all, name).as_deref(), Some(LOOPBACK_HOSTS), "{name}");
         }
         assert_eq!(read(&all, "ELECTRON_RUN_AS_NODE").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn outside_the_fence_an_installer_has_what_the_user_set_and_brew_what_the_engine_has() {
+        let mut spec = spec("/u");
+        let caches = [(String::from("NPM_CONFIG_CACHE"), String::from("/data/npm"))];
+        spec.package_manager_environment = PackageManagerEnvironment::new(caches.into()).unwrap();
+        let ambient = |name: &str| {
+            let set = ["PATH", "XDG_DATA_HOME", "HTTPS_PROXY", "OPENCODE_CONFIG_DIR", "SECRET"].contains(&name);
+            set.then(|| OsString::from(format!("own {name}")))
+        };
+        let OutsideVariables { of_the_engine, of_the_user } = outside(&spec, ambient);
+        let read = |all: &Variables, name: &str| all.get(&OsString::from(name)).cloned();
+        for (name, engine, user) in [
+            ("PATH", Some("own PATH".into()), Some("own PATH".into())),
+            ("HOME", Some("/u/home".into()), Some("/u/home".into())),
+            ("XDG_DATA_HOME", Some(storage("/u").data_home.into()), Some("own XDG_DATA_HOME".into())),
+            ("NPM_CONFIG_CACHE", Some("/data/npm".into()), None),
+            ("SECRET", None, None),
+        ] {
+            assert_eq!((read(&of_the_engine, name), read(&of_the_user, name)), (engine, user), "{name}");
+        }
+        assert_eq!(read(&of_the_user, "OPENCODE_CONFIG_DIR"), None);
     }
 
     #[test]

@@ -1345,6 +1345,7 @@ const modelReaders: Array<{ name: string; at?: string; code: string }> = [
   { name: "the saved default for the resolver", code: "use codepuppy_models::Command as ModelsCommand;\nfn sync(ui: &codepuppy_contracts::settings::CodePuppySettings) -> ModelsCommand {\n    ModelsCommand::PreferenceChanged(codepuppy_models::preferred_model_ref(&ui.models.new_chat))\n}" },
   { name: "the resolver's answer", code: `fn sent(models: &codepuppy_models::Snapshot) -> Option<${KEY}> {\n    models.chat_model().cloned()\n}` },
   { name: "a macro whose words are no Rust", code: "fn listens(object: &Object) {\n    object.add(sel!(webView:type:fn:mod:decisionHandler:), 1);\n    known!(struct Row);\n    let _by: fn(u8) = const { |_| () };\n}" },
+  { name: "the address of something, which is no constant", code: "fn addresses(first: &u8, last: &u8) -> [*const u8; 2] {\n    [&raw const *first, both(&raw const first.0, &raw const last.0)]\n}" },
   { name: "the model a waiting prompt goes with", code: `struct Waiting {\n    text: String,\n    model: ${KEY},\n}\nfn next(queue: &mut Vec<Waiting>) -> Option<(String, ${KEY})> {\n    let waiting = queue.pop()?;\n    Some((waiting.text, waiting.model))\n}` },
 ]
 // The engine is listened to once.

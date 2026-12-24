@@ -20,7 +20,7 @@ use codepuppy_contracts::session::{
 use codepuppy_models::RegistrationSource;
 use codepuppy_permissions::unfence::UnfenceRefusal;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
-use codepuppy_platform::{ProcessSpec, SystemClock};
+use codepuppy_platform::{PackageLease, ProcessSpec, SystemClock};
 use codepuppy_session::timeline::{PartPayload, TextPart, TimelineEvent};
 use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
 use serde_json::{Value, json};
@@ -34,9 +34,9 @@ use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
     CredentialsSnapshot, EgressProxyEnv, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView,
-    HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerLease,
-    PackageManagerReply, PermissionCache, PermissionOutcome, ShellPrivateInput, SidecarInbound, SkillConsentCommand,
-    SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
+    HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerReply,
+    PermissionCache, PermissionOutcome, SidecarInbound, SkillConsentCommand, SkillConsentFailure, SkillConsentReply,
+    UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -126,13 +126,14 @@ impl SidecarHost for Host {
                 HostReply::VideoUnderstand(VideoUnderstandReply::failed("unavailable"))
             }
             SidecarInbound::PackageManager(_) => {
-                HostReply::PackageManager(PackageManagerReply::leased(PackageManagerLease {
+                let lease = PackageLease {
                     execution_id: "e".into(),
                     nodes: Vec::new(),
                     helper_service: "helper".into(),
-                    execution_source: "run".into(),
-                    shell_private_input: ShellPrivateInput::new(3, &[0, 255, 65]).unwrap(),
-                }))
+                    helper: "/helper".into(),
+                    proofs: Redacted::new("\0ÿA".into()),
+                };
+                HostReply::PackageManager(PackageManagerReply::leased(lease).unwrap())
             }
             SidecarInbound::HubView(request) => HostReply::HubView(HubViewReply::View {
                 view: HubView { directory: request.directory.clone(), rows: Vec::new(), warnings: Vec::new() },
@@ -719,7 +720,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
             json!({ "type": "codepuppy.hub.install.reply", "id": 1, "accepted": true }),
             json!({ "type": "codepuppy.skill-consent.reply", "id": 1, "reply": { "ok": false, "reason": "store-unavailable" } }),
             json!({ "type": "codepuppy.video.understand.reply", "id": 1, "ok": false, "error": "unavailable" }),
-            json!(["codepuppy.package-manager.reply", 1, true, [0, 255, 65]]),
+            json!(["codepuppy.package-manager.reply", 1, true, [0, 195, 191, 65]]),
         ]
     );
     let observed = lock(&bench.host.received).iter().find_map(|message| match message {

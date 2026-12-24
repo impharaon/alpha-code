@@ -31,7 +31,7 @@ use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
-use codepuppy_engine::managed::{PushedRevision, RevisionDelivery};
+use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
     CloudFailureNext, CloudToolFailure, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
@@ -39,10 +39,10 @@ use codepuppy_engine::sidecar_wire::{
     FenceRuntime, HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal,
     HubInstallReply, HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure,
     NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen,
-    PackageManagerEnvironment, PackageManagerReply, PermissionStep, PinnedFileFailure, PinnedFileResult,
-    PlatformBootstrap, ProjectConfigSections, ProjectConfigViewReply, SkillConsentFailure, SkillConsentReply,
-    ToolPolicyWriteReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, WorkspaceWriteProbeReply,
-    WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
+    PackageManagerControl, PackageManagerEnvironment, PackageManagerReply, PermissionStep, PinnedFileFailure,
+    PinnedFileResult, PlatformBootstrap, ProjectConfigSections, ProjectConfigViewReply, SkillConsentFailure,
+    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, VideoUnderstandReply,
+    WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections, EngineEventStream,
@@ -60,9 +60,11 @@ use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
+use codepuppy_platform::package_managers::helper_beside;
 use codepuppy_platform::{
-    HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
-    prepare_channel_root, user_home, user_proxy,
+    EnginePackageManagers, HomebrewInstallation, HostTarget, PackageManagerSetup, PackageStop, RootOwnership,
+    SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources, prepare_channel_root,
+    user_home, user_proxy,
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
@@ -77,7 +79,7 @@ use super::engine::{
     ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
     EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
 };
-use super::free_places::tool_variables;
+use super::free_places::{HOMEBREW, tool_variables};
 use super::local::data_root_fence_of;
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening, owned};
@@ -381,6 +383,8 @@ struct KnownEngine {
     provider_keys: Sha256Digest,
     /// Held from the moment a table is put together until it was sent, so none overtakes a later one.
     handed: Mutex<Handed>,
+    /// What its shells have run outside its fence; `None` where it has no fence or no proxy.
+    packages: Option<EnginePackageManagers>,
     /// Itself, once it runs.
     running: OnceLock<(ManagedEngineProcess, EngineConnectionHandle)>,
     /// It is being given the credentials it had to load without.
@@ -407,6 +411,44 @@ impl Handed {
 }
 
 impl KnownEngine {
+    /// Runs the package managers of a command of its shells outside the fence, or notes how that command goes.
+    fn package_manager(&self, request: &PackageManagerControl) -> PackageManagerReply {
+        const REFUSED: PackageManagerReply = PackageManagerReply::UNAVAILABLE;
+        let Some(packages) = &self.packages else { return REFUSED };
+        match request {
+            PackageManagerControl::Authorize { input } => {
+                let lease = packages.authorize(input.plan.clone()).ok();
+                lease.and_then(|lease| PackageManagerReply::leased(lease).ok()).unwrap_or(REFUSED)
+            }
+            PackageManagerControl::Bind { execution_id, pid } => {
+                if packages.bind(execution_id, *pid) {
+                    PackageManagerReply::NOTED
+                } else {
+                    REFUSED
+                }
+            }
+            PackageManagerControl::Finish { execution_id } => {
+                packages.finish(execution_id, PackageStop::Cancelled);
+                PackageManagerReply::NOTED
+            }
+            PackageManagerControl::Cancel { execution_id, reason } => {
+                packages.finish(execution_id, *reason);
+                PackageManagerReply::NOTED
+            }
+        }
+    }
+
+    /// Ends what runs outside its fence. Nothing new is started for it.
+    fn close_packages(&self) {
+        if let Some(packages) = &self.packages {
+            packages.close(PackageStop::EngineDisconnected);
+        }
+    }
+
+    fn have_packages_ended(&self, within: Duration) -> bool {
+        self.packages.as_ref().is_none_or(|packages| packages.has_ended(within))
+    }
+
     fn asking(&self) -> AskingEngine {
         let Self { generation, account_epoch, .. } = *self;
         AskingEngine { generation, account_epoch, fence: lock(&self.fence).clone() }
@@ -595,6 +637,9 @@ impl Question {
             (SidecarInbound::NetworkActivity(report), _, Some(engine)) => {
                 Some(HostReply::NetworkActivity(engine.confirm(report)))
             }
+            (SidecarInbound::PackageManager(asked), _, Some(engine)) => {
+                Some(HostReply::PackageManager(engine.package_manager(asked)))
+            }
             (SidecarInbound::ToolPolicyWrite(asked), Some((answers, admitted)), Some(engine)) => {
                 Some(HostReply::ToolPolicyWrite(answers.write_tool_policy(admitted, &engine.tool_policy, asked)))
             }
@@ -733,10 +778,12 @@ impl EngineDesk {
         }
     }
 
-    /// Nothing asks for the engine of `generation` any more, and nothing is given to it.
+    /// Nothing asks for the engine of `generation` any more, and nothing is given to it or runs for it.
     fn forget(&self, generation: EngineGeneration) {
-        if let Some(engine) = lock(&self.engines).remove(&generation) {
+        let forgotten = lock(&self.engines).remove(&generation);
+        if let Some(engine) = forgotten {
             engine.gone.store(true, Ordering::SeqCst);
+            engine.close_packages();
         }
     }
 
@@ -813,6 +860,8 @@ pub struct ManagedEngineActivator {
     /// What the engines read first of all.
     instructions: PerceptionFiles,
     config: ManagedEngineConfig,
+    /// Where a Homebrew may be that this process runs for a shell of its engines.
+    homebrew: Vec<PathBuf>,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
     /// The one its supervisor tells the time by.
@@ -1160,6 +1209,11 @@ impl ManagedEngineActivator {
         Self::new(layout, roots, config, ownership)
     }
 
+    /// The same on a computer whose Homebrew is in one of `prefixes`.
+    pub fn with_homebrew(self, prefixes: Vec<PathBuf>) -> Self {
+        Self { homebrew: prefixes, ..self }
+    }
+
     /// The activator of an explicitly configured installation, and of no other. Only the one process of
     /// the data root starts engines on it, which `ownership` proves.
     pub fn new(
@@ -1198,6 +1252,7 @@ impl ManagedEngineActivator {
             instructions: PerceptionFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             layout,
             config,
+            homebrew: HOMEBREW.map(PathBuf::from).to_vec(),
             egress: OnceLock::new(),
             clock,
             next: AtomicU64::new(0),
@@ -1401,7 +1456,7 @@ impl ManagedEngineActivator {
         let table = sources.table(models, connectors.unwrap_or_default());
         let (credentials, mut given) = table.ok_or_else(|| StartFailure::clean("engine-credentials-refused"))?;
         given.table.take_if(|_| !whole);
-        let known = KnownEngine {
+        let mut known = KnownEngine {
             generation: start.generation,
             account_epoch: start.account_epoch,
             policy_account: account,
@@ -1414,6 +1469,7 @@ impl ManagedEngineActivator {
             endpoint: given.platform.clone(),
             provider_keys,
             handed: Mutex::new(Handed { last: given, revision: 0, receipt: None }),
+            packages: None,
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),
             gone: AtomicBool::new(false),
@@ -1437,6 +1493,19 @@ impl ManagedEngineActivator {
             limits: self.config.limits,
             home: prepared.home,
         };
+        if let (Some(_), Some(port), Some(egress)) = (&fence, proxy_port, self.egress.get()) {
+            let OutsideVariables { of_the_engine, of_the_user } = outside_variables(&spec);
+            // Without a service of their own the package managers stay in the fence, and the engine starts all the same.
+            let opened = egress.package_managers().open(PackageManagerSetup {
+                helper: helper_beside(&install.fence_addon),
+                port,
+                installations: self.homebrew.iter().filter_map(|at| HomebrewInstallation::read(at)).collect(),
+                variables: of_the_engine,
+                own_variables: of_the_user,
+                user_proxy,
+            });
+            known.packages = opened.ok();
+        }
         Ok(Plan { spec, known, fence })
     }
 
@@ -1656,14 +1725,18 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
-        let known = lock(&self.running).get(&instance).map(|engine| (engine.purpose, engine.known.generation));
-        let Some((purpose, generation)) = known else { return StopReport::Released };
+        let known = lock(&self.running).get(&instance).map(|engine| (engine.purpose, Arc::clone(&engine.known)));
+        let Some((purpose, known)) = known else { return StopReport::Released };
         let within = Duration::from_millis(u64::from(within_ms));
+        let deadline = Instant::now() + within;
+        // They have the same time to end.
+        known.close_packages();
         // An engine that is not the supervisor's any more was replaced, and stopped for that.
-        let stopped = self.supervisor.stop_generation(purpose, generation, within);
-        if stopped.is_none_or(|report| report.is_released()) {
+        let stopped = self.supervisor.stop_generation(purpose, known.generation, within);
+        let have_ended = known.have_packages_ended(deadline.saturating_duration_since(Instant::now()));
+        if have_ended && stopped.is_none_or(|report| report.is_released()) {
             lock(&self.running).remove(&instance);
-            self.desk.forget(generation);
+            self.desk.forget(known.generation);
             StopReport::Released
         } else {
             StopReport::Unconfirmed
@@ -1878,6 +1951,7 @@ mod tests {
             endpoint: None,
             provider_keys: Sha256Digest::from_bytes([0; 32]),
             handed: Mutex::new(Handed { last: Given { platform: None, table: None }, revision: 0, receipt: None }),
+            packages: None,
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),
             gone: AtomicBool::new(false),

@@ -1319,7 +1319,7 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         ensure(13, "model/any/unheard-of"),
         of("codepuppy.package-manager.request", 14, json!({ "request": { "op": "authorize", "input": {
             "shellID": "sh_1", "sessionID": "ses_1", "messageID": "msg_1", "callID": "call_1", "command": "npm i -g x",
-            "cwd": folder, "shell": "/bin/bash", "fenced": true, "approvedCommands": [],
+            "cwd": folder, "shell": "/bin/bash", "fenced": true, "approvedCommands": [], "plan": [],
         } } })),
         {
             "type": "host-code.begin", "requestId": "begin-1", "packageId": guard["id"], "scopeKey": "",

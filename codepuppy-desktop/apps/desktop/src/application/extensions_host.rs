@@ -55,9 +55,9 @@ use codepuppy_engine::sidecar_wire::{
     HubInstallSubjectReply, HubInstallSubjectRequest, HubReasonCode, HubRowScope, HubStateReason, HubStateWord,
     HubStatusItem, HubStatusReply, HubStatusRequest, HubView, HubViewReply, HubViewRequest, HubViewRow,
     InstallSubjectFailure, InstallSubjectRef, InstallSubjectScope, JsonDocument, NativeFileSyncFailure,
-    NativeFileSyncReply, PackageManagerControl, PackageManagerReply, ProjectConfigSections, ProjectConfigViewReply,
-    RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand, SkillConsentFailure,
-    SkillConsentReply, SkillResources, StatusObservation, WireBytes,
+    NativeFileSyncReply, ProjectConfigSections, ProjectConfigViewReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope,
+    SkillConsentAction, SkillConsentCommand, SkillConsentFailure, SkillConsentReply, SkillResources, StatusObservation,
+    WireBytes,
 };
 pub use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::admission::{
@@ -293,8 +293,6 @@ pub struct ExtensionsView {
     pub requested: Vec<RequestedView>,
     /// The skills of connectors that wait for the user's consent.
     pub skills: Vec<AskedSkill>,
-    /// The last command the user approved for running outside the fence that this app cannot run there.
-    pub unserved_shell: Option<String>,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
 }
@@ -1214,7 +1212,6 @@ pub struct ExtensionsHost {
     skills: SkillConsents,
     /// The skills that wait for the user, as the ledger had it when that last changed.
     asked_skills: Vec<AskedSkill>,
-    unserved_shell: Option<String>,
     /// The packages that may run, by the projection every channel reads.
     usable: HashSet<PackageKey>,
     /// Their connectors.
@@ -1478,7 +1475,6 @@ impl ExtensionsHost {
             removals: HashMap::new(),
             skills: SkillConsents::default(),
             asked_skills: Vec::new(),
-            unserved_shell: None,
             usable: HashSet::new(),
             on: Vec::new(),
             turned: Vec::new(),
@@ -1882,7 +1878,6 @@ impl ExtensionsHost {
             consents: consents.collect(),
             requested: requested.collect(),
             skills: self.asked_skills.clone(),
-            unserved_shell: self.unserved_shell.clone(),
             turned: self.turned.clone(),
         }
     }
@@ -3200,29 +3195,6 @@ impl ExtensionsHost {
         let done = self.existing().map(|db| work(&mut skills, &LedgerConsents { db, at }));
         self.skills = skills;
         done
-    }
-
-    /// Answers what an engine asks about the package managers of a shell command. This app has no service
-    /// yet that runs one outside the fence, so none is taken on: the command runs as it is, in its fence.
-    /// A command the user had approved for running outside is shown on the page, as it was not done.
-    pub fn package_manager(&mut self, request: &PackageManagerControl) -> PackageManagerReply {
-        match request {
-            PackageManagerControl::Authorize { input } => {
-                let approved: Vec<String> = input.approved_commands.iter().map(|words| words.join(" ")).collect();
-                if !approved.is_empty() {
-                    self.unserved_shell = Some(approved.join("\n"));
-                }
-                PackageManagerReply::UNAVAILABLE
-            }
-            // Nothing was handed out that a process could belong to.
-            PackageManagerControl::Bind { .. } => PackageManagerReply::UNAVAILABLE,
-            PackageManagerControl::Finish { .. } | PackageManagerControl::Cancel { .. } => PackageManagerReply::NOTED,
-        }
-    }
-
-    /// The user read which command was not run as they approved it.
-    pub fn dismiss_unserved(&mut self) {
-        self.unserved_shell = None;
     }
 
     /// Where the parts are that the media service of the app cut out of videos.

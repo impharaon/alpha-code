@@ -1039,12 +1039,6 @@ impl DesktopHost {
                     Ok(())
                 })?;
             }
-            CustomizationAction::DismissUnserved => {
-                core.extensions_job(window, None, |host, _| {
-                    host.dismiss_unserved();
-                    Ok(())
-                })?;
-            }
             CustomizationAction::AuthorizeConnector(item) => {
                 let press = core.press_in(window)?;
                 let sign_in = core.authorize_connector(press, key(item));

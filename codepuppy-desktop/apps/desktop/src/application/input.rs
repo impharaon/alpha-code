@@ -1022,6 +1022,45 @@ pub(super) mod tests {
         assert_eq!((attached(&host, &became).len(), attached(&host, &slot)), (1, vec![String::from("留在新会话.txt")]));
     }
 
+    /// Another new chat may have become a session meanwhile, or the window may have gone on to one: the file is of
+    /// the new chat it was dropped on, whatever that has become.
+    #[test]
+    fn a_file_dropped_on_a_new_chat_goes_to_what_that_chat_became_and_to_no_other() {
+        let host = host("drop-became");
+        let folder = Folder::new("drop-became");
+        let (mut rt, beside) = (live(&host, Surface::Conversation), live(&host, Surface::Conversation));
+        let (window, other) = (rt.state.window(), beside.state.window());
+        let write = |window, text: &str| {
+            host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+        };
+        let start = |host: &DesktopHost, window| {
+            let slot = host.draft_key(window).unwrap();
+            let directory = host.chat(window).unwrap().directory;
+            host.core.borrow_mut().send_and_admit(window, &slot, directory);
+            host.draft_key(window).unwrap()
+        };
+        write(other, "另一个窗口先发");
+        let slot = host.draft_key(window).unwrap();
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("留在这里.txt")], |host, window| {
+            let theirs = start(host, other);
+            host.open_chat_session(window, theirs.session).unwrap();
+        });
+        let shown = host.draft_key(window).unwrap();
+        assert_eq!((attached(&host, &shown), attached(&host, &slot)), (vec![], vec![String::from("留在这里.txt")]));
+
+        // Its own first message left, and it is in the next new chat by now.
+        host.open_chat_session(window, None).unwrap();
+        write(window, "这一条先发");
+        let became = std::cell::RefCell::new(None);
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("跟着走.txt")], |host, window| {
+            became.replace(Some(start(host, window)));
+            host.conversation_action(window, ConversationAction::NewChat).unwrap();
+        });
+        let became = became.take().unwrap();
+        assert_eq!(attached(&host, &became), ["跟着走.txt"], "the other one left with the message");
+        assert_eq!((host.draft_key(window), attached(&host, &slot)), (Some(slot.clone()), vec![]));
+    }
+
     #[test]
     fn a_dropped_file_outlives_an_engine_start_but_neither_its_account_nor_its_folder() {
         let host = host("drop-fences");

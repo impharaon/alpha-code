@@ -231,6 +231,7 @@ impl HostCore {
         let ClearedDomains { engine, custom, approvals, extensions, automation } = domains;
         self.release_terminals();
         self.workspace.forget_last_folder();
+        self.conversation.chats_erased();
         self.models_cleared(engine, custom);
         self.approvals_cleared(approvals);
         self.extensions_cleared(extensions);

@@ -9,7 +9,9 @@ use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, resolve_contained_file};
 use codepuppy_platform::release_manifest::observe_file;
 use codepuppy_session::timeline::ExecutionStatus;
-use codepuppy_session::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, classify_attachment};
+use codepuppy_session::{
+    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, StartedChat, classify_attachment,
+};
 use codepuppy_ui::Message;
 
 use self::sending::WaitingSend;
@@ -34,6 +36,8 @@ pub(super) struct ConversationScope {
     waiting: Vec<WaitingSend>,
     /// Why the last send of a chat went nowhere, until it is read there or the chat sends again.
     unsent: BTreeMap<DraftKey, Unsent>,
+    /// The new chats that became sessions in this run, in that order.
+    became: Vec<StartedChat>,
 }
 
 /// Why a message went nowhere.
@@ -155,10 +159,24 @@ impl ConversationScope {
     }
 
     /// The new chat of `slot` is `session` from now on, with what is said of it.
-    fn chat_became(&mut self, slot: &DraftKey, session: SessionId) {
-        if let Some(why) = self.unsent.remove(slot) {
-            self.unsent.insert(DraftKey { session: Some(session), ..slot.clone() }, why);
+    fn chat_became(&mut self, slot: DraftKey, session: SessionId) {
+        if let Some(why) = self.unsent.remove(&slot) {
+            self.unsent.insert(DraftKey { session: Some(session.clone()), ..slot.clone() }, why);
         }
+        self.became.push(StartedChat { slot, session });
+    }
+
+    /// What `asked` is by now, when `before` new chats had become sessions as it was asked: the session the new
+    /// chat of that slot became next, or what it was.
+    fn became_since(&self, asked: &DraftKey, before: usize) -> DraftKey {
+        let since = self.became.get(before..).unwrap_or_default();
+        let session = since.iter().find(|started| started.slot == *asked).map(|started| started.session.clone());
+        DraftKey { session: session.or_else(|| asked.session.clone()), ..asked.clone() }
+    }
+
+    /// The data root was emptied, and the sessions with it.
+    pub(super) fn chats_erased(&mut self) {
+        self.became.clear();
     }
 
     /// The data root is emptied: drafts, timelines, submissions and scroll positions all go. What was
@@ -543,21 +561,8 @@ impl HostCore {
         DropTarget {
             draft: self.draft_key(window),
             account_epoch: self.fence().account_epoch,
-            sessions: self.conversation.snapshot().admitted.keys().cloned().collect(),
+            started: self.conversation.became.len(),
         }
-    }
-
-    /// The draft that files dropped on `target` go to, with `window` in the chat `shown` by now: the one
-    /// they were dropped on, or the one of the session that a new chat became since. Without a folder
-    /// open there was none, and it is the first chat the window has.
-    fn dropped_on(&self, target: &DropTarget, shown: Option<&DraftKey>) -> Option<DraftKey> {
-        let Some(asked) = &target.draft else { return shown.cloned() };
-        let admitted = &self.conversation.snapshot().admitted;
-        let became = shown.filter(|now| {
-            let started = |session| admitted.contains_key(session) && !target.sessions.contains(session);
-            asked.session.is_none() && now.workspace == asked.workspace && now.session.as_ref().is_some_and(started)
-        });
-        Some(became.unwrap_or(asked).clone())
     }
 
     /// Attaches `files` to the chat they were dropped on, whichever chat `window` is in by now. The
@@ -569,7 +574,9 @@ impl HostCore {
         files: Vec<PathBuf>,
     ) -> Result<(), HostError> {
         let shown = self.draft_key(window);
-        let key = self.dropped_on(target, shown.as_ref());
+        // Without a folder open they were dropped on no chat, and it is the first one the window has.
+        let asked = target.draft.as_ref().map(|asked| self.conversation.became_since(asked, target.started));
+        let key = asked.or_else(|| shown.clone());
         let stays = key == shown;
         if stays {
             self.switch_surface(window, Surface::Conversation);

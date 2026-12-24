@@ -29,7 +29,7 @@ use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_models::custom_providers::{CustomProviderEdit, CustomProvidersV1};
 use codepuppy_models::{
     AccountFacts, CatalogError, CatalogFacts, Command as ModelsCommand, DomainError as ModelsError,
-    EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot, preferred_model_ref,
+    EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot,
 };
 use codepuppy_platform::web_surface::EpochWipeReport;
 use codepuppy_platform::{ProxyFence, PtySupervisor, RunningInstance, SecretSource};

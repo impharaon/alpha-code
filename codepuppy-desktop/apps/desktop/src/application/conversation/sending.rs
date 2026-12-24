@@ -198,8 +198,9 @@ impl HostCore {
             }
         }
         let checked = models_binding::check_send(&self.models.resolved_for(&asked), text);
-        let not_ready = SendCheck::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
-        let is_open = checked == not_ready && !self.models.is_unknown() && self.is_reading_account_status();
+        let is_open = checked == SendCheck::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady))
+            && !self.models.is_unknown()
+            && self.is_reading_account_status();
         (!is_open).then_some(checked)
     }
 

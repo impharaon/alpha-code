@@ -583,11 +583,11 @@ impl HostCore {
         if let Some(key) = self.draft_key(window) {
             return self.chat_choice(&key, settings);
         }
-        let early = self.windows.get(&window).and_then(|state| state.parts.models().early_pick.clone());
-        let (explicit, variant) = early.map(|pick| (pick.model, pick.variant)).unzip();
+        let early: Option<ModelPick> =
+            self.windows.get(&window).and_then(|state| state.parts.models().early_pick.clone());
         ChatChoice {
-            explicit,
-            variant: variant.flatten(),
+            explicit: early.as_ref().map(|pick| pick.model.clone()),
+            variant: early.and_then(|pick| pick.variant),
             saved: Some(saved_default(settings)),
             ..ChatChoice::default()
         }
@@ -1233,7 +1233,7 @@ impl HostCore {
 
 /// The model of new chats `settings` have.
 fn saved_default(settings: &SettingsSnapshot) -> SavedDefault {
-    settings.ui.as_ref().and_then(|ui| preferred_model_ref(&ui.value.models.new_chat))
+    settings.ui.as_ref().and_then(|ui| codepuppy_models::saved_default(&ui.value.models))
 }
 
 /// Why the last send of a window stopped before the engine. A blocked one says so only while the models

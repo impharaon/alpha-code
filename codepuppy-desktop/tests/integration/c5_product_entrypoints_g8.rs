@@ -43,6 +43,7 @@ use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, SelectedInvalidReason, SendBlockReason};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
+use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::application::approval_desk::EngineControl;
 use codepuppy_desktop::application::extensions_host::{
@@ -307,6 +308,7 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     let world = World::new("g8-conversation");
     let host = world.start();
     let mut rt = window(&host, Surface::Conversation);
+    until(&mut rt, "the chats", |rt| host_of(rt).session_snapshot().projects.is_known());
     ready_to_chat(&world, &mut rt, "acct_c");
     assert_text_fields(&rt, COMPOSER);
 
@@ -417,9 +419,13 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     });
     press(&mut rt, "conversation/send");
     until(&mut rt, "the new turn", |_| world.engine.prompts_of("重新开始") == 1);
-    assert_eq!(world.engine.start_count(), 2);
+    // The one that was warmed up said which chats there are and ended with the sign-in. The next one was asked
+    // which models the account has and took the messages until it died.
+    let asked_for = [ActivationReason::Prewarm, ActivationReason::CapabilityDiscovery, ActivationReason::UserAction];
+    assert_eq!(engine_asked_for(host_of(&rt)), asked_for);
+    assert_eq!(world.engine.start_count(), asked_for.len());
     assert!(!carries(&mut tunnel), "the connection of the engine that is gone is closed");
-    let first = connect(&world.engine.state().ways[0], "docs.example.test:443");
+    let first = connect(&world.engine.state().ways[1], "docs.example.test:443");
     assert_eq!(proxy_status(&mut { first }), "HTTP/1.1 407");
     for sent in ["整理会议记录", "继续整理", "重新开始"] {
         assert_eq!(world.engine.prompts_of(sent), 1, "{sent}");
@@ -866,6 +872,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     host.upsert_automation(hourly(&world, "brief", "写一份晨报")).unwrap();
     host.shutdown(PATIENCE);
     drop((rt, host));
+    let earlier = world.engine.start_count();
 
     // An hour later the operating system starts the application for its schedule, without a window.
     world.clock.advance_millis(3_600_000);
@@ -881,7 +888,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
         host.flush_background();
     }
     assert_eq!((sent(), runs_of(&host).len()), (1, 1), "one slot, one run");
-    assert_eq!(world.engine.start_count(), 1, "one primary engine");
+    assert_eq!(world.engine.start_count() - earlier, 1, "one primary engine");
     world.engine.say(&session, "今天有三件事");
     world.engine.end_turn(&session);
     keep_going(&world, &host, "the end of the run", |host| has_ended(host, 0));
@@ -1290,10 +1297,9 @@ fn an_engine_process_that_asks_for_one_kind_of_item_gets_no_other() {
     let activator =
         Arc::new(ManagedEngineActivator::new(&world.root.layout(), &roots, config, instance.ownership()).unwrap());
     let host = world.compose_on(activator.clone(), instance).desktop_host(world.config(Some(world.directory())));
-    let mut rt = window(&host, Surface::Models);
+    // The engine that is warmed up for the first window has it.
     install_plugin(&world, &host, &guard);
-    // Nobody knows yet which models there are: the engine is asked.
-    press(&mut rt, "models/picker");
+    let mut rt = window(&host, Surface::Models);
     until(&mut rt, "the engine", |_| activator.process(EnginePurpose::Interactive).is_some());
     let told = || -> Vec<Value> {
         let output = activator.process(EnginePurpose::Interactive).unwrap().output();

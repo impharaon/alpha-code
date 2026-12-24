@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use super::kernel::HostLane;
 use super::*;
+use crate::shell::SystemAsk;
 
 /// How often a live application looks at its schedule and its background work while no window draws.
 /// A slot starts on time to the second, and two looks a second are nothing to a computer at rest.
@@ -73,6 +74,12 @@ impl HostCore {
         LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0)
     }
 
+    /// Whether anything of the account is on its way, or what came of it is not kept yet.
+    pub(super) fn is_fetching(&self) -> bool {
+        let lanes = &self.kernel.lanes;
+        [&lanes.account, &lanes.cloud, &lanes.host].into_iter().any(|lane| lane.pending() > 0)
+    }
+
     /// Waits for every prompt on its way, then for every other queued job and for what the start
     /// still restores. For a data clear, tests and shutdown: engine events use
     /// [`Self::finish_jobs`], so a slow prompt never holds them up.
@@ -81,6 +88,7 @@ impl HostCore {
         // Sends that wait for the stored models go out before the ones on their way are waited for.
         self.finish_models().ok();
         self.finish_waiting_sends();
+        self.finish_warm_up();
         for lane in [LaneName::Prompt, LaneName::Control] {
             let ended = self.lane(lane).finish();
             self.absorb_jobs(ended);
@@ -173,6 +181,7 @@ impl DesktopHost {
         changed |= !core.data_clear.is_running() && core.sweep_connectors();
         changed |= core.show_answered();
         changed |= core.follow_engine();
+        changed |= core.follow_shell();
         core.follow_preview_views();
         changed
     }
@@ -237,7 +246,14 @@ impl DesktopHost {
             &core.kernel.lanes.extension_io,
         ];
         let queued: usize = kept.into_iter().chain(engine).chain(outside).map(SerialLane::pending).sum();
-        queued + core.conversation.waiting() + core.server.waiting()
+        let starting = core.conversation.waiting() + usize::from(core.start.is_warming_up());
+        queued + starting + core.server.waiting()
+    }
+
+    /// What `window` has the system do now.
+    pub(crate) fn take_asks(&self, window: WindowId) -> Vec<SystemAsk> {
+        let mut core = self.core.borrow_mut();
+        core.windows.get_mut(&window).map(|state| std::mem::take(&mut state.asks)).unwrap_or_default()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it

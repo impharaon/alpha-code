@@ -45,8 +45,8 @@ use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    ControlFailure, ElicitationReply, EngineControl, EngineControlPort, ListedChat, PromptReceipt, PromptReconcilePort,
-    PromptTransportPort, ReconcileOutcome, send_prepared,
+    ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReceipt,
+    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, send_prepared,
 };
 
 use super::PlatformWriteHardening;
@@ -110,10 +110,10 @@ pub trait EngineLivePort: Send + Sync {
     fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError>;
     /// The approvals `session` waits for. Waits for the engine, so never on the UI thread.
     fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError>;
-    /// The conversations the engine keeps in `directory`, the latest first. Waits for the engine, so never
-    /// on the UI thread.
-    fn chats(&self, directory: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
-        self.connection().ok_or(EngineReadError::Refused)?.list_chats(directory)
+    /// Every project the engine keeps with the conversations in it. Waits for the engine, so never on the UI
+    /// thread.
+    fn chats(&self) -> Result<ChatListing, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.list_chats()
     }
     /// The questions that wait for an answer in `directory`. Waits for the engine, so never on the UI thread.
     fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
@@ -712,6 +712,14 @@ pub struct EngineDemand {
 }
 
 impl EngineDemand {
+    /// Nobody asked yet: the engine is there for whoever does, and nothing else is done on it.
+    pub const PREWARM: Self = Self {
+        purpose: EnginePurpose::Interactive,
+        policy: ActivationPolicy::AfterFirstFrame,
+        reason: ActivationReason::Prewarm,
+        subject: "conversation.engine",
+    };
+
     /// The user asked for something in a conversation.
     pub const fn user(subject: &'static str) -> Self {
         Self {
@@ -1313,14 +1321,16 @@ impl LazyEngine {
         self.try_using(held, call).ok()
     }
 
-    /// The conversations the engine of `generation` keeps in `directory`; `None` once that engine is gone.
-    /// Never on the UI thread.
-    pub fn chats(
-        &self,
-        directory: &CanonicalDirectory,
-        generation: EngineGeneration,
-    ) -> Option<Result<Vec<ListedChat>, EngineReadError>> {
-        self.on_live_of(generation, "conversation.chats", |live| live.chats(directory))
+    /// The stored history of `session`, for the user, starting the engine if none runs. Never on the UI thread.
+    pub fn history_of(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+        let demand = EngineDemand::user("conversation.chats");
+        self.with_engine(demand, |engine| engine.live.history(session)).unwrap_or(Err(EngineReadError::Refused))
+    }
+
+    /// The projects and conversations the engine of `generation` keeps; `None` once that engine is gone. Never
+    /// on the UI thread.
+    pub fn chats(&self, generation: EngineGeneration) -> Option<Result<ChatListing, EngineReadError>> {
+        self.on_live_of(generation, "conversation.chats", |live| live.chats())
     }
 
     /// The questions that wait for an answer in `directory` on the engine of `generation`; `None` once that
@@ -1594,9 +1604,9 @@ impl PromptReconcilePort for LazyEngine {
 }
 
 impl EngineControlPort for LazyEngine {
-    /// A transcript of an attached file starts the engine. Everything else addresses work of an
-    /// engine that already runs: with none running there is nothing to stop or steer, and none is
-    /// started for it.
+    /// A transcript of an attached file starts the engine, and so does a change of a chat it keeps.
+    /// Everything else addresses work of an engine that already runs: with none running there is nothing
+    /// to stop or steer, and none is started for it.
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
         let ask = |engine: &EngineRuntimePorts| engine.control.control(request);
         let answer = match request {
@@ -1607,6 +1617,9 @@ impl EngineControlPort for LazyEngine {
                     ..EngineDemand::user("conversation.attachment")
                 };
                 self.with_engine(demand, ask).ok()
+            }
+            EngineControl::Rename { .. } | EngineControl::Delete { .. } => {
+                self.with_engine(EngineDemand::user("conversation.chats"), ask).ok()
             }
             EngineControl::Interrupt { .. }
             | EngineControl::SetDelivery { .. }

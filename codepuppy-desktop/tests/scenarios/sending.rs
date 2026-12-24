@@ -25,6 +25,7 @@ use codepuppy_contracts::models::{
 };
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::{LeaseOwner, Redacted};
+use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_contracts::session::PromptPartSnapshotV1;
 use codepuppy_desktop::composition::engine::EngineDemand;
 use codepuppy_desktop::{ComposedHost, CompositionProfile, DesktopHost, HostConfig, Surface, WindowShell};
@@ -66,11 +67,21 @@ fn config(outside: &Outside) -> HostConfig {
     config
 }
 
-/// Starts the application on `root` and opens its window on `surface`.
+/// Starts the application on `root` and opens its window on `surface`. The engine that is warmed up runs then,
+/// or did not come up.
 fn begin(outside: &Outside, root: &TempRoot, surface: Surface) -> Run {
+    begin_with(outside, root, surface, 0)
+}
+
+/// [`begin`] while the starts are held: the engine that is warmed up is all that is still on its way.
+fn begin_held(outside: &Outside, root: &TempRoot, surface: Surface) -> Run {
+    begin_with(outside, root, surface, 1)
+}
+
+fn begin_with(outside: &Outside, root: &TempRoot, surface: Surface, on_its_way: usize) -> Run {
     let host = outside.compose(root, CompositionProfile::Production).unwrap().desktop_host(config(outside));
     let (window, rt) = open_drawn(&host, surface);
-    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == on_its_way);
     Run { rt, window, host }
 }
 
@@ -82,6 +93,20 @@ fn save_own_key(host: &DesktopHost) {
         .join()
         .unwrap();
     host.account_changed();
+}
+
+/// Two runs: in the first one the user saves a key, and the engine that is warmed up in the second one reads
+/// it. What that one registers is known in the next run.
+fn run_with_a_key(outside: &Outside, root: &TempRoot) {
+    let run = begin(outside, root, Surface::Models);
+    save_own_key(&run.host);
+    run.ends();
+    let run = begin(outside, root, Surface::Models);
+    run.host.models_action(run.window, ModelsAction::TogglePicker).unwrap();
+    poll_until(&run.host, "the models of the engine", |host| {
+        host.models_snapshot().engine.facts != EngineModelFacts::NotReady && host.pending_background_jobs() == 0
+    });
+    run.ends();
 }
 
 impl Run {
@@ -168,16 +193,21 @@ fn one_press_sends_the_message_in_the_first_start_and_in_every_later_one() {
     let outside = computer(&[CHAT]);
     let texts = ["in the very first start", "in the next one", "after the configuration changed"];
     for (start, text) in texts.into_iter().enumerate() {
-        let run = begin(&outside, &root, Surface::Conversation);
+        // The press comes before the engine that is warmed up runs.
+        let starts = outside.engine.hold_starts();
+        let run = begin_held(&outside, &root, Surface::Conversation);
         if start == 0 {
             save_own_key(&run.host);
         }
         run.pick(CHAT);
-        assert_eq!(outside.engine.start_count(), start, "nothing starts the engine before a press");
         press_send(&run.host, run.window, text);
+        run.host.poll_background();
+        assert_eq!(outside.engine.prompts.submitted().len(), start, "it waits for that one");
+        starts.open();
         run.has_sent(&outside, &texts[..=start]);
         assert_eq!((run.draft().as_str(), run.shows(HELD)), ("", false));
-        assert_eq!(outside.engine.start_count(), start + 1, "one press, one start");
+        assert_eq!(engine_asked_for(&run.host), [ActivationReason::Prewarm], "and starts no other");
+        assert_eq!(outside.engine.start_count(), start + 1);
         if start == 1 {
             let added = CustomProviderEdit::Add(endpoint("acme", "https://api.acme.test/v1"));
             run.host.edit_custom_providers(added).unwrap();
@@ -190,38 +220,38 @@ fn one_press_sends_the_message_in_the_first_start_and_in_every_later_one() {
 fn what_an_engine_registered_is_known_in_the_next_start_but_for_no_other_account_or_configuration() {
     let root = TempRoot::new("send-known", BuildChannel::Dev);
     let outside = computer(&[CHAT]);
-    let run = begin(&outside, &root, Surface::Models);
-    save_own_key(&run.host);
-    run.host.models_action(run.window, ModelsAction::TogglePicker).unwrap();
-    poll_until(&run.host, "the models of the engine", |host| {
-        host.models_snapshot().engine.facts != EngineModelFacts::NotReady && host.pending_background_jobs() == 0
-    });
-    run.ends();
-    assert_eq!(outside.engine.start_count(), 1);
+    run_with_a_key(&outside, &root);
+    assert_eq!(outside.engine.start_count(), 2);
 
+    // No engine that is warmed up from here on comes to say anything, and asking what is known starts none.
+    let starts = outside.engine.hold_starts();
     let known = EngineModelFacts::Ready(vec![model_ref(BYOK, CHAT)]);
-    let facts = |run: &Run| run.host.models_snapshot().engine.facts;
-    let run = begin(&outside, &root, Surface::Models);
+    let facts = |run: &Run| {
+        assert_eq!(engine_asked_for(&run.host), [ActivationReason::Prewarm]);
+        run.host.models_snapshot().engine.facts
+    };
+    let run = begin_held(&outside, &root, Surface::Models);
     assert_eq!(facts(&run), known, "no engine runs yet");
     run.pick(CHAT);
     assert_eq!(run.host.window_models(run.window).send_block, None);
     sign_in(&run.host, &outside, run.window, "acct_other");
     run.ends();
 
-    let run = begin(&outside, &root, Surface::Models);
+    let run = begin_held(&outside, &root, Surface::Models);
     assert_eq!(facts(&run), EngineModelFacts::NotReady, "an engine of this account said nothing so far");
     sign_out(&run.host, run.window);
     run.ends();
 
-    let run = begin(&outside, &root, Surface::Models);
+    let run = begin_held(&outside, &root, Surface::Models);
     assert_eq!(facts(&run), known, "it is still what the engine said when nobody was signed in");
     run.host.edit_custom_providers(CustomProviderEdit::Add(endpoint("acme", "https://api.acme.test/v1"))).unwrap();
     run.ends();
 
-    let run = begin(&outside, &root, Surface::Models);
+    let run = begin_held(&outside, &root, Surface::Models);
     assert_eq!(facts(&run), EngineModelFacts::NotReady, "the next engine reads another configuration");
     run.ends();
-    assert_eq!(outside.engine.start_count(), 1, "asking what is known starts none");
+    assert_eq!(starts.overstayed(), 0, "none of them ran meanwhile");
+    starts.open();
 }
 
 /// The port the application keeps it through, without the application: it writes what the engine that runs
@@ -272,15 +302,17 @@ fn a_message_that_waits_for_the_engine_says_so_and_can_be_taken_back() {
     let outside = computer(&[CHAT]);
     let mut sent = Vec::new();
     for (knows, text) in [(false, "before the first engine"), (true, "while the engine starts")] {
-        let mut run = begin(&outside, &root, Surface::Conversation);
+        if knows {
+            run_with_a_key(&outside, &root);
+        }
+        let starts = outside.engine.hold_starts();
+        let mut run = begin_held(&outside, &root, Surface::Conversation);
         if !knows {
             save_own_key(&run.host);
         }
         run.pick(CHAT);
         assert_eq!(run.host.models_snapshot().engine.facts != EngineModelFacts::NotReady, knows);
-        let starts = outside.engine.hold_starts();
         press_send(&run.host, run.window, text);
-        starts.wait_entered(1);
         run.host.poll_background();
         assert!(run.shows(HELD), "{text}: the window says that it waits");
         run.rt.invalidate();
@@ -305,6 +337,8 @@ fn a_message_that_waits_for_the_engine_says_so_and_can_be_taken_back() {
 fn a_message_that_cannot_go_out_comes_back_with_its_reason_and_the_text_it_had() {
     let root = TempRoot::new("send-refused", BuildChannel::Dev);
     let outside = computer(&[REASONER]);
+    // The engine does not come up, neither to be warmed up nor for the message.
+    outside.engine.fail_next_start("no-engine");
     let run = begin(&outside, &root, Surface::Models);
     save_own_key(&run.host);
     run.pick(CHAT);
@@ -314,11 +348,11 @@ fn a_message_that_cannot_go_out_comes_back_with_its_reason_and_the_text_it_had()
     };
     let not_ready = Message::send_block(SendBlockReason::Preflight(PreflightBlockReason::NotReady)).key();
 
-    // The engine does not come up.
+    assert_eq!((outside.engine.start_count(), says(&run)), (1, None), "nobody asked for the one that is warmed up");
     outside.engine.fail_next_start("no-engine");
     press_send(&run.host, run.window, "kept as it is");
     poll_until(&run.host, "the failed start", |host| {
-        outside.engine.start_count() == 1 && host.pending_background_jobs() == 0
+        outside.engine.start_count() == 2 && host.pending_background_jobs() == 0
     });
     assert_eq!(says(&run), Some(Message::ConversationEngineOffline.key()));
     assert_eq!(run.draft(), "kept as it is");

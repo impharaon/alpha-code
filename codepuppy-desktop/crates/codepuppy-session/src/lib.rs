@@ -10,13 +10,14 @@ pub mod dock;
 pub mod elicitation;
 pub mod engine_control;
 pub mod media_prefetch;
+pub mod projects;
 pub mod prompt;
 pub mod recovery;
 pub mod service;
 pub mod timeline;
 pub mod tool_display;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, SessionId, WindowId,
@@ -38,6 +39,7 @@ pub use media_prefetch::{
     AttachmentClass, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey, TranscriptBinding,
     TranscriptPrefetchState, classify_attachment,
 };
+pub use projects::{ChatAge, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 pub use service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome, probe_submission, send_prepared};
@@ -179,6 +181,10 @@ pub struct Snapshot {
     pub media: MediaPrefetchCoordinator,
     /// The chats this host sent to or opened, whichever window did, and those the engine keeps.
     pub chats: BTreeMap<SessionId, KnownChat>,
+    /// Chats that were here and are not any more. One that comes back is not among them.
+    pub gone: BTreeSet<SessionId>,
+    /// The projects those chats stand in.
+    pub projects: Projects,
     /// The questions that wait for the user, oldest first, and those that waited too long.
     pub elicitations: BTreeMap<ElicitationRequestId, Elicitation>,
 }
@@ -341,10 +347,16 @@ pub enum Command {
     RequestStop {
         session: SessionId,
     },
-    /// These are all the chats the engine keeps in `directory`.
-    ChatsListed {
-        directory: CanonicalDirectory,
-        chats: Vec<ListedChat>,
+    /// These are all the projects and chats the engine keeps.
+    ChatsListed(ChatListing),
+    /// The chat `session` is called `name` from now on.
+    ChatRenamed {
+        session: SessionId,
+        name: String,
+    },
+    /// The chat `session` was deleted or put away.
+    ChatGone {
+        session: SessionId,
     },
     /// A window opened the chat `session` in `directory`.
     ChatOpened {

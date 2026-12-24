@@ -225,7 +225,9 @@ impl SessionService {
                     self.effects.push(SessionEffect::Dock(effect));
                 }
             }
-            Command::ChatsListed { directory, chats } => self.snapshot.chats_listed(&directory, chats),
+            Command::ChatsListed(listing) => self.snapshot.chats_listed(listing),
+            Command::ChatRenamed { session, name } => self.snapshot.chat_renamed(&session, name),
+            Command::ChatGone { session } => self.snapshot.chat_gone(&session),
             Command::ChatOpened { session, directory } => self.snapshot.chat_used(session, directory, None),
             Command::ElicitationAsked { generation, prompt } => self.snapshot.elicitation_asked(generation, prompt),
             Command::ElicitationSettled { id, resolution } => self.snapshot.elicitation_settled(&id, &resolution),

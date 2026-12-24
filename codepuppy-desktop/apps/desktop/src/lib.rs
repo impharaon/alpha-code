@@ -30,6 +30,7 @@ pub mod bindings {
     pub mod automation;
     pub mod conversation;
     pub mod customization;
+    pub mod dialog;
     pub mod models;
     pub mod settings;
     pub mod sidebar;

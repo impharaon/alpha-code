@@ -1851,7 +1851,7 @@ test.if(hasRealWorkspace)("G6: the window of the application runs Production and
 
 test.if(hasRealWorkspace)("G6: building the Production host is not enough, the window has to run on it", () => {
   const built = "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;"
-  const shown = "let mut window = host.open_window(Surface::Models);"
+  const shown = "let mut window = host.open_window(FIRST_PAGE);"
   const other = "desktop_host(&run()?, None)?"
   const cases: Array<[string, Mutation]> = [
     ["built and dropped", edit(BOOTSTRAP, built, `let _ = ${built.slice("let host = ".length)}\n    let host = ${other};`)],

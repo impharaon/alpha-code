@@ -402,14 +402,28 @@ impl EngineConnectionHandle {
         self.effect(&EngineRequest::patch(&["api", "session", session.as_str(), "inbox", item], &body))
     }
 
+    fn rename(&self, session: &SessionId, name: &str) -> Effect {
+        self.effect(&EngineRequest::patch(&["api", "session", session.as_str()], &json!({ "title": name })))
+    }
+
+    /// Deletes a chat. One that is gone already is as deleted as it can be.
+    fn delete(&self, session: &SessionId) -> Effect {
+        gone_is_done(self.effect(&EngineRequest::delete(&["api", "session", session.as_str()])))
+    }
+
     /// Withdraws a queued item. With its session gone there is nothing left to withdraw.
     fn cancel_item(&self, session: &SessionId, item: &str) -> Effect {
-        match self.effect(&EngineRequest::delete(&["api", "session", session.as_str(), "inbox", item])) {
-            Effect::Refused { status, tag } if Effect::session_missing(status, tag.as_deref()) => {
-                Effect::Done(EngineResponse { status: 204, body: Vec::new() })
-            }
-            effect => effect,
+        gone_is_done(self.effect(&EngineRequest::delete(&["api", "session", session.as_str(), "inbox", item])))
+    }
+}
+
+/// `effect` of taking something away: with its session gone there is nothing left to take.
+fn gone_is_done(effect: Effect) -> Effect {
+    match effect {
+        Effect::Refused { status, tag } if Effect::session_missing(status, tag.as_deref()) => {
+            Effect::Done(EngineResponse { status: 204, body: Vec::new() })
         }
+        effect => effect,
     }
 }
 
@@ -421,6 +435,8 @@ impl EngineControlPort for EngineConnectionHandle {
                 self.set_delivery(session, InboxItemId::as_str(item), *delivery)
             }
             EngineControl::CancelQueued { session, item } => self.cancel_item(session, item.as_str()),
+            EngineControl::Rename { session, name } => self.rename(session, name),
+            EngineControl::Delete { session } => self.delete(session),
             // Neither the engine's routes nor the control pipe carries a transcript request: the
             // host has the cloud make transcripts (`application/cloud.rs`) and asks no engine for one.
             EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. } => {

@@ -798,6 +798,45 @@ messages! {
     ConversationSessionsLabel = "conversation.sessions.label" { zh: "历史对话", en: "Past chats" }
     ConversationSessionsSearch = "conversation.sessions.search" { zh: "搜索对话", en: "Search chats" }
     ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }
+
+    HomeGreeting = "home.greeting" { zh: "我们要处理什么？", en: "What shall we work on?" }
+
+    // The sidebar with the chats of every project (`shell/chat-sidebar.tsx` of the released client).
+    ShellProjects = "shell.projects" { zh: "项目", en: "Projects" }
+    ShellProjectAdd = "shell.project.add" { zh: "添加项目", en: "Add project" }
+    ShellProjectNewChat = "shell.project.new-chat" { zh: "在此项目新建对话", en: "New chat in this project" }
+    ShellProjectArchive = "shell.project.archive" { zh: "归档项目", en: "Archive project" }
+    ShellProjectsArchived = "shell.projects.archived" { zh: "已归档 {} 个项目", en: "Archived projects: {}" }
+    ShellProjectRestore = "shell.project.restore" { zh: "恢复「{}」", en: "Restore “{}”" }
+    ShellProjectsRestore = "shell.projects.restore" { zh: "全部恢复", en: "Restore all" }
+    ShellChatsMore = "shell.chats.more" { zh: "显示另外 {} 个", en: "Show {} more" }
+    ShellChatsLoading = "shell.chats.loading" { zh: "正在读取项目与对话", en: "Loading projects and chats" }
+    ShellChatsFailed = "shell.chats.failed" { zh: "读不到项目与对话", en: "Projects and chats could not be read" }
+    ShellChatsNone = "shell.chats.none" { zh: "还没有对话", en: "No chats yet" }
+    ShellRetry = "shell.retry" { zh: "重试", en: "Try again" }
+    ShellChatRunning = "shell.chat.running" { zh: "正在回答", en: "Answering" }
+    ShellChatRename = "shell.chat.rename" { zh: "重命名", en: "Rename" }
+    ShellChatCopy = "shell.chat.copy" { zh: "复制对话内容", en: "Copy chat" }
+    ShellChatDelete = "shell.chat.delete" { zh: "删除", en: "Delete" }
+    ShellAgeNow = "shell.age.now" { zh: "刚刚", en: "now" }
+    ShellAgeMinutes = "shell.age.minutes" { zh: "{} 分钟", en: "{} min" }
+    ShellAgeHours = "shell.age.hours" { zh: "{} 小时", en: "{} h" }
+    ShellAgeYesterday = "shell.age.yesterday" { zh: "昨天", en: "yesterday" }
+    ShellAgeDays = "shell.age.days" { zh: "{} 天", en: "{} d" }
+    ShellRenameTitle = "shell.rename.title" { zh: "重命名对话", en: "Rename chat" }
+    ShellRenameField = "shell.rename.field" { zh: "名称", en: "Name" }
+    ShellRenameFailed = "shell.rename.failed" { zh: "改名没有成功,可以再试一次", en: "The chat was not renamed. Try again." }
+    ShellDeleteTitle = "shell.delete.title" { zh: "删除这个对话?", en: "Delete this chat?" }
+    ShellDeleteDetail = "shell.delete.detail" { zh: "「{}」和它的全部消息会被删除。", en: "“{}” and all of its messages will be deleted." }
+    ShellDeleteFailed = "shell.delete.failed" { zh: "删除没有成功,可以再试一次", en: "The chat was not deleted. Try again." }
+    ShellCopyUnread = "shell.copy.unread" { zh: "没能取到对话内容", en: "The chat could not be read" }
+    ShellCopyFailed = "shell.copy.failed" { zh: "没能写入剪贴板", en: "The chat could not be copied" }
+    ShellSaidByUser = "shell.said-by.user" { zh: "用户", en: "User" }
+    ShellSaidByAssistant = "shell.said-by.assistant" { zh: "助手", en: "Assistant" }
+    ShellCopied = "shell.copied" { zh: "已复制对话内容", en: "Chat copied" }
+    ShellCancel = "shell.cancel" { zh: "取消", en: "Cancel" }
+    ShellSave = "shell.save" { zh: "保存", en: "Save" }
+    ShellBack = "shell.back" { zh: "返回", en: "Back" }
     ElicitationSubmit = "conversation.elicitation.submit" { zh: "提交回答", en: "Submit answer" }
     ElicitationCancel = "conversation.elicitation.cancel" { zh: "取消提问", en: "Cancel question" }
     ElicitationTimedOut = "conversation.elicitation.timed-out" { zh: "提问已超时", en: "The question timed out" }
@@ -1096,6 +1135,11 @@ impl I18nCatalog {
         }
     }
 
+    /// Text of `message`, which leaves a place open for `words`.
+    pub fn filled(&self, message: Message, words: &str) -> String {
+        self.text(message).replacen("{}", words, 1)
+    }
+
     /// Text of a typed key, `None` when no message has that key.
     pub fn resolve(&self, key: &I18nKey) -> Option<&'static str> {
         self.resolve_str(key.as_str())
@@ -1191,14 +1235,7 @@ impl I18nCatalog {
                 check(placeholder_message);
             }
             Node::Badge { label, .. } => label.message_key().into_iter().for_each(check),
-            Node::Head { title, buttons, .. } => {
-                title.message_key().into_iter().for_each(&mut check);
-                buttons.iter().for_each(|button| check(button.message));
-            }
-            Node::NavList { label_message, entries, .. } => {
-                check(label_message);
-                entries.iter().filter_map(|entry| entry.label.message_key()).for_each(check);
-            }
+            Node::Sidebar(sidebar) => sidebar.messages().into_iter().for_each(check),
             Node::Listbox { message: label, choices, .. } | Node::Tabs { label_message: label, tabs: choices, .. } => {
                 check(label);
                 choices.iter().filter_map(crate::Choice::message_key).for_each(check);
@@ -1210,6 +1247,9 @@ impl I18nCatalog {
             }),
         }
         node.children().iter().for_each(|child| self.collect_missing(child, missing));
+        if let Node::Sidebar(sidebar) = node {
+            sidebar.nodes().into_iter().for_each(|part| self.collect_missing(part, missing));
+        }
     }
 }
 

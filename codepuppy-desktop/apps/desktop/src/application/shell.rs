@@ -1,0 +1,447 @@
+//! What a window keeps of its frame: how the user arranged the sidebar, which is kept between runs, what is
+//! open in it, the dialog above the page and the chats it was in before. The chats themselves are the session
+//! domain's, and where a chat opens is [`HostCore::enter_chat`]'s.
+
+use codepuppy_storage::AppStateFileStore;
+use codepuppy_ui::Columns;
+use codepuppy_workspace::LayoutChange::{self, ResizeSidebar};
+use codepuppy_workspace::SidebarLayoutV1;
+
+use super::workspace::store_app_state;
+use super::*;
+use crate::bindings::dialog::{ChatDialog, ChatQuestion};
+use crate::bindings::sidebar::{CHATS_SHOWN, chat_key};
+use crate::shell::SystemAsk;
+
+/// How long the clock on the wall is taken to stay as far ahead of UTC as it was.
+const OFFSET_FOR_NANOS: u64 = 30 * 60 * 1_000_000_000;
+const MINUTE_MS: i64 = 60_000;
+
+/// How the user arranged the windows.
+pub(super) struct ShellScope {
+    app_state: AppStateFileStore,
+    layout: SidebarLayoutV1,
+    /// It was read how they were arranged the last time.
+    is_known: bool,
+    is_reading: bool,
+    /// Changes no lane took yet, or that were made before the stored arrangement was read.
+    unwritten: Vec<LayoutChange>,
+    is_writing: bool,
+    /// How many minutes the clock on the wall is ahead of UTC, and when that was asked.
+    offset_minutes: i16,
+    offset_asked: Option<MonotonicInstant>,
+    /// The minute the ages of the chats were last drawn in.
+    minute: i64,
+}
+
+/// What one window has open in its frame.
+#[derive(Default)]
+pub(crate) struct ShellWindow {
+    /// Projects the window shows every chat of.
+    expanded: BTreeSet<CanonicalDirectory>,
+    shows_archived: bool,
+    /// The chat whose row was brought into view as the window went to it.
+    revealed: Option<SessionId>,
+    dialog: Option<ChatDialog>,
+    /// What the window says of something that went well.
+    notice: Option<Message>,
+    /// Where the window was before it went to the settings.
+    before_settings: Option<Surface>,
+}
+
+impl WindowPart for ShellWindow {}
+
+impl ShellWindow {
+    pub(crate) const fn expanded(&self) -> &BTreeSet<CanonicalDirectory> {
+        &self.expanded
+    }
+
+    pub(crate) const fn shows_archived(&self) -> bool {
+        self.shows_archived
+    }
+
+    pub(crate) const fn dialog(&self) -> Option<&ChatDialog> {
+        self.dialog.as_ref()
+    }
+
+    pub(crate) const fn notice(&self) -> Option<Message> {
+        self.notice
+    }
+
+    /// What is typed in the dialog, while it can be typed in.
+    pub(crate) fn typed_name(&self) -> Option<&str> {
+        self.dialog.as_ref().filter(|dialog| !dialog.is_busy)?.name()
+    }
+}
+
+/// What came of something that was asked of the engine for the sidebar.
+pub(super) enum ShellEffect {
+    Renamed {
+        session: SessionId,
+        name: String,
+    },
+    Deleted(SessionId),
+    /// The text of a chat for the clipboard.
+    Copy {
+        window: WindowId,
+        text: String,
+    },
+    /// The stored arrangement was read: the windows are as wide as they were.
+    Arranged,
+}
+
+impl ShellScope {
+    pub(super) fn start(app_state: AppStateFileStore) -> Self {
+        Self {
+            app_state,
+            layout: SidebarLayoutV1::default(),
+            is_known: false,
+            is_reading: false,
+            unwritten: Vec::new(),
+            is_writing: false,
+            offset_minutes: 0,
+            offset_asked: None,
+            minute: 0,
+        }
+    }
+
+    pub(super) const fn layout(&self) -> &SidebarLayoutV1 {
+        &self.layout
+    }
+
+    pub(super) const fn offset_minutes(&self) -> i16 {
+        self.offset_minutes
+    }
+
+    /// Takes in what is stored, with what was changed since it was asked for.
+    fn arranged(&mut self, stored: SidebarLayoutV1) {
+        (self.layout, self.is_known, self.is_reading) = (stored, true, false);
+        for change in &self.unwritten {
+            self.layout.change(change.clone());
+        }
+    }
+
+    /// The data root was emptied.
+    fn cleared(&mut self) {
+        self.layout = SidebarLayoutV1::default();
+        self.unwritten.clear();
+    }
+}
+
+/// Makes the sidebar in `columns` what the user left of it.
+pub(super) fn arrange_columns(layout: &SidebarLayoutV1, columns: &mut Columns) {
+    columns.arrange_sidebar(layout.is_closed, layout.width.map(f32::from));
+}
+
+impl DesktopHost {
+    /// The clipboard took what was said in a chat, or not.
+    pub(crate) fn chat_copied(&self, window: WindowId, is_copied: bool) {
+        let mut core = self.core.borrow_mut();
+        if is_copied {
+            core.change_frame(window, |part| part.notice = Some(Message::ShellCopied)).ok();
+        } else {
+            core.windows.tell(window, HostError::OperationRefused(Message::ShellCopyFailed));
+        }
+    }
+}
+
+impl HostCore {
+    /// Does what `effect` names.
+    pub(super) fn shell_effect(&mut self, effect: ShellEffect) -> Result<(), HostError> {
+        match effect {
+            ShellEffect::Renamed { session, name } => self.chat_renamed(session, name),
+            ShellEffect::Deleted(session) => self.chat_gone(session),
+            ShellEffect::Copy { window, text } => self.windows.ask_system(window, SystemAsk::CopyChat(text)),
+            ShellEffect::Arranged => {
+                for state in self.windows.values_mut() {
+                    arrange_columns(&self.shell.layout, &mut state.columns);
+                }
+                self.kernel.redraw();
+            }
+        }
+        Ok(())
+    }
+
+    /// The data root was emptied, and with it how the windows were arranged.
+    pub(super) fn arrangement_cleared(&mut self) {
+        self.shell.cleared();
+        self.shell_effect(ShellEffect::Arranged).ok();
+    }
+
+    /// Nothing of the data root was removed after all: the windows are arranged as it still has it.
+    pub(super) fn arrangement_returned(&mut self) {
+        self.shell.is_known = false;
+        // The next poll tries again when there is no room for it.
+        self.read_arrangement().ok();
+    }
+
+    /// Arranges the sidebar of every window anew and keeps that for the next start.
+    pub(super) fn arrange(&mut self, change: LayoutChange) {
+        self.shell.layout.change(change.clone());
+        if matches!((&change, self.shell.unwritten.last()), (ResizeSidebar(_), Some(ResizeSidebar(_)))) {
+            // The edge is still being dragged.
+            self.shell.unwritten.pop();
+        }
+        self.shell.unwritten.push(change);
+        self.write_arrangement();
+        self.kernel.redraw();
+    }
+
+    /// Hands the changes of the arrangement to the lane that writes them; what it does not take is offered
+    /// again on the next poll.
+    fn write_arrangement(&mut self) {
+        if !self.shell.is_known || self.shell.is_writing || self.shell.unwritten.is_empty() {
+            return;
+        }
+        let (store, changes) = (self.shell.app_state.clone(), self.shell.unwritten.clone());
+        let write = move || {
+            for change in changes {
+                store_app_state(&store, &AppStateCommand::ChangeSidebar(change));
+            }
+            Box::new(|own: &mut Own<'_, ShellScope>, _, _: &mut Effects| {
+                own.is_writing = false;
+                None
+            }) as Settle<ShellScope>
+        };
+        let write =
+            Job::on(LaneName::Host, write).within(&[]).lost_untold().if_lost(|own, _, _| own.is_writing = false);
+        if self.submit(write).is_ok() {
+            self.shell.unwritten.clear();
+            self.shell.is_writing = true;
+        }
+    }
+
+    /// Reads how the windows were arranged, once.
+    pub(super) fn read_arrangement(&mut self) -> Result<(), TaskSubmitError> {
+        if self.shell.is_known || self.shell.is_reading {
+            return Ok(());
+        }
+        let store = self.shell.app_state.clone();
+        let read = move || -> Settle<ShellScope> {
+            // One that cannot be read is the first one, and stays as it is on the disk.
+            let stored = store.read().map(|document| document.state().sidebar).unwrap_or_default();
+            Box::new(move |own, _, effects| {
+                own.arranged(stored);
+                effects.look_again(ShellEffect::Arranged);
+                None
+            })
+        };
+        let read = Job::on(LaneName::Host, read).lost_untold().if_lost(|own, _, _| own.is_reading = false);
+        self.queue(read)?;
+        self.shell.is_reading = true;
+        Ok(())
+    }
+
+    /// What the frame of every window needs from time to time. Returns whether a window looks different now.
+    pub(super) fn follow_shell(&mut self) -> bool {
+        if self.kernel.timeline.elapsed_nanos(StartupMilestone::FirstFrame).is_some() {
+            // The next poll tries again when there is no room for it.
+            self.read_arrangement().ok();
+            self.read_local_offset();
+        }
+        self.write_arrangement();
+        for window in self.windows.ids() {
+            self.reveal_chat(window);
+        }
+        let minute = self.kernel.clock.now_utc().epoch_millis().div_euclid(MINUTE_MS);
+        if minute == std::mem::replace(&mut self.shell.minute, minute) {
+            return false;
+        }
+        // The chats are a minute older.
+        for window in self.windows.ids() {
+            self.windows.redraw(window);
+        }
+        true
+    }
+
+    /// Asks off the frame how far the clock on the wall is ahead of UTC, now and then: the user travels, and
+    /// the summer ends.
+    fn read_local_offset(&mut self) {
+        let now = self.kernel.clock.monotonic();
+        let is_new = |asked: MonotonicInstant| now.nanos().saturating_sub(asked.nanos()) < OFFSET_FOR_NANOS;
+        if self.shell.offset_asked.is_some_and(is_new) {
+            return;
+        }
+        let clock = Arc::clone(&self.kernel.clock);
+        let ask = move || -> Settle<ShellScope> {
+            let offset = clock.read_local_offset();
+            Box::new(move |own, _, _| {
+                own.offset_minutes = offset.unwrap_or(own.offset_minutes);
+                None
+            })
+        };
+        if self.submit(Job::on(LaneName::Files, ask).within(&[]).lost_untold()).is_ok() {
+            self.shell.offset_asked = Some(now);
+        }
+    }
+
+    /// Brings the row of the chat `window` went to into view, once: its project unfolds, and shows every chat
+    /// when it is not among the first. What the user folds afterwards stays folded.
+    fn reveal_chat(&mut self, window: WindowId) {
+        let shown = self.chat_session(window);
+        let Some(part) = self.own::<ShellScope>().window(window).map(|part| part.revealed.clone()) else { return };
+        if part == shown {
+            return;
+        }
+        let place = shown.as_ref().and_then(|chat| self.conversation.snapshot().place_of_chat(chat));
+        let place = place.map(|(folder, at)| (folder.clone(), at));
+        if shown.is_some() && place.is_none() {
+            // The list does not have it yet.
+            return;
+        }
+        if let Some(part) = self.own::<ShellScope>().window(window) {
+            part.revealed.clone_from(&shown);
+            if let Some((folder, _)) = place.as_ref().filter(|(_, at)| *at >= CHATS_SHOWN) {
+                part.expanded.insert(folder.clone());
+            }
+        }
+        let Some((chat, (folder, _))) = shown.zip(place) else { return };
+        if self.shell.layout.folded_projects.contains(&folder) {
+            self.arrange(LayoutChange::FoldProject { folder, is_folded: false });
+        }
+        self.windows.ask_system(window, SystemAsk::Reveal(chat_key(&chat)));
+        self.windows.redraw(window);
+    }
+
+    /// `window` goes to `surface`: the way back from the settings leads to where it was.
+    pub(super) fn keep_way_back(&mut self, window: WindowId, surface: Surface) {
+        let Some(before) = self.windows.get(&window).map(|state| state.summary.surface) else { return };
+        if surface.mode() == SurfaceMode::Settings
+            && before.mode() != SurfaceMode::Settings
+            && let Some(part) = self.own::<ShellScope>().window(window)
+        {
+            part.before_settings = Some(before);
+        }
+    }
+
+    /// Where `window` was before it went to the settings.
+    pub(super) fn before_settings(&self, window: WindowId) -> Surface {
+        let part = self.windows.get(&window).and_then(|state| state.parts.shell().before_settings);
+        part.unwrap_or(Surface::Conversation)
+    }
+
+    /// Changes what the frame of `window` has open.
+    pub(super) fn change_frame(
+        &mut self,
+        window: WindowId,
+        change: impl FnOnce(&mut ShellWindow),
+    ) -> Result<(), HostError> {
+        change(self.own::<ShellScope>().window(window).ok_or(HostError::UnknownWindow)?);
+        self.windows.redraw(window);
+        Ok(())
+    }
+
+    /// The user closed what `window` said of something that went well.
+    pub(super) fn notice_read(&mut self, window: WindowId) {
+        self.change_frame(window, |part| part.notice = None).ok();
+    }
+
+    pub(super) fn show_all_chats(&mut self, window: WindowId, folder: CanonicalDirectory) -> Result<(), HostError> {
+        self.change_frame(window, |part| part.expanded.extend([folder]))
+    }
+
+    pub(super) fn toggle_archived(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.change_frame(window, |part| part.shows_archived = !part.shows_archived)
+    }
+
+    /// Asks in `window` what the chat `session` is to be called.
+    pub(super) fn ask_for_name(&mut self, window: WindowId, session: SessionId) -> Result<(), HostError> {
+        let name = self.conversation.snapshot().chat_name(&session).unwrap_or_default();
+        self.change_frame(window, |part| part.dialog = Some(ChatDialog::new(session, ChatQuestion::Rename(name))))?;
+        self.windows.ask_system(window, SystemAsk::Focus(crate::bindings::dialog::NAME_KEY));
+        Ok(())
+    }
+
+    /// Asks in `window` whether the chat `session` is to be deleted.
+    pub(super) fn ask_to_delete(&mut self, window: WindowId, session: SessionId) -> Result<(), HostError> {
+        let name = self.conversation.snapshot().chat_name(&session);
+        self.change_frame(window, |part| part.dialog = Some(ChatDialog::new(session, ChatQuestion::Delete(name))))
+    }
+
+    /// Types `name` in the dialog of `window`.
+    pub(super) fn type_chat_name(&mut self, window: WindowId, name: String) {
+        if let Some(dialog) = self.own::<ShellScope>().window(window).and_then(|part| part.dialog.as_mut()) {
+            dialog.type_name(name);
+        }
+    }
+
+    /// Closes the dialog of `window`. What was asked of the engine goes on.
+    pub(super) fn leave_dialog(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.change_frame(window, |part| part.dialog = None)
+    }
+
+    /// Does what the dialog of `window` asks about. It closes once that is done, and says when it is not.
+    pub(super) fn answer_dialog(&mut self, window: WindowId) -> Result<(), HostError> {
+        let Some(asked) = self.windows.get(&window).and_then(|state| state.parts.shell().dialog.clone()) else {
+            return Ok(());
+        };
+        let Some(control) = asked.control() else { return Ok(()) };
+        let engine: Option<Arc<dyn EngineControlPort>> = match (self.server.engine(), self.server.control()) {
+            (Some(engine), _) => Some(Arc::clone(engine) as Arc<dyn EngineControlPort>),
+            (None, control) => control.cloned(),
+        };
+        let Some(engine) = engine else {
+            return self.change_frame(window, |part| part.dialog_ended(&asked, false));
+        };
+        let (session, lost) = (asked.session.clone(), asked.clone());
+        let work = move || -> Settle<ShellScope> {
+            let done = engine.control(&control);
+            Box::new(move |own, _, effects| {
+                // The chat is gone also when the engine did not have it any more.
+                let is_done = done.is_ok();
+                if let Some(part) = own.window(window) {
+                    part.dialog_ended(&asked, is_done);
+                }
+                if is_done {
+                    effects.look_again(match control {
+                        EngineControl::Rename { name, .. } => ShellEffect::Renamed { session, name },
+                        _ => ShellEffect::Deleted(session),
+                    });
+                }
+                None
+            })
+        };
+        let work = Job::on(LaneName::Engine, work).asked_in(window).lost_untold().if_lost(move |own, _, _| {
+            if let Some(part) = own.window(window) {
+                part.dialog_ended(&lost, false);
+            }
+        });
+        let queued = self.submit(work).is_ok();
+        self.change_frame(window, |part| {
+            if let Some(dialog) = part.dialog.as_mut() {
+                (dialog.is_busy, dialog.has_failed) = (queued, !queued);
+            }
+        })
+    }
+
+    /// Puts what was said in the chat `session` on the clipboard, as the engine keeps it.
+    pub(super) fn copy_chat(&mut self, window: WindowId, session: SessionId) -> Result<(), HostError> {
+        let unread = || HostError::OperationRefused(Message::ShellCopyUnread);
+        let Some(engine) = self.server.engine().cloned() else { return Err(unread()) };
+        let locale = self.windows.get(&window).map(|state| state.summary.locale).unwrap_or_default();
+        let catalog = codepuppy_ui::I18nCatalog::new(locale);
+        let (user, assistant) = (catalog.text(Message::ShellSaidByUser), catalog.text(Message::ShellSaidByAssistant));
+        let work = move || -> Settle<ShellScope> {
+            let said = engine.history_of(&session).ok().and_then(|history| history.said(user, assistant));
+            Box::new(move |_, _, effects| match said {
+                Some(text) => {
+                    effects.settle(ShellEffect::Copy { window, text });
+                    None
+                }
+                None => Some(unread()),
+            })
+        };
+        Ok(self.submit(Job::on(LaneName::Engine, work).asked_in(window))?)
+    }
+}
+
+impl ShellWindow {
+    /// What `asked` was about is done, or not: another question that was asked since stays.
+    fn dialog_ended(&mut self, asked: &ChatDialog, is_done: bool) {
+        let Some(dialog) = self.dialog.as_mut().filter(|dialog| dialog.is_about(asked)) else { return };
+        (dialog.is_busy, dialog.has_failed) = (false, !is_done);
+        if is_done {
+            self.dialog = None;
+        }
+    }
+}

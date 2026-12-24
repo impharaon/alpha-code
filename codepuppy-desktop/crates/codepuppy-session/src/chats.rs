@@ -1,10 +1,12 @@
 //! The chats this host knows, for a window to go back to one: every chat it sent to or opened, and those
-//! the engine keeps of earlier, each with the folder it is in. A chat is named by what the user said first
-//! in it, and by the name the engine gave it as long as that is not known here.
+//! the engine keeps of earlier, each with the folder it is in. A chat has the name the engine keeps, which is
+//! what the user called it, and until it has one it is named by what the user said first in it.
 
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use codepuppy_contracts::primitives::UtcTimestamp;
 
 use crate::Snapshot;
+use crate::projects::ChatListing;
 use crate::timeline::{MessageRole, PartContent};
 
 /// The longest name of a chat, in characters.
@@ -28,16 +30,45 @@ impl KnownChat {
     pub(crate) const fn was_used(&self) -> bool {
         self.used.is_some()
     }
+
+    /// Whether anything is known of it that a list could show.
+    pub(crate) const fn is_shown(&self) -> bool {
+        self.listed.is_some() || self.sent.is_some()
+    }
+
+    /// The project of the engine it belongs to.
+    pub(crate) fn project(&self) -> Option<&str> {
+        self.listed.as_ref()?.project.as_deref()
+    }
+
+    /// When something last happened there, by what the engine says.
+    pub(crate) fn updated(&self) -> Option<UtcTimestamp> {
+        let updated = i64::try_from(self.listed.as_ref()?.updated_ms).unwrap_or(i64::MAX);
+        Some(UtcTimestamp::from_epoch_millis(updated))
+    }
+
+    /// Its place among others: one of just now that the engine has not listed yet is the last.
+    pub(crate) fn last(&self) -> (u64, Option<u64>) {
+        (self.listed.as_ref().map_or(u64::MAX, |listed| listed.updated_ms), self.used)
+    }
+}
+
+/// Whether the engine made `title` up for a chat that has no name.
+fn is_made_up(title: &str) -> bool {
+    title == "Untitled" || title.starts_with("New session - ")
 }
 
 /// A chat as the engine keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedChat {
     pub session: SessionId,
-    /// The name the engine gave it; `None` when it has none.
+    /// The name the engine keeps; `None` when it has none.
     pub title: Option<String>,
     /// When something last happened there, in milliseconds since 1970.
     pub updated_ms: u64,
+    pub directory: CanonicalDirectory,
+    /// The project of the engine it belongs to.
+    pub project: Option<String>,
 }
 
 /// A chat to go back to.
@@ -86,8 +117,8 @@ impl Snapshot {
     }
 
     fn name_of(&self, session: &SessionId, chat: &KnownChat) -> Option<String> {
-        let named = || chat.listed.as_ref().and_then(|listed| title(listed.title.as_deref()?));
-        self.first_said(session).or_else(|| chat.sent.clone()).or_else(named)
+        let named = chat.listed.as_ref().and_then(|listed| listed.title.as_deref()).filter(|name| !is_made_up(name));
+        named.and_then(title).or_else(|| self.first_said(session)).or_else(|| chat.sent.clone())
     }
 
     /// What the user said first in `session`, or the first file sent there without a word.
@@ -108,16 +139,48 @@ impl Snapshot {
         let (before, listed) = self.chats.remove(&session).map_or((None, None), |chat| (chat.sent, chat.listed));
         let sent = before.or_else(|| text.and_then(title));
         self.chats.insert(session, KnownChat { directory, sent, used: Some(used), listed });
+        self.projects.arrange(&self.chats);
     }
 
-    /// `listed` are all the chats the engine keeps in `directory`. One it no longer has stays only when it
-    /// was used here: the engine may have taken it since it was asked.
-    pub(crate) fn chats_listed(&mut self, directory: &CanonicalDirectory, listed: Vec<ListedChat>) {
-        self.chats.retain(|_, chat| &chat.directory != directory || chat.was_used());
-        for chat in listed {
-            let session = chat.session.clone();
-            let unused = || KnownChat { directory: directory.clone(), sent: None, used: None, listed: None };
-            self.chats.entry(session).or_insert_with(unused).listed = Some(chat);
+    /// Whether the chat `session` was here and is not any more: it was deleted or put away.
+    pub fn is_gone(&self, session: &SessionId) -> bool {
+        self.gone.contains(session)
+    }
+
+    /// `listing` is everything the engine keeps. A chat it had and does not have any more is gone; one it never
+    /// named stays when it was used here: the engine may have taken it since it was asked.
+    pub(crate) fn chats_listed(&mut self, listing: ChatListing) {
+        let ChatListing { projects, chats, default_folder } = listing;
+        let mut before = std::mem::take(&mut self.chats);
+        for chat in chats {
+            let (session, directory) = (chat.session.clone(), chat.directory.clone());
+            self.gone.remove(&session);
+            let (sent, used) = before.remove(&session).map_or((None, None), |known| (known.sent, known.used));
+            self.chats.insert(session, KnownChat { directory, sent, used, listed: Some(chat) });
+        }
+        for (session, chat) in before {
+            if chat.listed.is_some() {
+                self.gone.insert(session);
+            } else if chat.was_used() {
+                self.chats.insert(session, chat);
+            }
+        }
+        self.projects.listed(projects, default_folder);
+        self.projects.arrange(&self.chats);
+    }
+
+    /// The chat `session` is called `name` from now on.
+    pub(crate) fn chat_renamed(&mut self, session: &SessionId, name: String) {
+        if let Some(listed) = self.chats.get_mut(session).and_then(|chat| chat.listed.as_mut()) {
+            listed.title = Some(name);
+        }
+    }
+
+    /// The engine does not have the chat `session` any more, or the user put it away.
+    pub(crate) fn chat_gone(&mut self, session: &SessionId) {
+        self.gone.insert(session.clone());
+        if self.chats.remove(session).is_some() {
+            self.projects.arrange(&self.chats);
         }
     }
 }

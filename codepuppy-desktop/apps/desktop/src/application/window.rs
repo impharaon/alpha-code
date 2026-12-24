@@ -2,13 +2,17 @@
 
 use codepuppy_ui::FrameIntent;
 use codepuppy_ui::frame::ACCOUNT_KEY;
+use codepuppy_workspace::LayoutChange;
 
+use super::shell::arrange_columns;
 use super::*;
+use crate::navigation::FIRST_PAGE;
 
 impl HostCore {
     /// Switches `window` to `surface`; a native preview view follows its mode. The workspace opens beside
     /// the chat, which the window goes to for it.
     pub(super) fn switch_surface(&mut self, window: WindowId, surface: Surface) {
+        self.keep_way_back(window, surface);
         let Some(state) = self.windows.get_mut(&window) else { return };
         let before = state.summary.surface;
         let surface = if surface == Surface::Workspace {
@@ -31,9 +35,21 @@ impl HostCore {
 }
 
 impl HostCore {
-    /// `window` does not say any more why something failed.
+    /// The user dragged the edge of `column`: it is `width` wide now.
+    fn resize_column(&mut self, window: WindowId, column: Column, width: f32) {
+        let Some(state) = self.windows.get_mut(&window) else { return };
+        state.columns.resize(column, width);
+        self.windows.redraw(window);
+        if column == Column::Sidebar {
+            // Wider than the type holds is none a screen has.
+            self.arrange(LayoutChange::ResizeSidebar(width.round().clamp(0.0, f32::from(u16::MAX)) as u16));
+        }
+    }
+
+    /// `window` does not say any more why something failed, or what became of it.
     fn close_notice(&mut self, window: WindowId) {
         self.unsent_read(window);
+        self.notice_read(window);
         if let Some(state) = self.windows.get_mut(&window) {
             state.job_error = None;
             self.windows.redraw(window);
@@ -60,7 +76,7 @@ impl DesktopHost {
     /// Opens a window that composes in `folder`, whatever the others are in.
     pub fn open_window_in(&self, folder: CanonicalDirectory) -> WindowShell {
         let locale = self.core.borrow().kernel.locale;
-        self.add_window(Surface::Models, locale, None, Some(folder))
+        self.add_window(FIRST_PAGE, locale, None, Some(folder))
     }
 
     fn add_window(
@@ -83,6 +99,7 @@ impl DesktopHost {
             .map(|(workspace, directory)| ChatSlot { workspace, directory, session: None });
         let mut state = WindowState::new(summary, chat);
         state.opening.extend(later.map(Opening::Folder));
+        arrange_columns(core.shell.layout(), &mut state.columns);
         core.windows.insert(window, state);
         core.kernel.redraw();
         core.observe_memory(Some(window));
@@ -164,15 +181,9 @@ impl DesktopHost {
                 Some(surface) => self.set_surface(window, surface),
                 None => {}
             },
-            FrameIntent::Resized(column, width) => {
-                let mut core = self.core.borrow_mut();
-                if let Some(state) = core.windows.get_mut(&window) {
-                    state.columns.resize(column, width);
-                    core.windows.redraw(window);
-                }
-            }
+            FrameIntent::Resized(column, width) => self.core.borrow_mut().resize_column(window, column, width),
             FrameIntent::NoticeClosed => self.core.borrow_mut().close_notice(window),
-            FrameIntent::DialogLeft => {}
+            FrameIntent::DialogLeft => drop(self.core.borrow_mut().leave_dialog(window)),
         }
     }
 
@@ -183,6 +194,9 @@ impl DesktopHost {
             let in_chat = state.is_in_chat();
             state.columns.show(column, shown, in_chat);
             core.windows.redraw(window);
+            if column == Column::Sidebar {
+                core.arrange(LayoutChange::CloseSidebar(!shown));
+            }
         }
     }
 
@@ -239,8 +253,12 @@ impl DesktopHost {
             CommandRoute::NewWindow => {
                 let WindowSummary { locale, .. } = self.window(window).ok_or(HostError::UnknownWindow)?;
                 // It looks like what is saved; the switch of the window it was opened from is of that one only.
-                let opened = self.open_window_with(Surface::Models, locale, None).window();
+                let opened = self.open_window_with(FIRST_PAGE, locale, None).window();
                 self.core.borrow_mut().keep_unsaved_scheme(window, opened);
+            }
+            CommandRoute::NewChat => {
+                self.set_surface(window, Surface::Conversation);
+                return self.go_to_chat_in(window, None, None);
             }
         }
         Ok(())

@@ -16,6 +16,10 @@ pub enum EngineControl {
     SetDelivery { session: SessionId, item: InboxItemId, delivery: PromptDelivery },
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued { session: SessionId, item: InboxItemId },
+    /// Call the chat `name`.
+    Rename { session: SessionId, name: String },
+    /// Delete the chat with everything said in it.
+    Delete { session: SessionId },
     /// Start transcribing an attached audio or video file (#233).
     StartTranscript { key: PrefetchKey, kind: MediaKind, url: String },
     /// Stop the transcript of a file no draft holds any more.

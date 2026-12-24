@@ -1431,7 +1431,7 @@ impl DesktopHost {
 mod tests {
     use std::path::Path;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use codepuppy_account::{CredentialSealer, SealError};
     use codepuppy_automation::{EngineRefusal, StageRequest, StagedProbe};
@@ -1554,6 +1554,8 @@ mod tests {
         platform: Vec<EngineModelRef>,
         /// The account of the host that runs now: a start registers a model of each provider with a key.
         account: Mutex<Arc<AccountLink>>,
+        /// No engine can be started, as if there were none: nothing it could say is known.
+        is_away: AtomicBool,
         starts: AtomicUsize,
         stops: AtomicUsize,
         sent: Mutex<Vec<String>>,
@@ -1567,6 +1569,7 @@ mod tests {
                 document: root.document_path(),
                 platform: platform.iter().map(|model| reference(PLATFORM, model)).collect(),
                 account: Mutex::default(),
+                is_away: AtomicBool::new(false),
                 starts: AtomicUsize::new(0),
                 stops: AtomicUsize::new(0),
                 sent: Mutex::default(),
@@ -1591,6 +1594,9 @@ mod tests {
         }
 
         fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+            if self.0.is_away.load(Ordering::SeqCst) {
+                return Err(StartFailure::clean("engine-exited"));
+            }
             let instance = EngineInstanceId(self.0.starts.fetch_add(1, Ordering::SeqCst) as u64 + 1);
             let mut models = self.0.platform.clone();
             for entry in read(&self.0.document).map_or_else(Vec::new, |bytes| providers(&bytes)) {
@@ -2300,6 +2306,7 @@ mod tests {
 
         for order in [StartOrder::BeforeFirstFrame, StartOrder::AfterFirstFrame] {
             let engine = Engine::over(&root, &[]);
+            engine.is_away.store(true, Ordering::SeqCst);
             let host = start(&root, &engine, known.clone(), order);
             let mut page = Page::open(&host);
             host.account_facts_arrived(known.clone()).unwrap();
@@ -2369,13 +2376,14 @@ mod tests {
         write(&root.0.join(codepuppy_storage::relative_path(LayoutKey::ByokCatalog)), &direct_catalog());
 
         let earlier = engine.starts();
+        engine.is_away.store(true, Ordering::SeqCst);
         let host = run();
         let mut page = Page::open(&host);
         host.core.borrow_mut().windows.get_mut(&page.window).unwrap().summary.picker_open = true;
         page.settle();
         assert_eq!(listed(&page, "models/byok-configured"), ["deepseek"]);
         assert_eq!(row(&page, &model_key(ModelSource::Byok, BYOK, "deepseek-v4-pro")), Some(None));
-        assert_eq!(engine.starts(), earlier, "nobody asked an engine for it");
+        assert_eq!(engine.starts(), earlier, "no engine had to say it");
     }
 
     /// The model used last is history: the next run offers it first and chooses it for nobody.
@@ -2399,6 +2407,7 @@ mod tests {
 
         write(&root.0.join(codepuppy_storage::relative_path(LayoutKey::ByokCatalog)), &direct_catalog());
         let starts = engine.starts();
+        engine.is_away.store(true, Ordering::SeqCst);
         let host = start(&root, &engine, nobody, StartOrder::AfterFirstFrame);
         let mut page = Page::open(&host);
         let models = page.models();

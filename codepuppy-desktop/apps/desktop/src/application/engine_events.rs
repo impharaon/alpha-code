@@ -14,7 +14,7 @@ use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, Outbound
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_platform::restat_directory;
 use codepuppy_session::timeline::{PartContent, TimelineEvent};
-use codepuppy_session::{ListedChat, ToolDisplaySnapshotV1};
+use codepuppy_session::{ChatListing, ToolDisplaySnapshotV1};
 use codepuppy_workspace::FolderChange;
 
 use super::approvals::DeskWork;
@@ -45,15 +45,15 @@ pub(super) struct ServerScope {
 pub(super) enum Wanted {
     /// The history of a session a window opened.
     History(SessionId),
-    /// The past chats of a folder.
-    Chats(CanonicalDirectory),
+    /// The projects and chats the engine keeps.
+    Chats,
 }
 
 impl Wanted {
     const fn history(&self) -> Option<&SessionId> {
         match self {
             Self::History(session) => Some(session),
-            Self::Chats(_) => None,
+            Self::Chats => None,
         }
     }
 }
@@ -70,8 +70,8 @@ pub(super) enum EngineEffect {
     SessionRead { session: SessionId, read: Option<Box<SessionRead>> },
     /// The engine said which questions wait in a folder; `known` were asked before.
     QuestionsRead { known: Vec<ElicitationRequestId>, waiting: Vec<EngineElicitation> },
-    /// The engine listed the past chats of a folder; `None` when it is gone.
-    ChatsListed { directory: CanonicalDirectory, listed: Option<Result<Vec<ListedChat>, EngineReadError>> },
+    /// The engine listed its projects and chats; `None` when it is gone.
+    ChatsListed(Option<Result<ChatListing, EngineReadError>>),
     /// The engine that runs registered its models again.
     Registered,
 }
@@ -91,9 +91,11 @@ pub(super) struct EngineNews {
     /// The windows that opened a session whose history has not arrived yet, with what each was told
     /// about a read that failed.
     opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
-    /// The folders whose past chats are due, and those they are read of now.
-    chats_wanted: BTreeSet<CanonicalDirectory>,
-    chats_reading: BTreeSet<CanonicalDirectory>,
+    /// The list of the projects and chats is due, it is read now, or the last try to read it failed. Something
+    /// may have changed since a read began, so it is due again while one is under way.
+    chats_wanted: bool,
+    chats_reading: bool,
+    chats_failed: bool,
     /// The folders whose waiting questions are due, and those they are read of now.
     questions_wanted: BTreeSet<CanonicalDirectory>,
     questions_reading: BTreeSet<CanonicalDirectory>,
@@ -180,9 +182,24 @@ impl ServerScope {
         [&news.starting, &news.wanted, &news.reading].into_iter().any(|due| due.contains(session))
     }
 
-    /// Whether the past chats of `directory` are on their way.
-    pub(super) fn lists_chats_of(&self, directory: &CanonicalDirectory) -> bool {
-        self.news.chats_wanted.contains(directory) || self.news.chats_reading.contains(directory)
+    /// Whether the projects and chats are on their way.
+    pub(super) const fn is_listing_chats(&self) -> bool {
+        self.news.chats_wanted || self.news.chats_reading
+    }
+
+    /// Something of the projects or chats changed.
+    pub(super) const fn chats_changed(&mut self) {
+        self.news.chats_wanted = true;
+    }
+
+    /// The projects and chats are asked for from the engine that starts now, whatever became of them before.
+    pub(super) const fn chats_are_due(&mut self) {
+        (self.news.chats_wanted, self.news.chats_failed) = (true, false);
+    }
+
+    /// Whether the last try to read the projects and chats failed.
+    pub(super) const fn chats_unread(&self) -> bool {
+        self.news.chats_failed
     }
 
     /// The folders the engine has opened that its connectors are not in yet.
@@ -219,8 +236,8 @@ impl HostCore {
                 }
                 match wanted {
                     Wanted::History(session) if runs => self.read_for(window, session),
-                    Wanted::Chats(directory) if !runs => drop(self.server.news.chats_wanted.remove(&directory)),
-                    Wanted::History(_) | Wanted::Chats(_) => {}
+                    Wanted::Chats if !runs => self.chats_unlisted(None),
+                    Wanted::History(_) | Wanted::Chats => {}
                 }
                 self.kernel.redraw();
                 if runs {
@@ -230,7 +247,7 @@ impl HostCore {
             }
             EngineEffect::SessionRead { session, read } => self.session_read(session, read.map(|read| *read)),
             EngineEffect::QuestionsRead { known, waiting } => self.questions_read(known, waiting),
-            EngineEffect::ChatsListed { directory, listed } => self.chats_listed(directory, listed),
+            EngineEffect::ChatsListed(listed) => self.chats_listed(listed),
             EngineEffect::Registered => {
                 self.server.registrations += 1;
                 self.engine_registered();
@@ -258,7 +275,7 @@ impl HostCore {
         // Only the chat that is waited for says that its history cannot be read.
         let within: &[Scope] = match &wanted {
             Wanted::History(_) => &[Scope::Account, Scope::Session],
-            Wanted::Chats(_) => &[Scope::Account],
+            Wanted::Chats => &[Scope::Account],
         };
         let (history, unheard) = (wanted.history().cloned(), wanted.clone());
         let start = move || -> Settle<ServerScope> {
@@ -293,6 +310,7 @@ impl HostCore {
             self.kernel.timeline.mark(milestone, at, None).ok();
         }
         self.follow_waiting_sends();
+        self.follow_warm_up(&engine);
         self.take_over_engine();
         self.follow_events(&engine);
         self.report_viewed_folders(&engine);
@@ -312,7 +330,7 @@ impl HostCore {
             self.advance_engine_generation(generation);
             self.server.registrations += 1;
             self.engine_registered();
-            self.list_chats_of_windows();
+            self.server.chats_changed();
             self.workspace.service().views_unknown();
         }
     }
@@ -412,6 +430,9 @@ impl HostCore {
                 self.workspace.service().folder_changed(&FolderChange { event, directory, file });
             }
             EngineLiveNotification::ModelsChanged => self.server.news.models_wanted = true,
+            EngineLiveNotification::ChatsChanged => self.server.chats_changed(),
+            EngineLiveNotification::ChatRenamed { session, name } => self.chat_renamed(session, name),
+            EngineLiveNotification::ChatGone { session } => self.chat_gone(session),
         }
     }
 
@@ -470,7 +491,7 @@ impl HostCore {
             self.server.news.reading.insert(session);
         }
         let runs = engine.running_generation() == Some(generation);
-        if runs && !(self.submit_question_reads(engine) && self.submit_chat_lists(engine)) {
+        if runs && !(self.submit_question_reads(engine) && self.submit_chat_list(engine)) {
             return;
         }
         if self.server.news.models_wanted && !self.server.news.models_reading {
@@ -539,91 +560,77 @@ impl HostCore {
         }
     }
 
-    /// Hands the lists of past chats that are due to the engine lane; `false` once it is full.
-    fn submit_chat_lists(&mut self, engine: &Arc<LazyEngine>) -> bool {
-        let generation = self.server.generation;
-        let news = &self.server.news;
-        let due: Vec<CanonicalDirectory> = news.chats_wanted.difference(&news.chats_reading).cloned().collect();
-        for directory in due {
-            let (engine, asked, unasked) = (Arc::clone(engine), directory.clone(), directory.clone());
-            let list = move || -> Settle<ServerScope> {
-                let listed = engine.chats(&asked, generation);
-                Box::new(move |own, standing, effects| {
-                    own.news.chats_reading.remove(&asked);
-                    let listed = listed.filter(|_| standing.is_current());
-                    effects.look_again(EngineEffect::ChatsListed { directory: asked, listed });
-                    None
-                })
-            };
-            let list = Job::on(LaneName::Engine, list).if_lost(move |own, _, effects| {
-                own.news.chats_reading.remove(&unasked);
-                effects.look_again(EngineEffect::ChatsListed { directory: unasked, listed: None });
-            });
-            if self.submit(list).is_err() {
-                return false;
-            }
-            self.server.news.chats_wanted.remove(&directory);
-            self.server.news.chats_reading.insert(directory);
+    /// Hands the list of the projects and chats to the engine lane when it is due, one read at a time; `false`
+    /// when the lane is full.
+    fn submit_chat_list(&mut self, engine: &Arc<LazyEngine>) -> bool {
+        if !self.server.news.chats_wanted || self.server.news.chats_reading {
+            return true;
         }
+        let (engine, generation) = (Arc::clone(engine), self.server.generation);
+        let list = move || -> Settle<ServerScope> {
+            let listed = engine.chats(generation);
+            Box::new(move |own, standing, effects| {
+                own.news.chats_reading = false;
+                effects.look_again(EngineEffect::ChatsListed(listed.filter(|_| standing.is_current())));
+                None
+            })
+        };
+        let list = Job::on(LaneName::Engine, list).if_lost(|own, _, effects| {
+            own.news.chats_reading = false;
+            effects.look_again(EngineEffect::ChatsListed(None));
+        });
+        if self.submit(list).is_err() {
+            return false;
+        }
+        self.server.news.chats_wanted = false;
+        self.server.news.chats_reading = true;
         true
     }
 
-    /// The engine listed the past chats of `directory`; `None` when it is gone. A window whose list is open
-    /// then says why nothing of earlier is in it.
-    fn chats_listed(
-        &mut self,
-        directory: CanonicalDirectory,
-        listed: Option<Result<Vec<ListedChat>, EngineReadError>>,
-    ) {
+    /// The engine listed its projects and chats; `None` when it is gone. Without them the windows say so where
+    /// they stand.
+    fn chats_listed(&mut self, listed: Option<Result<ChatListing, EngineReadError>>) {
         self.kernel.redraw();
         match listed {
-            Some(Ok(chats)) => self.chats_heard(directory, chats),
-            Some(Err(EngineReadError::Refused | EngineReadError::Malformed | EngineReadError::SessionNotFound)) => {
-                self.chats_unlisted(&directory, ControlFailure::Refused);
+            Some(Ok(listing)) => {
+                self.server.news.chats_failed = false;
+                self.chats_heard(listing);
             }
-            Some(Err(EngineReadError::Unavailable(_) | EngineReadError::Opening)) | None => {
-                self.chats_unlisted(&directory, ControlFailure::EngineOffline);
-            }
+            Some(Err(EngineReadError::Unavailable(_) | EngineReadError::Opening)) | None => self.chats_unlisted(None),
+            Some(Err(_)) => self.chats_unlisted(Some(ControlFailure::Refused)),
         }
     }
 
-    fn chats_unlisted(&mut self, directory: &CanonicalDirectory, failure: ControlFailure) {
+    /// The projects and chats could not be read, for no engine unless there is another `reason`.
+    pub(super) fn chats_unlisted(&mut self, reason: Option<ControlFailure>) {
+        self.server.news.chats_failed = true;
+        // An engine that is not there does not list what changed meanwhile either; the next one lists it all.
+        self.server.news.chats_wanted &= reason.is_some();
+        let failure = reason.unwrap_or(ControlFailure::EngineOffline);
         for window in self.windows.ids() {
             let state = self.windows.get(&window);
-            let searches = state.filter(|state| state.parts.conversation().chat_search().is_some());
-            let folder = searches.and_then(|state| state.chat.as_ref()).map(|chat| &chat.directory);
-            if folder == Some(directory) {
+            if state.is_some_and(|state| state.parts.conversation().chat_search().is_some()) {
                 self.windows.tell(window, failure.into());
             }
         }
     }
 
-    /// The past chats of the folder of `window` are due. The engine keeps them, so one is started for a
-    /// window that asks to see them, off the frame.
+    /// The projects and chats are due. The engine keeps them, so one is started for a window that asks to see
+    /// them, off the frame.
     pub(super) fn look_for_chats(&mut self, window: WindowId) -> Result<(), HostError> {
-        let Some(directory) = self.windows.get(&window).and_then(|state| Some(state.chat.as_ref()?.directory.clone()))
-        else {
-            return Ok(());
-        };
         if self.server.engine.is_none() {
             return Ok(());
         }
-        self.server.news.chats_wanted.insert(directory.clone());
+        self.server.chats_changed();
         if self.engine_reachable() {
             return Ok(());
         }
         let owner = LeaseOwner::Window { id: window };
-        let started = self.start_engine_for(window, owner, "conversation.chats", Wanted::Chats(directory.clone()));
+        let started = self.start_engine_for(window, owner, "conversation.chats", Wanted::Chats);
         if started.is_err() {
-            self.server.news.chats_wanted.remove(&directory);
+            self.server.news.chats_wanted = false;
         }
         started
-    }
-
-    /// The engine that runs now keeps the chats of the folder of every window.
-    pub(super) fn list_chats_of_windows(&mut self) {
-        let open: Vec<_> = self.open_folders().collect();
-        self.server.news.chats_wanted.extend(open);
     }
 
     /// A read of `session` ended; `None` when its engine is gone or it says nothing any more. A
@@ -971,6 +978,7 @@ mod tests {
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
     use codepuppy_permissions::rules::AccountPartition;
+    use codepuppy_session::ListedChat;
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, TextPart, TimelineEvent,
     };
@@ -1128,8 +1136,9 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn chats(&self, _: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
-            self.0.chats.lock().unwrap().clone().ok_or(EngineReadError::Refused)
+        fn chats(&self) -> Result<ChatListing, EngineReadError> {
+            let chats = self.0.chats.lock().unwrap().clone().ok_or(EngineReadError::Refused)?;
+            Ok(ChatListing { chats, ..ChatListing::default() })
         }
 
         fn elicitations(&self, _: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
@@ -1413,6 +1422,12 @@ mod tests {
         assert_eq!(listed(host, window), None, "it closes with the choice");
     }
 
+    /// A chat the engine keeps in the folder of `window`.
+    fn kept(host: &DesktopHost, window: WindowId, id: &str, title: Option<&str>, updated_ms: u64) -> ListedChat {
+        let (session, title) = (session(id), title.map(str::to_owned));
+        ListedChat { session, title, updated_ms, directory: host.chat(window).unwrap().directory, project: None }
+    }
+
     /// P0-07, EP-08: the application starts and knows no chat. Its engine keeps those of earlier runs, and
     /// is started for them only when somebody looks for one.
     #[test]
@@ -1433,11 +1448,7 @@ mod tests {
         assert_eq!(host.job_error(window), Some(ControlFailure::Refused.into()), "it says why there is none");
         press(&host, window, feature_conversation::CHATS_BUTTON);
 
-        let kept = |id: &str, title: Option<&str>, updated_ms| ListedChat {
-            session: session(id),
-            title: title.map(str::to_owned),
-            updated_ms,
-        };
+        let kept = |id: &str, title, updated_ms| kept(&host, window, id, title, updated_ms);
         let chats = vec![
             kept("ses_new", Some("昨天的纪要"), 20),
             kept("ses_none", None, 5),
@@ -1463,14 +1474,14 @@ mod tests {
         assert_eq!(send(&host, &engine, window, "接着说").as_deref(), Some(READONLY_AGENT));
     }
 
-    /// Whatever started the engine, the chats of the folders that are open are known from then on.
+    /// Whatever started the engine, the chats it keeps are known from then on.
     #[test]
-    fn an_engine_that_runs_says_which_chats_it_keeps_in_the_open_folders() {
+    fn an_engine_that_runs_says_which_chats_it_keeps() {
         let engine = Arc::<Engine>::default();
-        let chat = ListedChat { session: session("ses_old"), title: Some("旧预算".into()), updated_ms: 10 };
-        *engine.chats.lock().unwrap() = Some(vec![chat]);
         let host = application("chats-at-start", &engine);
         let window = host.open_window(Surface::Conversation).window();
+        settle(&host);
+        *engine.chats.lock().unwrap() = Some(vec![kept(&host, window, "ses_old", Some("旧预算"), 10)]);
         send(&host, &engine, window, "你好");
         settle(&host);
         let known = host.core.borrow().conversation.snapshot().chats_in(&host.chat(window).unwrap().directory, "");

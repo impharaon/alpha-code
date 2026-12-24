@@ -110,6 +110,7 @@ use self::models::{ModelsEffect, ModelsScope, ModelsStart, ModelsWindow};
 use self::pages::{Drawing, Place};
 use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
+use self::shell::{ShellEffect, ShellScope, ShellWindow};
 use self::startup::StagedStart;
 use self::use_cases::{Own, WindowPart};
 use self::workspace::{WorkspaceEffect, WorkspacePart, WorkspaceScope, WorkspaceStart};
@@ -138,6 +139,7 @@ pub(crate) mod pages;
 mod receipts;
 mod settings;
 pub(crate) mod settings_writer;
+mod shell;
 mod sidebar;
 mod sidecar_answers;
 pub mod startup;
@@ -288,6 +290,7 @@ struct HostCore {
     automation: AutomationScope,
     cloud: CloudScope,
     workspace: WorkspaceScope,
+    shell: ShellScope,
     data_clear: ClearScope,
 }
 
@@ -425,6 +428,7 @@ impl DesktopHost {
         if !is_staged {
             cloud.read_here(account.epoch());
         }
+        let shell = ShellScope::start(app_state.clone());
         let workspace = WorkspaceStart {
             folders: workspace_fs,
             pty,
@@ -451,6 +455,7 @@ impl DesktopHost {
             automation,
             cloud,
             workspace: WorkspaceScope::start(workspace, &fence),
+            shell,
             data_clear: ClearScope::start(wiper),
         };
         if !is_staged {

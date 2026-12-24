@@ -522,6 +522,29 @@ fn a_changed_file_is_reported_as_this_host_names_it() {
 }
 
 #[test]
+fn what_changes_the_list_of_conversations_is_reported_and_the_work_of_others_is_not() {
+    let mut projector = projector();
+    let session = SessionId::new("ses_1").unwrap();
+    let mut said = |kind: &str, data: Value| projector.project(&event("evt", kind, data));
+    let of = |extra: Value| {
+        let mut data = json!({ "sessionID": "ses_1", "projectID": "prj_a", "slug": "a", "version": "2" });
+        data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        data
+    };
+    let changed = [EngineLiveNotification::ChatsChanged];
+    assert_eq!(said("session.created", of(json!({}))), changed);
+    assert_eq!(said("session.created", of(json!({ "parentID": "ses_0" }))), [], "a subagent");
+    assert_eq!(said("session.created", of(json!({ "metadata": { "codepuppyAutomationRunId": "run_1" } }))), []);
+    assert_eq!(said("session.unarchived", of(json!({}))), changed);
+    assert_eq!(said("project.updated", json!({ "id": "prj_a" })), changed);
+    let renamed = EngineLiveNotification::ChatRenamed { session: session.clone(), name: String::from("周报") };
+    assert_eq!(said("session.renamed", of(json!({ "title": "周报" }))), [renamed]);
+    let gone = [EngineLiveNotification::ChatGone { session }];
+    assert_eq!(said("session.archived", of(json!({}))), gone);
+    assert_eq!(said("session.deleted", of(json!({}))), gone);
+}
+
+#[test]
 fn unknown_and_malformed_events_project_to_nothing() {
     let mut projector = projector();
     for event in [

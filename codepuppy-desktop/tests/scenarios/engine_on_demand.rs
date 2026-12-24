@@ -73,7 +73,8 @@ fn save_own_key(host: &DesktopHost) {
     host.account_changed();
 }
 
-/// A signed-in host over `root`, whose engine registers the platform model once it runs.
+/// A signed-in host over `root` whose engine registers the platform model once it runs. The one it warmed up
+/// is gone again.
 fn signed_in_host(root: &TempRoot, outside: &Outside) -> (DesktopHost, WindowId, Runtime<WindowShell>) {
     signed_in_host_with(root, outside, &[(PLATFORM, "fable")])
 }
@@ -87,10 +88,11 @@ fn signed_in_host_with(
     outside.engine.registers(models);
     let host = outside.start(root);
     let (window, rt) = open_drawn(&host, Surface::Models);
+    after_the_warm_up(&host, outside);
     sign_in(&host, outside, window, SUBJECT);
     pick_platform_model(&host, window);
     assert_eq!(outside.engine.start_count(), 0, "signing in and drawing a window start no engine");
-    assert_eq!(host.resource_states(ResourceKind::Engine), [], "the engine is dormant");
+    assert!(engine_states(&host).iter().all(|state| *state == RuntimeState::Dormant));
     (host, window, rt)
 }
 
@@ -248,10 +250,12 @@ fn a_running_turn_keeps_the_engine_and_idleness_reclaims_it_without_forgetting_a
     }
     assert_eq!(outside.engine.stop_count(), 0, "a turn that runs is not idle, however long it takes");
 
-    let generation = outside.engine.starts.lock().unwrap()[0].generation;
+    let generation = outside.engine.started()[0].generation;
     let event = LiveEvent { generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle };
     host.session_live_event(session, event);
+    // It is asked for the chats once more, as this one went on: the last use anybody has for it.
     host.poll_background();
+    host.flush_background();
     let before = (host.account_snapshot(), host.settings_snapshot());
     outside.idle();
     poll_until(&host, "the idle stop", |_| outside.engine.stop_count() == 1);
@@ -262,7 +266,7 @@ fn a_running_turn_keeps_the_engine_and_idleness_reclaims_it_without_forgetting_a
     press_send(&host, window, "more work");
     host.flush_background();
     assert_eq!(outside.engine.prompts.submitted().len(), 2);
-    let starts = outside.engine.starts.lock().unwrap();
+    let starts = outside.engine.started();
     assert_eq!(starts.len(), 2);
     assert!(starts[1].generation > starts[0].generation, "every engine has a generation of its own");
 }
@@ -274,12 +278,17 @@ fn a_folder_that_stays_open_keeps_no_idle_engine() {
     let root = TempRoot::new("c4-viewed", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, window, _rt) = signed_in_host(&root, &outside);
+    // The one that was warmed up heard of the folder, too, and is gone.
+    outside.engine.live.viewed.lock().unwrap().clear();
     press_send(&host, window, "work");
     host.flush_background();
     let session = outside.engine.prompts.submitted()[0].session_id.clone().unwrap();
-    let generation = outside.engine.starts.lock().unwrap()[0].generation;
+    let generation = outside.engine.started()[0].generation;
     let event = LiveEvent { generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle };
     host.session_live_event(session, event);
+    // It is asked for the chats once more, as this one went on: the last use anybody has for it.
+    host.poll_background();
+    host.flush_background();
     let viewed = || outside.engine.live.viewed.lock().unwrap().len();
     poll_until(&host, "the first word of the folder", |_| viewed() == 1);
     outside.clock.advance_millis(6 * 60_000);
@@ -391,12 +400,14 @@ fn unknown_registrations_are_discovered_by_starting_the_engine_and_counted_as_th
     let outside = Outside::new(CountingEngine::managed());
     outside.engine.registers(&[(BYOK, "deepseek-chat")]);
     let host = outside.start(&root);
+    let starting = outside.engine.hold_starts();
     let (window, _rt) = open_drawn(&host, Surface::Models);
-    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-    assert_eq!(outside.engine.start_count(), 0, "not knowing the models is no reason to start by itself");
     save_own_key(&host);
 
+    // The engine that is warmed up does not run yet: the press waits for the same one.
     press_send(&host, window, "which model?");
+    poll_until(&host, "the start", |_| starting.entered() == 1);
+    starting.open();
     poll_until(&host, "the registrations", |host| {
         host.models_snapshot().engine.facts != codepuppy_contracts::models::EngineModelFacts::NotReady
     });
@@ -416,11 +427,10 @@ fn a_picker_that_waits_for_the_models_gets_them_although_the_account_changes_mea
     let outside = Outside::new(CountingEngine::managed());
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
-    let (window, _rt) = open_drawn(&host, Surface::Models);
-    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     let gate = outside.engine.hold_starts();
+    let (window, _rt) = open_drawn(&host, Surface::Models);
     host.models_action(window, ModelsAction::TogglePicker).unwrap();
-    gate.wait_entered(1);
+    poll_until(&host, "the start for nobody signed in", |_| gate.entered() == 1);
     sign_in(&host, &outside, window, "acct_c4");
     gate.open();
     poll_until(
@@ -711,7 +721,7 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
     press_send(&host, window, "work");
     host.flush_background();
     let session = outside.engine.prompts.submitted()[0].session_id.clone().unwrap();
-    let start = outside.engine.starts.lock().unwrap()[0].clone();
+    let start = outside.engine.started().remove(0);
     let fence =
         EpochFence { account_epoch: start.account_epoch, engine_generation: start.generation, workspace_id: None };
     let asked = |name: &str, action: &str, resource: &str| EngineApproval {
@@ -798,7 +808,7 @@ fn a_stop_waits_for_no_prompt_and_for_no_full_lane_and_what_a_full_lane_refuses_
     press_send(&host, window, "work");
     host.flush_background();
     let session = engine.prompts.submitted()[0].session_id.clone().unwrap();
-    let generation = engine.starts.lock().unwrap()[0].generation;
+    let generation = engine.started()[0].generation;
     let running = ExecutionStatus::Running { turn_id: None };
     let started = |seq| LiveEvent {
         generation,

@@ -29,7 +29,7 @@ use crate::composition::managed_engine::{ManagedEngineActivator, end_engines_lef
 use crate::composition::production::HostSeams;
 use crate::composition::profiles::{CompositionProfile, compose_for_profile};
 use crate::composition::{Composition, CompositionError, HostConfig, HostEnvironment, compose};
-use crate::navigation::Surface;
+use crate::navigation::{FIRST_PAGE, Surface};
 use crate::runtime::resource_registry::CancelFlag;
 use crate::runtime::{StartFailure, StopReport};
 use crate::shell::WindowShell;
@@ -370,7 +370,7 @@ pub(crate) fn application(
     // A refused link changes nothing; the window still opens.
     hand_over_links(&host, &options.deep_links);
     hand_over_links(&host, later);
-    let mut window = host.open_window(Surface::Models);
+    let mut window = host.open_window(FIRST_PAGE);
     // Nobody waits for it: a start of an engine tries again.
     window.once_drawn(move || {
         end_engines_left_behind(&ownership);
@@ -438,7 +438,7 @@ pub fn headless_smoke(options: &LaunchOptions) -> Result<HeadlessSummary, Launch
     let composition = run_at(options.data_root.as_deref())?;
     let host = desktop_host(&composition, options.workspace.as_deref())?;
     let refused_links = hand_over_links(&host, &options.deep_links);
-    let window = host.open_window(Surface::Models);
+    let window = host.open_window(FIRST_PAGE);
     let id = window.window();
     let mut runtime = window.headless(WINDOW_SIZE, Env::new(false, 2.0));
     runtime.frame(0.0);
@@ -450,7 +450,7 @@ pub fn headless_smoke(options: &LaunchOptions) -> Result<HeadlessSummary, Launch
     if elements == 0 {
         return Err(LaunchError::EmptyFrame);
     }
-    let summary = host.window(id).map_or(Surface::Models, |summary| summary.surface);
+    let summary = host.window(id).map_or(FIRST_PAGE, |summary| summary.surface);
     Ok(HeadlessSummary {
         window: id,
         surface: summary,

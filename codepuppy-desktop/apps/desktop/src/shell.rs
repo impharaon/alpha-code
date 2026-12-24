@@ -299,6 +299,17 @@ pub(crate) struct DroppedPaths {
 /// next poll takes them.
 pub(crate) type DropInbox = Arc<Mutex<Vec<DroppedPaths>>>;
 
+/// What only the window itself can have the system do. The host leaves it here for the window's next poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SystemAsk {
+    /// Puts what was said in a chat on the clipboard; the window says what became of it.
+    CopyChat(String),
+    /// Gives the keyboard to the control with this key.
+    Focus(&'static str),
+    /// Brings what has this key into view.
+    Reveal(String),
+}
+
 /// Rune state of one window: the shared host, this window's id and the text it edits.
 #[derive(Clone)]
 pub struct WindowShell {
@@ -681,9 +692,21 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     }
 }
 
+impl WindowShell {
+    fn have_done(&mut self, ask: SystemAsk, tx: &mut Tx) {
+        match ask {
+            SystemAsk::CopyChat(text) => tx.copy_then(text, |shell: &mut Self, copied, _| {
+                shell.host.chat_copied(shell.window, copied.is_ok());
+            }),
+            SystemAsk::Focus(key) => tx.focus_when_shown(key, false),
+            SystemAsk::Reveal(key) => tx.scroll_into_view(key),
+        }
+    }
+}
+
 /// Redraws a window when another window, a background write or a memory read changed what it
 /// shows. The automations are due whatever page is open, so every window keeps them going.
-fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
+fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     let is_due = |(since, _): &mut (Instant, _)| shell.drawn.get() || since.elapsed() > DRAWN_WITHIN;
     if let Some((_, work)) = shell.once_drawn.take_if(is_due) {
         std::thread::Builder::new().name(String::from("once-drawn")).spawn(move || work()).ok();
@@ -692,6 +715,9 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
         shell.take_launch(launch);
     }
     shell.host.run_due_work();
+    for ask in shell.host.take_asks(shell.window) {
+        shell.have_done(ask, tx);
+    }
     shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();

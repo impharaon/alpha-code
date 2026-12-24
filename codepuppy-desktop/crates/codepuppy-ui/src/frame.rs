@@ -60,12 +60,13 @@ const PAGE_WIDTH: f32 = 1040.0;
 const RESIZE_STEP: f32 = 16.0;
 
 /// The colours of the frame the palette does not have yet: tokens of the released client's design system.
-struct Colours {
+pub(crate) struct Colours {
     subtle: Swatch,
     raised: Swatch,
-    divider: Swatch,
-    hover: Swatch,
-    selected: Swatch,
+    pub(crate) divider: Swatch,
+    pub(crate) hover: Swatch,
+    pub(crate) selected: Swatch,
+    pub(crate) active: Swatch,
     scrim: Swatch,
     avatar: [Swatch; 2],
     count: Swatch,
@@ -77,6 +78,7 @@ const LIGHT: Colours = Colours {
     divider: Swatch::rgba(0x0909_0b0f),
     hover: Swatch::rgba(0x0909_0b0a),
     selected: Swatch::rgba(0x0909_0b0f),
+    active: Swatch::rgba(0x0909_0b12),
     scrim: Swatch::rgba(0x0909_0b66),
     avatar: [Swatch::opaque(0x5b6474), Swatch::opaque(0x2f3540)],
     count: Swatch::opaque(0xdc2626),
@@ -88,12 +90,13 @@ const DARK: Colours = Colours {
     divider: Swatch::rgba(0xffff_ff12),
     hover: Swatch::rgba(0xffff_ff0d),
     selected: Swatch::rgba(0xffff_ff14),
+    active: Swatch::rgba(0xffff_ff17),
     scrim: Swatch::rgba(0x0000_0099),
     avatar: [Swatch::opaque(0x5b6474), Swatch::opaque(0x2f3540)],
     count: Swatch::opaque(0xdc2626),
 };
 
-const fn colours(theme: &DesktopTheme) -> &'static Colours {
+pub(crate) const fn colours(theme: &DesktopTheme) -> &'static Colours {
     match theme.mode {
         ColorMode::Light => &LIGHT,
         ColorMode::Dark => &DARK,
@@ -200,7 +203,7 @@ where
                 .w(width)
                 .h_full()
                 .border_sides([0.0, 1.0, 0.0, 0.0], colours.divider.color())
-                .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(sidebar))
+                .child(col().w_full().grow(1.0).min_h(0.0).child(sidebar))
                 .child(edge),
         );
     }
@@ -319,7 +322,7 @@ where
 }
 
 /// The text style of what stands out a little: titles in a bar, the entry that is shown.
-fn medium(theme: &DesktopTheme, size: f32) -> TextStyle {
+pub(crate) fn medium(theme: &DesktopTheme, size: f32) -> TextStyle {
     TextStyle::new(size, 500.0).family(theme.typography.sans)
 }
 
@@ -491,75 +494,6 @@ pub(crate) fn icon_button<S: 'static>(
         .hover_fill(colours(theme).hover.color())
         .child(icon(drawing.drawing(16.0), 16.0).color(theme.palette.text_secondary.color()))
         .on_press(on_press)
-}
-
-/// The head of a column: its name and the buttons at its right end.
-pub(crate) fn column_head(key: &str, title: &str, buttons: Vec<El>, theme: &DesktopTheme) -> El {
-    let type_scale = &theme.typography;
-    row()
-        .key(key)
-        .w_full()
-        .min_h(48.0)
-        .items_center()
-        .gap(theme.space(2))
-        .pl(16.0)
-        .pr(10.0)
-        .child(
-            text(title.to_owned())
-                .role(Role::Heading.aria())
-                .font(type_scale.strong(type_scale.title))
-                .color(theme.palette.text_primary.color())
-                .grow(1.0)
-                .min_w(0.0)
-                .single_line()
-                .truncate(),
-        )
-        .children(buttons)
-}
-
-/// Entries of a sidebar under one another, below their title if it is shown.
-pub(crate) fn nav_list(key: &str, label: &str, is_titled: bool, entries: Vec<El>, theme: &DesktopTheme) -> El {
-    let type_scale = &theme.typography;
-    let list = col().key(key).role(Role::List.aria()).label(label).w_full().px(8.0);
-    let title = is_titled.then(|| {
-        row().w_full().min_h(28.0).items_center().px(8.0).child(control_label(
-            label,
-            medium(theme, type_scale.caption),
-            theme.palette.text_muted,
-        ))
-    });
-    list.children(title).children(entries)
-}
-
-/// One entry of a [`nav_list`].
-pub(crate) fn nav_entry<S: 'static>(
-    key: &str,
-    label: &str,
-    drawing: Option<IconName>,
-    is_selected: bool,
-    theme: &DesktopTheme,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    let (colours, palette, type_scale) = (colours(theme), theme.palette, &theme.typography);
-    let style = if is_selected { medium(theme, type_scale.label) } else { type_scale.regular(type_scale.label) };
-    let name = text(label.to_owned()).font(style).color(palette.text_primary.color()).grow(1.0).min_w(0.0);
-    let entry = row()
-        .key(key)
-        .role(Role::Button.aria())
-        .label(label)
-        .focusable(true)
-        .press_on_return()
-        .a11y_selected(is_selected)
-        .w_full()
-        .min_h(30.0)
-        .items_center()
-        .gap(8.0)
-        .px(8.0)
-        .radius(CONTROL_RADIUS)
-        .children(drawing.map(|drawing| icon(drawing.drawing(16.0), 16.0).color(palette.text_secondary.color())))
-        .child(name.single_line().truncate().a11y_hidden())
-        .on_press(on_press);
-    if is_selected { entry.fill(colours.selected.color()) } else { entry.hover_fill(colours.hover.color()) }
 }
 
 #[cfg(test)]

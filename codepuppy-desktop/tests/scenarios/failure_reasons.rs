@@ -19,17 +19,17 @@ mod wave2;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use codepuppy_contracts::entities::{
     ApprovalRequestId, CanonicalToolId, InstallScope, ServerOwner, SessionId, ToolOrigin,
 };
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ProviderId;
+use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineInstanceId, EngineRuntimePorts, EngineStart};
-use codepuppy_desktop::runtime::{StartFailure, StopReport};
+use codepuppy_desktop::runtime::{ResourceKind, StartFailure, StopReport};
 use codepuppy_desktop::{Composition, DesktopHost, Surface, WindowShell};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_storage::PolicyDocument;
@@ -358,8 +358,9 @@ fn asking(name: &str) -> Asking {
 }
 
 fn chat(host: &DesktopHost) -> Runtime<WindowShell> {
-    let rt = runtime(host.open_window(Surface::Conversation), false);
+    let mut rt = runtime(host.open_window(Surface::Conversation), false);
     host.open_chat_session(rt.state.window(), Some(SessionId::new("ses_reasons").unwrap())).unwrap();
+    refresh(&mut rt);
     rt
 }
 
@@ -534,10 +535,8 @@ fn a_terminal_without_its_folder_names_the_folder() {
 }
 
 /// The engine, of which nobody can say that it ended when it was told to.
-#[derive(Clone)]
 struct Lingering {
     engine: Arc<Engine>,
-    told: Arc<AtomicBool>,
 }
 
 impl EngineActivatorPort for Lingering {
@@ -551,7 +550,6 @@ impl EngineActivatorPort for Lingering {
 
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
         self.engine.deactivate_engine(instance, within_ms);
-        self.told.store(true, Ordering::SeqCst);
         StopReport::Unconfirmed
     }
 
@@ -569,15 +567,16 @@ impl EngineActivatorPort for Lingering {
 #[test]
 fn a_prompt_no_engine_can_take_any_more_says_to_reopen_the_app() {
     let world = World::new("reasons-stuck");
-    let lingering = Lingering { engine: world.engine.clone(), told: Arc::default() };
-    let host = world.compose_with(Arc::new(lingering.clone()));
+    let host = world.compose_with(Arc::new(Lingering { engine: world.engine.clone() }));
     let host = host.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Conversation);
     ready_to_chat(&world, &mut rt, "acct_c");
-    // Nobody uses it, so it is told to end.
-    until(&mut rt, "the idle stop", |_| {
+    // The one that was warmed up was told to end with the sign-in. Nobody uses the account's, so it is, too.
+    let engines = |rt: &Runtime<WindowShell>| host_of(rt).resource_states(ResourceKind::Engine);
+    until(&mut rt, "the end of the first", |rt| engines(rt) == [RuntimeState::Degraded, RuntimeState::Ready]);
+    until(&mut rt, "the idle stop", |rt| {
         world.clock.advance_millis(60_000);
-        lingering.told.load(Ordering::SeqCst)
+        engines(rt) == [RuntimeState::Degraded; 2]
     });
     fill(&mut rt, COMPOSER, "整理会议记录");
     for press_of in ["the first press", "the next one"] {

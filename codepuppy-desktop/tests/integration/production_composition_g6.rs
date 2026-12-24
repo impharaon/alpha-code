@@ -149,7 +149,7 @@ impl Run {
         }
         let host = composed.desktop_host(outside.config());
         let (window, rt) = open_drawn(&host, Surface::Models);
-        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        after_the_warm_up(&host, &outside);
         Run { root, outside, host, window, rt: RefCell::new(rt) }
     }
 
@@ -178,15 +178,18 @@ impl Run {
         format!("{what}: {:?}", self.host.job_error(self.window))
     }
 
-    /// Whether the engine was started once, for the user's own action, by the request that waited
-    /// for it, and not before.
+    /// Whether the engine was started once after the one that was warmed up, for the user's own action, by the
+    /// request that waited for it, and not before.
     fn engine_started_for(&self, purpose: EnginePurpose, subject: &str) -> Acquired {
-        let starts: Vec<EngineStart> = self.outside.engine.starts.lock().unwrap().clone();
+        let starts: Vec<EngineStart> = self.outside.engine.started();
         ensure(starts.len() == 1 && starts[0].purpose == purpose, format!("engine starts: {starts:?}"))?;
         let diagnostics = self.host.runtime_diagnostics();
         let entries = diagnostics.activations();
-        let entry = entries.iter().find(|entry| entry.kind == Some(ResourceKind::Engine));
-        let entry = entry.ok_or("the engine's start was not recorded")?;
+        let engines: Vec<_> = entries.iter().filter(|entry| entry.kind == Some(ResourceKind::Engine)).collect();
+        let [warmed_up, entry] = engines.as_slice() else {
+            return Err(format!("the engine's start was not recorded: {engines:?}"));
+        };
+        ensure(warmed_up.record.reason == ActivationReason::Prewarm, format!("somebody asked before: {warmed_up:?}"))?;
         ensure(entry.record.subject.as_str() == subject, format!("started for {}", entry.record.subject.as_str()))?;
         ensure(diagnostics.unintended_activations() == 0, "it started although nobody asked")?;
         let spans = diagnostics.spans_of(&entry.record.trigger_id);
@@ -416,7 +419,7 @@ fn automation_run(run: &Run) -> Acquired {
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
         overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
-        anchor: clock().now_utc(),
+        anchor: run.outside.clock.now_utc(),
         next_due: None,
         queued: None,
     };
@@ -1057,7 +1060,7 @@ fn a_host_is_made_only_on_the_data_root_its_process_has() {
 }
 
 #[test]
-fn no_profile_starts_anything_on_demand_by_starting() {
+fn no_profile_starts_anything_but_the_engine_by_starting() {
     let profiles = [
         CompositionProfile::Production,
         CompositionProfile::Offline,
@@ -1070,26 +1073,31 @@ fn no_profile_starts_anything_on_demand_by_starting() {
         let composed = outside.compose(&root, profile).unwrap();
         assert_eq!(composed.profile, profile);
         let host = composed.desktop_host(outside.config());
-        let idle = |when: &str| {
+        let idle = |when: &str, engine: &[RuntimeState]| {
             // The engine and its models, plug-ins, connectors, Docker, Office, media and computer
             // use, terminals and pages are each a category of their own.
             for kind in ResourceKind::ALL {
-                assert_eq!(host.resource_states(kind), [], "{profile:?}: {kind:?} {when}");
+                let there = if kind == ResourceKind::Engine { engine } else { &[] };
+                assert_eq!(host.resource_states(kind), there, "{profile:?}: {kind:?} {when}");
             }
-            assert_eq!(outside.engine.start_count(), 0, "{profile:?} {when}");
+            assert_eq!(outside.engine.start_count(), engine.len(), "{profile:?} {when}");
+            assert!(outside.engine.prompts.submitted().is_empty(), "{profile:?} {when}: no model is asked");
             assert_eq!(outside.http.sent(), [], "{profile:?} {when}");
             assert!(outside.browser.opened().is_empty() && outside.keys.asked() == 0, "{profile:?} {when}");
         };
-        idle("before a window");
+        idle("before a window", &[]);
         let shell = host.open_window(Surface::Conversation);
-        idle("with a window");
+        idle("with a window", &[]);
         let _rt = runtime(shell, false);
         assert!(host.runtime_diagnostics().phase() <= StartupPhase::L2, "{profile:?}");
         poll_until(&host, "the restore", |host| {
             host.poll_background();
             host.pending_background_jobs() == 0
         });
-        idle("after its first frame");
+        // The engine is warmed up, which signs nobody in, reads no key and asks nobody outside. The profile of
+        // the tests has everything before its first frame, and warms nothing up.
+        let warm: &[RuntimeState] = if profile == CompositionProfile::Test { &[] } else { &[RuntimeState::Ready] };
+        idle("after its first frame", warm);
         assert_eq!(host.runtime_diagnostics().unintended_activations(), 0);
     }
 }
@@ -1181,17 +1189,21 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
         compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
     let host = composed.desktop_host(outside.config());
 
-    let dormant = |phase: StartupPhase| {
+    let engine = |host: &DesktopHost| host.resource_states(ResourceKind::Engine);
+    let nothing_runs = |phase: StartupPhase, states: &[RuntimeState]| {
         assert_eq!(host.runtime_diagnostics().phase(), phase);
-        assert_eq!(host.resource_states(ResourceKind::Engine), [], "{phase:?}");
+        assert_eq!(engine(&host), states, "{phase:?}");
         assert!(activator.process(EnginePurpose::Interactive).is_none(), "{phase:?}");
         assert_eq!(processes_of(&entry), 0, "{phase:?}");
     };
-    dormant(StartupPhase::L0);
+    nothing_runs(StartupPhase::L0, &[]);
     let (window, _rt) = open_drawn(&host, Surface::Models);
-    dormant(StartupPhase::L1);
+    nothing_runs(StartupPhase::L1, &[]);
+    // The engine that is warmed up after the restore finds no installation, which no window is told.
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-    dormant(StartupPhase::L2);
+    nothing_runs(StartupPhase::L3, &[RuntimeState::Degraded]);
+    assert_eq!(engine_asked_for(&host), [ActivationReason::Prewarm]);
+    assert_eq!(host.job_error(window), None);
 
     // The installation is not there yet: nothing is sent, nothing runs and nothing is final.
     save_own_key(&host, "sk-own");

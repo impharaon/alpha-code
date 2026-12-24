@@ -39,11 +39,12 @@ pub enum Command {
     AccountSignOut,
     ModelsCustomAdd,
     WindowNew,
+    SessionNew,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 26] = [
+    pub const ALL: [Command; 27] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -70,6 +71,7 @@ impl Command {
         Command::AccountSignOut,
         Command::ModelsCustomAdd,
         Command::WindowNew,
+        Command::SessionNew,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -101,6 +103,7 @@ impl Command {
             Self::AccountSignOut => "account.sign-out",
             Self::ModelsCustomAdd => "models.custom.add",
             Self::WindowNew => "window.new",
+            Self::SessionNew => "session.new",
         }
     }
 
@@ -134,7 +137,9 @@ impl Command {
             Self::SurfaceCustomization => "mod+3",
             Self::SurfaceAutomations => "mod+4",
             Self::SurfaceWorkspace => "mod+5",
-            Self::WindowNew => "mod+n",
+            Self::WindowNew => "mod+shift+n",
+            // The first is the one of the released client; the other is what a user tries first.
+            Self::SessionNew => "mod+shift+s, mod+n",
             Self::AccountSignIn
             | Self::SurfaceAccount
             | Self::ConversationStop
@@ -178,6 +183,7 @@ impl Command {
             Self::AccountSignOut => Message::AccountSignOut,
             Self::ModelsCustomAdd => Message::ModelsCustomAdd,
             Self::WindowNew => Message::CommandWindowNew,
+            Self::SessionNew => Message::ConversationNew,
         }
     }
 }
@@ -364,7 +370,7 @@ impl DesktopMenu {
         match (self, platform) {
             (Self::Application, KeyPlatform::Mac) => &[Command::SurfaceSettings],
             (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) => &[],
-            (Self::File, _) => &[Command::WindowNew, Command::WorkspaceChoose],
+            (Self::File, _) => &[Command::SessionNew, Command::WorkspaceChoose, Command::WindowNew],
             (Self::View, KeyPlatform::Mac) => &[
                 Command::SurfaceConversation,
                 Command::SurfaceModels,
@@ -497,7 +503,7 @@ mod tests {
             Command::from_id(&CommandId::new("models.picker.toggle").unwrap()),
             Some(Command::ModelPickerToggle)
         );
-        assert_eq!(Command::from_id_str("session.new"), None);
+        assert_eq!(Command::from_id_str("session.none"), None);
         let registry = CommandRegistry::with_defaults();
         for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
             assert_eq!(registry.conflicts(platform), Vec::new());
@@ -510,10 +516,11 @@ mod tests {
         for command in Command::ALL {
             assert!(ids.insert(command.id_str()), "{command:?} reuses an id");
         }
-        assert_eq!(ids.len(), 26);
+        assert_eq!(ids.len(), 27);
         for (id, command) in [
             ("mode.extensions", Command::SurfaceCustomization),
             ("account.open", Command::SurfaceAccount),
+            ("session.new", Command::SessionNew),
             ("conversation.stop", Command::ConversationStop),
             ("approval.allow-once", Command::ApprovalAllowOnce),
             ("account.sign-out", Command::AccountSignOut),
@@ -567,7 +574,7 @@ mod tests {
         let report = ShortcutReport::new(&keybinds, KeyPlatform::Windows);
         assert!(report.has_overrides());
         let overridden: Vec<Command> = report.rows.iter().filter(|row| row.overridden).map(|row| row.command).collect();
-        assert_eq!(overridden, [Command::ThemeToggle, Command::AccountSignIn]);
+        assert_eq!(overridden, [Command::ThemeToggle, Command::AccountSignIn, Command::SessionNew]);
         assert_eq!(
             report.invalid,
             [InvalidKeybind { command: Command::ThemeToggle, spec: String::from("mod+shift+") }]
@@ -592,6 +599,14 @@ mod tests {
         assert_eq!(registry.lookup(&plain_enter, KeyPlatform::Mac), None);
         let theme = press(Key::Command('l'), Mods::CMD.union(Mods::SHIFT));
         assert_eq!(registry.lookup(&theme, KeyPlatform::Mac), Some(Command::ThemeToggle));
+        // Both ways to a new chat, and the window more that is one key further.
+        for (key, mods, command) in [
+            ('n', Mods::CMD, Command::SessionNew),
+            ('s', Mods::CMD.union(Mods::SHIFT), Command::SessionNew),
+            ('n', Mods::CMD.union(Mods::SHIFT), Command::WindowNew),
+        ] {
+            assert_eq!(registry.lookup(&press(Key::Command(key), mods), KeyPlatform::Mac), Some(command));
+        }
         assert_eq!(registry.spec(Command::SurfaceSettings, KeyPlatform::Mac), "mod+comma");
         assert_eq!(registry.shortcut_label(Command::SettingsRepair, KeyPlatform::Mac), "");
         assert!(!registry.shortcut_label(Command::SurfaceSettings, KeyPlatform::Windows).is_empty());
@@ -649,9 +664,13 @@ mod tests {
             }
             let unique: std::collections::BTreeSet<Command> = offered.iter().copied().collect();
             assert_eq!(unique.len(), offered.len(), "{platform:?} offers a command twice");
-            for command in
-                [Command::WindowNew, Command::WorkspaceChoose, Command::SurfaceSettings, Command::ThemeToggle]
-            {
+            for command in [
+                Command::SessionNew,
+                Command::WindowNew,
+                Command::WorkspaceChoose,
+                Command::SurfaceSettings,
+                Command::ThemeToggle,
+            ] {
                 assert!(unique.contains(&command), "{command:?} is missing on {platform:?}");
             }
         }
@@ -669,13 +688,14 @@ mod tests {
         let mac = menu(&CommandRegistry::default(), KeyPlatform::Mac, Locale::EnUs);
         assert_eq!(
             find(&mac, Command::WindowNew),
-            (named("File"), chord("cmd+n", KeyPlatform::Mac), true),
+            (named("File"), chord("cmd+shift+n", KeyPlatform::Mac), true),
             "the window sees the chord first, so it never runs twice"
         );
         assert_eq!(
             find(&mac, Command::SurfaceSettings),
             (MenuLocation::App, chord("cmd+comma", KeyPlatform::Mac), true)
         );
+        assert_eq!(find(&mac, Command::SessionNew), (named("File"), chord("cmd+shift+s", KeyPlatform::Mac), true));
         let windows = menu(&CommandRegistry::default(), KeyPlatform::Windows, Locale::EnUs);
         assert_eq!(
             find(&windows, Command::SurfaceSettings),
@@ -684,11 +704,11 @@ mod tests {
         );
 
         let keybinds = BTreeMap::from([
-            (String::from("window.new"), String::from("mod+shift+n")),
+            (String::from("window.new"), String::from("mod+alt+n")),
             (String::from("theme.toggle"), String::from("none")),
         ]);
         let changed = menu(&CommandRegistry::from_overrides(&keybinds), KeyPlatform::Mac, Locale::EnUs);
-        assert_eq!(find(&changed, Command::WindowNew).1, chord("cmd+shift+n", KeyPlatform::Mac));
+        assert_eq!(find(&changed, Command::WindowNew).1, chord("cmd+alt+n", KeyPlatform::Mac));
         assert_eq!(find(&changed, Command::ThemeToggle).1, None, "an unbound command shows no chord");
     }
 

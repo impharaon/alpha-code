@@ -562,6 +562,10 @@ impl HostCore {
             if let Some(engine) = self.server.engine() {
                 engine.account_changed(snapshot.epoch);
             }
+            if !self.conversation.snapshot().projects.is_known() {
+                // Nobody is left to say which chats there are.
+                self.warm_up_again();
+            }
             // The start an open picker waits for was among them.
             if self.windows.values().any(|state| state.summary.picker_open) {
                 self.models.ask_again();

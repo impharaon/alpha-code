@@ -49,7 +49,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, MessageId
 use codepuppy_contracts::layout::{BuildChannel, EngineStoragePaths, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::runtime::StartupPhase;
+use codepuppy_contracts::runtime::{ActivationReason, StartupPhase};
 use codepuppy_desktop::composition::PlatformWriteHardening;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::runtime::ResourceKind;
@@ -761,10 +761,10 @@ fn the_application_ends(run: Run) {
 fn the_first_start(machine: &Machine, shared: &Shared) {
     let (host, activator) = machine.start();
     the_first_frame_needs_nothing(machine, &host, &activator);
+    assert_eq!(host.back_up_ledger().unwrap(), None, "there is no ledger to back up yet");
     let rt = window(&host, Surface::Settings);
     let mut run = Run { machine, host, activator, rt };
     a_larger_font(&mut run);
-    assert_eq!(run.host.back_up_ledger().unwrap(), None, "there is no ledger to back up yet");
     an_account_and_models(&mut run);
     a_project_is_opened_and_looked_at(&mut run);
     nothing_is_written_when_only_reading(&mut run);
@@ -781,7 +781,7 @@ fn the_first_start(machine: &Machine, shared: &Shared) {
     the_application_ends(run);
 }
 
-/// The next start. Before it has an engine it shows what the first one left: the font, the account, the
+/// The next start. Before anybody asks for an engine it shows what the first one left: the font, the account, the
 /// models with the one used last first, and the folder. The chat is found in the list of the past ones, in
 /// the tier and on the model it was left with, and goes on.
 fn the_next_start(machine: &Machine, shared: &Shared) {
@@ -804,11 +804,11 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
     run.wait("the last folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());
     let folder: CanonicalDirectory = run.host.chat(id_of(&run.rt)).unwrap().directory;
     assert_eq!(folder, machine.world.directory());
-    assert!(run.activator.process(EnginePurpose::Interactive).is_none());
-    assert_eq!(machine.engine_processes(), Vec::<String>::new(), "nothing of that needs an engine");
+    let asked = engine_asked_for(&run.host);
+    assert_eq!(asked, [ActivationReason::Prewarm], "nothing of that asks an engine; one is warmed up");
     trace(
-        "restored without an engine",
-        &json!({ "fontSize": FONT_SIZE, "account": SUBJECT, "lastUsedModel": LARGE, "workspace": true, "engineProcesses": 0 }),
+        "restored without asking an engine",
+        &json!({ "fontSize": FONT_SIZE, "account": SUBJECT, "lastUsedModel": LARGE, "workspace": true, "engineAskedFor": ["Prewarm"] }),
     );
 
     // The list of the models has them as soon as it is opened, while an engine is asked what it has now.

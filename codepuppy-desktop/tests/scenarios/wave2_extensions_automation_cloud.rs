@@ -932,7 +932,8 @@ mod on_a_managed_engine {
             let activator =
                 Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
             let instance = Mutex::new(Some(instance));
-            Self { root, app, activator, instance, generation: AtomicU64::new(1) }
+            // Apart from those of the host it belongs to.
+            Self { root, app, activator, instance, generation: AtomicU64::new(100) }
         }
 
         fn host(&self, outside: &Outside) -> DesktopHost {
@@ -1050,13 +1051,15 @@ mod on_a_managed_engine {
         path.to_str().unwrap().to_owned()
     }
 
-    /// A host with somebody signed in, and `acme:notes`, which needs the secrets `ids`.
+    /// A host with somebody signed in, and `acme:notes`, which needs the secrets `ids`. Its own engine is gone
+    /// for want of work.
     fn signed_in(bench: &Bench, outside: &Outside, ids: &[&str]) -> (DesktopHost, WindowId) {
         let host = bench.host(outside);
         let (window, _rt) = open_drawn(&host, Surface::Settings);
         poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
         sign_in(&host, outside, window, "user-7");
         host.install_package(&install(&with_secrets(ids), false, false)).unwrap();
+        production::engine_idles_out(&host, outside);
         (host, window)
     }
 
@@ -1070,7 +1073,7 @@ mod on_a_managed_engine {
         bench.record("acme:notes", &[("token", &own)]);
         change_something(&host, "first");
         let engine = bench.run(&host);
-        let started = bench.heard("start")[0]["credentials"].as_object().unwrap().clone();
+        let started = bench.heard("start").pop().unwrap()["credentials"].as_object().unwrap().clone();
         let folder = bench.credentials_of("acme:notes").file_name().unwrap().to_str().unwrap().to_owned();
         assert_eq!(started.len(), 2);
         assert_eq!(started[&own], json!({ "value": "FAKE-one", "use": { "kind": "package", "key": folder } }));

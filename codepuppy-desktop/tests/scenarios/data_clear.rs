@@ -30,6 +30,8 @@ use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 use codepuppy_ui::Message;
+use codepuppy_ui::frame::{SIDEBAR_EDGE_KEY, SIDEBAR_KEY};
+use codepuppy_ui::host::{Key, Mods};
 use codepuppy_workspace::{ClearAbortReason, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_conversation::FeatureAction as ConversationAction;
@@ -113,7 +115,7 @@ fn start(outside: &Outside, root: &TempRoot, terminals: &Arc<Terminals>) -> (Des
     composed.environment.pty = Some(terminals.clone());
     let host = composed.desktop_host(outside.config());
     let (window, rt) = open_drawn(&host, Surface::Settings);
-    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    after_the_warm_up(&host, outside);
     (host, window, rt)
 }
 
@@ -209,11 +211,20 @@ fn a_clear_that_finds_something_running_again_removes_nothing_and_can_be_repeate
     let root = TempRoot::new("clear-returns", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let terminals = Arc::new(Terminals { returns: AtomicBool::new(true), ..Terminals::default() });
-    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (host, window, mut rt) = start(&outside, &root, &terminals);
     sign_in(&host, &outside, window, SUBJECT);
     host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
     host.flush_settings();
     host.conversation_action(window, ConversationAction::EditDraft(String::from("typed before"))).unwrap();
+    let sidebar = |rt: &mut Drawn| {
+        refresh(rt);
+        element(rt, SIDEBAR_KEY).unwrap().rect[2]
+    };
+    let at_first = sidebar(&mut rt);
+    tab_to(&mut rt, SIDEBAR_EDGE_KEY);
+    key(&mut rt, Key::Right, Mods::NONE);
+    let wider = sidebar(&mut rt);
+    assert!(wider > at_first);
     let layout = root.compose().layout;
     let kept = || [LayoutKey::Settings, LayoutKey::Auth].map(|key| fs::read(layout.path(key)).ok());
     let before = kept();
@@ -226,9 +237,11 @@ fn a_clear_that_finds_something_running_again_removes_nothing_and_can_be_repeate
     assert_eq!(account_of(&host).as_deref(), Some(SUBJECT));
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 19);
     assert_eq!(host.draft(window), "typed before");
+    assert_eq!(sidebar(&mut rt), wider);
 
     terminals.left.store(0, Ordering::SeqCst);
     assert!(matches!(clear(&host, window), ClearPhase::Completed { .. }) && is_empty(&root));
+    assert_eq!(sidebar(&mut rt), at_first);
     assert_eq!(account_of(&host), None);
 }
 

@@ -1651,7 +1651,7 @@ export const T24_MUTATIONS: Mutation[] = [
       entry.verificationTests.push(JOURNEY)
       Object.assign(entry, { evidenceLevel: "⑥", provenBy: JOURNEY })
     },
-    expects: "surface route.home has no native counterpart and claims more than a gap at ②",
+    expects: `surface route.home is proven by ${JOURNEY}, which does not have`,
   },
   {
     name: "a chat without an id is proven by one that is opened by its id",
@@ -1838,7 +1838,7 @@ export const T24_MUTATIONS: Mutation[] = [
       home.id = "route.directory"
       directory.id = "route.home"
     },
-    expects: "surface route.directory does not say that `DeepLinkRoute` is absent, which is what would do it",
+    expects: "surface route.directory does not name `DeepLinkRoute`, which is what does it",
   },
   {
     name: "a command is owned by a crate that does not do it",

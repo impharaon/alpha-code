@@ -1428,7 +1428,8 @@ mod launch_inputs {
             let activator =
                 Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
             let instance = Mutex::new(Some(instance));
-            Self { root, app, activator, instance, generation: AtomicU64::new(1) }
+            // Later than any engine its host warms up by itself.
+            Self { root, app, activator, instance, generation: AtomicU64::new(1_000) }
         }
 
         fn layout(&self) -> ResolvedDataLayout {
@@ -2415,7 +2416,8 @@ mod launch_inputs {
             let engine = bench.run(host.account_snapshot().unwrap().epoch);
 
             // One table of both owners, in which the platform's credential stays the same throughout.
-            let started = values(&extension.heard("start")[0]["credentials"]);
+            let starts = extension.heard("start");
+            let started = values(&starts.last().unwrap()["credentials"]);
             let [_, platform] = started.as_slice() else { panic!("{} entries", started.len()) };
             let with = |connector: &str| vec![connector.to_owned(), platform.clone()];
             assert!(started == with("one") && !platform.is_empty());
@@ -2449,7 +2451,7 @@ mod launch_inputs {
             extension.say(&json!({ "type": "credentials.unavailable", "id": 900 }));
             let next = reload["generation"].as_u64().unwrap() + 1;
             extension.hears("codepuppy.reload.request", |reload| reload["generation"] == next);
-            assert_eq!(extension.heard("start").len(), 1, "it was never started again");
+            assert_eq!(extension.heard("start").len(), starts.len(), "it was never started again");
             let output = bench.activator.process(EnginePurpose::Interactive).unwrap().output();
             assert!(!["five", platform].iter().any(|secret| says(&output, secret)), "a credential in the log");
             bench.stop(&engine);
@@ -2740,7 +2742,15 @@ mod launch_inputs {
                 poll_until(&host, "the window's folder", |host| host.chat(window).is_some());
                 let ready = |host: &DesktopHost| host.schedule_l2_restore() && host.pending_background_jobs() == 0;
                 poll_until(&host, "the restore", ready);
-                Self { extension, host, window, rt }
+                let chat = Self { extension, host, window, rt };
+                poll_until(&chat.host, "the engine that is warmed up", |_| chat.attached() == 1);
+                chat
+            }
+
+            /// The engines that were started so far. The first is warmed up and has no key of the user yet, so
+            /// what is sent goes to a later one.
+            fn attached(&self) -> usize {
+                self.extension.heard("codepuppy.network.attached").len()
             }
 
             /// Sends a prompt in a new chat, to a model the user has a key of.
@@ -2757,12 +2767,13 @@ mod launch_inputs {
                 press_send(&self.host, self.window, "hello");
             }
 
-            /// Waits until the engine that is the `count`th one has the prompt that was sent last.
+            /// Waits until the engine that is the `count`th one after the one warmed up has the prompt that was
+            /// sent last.
             fn reaches_engine(&self, count: usize) {
                 let deadline = Instant::now() + SOON;
                 loop {
                     self.host.poll_background();
-                    let started = self.extension.heard("codepuppy.network.attached").len();
+                    let started = self.attached() - 1;
                     let (jobs, draft) = (self.host.pending_background_jobs(), self.host.draft(self.window));
                     if (started, jobs, draft.as_str()) == (count, 0, "") {
                         return assert_eq!(self.host.job_error(self.window), None);
@@ -2930,7 +2941,7 @@ mod launch_inputs {
             chat.sends();
             let waited = Instant::now();
             poll_until(&chat.host, "some time", |_| waited.elapsed() > Duration::from_millis(300));
-            assert!(chat.writes_in(&opened) && chat.extension.heard("start").len() == 4);
+            assert!(chat.writes_in(&opened) && chat.extension.heard("start").len() == 1 + 4);
             event("session.execution.succeeded");
             chat.reaches_engine(5);
             assert!(!chat.writes_in(&opened), "the user is asked again");

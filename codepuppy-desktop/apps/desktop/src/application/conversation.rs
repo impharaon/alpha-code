@@ -79,8 +79,6 @@ pub(super) enum ConversationEffect {
     GiveUp(WindowId),
     /// The session domain has work for the engine that no press waits for.
     Drain,
-    /// `text` belongs to the draft of `key` again, unless something was typed there since.
-    GiveBack { key: DraftKey, text: String },
 }
 
 /// A file that was attached and is being read.
@@ -287,11 +285,6 @@ impl HostCore {
             ConversationEffect::Admitted => self.prompt_admitted(),
             ConversationEffect::GiveUp(window) => self.give_up_unconfirmed(window),
             ConversationEffect::Drain => drop(self.drain_session_effects(None)),
-            ConversationEffect::GiveBack { key, text } => {
-                if self.message_written(&key).is_empty() {
-                    self.write_draft(key, text)?;
-                }
-            }
         }
         Ok(())
     }

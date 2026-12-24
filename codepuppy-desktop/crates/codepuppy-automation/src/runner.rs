@@ -126,7 +126,10 @@ pub struct TaskEdit {
     pub schedule: Option<ScheduleSpec>,
     /// The project its next runs work in.
     pub project: Option<CanonicalDirectory>,
-    pub options: Option<TaskOptions>,
+    /// Whether the user hears of the end of a run.
+    pub notify: Option<bool>,
+    /// How long one run may work.
+    pub max_minutes: Option<u16>,
 }
 
 /// How the runs of a task are handled.
@@ -577,7 +580,7 @@ impl AutomationService {
         edit: TaskEdit,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        let TaskEdit { name, prompt, schedule, project, options } = edit;
+        let TaskEdit { name, prompt, schedule, project, notify, max_minutes } = edit;
         if [&name, &prompt].into_iter().flatten().any(|text| text.trim().is_empty()) {
             return Err(DomainError::BlankTask);
         }
@@ -593,7 +596,8 @@ impl AutomationService {
             entry.task.next_due = entry.next_from(now, ctx.zone, paused);
         }
         entry.workspace_directory = project.or_else(|| entry.workspace_directory.take());
-        entry.options = options.unwrap_or(entry.options);
+        let TaskOptions { notify: heard, max_minutes: most } = entry.options;
+        entry.options = TaskOptions { notify: notify.unwrap_or(heard), max_minutes: max_minutes.unwrap_or(most) };
         let written = self.persist(ctx);
         if let (Err(_), Some(entry)) = (&written, self.entry_mut(id)) {
             *entry = before;

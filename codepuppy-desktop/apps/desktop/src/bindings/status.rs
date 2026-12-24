@@ -39,7 +39,7 @@ pub fn view(failure: &HostError) -> Node {
 
 /// Why a window's press failed, in words that name what to do next. Failures the user gets out of in the
 /// same way share theirs.
-fn window_error(error: &HostError) -> Message {
+pub(crate) fn window_error(error: &HostError) -> Message {
     use codepuppy_session::{ControlFailure, DomainError as SessionError};
     use codepuppy_settings::DomainError as SettingsError;
     match error {

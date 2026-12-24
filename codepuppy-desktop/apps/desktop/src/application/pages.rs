@@ -45,6 +45,9 @@ impl HostCore {
         match place {
             Place::Page => self.draw_page(drawing.state.summary.surface, drawing),
             Place::Rail => self.draw_page(Surface::Workspace, drawing),
+            Place::Sidebar if drawing.state.summary.surface == Surface::Automations => {
+                Some(feature_automation::sidebar(&self.automation_props(drawing.state)))
+            }
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
             Place::Notices => {
                 let state = drawing.state;
@@ -84,6 +87,7 @@ impl DesktopHost {
         let taken = match place {
             Place::Page => self.take_on_page(window, surface, intent),
             Place::Rail => self.take_on_page(window, Surface::Workspace, intent),
+            Place::Sidebar if surface == Surface::Automations => self.automation_intent(window, intent),
             Place::Sidebar => self.sidebar_intent(window, intent),
             Place::Tools | Place::Notices | Place::Dialog => Ok(()),
         };

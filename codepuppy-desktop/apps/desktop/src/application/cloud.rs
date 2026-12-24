@@ -330,7 +330,7 @@ pub(super) struct CloudDesk {
 
 impl CloudDesk {
     /// Runs `work` for the account the desk was taken under, unless that one is gone.
-    fn run<T>(
+    pub(super) fn run<T>(
         &self,
         work: impl FnOnce(&CloudJobService, &CloudRequestPlanner<'_>, &CloudContext<'_>) -> Result<T, CloudError>,
     ) -> Result<T, CloudError> {
@@ -438,6 +438,24 @@ impl CloudDesk {
                 held.due.pop_front();
             }
         }
+    }
+
+    /// The bytes of `file`, once they are what the cloud said they would be.
+    pub(super) fn file(&self, file: &ArtifactRef) -> Result<Vec<u8>, CloudError> {
+        let lost = |_| CloudError::ContractIncompatible;
+        file.check_size().map_err(lost)?;
+        let read = self.line.read(file).map_err(|failure| match failure {
+            MutationFailure::Definite { error } => CloudError::Refused(error),
+            MutationFailure::Ambiguous { .. } => CloudError::Unreachable,
+        });
+        let bytes = read?;
+        file.verify(&bytes).map_err(lost)?;
+        Ok(bytes)
+    }
+
+    /// The credentials held when the desk was taken.
+    pub(super) const fn credentials(&self) -> Option<CredentialGeneration> {
+        self.credentials
     }
 
     /// Whether the credentials the desk was taken with are not the account's any more.
@@ -1063,6 +1081,11 @@ impl HostCore {
         self.cloud.host.desk(self.account.epoch())
     }
 
+    /// [`Self::cloud_desk`] for what is free and not ledgered: it does not wait until the runs are read.
+    pub(super) fn free_cloud_desk(&self) -> Result<CloudDesk, HostError> {
+        self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), self.account.epoch())
+    }
+
     /// Runs `work` on the cloud lane, and has the use case that asked settle what it found.
     pub(super) fn submit_cloud<S: UseCase, T: Send + 'static>(
         &mut self,
@@ -1086,8 +1109,7 @@ impl HostCore {
     /// unknown, which the page says.
     pub(super) fn read_account_status(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
         let epoch = self.account.epoch();
-        // The status is free and not ledgered, so it is read even when the runs are not.
-        let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch)?;
+        let desk = self.free_cloud_desk()?;
         self.submit_cloud(
             window,
             desk,

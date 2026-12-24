@@ -10,23 +10,22 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, LinkedCloudJob, OverlapPolicy, TaskEdit, TaskOptions};
+use codepuppy_automation::LinkedCloudJob;
 use codepuppy_cloud::JobStatus;
-use codepuppy_contracts::entities::{AutomationId, CloudJobId, EnginePurpose};
+use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId, EnginePurpose};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_session::timeline::PartPayload;
-use feature_automation::TaskField;
+use feature_automation::{Row, RunRef};
 
-use self::automation_host::{NEW_SCHEDULES, NewAutomation, ScheduleNeed, TaskDraft};
+use self::automation_host::ScheduleNeed;
+use self::automation_login::LoginSwitch;
+use self::automation_page::Press;
 use self::automation_wakes::ScheduledWakes;
 use self::cloud::CloudDesk;
 use self::sidecar_answers::linked;
 use super::use_cases::HostEffect;
 use super::*;
 use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
-
-/// Characters of its instructions a new automation is named after.
-const NAME_CHARS: usize = 40;
 
 /// How long one turn waits for an engine that starts, before the engine lane goes on.
 const ENGINE_TURN: Duration = Duration::from_millis(100);
@@ -91,40 +90,43 @@ impl EngineStep {
     }
 }
 
-type Change =
+pub(super) type LedgerChange =
     Box<dyn FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<(), AutomationError> + Send>;
-type Settled = Box<
+pub(super) type Settled = Box<
     dyn FnOnce(&mut Own<'_, AutomationScope>, &mut Effects, Result<(), AutomationError>) -> Option<HostError> + Send,
 >;
 
 /// A change of the automations that is made in the background.
-struct AutomationJob {
-    window: Option<WindowId>,
-    change: Change,
+pub(super) struct AutomationJob {
+    pub(super) window: Option<WindowId>,
+    /// The press of the window it is for, which waits until it ended.
+    pub(super) press: Option<Press>,
+    pub(super) change: LedgerChange,
     /// Hears how the change went; a failure it returns shows in the window.
-    settled: Settled,
+    pub(super) settled: Settled,
 }
 
 impl AutomationJob {
-    /// A press in `window`, which shows why it failed.
-    fn pressed(
+    /// `press` in `window`, which shows why it failed.
+    pub(super) fn pressed(
         window: WindowId,
+        press: Press,
         change: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<(), AutomationError>
         + Send
         + 'static,
     ) -> Self {
         let settled =
             |_: &mut Own<'_, AutomationScope>, _: &mut Effects, result: Result<(), AutomationError>| failure_of(result);
-        Self { window: Some(window), change: Box::new(change), settled: Box::new(settled) }
+        Self { window: Some(window), press: Some(press), change: Box::new(change), settled: Box::new(settled) }
     }
 
     /// Something nobody in particular asked for.
-    fn unasked(
+    pub(super) fn unasked(
         change: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<(), AutomationError>
         + Send
         + 'static,
     ) -> Self {
-        Self { window: None, change: Box::new(change), settled: Box::new(|_, _, _| None) }
+        Self { window: None, press: None, change: Box::new(change), settled: Box::new(|_, _, _| None) }
     }
 }
 
@@ -158,38 +160,17 @@ impl ReportAsked {
 pub(super) struct AutomationScope {
     host: Arc<Mutex<AutomationHost>>,
     /// The automation state after its last change, for pages and readers.
-    view: AutomationView,
+    pub(super) view: AutomationView,
     /// The reports of runs that were read from the engine, so opening one again asks it nothing.
     reports: Vec<(PreviewResourceRef, String)>,
     /// What starts the application when something is due while it is closed; `None` for one nobody starts.
     wakes: Option<ScheduledWakes>,
     /// What tells the user that a run ended; `None` where nothing does.
     notices: Option<Notices>,
+    /// What starts it when the user logs in; `None` for a program that is not installed.
+    pub(super) login: Option<LoginSwitch>,
     ids: Arc<dyn IdMintPort>,
-    clock: Arc<dyn ClockPort>,
-}
-
-/// What a window keeps of the automations page.
-#[derive(Default)]
-pub(crate) struct AutomationWindow {
-    /// The automation the window selected.
-    selected: Option<AutomationId>,
-    /// The run the window was asked to show before the automations were read.
-    awaited_run: Option<AutomationRunId>,
-    /// The instructions the window typed for an automation it has not made.
-    instructions: String,
-}
-
-impl WindowPart for AutomationWindow {}
-
-impl AutomationWindow {
-    pub(crate) const fn selected(&self) -> Option<&AutomationId> {
-        self.selected.as_ref()
-    }
-
-    pub(crate) const fn instructions(&self) -> &str {
-        self.instructions.as_str()
-    }
+    pub(super) clock: Arc<dyn ClockPort>,
 }
 
 /// What the automations do for others, and for their own receipts.
@@ -202,12 +183,23 @@ pub(super) enum AutomationEffect {
     ShowReport { window: WindowId, report: PreviewResourceRef },
     /// Show what became of a run in a window that was asked for it.
     ShowRun { window: WindowId, run: AutomationRunId },
+    /// End a schedule of the cloud that no automation has: it was made for one that could not be written.
+    EndSchedule(CloudScheduleId),
 }
 
 impl AutomationScope {
     pub(super) fn start(host: AutomationHost, ids: Arc<dyn IdMintPort>, clock: Arc<dyn ClockPort>) -> Self {
         let view = host.view();
-        Self { host: Arc::new(Mutex::new(host)), view, reports: Vec::new(), wakes: None, notices: None, ids, clock }
+        Self {
+            host: Arc::new(Mutex::new(host)),
+            view,
+            reports: Vec::new(),
+            wakes: None,
+            notices: None,
+            login: None,
+            ids,
+            clock,
+        }
     }
 
     /// What tells the user that a run ended.
@@ -247,49 +239,11 @@ impl AutomationScope {
     }
 }
 
-impl Own<'_, AutomationScope> {
-    /// The change `window` writes, with what its text field holds now.
-    fn written_change(&mut self, window: WindowId) -> Option<TaskDraft> {
-        let (automation, part) = self.both(window)?;
-        automation.change_in(window, part)
-    }
-
-    /// Ends the change `window` writes and gives its text field back to the new automation.
-    fn close_change(&mut self, window: WindowId) {
-        let Some(change) = self.view.change(window) else { return };
-        self.view.put_change(window, None);
-        if let Some(part) = self.window(window) {
-            part.instructions = change.set_aside;
-        }
-    }
-
-    /// The text field of `window` goes over to `field` of the change it writes.
-    fn write_field(&mut self, window: WindowId, field: TaskField) {
-        let Some(mut change) = self.written_change(window) else { return };
-        change.field = field;
-        if let Some(part) = self.window(window) {
-            part.instructions.clone_from(change.text());
-        }
-        self.view.put_change(window, Some(change));
-    }
-
-    /// Opens the automation `id` for changes in `window`. The page has one text field, so what was typed
-    /// for a new automation is set aside meanwhile.
-    fn start_change(&mut self, window: WindowId, id: &AutomationId) -> Result<(), HostError> {
-        self.view.readable()?;
-        let task = self.view.service().and_then(|service| service.task(id)).cloned();
-        let task = task.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
-        let part = self.window(window).ok_or(HostError::UnknownWindow)?;
-        let typed = std::mem::replace(&mut part.instructions, task.prompt.clone());
-        self.view.start_change(window, &task, typed);
-        Ok(())
-    }
-}
-
 impl AutomationScope {
     /// `job` for the automation lane. `held` is given back once the change is made.
-    fn job(&self, job: AutomationJob, held: Option<EngineHold>) -> Job<Self> {
-        let AutomationJob { window, change, settled } = job;
+    pub(super) fn job(&self, job: AutomationJob, held: Option<EngineHold>) -> Job<Self> {
+        let AutomationJob { window, press, change, settled } = job;
+        let lost = press.clone();
         let host = Arc::clone(&self.host);
         let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
         let work = move || -> Settle<Self> {
@@ -304,22 +258,26 @@ impl AutomationScope {
                 if standing.is_current() {
                     own.view = view;
                 }
-                settled(own, effects, result)
+                let failure = settled(own, effects, result);
+                own.end_press(window, press.as_ref());
+                failure
             })
         };
-        Job::on(LaneName::Automation, work)
-            .asked_in(window)
-            .if_lost(|_, _, effects| effects.look_again(AutomationEffect::ReadBack))
+        Job::on(LaneName::Automation, work).asked_in(window).if_lost(move |own, _, effects| {
+            own.end_press(window, lost.as_ref());
+            effects.look_again(AutomationEffect::ReadBack);
+        })
     }
 
     /// Takes `step` on the engine lane, and the next one as soon as it is known where that led. What
     /// was asked for under an earlier account ends with it, as a prompt does.
     fn engine_step(job: AutomationJob, step: Box<dyn FnOnce() -> EngineStep + Send>) -> Job<Self> {
-        let window = job.window;
+        let (window, press) = (job.window, job.press.clone());
         let work = move || -> Settle<Self> {
             let step = step();
             Box::new(move |own, standing, effects| {
                 if !standing.is_current() {
+                    own.end_press(window, job.press.as_ref());
                     return None;
                 }
                 match step {
@@ -327,12 +285,16 @@ impl AutomationScope {
                     EngineStep::Waiting(wait) => {
                         effects.go_on(Self::engine_step(job, Box::new(|| EngineStep::wait(wait))));
                     }
-                    EngineStep::Offline => return (job.settled)(own, effects, Err(AutomationError::EngineOffline)),
+                    EngineStep::Offline => {
+                        own.end_press(window, job.press.as_ref());
+                        return (job.settled)(own, effects, Err(AutomationError::EngineOffline));
+                    }
                 }
                 None
             })
         };
-        Job::on(LaneName::Engine, work).asked_in(window).within(&[Scope::Account])
+        let work = Job::on(LaneName::Engine, work).asked_in(window).within(&[Scope::Account]);
+        work.if_lost(move |own, _, _| own.end_press(window, press.as_ref()))
     }
 
     /// Takes `step` on the engine lane until the engine is there, then reads the report from it. A step
@@ -373,12 +335,6 @@ impl AutomationScope {
         // The report asked for last is the one to show.
         work.the_latest("automation.report")
     }
-
-    fn change_in(&self, window: WindowId, part: &AutomationWindow) -> Option<TaskDraft> {
-        let mut change = self.view.change(window)?;
-        change.text().clone_from(&part.instructions);
-        Some(change)
-    }
 }
 
 impl HostCore {
@@ -387,6 +343,7 @@ impl HostCore {
             AutomationEffect::JobsHeard(heard) => self.cloud_jobs_heard(heard),
             AutomationEffect::ReadBack => self.automation.read_back(),
             AutomationEffect::ShowReport { window, report } => self.show_report(window, report)?,
+            AutomationEffect::EndSchedule(schedule) => self.end_schedule(schedule),
             // One without a report is on the page as it ended.
             AutomationEffect::ShowRun { window, run } => {
                 if self.automation.view.open_report(&run).is_ok() {
@@ -447,20 +404,6 @@ impl HostCore {
         }
     }
 
-    /// The automation selected in `window`; `None` leaves the selection as it is.
-    pub(super) fn select_automation(&mut self, window: WindowId, id: Option<AutomationId>) {
-        if let (Some(id), Some(part)) = (id, self.own::<AutomationScope>().window(window)) {
-            part.selected = Some(id);
-        }
-    }
-
-    /// `window` typed `text` for an automation.
-    pub(super) fn type_automation(&mut self, window: WindowId, text: String) {
-        if let Some(part) = self.own::<AutomationScope>().window(window) {
-            part.instructions = text;
-        }
-    }
-
     /// The automations as they are after their last change.
     pub(super) const fn automations(&self) -> &AutomationView {
         &self.automation.view
@@ -488,7 +431,7 @@ impl HostCore {
     }
 
     /// Queues an automation change on its lane; a lane that cannot take it refuses it by name.
-    fn automation_job(&mut self, job: AutomationJob) -> Result<(), HostError> {
+    pub(super) fn automation_job(&mut self, job: AutomationJob) -> Result<(), HostError> {
         let job = self.automation.job(job, None);
         Ok(self.submit(job)?)
     }
@@ -510,6 +453,22 @@ impl HostCore {
             }
             None => self.automation_job(job),
         }
+    }
+
+    /// Starts a run of the automation `id` by hand.
+    fn run_automation(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
+        // An unreadable ledger is no reason to start an engine.
+        self.automation.view.readable()?;
+        // Neither is a run that is refused anyway.
+        let refused = self.automation.view.service().is_some_and(|service| service.refuses_to_run(&id));
+        let press = Press::Run(id.clone());
+        let job =
+            AutomationJob::pressed(window, press, move |host, ids, clock| host.run_now(&id, ids, clock).map(|_| ()));
+        if refused {
+            return self.automation_job(job);
+        }
+        let ask = EngineAsk::Start(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+        self.automation_engine_job(job, ask)
     }
 
     /// Opens the report of `run` in `window`. It is a message of the run's session, which this host does
@@ -541,143 +500,30 @@ impl HostCore {
         Ok(())
     }
 
-    /// Makes an automation that does `instructions` on the schedule at `index` of those on offer, in the
-    /// project `window` has open now: it goes on working there whatever is opened later. The instructions
-    /// are what `window` typed for it, or the message of its chat, and are gone from there once they are on
-    /// their way.
-    fn create_automation(&mut self, window: WindowId, instructions: String, index: usize) -> Result<(), HostError> {
-        let unknown = AutomationError::Domain(codepuppy_automation::DomainError::InvalidSchedule);
-        let schedule = NEW_SCHEDULES.get(index).cloned().ok_or(unknown)?;
-        // An unreadable ledger takes no further automation.
-        self.automation.view.readable()?;
-        let minted =
-            self.kernel.ids.mint_request_id().and_then(|id| AutomationId::new(format!("auto_{}", id.as_str())));
-        let id = minted.map_err(|_| HostError::RandomSource)?;
-        let part = self.windows.get(&window).map(|state| state.parts.automation());
-        let typed = part.is_some_and(|part| !part.instructions.trim().is_empty());
-        let written_in = if typed { None } else { self.draft_key(window) };
-        let task = AutomationTask {
-            id: id.clone(),
-            name: instructions.trim().lines().next().unwrap_or_default().chars().take(NAME_CHARS).collect(),
-            prompt: instructions.clone(),
-            enabled: true,
-            schedule,
-            overlap: OverlapPolicy::default(),
-            catch_up: CatchUpPolicy::default(),
-            anchor: self.kernel.clock.now_utc(),
-            next_due: None,
-            queued: None,
-        };
-        let options = TaskOptions::default();
-        let project =
-            self.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| chat.directory.clone());
-        let draft = written_in.clone();
-        let settled = move |own: &mut Own<'_, AutomationScope>, effects: &mut Effects, result| {
-            // One that could not be written is part of the state all the same, and written with the next
-            // change.
-            let is_made = own.view.service().is_some_and(|service| service.task(&id).is_some());
-            if let Some(part) = own.window(window) {
-                if is_made {
-                    part.selected = Some(id);
-                } else if typed && part.instructions.is_empty() {
-                    // What was not taken goes back to where it was written.
-                    part.instructions.clone_from(&instructions);
-                }
-            }
-            if let Some(key) = draft.filter(|_| !is_made) {
-                effects.settle(ConversationEffect::GiveBack { key, text: instructions });
-            }
-            failure_of(result)
-        };
-        let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
-            host.create(task, project, options, ids, clock)
-        };
-        self.automation_job(AutomationJob {
-            window: Some(window),
-            change: Box::new(change),
-            settled: Box::new(settled),
-        })?;
-        if typed && let Some(part) = self.own::<AutomationScope>().window(window) {
-            part.instructions.clear();
-        }
-        if let Some(key) = written_in {
-            self.write_draft(key, String::new())?;
-        }
-        Ok(())
-    }
-
-    /// The change `window` writes, with what its text field holds now.
-    fn automation_change(&self, window: WindowId) -> Option<TaskDraft> {
-        self.automation.change_in(window, self.windows.get(&window)?.parts.automation())
-    }
-
-    /// Saves the change of `id`, on the schedule at `index` of those on offer for it. The page goes on
-    /// with it until it is written, and after a failure.
-    fn update_automation(
-        &mut self,
-        window: WindowId,
-        id: AutomationId,
-        (name, prompt): (String, String),
-        index: usize,
-    ) -> Result<(), HostError> {
-        let written = self.automation_change(window).filter(|change| change.id == id);
-        let schedule = written.as_ref().and_then(|change| change.schedules.get(index)).cloned();
-        let unknown = AutomationError::Domain(codepuppy_automation::DomainError::InvalidSchedule);
-        let edit = TaskEdit {
-            name: Some(name),
-            prompt: Some(prompt),
-            schedule: Some(schedule.ok_or(unknown)?),
-            ..TaskEdit::default()
-        };
-        let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
-            host.update(&id, edit, ids, clock)
-        };
-        let settled =
-            move |own: &mut Own<'_, AutomationScope>, _: &mut Effects, result: Result<(), AutomationError>| {
-                // What was written since is not saved yet.
-                if result.is_ok() && own.written_change(window) == written {
-                    own.close_change(window);
-                }
-                failure_of(result)
-            };
-        self.automation_job(AutomationJob {
-            window: Some(window),
-            change: Box::new(change),
-            settled: Box::new(settled),
-        })
-    }
-
-    /// Removes the automation `id`. No window shows it or goes on changing it afterwards.
-    fn delete_automation(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
+    /// Removes the automation `id` from the ledger. No window shows it afterwards.
+    pub(super) fn delete_automation(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
         let gone = id.clone();
-        let change =
-            move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| host.delete(&id, ids, clock);
-        let settled =
-            move |own: &mut Own<'_, AutomationScope>, _: &mut Effects, result: Result<(), AutomationError>| {
-                if result.is_ok() {
-                    for window in own.windows() {
-                        if own.view.change(window).is_some_and(|change| change.id == gone) {
-                            own.close_change(window);
-                        }
-                        if let Some(part) = own.window(window) {
-                            part.selected.take_if(|shown| *shown == gone);
-                        }
-                    }
-                }
-                failure_of(result)
-            };
         self.automation_job(AutomationJob {
             window: Some(window),
-            change: Box::new(change),
-            settled: Box::new(settled),
+            press: Some(Press::Remove(id.clone())),
+            change: Box::new(move |host, ids, clock| host.delete(&id, ids, clock)),
+            settled: Box::new(move |own, _, result| {
+                if result.is_ok() {
+                    own.left_by_all(&gone);
+                }
+                failure_of(result)
+            }),
         })
     }
 
     /// What the automations have to do by themselves. While a clear removes what is stored it stays due.
     fn poll_automations(&mut self, woke: bool) -> bool {
+        self.keep_automations_current();
         !self.data_clear.is_running()
             && (self.poll_schedule(woke)
                 | self.follow_awaited_jobs()
+                | self.follow_cloud_schedules()
+                | self.follow_start_at_login()
                 | self.tell_when_to_wake()
                 | self.tell_of_ended_runs())
     }
@@ -748,7 +594,7 @@ impl HostCore {
             }
             None
         };
-        let job = AutomationJob { window: None, change: Box::new(change), settled: Box::new(settled) };
+        let job = AutomationJob { window: None, press: None, change: Box::new(change), settled: Box::new(settled) };
         let queued = match need {
             ScheduleNeed::Zone | ScheduleNeed::Ledger => self.automation_job(job),
             ScheduleNeed::LookUp => self
@@ -763,7 +609,7 @@ impl HostCore {
 
     /// Queues the restore of the stored sign-in, which a start without a window leaves alone until
     /// something needs it. Returns whether it did.
-    fn look_who_is_signed_in(&mut self) -> bool {
+    pub(super) fn look_who_is_signed_in(&mut self) -> bool {
         self.start.account_is_due() && self.restore_account().is_ok()
     }
 
@@ -814,32 +660,17 @@ impl HostCore {
     }
 
     pub(super) fn automation_props(&self, state: &WindowState) -> feature_automation::ViewProps {
-        let followed = |job: &CloudJobId| self.cloud_job_followed(job);
-        let view = &self.automation.view;
-        let change = self.window_of(state).and_then(|window| self.automation_change(window));
-        let new = self.new_automation(state);
-        automation_binding::props(
-            view,
-            state.parts.automation().selected(),
-            (new, change),
-            followed,
-            (self.kernel.clock.now_utc(), state.summary.locale),
-        )
-    }
-
-    fn window_of(&self, state: &WindowState) -> Option<WindowId> {
-        let is_shown = |window: &WindowId| self.windows.get(window).is_some_and(|held| std::ptr::eq(held, state));
-        self.windows.ids().into_iter().find(is_shown)
-    }
-
-    /// The automation the window of `state` is about to make: what it typed for it or the message it
-    /// writes, on the schedule it chose. A window without a chat writes no message.
-    fn new_automation(&self, state: &WindowState) -> NewAutomation {
-        let window = self.window_of(state);
-        let draft = window.and_then(|window| self.draft_key(window));
-        let message = draft.map_or("", |key| self.message_written(&key)).to_owned();
-        let schedule = window.map_or(0, |window| self.automation.view.chosen_schedule(window));
-        NewAutomation { typed: state.parts.automation().instructions.clone(), message, schedule }
+        automation_binding::props(&automation_binding::Shown {
+            view: &self.automation.view,
+            part: state.parts.automation(),
+            folder: state.chat.as_ref().map(|chat| &chat.directory),
+            followed: &|job| self.cloud_job_followed(job),
+            is_signed_in: self.account.signed_in().is_some(),
+            login: self.automation.login.as_ref().and_then(LoginSwitch::shown),
+            now: self.kernel.clock.now_utc(),
+            instant: self.kernel.clock.monotonic(),
+            locale: state.summary.locale,
+        })
     }
 }
 
@@ -862,74 +693,68 @@ impl DesktopHost {
     /// failure shows on the page. A run's report opens read-only in the window's preview pane;
     /// reopening it never runs anything again.
     pub fn automation_action(&self, window: WindowId, action: AutomationAction) -> Result<(), HostError> {
+        if action == AutomationAction::SignIn {
+            return self.run_command(window, codepuppy_ui::Command::AccountSignIn);
+        }
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         core.kernel.redraw();
         match action {
-            AutomationAction::Select(id) => {
-                core.select_automation(window, Some(id));
-                Ok(())
-            }
-            AutomationAction::SetPaused(paused) => core
-                .automation_job(AutomationJob::pressed(window, move |host, ids, clock| {
-                    host.set_paused(paused, ids, clock)
-                })),
-            AutomationAction::SetEnabled { id, enabled } => core
-                .automation_job(AutomationJob::pressed(window, move |host, ids, clock| {
-                    host.set_enabled(&id, enabled, ids, clock)
-                })),
-            AutomationAction::RunNow(id) => {
-                // An unreadable ledger is no reason to start an engine.
-                core.automation.view.readable()?;
-                // Neither is a run that is refused anyway.
-                let refused = core.automation.view.service().is_some_and(|service| service.refuses_to_run(&id));
-                let job =
-                    AutomationJob::pressed(window, move |host, ids, clock| host.run_now(&id, ids, clock).map(|_| ()));
-                if refused {
-                    return core.automation_job(job);
+            AutomationAction::Select(id) => core.select_automation(window, Some(id)),
+            AutomationAction::Filter(filter) => core.on_automation_page(window, |part| part.filter = filter),
+            AutomationAction::StartNew => core.on_automation_page(window, |part| {
+                part.new_task();
+            }),
+            AutomationAction::CancelNew => core.leave_new_automation(window),
+            AutomationAction::UseTemplate(index) => {
+                let locale = core.windows.get(&window).map(|state| state.summary.locale).unwrap_or_default();
+                if let Some(template) = automation_binding::templates(locale).nth(index) {
+                    core.type_automation(window, feature_automation::TextInput::Sentence, template.sentence);
                 }
-                let ask = EngineAsk::Start(ActivationPolicy::OnDemand, ActivationReason::UserAction);
-                core.automation_engine_job(job, ask)
+            }
+            AutomationAction::ShowTab(tab) => core.on_shown_page(window, |page| page.tab = tab),
+            AutomationAction::ShowAllRuns => core.on_shown_page(window, |page| page.shows_all = true),
+            AutomationAction::Create => return core.make_automation(window),
+            AutomationAction::AskModel => return core.ask_model_when(window),
+            AutomationAction::Set { id, setting } => return core.set_automation(window, id, setting),
+            AutomationAction::SaveName(id) => return core.save_automation_text(window, id, Row::Name),
+            AutomationAction::SavePrompt(id) => return core.save_automation_text(window, id, Row::Prompt),
+            AutomationAction::SaveAgain { id, row } => return core.save_automation_again(window, id, row),
+            AutomationAction::SetLogin(on) => return core.start_at_login(window, on),
+            AutomationAction::AllowLogin => return core.allow_start_at_login(window),
+            AutomationAction::SetPaused(paused) => {
+                return core.press_automation(window, Press::PauseAll, |core| core.pause_automations(window, paused));
+            }
+            AutomationAction::SetEnabled { id, enabled } => {
+                let press = Press::Enable(id.clone());
+                return core.press_automation(window, press, |core| core.turn_automation(window, id, enabled));
+            }
+            AutomationAction::RunNow(id) => {
+                let press = Press::Run(id.clone());
+                return core.press_automation(window, press, |core| core.run_automation(window, id));
             }
             AutomationAction::CancelRun(run) => {
-                let job =
-                    AutomationJob::pressed(window, move |host, ids, clock| host.cancel(&run, ids, clock).map(|_| ()));
-                let ask = EngineAsk::AtWork(ActivationPolicy::OnDemand, ActivationReason::UserAction);
-                core.automation_engine_job(job, ask)
+                let press = Press::Stop(run.clone());
+                return core.press_automation(window, press.clone(), |core| {
+                    let cancel = AutomationJob::pressed(window, press, move |host, ids, clock| {
+                        host.cancel(&run, ids, clock).map(|_| ())
+                    });
+                    let ask = EngineAsk::AtWork(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+                    core.automation_engine_job(cancel, ask)
+                });
             }
-            AutomationAction::OpenRunReport(run) => core.open_run_report(window, &run),
-            AutomationAction::WriteInstructions => {
-                core.switch_surface(window, Surface::Conversation);
-                Ok(())
+            AutomationAction::ShowResult(RunRef::Here(run)) => return core.open_run_report(window, &run),
+            AutomationAction::ShowResult(RunRef::InCloud(job)) => return core.open_cloud_files(window, &job),
+            AutomationAction::OpenRunChat(run) => return core.open_run_chat(window, &run),
+            AutomationAction::Delete(id) => {
+                let press = Press::Remove(id.clone());
+                return core.press_automation(window, press, |core| core.remove_automation(window, id));
             }
-            AutomationAction::ChooseSchedule(index) => {
-                core.own::<AutomationScope>().view.choose_schedule(window, index);
-                Ok(())
-            }
-            AutomationAction::Create { instructions, schedule } => {
-                core.create_automation(window, instructions, schedule)
-            }
-            AutomationAction::Change(id) => core.own::<AutomationScope>().start_change(window, &id),
-            AutomationAction::WriteField(field) => {
-                core.own::<AutomationScope>().write_field(window, field);
-                Ok(())
-            }
-            AutomationAction::ChooseChangedSchedule(index) => {
-                let mut own = core.own::<AutomationScope>();
-                let change = own.written_change(window).map(|change| TaskDraft { schedule: index, ..change });
-                own.view.put_change(window, change);
-                Ok(())
-            }
-            AutomationAction::DiscardChange => {
-                core.own::<AutomationScope>().close_change(window);
-                Ok(())
-            }
-            AutomationAction::Update { id, name, instructions, schedule } => {
-                core.update_automation(window, id, (name, instructions), schedule)
-            }
-            AutomationAction::Delete(id) => core.delete_automation(window, id),
+            // Taken before the host was.
+            AutomationAction::SignIn => {}
         }
+        Ok(())
     }
 
     /// Adds or replaces an automation.
@@ -1017,7 +842,7 @@ mod tests {
     use codepuppy_automation::{
         AutomationEnginePort, AutomationStoragePort, AutomationTask, CatchUpPolicy, CloudJobState, CloudJobSteps,
         EndedRun, EngineRefusal, LocalZone, OverlapPolicy, RunFailureReason, RunPhase, RunRecord, ScheduleSpec,
-        StageRequest, StagedProbe, TurnOutcome,
+        StageRequest, StagedProbe, TaskEdit, TurnOutcome,
     };
     use codepuppy_cloud::{
         CloudAnswer, CloudFailure, CloudRoute, CloudStoragePorts, CloudToolCall, CloudTransportPort,
@@ -1622,6 +1447,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct Disk {
         automations: File,
+        /// It takes nothing more.
+        is_full: Arc<AtomicBool>,
         cloud: Arc<[File; 2]>,
     }
 
@@ -1637,6 +1464,9 @@ mod tests {
         }
 
         fn write(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+            if self.is_full.load(Ordering::SeqCst) {
+                return Err(MutationFailure::definite(StorageFailure::StorageFull));
+            }
             *self.automations.lock().unwrap() = Some(bytes.to_vec());
             Ok(())
         }
@@ -1750,8 +1580,7 @@ mod tests {
         fn with_hourly(self) -> Self {
             let host = self.start();
             host.upsert_automation(self.hourly()).unwrap();
-            let options = Some(TaskOptions { max_minutes: 120, ..TaskOptions::default() });
-            let edit = TaskEdit { options, ..TaskEdit::default() };
+            let edit = TaskEdit { max_minutes: Some(120), ..TaskEdit::default() };
             host.core
                 .borrow_mut()
                 .automation_inline(|host, ids, clock| host.update(&hourly(), edit, ids, clock))
@@ -1848,7 +1677,7 @@ mod tests {
     fn open(host: &DesktopHost) -> (WindowId, Runtime<crate::WindowShell>) {
         let shell = host.open_window(Surface::Automations);
         let window = shell.window();
-        let mut rt = shell.headless((960.0, 2000.0), Env::new(false, 2.0));
+        let mut rt = shell.headless((1280.0, 2000.0), Env::new(false, 2.0));
         rt.frame(0.0);
         host.schedule_l2_restore();
         host.flush_background();
@@ -1884,13 +1713,28 @@ mod tests {
         redraw(rt);
     }
 
-    /// The badge `key` of the page of `window`.
-    fn badge(host: &DesktopHost, window: WindowId, key: &str) -> Option<&'static str> {
-        match host.page(window).unwrap().find(key)? {
-            codepuppy_ui::Node::Badge { label: codepuppy_ui::ChoiceLabel::Message(label), .. } => Some(*label),
-            other => panic!("{key} is no badge: {other:?}"),
-        }
+    /// Opens the menu of the button `key` and chooses the entry at `index`.
+    fn choose(rt: &mut Runtime<crate::WindowShell>, key: &str, index: usize) {
+        press(rt, key);
+        press(rt, &codepuppy_ui::components::menu_item_key(key, index));
     }
+
+    /// Chooses the option at `index` of the list `key`.
+    fn select(rt: &mut Runtime<crate::WindowShell>, key: &str, index: usize) {
+        press(rt, key);
+        press(rt, &format!("{key}#{index}"));
+    }
+
+    /// What `message` says in the language the tests run in.
+    fn said(message: Message) -> String {
+        codepuppy_ui::I18nCatalog::new(Locale::ZhCn).text(message).to_owned()
+    }
+
+    fn tasks(host: &DesktopHost) -> Vec<AutomationTask> {
+        host.automation_snapshot().unwrap().tasks
+    }
+
+    const SENTENCE: &str = feature_automation::TextInput::Sentence.key();
 
     // ── the schedule ────────────────────────────────────────────────────────────────────────
 
@@ -2082,18 +1926,13 @@ mod tests {
         assert_eq!((world.inbox().counts(), world.engines.starts().len()), ((1, 1, 1), 2));
     }
 
-    /// What the read-only field `key` of the page holds.
-    fn shown(rt: &mut Runtime<crate::WindowShell>, key: &str) -> Option<String> {
-        drawn(rt, &codepuppy_ui::widgets::preview_text_key(key))
-    }
-
     #[test]
     fn nine_in_the_morning_is_nine_on_the_wall_wherever_the_computer_is() {
         let world = World::new("wall").with(ScheduleSpec::cron("0 9 * * *").unwrap());
         let host = world.start();
         let (_, mut rt) = open(&host);
-        assert_eq!(shown(&mut rt, "automation/schedule").as_deref(), Some("每天 09:00"));
-        assert_eq!(shown(&mut rt, "automation/next-run").as_deref(), Some("明天 09:00"));
+        assert_eq!(drawn(&mut rt, "automation/schedule").as_deref(), Some("每天 09:00"));
+        assert_eq!(drawn(&mut rt, "automation/next-run").as_deref(), Some("明天 09:00"));
 
         // It is flown to New York, where it is one o'clock at night.
         world.clock.wall.store(-300, Ordering::SeqCst);
@@ -2101,15 +1940,15 @@ mod tests {
         assert_eq!(world.engines.starts(), []);
         world.pass(ZONE_EVERY);
         rest(&host);
-        assert_eq!(shown(&mut rt, "automation/next-run").as_deref(), Some("今天 09:00"));
+        assert_eq!(drawn(&mut rt, "automation/next-run").as_deref(), Some("今天 09:00"));
         assert!(!host.poll_automation_schedule(), "the zone was read a moment ago");
         world.pass(Duration::from_secs(8 * 3600));
         rest(&host);
         assert_eq!(runs(&host), [], "it is not nine there yet");
         world.pass(Duration::from_secs(5 * 60));
         drive(&host, "the run at nine", runs_now);
-        assert_eq!(shown(&mut rt, "automation/next-run").as_deref(), Some("明天 09:00"));
-        assert_eq!(drawn(&mut rt, "automation/run-0-label").as_deref(), Some("今天 09:00"));
+        assert_eq!(drawn(&mut rt, "automation/next-run").as_deref(), Some("明天 09:00"));
+        assert_eq!(drawn(&mut rt, "automation/run-0-started").as_deref(), Some("今天 09:01"));
     }
 
     #[test]
@@ -2120,7 +1959,7 @@ mod tests {
         press(&mut rt, "automation/pause-all");
         rest(&host);
         assert!(host.automation_snapshot().unwrap().paused);
-        assert!(!has(&mut rt, "automation/next-run"));
+        assert_eq!(drawn(&mut rt, "automation/next-run").as_deref(), Some("已暂停"));
         world.clock.advance_millis(3 * HOUR);
         host.on_system_wake();
         rest(&host);
@@ -2232,8 +2071,7 @@ mod tests {
         center.click(&center.shown()[1]);
         redraw(&mut rt);
         assert!(host.shows(window, Surface::Automations));
-        let quiet =
-            TaskEdit { options: Some(TaskOptions { notify: false, ..TaskOptions::default() }), ..TaskEdit::default() };
+        let quiet = TaskEdit { notify: Some(false), ..TaskEdit::default() };
         host.core.borrow_mut().automation_inline(|host, ids, clock| host.update(&hourly(), quiet, ids, clock)).unwrap();
         assert_eq!(run_to_end(&world, &host, completed()).summary.as_deref(), Some("第一行"));
         assert_eq!(center.shown().len(), 2);
@@ -2744,7 +2582,7 @@ mod tests {
         assert_eq!((world.inbox().counts(), world.engines.starts()), ((0, 0, 0), Vec::new()));
         assert_eq!(host.job_error(window), None);
         // The page has a note for this reason and for no other.
-        assert!(drawn(&mut rt, "automation/last-run-note").is_some_and(|said| !said.is_empty()));
+        assert!(drawn(&mut rt, "automation/run-0-result").is_some_and(|said| said.contains("无沙盒")));
 
         // By hand it is no different.
         world.pass(FOLLOW_EVERY);
@@ -2857,6 +2695,9 @@ mod tests {
             rest(&host);
             assert_eq!((runs(&host), world.inbox().counts()), before, "ready: {ready}");
             assert_eq!(host.job_error(window), None, "an account that has gone reports nothing");
+            let core = host.core.borrow();
+            let part = core.windows.get(&window).unwrap().parts.automation();
+            assert!(!part.waits_for(&Press::Run(hourly())), "the button does not wait for ever");
         }
     }
 
@@ -2902,29 +2743,29 @@ mod tests {
     }
 
     #[test]
-    fn every_way_a_run_ends_has_a_badge_of_its_own() {
+    fn every_way_a_run_ends_has_words_of_its_own() {
+        const STATUS: &str = "automation/run-0-status";
         let ends = [
-            (completed(), codepuppy_ui::Message::AutomationRunSucceeded),
-            (TurnOutcome::Failed, codepuppy_ui::Message::AutomationRunFailed),
-            (TurnOutcome::BlockedByModeration, codepuppy_ui::Message::AutomationRunBlocked),
-            (TurnOutcome::Cancelled, codepuppy_ui::Message::AutomationRunCancelled),
+            (completed(), Message::AutomationRunSucceeded),
+            (TurnOutcome::Failed, Message::AutomationRunFailed),
+            (TurnOutcome::BlockedByModeration, Message::AutomationRunBlocked),
+            (TurnOutcome::Cancelled, Message::AutomationRunStopped),
         ];
         for (index, (outcome, label)) in ends.into_iter().enumerate() {
             let world = World::new(&format!("end-{index}")).with_hourly();
             let host = world.start();
-            let (window, mut rt) = open(&host);
+            let (_, mut rt) = open(&host);
             press(&mut rt, "automation/run-now");
             drive(&host, "the run", runs_now);
-            let running = codepuppy_ui::Message::AutomationRunRunning.key();
-            assert_eq!(badge(&host, window, "automation/last-run"), Some(running));
+            assert_eq!(drawn(&mut rt, STATUS), Some(said(Message::AutomationRunRunning)));
             if outcome == TurnOutcome::Cancelled {
-                press(&mut rt, "automation/cancel-run");
+                press(&mut rt, "automation/stop-run");
             } else {
                 world.inbox().finish(&only_run(&host), outcome);
                 world.pass(FOLLOW_EVERY);
             }
             drive(&host, "the end", has_ended);
-            assert_eq!(badge(&host, window, "automation/last-run"), Some(label.key()));
+            assert_eq!(drawn(&mut rt, STATUS), Some(said(label)));
             rest(&host);
             world.clock.advance_millis(HOUR / 2);
             drive(&host, "the idle stop", |_| world.engines.stops() == 1);
@@ -2934,93 +2775,90 @@ mod tests {
     // ── the first automation ────────────────────────────────────────────────────────────────
 
     #[test]
-    fn a_first_automation_is_made_by_clicks_and_typing_and_runs_when_it_is_due() {
+    fn a_first_automation_is_made_from_one_sentence_and_runs_when_it_is_due() {
         let world = World::new("made-by-hand");
-        let folder = std::env::temp_dir().join("cp-automation-made-by-hand-project");
-        let file = folder.join("README.md");
-        codepuppy_storage::write_durable(
-            &file,
-            b"a project",
-            codepuppy_contracts::storage::Confidentiality::Ordinary,
-            &crate::PlatformWriteHardening,
-        )
-        .unwrap();
         let host = world.start();
         let (window, mut rt) = open(&host);
-        assert_eq!(host.automation_snapshot().unwrap().tasks, []);
         press(&mut rt, "automation/new-create");
         rest(&host);
-        assert_eq!(host.automation_snapshot().unwrap().tasks, [], "without instructions there is no task");
+        assert_eq!(tasks(&host), [], "without instructions there is no task");
+        assert!(has(&mut rt, "automation/new-failure"));
 
-        // The instructions are the message the window writes, in the folder it has open.
-        host.set_surface(window, Surface::Workspace);
-        type_into(&mut rt, "workspace/folder-input", folder.to_str().unwrap());
-        press(&mut rt, "workspace/open-folder");
-        drive(&host, "the folder", |host| host.chat(window).is_some());
-        host.set_surface(window, Surface::Automations);
-        press(&mut rt, "automation/new-write");
-        assert_eq!(host.window(window).unwrap().surface, Surface::Conversation);
-        type_into(&mut rt, feature_conversation::COMPOSER, "summarise ");
-        for event in [Ime::Preedit(String::from("jin tian"), None, Vec::new()), Ime::Commit(String::from("今天的进展"))]
-        {
+        type_into(&mut rt, SENTENCE, "每天早上 9 点，");
+        for event in [Ime::Preedit(String::from("hui zong"), None, Vec::new()), Ime::Commit(String::from("汇总"))] {
             rt.ime(event);
             redraw(&mut rt);
         }
-        host.set_surface(window, Surface::Automations);
-
-        // The second schedule on offer is the daily one.
-        press(&mut rt, "automation/new-schedule-choice#1");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+        rt.key(KeyEvent { key: Key::Text(String::from("今天的进展")), mods: Mods::NONE });
+        assert!(!has(&mut rt, "automation/new-failure"), "what was wrong before is not any more");
+        let typed = host.core.borrow().automation_text(window, SENTENCE).unwrap().1;
+        assert_eq!(typed, "每天早上 9 点，汇总\n今天的进展", "Return begins another line");
+        assert_eq!(drawn(&mut rt, "automation/upcoming-0").as_deref(), Some("12 月 7 日 周日 09:00"));
         press(&mut rt, "automation/new-create");
-        drive(&host, "the task", |host| !host.automation_snapshot().unwrap().tasks.is_empty());
-        let tasks = host.automation_snapshot().unwrap().tasks;
-        assert_eq!((tasks.len(), tasks[0].prompt.as_str()), (1, "summarise 今天的进展"));
-        assert_eq!((tasks[0].name.as_str(), tasks[0].enabled), ("summarise 今天的进展", true));
-        assert_eq!(tasks[0].schedule, ScheduleSpec::Interval { every_minutes: 24 * 60 });
-        assert_eq!(host.job_error(window), None);
-        assert_eq!(host.selected_automation(window), Some(tasks[0].id.clone()), "the page shows the new task");
-        assert_eq!(drawn(&mut rt, "automation/name").as_deref(), Some("summarise 今天的进展"));
-        assert_eq!(host.draft(window), "", "the message became the task");
-        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !tasks(host).is_empty());
         rest(&host);
-        assert_eq!(host.automation_snapshot().unwrap().tasks.len(), 1, "one press, one task");
+        let made = tasks(&host);
+        assert_eq!((made.len(), made[0].prompt.as_str()), (1, "汇总\n今天的进展"));
+        assert_eq!((made[0].name.as_str(), made[0].enabled), ("汇总", true));
+        assert_eq!(made[0].schedule, ScheduleSpec::cron("0 9 * * *").unwrap());
+        assert_eq!((host.job_error(window), host.selected_automation(window)), (None, Some(made[0].id.clone())));
+        assert_eq!(drawn(&mut rt, "automation/schedule").as_deref(), Some("每天 09:00"), "the page shows the new task");
+        assert!(!has(&mut rt, "automation/new-create"), "one press, one task");
 
-        world.clock.advance_millis(24 * HOUR);
+        world.clock.advance_millis(20 * HOUR);
         drive(&host, "its run", runs_now);
         assert_eq!(world.inbox().counts(), (1, 1, 1));
-        assert_eq!(only_run(&host).automation, tasks[0].id);
+        assert_eq!(only_run(&host).automation, made[0].id);
     }
 
-    /// What is typed on the page itself becomes the task, before the message the window writes
-    /// elsewhere, which stays as it is.
+    /// Nobody chooses a time for the user: not where the sentence names one there is not, and not where a time
+    /// chosen by hand would be forgotten with the next letter.
     #[test]
-    fn an_automation_is_written_and_made_without_leaving_the_automations_page() {
-        const FIELD: &str = "automation/new-instructions";
-        let world = World::new("made-on-the-page");
+    fn a_time_there_is_not_waits_for_the_user_and_what_they_choose_stays_while_they_write_on() {
+        let world = World::new("no-such-time");
         let host = world.start();
         let (window, mut rt) = open(&host);
-        type_into(&mut rt, FIELD, "summarise ");
-        for event in [Ime::Preedit(String::from("jin tian"), None, Vec::new()), Ime::Commit(String::from("今天的进展"))]
-        {
-            rt.ime(event);
-            redraw(&mut rt);
-        }
-        let shown = |host: &DesktopHost| match host.page(window).unwrap().find(FIELD) {
-            Some(Node::TextInput { value, editable, .. }) => (value.clone(), *editable),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(shown(&host), (String::from("summarise 今天的进展"), true));
-        press(&mut rt, "automation/new-schedule-choice#1");
-        press(&mut rt, "automation/new-create");
-        drive(&host, "the task", |host| !host.automation_snapshot().unwrap().tasks.is_empty());
-        let tasks = host.automation_snapshot().unwrap().tasks;
-        assert_eq!((tasks.len(), tasks[0].prompt.as_str()), (1, "summarise 今天的进展"));
-        assert_eq!(tasks[0].schedule, ScheduleSpec::Interval { every_minutes: 24 * 60 });
-        assert_eq!(host.window(window).unwrap().surface, Surface::Automations, "the page was never left");
-        assert_eq!(shown(&host).0, "", "what was typed became the task");
-        redraw(&mut rt);
+        type_into(&mut rt, SENTENCE, "每天下午 25 点总结");
+        assert!(!has(&mut rt, "automation/upcoming-0"));
         press(&mut rt, "automation/new-create");
         rest(&host);
-        assert_eq!(host.automation_snapshot().unwrap().tasks.len(), 1, "one press, one task");
+        assert_eq!(tasks(&host), []);
+
+        let new = || host.core.borrow().windows.get(&window).unwrap().parts.automation().new.clone().unwrap();
+        let clocks = new().plan.clocks();
+        let evening = clocks.iter().position(|clock| *clock == (18, 0)).unwrap();
+        select(&mut rt, "automation/clock", evening);
+        assert_eq!(new().plan.clock, Some((18, 0)));
+        rt.key(KeyEvent { key: Key::Text(String::from("进展")), mods: Mods::NONE });
+        type_into(&mut rt, SENTENCE, "进展");
+        assert_eq!(new().plan.clock, Some((18, 0)));
+        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !tasks(host).is_empty());
+        assert_eq!(tasks(&host)[0].schedule, ScheduleSpec::cron("0 18 * * *").unwrap());
+    }
+
+    /// Every template says when it runs, in either language, and is made under its own name.
+    #[test]
+    fn a_template_is_understood_in_either_language_and_keeps_its_name() {
+        let schedules = ["0 9 * * 1-5", "0 2 * * *", "0 18 * * 5", "0 9 * * 1", "0 21 * * *"];
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            let read = automation_binding::templates(locale).map(|template| {
+                codepuppy_automation::read_schedule(&template.sentence).schedule.unwrap_or_else(|| {
+                    panic!("{} says no time", template.sentence);
+                })
+            });
+            assert_eq!(read.collect::<Vec<_>>(), schedules.map(|cron| ScheduleSpec::cron(cron).unwrap()));
+        }
+        let world = World::new("template");
+        let host = world.start();
+        let (_, mut rt) = open(&host);
+        press(&mut rt, "automation/template#2");
+        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !tasks(host).is_empty());
+        let task = &tasks(&host)[0];
+        assert_eq!((task.name.as_str(), &task.schedule), ("竞品周报", &ScheduleSpec::cron("0 18 * * 5").unwrap()));
+        assert!(task.prompt.starts_with("整理竞品"), "{}", task.prompt);
     }
 
     /// The folder `name`, opened in `window` by typing its path.
@@ -3044,13 +2882,12 @@ mod tests {
     /// while nobody listens is taken back although no window has that project open.
     #[test]
     fn an_automation_runs_in_the_project_it_was_made_in_wherever_the_window_went_since() {
-        const FIELD: &str = "automation/new-instructions";
         let world = World::new("made-in-a-project");
         let host = world.start();
         let (window, mut rt) = open(&host);
         let project = open_folder(&host, window, "cp-automation-project-made-in");
         host.set_surface(window, Surface::Automations);
-        type_into(&mut rt, FIELD, "summarise");
+        type_into(&mut rt, SENTENCE, "每小时 summarise");
         press(&mut rt, "automation/new-create");
         drive(&host, "the task", |host| !host.automation_snapshot().unwrap().tasks.is_empty());
         let other = open_folder(&host, window, "cp-automation-project-went-to");
@@ -3086,13 +2923,12 @@ mod tests {
     /// keeps nothing back: what the run may not do there it is told as any other turn is.
     #[test]
     fn a_run_waits_until_it_is_known_whether_its_project_is_open_to_the_engine() {
-        const FIELD: &str = "automation/new-instructions";
         let world = World::new("project-unsure");
         let host = world.start();
         let (window, mut rt) = open(&host);
         let project = open_folder(&host, window, "cp-automation-project-unsure");
         host.set_surface(window, Surface::Automations);
-        type_into(&mut rt, FIELD, "summarise");
+        type_into(&mut rt, SENTENCE, "每小时 summarise");
         press(&mut rt, "automation/new-create");
         drive(&host, "the task", |host| !host.automation_snapshot().unwrap().tasks.is_empty());
         rest(&host);
@@ -3112,72 +2948,98 @@ mod tests {
     // ── changing and removing an automation ─────────────────────────────────────────────────
 
     #[test]
-    fn an_automation_is_changed_on_its_page_and_what_was_typed_for_a_new_one_comes_back() {
-        const FIELD: &str = "automation/new-instructions";
+    fn an_automation_is_changed_on_its_page_as_it_is_written_and_chosen() {
+        const NAME: &str = feature_automation::TextInput::Name.key();
+        const PROMPT: &str = feature_automation::TextInput::Prompt.key();
         let world = World::new("changed").with_hourly();
         let host = world.start();
         let (window, mut rt) = open(&host);
-        let task = || host.automation_snapshot().unwrap().tasks[0].clone();
-        let shown = || match host.page(window).unwrap().find(FIELD) {
-            Some(Node::TextInput { value, .. }) => value.clone(),
-            other => panic!("{other:?}"),
-        };
-        type_into(&mut rt, FIELD, "a new one");
-        let before = task();
+        let task = || tasks(&host)[0].clone();
 
-        // Left as it was, whatever was typed.
-        press(&mut rt, "automation/edit");
-        assert_eq!(shown(), "write the brief");
-        type_into(&mut rt, FIELD, " twice");
-        press(&mut rt, "automation/change-discard");
-        assert_eq!((shown(), task()), (String::from("a new one"), before));
-
-        // Both texts and the schedule are kept while the other is written.
-        press(&mut rt, "automation/edit");
-        type_into(&mut rt, FIELD, " in full");
-        press(&mut rt, "automation/change-field-choice#0");
-        assert_eq!(shown(), "brief");
-        type_into(&mut rt, FIELD, "ing");
-        press(&mut rt, "automation/change-schedule-choice#1");
-        press(&mut rt, "automation/change-save");
-        drive(&host, "the change", |host| host.automation_snapshot().unwrap().tasks[0].name == "briefing");
+        // A text is saved as soon as the user leaves it. Nobody has to say so.
+        press(&mut rt, "automation/tab#1");
+        type_into(&mut rt, PROMPT, " in full");
+        assert_eq!(task().prompt, "write the brief", "it is still being written");
+        type_into(&mut rt, NAME, "ing");
+        drive(&host, "the instructions", |_| task().prompt == "write the brief in full");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+        redraw(&mut rt);
+        drive(&host, "the name", |_| task().name == "briefing");
+        redraw(&mut rt);
+        assert_eq!(drawn(&mut rt, "automation/content-saved"), Some(said(Message::CommonSaved)));
+        world.pass(Duration::from_secs(2));
         rest(&host);
-        let changed = task();
-        assert_eq!((changed.id, changed.prompt.as_str()), (hourly(), "write the brief in full"));
-        assert_eq!(changed.schedule, ScheduleSpec::Interval { every_minutes: 24 * 60 });
-        assert_eq!((host.job_error(window), shown()), (None, String::from("a new one")));
-        assert_eq!(drawn(&mut rt, "automation/name").as_deref(), Some("briefing"));
+        assert!(!has(&mut rt, "automation/content-saved"), "it was said long enough");
+
+        // Two choices in one breath: the second does not undo the first.
+        press(&mut rt, "automation/tab#2");
+        select(&mut rt, "automation/repeat", 0);
+        press(&mut rt, "automation/notify");
+        drive(&host, "the schedule", |_| task().schedule == ScheduleSpec::cron("0 9 * * *").unwrap());
+        rest(&host);
+        let notify = || host.core.borrow().automations().service().unwrap().options(&hourly()).notify;
+        assert!(!notify());
+        assert_eq!((host.job_error(window), task().id), (None, hourly()));
 
         // It runs as it is now, and only when it is due now.
         world.clock.advance_millis(HOUR);
         rest(&host);
         assert_eq!(runs(&host), []);
-        world.clock.advance_millis(23 * HOUR);
-        drive(&host, "its run", runs_now);
+        world.clock.advance_millis(18 * HOUR + 14 * 60_000);
+        drive(&host, "its run at nine", runs_now);
         assert_eq!(*world.inbox().prompts.lock().unwrap(), ["write the brief in full"]);
     }
 
     #[test]
-    fn a_change_that_cannot_be_saved_stays_on_the_page() {
+    fn a_change_that_cannot_be_saved_stays_on_the_page_and_is_saved_again_from_there() {
+        const NAME: &str = feature_automation::TextInput::Name.key();
         let world = World::new("change-lost").with_hourly();
         let host = world.start();
         let (window, mut rt) = open(&host);
-        press(&mut rt, "automation/edit");
-        press(&mut rt, "automation/change-schedule-choice#2");
-        host.automation_action(window, AutomationAction::Delete(AutomationId::new("other").unwrap())).unwrap();
-        rest(&host);
-        assert!(host.job_error(window).is_some(), "nothing was there to remove");
-        let update = AutomationAction::Update {
-            id: hourly(),
-            name: String::new(),
-            instructions: String::from("write"),
-            schedule: 2,
+        let row = |row: Row| {
+            let core = host.core.borrow();
+            let page = core.windows.get(&window).unwrap().parts.automation().page(&hourly()).cloned();
+            page.unwrap().rows(core.kernel.clock.monotonic()).find(|(at, _)| *at == row).map(|(_, edit)| edit.clone())
         };
-        host.automation_action(window, update).unwrap();
+
+        // A name that is blank is not one, and what it was called stays until there is another.
+        press(&mut rt, "automation/tab#1");
+        press(&mut rt, NAME);
+        (0..5).for_each(|_| {
+            rt.key(KeyEvent { key: Key::Backspace, mods: Mods::NONE });
+        });
+        press(&mut rt, "automation/tab#1");
         rest(&host);
-        assert!(host.job_error(window).is_some());
-        assert!(host.page(window).unwrap().find("automation/change-save").is_some());
-        assert_eq!(host.automation_snapshot().unwrap().tasks[0].name, "brief");
+        let blank = automation_page::Saving::Failed(Message::AutomationNameBlank.into());
+        assert_eq!(row(Row::Name).map(|edit| edit.saving), Some(blank));
+        assert_eq!(tasks(&host)[0].name, "brief");
+        type_into(&mut rt, NAME, "n");
+        assert_eq!(row(Row::Name), None, "that is not what is wrong with this one");
+
+        world.disk.is_full.store(true, Ordering::SeqCst);
+        press(&mut rt, "automation/tab#2");
+        press(&mut rt, "automation/notify");
+        rest(&host);
+        let failed = row(Row::Notify).unwrap();
+        assert!(matches!(failed.saving, automation_page::Saving::Failed(_)), "{failed:?}");
+        assert_eq!(host.job_error(window), None, "the row says it, and nothing else has to");
+        world.pass(Duration::from_secs(60));
+        rest(&host);
+        assert_eq!(row(Row::Notify), Some(failed), "it does not go away by itself");
+
+        world.disk.is_full.store(false, Ordering::SeqCst);
+        let again = UiIntent::Choose { listbox: "automation/save-again", index: Row::Notify as usize };
+        host.automation_intent(window, again).unwrap();
+        drive(&host, "the change", |_| {
+            row(Row::Notify).is_some_and(|edit| matches!(edit.saving, automation_page::Saving::Done(_)))
+        });
+        let stored = world.disk.automations.lock().unwrap().clone().unwrap();
+        drop((rt, host));
+        let host = world.start();
+        host.schedule_l2_restore();
+        host.flush_background();
+        assert!(!host.core.borrow().automations().service().unwrap().options(&hourly()).notify);
+        assert_eq!(world.disk.automations.lock().unwrap().clone(), Some(stored));
     }
 
     #[test]
@@ -3188,12 +3050,10 @@ mod tests {
         press(&mut rt, "automation/run-now");
         drive(&host, "the run", runs_now);
         let run = only_run(&host);
-        press(&mut rt, "automation/edit");
-        press(&mut rt, "automation/delete");
-        drive(&host, "the removal", |host| host.automation_snapshot().unwrap().tasks.is_empty());
-        assert_eq!(drawn(&mut rt, "automation/name"), None);
+        choose(&mut rt, "automation/more", 0);
+        drive(&host, "the removal", |host| tasks(host).is_empty());
+        assert!(!has(&mut rt, "automation/schedule") && has(&mut rt, "automation/new-create"));
         assert_eq!((host.selected_automation(window), host.job_error(window)), (None, None));
-        assert!(host.page(window).unwrap().find("automation/change-save").is_none());
 
         drive(&host, "the end of its run", |host| runs(host).is_empty());
         rest(&host);
@@ -3219,9 +3079,10 @@ mod tests {
 
     #[test]
     fn a_cloud_job_of_the_run_shows_its_progress_and_its_end_and_the_report_reopens_without_a_rerun() {
+        const STATUS: &str = "automation/run-0-cloud-0-status";
         for (end, label) in [
-            (CloudJobState::Completed, codepuppy_ui::Message::AutomationRunSucceeded),
-            (CloudJobState::Failed, codepuppy_ui::Message::AutomationRunFailed),
+            (CloudJobState::Completed, Message::AutomationRunSucceeded),
+            (CloudJobState::Failed, Message::AutomationRunFailed),
         ] {
             let world = World::new(&format!("cloud-{end:?}")).with_hourly();
             let host = world.start();
@@ -3241,29 +3102,27 @@ mod tests {
             world.pass(FOLLOW_EVERY);
             rest(&host);
             assert!(runs_now(&host), "the turn is over, the job is not");
-            let pending = codepuppy_ui::Message::AutomationRunPending.key();
-            assert_eq!(badge(&host, window, "automation/cloud-0-status"), Some(pending));
+            assert_eq!(drawn(&mut rt, STATUS), Some(said(Message::AutomationRunPending)));
 
             world.cloud.moves(job("job_8"), "running");
             tell(CloudJobState::Running, Some(CloudJobSteps { completed: 3, total: 5 }));
             rest(&host);
-            let running = codepuppy_ui::Message::AutomationRunRunning.key();
-            assert_eq!(badge(&host, window, "automation/cloud-0-status"), Some(running));
-            assert_eq!(drawn(&mut rt, "automation/cloud-0-job").as_deref(), Some("job_8 · 3/5"));
+            assert_eq!(drawn(&mut rt, STATUS), Some(said(Message::AutomationRunRunning)));
+            assert_eq!(drawn(&mut rt, "automation/run-0-cloud-0").as_deref(), Some("job_8 · 3/5"));
 
             tell(end, Some(CloudJobSteps { completed: 5, total: 5 }));
             world.pass(FOLLOW_EVERY);
             drive(&host, "the end", has_ended);
-            assert_eq!(badge(&host, window, "automation/cloud-0-status"), Some(label.key()));
+            assert_eq!(drawn(&mut rt, STATUS), Some(said(label)));
             assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
 
             rest(&host);
             let before = (world.inbox().counts(), world.inbox().probes.load(Ordering::SeqCst), only_run(&host));
-            for button in ["automation/view-report", "automation/view-report", "automation/run-0-report"] {
+            for _ in 0..2 {
                 host.set_surface(window, Surface::Automations);
-                press(&mut rt, button);
+                press(&mut rt, "automation/result#0");
                 assert_eq!(host.preview_pane(window).unwrap().current().unwrap().resource, report());
-                assert!(host.shows(window, Surface::Workspace), "{button} shows the report");
+                assert!(host.shows(window, Surface::Workspace), "the report is shown");
             }
             rest(&host);
             let after = (world.inbox().counts(), world.inbox().probes.load(Ordering::SeqCst), only_run(&host));
@@ -3315,7 +3174,7 @@ mod tests {
     fn a_cloud_job_whose_end_cannot_arrive_any_more_claims_no_state_and_a_strangers_job_is_no_ones() {
         let world = World::new("cloud-gone").with_hourly();
         let host = world.start();
-        let (window, mut rt) = open(&host);
+        let (_, mut rt) = open(&host);
         press(&mut rt, "automation/run-now");
         drive(&host, "the run", runs_now);
         let run = only_run(&host);
@@ -3324,12 +3183,11 @@ mod tests {
         // The cloud domain tracks no such job for the account that is signed in now.
         host.automation_cloud_job(&run.staged.session_id, running("job_2")).unwrap();
         rest(&host);
-        assert_eq!(drawn(&mut rt, "automation/cloud-0-job").as_deref(), Some("job_2"));
-        assert!(host.page(window).unwrap().find("automation/cloud-1").is_none());
-        assert_eq!(badge(&host, window, "automation/cloud-0-status"), None);
+        assert_eq!(drawn(&mut rt, "automation/run-0-cloud-0").as_deref(), Some("job_2"));
+        assert!(!has(&mut rt, "automation/run-0-cloud-1") && !has(&mut rt, "automation/run-0-cloud-0-status"));
         world.inbox().finish(&run, completed());
         world.pass(FOLLOW_EVERY);
         drive(&host, "the end", has_ended);
-        assert_eq!(badge(&host, window, "automation/cloud-0-status"), None);
+        assert!(!has(&mut rt, "automation/run-0-cloud-0-status"));
     }
 }

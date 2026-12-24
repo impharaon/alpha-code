@@ -101,13 +101,14 @@ pub(crate) fn dots(typed: &str) -> String {
     "•".repeat(typed.chars().count())
 }
 
-/// A single-line text field of a page whose text is the window's own draft.
+/// A text field of a page whose text is the window's own draft.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageTextField {
     CustomProvider(CustomProviderField),
     WorkspaceFolder,
     Attachment,
-    AutomationPrompt,
+    /// What a window writes for an automation.
+    Automation(feature_automation::TextInput),
     /// The search of the past chats.
     ChatSearch,
     /// The field at this index of the question the conversation page shows. Its text is kept with the
@@ -130,12 +131,17 @@ impl PageTextField {
             Self::CustomProvider(field) => field.key(),
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
-            Self::AutomationPrompt => feature_automation::INSTRUCTIONS_INPUT_KEY,
+            Self::Automation(input) => input.key(),
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
         }
+    }
+
+    /// Whether Return begins another line in it.
+    pub(crate) const fn is_multiline(self) -> bool {
+        matches!(self, Self::Automation(input) if input.is_multiline())
     }
 
     /// Whether what is typed into the field is shown as dots and never kept beside it.
@@ -227,11 +233,9 @@ impl WindowState {
             }
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
                 .then_some((PageTextField::Attachment, self.parts.conversation().attachment_input())),
-            Surface::Automations => (key == feature_automation::INSTRUCTIONS_INPUT_KEY)
-                .then_some((PageTextField::AutomationPrompt, self.parts.automation().instructions())),
             Surface::Customization => (key == feature_customization::IMPORT_INPUT_KEY)
                 .then_some((PageTextField::Import, self.parts.extensions().import_input())),
-            Surface::Settings | Surface::Account => None,
+            Surface::Automations | Surface::Settings | Surface::Account => None,
         }
     }
 

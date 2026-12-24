@@ -48,7 +48,7 @@ use codepuppy_platform::{
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::host::{A11yRole, Ime, Key, Mods, Runtime};
-use codepuppy_ui::{ChoiceLabel, Locale, Node, action_list_key, approval_part_key};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, action_list_key, approval_part_key};
 use feature_conversation::COMPOSER;
 use serde_json::{Map, Value, json};
 
@@ -1120,6 +1120,11 @@ pub fn badge(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
     }
 }
 
+/// What `message` says in the language of the window.
+pub fn said(rt: &Runtime<WindowShell>, message: Message) -> String {
+    I18nCatalog::new(host_of(rt).window(id_of(rt)).unwrap().locale).text(message).to_owned()
+}
+
 /// What a text field holds.
 pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
     match node(rt, key) {
@@ -1175,7 +1180,8 @@ pub fn assert_text_fields(rt: &Runtime<WindowShell>, field: &str) {
     let fields: Vec<String> = fields.collect();
     assert!(fields.iter().any(|known| known == field), "{field} is no text field: {fields:?}");
     for known in fields {
-        assert_eq!(a11y_node(rt, &known).unwrap().role(), A11yRole::TextInput, "{known}");
+        let role = a11y_node(rt, &known).unwrap().role();
+        assert!(matches!(role, A11yRole::TextInput | A11yRole::MultilineTextInput), "{known}: {role:?}");
     }
 }
 

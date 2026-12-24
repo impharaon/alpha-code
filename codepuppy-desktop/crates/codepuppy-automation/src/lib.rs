@@ -20,12 +20,14 @@
 
 pub mod cron;
 pub mod local_time;
+pub mod plan;
 pub mod runner;
 pub mod schedule;
 pub mod words;
 
 pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
+pub use plan::{Plan, Repeat, cloud_cron, limits, upcoming};
 pub use runner::{
     AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, CloudPlace, CloudRun, DueWork,
     EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun, RunFailureReason, RunPhase, RunRecord, TaskEdit,

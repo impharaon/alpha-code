@@ -888,13 +888,15 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
 
     // A window comes up and shows its report. The engine is only read for it, and only once.
     let mut rt = window(&host, Surface::Automations);
-    assert_text_fields(&rt, "automation/new-instructions");
+    press(&mut rt, "automation/new");
+    assert_text_fields(&rt, "automation/sentence");
     choose(&mut rt, "automation/task", "brief");
-    let last_run = |rt: &Runtime<WindowShell>| badge(rt, "automation/last-run");
-    assert_eq!(last_run(&rt), Some(Message::AutomationRunSucceeded.key()));
+    let last_run = |rt: &Runtime<WindowShell>| text_of(rt, "automation/run-0-status");
+    let succeeded = Some(said(&rt, Message::AutomationRunSucceeded));
+    assert_eq!(last_run(&rt), succeeded);
     let served = || world.engine.state().served.clone();
     let before = served().len();
-    press(&mut rt, "automation/view-report");
+    press(&mut rt, "automation/result#0");
     until(&mut rt, "the report", |rt| host_of(rt).preview_pane(id_of(rt)).is_some());
     go(&mut rt, Surface::Workspace);
     assert_eq!(value(&rt, "workspace/preview-text"), "今天有三件事");
@@ -902,7 +904,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     assert!(read.iter().all(|line| line.starts_with("GET ")), "a report is only read: {read:?}");
     let before = served().len();
     go(&mut rt, Surface::Automations);
-    press(&mut rt, "automation/view-report");
+    press(&mut rt, "automation/result#0");
     go(&mut rt, Surface::Workspace);
     assert_eq!(value(&rt, "workspace/preview-text"), "今天有三件事");
     assert_eq!(served().split_off(before), Vec::<String>::new(), "opening it again asks the engine nothing");
@@ -920,8 +922,8 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     assert!(matches!(reply, CloudCallReply::Succeeded { ok: true, .. }), "{reply:?}");
     let job = "job_acct_r_1";
     host.on_system_wake();
-    until(&mut rt, "the cloud task", |rt| text_of(rt, "automation/cloud-0-job").is_some());
-    assert!(text_of(&rt, "automation/cloud-0-job").unwrap().starts_with(job));
+    until(&mut rt, "the cloud task", |rt| text_of(rt, "automation/run-0-cloud-0").is_some());
+    assert!(text_of(&rt, "automation/run-0-cloud-0").unwrap().starts_with(job));
     let closed = id_of(&rt);
     host.close_window(closed);
     drop(rt);
@@ -937,7 +939,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     keep_going(&world, &host, "the end of the run", |host| has_ended(host, 1));
     let mut rt = window(&host, Surface::Automations);
     choose(&mut rt, "automation/task", "brief");
-    assert_eq!(badge(&rt, "automation/cloud-0-status"), Some(Message::AutomationRunSucceeded.key()));
+    assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);
     assert_eq!(world.platform.state().dispatched.len(), 1);
 
     // The engine takes the next one, and its answer is lost before the application ends. The next
@@ -958,7 +960,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     assert_eq!((runs.len(), sent()), (3, 3), "every run was sent once: {runs:?}");
     assert_eq!((&runs[2].run_id, &runs[2].staged), (&lost.run_id, &lost.staged));
     choose(&mut rt, "automation/task", "brief");
-    assert_eq!(last_run(&rt), Some(Message::AutomationRunSucceeded.key()));
+    assert_eq!(last_run(&rt), succeeded);
     world.nothing_left_this_computer();
 }
 

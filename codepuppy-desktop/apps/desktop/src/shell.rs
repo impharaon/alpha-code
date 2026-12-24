@@ -20,9 +20,10 @@ use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
 use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime,
-    Titlebar, Tx, WindowSpec, col, open_window,
+    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent, KeyPlatform, MenuItem,
+    Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
+use codepuppy_ui::system::FailureKind;
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Column, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message, ModeButton,
     NativeSlots, Node, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts, dress_app, name_menus,
@@ -320,6 +321,8 @@ pub struct WindowShell {
     drawn: Cell<bool>,
     /// What runs beside it from then on, and since when it waits.
     once_drawn: Option<(Instant, Arc<dyn Fn() + Send + Sync>)>,
+    /// A dialog of the system is open.
+    has_dialog: bool,
 }
 
 impl WindowShell {
@@ -335,6 +338,7 @@ impl WindowShell {
             slots: NativeSlots::default(),
             drawn: Cell::new(false),
             once_drawn: None,
+            has_dialog: false,
         }
     }
 
@@ -517,6 +521,22 @@ impl WindowShell {
         }
     }
 
+    /// Lets the user choose the folder an automation works in, when the page asks for that. While a dialog is
+    /// open another one is not asked for: the first press is what it answers.
+    fn ask_for_project(&mut self, tx: &mut Tx) {
+        let Some(automation) = self.host.take_project_question(self.window).filter(|_| !self.has_dialog) else {
+            return;
+        };
+        let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
+        let title = I18nCatalog::new(locale).text(Message::AutomationProjectTitle).to_owned();
+        self.has_dialog = true;
+        let options = FileDialogOptions { title, ..FileDialogOptions::default() };
+        tx.open_folder(options, move |shell: &mut Self, chosen, _| {
+            shell.has_dialog = false;
+            shell.host.project_chosen(shell.window, automation, chosen.map_err(|error| error.kind()));
+        });
+    }
+
     /// Runs a command picked in the menu. Picked while no window is shown, it shows the one it ran in.
     fn take_menu(&self, command: Command) {
         let taken = self.host.run_command(self.window, command);
@@ -683,7 +703,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 
 /// Redraws a window when another window, a background write or a memory read changed what it
 /// shows. The automations are due whatever page is open, so every window keeps them going.
-fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
+fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     let is_due = |(since, _): &mut (Instant, _)| shell.drawn.get() || since.elapsed() > DRAWN_WITHIN;
     if let Some((_, work)) = shell.once_drawn.take_if(is_due) {
         std::thread::Builder::new().name(String::from("once-drawn")).spawn(move || work()).ok();
@@ -692,6 +712,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
         shell.take_launch(launch);
     }
     shell.host.run_due_work();
+    shell.ask_for_project(tx);
     shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();

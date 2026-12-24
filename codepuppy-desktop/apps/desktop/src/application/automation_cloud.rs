@@ -1,0 +1,557 @@
+//! Automations the cloud starts, also while this computer is off. The cloud is asked first and the ledger
+//! follows what it said; what the ledger then cannot hold is taken back in the cloud. What ran there is read
+//! while the application is open, and the files it made are saved in the project.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use codepuppy_automation::{
+    AutomationTask, CloudJobState, CloudPlace, CloudRun, GONE, ScheduleSpec, TaskEdit, TaskOptions, cloud_cron,
+};
+use codepuppy_cloud::schedules::{FiredJob, JobFile, KeptSchedule, ScheduleForm};
+use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
+use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId};
+use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_platform::network::cloud::output::ProjectFolder;
+
+use super::automation::{AutomationEffect, AutomationJob, AutomationScope, LedgerChange};
+use super::automation_page::Press;
+use super::cloud::CloudDesk;
+use super::sidecar_answers::linked;
+use super::*;
+
+/// Characters the cloud takes for a name.
+const NAME_CHARS: usize = 64;
+/// How often the cloud is asked for its schedules and what ran while a window shows them, and otherwise.
+const LOOK_EVERY: Duration = Duration::from_secs(60);
+const LOOK_SELDOM: Duration = Duration::from_secs(900);
+
+/// What became of a request to the cloud, and what the ledger is told of it.
+type Said<T> = Result<T, CloudError>;
+
+/// Why the cloud did not do something, in words of the automations.
+fn refusal(error: CloudError) -> HostError {
+    let words = match &error {
+        CloudError::Refused(CloudFailure::InvalidRequest { code }) => match code.as_deref() {
+            Some("schedule_limit_reached") => Message::AutomationCloudLimit,
+            Some("schedule_name_invalid") => Message::AutomationCloudName,
+            Some("schedule_cron_invalid") => Message::AutomationCloudCron,
+            Some("schedule_interval_too_tight") => Message::AutomationCloudTooTight,
+            Some("control_envelope_too_large") => Message::AutomationCloudTooLong,
+            _ => Message::AutomationCloudRefused,
+        },
+        CloudError::Refused(CloudFailure::NotFound) => Message::AutomationCloudGone,
+        CloudError::Refused(CloudFailure::RateLimited) => Message::AutomationCloudRateLimited,
+        CloudError::Unreachable => Message::AutomationCloudNoAnswer,
+        _ => return error.into(),
+    };
+    HostError::OperationRefused(words)
+}
+
+fn place_of(kept: &KeptSchedule) -> CloudPlace {
+    CloudPlace {
+        schedule: kept.id.clone(),
+        enabled: kept.enabled,
+        next_due: kept.next_fire_at,
+        stopped_by: kept.stopped_by.clone(),
+    }
+}
+
+fn is_gone(place: &CloudPlace) -> bool {
+    place.stopped_by.as_deref() == Some(GONE)
+}
+
+/// What the cloud is told of an automation.
+fn form(name: &str, schedule: &ScheduleSpec, prompt: &str) -> Result<ScheduleForm, HostError> {
+    let cron = cloud_cron(schedule).ok_or(HostError::OperationRefused(Message::AutomationCloudInterval))?;
+    let name = name.trim().chars().take(NAME_CHARS).collect();
+    Ok(ScheduleForm { name, cron, question: prompt.to_owned() })
+}
+
+/// One schedule the cloud is to switch.
+struct Turn {
+    id: AutomationId,
+    schedule: CloudScheduleId,
+    on: bool,
+}
+
+/// Switches all of `turns` or none. What stands otherwise than before is returned in any case: a schedule
+/// that could not be switched back stays as the cloud has it.
+fn turn_all(desk: &CloudDesk, turns: Vec<Turn>) -> (Vec<(AutomationId, CloudPlace)>, Said<()>) {
+    let turn = |schedule: &CloudScheduleId, on| desk.run(|jobs, plan, ctx| jobs.turn_schedule(schedule, on, plan, ctx));
+    let mut turned: Vec<(Turn, CloudPlace)> = Vec::new();
+    let mut failure = None;
+    for next in turns {
+        match turn(&next.schedule, next.on) {
+            Ok(kept) => turned.push((next, place_of(&kept))),
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    let Some(error) = failure else {
+        return (turned.into_iter().map(|(turn, place)| (turn.id, place)).collect(), Ok(()));
+    };
+    let stand = turned.into_iter().map(|(Turn { id, schedule, on }, place)| {
+        let back = turn(&schedule, !on);
+        (id, back.map_or(place, |kept| place_of(&kept)))
+    });
+    (stand.collect(), Err(error))
+}
+
+/// What the cloud says about its schedules and the runs it made.
+struct News {
+    places: Vec<CloudPlace>,
+    runs: Vec<CloudRun>,
+}
+
+/// The automation of a schedule, as the ledger had it when the cloud was asked.
+struct Kept {
+    automation: AutomationId,
+    project: Option<CanonicalDirectory>,
+}
+
+/// Reads the schedules and what ran since `since`, and saves the files of the runs that ended. A job in `known`
+/// is on the record already.
+fn look(
+    desk: &CloudDesk,
+    since: UtcTimestamp,
+    tasks: &BTreeMap<CloudScheduleId, Kept>,
+    known: &[CloudJobId],
+) -> Said<News> {
+    let kept = desk.run(|jobs, plan, ctx| jobs.schedules(plan, ctx))?;
+    let fired = desk.run(|jobs, plan, ctx| jobs.fired_jobs(since, plan, ctx))?;
+    let mut runs = Vec::new();
+    for FiredJob { schedule, job, at } in fired {
+        let Some(task) = tasks.get(&schedule).filter(|_| !known.contains(&job)) else { continue };
+        let run = CloudRun {
+            job: job.clone(),
+            automation: task.automation.clone(),
+            at,
+            state: CloudJobState::Queued,
+            files: Vec::new(),
+            missing: 0,
+        };
+        let state = match desk.run(|jobs, plan, ctx| jobs.query(&job, plan, ctx)) {
+            Ok(status) => linked(&status).state,
+            // The cloud keeps no job for ever, and what it made is gone with it.
+            Err(CloudError::Refused(CloudFailure::NotFound)) => CloudJobState::Failed,
+            Err(_) => CloudJobState::Queued,
+        };
+        runs.push(if state == CloudJobState::Completed {
+            save_files(desk, run, task.project.as_ref())
+        } else {
+            CloudRun { state, ..run }
+        });
+    }
+    Ok(News { places: kept.iter().map(place_of).collect(), runs })
+}
+
+/// Saves the files `run` made in its project. Without an answer the run has not ended for this computer, so it
+/// is asked about again.
+fn save_files(desk: &CloudDesk, run: CloudRun, project: Option<&CanonicalDirectory>) -> CloudRun {
+    let listed = match desk.run(|jobs, plan, ctx| jobs.job_files(&run.job, plan, ctx)) {
+        Ok(listed) => listed,
+        Err(CloudError::Refused(_)) => Vec::new(),
+        Err(_) => return CloudRun { state: CloudJobState::Running, ..run },
+    };
+    let folder = project.and_then(|project| ProjectFolder::open(Path::new(project.as_str())).ok());
+    let (mut files, mut missing) = (Vec::new(), 0);
+    for (index, JobFile { name, artifact }) in listed.iter().enumerate() {
+        let named = file_name(name).unwrap_or_else(|| artifact.id().to_owned());
+        let below = |name: &str| format!(".codepuppy/runs/{}/artifacts/{name}", run.job.as_str());
+        // Two files of one name are two files.
+        let path = Some(below(&named)).filter(|path| !files.contains(path));
+        let path = path.unwrap_or_else(|| below(&format!("{}-{named}", index + 1)));
+        let output = folder.as_ref().and_then(|folder| folder.output(&path).ok());
+        let Some(output) = output else {
+            missing += 1;
+            continue;
+        };
+        match desk.file(artifact) {
+            Ok(bytes) if output.write(&bytes).is_ok() => files.push(path),
+            Err(CloudError::Unreachable) => return CloudRun { state: CloudJobState::Running, ..run },
+            _ => missing += 1,
+        }
+    }
+    CloudRun { state: CloudJobState::Completed, files, missing, ..run }
+}
+
+/// The last part of what the cloud calls a file; `None` when that is no name of a file here.
+fn file_name(name: &str) -> Option<String> {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    let is_name = !last.is_empty() && !last.starts_with('.') && last.len() <= 200;
+    (is_name && !last.chars().any(|character| character.is_control() || character == ':')).then(|| last.to_owned())
+}
+
+type AskCloud<T> = Box<dyn FnOnce(&CloudDesk) -> Said<T> + Send>;
+type Answered = Box<dyn FnOnce(&mut Own<'_, AutomationScope>, Result<(), HostError>) -> Option<HostError> + Send>;
+
+/// One press that the cloud answers first.
+struct Asked<T> {
+    window: WindowId,
+    press: Press,
+    /// Asks the cloud.
+    work: AskCloud<T>,
+    /// Writes what it said into the ledger.
+    record: Box<dyn FnOnce(T) -> LedgerChange + Send>,
+    /// The schedule to end when that cannot be written.
+    undo: fn(&T) -> Option<CloudScheduleId>,
+    settled: Answered,
+}
+
+/// Nothing of it is taken back.
+const fn stays<T>(_: &T) -> Option<CloudScheduleId> {
+    None
+}
+
+impl HostCore {
+    /// Asks the cloud what `asked` says, and has the ledger follow. Neither depends on an engine or a window.
+    fn ask_cloud<T: Send + 'static>(&mut self, asked: Asked<T>) -> Result<(), HostError> {
+        let Asked { window, press, work, record, undo, settled } = asked;
+        let desk = self.free_cloud_desk()?;
+        let lost = press.clone();
+        let work = move || -> Settle<AutomationScope> {
+            let said = work(&desk);
+            Box::new(move |own, _, effects| {
+                effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
+                let said = match said {
+                    Ok(said) => said,
+                    Err(error) => {
+                        let failure = settled(own, Err(refusal(error)));
+                        own.end_press(Some(window), Some(&press));
+                        return failure;
+                    }
+                };
+                let made = undo(&said);
+                let (unwritten, unheard, ended) = (made.clone(), made, press.clone());
+                let job = AutomationJob {
+                    window: Some(window),
+                    press: Some(press),
+                    change: record(said),
+                    settled: Box::new(move |own, effects, result| {
+                        if let Some(made) = unwritten.filter(|_| result.is_err()) {
+                            effects.look_again(AutomationEffect::EndSchedule(made));
+                        }
+                        settled(own, result.map_err(HostError::from))
+                    }),
+                };
+                let job = own.job(job, None).within(&[]).if_lost(move |own, _, effects| {
+                    own.end_press(Some(window), Some(&ended));
+                    effects.look_again(AutomationEffect::ReadBack);
+                    if let Some(made) = unheard {
+                        effects.look_again(AutomationEffect::EndSchedule(made));
+                    }
+                });
+                effects.go_on(job);
+                None
+            })
+        };
+        let job = Job::on(LaneName::Cloud, work).asked_in(window).within(&[]);
+        Ok(self.submit(job.if_lost(move |own, _, _| own.end_press(Some(window), Some(&lost))))?)
+    }
+
+    /// The automation `id` as `window` wants it: with the changes that are still on their way.
+    fn cloud_form(&self, window: WindowId, id: &AutomationId) -> Result<ScheduleForm, HostError> {
+        let task = self.automations().service().and_then(|service| service.task(id));
+        let task = task.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
+        let mut edit = TaskEdit::default();
+        let page = self.windows.get(&window).and_then(|state| state.parts.automation().page(id));
+        page.into_iter().flat_map(|page| page.under_way()).for_each(|change| change.add_to(&mut edit));
+        form(
+            edit.name.as_deref().unwrap_or(&task.name),
+            edit.schedule.as_ref().unwrap_or(&task.schedule),
+            edit.prompt.as_deref().unwrap_or(&task.prompt),
+        )
+    }
+
+    /// Whether the cloud is to start an automation that is switched on or off.
+    fn is_wanted(&self, enabled: bool) -> bool {
+        enabled && !self.automations().service().is_some_and(codepuppy_automation::AutomationService::paused)
+    }
+
+    /// Makes `task` in the cloud, and then here.
+    pub(super) fn make_in_cloud(
+        &mut self,
+        window: WindowId,
+        task: AutomationTask,
+        project: Option<CanonicalDirectory>,
+        options: TaskOptions,
+    ) -> Result<(), HostError> {
+        let form = form(&task.name, &task.schedule, &task.prompt)?;
+        let (id, on) = (task.id.clone(), self.is_wanted(task.enabled));
+        let made = id.clone();
+        self.ask_cloud(Asked {
+            window,
+            press: Press::Make,
+            work: Box::new(move |desk| desk.run(|jobs, plan, ctx| jobs.make_schedule(&form, on, plan, ctx))),
+            record: Box::new(move |kept| {
+                Box::new(move |host, ids, clock| {
+                    host.in_ledger(ids, clock, |service, ctx| {
+                        service.upsert_task_in(task, project, options, ctx)?;
+                        let moved = service.move_task(&id, Some(place_of(&kept)), ctx);
+                        if moved.is_err() {
+                            // Here it would start by itself, which nobody asked for.
+                            service.delete_task(&id, ctx).ok();
+                        }
+                        moved
+                    })
+                })
+            }),
+            undo: |kept| Some(kept.id.clone()),
+            settled: Box::new(move |own, result| own.made(window, made, result)),
+        })
+    }
+
+    /// Has the cloud start the automation `id` from now on.
+    pub(super) fn move_to_cloud(&mut self, window: WindowId, id: AutomationId, ticket: u64) -> Result<(), HostError> {
+        let form = self.cloud_form(window, &id)?;
+        let enabled =
+            self.automations().service().and_then(|service| service.task(&id)).is_some_and(|task| task.enabled);
+        let on = self.is_wanted(enabled);
+        self.ask_cloud(Asked {
+            window,
+            press: Press::Save(ticket),
+            work: Box::new(move |desk| desk.run(|jobs, plan, ctx| jobs.make_schedule(&form, on, plan, ctx))),
+            record: Box::new(move |kept| {
+                Box::new(move |host, ids, clock| {
+                    host.in_ledger(ids, clock, |service, ctx| service.move_task(&id, Some(place_of(&kept)), ctx))
+                })
+            }),
+            undo: |kept| Some(kept.id.clone()),
+            settled: Box::new(move |own, result| own.saved(window, ticket, result)),
+        })
+    }
+
+    /// Has this computer start the automation `id` again, which the cloud keeps at `place`.
+    pub(super) fn move_home(
+        &mut self,
+        window: WindowId,
+        id: AutomationId,
+        place: CloudPlace,
+        ticket: u64,
+    ) -> Result<(), HostError> {
+        self.ask_cloud(Asked {
+            window,
+            press: Press::Save(ticket),
+            work: Box::new(move |desk| desk.run(|jobs, plan, ctx| jobs.end_schedule(&place.schedule, plan, ctx))),
+            record: Box::new(move |()| {
+                Box::new(move |host, ids, clock| {
+                    host.in_ledger(ids, clock, |service, ctx| service.move_task(&id, None, ctx))
+                })
+            }),
+            undo: stays,
+            settled: Box::new(move |own, result| own.saved(window, ticket, result)),
+        })
+    }
+
+    /// Changes the automation `id`, which the cloud keeps at `place`, as `edit` says.
+    pub(super) fn change_in_cloud(
+        &mut self,
+        window: WindowId,
+        id: AutomationId,
+        place: CloudPlace,
+        edit: TaskEdit,
+        ticket: u64,
+    ) -> Result<(), HostError> {
+        let form = self.cloud_form(window, &id)?;
+        self.ask_cloud(Asked {
+            window,
+            press: Press::Save(ticket),
+            work: Box::new(move |desk| {
+                desk.run(|jobs, plan, ctx| jobs.change_schedule(&place.schedule, &form, plan, ctx))
+            }),
+            record: Box::new(move |kept| {
+                Box::new(move |host, ids, clock| {
+                    host.in_ledger(ids, clock, |service, ctx| {
+                        service.update_task(&id, edit, ctx)?;
+                        service.move_task(&id, Some(place_of(&kept)), ctx)
+                    })
+                })
+            }),
+            undo: stays,
+            settled: Box::new(move |own, result| own.saved(window, ticket, result)),
+        })
+    }
+
+    /// Switches the automation `id` on or off, where it is kept. One the cloud does not have any more is made
+    /// there again when it is switched on.
+    pub(super) fn turn_automation(
+        &mut self,
+        window: WindowId,
+        id: AutomationId,
+        enabled: bool,
+    ) -> Result<(), HostError> {
+        let press = Press::Enable(id.clone());
+        let place = self.automations().service().and_then(|service| service.cloud_place(&id)).cloned();
+        let on = self.is_wanted(enabled);
+        let Some(place) = place.filter(|place| on || !is_gone(place)) else {
+            return self.automation_job(AutomationJob::pressed(window, press, move |host, ids, clock| {
+                host.set_enabled(&id, enabled, ids, clock)
+            }));
+        };
+        let anew = if is_gone(&place) { Some(self.cloud_form(window, &id)?) } else { None };
+        self.ask_cloud(Asked {
+            window,
+            press,
+            work: Box::new(move |desk| {
+                desk.run(|jobs, plan, ctx| match &anew {
+                    Some(form) => jobs.make_schedule(form, on, plan, ctx).map(|kept| (kept, true)),
+                    None => jobs.turn_schedule(&place.schedule, on, plan, ctx).map(|kept| (kept, false)),
+                })
+            }),
+            record: Box::new(move |(kept, _)| {
+                Box::new(move |host, ids, clock| {
+                    host.in_ledger(ids, clock, |service, ctx| {
+                        service.set_enabled(&id, enabled, ctx)?;
+                        service.move_task(&id, Some(place_of(&kept)), ctx)
+                    })
+                })
+            }),
+            undo: |(kept, is_new)| is_new.then(|| kept.id.clone()),
+            settled: Box::new(|_, result| result.err()),
+        })
+    }
+
+    /// Pauses all automations or lets them go on. The cloud switches all of its own or none.
+    pub(super) fn pause_automations(&mut self, window: WindowId, paused: bool) -> Result<(), HostError> {
+        let service = self.automations().service();
+        let turns = service.into_iter().flat_map(|service| {
+            service.in_the_cloud().filter_map(|(id, place)| {
+                let on = service.task(id)?.enabled && !paused;
+                // One the cloud stopped by itself waits for the user to look at it.
+                let turns = place.enabled != on && place.stopped_by.is_none();
+                turns.then(|| Turn { id: id.clone(), schedule: place.schedule.clone(), on })
+            })
+        });
+        let turns: Vec<_> = turns.collect();
+        if turns.is_empty() {
+            return self.automation_job(AutomationJob::pressed(window, Press::PauseAll, move |host, ids, clock| {
+                host.set_paused(paused, ids, clock)
+            }));
+        }
+        let refused = Arc::new(Mutex::new(None));
+        let why = Arc::clone(&refused);
+        self.ask_cloud(Asked {
+            window,
+            press: Press::PauseAll,
+            work: Box::new(move |desk| {
+                let (stand, turned) = turn_all(desk, turns);
+                let is_done = turned.is_ok();
+                *refused.lock().unwrap_or_else(PoisonError::into_inner) = turned.err();
+                Ok((stand, is_done))
+            }),
+            record: Box::new(move |(stand, is_done)| {
+                Box::new(move |host, ids, clock| {
+                    host.in_ledger(ids, clock, |service, ctx| {
+                        for (id, place) in stand {
+                            service.move_task(&id, Some(place), ctx)?;
+                        }
+                        if is_done { service.set_paused(paused, ctx) } else { Ok(()) }
+                    })
+                })
+            }),
+            undo: stays,
+            settled: Box::new(move |_, result| {
+                let refused = why.lock().unwrap_or_else(PoisonError::into_inner).take();
+                refused.map(refusal).or(result.err())
+            }),
+        })
+    }
+
+    /// Removes the automation `id`, from the cloud first when that keeps it: it would go on there.
+    pub(super) fn remove_automation(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
+        let place = self.automations().service().and_then(|service| service.cloud_place(&id)).cloned();
+        let Some(place) = place.filter(|place| !is_gone(place)) else { return self.delete_automation(window, id) };
+        let gone = id.clone();
+        self.ask_cloud(Asked {
+            window,
+            press: Press::Remove(id.clone()),
+            work: Box::new(move |desk| desk.run(|jobs, plan, ctx| jobs.end_schedule(&place.schedule, plan, ctx))),
+            record: Box::new(move |()| Box::new(move |host, ids, clock| host.delete(&id, ids, clock))),
+            undo: stays,
+            settled: Box::new(move |own, result| {
+                if result.is_ok() {
+                    own.left_by_all(&gone);
+                }
+                result.err()
+            }),
+        })
+    }
+
+    /// Ends a schedule that no automation has. Without an answer it stays, and the cloud goes on with it.
+    pub(super) fn end_schedule(&mut self, schedule: CloudScheduleId) {
+        let Ok(desk) = self.free_cloud_desk() else { return };
+        let end = move |desk: &CloudDesk| desk.run(|jobs, plan, ctx| jobs.end_schedule(&schedule, plan, ctx)).ok();
+        self.submit_cloud::<AutomationScope, _>(None, desk, end, |_, _, _| None).ok();
+    }
+
+    /// Reads now and then how the cloud keeps the automations and what it ran. Returns whether it asked.
+    pub(super) fn follow_cloud_schedules(&mut self) -> bool {
+        let view = self.automations();
+        let Some(service) = view.service() else { return false };
+        let tasks: BTreeMap<_, _> = service
+            .in_the_cloud()
+            .map(|(id, place)| {
+                let project = service.workspace_directory(id).cloned();
+                (place.schedule.clone(), Kept { automation: id.clone(), project })
+            })
+            .collect();
+        let is_asked_for = !tasks.is_empty() && !self.windows.ids().is_empty() && self.start.account_known();
+        if !is_asked_for || (self.account.service().is_some() && self.account.signed_in().is_none()) {
+            return false;
+        }
+        let since = service.cloud_runs_since(self.kernel.clock.now_utc());
+        let ended = |id: &AutomationId| {
+            let runs = service.cloud_history(id).filter(|run| run.state.is_terminal());
+            runs.map(|run| run.job.clone()).collect::<Vec<_>>()
+        };
+        let known: Vec<_> = tasks.values().flat_map(|task| ended(&task.automation)).collect();
+        let is_shown = !self.windows.on_page(Surface::Automations).is_empty();
+        let pause = if is_shown { LOOK_EVERY } else { LOOK_SELDOM };
+        let Some(turn) = view.take_schedule_look(self.kernel.clock.as_ref(), self.account.epoch(), pause) else {
+            return false;
+        };
+        let Ok(desk) = self.free_cloud_desk() else { return false };
+        let work = move || -> Settle<AutomationScope> {
+            let news = look(&desk, since, &tasks, &known);
+            Box::new(move |own, standing, effects| {
+                effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
+                // Of the schedules of another account this one knows nothing.
+                let News { places, runs } = news.ok().filter(|_| standing.is_current())?;
+                let mut job = AutomationJob::unasked(move |host, ids, clock| {
+                    host.in_ledger(ids, clock, |service, ctx| {
+                        service.cloud_has(&places, ctx);
+                        service.record_cloud_runs(runs, ctx)
+                    })
+                });
+                job.settled = Box::new(move |_, _, _| {
+                    drop(turn);
+                    None
+                });
+                effects.go_on(own.job(job, None));
+                None
+            })
+        };
+        self.submit(Job::on(LaneName::Cloud, work).within(&[Scope::Account])).is_ok()
+    }
+
+    /// Shows the first file the cloud made in the run `job`, in the project it was saved in.
+    pub(super) fn open_cloud_files(&mut self, window: WindowId, job: &CloudJobId) -> Result<(), HostError> {
+        let service = self.automations().service();
+        let known = service.and_then(|service| {
+            let run = service.cloud_run(job)?;
+            Some((service.workspace_directory(&run.automation)?.clone(), run.files.first()?.clone()))
+        });
+        let (project, file) = known.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::NoReport))?;
+        if self.chat_folder(window).as_ref() == Some(&project) {
+            self.show_project_file(window, file);
+            return Ok(());
+        }
+        self.on_automation_page(window, |part| part.awaited_file = Some(file));
+        self.go_to_folder(window, project, None);
+        Ok(())
+    }
+}

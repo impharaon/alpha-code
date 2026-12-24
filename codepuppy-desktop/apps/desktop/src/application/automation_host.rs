@@ -15,19 +15,19 @@
 //! [`ScheduleWatch`] is what the schedule's poll remembers. The poll reads the published copy of the
 //! state and never the host itself, which a worker may be holding while it talks to the engine.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
     BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, RecoveredRun, RunPhase,
-    RunRecord, ScheduleSpec, Snapshot, StageRequest, StagedProbe, TaskEdit, TaskOptions, TurnOutcome, UnattendedRun,
+    RunRecord, Snapshot, StageRequest, StagedProbe, TaskEdit, TaskOptions, TurnOutcome, UnattendedRun,
     UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
-    AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef,
-    WindowId,
+    AccountEpoch, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId,
+    StagedPromptRef,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, LeaseGeneration, LeaseOwner, MutationFailure};
@@ -36,7 +36,6 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_engine::UnattendedDelivery;
 use codepuppy_engine::sidecar_wire::UnattendedSession;
 use codepuppy_platform::{RootOwnership, WakeDetector};
-use feature_automation::TaskField;
 
 use super::automation_wakes::WakePlan;
 use crate::composition::engine::{DirectoryOpened, EngineDemand, EngineRuntimePorts, HeldEngine, LazyEngine};
@@ -55,60 +54,6 @@ pub(crate) const CLOUD_EVERY: Duration = Duration::from_secs(15);
 pub(crate) const ZONE_EVERY: Duration = Duration::from_secs(600);
 /// How long an engine may take to say that it knows which runs nobody attends.
 const UNATTENDED_WITHIN: Duration = Duration::from_secs(10);
-
-/// The schedules a new automation can be made with: every hour, every day and every week from the
-/// moment it is made.
-pub(crate) const NEW_SCHEDULES: [ScheduleSpec; 3] = [
-    ScheduleSpec::Interval { every_minutes: 60 },
-    ScheduleSpec::Interval { every_minutes: 24 * 60 },
-    ScheduleSpec::Interval { every_minutes: 7 * 24 * 60 },
-];
-
-/// The automation a window is about to make.
-pub struct NewAutomation {
-    /// What it is told to do: what was typed for it, or the message of the window's chat while
-    /// nothing was.
-    pub(crate) typed: String,
-    pub(crate) message: String,
-    /// Index of its schedule in [`NEW_SCHEDULES`].
-    pub(crate) schedule: usize,
-}
-
-/// A change of an automation a window writes and has not saved.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskDraft {
-    pub(crate) id: AutomationId,
-    pub(crate) name: String,
-    pub(crate) prompt: String,
-    /// Which of the two the page's text field holds now.
-    pub(crate) field: TaskField,
-    /// The schedules on offer: the one it has, then those of a new automation.
-    pub(crate) schedules: Vec<ScheduleSpec>,
-    /// Index of the chosen one.
-    pub(crate) schedule: usize,
-    /// What the text field held for a new automation, given back when the change is done.
-    pub(crate) set_aside: String,
-}
-
-impl TaskDraft {
-    fn of(task: &AutomationTask, set_aside: String) -> Self {
-        let mut schedules = NEW_SCHEDULES.to_vec();
-        let schedule = schedules.iter().position(|offered| *offered == task.schedule).unwrap_or_else(|| {
-            schedules.insert(0, task.schedule.clone());
-            0
-        });
-        let (id, name, prompt) = (task.id.clone(), task.name.clone(), task.prompt.clone());
-        Self { id, name, prompt, field: TaskField::Instructions, schedules, schedule, set_aside }
-    }
-
-    /// The text the page's field stands for.
-    pub(crate) fn text(&mut self) -> &mut String {
-        match self.field {
-            TaskField::Name => &mut self.name,
-            TaskField::Instructions => &mut self.prompt,
-        }
-    }
-}
 
 /// Why an automation action did not take effect.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -358,6 +303,10 @@ struct Watched {
     registered: Option<(Arc<WakePlan>, Result<(), SystemFailure>)>,
     /// Runs that ended and that the user has not been told of.
     ended: Vec<EndedRun>,
+    /// The cloud is being asked how it keeps the automations.
+    looking: bool,
+    /// When it was last asked, and for which account.
+    looked: Option<(AccountEpoch, MonotonicInstant)>,
 }
 
 impl ScheduleWatch {
@@ -407,6 +356,15 @@ impl Drop for CloudTurn {
     }
 }
 
+/// One look at how the cloud keeps the automations, on its way. The next one waits until this is dropped.
+pub(crate) struct ScheduleLook(Arc<ScheduleWatch>);
+
+impl Drop for ScheduleLook {
+    fn drop(&mut self) {
+        self.0.watched().looking = false;
+    }
+}
+
 /// The system on its way to be told when to start the application. The next plan waits until this is dropped.
 pub(crate) struct WakeTurn {
     pub(crate) plan: Arc<WakePlan>,
@@ -448,24 +406,12 @@ pub struct AutomationHost {
     /// then what is due.
     wakes: Option<Arc<WakePlan>>,
     watch: Arc<ScheduleWatch>,
-    writing: WindowsWriting,
 }
 
 /// What a scheduled run needs its engine for.
 const SCHEDULED: EngineDemand = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
 /// What a run the user starts needs it for.
 const BY_HAND: EngineDemand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
-
-/// What a window writes on the automations page.
-#[derive(Debug, Default)]
-struct Writing {
-    /// The schedule of the automation it is about to make, as an index into [`NEW_SCHEDULES`].
-    schedule: usize,
-    change: Option<TaskDraft>,
-}
-
-/// What each window writes. Every copy of the state shares it.
-type WindowsWriting = Arc<Mutex<BTreeMap<WindowId, Writing>>>;
 
 /// A copy of the automation state for reading: pages and snapshots read it while a change may be
 /// running on the host's background worker, so drawing never waits for the ledger.
@@ -476,7 +422,6 @@ pub struct AutomationView {
     zone: LocalZone,
     wakes: Option<Arc<WakePlan>>,
     watch: Arc<ScheduleWatch>,
-    writing: WindowsWriting,
 }
 
 impl AutomationHost {
@@ -510,7 +455,6 @@ impl AutomationHost {
             zone: LocalZone::default(),
             wakes: None,
             watch: Arc::default(),
-            writing: Arc::default(),
         }
     }
 
@@ -538,16 +482,16 @@ impl AutomationHost {
         self.with(false, ids, clock, |_, _| Ok(()))
     }
 
-    /// Whether an automation is switched on, so the schedule has something to run.
+    /// Whether an automation is switched on that is started here, so the schedule has something to run.
     pub(crate) fn has_enabled_schedule(&self) -> bool {
-        self.service.as_ref().is_ok_and(|service| service.snapshot().tasks.iter().any(|task| task.enabled))
+        let is_ours = |service: &AutomationService, task: &AutomationTask| service.cloud_place(&task.id).is_none();
+        self.service.as_ref().is_ok_and(|service| service.tasks().any(|task| task.enabled && is_ours(service, task)))
     }
 
     /// Reads the ledger again after the data root was emptied: whatever it holds now is the state,
-    /// and nothing is written. No change of an automation that was there before survives.
+    /// and nothing is written.
     pub fn reload(&mut self) {
         self.service = AutomationService::load(self.storage.as_ref());
-        self.writing.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.recovered.clear();
         self.plan_wakes();
     }
@@ -560,7 +504,6 @@ impl AutomationHost {
             zone: self.zone.clone(),
             wakes: self.wakes.clone(),
             watch: Arc::clone(&self.watch),
-            writing: Arc::clone(&self.writing),
         }
     }
 
@@ -575,6 +518,16 @@ impl AutomationHost {
 
     pub fn run(&self, run: &AutomationRunId) -> Option<RunRecord> {
         self.service.as_ref().ok().and_then(|service| service.run(run).cloned())
+    }
+
+    /// Changes what the ledger says, which needs no engine.
+    pub(crate) fn in_ledger<T>(
+        &mut self,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+        act: impl FnOnce(&mut AutomationService, &AutomationContext<'_>) -> Result<T, DomainError>,
+    ) -> Result<T, AutomationError> {
+        self.with(false, ids, clock, act)
     }
 
     fn with<T>(
@@ -836,36 +789,15 @@ impl AutomationView {
         self.service.as_ref().ok()
     }
 
-    /// The schedule `window` chose for the automation it is about to make; the first one until it did.
-    pub(crate) fn chosen_schedule(&self, window: WindowId) -> usize {
-        self.writing().get(&window).map(|writing| writing.schedule).unwrap_or_default()
+    /// Whether the ledger was read, so that what is not in it is not there.
+    pub(crate) const fn is_read(&self) -> bool {
+        self.wakes.is_some()
     }
 
-    /// `window` chose the schedule at `index` of [`NEW_SCHEDULES`].
-    pub(crate) fn choose_schedule(&self, window: WindowId, index: usize) {
-        self.writing().entry(window).or_default().schedule = index;
-    }
-
-    fn writing(&self) -> MutexGuard<'_, BTreeMap<WindowId, Writing>> {
-        self.writing.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// `window` starts to change `task`. `typed` is what its text field holds now.
-    pub(crate) fn start_change(&self, window: WindowId, task: &AutomationTask, typed: String) {
-        let mut writing = self.writing();
-        let change = &mut writing.entry(window).or_default().change;
-        let set_aside = change.take().map_or(typed, |earlier| earlier.set_aside);
-        *change = Some(TaskDraft::of(task, set_aside));
-    }
-
-    /// The change `window` writes, as it was left when its text field was last put away.
-    pub(crate) fn change(&self, window: WindowId) -> Option<TaskDraft> {
-        self.writing().get(&window)?.change.clone()
-    }
-
-    /// Goes on with `change`, or with none.
-    pub(crate) fn put_change(&self, window: WindowId, change: Option<TaskDraft>) {
-        self.writing().entry(window).or_default().change = change;
+    /// Whether the system does not start the application when something is due, because the user or somebody
+    /// who manages the computer does not let it.
+    pub(crate) fn may_not_wake(&self) -> bool {
+        matches!(&self.watch.watched().registered, Some((_, Err(SystemFailure::NotPermitted))))
     }
 
     /// Why nothing can run while the ledger is unreadable.
@@ -940,6 +872,24 @@ impl AutomationView {
     /// The cloud jobs unfinished runs wait for.
     pub(crate) fn awaited_cloud_jobs(&self) -> Vec<CloudJobId> {
         self.service.as_ref().map_or_else(|_| Vec::new(), |service| service.awaited_cloud_jobs().cloned().collect())
+    }
+
+    /// The next look at how the cloud keeps the automations of the account of `epoch`, unless one is on its way
+    /// or was taken less than `pause` ago.
+    pub(crate) fn take_schedule_look(
+        &self,
+        clock: &dyn ClockPort,
+        epoch: AccountEpoch,
+        pause: Duration,
+    ) -> Option<ScheduleLook> {
+        let now = clock.monotonic();
+        let mut watched = self.watch.watched();
+        let last = watched.looked.filter(|(of, _)| *of == epoch).map(|(_, at)| at);
+        if watched.looking || !rested(now, last, pause) {
+            return None;
+        }
+        (watched.looking, watched.looked) = (true, Some((epoch, now)));
+        Some(ScheduleLook(Arc::clone(&self.watch)))
     }
 
     /// The next question to the cloud about them, unless one is on its way or was asked a moment ago.

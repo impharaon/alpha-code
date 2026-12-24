@@ -16,6 +16,11 @@ fn single_line(typed: &str) -> String {
     typed.chars().filter(|c| *c != '\n' && *c != '\r').collect()
 }
 
+/// `current` with what was typed or pasted into `field`.
+fn typed_in(field: PageTextField, current: String, typed: &str) -> String {
+    current + &if field.is_multiline() { typed.to_owned() } else { single_line(typed) }
+}
+
 impl DesktopHost {
     /// The text field that has the focus in `window`, with its text.
     fn edited_field(&self, window: WindowId, focused: Option<&str>) -> Option<(String, EditedField, String)> {
@@ -208,7 +213,8 @@ impl DesktopHost {
     /// The page text field `focused` names in `window`, with its current text.
     fn focused_page_text(&self, window: WindowId, focused: Option<&str>) -> Option<(PageTextField, String)> {
         let core = self.core.borrow();
-        if let Some(asked) = core.elicitation_text(window, focused?).or_else(|| core.option_text(window, focused?)) {
+        let asked = core.elicitation_text(window, focused?).or_else(|| core.option_text(window, focused?));
+        if let Some(asked) = asked.or_else(|| core.automation_text(window, focused?)) {
             return Some(asked);
         }
         let (field, text) = core.windows.get(&window)?.page_text(focused?)?;
@@ -222,7 +228,7 @@ impl DesktopHost {
             PageTextField::CustomProvider(field) => core.type_in_form(window, field, text),
             PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
             PageTextField::Attachment => core.type_attachment(window, text),
-            PageTextField::AutomationPrompt => core.type_automation(window, text),
+            PageTextField::Automation(input) => core.type_automation(window, input, text),
             PageTextField::ChatSearch => core.type_chat_search(window, text),
             PageTextField::Elicitation(asked) => {
                 core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
@@ -314,7 +320,7 @@ impl DesktopHost {
         if let Some((field, current)) = self.focused_page_text(window, focused) {
             let taken = self.compose_in_page(window, field.key(), field.is_secret(), event);
             if let Ime::Commit(text) = event {
-                self.edit_page_text(window, field, current + &single_line(text));
+                self.edit_page_text(window, field, typed_in(field, current, text));
             }
             return taken;
         }
@@ -392,7 +398,8 @@ impl DesktopHost {
         }
         if plain && let Some((field, current)) = self.focused_page_text(window, focused) {
             let edited = match &event.key {
-                Key::Text(typed) => Some(current + &single_line(typed)),
+                Key::Text(typed) => Some(typed_in(field, current, typed)),
+                Key::Enter if field.is_multiline() => Some(current + "\n"),
                 Key::Backspace => {
                     let mut text = current;
                     text.pop();
@@ -448,7 +455,6 @@ pub(super) mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_platform::{ManagedChild, ProcessSpec};
     use codepuppy_ui::host::{A11yRole, Mods, Runtime};
-    use feature_automation::INSTRUCTIONS_INPUT_KEY;
     use feature_conversation::{ATTACHMENT_INPUT, CHAT_SEARCH, COMPOSER, elicitation_input};
     use feature_models::CustomProviderField;
     use feature_workspace::FOLDER_INPUT_KEY;
@@ -501,7 +507,7 @@ pub(super) mod tests {
     fn composition(host: &DesktopHost, window: WindowId, key: &str) -> Option<String> {
         match host.page(window)?.find(key)? {
             Node::Textbox { preedit, .. } => preedit.clone(),
-            _ => None,
+            field => <&codepuppy_ui::components::TextArea>::try_from(field).ok()?.preedit.clone(),
         }
     }
 
@@ -521,7 +527,7 @@ pub(super) mod tests {
             (Surface::Conversation, ATTACHMENT_INPUT, "yan"),
             (Surface::Conversation, CHAT_SEARCH, "yan"),
             (Surface::Conversation, elicitation_input(0), "yan"),
-            (Surface::Automations, INSTRUCTIONS_INPUT_KEY, "yan"),
+            (Surface::Automations, feature_automation::TextInput::Sentence.key(), "yan"),
             (Surface::Models, feature_models::SEARCH_KEY, "yan"),
             (Surface::Models, name, "yan"),
             // An API key is never on screen, not even while it is composed.

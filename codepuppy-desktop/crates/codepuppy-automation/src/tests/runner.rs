@@ -887,7 +887,8 @@ fn a_change_of_one_thing_leaves_the_others_and_is_there_after_a_restart() {
     let options = TaskOptions { notify: false, max_minutes: 60 };
     let ctx = harness.ctx();
     let mut change = |edit| service.update_task(&id, edit, &ctx).unwrap();
-    change(TaskEdit { options: Some(options), ..TaskEdit::default() });
+    change(TaskEdit { notify: Some(false), ..TaskEdit::default() });
+    change(TaskEdit { max_minutes: Some(60), ..TaskEdit::default() });
     change(TaskEdit { project: Some(project.clone()), ..TaskEdit::default() });
     change(TaskEdit { name: Some(String::from("晨报")), ..TaskEdit::default() });
     change(TaskEdit { prompt: Some(String::from("写一份晨报")), ..TaskEdit::default() });
@@ -907,7 +908,7 @@ fn whoever_tells_the_user_hears_once_of_every_run_that_ended_by_itself() {
     let harness = Harness::at(START);
     let mut service = service_with(&harness, brief());
     let id = automation("auto_brief");
-    let quiet = TaskOptions { notify: false, ..TaskOptions::default() };
+    let quiet = TaskEdit { notify: Some(false), ..TaskEdit::default() };
     let run = |service: &mut AutomationService, outcome: TurnOutcome| {
         harness.clock.advance_millis(1);
         let begun = service.run_now(&id, &harness.ctx()).unwrap();
@@ -929,7 +930,7 @@ fn whoever_tells_the_user_hears_once_of_every_run_that_ended_by_itself() {
     let kept = AutomationService::load(&harness.storage).unwrap();
     assert_eq!(kept.run(&run_id).unwrap().summary, Some(summary));
 
-    service.update_task(&id, TaskEdit { options: Some(quiet), ..TaskEdit::default() }, &harness.ctx()).unwrap();
+    service.update_task(&id, quiet, &harness.ctx()).unwrap();
     let failed = run(&mut service, TurnOutcome::Failed);
     assert_eq!(service.run(&failed).unwrap().summary, None);
     assert!(matches!(&service.take_ended()[..], [ended] if !ended.notify && ended.run.run_id == failed));
@@ -979,8 +980,8 @@ fn a_turn_at_work_for_as_long_as_its_task_allows_is_stopped_and_one_that_only_wa
     assert_eq!(service.take_ended().len(), 1, "the user hears of it once");
 
     // The task may give its runs more time, and what the cloud goes on with is not the turn's.
-    let options = TaskOptions { max_minutes: 120, ..TaskOptions::default() };
-    service.update_task(&id, TaskEdit { options: Some(options), ..TaskEdit::default() }, &harness.ctx()).unwrap();
+    let longer = TaskEdit { max_minutes: Some(120), ..TaskEdit::default() };
+    service.update_task(&id, longer, &harness.ctx()).unwrap();
     let begun = service.run_now(&id, &harness.ctx()).unwrap();
     let run_id = started(&begun).0.clone();
     let staged = service.run(&run_id).unwrap().staged.clone();

@@ -302,17 +302,15 @@ function decodeGeneral(value: unknown, allowMissing: boolean): CodePuppySettings
 
 function decodeAppearance(value: unknown, allowMissing: boolean): CodePuppySettings["appearance"] | undefined {
   const source = group(value, allowMissing)
-  if (!source || !keysAllowed(source, ["fontSize", "mono", "sans", "terminal", "colorScheme"])) return
+  if (!source || !keysAllowed(source, ["fontSize", "mono", "sans", "terminal"])) return
   const fontSize = numberValue(source, "fontSize", CODEPUPPY_SETTINGS_DEFAULTS.appearance.fontSize, allowMissing)
   const mono = stringValue(source, "mono", CODEPUPPY_SETTINGS_DEFAULTS.appearance.mono, allowMissing)
   const sans = stringValue(source, "sans", CODEPUPPY_SETTINGS_DEFAULTS.appearance.sans, allowMissing)
   const terminal = stringValue(source, "terminal", CODEPUPPY_SETTINGS_DEFAULTS.appearance.terminal, allowMissing)
-  const colorScheme = stringValue(source, "colorScheme", CODEPUPPY_SETTINGS_DEFAULTS.appearance.colorScheme, allowMissing)
   if (fontSize === INVALID || fontSize < 8 || fontSize > 72) return
-  if (colorScheme !== "system" && colorScheme !== "light" && colorScheme !== "dark") return
   if (mono === INVALID || sans === INVALID || terminal === INVALID) return
   if ([mono, sans, terminal].some((font) => font.length > MAX_FONT_CHARS)) return
-  return { fontSize, mono, sans, terminal, colorScheme }
+  return { fontSize, mono, sans, terminal }
 }
 
 function decodeKeybinds(value: unknown, allowMissing: boolean): Record<string, string> | undefined {

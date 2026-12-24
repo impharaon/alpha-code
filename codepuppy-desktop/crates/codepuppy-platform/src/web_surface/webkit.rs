@@ -105,8 +105,22 @@ struct View {
     store: Object,
     placement: SurfacePlacement,
     page: Option<Rc<Page>>,
+    /// The navigation that loads `page`. WebKit names it when it tells how one ended, which may still be
+    /// that of the page before.
+    navigation: Option<Object>,
+    keyboard: Keyboard,
     /// When its page was last loaded again because its process had ended.
     revived: Option<Instant>,
+}
+
+/// Whether the user types in a view. A view that leaves its window loses the keyboard, and gets it back
+/// when it is there again.
+#[derive(Clone, Copy, Default)]
+struct Keyboard {
+    /// It had it when it was last seen in its window.
+    held: bool,
+    /// It is in its window again and does not have it yet.
+    owed: bool,
 }
 
 thread_local! {
@@ -263,7 +277,9 @@ fn execute(order: Order) {
         Order::Create { handle, policy, events } => {
             if let Some((view, store)) = create(&policy) {
                 let placement = SurfacePlacement::Detached;
-                let open = View { policy: *policy, events, view, store, placement, page: None, revived: None };
+                let (page, navigation, keyboard, revived) = (None, None, Keyboard::default(), None);
+                let open =
+                    View { policy: *policy, events, view, store, placement, page, navigation, keyboard, revived };
                 VIEWS.with_borrow_mut(|views| views.insert(handle, open));
             }
         }
@@ -541,27 +557,40 @@ fn load(handle: WebSurfaceHandle, page: Page) {
     let page = Rc::new(page);
     let kept = open(handle, |open| {
         open.page = Some(Rc::clone(&page));
-        (open.view.clone(), open.store.clone())
+        // Whatever ends from here on until this page is on its way is another one.
+        open.navigation = None;
+        open.store.clone()
     });
-    let Some((view, store)) = kept else { return };
-    let Some(cookie) = &page.cookie else { return visit(&view, &page.url) };
+    let Some(store) = kept else { return };
+    let Some(cookie) = &page.cookie else { return visit(handle, &page) };
     let signed_in = Rc::clone(&page);
-    sign_in(&store, cookie, move || {
-        // Another page may have been asked for since, or the wallet closed.
-        let still = |open: &mut View| open.page.as_ref().is_some_and(|now| Rc::ptr_eq(now, &signed_in));
-        if open(handle, still) == Some(true) {
-            visit(&view, &signed_in.url);
-        }
-    });
+    sign_in(&store, cookie, move || visit(handle, &signed_in));
 }
 
-fn visit(view: &Object, address: &str) {
-    if let (Some(url), Some(requests)) = (url(address), class(c"NSURLRequest")) {
-        // SAFETY: the view keeps the request it is given.
-        unsafe {
-            let request: *mut AnyObject = msg_send![requests, requestWithURL: url.as_ptr()];
-            let _: *mut AnyObject = msg_send![view.as_ptr(), loadRequest: request];
+/// Has the view `handle` go to `page`, if it is still the one it is to show.
+fn visit(handle: WebSurfaceHandle, page: &Rc<Page>) {
+    // Another page may have been asked for since, or the view closed.
+    let still = |open: &mut View| {
+        open.page.as_ref().is_some_and(|now| Rc::ptr_eq(now, page)).then(|| (open.view.clone(), open.events.clone()))
+    };
+    let Some((view, events)) = open(handle, still).flatten() else { return };
+    let navigation = go(&view, &page.url);
+    if navigation.is_none() {
+        page.capture.take();
+        if let Some(events) = events {
+            events.failed(handle);
         }
+    }
+    open(handle, |open| open.navigation = navigation);
+}
+
+/// Has `view` go to `address`. Returns the navigation, if that is an address.
+fn go(view: &Object, address: &str) -> Option<Object> {
+    let (url, requests) = (url(address)?, class(c"NSURLRequest")?);
+    // SAFETY: the view keeps the request it is given. The navigation is its own, or null.
+    unsafe {
+        let request: *mut AnyObject = msg_send![requests, requestWithURL: url.as_ptr()];
+        Retained::retain_raw(msg_send![view.as_ptr(), loadRequest: request])
     }
 }
 
@@ -601,20 +630,45 @@ fn settle(handle: WebSurfaceHandle, focus: bool) {
         match (placement, container) {
             (SurfacePlacement::Attached { focused, .. }, Some(container)) => {
                 if within != container.as_ptr() {
+                    note_keyboard(handle, &view);
                     const WIDTH_AND_HEIGHT: usize = 2 | 16;
                     let bounds: NSRect = msg_send![container.as_ptr(), bounds];
                     let (): () = msg_send![view.as_ptr(), setFrame: bounds];
                     let (): () = msg_send![view.as_ptr(), setAutoresizingMask: WIDTH_AND_HEIGHT];
                     let (): () = msg_send![container.as_ptr(), addSubview: view.as_ptr()];
+                    open(handle, |open| open.keyboard.owed = open.keyboard.held);
                 }
                 if focused && focus {
-                    let window: *mut AnyObject = msg_send![view.as_ptr(), window];
-                    let _: BOOL = msg_send![window, makeFirstResponder: view.as_ptr()];
+                    open(handle, |open| open.keyboard.owed = true);
                 }
+                note_keyboard(handle, &view);
             }
-            _ if !within.is_null() => msg_send![view.as_ptr(), removeFromSuperview],
+            _ if !within.is_null() => {
+                note_keyboard(handle, &view);
+                let (): () = msg_send![view.as_ptr(), removeFromSuperview];
+            }
             _ => {}
         }
+    }
+}
+
+/// Gives the view `handle` the keyboard if it is owed it, or notes whether it has it. Only of a view the
+/// user can see: the window takes the keyboard from one it hides.
+fn note_keyboard(handle: WebSurfaceHandle, view: &Object) {
+    // SAFETY: a view has a window or null, which answers null, and the responder is asked whether it knows
+    // the message of a view before it gets that.
+    unsafe {
+        let window: *mut AnyObject = msg_send![view.as_ptr(), window];
+        if window.is_null() || msg_send![view.as_ptr(), isHiddenOrHasHiddenAncestor] {
+            return;
+        }
+        if open(handle, |open| std::mem::take(&mut open.keyboard.owed)) == Some(true) {
+            let _: BOOL = msg_send![window, makeFirstResponder: view.as_ptr()];
+        }
+        let responder: *mut AnyObject = msg_send![window, firstResponder];
+        let is_view: bool = msg_send![responder, respondsToSelector: sel!(isDescendantOf:)];
+        let held = is_view && msg_send![responder, isDescendantOf: view.as_ptr()];
+        open(handle, |open| open.keyboard.held = held);
     }
 }
 
@@ -635,6 +689,8 @@ pub(super) fn host(handle: WebSurfaceHandle, container: &dyn HasWindowHandle) {
     if !known {
         CONTAINERS.with_borrow_mut(|containers| containers.insert(handle, container));
         settle(handle, true);
+    } else if let Some(view) = open(handle, |open| open.view.clone()) {
+        note_keyboard(handle, &view);
     }
 }
 
@@ -794,7 +850,7 @@ fn follow(view: *mut AnyObject, address: &str, place: Place) -> bool {
     match verdict {
         Verdict::Allow => return true,
         Verdict::Refuse => {}
-        Verdict::LoadHere => visit(&view, address),
+        Verdict::LoadHere => drop(go(&view, address)),
         Verdict::Leave => {
             if let Some(events) = events {
                 events.leaves(handle, address);
@@ -869,11 +925,15 @@ extern "C-unwind" fn received(_: *mut AnyObject, _: Sel, _: *mut AnyObject, mess
     }
 }
 
-extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, _: *mut AnyObject) {
+/// What waits for the pixels of the page, if `navigation` is the one that loads it.
+fn capture_of(open: &View, navigation: *mut AnyObject) -> Option<(CaptureFrame, mpsc::Sender<CapturedImage>)> {
+    let own = open.navigation.as_ref().filter(|own| own.as_ptr() == navigation);
+    own.and(open.page.as_ref()).and_then(|page| page.capture.take())
+}
+
+extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, navigation: *mut AnyObject) {
     let Some(handle) = handle_of(view) else { return };
-    let loaded = open(handle, |open| {
-        (open.view.clone(), open.events.clone(), open.page.as_ref().and_then(|page| page.capture.take()))
-    });
+    let loaded = open(handle, |open| (open.view.clone(), open.events.clone(), capture_of(open, navigation)));
     let Some((view, events, capture)) = loaded else { return };
     if let Some(events) = events {
         events.loaded(handle);
@@ -883,32 +943,48 @@ extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, _
     }
 }
 
-/// The document could not be loaded, so there is nothing to capture.
+/// A page could not be loaded, so there is nothing to capture of it.
 extern "C-unwind" fn failed(
     _: *mut AnyObject,
     _: Sel,
     view: *mut AnyObject,
-    _: *mut AnyObject,
-    _error: *mut AnyObject,
+    navigation: *mut AnyObject,
+    error: *mut AnyObject,
 ) {
-    if let Some(handle) = handle_of(view) {
-        open(handle, |open| open.page.as_ref().map(|page| page.capture.take()));
+    let Some(handle) = handle_of(view) else { return };
+    let events = open(handle, |open| {
+        capture_of(open, navigation);
+        open.events.clone()
+    });
+    if let Some(events) = events.flatten().filter(|_| !is_given_up(error)) {
+        events.failed(handle);
     }
 }
 
-/// The process that drew the page ended, which leaves the view empty: the page is loaded once more.
+/// Whether the page of the `NSError` at `error` was left for another one, or was not to be shown here:
+/// nobody misses it.
+fn is_given_up(error: *mut AnyObject) -> bool {
+    const CANCELLED: isize = -999;
+    const DECIDED_AGAINST: isize = 102;
+    // SAFETY: an error has a domain, which is a string, and a code.
+    let (domain, code): (String, isize) = unsafe { (read(msg_send![error, domain]), msg_send![error, code]) };
+    matches!((domain.as_str(), code), ("NSURLErrorDomain", CANCELLED) | ("WebKitErrorDomain", DECIDED_AGAINST))
+}
+
+/// The process that drew the page ended, which leaves the view empty: the page is loaded once more. One
+/// that ends again at once is not loadable.
 extern "C-unwind" fn process_ended(_: *mut AnyObject, _: Sel, view: *mut AnyObject) {
     let now = Instant::now();
-    let again = handle_of(view).and_then(|handle| {
-        open(handle, |open| {
-            let due = open.revived.is_none_or(|last| now.duration_since(last) > REVIVE_EVERY);
-            open.revived = Some(now);
-            due.then(|| (open.view.clone(), open.page.clone()))
-        })
-        .flatten()
+    let Some(handle) = handle_of(view) else { return };
+    let ended = open(handle, |open| {
+        let due = open.revived.is_none_or(|last| now.duration_since(last) > REVIVE_EVERY);
+        open.revived = Some(now);
+        (open.page.clone().filter(|_| due), open.events.clone())
     });
-    if let Some((view, Some(page))) = again {
-        visit(&view, &page.url);
+    match ended {
+        Some((Some(page), _)) => visit(handle, &page),
+        Some((None, Some(events))) => events.failed(handle),
+        _ => {}
     }
 }
 

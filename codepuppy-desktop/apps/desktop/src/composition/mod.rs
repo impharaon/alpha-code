@@ -402,6 +402,10 @@ pub trait WalletPagePort: Send + Sync {
     fn draw_in(&self, _window: WindowId, _place: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
         false
     }
+    /// Whether a page of the wallet `window` shows could not be loaded. Said once.
+    fn take_failure_in(&self, _window: WindowId) -> bool {
+        false
+    }
     /// Closes the page of `window`, if it has one.
     fn close_wallet_page(&self, _window: WindowId) {}
 }

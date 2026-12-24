@@ -350,6 +350,7 @@ impl HostEnvironment {
             open: Mutex::default(),
             awaited: Mutex::default(),
             changed: false.into(),
+            failed: Mutex::default(),
         });
         ports.web_surfaces.backend().report_to(pages.clone());
         let wallet = Arc::new(WalletSurface { carrier: ports.web_surfaces, website, pages });
@@ -445,6 +446,8 @@ struct WalletPages {
     awaited: Mutex<BTreeSet<WindowId>>,
     /// Whether a page of the wallet was loaded, or the wallet closed, since a window last asked.
     changed: AtomicBool,
+    /// The surface whose page could not be loaded last, until its window asks.
+    failed: Mutex<Option<WebSurfaceHandle>>,
 }
 
 #[derive(Clone, Copy)]
@@ -462,6 +465,10 @@ impl WalletPages {
     fn awaited(&self) -> MutexGuard<'_, BTreeSet<WindowId>> {
         self.awaited.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn failed_last(&self) -> MutexGuard<'_, Option<WebSurfaceHandle>> {
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl PageEvents for WalletPages {
@@ -469,6 +476,11 @@ impl PageEvents for WalletPages {
         if self.open().is_some_and(|open| open.surface == handle) {
             self.changed.store(true, Ordering::Release);
         }
+    }
+
+    /// It may come before the wallet is known here.
+    fn failed(&self, handle: WebSurfaceHandle) {
+        *self.failed_last() = Some(handle);
     }
 
     /// Another website's page opens in the user's browser. The launcher may take its time, and this is the
@@ -489,6 +501,8 @@ impl WalletSurface {
     fn open_with(&self, epoch: AccountEpoch, session: WebsiteSession) -> EpochWipeReport {
         let website = self.website.endpoints(None).map(|endpoints| endpoints.web.to_string());
         let url = website.map(|web| format!("{}{WALLET_PATH}", web.trim_end_matches('/'))).unwrap_or_default();
+        // What became of the page before is no news of this one.
+        self.pages.failed_last().take();
         let opened = self.carrier.open_wallet(epoch, &url, session);
         {
             let mut open = self.pages.open();
@@ -560,6 +574,11 @@ impl WalletPagePort for WalletSurface {
             }
         }
         self.pages.changed.swap(false, Ordering::AcqRel)
+    }
+
+    fn take_failure_in(&self, window: WindowId) -> bool {
+        let shown = self.pages.open().filter(|open| open.window == Some(window));
+        shown.is_some_and(|open| self.pages.failed_last().take_if(|failed| *failed == open.surface).is_some())
     }
 
     fn close_wallet_page(&self, window: WindowId) {

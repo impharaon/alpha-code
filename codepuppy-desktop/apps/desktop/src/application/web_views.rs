@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use codepuppy_platform::web_surface::{
     SurfaceBounds, ViewContainer, application_draws, application_ends, between_events,
 };
-use codepuppy_ui::NativeSlots;
+use codepuppy_ui::{Message, NativeSlots};
 
 use super::*;
 
@@ -94,6 +94,10 @@ impl DesktopHost {
         if wallet.draw_in(window, place) {
             // Nobody pressed for it, so what fails is no news of this window.
             self.core.borrow_mut().read_account_status(None).ok();
+        }
+        // The button that opened it loads it again.
+        if wallet.take_failure_in(window) {
+            self.record_intent_result(window, Err(HostError::OperationRefused(Message::AccountUnreachable)));
         }
     }
 }

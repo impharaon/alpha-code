@@ -34,21 +34,22 @@ use codepuppy_contracts::layout::{EngineStorageRoots, LayoutKey};
 use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
-use codepuppy_desktop::{Surface, WindowShell};
+use codepuppy_desktop::{HostError, Surface, WindowShell};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::{HostTarget, RootOwnership, host_target};
 use codepuppy_preview::Command as PreviewCommand;
-use codepuppy_ui::UiIntent;
 use codepuppy_ui::host::{App, AppHandle, Env};
-use entrypoints::{PATIENCE, World, opened, sign_in};
+use codepuppy_ui::{Message, UiIntent};
+use entrypoints::{LOST_PAGE, PATIENCE, World, opened, sign_in};
 use feature_account::{CLOSE_WALLET_COMMAND, FeatureAction, OPEN_WALLET_COMMAND};
 use support::VIEWPORT;
 
 const PREVIEW: &str = "a_preview_is_drawn_in_its_place_while_its_page_is_shown";
 const WALLET: &str = "the_wallet_is_drawn_in_its_place_and_goes_with_its_window_and_its_account";
 const QUITS: &str = "quitting_right_after_the_sign_out_leaves_nothing_of_the_wallet";
-/// Set for the application of [`QUITS`], which ends itself.
-const ENDS_ITSELF: &str = "CODEPUPPY_WEB_VIEW_TEST_ENDS_ITSELF";
+const FAILS: &str = "a_wallet_that_does_not_load_says_so_and_loads_when_it_is_opened_again";
+/// Names the case an application of its own is for, which ends itself. These need no window anybody sees.
+const ALONE: &str = "CODEPUPPY_WEB_VIEW_TEST_ALONE";
 
 /// What the page keeps. Its text does not have it in one piece, so that no copy of the page is taken for it.
 const KEPT: &str = "kept-by-the-wallet";
@@ -69,18 +70,23 @@ fn main() {
     if host_target() != HostTarget::MacOs {
         return;
     }
-    let (mut chosen, home) = supervised::begin(&[QUITS, PREVIEW, WALLET]);
-    if std::env::var_os(ENDS_ITSELF).is_some() {
-        return signs_out_and_quits(&home);
+    let (mut chosen, home) = supervised::begin(&[QUITS, FAILS, PREVIEW, WALLET]);
+    match std::env::var(ALONE).as_deref() {
+        Ok(QUITS) => return signs_out_and_quits(&home),
+        Ok(FAILS) => return opens_a_wallet_twice(),
+        _ => {}
     }
-    if chosen.contains(&QUITS) {
-        // An application that ended says nothing any more: this run looks at what it left.
+    for alone in [QUITS, FAILS] {
+        if !chosen.contains(&alone) {
+            continue;
+        }
         let program = std::env::current_exe().unwrap();
-        let ended = Command::new(program).env(ENDS_ITSELF, "1").args([QUITS]).status().unwrap();
-        assert!(ended.success(), "{ended}");
-        assert_eq!(storages(&home), Vec::<PathBuf>::new(), "the wallet of an account that is gone");
-        println!("test {QUITS} ... ok");
-        chosen.retain(|case| *case != QUITS);
+        let ended = Command::new(program).env(ALONE, alone).args([alone]).status().unwrap();
+        assert!(ended.success(), "{alone}: {ended}");
+        // An application that ended says nothing any more: this run looks at what it left.
+        assert!(alone != QUITS || storages(&home).is_empty(), "the wallet of an account that is gone");
+        println!("test {alone} ... ok");
+        chosen.retain(|case| *case != alone);
     }
     if chosen.is_empty() {
         return;
@@ -136,11 +142,21 @@ impl Started {
     }
 }
 
+/// Runs `app` while `watch` uses it, which ends this process.
+fn run_while(app: App<WindowShell>, watch: impl FnOnce() + Send + 'static) {
+    thread::spawn(move || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(watch)).is_err() {
+            std::process::exit(101);
+        }
+    });
+    app.run();
+}
+
 /// The user signs out and quits at once: the last thing this process does.
 fn signs_out_and_quits(home: &Path) {
     let Started { world, app, window, .. } = Started::now();
     let home = home.to_path_buf();
-    let watch = move || {
+    run_while(app, move || {
         window.press(OPEN_WALLET_COMMAND);
         until("the page was loaded", || !beats(&world).is_empty());
         until("and keeps something on the disk", || files_with(&home.join("Library"), KEPT) > 0);
@@ -151,15 +167,26 @@ fn signs_out_and_quits(home: &Path) {
         });
         // The platform of the test answers to the end.
         thread::sleep(PATIENCE);
-        eprintln!("the application did not end");
-        std::process::exit(101);
-    };
-    thread::spawn(move || {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(watch)).is_err() {
-            std::process::exit(101);
-        }
+        panic!("the application did not end");
     });
-    app.run();
+}
+
+/// The connection ends before the page is there; the user reads that and presses the button again.
+fn opens_a_wallet_twice() {
+    let Started { world, app, window, .. } = Started::now();
+    run_while(app, move || {
+        let said = || window.ask(|shell| shell.host().job_error(shell.window()));
+        world.platform.state().wallet_page = LOST_PAGE.to_owned();
+        window.press(OPEN_WALLET_COMMAND);
+        until("the window says that the page did not come", || {
+            said() == Some(HostError::OperationRefused(Message::AccountUnreachable))
+        });
+        assert!(window.page_has("account/wallet"), "the button is still there");
+        world.platform.state().wallet_page = PAGE.to_owned();
+        window.press(OPEN_WALLET_COMMAND);
+        until("the page is there", || !beats(&world).is_empty());
+        std::process::exit(0);
+    });
 }
 
 /// How many files below `folder` hold `text`.

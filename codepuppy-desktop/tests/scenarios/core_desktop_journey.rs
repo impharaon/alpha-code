@@ -28,7 +28,7 @@ use codepuppy_account::{AuthState, Edition};
 use codepuppy_contracts::entities::{
     A11yNodeKey, ApprovalRequestId, ApprovalScope, ArtifactId, CanonicalDirectory, CanonicalToolId, CloudJobId,
     MessageId, PartId, PreviewResourceRef, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin, TurnId,
-    WebSurfaceProfile,
+    WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -40,7 +40,10 @@ use codepuppy_desktop::application::approval_desk::EngineControl;
 use codepuppy_desktop::{DesktopHost, HostConfig, Surface};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_permissions::partitions::account_partition;
-use codepuppy_preview::{Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewStatus};
+use codepuppy_preview::{
+    Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewRequestId, PreviewStatus,
+    ReadCheck,
+};
 use codepuppy_session::timeline::{
     EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, LiveEvent, LiveOutcome, MessageRole,
     PartPayload, TextPart, TimelineEvent,
@@ -137,24 +140,20 @@ fn write_facts(workspace: codepuppy_contracts::entities::CanonicalDirectory, tar
     }
 }
 
-fn fetch_of(effects: &[Effect]) -> (codepuppy_preview::PreviewRequestId, codepuppy_contracts::entities::WindowId) {
+fn fetch_of(effects: Vec<Effect>) -> (PreviewRequestId, WindowId, ReadCheck) {
     effects
-        .iter()
+        .into_iter()
         .find_map(|effect| match effect {
-            Effect::Fetch { request, window, .. } => Some((*request, *window)),
+            Effect::Fetch { request, window, check, .. } => Some((request, window, check)),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("no fetch in {effects:?}"))
+        .expect("a read is asked for")
 }
 
-/// Delivers a read the preview domain asked for, chunk by chunk, as the read adapter would.
+/// Delivers a read the preview domain asked for, as the read adapter would.
 fn deliver(host: &DesktopHost, chunks: &[Vec<u8>]) {
-    let (request, window) = fetch_of(&host.take_preview_effects());
-    for (index, bytes) in chunks.iter().enumerate() {
-        let index = u32::try_from(index).unwrap();
-        host.preview_command(PreviewCommand::ChunkArrived { window, request, index, bytes: bytes.clone() }).unwrap();
-    }
-    host.preview_command(PreviewCommand::FetchFinished { window, request }).unwrap();
+    let (request, window, check) = fetch_of(host.take_preview_effects());
+    host.preview_command(PreviewCommand::ReadEnded { window, request, read: check.check(chunks) }).unwrap();
 }
 
 struct Journey {

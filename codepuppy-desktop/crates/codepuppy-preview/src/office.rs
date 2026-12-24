@@ -14,7 +14,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::PreviewRequestId;
 use crate::content::OfficeFormat;
-use crate::service::MAX_TEXT_PREVIEW_BYTES;
+use crate::read::MAX_TEXT_PREVIEW_BYTES;
 
 /// Bounds of one conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

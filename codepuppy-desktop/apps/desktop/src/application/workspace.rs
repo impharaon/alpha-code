@@ -180,12 +180,6 @@ pub(super) enum WorkspaceEffect {
     LastFolderFound(Vec<(WindowId, (WorkspaceId, CanonicalDirectory))>),
     /// The preview domain is told. It refuses what no pane waits for any more.
     Preview(codepuppy_preview::Command),
-    /// The bytes the pane of `window` waits for were read.
-    Read {
-        window: WindowId,
-        request: codepuppy_preview::PreviewRequestId,
-        read: Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError>,
-    },
     /// These files of `workspace` changed: every pane that shows one reads it again.
     FilesChanged { workspace: WorkspaceId, changed: ChangedFiles },
     /// The screen of this terminal is another one now.
@@ -617,6 +611,9 @@ fn lookup_job(work: impl FnOnce() -> Settle<WorkspaceScope> + Send + 'static) ->
     Job::on(LaneName::Folder, work).within(&[])
 }
 
+/// Reads the bytes of one preview, on a lane.
+type PreviewSource = Box<dyn FnOnce() -> Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError> + Send>;
+
 /// The clock by which an open folder is due to be named to its engine again.
 fn now_ms(clock: &dyn ClockPort) -> u64 {
     clock.monotonic().nanos() / 1_000_000
@@ -631,7 +628,6 @@ impl HostCore {
             }
             WorkspaceEffect::LastFolderFound(found) => self.last_folder_found(found),
             WorkspaceEffect::Preview(command) => return self.preview(command).map(drop),
-            WorkspaceEffect::Read { window, request, read } => self.deliver_read(window, request, read),
             WorkspaceEffect::FilesChanged { workspace, changed } => {
                 self.check_produced(&workspace, |path| changed.names(path));
                 self.read_files_again(&workspace, |path| changed.names(path));
@@ -741,31 +737,6 @@ impl HostCore {
     fn file_shown_in(&self, window: WindowId) -> Option<DraftKey> {
         self.workspace.shown_file(window, self.windows.get(&window)?.chat.as_ref())
     }
-
-    /// Hands the preview domain the bytes a read delivered. A read the pane no longer waits for is
-    /// refused by the preview domain itself.
-    fn deliver_read(
-        &mut self,
-        window: WindowId,
-        request: codepuppy_preview::PreviewRequestId,
-        read: Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError>,
-    ) {
-        let chunks = match read {
-            Ok(chunks) => chunks,
-            Err(error) => {
-                self.preview(codepuppy_preview::Command::ReadFailed { window, request, error }).ok();
-                return;
-            }
-        };
-        for (index, bytes) in chunks.into_iter().enumerate() {
-            let Ok(index) = u32::try_from(index) else { break };
-            if self.preview(codepuppy_preview::Command::ChunkArrived { window, request, index, bytes }).is_err() {
-                break;
-            }
-        }
-        self.preview(codepuppy_preview::Command::FetchFinished { window, request }).ok();
-    }
-
     /// Attaches `window` to the workspace of `directory` on this thread.
     pub(super) fn attach(
         &self,
@@ -933,46 +904,24 @@ impl HostCore {
         let concerns = command.window();
         let outcome = self.apply_preview(command)?;
         let mut failed = Vec::new();
-        let mut texts = Vec::new();
         for effect in &outcome.effects {
-            // Only a part of a message has such a text; the authority is asked about nothing else again.
-            if let codepuppy_preview::Effect::Fetch { window, request, grant } = effect
-                && let Some(text) = self.message_text(&grant.resource)
-                && self.workspace.previews.authority.authorise(&grant.resource, &grant.fence).is_err()
+            if let codepuppy_preview::Effect::Fetch { window, request, grant, check } = effect
+                && let Some(source) = self.preview_source(grant)
             {
-                texts.push((*window, *request, text.to_owned()));
+                // A read the lane cannot take now fails at once; the pane says so.
+                if self.read_preview(*window, *request, source, check.clone()).is_err() {
+                    failed.push(codepuppy_preview::Command::FetchFailed { window: *window, request: *request });
+                }
                 continue;
             }
-            match (effect, self.workspace.previews.reader.clone()) {
-                (codepuppy_preview::Effect::Fetch { window, request, grant }, Some(reader))
-                    if grant.location.is_some()
-                        && matches!(grant.resource, PreviewResourceRef::WorkspaceFile { .. }) =>
-                {
-                    let (window, request, grant) = (*window, *request, grant.clone());
-                    let read = move || -> Settle<WorkspaceScope> {
-                        let read = reader.read_chunks(&grant);
-                        Box::new(move |_, _, effects| {
-                            // The change of the account or the engine asked for its own read; this one is
-                            // awaited by no pane then.
-                            effects.raise(WorkspaceEffect::Read { window, request, read });
-                            None
-                        })
-                    };
-                    let lost = codepuppy_preview::Command::FetchFailed { window, request };
-                    let read = Job::on(LaneName::Files, read).asked_in(window).lost_untold();
-                    let read = read.if_lost(|_, _, effects| effects.look_again(WorkspaceEffect::Preview(lost)));
-                    // A read the background lane cannot take now fails at once; the pane says so.
-                    if self.submit(read).is_err() {
-                        failed.push(codepuppy_preview::Command::FetchFailed { window, request });
-                    }
-                }
-                (codepuppy_preview::Effect::ConvertOffice(job), Some(_)) => {
+            match (effect, self.workspace.previews.reader.is_some()) {
+                (codepuppy_preview::Effect::ConvertOffice(job), true) => {
                     let (window, request) = (job.window, job.request);
                     if self.convert_document(job.clone()).is_err() {
                         failed.push(codepuppy_preview::Command::OfficeFailed { window, request });
                     }
                 }
-                (codepuppy_preview::Effect::DecodePicture(job), Some(_)) => {
+                (codepuppy_preview::Effect::DecodePicture(job), true) => {
                     if self.decode_picture(job.clone()).is_err() {
                         failed.push(picture_of(job, None));
                     }
@@ -980,14 +929,7 @@ impl HostCore {
                 (other, _) => self.workspace.previews.effects.push(other.clone()),
             }
         }
-        let delivered = texts.into_iter().flat_map(|(window, request, text)| {
-            let bytes = text.into_bytes();
-            [
-                codepuppy_preview::Command::ChunkArrived { window, request, index: 0, bytes },
-                codepuppy_preview::Command::FetchFinished { window, request },
-            ]
-        });
-        for next in failed.into_iter().chain(delivered) {
+        for next in failed {
             if let Ok(next) = self.apply_preview(next) {
                 self.workspace.previews.effects.extend(next.effects);
             }
@@ -996,6 +938,50 @@ impl HostCore {
         self.windows.ids().into_iter().for_each(|window| self.own::<WorkspaceScope>().follow_preview(window));
         concerns.map_or_else(|| self.kernel.redraw(), |window| self.windows.redraw(window));
         Ok(outcome)
+    }
+
+    /// What reads the bytes `grant` is for: the reader those of a file, and the timeline has the text of a
+    /// message. `None` leaves the read to another adapter.
+    fn preview_source(&self, grant: &codepuppy_preview::ReadGrant) -> Option<PreviewSource> {
+        // Only a part of a message has such a text; the authority is asked about nothing else again.
+        if let Some(text) = self.message_text(&grant.resource)
+            && self.workspace.previews.authority.authorise(&grant.resource, &grant.fence).is_err()
+        {
+            let text = text.to_owned();
+            return Some(Box::new(move || Ok(vec![text.into_bytes()])));
+        }
+        let is_file = grant.location.is_some() && matches!(grant.resource, PreviewResourceRef::WorkspaceFile { .. });
+        let reader = self.workspace.previews.reader.clone().filter(|_| is_file)?;
+        let grant = grant.clone();
+        Some(Box::new(move || reader.read_chunks(&grant)))
+    }
+
+    /// Has the files lane read the bytes the pane of `window` waits for, check them and put them together. Only
+    /// what came of it reaches this thread, and a pane that waits for another read by then ignores it.
+    fn read_preview(
+        &mut self,
+        window: WindowId,
+        request: codepuppy_preview::PreviewRequestId,
+        source: PreviewSource,
+        check: codepuppy_preview::ReadCheck,
+    ) -> Result<(), TaskSubmitError> {
+        let read = move || -> Settle<WorkspaceScope> {
+            let read = source().map_err(Into::into).and_then(|chunks| check.check(&chunks));
+            let ended = codepuppy_preview::Command::ReadEnded { window, request, read };
+            Box::new(move |_, _, effects| {
+                // The change of the account or the engine asked for its own read; this one is awaited by no
+                // pane then.
+                effects.raise(WorkspaceEffect::Preview(ended));
+                None
+            })
+        };
+        let lost = codepuppy_preview::Command::FetchFailed { window, request };
+        self.submit(
+            Job::on(LaneName::Files, read)
+                .asked_in(window)
+                .lost_untold()
+                .if_lost(|_, _, effects| effects.look_again(WorkspaceEffect::Preview(lost))),
+        )
     }
 
     /// Converts a verified document into its pages on the files lane. A pane that shows something
@@ -3870,6 +3856,7 @@ mod tests {
         };
         host.core.borrow_mut().history_arrived(SessionId::new("ses_run").unwrap(), history).unwrap();
         host.open_preview(window, block("msg_report:text:0")).unwrap();
+        host.flush_background();
         assert_eq!(shown_text(&host, window).as_deref(), Some("# 日报\n完成"));
         let verified = page_state(&host, window);
         assert!(matches!(verified, PreviewPaneState::Ready { integrity: Some(IntegrityBadge::Verified), .. }));

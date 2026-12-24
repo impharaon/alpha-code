@@ -129,23 +129,25 @@ fn service_in_workspace(adapter: &Adapter) -> PreviewService {
     service
 }
 
-fn fetch_of(outcome: &Outcome) -> (PreviewRequestId, ReadGrant) {
+/// What a read is asked for with, but for its grant.
+type Asked = (PreviewRequestId, ReadCheck);
+
+fn fetch_of(outcome: &Outcome) -> (Asked, ReadGrant) {
     outcome
         .effects
         .iter()
         .find_map(|effect| match effect {
-            Effect::Fetch { request, grant, .. } => Some((*request, grant.clone())),
+            Effect::Fetch { request, grant, check, .. } => Some(((*request, check.clone()), grant.clone())),
             _ => None,
         })
         .unwrap_or_else(|| panic!("no fetch in {outcome:?}"))
 }
 
-fn deliver(service: &mut PreviewService, adapter: &Adapter, request: PreviewRequestId, chunks: &[Vec<u8>]) -> Outcome {
-    for (index, bytes) in chunks.iter().enumerate() {
-        let command = Command::ChunkArrived { window: WINDOW, request, index: index as u32, bytes: bytes.clone() };
-        service.apply(command, adapter).unwrap();
-    }
-    service.apply(Command::FetchFinished { window: WINDOW, request }, adapter).unwrap()
+/// Ends the read `asked` for with `chunks`, once they went through its check.
+fn deliver(service: &mut PreviewService, adapter: &Adapter, asked: Asked, chunks: &[Vec<u8>]) -> Outcome {
+    let (request, check) = asked;
+    let read = check.check(chunks);
+    service.apply(Command::ReadEnded { window: WINDOW, request, read }, adapter).unwrap()
 }
 
 fn open(service: &mut PreviewService, adapter: &Adapter, resource: PreviewResourceRef) -> Outcome {
@@ -225,13 +227,14 @@ fn an_account_switch_evicts_run_artifact_content_at_once() {
     // A read still in flight when the account changes is cancelled and its late chunks are ignored.
     let other = artifact("job_2", "art_job_2_0_bbbbbbbb");
     let other_chunks = serve_artifact(&adapter, &other, "notes.txt", b"later", 2);
-    let (request, _) = fetch_of(&open(&mut service, &adapter, other));
+    let (asked, _) = fetch_of(&open(&mut service, &adapter, other));
+    let request = asked.0;
     let back =
         Command::FenceChanged { account_epoch: AccountEpoch::new(3), engine_generation: EngineGeneration::new(1) };
     let outcome = service.apply(back, &adapter).unwrap();
     assert!(outcome.effects.contains(&Effect::CancelFetch { window: WINDOW, request }));
     assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
-    deliver(&mut service, &adapter, request, &other_chunks);
+    deliver(&mut service, &adapter, asked, &other_chunks);
     assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised, "stale answers show nothing");
 }
 
@@ -242,15 +245,11 @@ fn tampered_chunks_and_content_are_rejected() {
     let chunks = serve_artifact(&adapter, &report, "report.txt", b"0123456789", 1);
     let mut service = service();
 
-    let (request, _) = fetch_of(&open(&mut service, &adapter, report.clone()));
-    service
-        .apply(Command::ChunkArrived { window: WINDOW, request, index: 0, bytes: chunks[0].clone() }, &adapter)
-        .unwrap();
-    let tampered = Command::ChunkArrived { window: WINDOW, request, index: 1, bytes: b"45X7".to_vec() };
-    let outcome = service.apply(tampered, &adapter).unwrap();
+    let (asked, _) = fetch_of(&open(&mut service, &adapter, report.clone()));
+    let tampered = [chunks[0].clone(), b"45X7".to_vec(), chunks[2].clone()];
+    deliver(&mut service, &adapter, asked.clone(), &tampered);
     assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
-    assert!(outcome.effects.contains(&Effect::CancelFetch { window: WINDOW, request }));
-    service.apply(Command::FetchFinished { window: WINDOW, request }, &adapter).unwrap();
+    deliver(&mut service, &adapter, asked, &chunks);
     assert_eq!(status(&service), PreviewStatus::IntegrityMismatch, "the mismatch is final");
 
     // Only a final digest recorded: the whole content is checked when the read ends.
@@ -271,10 +270,8 @@ fn tampered_chunks_and_content_are_rejected() {
     assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
 
     // Chunks out of order are not reassembled.
-    let (request, _) = fetch_of(&open(&mut service, &adapter, report));
-    service
-        .apply(Command::ChunkArrived { window: WINDOW, request, index: 1, bytes: chunks[1].clone() }, &adapter)
-        .unwrap();
+    let (asked, _) = fetch_of(&open(&mut service, &adapter, report));
+    deliver(&mut service, &adapter, asked, &[chunks[1].clone(), chunks[0].clone(), chunks[2].clone()]);
     assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
 }
 
@@ -369,7 +366,7 @@ fn a_new_entry_supersedes_the_read_in_flight() {
     let mut service = service_in_workspace(&adapter);
     let (stale, _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
     let outcome = open(&mut service, &adapter, file("b.txt"));
-    assert!(outcome.effects.contains(&Effect::CancelFetch { window: WINDOW, request: stale }));
+    assert!(outcome.effects.contains(&Effect::CancelFetch { window: WINDOW, request: stale.0 }));
     let (request, _) = fetch_of(&outcome);
     deliver(&mut service, &adapter, stale, &first);
     assert!(matches!(status(&service), PreviewStatus::Loading { .. }));
@@ -381,14 +378,17 @@ fn a_new_entry_supersedes_the_read_in_flight() {
 }
 
 #[test]
-fn loading_reports_chunk_progress() {
+fn a_read_that_takes_its_time_says_how_far_it_is() {
     let adapter = Adapter::default();
-    let chunks = serve_file(&adapter, "big.txt", b"0123456789abcdef");
+    serve_file(&adapter, "big.txt", b"0123456789abcdef");
     let mut service = service_in_workspace(&adapter);
-    let (request, _) = fetch_of(&open(&mut service, &adapter, file("big.txt")));
-    service
-        .apply(Command::ChunkArrived { window: WINDOW, request, index: 0, bytes: chunks[0].clone() }, &adapter)
-        .unwrap();
+    let ((request, _), _) = fetch_of(&open(&mut service, &adapter, file("big.txt")));
+    let far = |request, received_bytes| {
+        let progress = ChunkProgress { received_bytes, total_bytes: Some(16), chunks: 1 };
+        Command::ReadGoesOn { window: WINDOW, request, progress }
+    };
+    service.apply(far(request, 4), &adapter).unwrap();
+    service.apply(far(PreviewRequestId::new(u64::MAX), 8), &adapter).unwrap();
     let PreviewStatus::Loading { progress, .. } = status(&service) else { panic!("not loading") };
     assert_eq!((progress.received_bytes, progress.total_bytes, progress.chunks), (4, Some(16), 1));
     assert_eq!(progress.percent(), Some(25));
@@ -1000,11 +1000,11 @@ fn cancel_and_close_stop_the_read() {
     let adapter = Adapter::default();
     serve_file(&adapter, "a.txt", b"abc");
     let mut service = service_in_workspace(&adapter);
-    let (request, _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
+    let ((request, _), _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
     let cancelled = service.apply(Command::Cancel { window: WINDOW }, &adapter).unwrap();
     assert_eq!(cancelled.effects, [Effect::CancelFetch { window: WINDOW, request }]);
     assert_eq!(status(&service), PreviewStatus::Failed(PreviewFailure::Cancelled));
-    let (request, _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
+    let ((request, _), _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
     let closed = service.apply(Command::Close { window: WINDOW }, &adapter).unwrap();
     assert_eq!(closed.effects, [Effect::CancelFetch { window: WINDOW, request }]);
     let pane = service.pane(WINDOW).unwrap();
@@ -1230,8 +1230,8 @@ fn a_file_that_cannot_be_read_is_not_one_that_is_refused() {
             || shown == PreviewStatus::BlockedNotAuthorised;
         assert_eq!(reads, refused, "{why:?}");
 
-        let (request, _) = fetch_of(&service.apply(open, &adapter).unwrap());
-        let failed = |request| Command::ReadFailed { window: WINDOW, request, error: why };
+        let ((request, _), _) = fetch_of(&service.apply(open, &adapter).unwrap());
+        let failed = |request| Command::ReadEnded { window: WINDOW, request, read: Err(why.into()) };
         service.apply(failed(PreviewRequestId::new(u64::MAX)), &adapter).unwrap();
         assert!(matches!(status(&service), PreviewStatus::Loading { .. }), "an answer to another read");
         service.apply(failed(request), &adapter).unwrap();

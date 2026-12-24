@@ -353,6 +353,34 @@ fn a_copy_replaces_what_the_user_agreed_to_and_nothing_that_came_there_since() {
     fs::remove_dir_all(&place).unwrap();
 }
 
+/// A large file is checked and put together away from the window: none of its turns takes a good part of what
+/// that takes.
+#[test]
+fn a_large_file_is_checked_while_the_window_goes_on() {
+    let desktop = Desktop::new("files-large");
+    let bytes = vec![7_u8; 16 * 1024 * 1024];
+    fs::write(desktop.world.folder.path.join("scan.png"), &bytes).unwrap();
+    let (host, rt) = desktop.start(true, Surface::Workspace);
+    let since = Instant::now();
+    let digest = Sha256Digest::hash_bytes(&bytes);
+    let takes = since.elapsed();
+
+    let window = id_of(&rt);
+    let open = feature_workspace::FeatureAction::OpenFile { path: String::from("scan.png") };
+    host.workspace_action(window, open).unwrap();
+    let (mut longest, since) = (Duration::ZERO, Instant::now());
+    while host.preview_document(&digest).is_none() {
+        let turn = Instant::now();
+        host.poll_background();
+        longest = longest.max(turn.elapsed());
+        let pane = host.preview_pane(window).map(|pane| pane.status);
+        assert!(since.elapsed() < PATIENCE * 3, "the file did not open: {pane:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(*host.preview_document(&digest).unwrap(), *bytes);
+    assert!(longest < takes / 10, "a turn of the window took {longest:?}, the check alone takes {takes:?}");
+}
+
 /// A link of an answer opens the browser, or the file of the folder in the preview. Anything else opens
 /// nothing, and the window says so.
 #[test]

@@ -101,7 +101,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 
 | Component | Use |
 | --- | --- |
-| `Menu::new(button)` (`DropdownMenu`) | What can be done, behind a button: `.item(MenuItem::new("改名").icon(..).keys("Mod+R").press(..)) .separator() .label(..)`; `MenuItem` also has `.danger() .on(..) .blocked(..)`. |
+| `Menu::new(button)` (`DropdownMenu`) | What can be done, behind a button: `.item(MenuItem::new("改名").icon(..).keys("Mod+R").press(..)) .separator() .label(..)`; `MenuItem` also has `.danger() .on(..) .blocked(..)`, and `.asks(dialog)` for an `AlertDialog` of the page that asks first. |
 | `ContextMenu::new(key, label, child)` | The same on a right click on `child`. |
 | `Popover::new(button)` | A panel beside its control: `.title(..) .children(..) .width(300) .place(..) .closes_on_press()`. |
 | `Tooltip::new(child, words)` | A few words about what has none. An `IconButton` and a blocked control have theirs already. |
@@ -196,15 +196,18 @@ One block with the text, what goes along with it, and its controls. The page giv
 | --- | --- |
 | `ComposerSurface::new(key, label, text)` | The text and what stands around it: `.placeholder(..) .preedit(..) .queue(..) .attachments(..) .notice(..) .tools(..) .tools_end(..) .tray(..) .list(..)`. `.active(offer_row_key(LIST, 2))` names the row the keys are on while the keyboard stays in the text. `.first()` on the first page. |
 | `ComposerTray::new(key, children)` | The strip under it: `ComposerChip`s `.in_tray()`. |
-| `ComposerChip::new(key, label)` | A control of the bar: `.icon(ComposerIcon::Folder) .vendor(mark) .name(..) .tip(..) .arrow() .muted(..) .press(..)`; `ComposerChip::tier(key, TierLook::Ask, label)` for the permission, `::icon_only(..)` for the plus. |
+| `ComposerChip::new(key, label)` | A control of the bar: `.icon(ComposerIcon::Folder) .vendor(mark) .name(..) .tip(..) .arrow() .muted(..) .press(..)`; `ComposerChip::tier(key, TierLook::Ask, label)` for the permission, `::icon_only(..)` for the plus, `::ring(key, 40, label)` for how full something is. |
 | `SendButton::new(key, label, SendState::Ready)` | The round button that sends, or stops while an answer is written. |
 | `ComposerFold::wide(key, composer, children)`, `::narrow(..)` | What is there only while the composer is wide, or only while it is narrow. |
 | `ComposerPanel::new(chip, composer)` | What a chip opens: `.head(..) .children(..) .foot(..) .side(PanelSide::End) .least(360) .under(is_first_page)`, `.open(is_open, toggle)` when the page keeps that itself. |
-| `ChoiceMenu::new(key, label, entries, chosen)` | Rows of which one is chosen, in a panel: `ChoiceRow::new(label).mark(..).detail(..).note(..).aside(..)`, `ChoiceEntry::Title(..)`, `::Separator`, `::Note(..)`. A row `.asks(dialog)` opens an `AlertDialog` first. |
+| `ChoiceMenu::new(key, label, entries, chosen)` | Rows of which one is chosen, in a panel: `ChoiceRow::new(label).mark(..).detail(..).note(..).aside(..)`, `ChoiceEntry::Title(..)`, `::Separator`, `::Note(..)`. A row `.asks(dialog)` opens an `AlertDialog` first. One that cannot be chosen yet is `.muted(true)`, and its `.press(..)` helps to get it. |
 | `OfferList::new(key, label, composer, groups, marked)` | What a `/` or an `@` offers: `OfferGroup::new(title, rows)`, `OfferRow::new(OfferIcon::File, name, OfferLook::Path).detail(..).tag(..)`. |
 | `AttachmentChip::new(key, name)` | A file that goes along: `.state(AttachmentState::Busy) .detail(..) .remove(key, label, press)`; `.sent()` in a message. |
 | `QueuedInputsBar::new(key, label, rows)` | What waits for its turn: `QueuedInput::new(text).steering(..).items(menu).removes(item)`. |
 | `ComposerNotice::new(key, words)` | What became of a message: `.look(NoticeLook::Failed) .detail(..) .busy() .action(key, label, press)`. |
+| `QuestionCard::new(key, label)` | A question that waits over the composer: `.children(..)` takes `QuestionPart::new(key, words, answers).kicker(..).help(..)`, `.actions(..)` the buttons, which stay in view while a long one scrolls. `.error(key, words)` when the answer did not arrive. |
+| `OptionPills::new(LIST, label, options, picked)` | The answers of a question to pick from: one of them, or with `.multiple(true)` several. The page keeps which. |
+| `DockLine::new(key, words)` | Where the chat stands, with a way back: `.detail(key, words) .action(Button)`. |
 
 ### A chat
 

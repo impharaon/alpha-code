@@ -116,9 +116,10 @@ use chat::ChatScroll;
 pub use chat::{
     AnswerFoot, AttachmentChip, AttachmentState, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow,
     CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface,
-    ComposerTray, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, PanelSide, ProducedFile,
-    QuestionBubble, QueuedInput, QueuedInputsBar, SendButton, SendState, StepDetail, StepIcon, StepsNow, TierLook,
-    TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps, offer_row_key, queued_menu_key,
+    ComposerTray, DockLine, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelSide,
+    ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, SendButton, SendState,
+    StepDetail, StepIcon, StepsNow, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps, offer_row_key,
+    queued_menu_key,
 };
 pub use code::CodeView;
 pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, Sheet};
@@ -353,7 +354,7 @@ macro_rules! components {
 pub struct OtherNode;
 
 components! {
-    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, AttachmentChip, Badge, Banner, Breadcrumb, Button, CatalogCard, ChangesHead, ChatNotice, ChatPage, Checkbox, ChoiceMenu, CodeView, CollapsibleGroup, CompactionNote, ComposerChip, ComposerFold, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow, Divider, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, InlineEdit, InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Markdown, Menu, Meter, NumberStepper, OfferList, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QueuedInputsBar, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SendButton, SettingGroup, SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, Tabs, Text, TextArea, TextField, Toasts, Tooltip, Tree, TurnNotice, TurnStep, TurnSteps, UploadRing,
+    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, AttachmentChip, Badge, Banner, Breadcrumb, Button, CatalogCard, ChangesHead, ChatNotice, ChatPage, Checkbox, ChoiceMenu, CodeView, CollapsibleGroup, CompactionNote, ComposerChip, ComposerFold, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow, Divider, DockLine, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, InlineEdit, InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInputsBar, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SendButton, SettingGroup, SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, Tabs, Text, TextArea, TextField, Toasts, Tooltip, Tree, TurnNotice, TurnStep, TurnSteps, UploadRing,
 }
 
 /// Nodes of a page from components and nodes alike: `nodes![Text::new(..), Button::new(..)]`.

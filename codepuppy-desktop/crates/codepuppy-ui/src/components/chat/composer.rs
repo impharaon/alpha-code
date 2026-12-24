@@ -4,8 +4,9 @@ use rune::{El, Icon, ScrollSpec, TxHandler, col, el, row};
 
 use super::super::draw::{Draw, Mark, outlined, raised, rest, soft};
 use super::super::layout::{TextSize, Weight};
+use super::super::status::drawn_share;
 use super::super::{ChoiceLabel, Fact, Gate, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent, Width};
-use crate::icons::stroked;
+use crate::icons::{IconName, stroked};
 use crate::theme::{Palette, Swatch};
 use crate::tokens::{focus, leading, radius};
 use crate::widgets::TextBox;
@@ -34,6 +35,8 @@ pub enum ComposerIcon {
     File,
     Plugins,
     Folder,
+    /// What there is no room for.
+    More,
 }
 
 static ADD: Icon = stroked!("composer-add", "1.8", r#"<path d="M12 5v14M5 12h14"/>"#);
@@ -78,6 +81,7 @@ impl ComposerIcon {
     /// It as it stands before words.
     pub(crate) fn drawn(self, ink: Swatch) -> El {
         let (drawing, size) = match self {
+            Self::More => return crate::icons::icon(IconName::More, 14.0, ink),
             Self::Add => (&ADD, 16.0),
             Self::Shield => (&SHIELD, 14.0),
             Self::ShieldCheck => (&SHIELD_CHECK, 14.0),
@@ -138,6 +142,7 @@ pub struct ComposerChip {
     pub tip: Option<ChoiceLabel>,
     pub icon: Option<ComposerIcon>,
     pub vendor: Option<Mark>,
+    pub ring: Option<u8>,
     pub tier: Option<TierLook>,
     pub is_icon: bool,
     pub is_mode: bool,
@@ -159,6 +164,7 @@ impl ComposerChip {
             tip: None,
             icon: None,
             vendor: None,
+            ring: None,
             tier: None,
             is_icon: false,
             is_mode: false,
@@ -177,6 +183,12 @@ impl ComposerChip {
         let label = label.into();
         let chip = ComposerChip::new(key, label.clone()).icon(icon).tip(label);
         ComposerChip { is_icon: true, ..chip }
+    }
+
+    /// A ring that is `percent` full, without words. `label` is its name and its tooltip.
+    pub fn ring(key: impl Into<NodeKey>, percent: u8, label: impl Into<ChoiceLabel>) -> ComposerChip {
+        let label = label.into();
+        ComposerChip { ring: Some(percent), is_icon: true, ..ComposerChip::new(key, label.clone()).tip(label) }
     }
 
     /// The permission level that holds: its words and its icon in its colour.
@@ -260,6 +272,7 @@ impl ComposerChip {
             .hover_group_pointer()
             .children(closes)
             .children(self.icon.map(|icon| turns(icon.drawn(ink)).shrink_by(0.0)))
+            .children(self.ring.map(|percent| drawn_share(draw, percent).a11y_hidden()))
             .children(vendor)
             .children(label)
             .children(arrow);

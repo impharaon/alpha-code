@@ -15,6 +15,7 @@ mod code;
 mod composer;
 mod controls;
 mod data;
+mod dock;
 mod fields;
 mod markdown;
 mod overlays;

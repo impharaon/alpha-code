@@ -1,14 +1,15 @@
 //! The chat: its page and the first one (`ChatPage`), what stands in it (`QuestionBubble`, `TurnSteps`,
 //! `AnswerFoot`), what a message is written in (`ComposerSurface`, `ComposerTray`, `AttachmentChip`,
-//! `QueuedInputsBar`) and what is chosen for it there.
+//! `QueuedInputsBar`), what is chosen for it there and what waits over it (`QuestionCard`, `DockLine`).
 //!
 //! The measures and colours are those of `packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.css`,
-//! `composer-shell.css`, `home.css`, `attachment-cards.css`, `session-timeline/session-timeline.css` and
-//! `session-timeline/cards/cards.css`.
+//! `composer-shell.css`, `home.css`, `attachment-cards.css`, `session-timeline/session-timeline.css`,
+//! `session-timeline/cards/cards.css` and `session-workspace/session-workspace.css`.
 
 mod attachments;
 mod choices;
 mod composer;
+mod dock;
 mod messages;
 mod offers;
 mod page;
@@ -21,6 +22,7 @@ pub use composer::{
     ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerSurface, ComposerTray, NoticeLook, SendButton,
     SendState, TierLook,
 };
+pub use dock::{DockLine, OptionPills, QuestionCard, QuestionPart};
 pub use messages::{AnswerFoot, CompactionNote, ProducedFile, QuestionBubble, TurnEnd, TurnNotice};
 pub use offers::{OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, offer_row_key};
 pub(super) use page::ChatScroll;

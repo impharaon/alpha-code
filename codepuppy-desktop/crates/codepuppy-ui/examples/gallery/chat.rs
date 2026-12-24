@@ -1,12 +1,13 @@
 //! The pages of the gallery that show a chat: its messages, the composer and what that opens.
 
 use codepuppy_ui::components::{
-    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalTarget, AttachmentChip, AttachmentState, ChatNotice, ChatPage,
-    ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CompactionNote, ComposerChip, ComposerFold, ComposerIcon,
-    ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, Mark, Markdown, MenuItem, NoticeLook, OfferGroup,
-    OfferIcon, OfferList, OfferLook, OfferRow, PanelSide, ProducedFile, QuestionBubble, QueuedInput, QueuedInputsBar,
-    Risk, SearchField, SendButton, SendState, Stack, StepDetail, StepIcon, StepsNow, TierLook, TurnEnd, TurnNotice,
-    TurnStep, TurnStepState, TurnSteps, offer_row_key,
+    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalTarget, AttachmentChip, AttachmentState, Button, ChatNotice,
+    ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CompactionNote, ComposerChip, ComposerFold, ComposerIcon,
+    ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine, Item, Mark, Markdown, MenuItem, NoticeLook,
+    OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelSide, ProducedFile, QuestionBubble,
+    QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField, SendButton, SendState, Stack,
+    StepDetail, StepIcon, StepsNow, TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
+    offer_row_key,
 };
 use codepuppy_ui::{IconName, Message, Node, nodes};
 
@@ -52,7 +53,8 @@ fn models(chosen: usize, is_under: bool, is_open: bool) -> Node {
         ChoiceEntry::from(ChoiceRow::new(say(name)).mark(mark).id(id).dot(say("推理")).aside(say(price)))
     };
     let title = ChoiceEntry::Title(say("Code Puppy 模型").into(), None);
-    let entries = std::iter::once(title).chain(rows.map(row));
+    let locked = ChoiceRow::new(say("Gemini 3 Pro")).id("gemini-3-pro").muted(true).aside(say("需登录")).press(GO);
+    let entries = std::iter::once(title).chain(rows.map(row)).chain([locked.into()]);
     let chip = ComposerChip::new("gallery/model", say(rows[chosen].0))
         .vendor(Mark::Provider(rows[chosen].2.to_owned()))
         .cut()
@@ -110,6 +112,7 @@ fn composer(text: &str, chosen: usize, is_first: bool, open: &str) -> ComposerSu
         ),
     ];
     let end = nodes![
+        ComposerChip::ring("gallery/context", 42, say("上下文用量 42%")).press(GO),
         models(0, is_first, open == "models"),
         ComposerFold::wide("gallery/wide-end", TEXT, nodes![effort(is_first)]),
         SendButton::new("gallery/send", say("发送"), send).press(GO),
@@ -326,6 +329,32 @@ pub fn goes_on(waits: bool, chosen: usize) -> Node {
         .allow_once(GO)
         .allow_always(GO);
     page.cards(nodes![ask]).into()
+}
+
+/// A question of a connector over the composer, and a chat that was taken back.
+pub fn asked(chosen: usize) -> Node {
+    let picks = |is_one: bool| {
+        let options = [Item::new(say("预发")).detail(say("给同事看")), Item::new(say("正式")), Item::new(say("都要"))];
+        let picked = (0..3).map(|index| index == chosen % 3 || (!is_one && index == 2)).collect();
+        let key = if is_one { "gallery/one-of" } else { "gallery/some-of" };
+        OptionPills::new(key, say("部署到哪里？"), options, picked).multiple(!is_one)
+    };
+    let own = TextField::new("gallery/own", say("部署到哪里？"), "").label_hidden().placeholder(say("自定义回答…"));
+    let parts = nodes![
+        QuestionPart::new("gallery/part-0", say("部署到哪里？"), nodes![picks(true), own]).kicker(say("发版")),
+        QuestionPart::new("gallery/part-1", say("还要通知谁？"), nodes![picks(false)]).help(say("可以选几个")),
+    ];
+    let buttons = nodes![
+        Button::ghost("gallery/leave", say("取消提问")).sm().press(GO),
+        Button::primary("gallery/answer-it", say("提交回答")).sm().press(GO),
+    ];
+    let card = QuestionCard::new("gallery/asks", say("发版")).children(parts).actions(buttons);
+    let card = card.error("gallery/unsent", say("回答没有送出，请再试一次"));
+    let back = Button::ghost("gallery/back", say("撤销回退")).sm().press(GO);
+    let line = DockLine::new("gallery/reverted", say("已回退到检查点"));
+    let line = line.detail("gallery/reverted-detail", say("下次发送会丢弃之后的 2 条消息")).action(back);
+    let turns = nodes![turn("gallery/turn-0", nodes![question("gallery/question", "发版")])];
+    page(turns, composer("", chosen, false, "")).cards(nodes![card, line]).into()
 }
 
 /// A chat without messages.

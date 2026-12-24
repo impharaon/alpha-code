@@ -1011,6 +1011,8 @@ messages! {
     ComposerKeysClose = "composer.offers.keys.close" { zh: "Esc 关闭", en: "Esc Close" }
     ComposerMentionHint = "composer.offers.mention" { zh: "@ 引用 Agent / 文件", en: "@ Reference agent / file" }
     ComposerCommandHint = "composer.offers.command" { zh: "/ 执行命令 · 技能", en: "/ Run command · skill" }
+    ComposerFromBuiltin = "composer.offers.builtin" { zh: "内置", en: "Built-in" }
+    ComposerFromUser = "composer.offers.personal" { zh: "个人", en: "Personal" }
     ComposerCount = "composer.offers.count" { zh: "{} 项", en: "{} items" }
     ComposerAssemble = "composer.assemble" {
         zh: "添加附件、计划模式或助手",
@@ -1028,6 +1030,10 @@ messages! {
     }
     ComposerPlanNone = "composer.plan.none" { zh: "计划关", en: "Plan off" }
     ComposerMore = "composer.more" { zh: "更多", en: "More" }
+    ComposerMoreNow = "composer.more.now" {
+        zh: "更多：{} · {} · 推理 {}",
+        en: "More: {} · {} · Reasoning {}"
+    }
     ComposerDefault = "composer.default" { zh: "默认", en: "Default" }
     ComposerEffort = "composer.effort" { zh: "推理强度", en: "Reasoning effort" }
     ComposerEffortOf = "composer.effort.of" { zh: "推理强度 · {}", en: "Reasoning effort · {}" }
@@ -1075,10 +1081,14 @@ messages! {
     ModelsListLoading = "models.list.loading" { zh: "正在加载模型目录…", en: "Loading model catalog…" }
     ModelsListAdd = "models.list.add" { zh: "添加供应商 / 接入其它服务", en: "Add a provider / connect another service" }
     ModelsListKeyMissing = "models.list.key-missing" { zh: "填写 API 密钥后可用", en: "No key configured · click to configure" }
+    ModelsListNeedsLogin = "models.list.needs-login" { zh: "需登录", en: "Sign-in required" }
+    ModelsListNeedsCredit = "models.list.needs-credit" { zh: "余额不足", en: "Insufficient balance" }
+    ModelsListGone = "models.list.gone" { zh: "当前不可用", en: "Currently unavailable" }
 
     // What stands in a chat, in the words of the released client.
     ConversationToEnd = "conversation.to-end" { zh: "回到底部", en: "Back to bottom" }
     ConversationReading = "conversation.reading" { zh: "正在读取对话…", en: "Loading conversation…" }
+    ConversationUnread = "conversation.unread" { zh: "对话读取失败", en: "Couldn't load this conversation" }
     ConversationEmptyHint = "conversation.empty.hint" {
         zh: "这个会话还没有内容 —— 在下方输入框说点什么，或用 / 调用命令开始。",
         en: "Nothing here yet — say something in the composer below, or start with a / command."
@@ -1116,11 +1126,17 @@ messages! {
     StepNowPage = "step.now.page" { zh: "正在打开网页", en: "Opening a web page" }
     StepNow = "step.now" { zh: "正在{}", en: "{} in progress" }
     StepNowCalling = "step.now.calling" { zh: "正在调用 {}", en: "Calling {}" }
+    StepNowSearches = "step.now.searches" { zh: "正在搜索 {} 个问题", en: "Searching {} queries" }
+    StepNowCommands = "step.now.commands" { zh: "正在运行 {} 个命令", en: "Running {} commands" }
+    StepNowPages = "step.now.pages" { zh: "正在打开 {} 个网页", en: "Opening {} web pages" }
+    StepNowItems = "step.now.items" { zh: "{} 项", en: "· {}" }
+    StepNowCalls = "step.now.calls" { zh: "{} 次", en: "· {}" }
     StepThought = "step.thought" { zh: "思考", en: "Reasoning" }
     StepThinking = "step.thinking" { zh: "正在思考…", en: "Thinking…" }
     StepRunning = "step.running" { zh: "运行中", en: "Running" }
     StepWaits = "step.waits" { zh: "等你批准", en: "Awaiting your approval" }
     StepFailed = "step.failed" { zh: "没成功", en: "Didn't succeed" }
+    StepNotOpened = "step.not-opened" { zh: "没打开", en: "Couldn't open" }
     StepAllFailed = "step.failed.all" { zh: "都没成功", en: "None succeeded" }
     StepSomeFailed = "step.failed.some" { zh: "{} 次没成功", en: "{} didn't succeed" }
     StepTimes = "step.times" { zh: "{} 次", en: "×{}" }
@@ -1164,6 +1180,10 @@ messages! {
         zh: "这个工具来自第三方插件，我们不显示它收到和返回的内容。",
         en: "This tool comes from a third-party plugin. We don't show what it receives or returns."
     }
+    StepHiddenOwn = "step.hidden.own" {
+        zh: "这一步的输入和结果不在这里显示。",
+        en: "This step's input and result aren't shown here."
+    }
     StepFromBuiltin = "step.from.builtin" { zh: "Code Puppy 内置", en: "Code Puppy built-in" }
     StepFromCloud = "step.from.cloud" { zh: "Code Puppy 云", en: "Code Puppy Cloud" }
     StepFromThirdParty = "step.from.third-party" { zh: "第三方", en: "Third-party" }
@@ -1177,6 +1197,7 @@ messages! {
     ContextConversation = "context.conversation" { zh: "对话", en: "Conversation" }
     ContextFiles = "context.files" { zh: "文件与工具结果", en: "Files and tool results" }
     ContextLeft = "context.left" { zh: "剩余", en: "Left" }
+    ContextBrought = "context.brought" { zh: "本次带入", en: "Brought along" }
     ContextRule = "context.kind.rule" { zh: "规则", en: "Rule" }
     ContextSkill = "context.kind.skill" { zh: "技能", en: "Skill" }
     ContextConnector = "context.kind.connector" { zh: "连接器", en: "Connector" }
@@ -1189,6 +1210,7 @@ messages! {
         en: "The conversation couldn’t be compacted. You can try again."
     }
     ChatInfo = "chat.info" { zh: "会话信息", en: "Chat info" }
+    ChatRecord = "chat.record" { zh: "会话统计与导出", en: "Chat statistics and export" }
     ChatInfoMessages = "chat.info.messages" { zh: "消息", en: "Messages" }
     ChatInfoQuestions = "chat.info.questions" { zh: "你的提问", en: "Your questions" }
     ChatInfoToolCalls = "chat.info.tool-calls" { zh: "工具调用", en: "Tool calls" }
@@ -1275,6 +1297,11 @@ messages! {
     ElicitationCancel = "conversation.elicitation.cancel" { zh: "取消提问", en: "Cancel question" }
     ElicitationOpenPage = "conversation.elicitation.open-page" { zh: "打开网页", en: "Open page" }
     ElicitationTimedOut = "conversation.elicitation.timed-out" { zh: "提问已超时", en: "The question timed out" }
+    ElicitationOwn = "conversation.elicitation.own" { zh: "自定义回答…", en: "Custom answer…" }
+    ElicitationUnsent = "conversation.elicitation.unsent" {
+        zh: "回答提交失败，请重试",
+        en: "Failed to submit the answer, try again"
+    }
     ToolProvenanceCloud = "tool.provenance.cloud" { zh: "Code Puppy 云能力", en: "Code Puppy cloud" }
     ToolProvenanceBuiltin = "tool.provenance.builtin" { zh: "内置工具", en: "Built-in tool" }
     ToolProvenanceConnector = "tool.provenance.connector" { zh: "连接器", en: "Connector" }
@@ -1290,6 +1317,28 @@ messages! {
     ApprovalAllowSession = "approval.allow-session" { zh: "本次会话内允许", en: "Allow for this session" }
     ApprovalAllowAlways = "approval.allow-always" { zh: "始终允许", en: "Always allow" }
     ApprovalDeny = "approval.deny" { zh: "拒绝", en: "Deny" }
+    ApprovalAsk = "approval.ask" { zh: "允许这次操作吗？", en: "Allow this action?" }
+    ApprovalAskConnection = "approval.ask.connection" { zh: "批准联网", en: "Approve connection" }
+    ApprovalAskerUnknown = "approval.asker.unknown" { zh: "无法确定发起方", en: "Unknown origin" }
+    ApprovalUsesTool = "approval.does.tool" { zh: "使用工具", en: "Use a tool" }
+    ApprovalInstalls = "approval.does.install" { zh: "安装", en: "Install" }
+    ApprovalRunsCommand = "approval.does.command" { zh: "运行命令", en: "Run a command" }
+    ApprovalEditsFiles = "approval.does.edit" { zh: "改文件", en: "Edit files" }
+    ApprovalLeavesProject = "approval.does.outside" {
+        zh: "访问项目以外的文件夹",
+        en: "Access folders outside the project"
+    }
+    ApprovalReadsFiles = "approval.does.read" { zh: "读文件", en: "Read files" }
+    ApprovalFindsFiles = "approval.does.glob" { zh: "查找文件", en: "Find files" }
+    ApprovalSearchesFiles = "approval.does.grep" { zh: "搜索文件内容", en: "Search file contents" }
+    ApprovalOpensPage = "approval.does.page" { zh: "打开网页", en: "Open a web page" }
+    ApprovalSearchesWeb = "approval.does.search" { zh: "搜索网络", en: "Search the web" }
+    ApprovalStartsTask = "approval.does.task" { zh: "派出子任务", en: "Start a subtask" }
+    ApprovalDelegatesTo = "approval.does.task.agent" { zh: "交给助手 {}", en: "Hand off to assistant {}" }
+    ApprovalUpdatesTodos = "approval.does.todo" { zh: "更新待办", en: "Update the to-do list" }
+    ApprovalReadsCode = "approval.does.lsp" { zh: "查询代码信息", en: "Look up code information" }
+    ApprovalUsesSkill = "approval.does.skill" { zh: "使用技能", en: "Use a skill" }
+    ApprovalRepeats = "approval.does.loop" { zh: "继续重复同一步", en: "Keep repeating the same step" }
     ApprovalDismiss = "approval.dismiss" { zh: "收起", en: "Collapse" }
     ApprovalGone = "approval.gone" { zh: "这个请求已经处理过或撤回，不用再批准", en: "This request was already answered or withdrawn." }
     ApprovalChanged = "approval.changed" {

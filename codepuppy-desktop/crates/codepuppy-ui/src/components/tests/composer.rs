@@ -310,3 +310,43 @@ fn a_line_in_the_composer_says_what_is_in_the_way_and_how_to_go_on() {
     show(&mut rt, with(notice(NoticeLook::Quiet).busy()));
     assert_eq!(read(&rt, "test/notice").role(), A11yRole::Status);
 }
+
+#[test]
+fn a_ring_says_in_words_how_full_it_is() {
+    let ring = |percent| ComposerChip::ring("test/ring", percent, text("上下文用量 40%")).press(GO);
+    let mut rt = window(nodes![ring(40)]);
+    let chip = read(&rt, "test/ring");
+    assert_eq!((chip.role(), chip.label()), (A11yRole::Button, Some("上下文用量 40%")));
+    let [_, _, width, height] = element(&rt, "test/ring").rect;
+    assert_eq!((width, height), (30.0, 30.0), "as wide as another control without words");
+    press_at(&mut rt, "test/ring");
+    assert_eq!(sent(&mut rt), vec![GO]);
+    show(&mut rt, nodes![ring(200)]);
+    assert!(shown(&rt, "test/ring").is_some(), "more than all of it is a whole ring");
+}
+
+#[test]
+fn a_choice_that_stands_back_is_pressed_for_what_helps_to_get_it() {
+    let rows = [
+        ChoiceRow::new(text("Opus")),
+        ChoiceRow::new(text("Haiku")).muted(true).aside(text("需登录")).press("sample.sign-in"),
+    ];
+    let mut rt = window(nodes![ChoiceMenu::new("test/models", text("模型"), rows, 0)]);
+    assert!(!read(&rt, "test/models#1").is_disabled());
+    assert!(element(&rt, "test/models#1").opacity < element(&rt, "test/models#0").opacity);
+    press_at(&mut rt, "test/models#1");
+    assert_eq!(sent(&mut rt), vec![UiIntent::Command("sample.sign-in")]);
+}
+
+#[test]
+fn an_entry_of_a_menu_can_ask_before_it_does_something() {
+    let menu = Menu::new(IconButton::new("test/more", IconName::More, text("更多")));
+    let menu = menu.item(MenuItem::new(text("全部批准")).asks(ASK));
+    let ask = AlertDialog::new(ASK, text("开启全部批准？"), text("不再询问。")).confirm(text("开启"), "sample.all");
+    let mut rt = window(nodes![menu, ask.asked()]);
+    press_at(&mut rt, "test/more");
+    press_at(&mut rt, &menu_item_key("test/more", 0));
+    assert_eq!((is_open(&rt, "test/more"), sent(&mut rt)), (false, vec![]), "nothing is done yet");
+    press_at(&mut rt, &format!("{ASK}:confirm"));
+    assert_eq!((shown(&rt, ASK).is_none(), sent(&mut rt)), (true, vec![UiIntent::Command("sample.all")]));
+}

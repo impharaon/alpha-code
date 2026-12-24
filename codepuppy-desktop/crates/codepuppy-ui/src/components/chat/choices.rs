@@ -58,6 +58,7 @@ pub struct ChoiceRow {
     pub press: Option<UiIntent>,
     pub asks: Option<NodeKey>,
     pub is_action: bool,
+    pub is_muted: bool,
     pub(crate) gate: Gate,
 }
 
@@ -74,6 +75,7 @@ impl ChoiceRow {
             press: None,
             asks: None,
             is_action: false,
+            is_muted: false,
             gate: Gate::default(),
         }
     }
@@ -95,6 +97,8 @@ impl ChoiceRow {
         fn id(id: impl Into<String>) => id = Some(id.into());
         /// A dot after its words, which a reader hears as these.
         fn dot(words: impl Into<OptionalLabel>) => dot = words.into().0;
+        /// It stands back: a press does not choose it but helps to get it.
+        fn muted(is_muted: bool) => is_muted = is_muted;
         /// What a press sends in place of the choice.
         fn press(intent: impl Into<UiIntent>) => press = Some(intent.into());
         /// What is asked before it is chosen: the key of an [`super::super::AlertDialog`] of the page that
@@ -282,6 +286,7 @@ impl ChoiceMenu {
         if !is_usable {
             return line.opacity(0.55).disabled(true);
         }
+        let line = if choice.is_muted { line.opacity(0.55) } else { line };
         line.press_on_return().on_press(self.press(draw, index, choice))
     }
 }

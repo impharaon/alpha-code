@@ -393,6 +393,13 @@ fn drawn_ring(side: f32, stroke: f32, ratio: f32, ground: Swatch, ink: Swatch) -
     whole.child(arc).child(end(0.0)).child(end(ratio))
 }
 
+/// The small ring of what is in use, `percent` of all of it.
+pub(super) fn drawn_share(draw: &Draw<'_>, percent: u8) -> El {
+    let palette = draw.palette();
+    let ratio = f32::from(percent.min(100)) / 100.0;
+    drawn_ring(18.0, 18.0 / 8.0, ratio, palette.inset_background, palette.text_secondary)
+}
+
 impl Part for Meter {
     fn key(&self) -> &str {
         &self.key

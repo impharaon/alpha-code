@@ -87,7 +87,9 @@ const SUMMARY = ["## Objective", "## Requirements", "## Decisions", "## Work Sta
 function sumsUp(route: Route, turn: string): Answer {
   const summary = SUMMARY.replace("None", `T12<${route}: ${turn}>`)
   let written = false
-  return { parts: says(route).parts!.map((frame) => frame.replace(/"(content|text)":"(?=[^"])/, (start) => { const text = written ? "" : JSON.stringify(summary).slice(1, -1); written = true; return start + text })) }
+  // A chat may have a `text` in its thinking as well, and a summary there is none.
+  const said = route === "custom" ? /"text":"(?=[^"])/ : /"content":"(?=[^"])/
+  return { parts: says(route).parts!.map((frame) => frame.replace(said, (start) => { const text = written ? "" : JSON.stringify(summary).slice(1, -1); written = true; return start + text })) }
 }
 
 /** What the model does with the first request of a turn, and with the ones after it. */

@@ -168,7 +168,7 @@ try {
     capabilityInventory: capabilityInventory(repo),
     notVerified: [
       ...(Object.values(certificate).every(({ holds }) => holds) ? [] : ["A request with a client certificate goes past the proxy of the environment, with either SDK: `packages/core/src/effect/client-tls` has a connection of its own. `client-certificate.ts` is the case."]),
-      "No provider and no gateway outside this machine has taken a request of the Rust AI SDK. `live/run.ts` is the command for that.",
+      "Providers and gateways outside this machine. `live/run.ts` is the command for that, and what it finds is not in this receipt.",
       "Windows, and the packaged candidate. Its builder takes the module in and proves what runs (T23, T25).",
       "Production still asks its models through TypeScript (ADR-037#switch).",
     ],

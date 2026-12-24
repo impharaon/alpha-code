@@ -72,7 +72,11 @@ impl HostCore {
             Place::Toasts => drawing.state.parts.shell().toast().map(status_binding::toasts),
             Place::Dialog => {
                 let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);
-                drawing.state.parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog))
+                let parts = &drawing.state.parts;
+                let keychain = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
+                let clear =
+                    || parts.data_clear().question().map(|asked| dialog_binding::clear_view(asked, keychain, &catalog));
+                parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog)).or_else(clear)
             }
             Place::Palette => drawing.state.parts.palette().view(),
             Place::Tools => None,
@@ -155,6 +159,8 @@ impl DesktopHost {
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
+                Some(DialogPress::Clear(level)) => self.core.borrow_mut().clear_as_asked(window, level),
+                Some(DialogPress::ClearNothing) => self.core.borrow_mut().clear_nothing(window),
                 None => Ok(()),
             },
             Place::Palette => self.palette_intent(window, intent),

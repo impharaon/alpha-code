@@ -421,6 +421,26 @@ messages! {
         zh: "macOS 钥匙串里的 com.tide.codepuppy.desktop 会留下。加密的文件删掉后它什么也打不开；不想留的话，可以在“钥匙串访问”里删掉",
         en: "The com.tide.codepuppy.desktop entry in the macOS keychain stays. It opens nothing once the encrypted files are gone, and you can delete it in Keychain Access."
     }
+    SettingsClearCredentialsTitle = "settings.clear.credentials.title" { zh: "清除凭证", en: "Clear credentials" }
+    SettingsClearCredentialsDetail = "settings.clear.credentials.detail" {
+        zh: "将删除登录凭证与密钥,并退出登录。\n\n会话数据不受影响。连接器(MCP)的密钥与登录仍会保留。",
+        en: "This deletes your sign-in credentials and keys and signs you out.\n\nYour chats aren’t affected. The keys and sign-ins of connectors (MCP) stay."
+    }
+    SettingsClearCredentialsConfirm = "settings.clear.credentials.confirm" { zh: "清除并登出", en: "Clear and sign out" }
+    SettingsClearDataTitle = "settings.clear.data.title" { zh: "永久删除全部数据?", en: "Permanently delete all data?" }
+    SettingsClearDataAll = "settings.clear.data.all" {
+        zh: "将删除全部数据。此操作不可撤销。",
+        en: "This deletes all data. It can’t be undone."
+    }
+    SettingsClearDataSize = "settings.clear.data.size" {
+        zh: "将删除约 {} 数据。此操作不可撤销。",
+        en: "This deletes about {} of data. It can’t be undone."
+    }
+    SettingsClearDataDetail = "settings.clear.data.detail" {
+        zh: "· 应用数据(设置/日志/密钥/凭证)\n· 当前环境安装物\n· 会话数据库、项目元数据与引擎凭证\n\n不会触碰:你的项目文件、各项目内 .codepuppy 目录、其他应用的数据与配置。",
+        en: "· App data (settings, logs, keys, credentials)\n· Everything installed in this environment\n· The chat database, project metadata and engine credentials\n\nNot touched: your project files, the .codepuppy folder in each project, and the data and configuration of other apps."
+    }
+    SettingsClearDataConfirm = "settings.clear.data.confirm" { zh: "永久删除", en: "Delete permanently" }
     SettingsClearIncomplete = "settings.clear.incomplete" {
         zh: "没有清完，剩下的内容还在这台电脑上，请再清一次",
         en: "Not everything was cleared. The rest is still on this computer. Clear again."

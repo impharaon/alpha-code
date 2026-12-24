@@ -45,6 +45,7 @@ use codepuppy_ui::frame::{
 };
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{Command, Locale, Message};
+use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::COMPOSER;
@@ -1337,4 +1338,37 @@ fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
     refresh(&mut rt);
     assert!(row_says(&rt, &digest, "Paused"));
     assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations"), "one that is paused asks for nothing");
+}
+
+/// Nothing goes before the user said yes to what goes: Escape and 「取消」 leave everything as it is.
+#[test]
+fn a_clear_is_asked_about_before_anything_goes() {
+    let world = World::new("shell-clear");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Settings, WINDOW_SIZE.0);
+    press(&mut rt, SettingsSectionTab::General.tab_key());
+    let is_idle = || matches!(host.clear_phase(), ClearPhase::Idle);
+    let (cancel, confirm) = ("app/clear-dialog:cancel", "app/clear-dialog:confirm");
+    for (button, yes) in
+        [("settings/clear-credentials", "Clear and sign out"), ("settings/clear-data", "Delete permanently")]
+    {
+        scroll_to(&mut rt, button);
+        press_only(&mut rt, button);
+        until(&mut rt, "the question", |rt| element(rt, confirm).is_some());
+        assert_eq!(label_of(&rt, confirm).as_deref(), Some(yes));
+        press(&mut rt, cancel);
+        assert!(element(&rt, confirm).is_none() && is_idle(), "{button}");
+        press_only(&mut rt, button);
+        until(&mut rt, "the question", |rt| element(rt, confirm).is_some());
+        key(&mut rt, Key::Escape, Mods::NONE);
+        until(&mut rt, "its end", |rt| element(rt, confirm).is_none());
+        assert!(is_idle(), "{button}");
+    }
+
+    // What would go is counted meanwhile, and what stays is said with it.
+    press_only(&mut rt, "settings/clear-data");
+    until(&mut rt, "how much it is", |rt| says_somewhere(rt, &["This deletes about ", "your project files"]));
+    press_only(&mut rt, confirm);
+    until(&mut rt, "the clear", |rt| matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. }));
+    assert!(element(&rt, confirm).is_none());
 }

@@ -10,6 +10,7 @@ use codepuppy_workspace::WipeAuthorization;
 use super::steps::{ClearedDomains, ClearedRoot, Emptied, Running, forget_account};
 use super::{Around, ClearDone, ClearEffect, ClearReceipt, ClearScope, ClearTicket, Left, StepEnded, TERMINALS_WITHIN};
 use crate::application::*;
+use crate::bindings::dialog::ClearQuestion;
 use crate::runtime::ResourceKind;
 
 impl HostCore {
@@ -18,6 +19,50 @@ impl HostCore {
             ClearDone::Step(receipt) => self.clear_step_ended(receipt),
         }
         Ok(())
+    }
+
+    /// Asks in `window` whether what `level` covers is to be cleared. How much that is follows once it was counted.
+    pub(in crate::application) fn ask_to_clear(
+        &mut self,
+        window: WindowId,
+        level: ClearLevel,
+    ) -> Result<(), HostError> {
+        let asked = Some(ClearQuestion { level, bytes: None });
+        self.own::<ClearScope>().window(window).ok_or(HostError::UnknownWindow)?.question = asked;
+        self.windows.redraw(window);
+        if level == ClearLevel::Data {
+            let wiper = self.data_clear.wiper.clone();
+            let count = move || -> Settle<ClearScope> {
+                let bytes = wiper.bytes();
+                Box::new(move |own, _, _| {
+                    let asked = own.window(window).and_then(|part| part.question.as_mut());
+                    if let Some(asked) = asked.filter(|asked| asked.level == ClearLevel::Data) {
+                        asked.bytes = Some(bytes);
+                    }
+                    None
+                })
+            };
+            // Where it cannot be counted the question says that all of it goes.
+            self.submit(Job::on(LaneName::Files, count).asked_in(window).within(&[]).lost_untold()).ok();
+        }
+        Ok(())
+    }
+
+    /// Closes the question of `window`. Nothing is cleared.
+    pub(in crate::application) fn clear_nothing(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.own::<ClearScope>().window(window).ok_or(HostError::UnknownWindow)?.question = None;
+        self.windows.redraw(window);
+        Ok(())
+    }
+
+    /// Starts the clear the question of `window` was about.
+    pub(in crate::application) fn clear_as_asked(
+        &mut self,
+        window: WindowId,
+        level: ClearLevel,
+    ) -> Result<(), HostError> {
+        self.clear_nothing(window)?;
+        self.press_clear(window, level)
     }
 
     /// Starts the clear `window` pressed for and returns at once.

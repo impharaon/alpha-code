@@ -21,7 +21,9 @@ use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_workspace::{ClearAbortReason, ClearError, WipeAuthorization};
 
 use super::sidecar_answers::ShutAnswers;
+use super::use_cases::WindowPart;
 use super::*;
+use crate::bindings::dialog::ClearQuestion;
 use crate::bindings::status::clear_error;
 use crate::windows::LeftInWindow;
 use steps::{ClearedDomains, Emptied, Quiesce, Running};
@@ -43,6 +45,24 @@ pub(super) struct ClearScope {
     clear: DataClear,
     /// What the windows held of the data root as its removal began, until some of it was removed.
     left: Option<Left>,
+}
+
+/// What a window asks before it clears anything.
+#[derive(Default)]
+pub(crate) struct ClearWindow {
+    question: Option<ClearQuestion>,
+}
+
+impl WindowPart for ClearWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.question = self.question.or(left.question);
+    }
+}
+
+impl ClearWindow {
+    pub(crate) const fn question(&self) -> Option<ClearQuestion> {
+        self.question
+    }
 }
 
 /// What the windows held of the data root.

@@ -973,7 +973,7 @@ export const COMMANDS: Record<string, Binding> = {
       ],
     },
     seen: ["ClearData", "begin_clear", "settings/clear-data"],
-    says: { gap: "二次确认" },
+    says: { gap: "连接器的密钥和登录" },
     published: /^label:清除数据/,
   },
   "help.static": {

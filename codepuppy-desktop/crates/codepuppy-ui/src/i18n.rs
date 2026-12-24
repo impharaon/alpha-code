@@ -814,6 +814,11 @@ messages! {
     CustomizationStatusEnabled = "customization.status.enabled" { zh: "已启用", en: "Enabled" }
     CustomizationStatusDisabled = "customization.status.disabled" { zh: "已停用", en: "Disabled" }
     CustomizationStatusPendingReload = "customization.status.pending-reload" { zh: "待生效", en: "Takes effect after reload" }
+    CustomizationWordOff = "customization.word.off" { zh: "已关闭", en: "Off" }
+    CustomizationWordApplies = "customization.word.applies" { zh: "正在生效", en: "Applying" }
+    CustomizationWordSignIn = "customization.word.sign-in" { zh: "需要登录", en: "Sign in needed" }
+    CustomizationWordConfirm = "customization.word.confirm" { zh: "需要确认", en: "Needs your approval" }
+    CustomizationWordCrashed = "customization.word.crashed" { zh: "启动异常", en: "Failed to start" }
     CustomizationConsentAllow = "customization.consent.allow" { zh: "同意并继续安装", en: "Allow and install" }
     CustomizationTestConnection = "customization.connector.test" { zh: "连接测试", en: "Test connection" }
     CustomizationConnectorHealthy = "customization.connector.healthy" { zh: "连接正常", en: "Connection healthy" }

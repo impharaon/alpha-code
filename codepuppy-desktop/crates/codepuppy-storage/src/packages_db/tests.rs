@@ -246,6 +246,31 @@ fn the_extensions_port_commits_the_enabled_state_of_one_scope_durably() {
 }
 
 #[test]
+fn a_component_goes_off_alone_and_takes_its_package_with_it_when_it_goes_on() {
+    let (_root, _layout, _hardening, db) = open("db-component-switch");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let package = key("pkg.alpha", &LedgerScope::Global);
+    let read = |db: &PackagesDb| {
+        let row = db.installed_packages().unwrap().remove(0);
+        let parts: Vec<_> = row.components.into_iter().map(|part| (part.entry_id, part.enabled)).collect();
+        (row.enabled, parts)
+    };
+    let (_, all) = read(&db);
+    let (entry, _) = all.first().cloned().unwrap();
+    let off = |parts: &[(String, bool)]| -> Vec<(String, bool)> {
+        parts.iter().map(|(id, on)| (id.clone(), *on && *id != entry)).collect()
+    };
+    let switch = |on| db.finish(db.set_component_enabled_tx(&package, &entry, on, AT).unwrap(), AT).unwrap();
+    switch(false);
+    assert_eq!(read(&db), (true, off(&all)), "its package and the other parts stay on");
+    db.finish(db.set_package_enabled_tx(&package, false, AT).unwrap(), AT).unwrap();
+    switch(true);
+    assert_eq!(read(&db), (true, all));
+    let absent = db.set_component_enabled_tx(&package, "skill:absent", true, AT);
+    assert_eq!(absent, Err(PackagesDbError::NotInstalled));
+}
+
+#[test]
 fn the_extensions_port_reports_a_change_that_did_not_happen_as_definite() {
     let (_root, layout, hardening, db) = open("db-extensions-port-refused");
     installed(&db, "pkg.alpha", &LedgerScope::Global);

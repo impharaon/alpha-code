@@ -25,6 +25,8 @@ use codepuppy_contracts::entities::{CanonicalDirectory, ContentDigest, InstallSc
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
+use codepuppy_extensions::definition::PackageTexts;
+use codepuppy_extensions::facts::PackageFacts;
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -955,6 +957,36 @@ impl PackagesDb {
         })
     }
 
+    /// Turns the component `entry` of a package on or off, and the package on with it. Host code follows its
+    /// consent and its crashes: it goes on here only with both in order.
+    pub fn set_component_enabled_tx(
+        &self,
+        package: &PackageKey,
+        entry: &str,
+        enabled: bool,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        self.commit_with_projection(TxOp::SetState, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
+            let (pkg, _) = package_row(transaction, package)?.ok_or(PackagesDbError::NotInstalled)?;
+            let changed = transaction.execute(
+                "UPDATE components SET enabled = ?3 WHERE pkg = ?1 AND entry_id = ?2
+                 AND (?3 = 0 OR tripped_at IS NULL)
+                 AND (?3 = 0 OR kind <> 'opencode-plugin' OR EXISTS (
+                   SELECT 1 FROM grants WHERE grants.pkg = ?1 AND capability = 'host-code'))",
+                params![pkg, entry, i64::from(enabled)],
+            )?;
+            if changed == 0 {
+                return Err(PackagesDbError::NotInstalled);
+            }
+            if enabled {
+                let state = DesiredState::Enabled.column();
+                let set = "UPDATE packages SET desired_state = ?2, updated_at = ?3 WHERE pkg = ?1";
+                transaction.execute(set, params![pkg, state, iso_utc(at)])?;
+            }
+            Ok(())
+        })
+    }
+
     /// Removes a package with its components, grants, options, secret references and attempts. A
     /// preinstalled package leaves a tombstone so a later seed or upgrade does not install it again.
     pub fn uninstall_package_tx(&self, package: &PackageKey, at: UtcTimestamp) -> Result<CommittedTx, PackagesDbError> {
@@ -1451,6 +1483,20 @@ impl codepuppy_extensions::Ports for PackagesDb {
             .map(|_owed| ())
             .map_err(|error| MutationFailure::definite(error.storage_failure()))
     }
+
+    /// [`set_component_enabled_tx`](PackagesDb::set_component_enabled_tx), as [`Self::commit_enabled`] is of its.
+    fn commit_component_enabled(
+        &self,
+        id: &PackageId,
+        scope: &InstallScope,
+        entry: &str,
+        enabled: bool,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let package = PackageKey { id: id.clone(), scope: scope.clone() };
+        self.set_component_enabled_tx(&package, entry, enabled, now())
+            .map(|_owed| ())
+            .map_err(|error| MutationFailure::definite(error.storage_failure()))
+    }
 }
 
 /// The wall clock, for a port that carries no time; one set before the epoch reads as the epoch.
@@ -1584,10 +1630,12 @@ fn install_scope(scope: &str, scope_key: String) -> Result<InstallScope, Package
 }
 
 fn read_packages(connection: &Connection) -> Result<Vec<LedgerPackage>, PackagesDbError> {
-    type Row = (i64, String, String, String, Option<String>, String, Option<String>, i64, Option<String>, String, i64);
+    type Digests = (String, Option<String>, Option<String>);
+    type Texts = (String, Option<String>);
+    type Row = (i64, String, String, String, Option<String>, Digests, i64, String, i64, Texts);
     let mut statement = connection.prepare(
-        "SELECT pkg, package_id, scope, scope_key, project_path, manifest_digest, content_digest, generation,
-           previous_digest, desired_state, preinstalled
+        "SELECT pkg, package_id, scope, scope_key, project_path, manifest_digest, content_digest, previous_digest,
+           generation, desired_state, preinstalled, manifest_json, install_metadata_json
          FROM packages ORDER BY pkg",
     )?;
     let rows: Vec<Row> = statement
@@ -1598,19 +1646,21 @@ fn read_packages(connection: &Connection) -> Result<Vec<LedgerPackage>, Packages
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
+                (row.get(5)?, row.get(6)?, row.get(7)?),
                 row.get(8)?,
                 row.get(9)?,
                 row.get(10)?,
+                (row.get(11)?, row.get(12)?),
             ))
         })?
         .collect::<Result<_, _>>()?;
     let mut components = connection
         .prepare("SELECT kind, name, entry_id, enabled FROM components WHERE pkg = ?1 ORDER BY kind, name, entry_id")?;
     rows.into_iter()
-        .map(|(pkg, id, scope, scope_key, path, manifest, content, generation, previous, state, preinstalled)| {
+        .map(|(pkg, id, scope, scope_key, path, digests, generation, state, preinstalled, (definition, metadata))| {
+            let (manifest, content, previous) = digests;
+            let read = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap_or_default();
+            let (definition, metadata) = (read(&definition), read(&metadata.unwrap_or_default()));
             let parts: Vec<(String, String, String, i64)> = components
                 .query_map(params![pkg], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
                 .collect::<Result<_, _>>()?;
@@ -1628,6 +1678,9 @@ fn read_packages(connection: &Connection) -> Result<Vec<LedgerPackage>, Packages
                 previous_digest: previous.map(|text| parse_digest(&text)).transpose()?,
                 enabled: state == DesiredState::Enabled.column(),
                 preinstalled: preinstalled == 1,
+                texts: PackageTexts::of(&definition),
+                facts: Arc::new(PackageFacts::of(&definition)),
+                is_from_catalog: preinstalled == 1 || metadata["installChannel"]["kind"] == "catalog",
                 components: parts
                     .into_iter()
                     .map(|(kind, name, entry_id, enabled)| {

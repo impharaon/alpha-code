@@ -6,6 +6,7 @@
 
 use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_ui::components::Status;
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
 mod options;
@@ -61,14 +62,14 @@ const SKILL_BUTTONS: [ActionListButton; 2] = [
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CustomizationChannel {
     #[default]
+    Connectors,
     Skills,
     Agents,
-    Connectors,
     Packages,
 }
 
 impl CustomizationChannel {
-    pub const ALL: [CustomizationChannel; 4] = [Self::Skills, Self::Agents, Self::Connectors, Self::Packages];
+    pub const ALL: [CustomizationChannel; 4] = [Self::Connectors, Self::Skills, Self::Agents, Self::Packages];
 
     pub const fn message(self) -> Message {
         match self {
@@ -115,6 +116,19 @@ impl RuntimeStatus {
             Self::NeedsConsent => (Message::CustomizationNeedsConsent, Tone::Warning),
             Self::NeedsProjectTrust => (Message::CustomizationProjectTrust, Tone::Warning),
             Self::Quarantined => (Message::CustomizationQuarantined, Tone::Danger),
+        }
+    }
+
+    /// The word beside the name of a package, as the released client has it (`extension-status-word.ts`),
+    /// with how it goes.
+    pub const fn word(self) -> (Message, Status) {
+        match self {
+            Self::Enabled => (Message::CustomizationStatusEnabled, Status::Success),
+            Self::Disabled => (Message::CustomizationWordOff, Status::Idle),
+            Self::PendingReload => (Message::CustomizationWordApplies, Status::Running),
+            Self::NeedsAuth => (Message::CustomizationWordSignIn, Status::Warning),
+            Self::NeedsConsent | Self::NeedsProjectTrust => (Message::CustomizationWordConfirm, Status::Warning),
+            Self::Quarantined => (Message::CustomizationWordCrashed, Status::Error),
         }
     }
 

@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test"
 import { mkdtemp, readdir, rm } from "node:fs/promises"
 import path from "node:path"
 import { tmpdir } from "node:os"
-import { stripAnsi } from "../../session-ui/src/tools/ansi"
+import { stripAnsi } from "./ansi"
 import { createSecretStream } from "./secret-stream"
 const owned: string[] = []
 afterEach(async () => { for (const root of owned.splice(0)) await rm(root, { recursive: true, force: true }) })

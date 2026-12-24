@@ -6,6 +6,7 @@ import type { AgentInfo, CommandInfo, FileSystemEntry, ModelDefaultOutput, Model
 import { SessionID } from "@opencode/schema/session-id"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { makeEngineApi, type EngineApi } from "../../shared/engine-types"
+import { pluginsLoaded } from "../../shared/engine-plugins-loaded"
 import type { Agent, Command, EngineInternalDirectories, FileContent, FileNode, MessageWithParts, Part, Path, Project, Provider, ProviderList, ServerConnection as Conn, Session, Todo } from "../../shared/engine-types"
 import { SESSION_DEFAULT_AGENT_KEY } from "../../../../ext/host/shared/permission-tier"
 import { withoutTitleAlias } from "../../../../ext/host/shared/codepuppy-model-types"
@@ -252,7 +253,9 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
     if (agent) return void (await api.session.switchAgent({ sessionID, agent }))
     const session = await api.session.get({ sessionID })
     if (!session.agent) return
-    const agents = (await api.agent.list({ location: { directory: session.location.directory } })).data
+    const location = { directory: session.location.directory }
+    await pluginsLoaded(() => api.plugin.list({ location }))
+    const agents = (await api.agent.list({ location })).data
     const fallback = agents.find((item) => item.id === session.metadata?.[SESSION_DEFAULT_AGENT_KEY]) ?? agents[0]
     if (fallback && fallback.id !== session.agent) await api.session.switchAgent({ sessionID, agent: fallback.id })
   }
@@ -368,7 +371,9 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
       await selectAgent(sessionID, body.agent)
       const [providerID, ...rest] = body.model?.split("/") ?? []
       if (providerID && rest.length) await selectModel(sessionID, { providerID, modelID: rest.join("/") }, body.variant)
-      const skills = await api.skill.list({ location: { directory: await directories.of(sessionID) } })
+      const location = { directory: await directories.of(sessionID) }
+      await pluginsLoaded(() => api.plugin.list({ location }))
+      const skills = await api.skill.list({ location })
       if (skills.data.some((skill) => skill.id === body.command)) {
         const admitted = await api.session.prompt({ sessionID, text: body.arguments ?? "", skills: [{ id: body.command }], delivery: "queue" })
         return commandReply(sessionID, admitted.id, signal)

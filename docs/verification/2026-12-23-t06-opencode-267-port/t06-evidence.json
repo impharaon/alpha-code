@@ -1,0 +1,2078 @@
+{
+  "id": "VERIFY-2026-12-23-t06-opencode-267-port",
+  "refs": "impharaon/alpha-work#366",
+  "branch": "feat/native-u30-engine267",
+  "base": "51a1d49303",
+  "upstream": {
+    "version": "2.6.7",
+    "commit": "adc701182843aa571988547015c31c3117d3b82f",
+    "mergeBase": "33f94fce967367888bd3108682b22d557c119102",
+    "mergeBaseEngine": "2.2.5",
+    "ancestryRecorded": true,
+    "mergeCommit": "ecd2c2889c"
+  },
+  "builtEngine": {
+    "path": "packages/ui-mac/dist-engine/engine.mjs",
+    "builtFrom": "85384023e2",
+    "sha256": "70826142decb84d7fe874a41ec7a7fa4a3f0849f42a9f443a07243656740be1e",
+    "bytes": 19610849
+  },
+  "verdict": "PASS",
+  "verdictScope": "integration into the branch; production is not switched",
+  "productionSwitched": false,
+  "journey": {
+    "command": "CODEPUPPY_CANDIDATE_APP=<app> cargo test --offline --locked -p codepuppy-desktop --test candidate_core_journey -- --nocapture",
+    "engine": "buildEngineRuntime (scripts/native-package/engine-runtime.ts) with Node 24.24.0, in its fence",
+    "exitCode": 0,
+    "passed": 1,
+    "failed": 0,
+    "secondsPerStart": [
+      29.26,
+      2.79
+    ],
+    "trace": [
+      {
+        "ids": {
+          "entry": "<app>/Contents/Resources/runtimes/engine/sidecar.js",
+          "source": "candidate"
+        },
+        "step": "engine"
+      },
+      {
+        "ids": {
+          "engineProcesses": 0,
+          "keyStoreReads": 0,
+          "requests": 0
+        },
+        "step": "first frame"
+      },
+      {
+        "ids": {
+          "after": 17,
+          "before": 14
+        },
+        "step": "font size"
+      },
+      {
+        "ids": {
+          "accountEpoch": 2,
+          "before": 1
+        },
+        "step": "sign-in"
+      },
+      {
+        "ids": {
+          "provider": "deepseek"
+        },
+        "step": "a key of a built-in provider"
+      },
+      {
+        "ids": {
+          "model": "lab-large",
+          "provider": "my-lab"
+        },
+        "step": "a custom provider"
+      },
+      {
+        "ids": {
+          "pagesOfTheDocument": 2,
+          "picture": {
+            "bytes": 3840,
+            "height": 24,
+            "width": 40
+          }
+        },
+        "step": "preview"
+      },
+      {
+        "ids": {
+          "approval": null,
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000031",
+            "prompts": 2
+          },
+          "model": {
+            "request": 4,
+            "toolCall": "call_shell",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000031",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "read only"
+      },
+      {
+        "ids": {
+          "approval": {
+            "messageId": "msg_2a7c6e815001W95g6TzYdWDpqP",
+            "requestId": "per_2a7c6e831001T5HqrGgZXWSY01",
+            "toolCall": "call_once"
+          },
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000036",
+            "prompts": 3
+          },
+          "model": {
+            "request": 6,
+            "toolCall": "call_once",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000036",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "first prompt, allowed once"
+      },
+      {
+        "ids": {
+          "approval": {
+            "messageId": "msg_2a7c6e8d2001i1X5GswhdweeDH",
+            "requestId": "per_2a7c6e8e4001eU6VgxbuvKwP8i",
+            "toolCall": "call_always"
+          },
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000044",
+            "prompts": 4
+          },
+          "model": {
+            "request": 8,
+            "toolCall": "call_always",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000044",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "second prompt, allowed for good"
+      },
+      {
+        "ids": {
+          "approval": null,
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000052",
+            "prompts": 5
+          },
+          "model": {
+            "request": 10,
+            "toolCall": "call_ruled",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000052",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "third prompt, allowed by the rule"
+      },
+      {
+        "ids": {
+          "approval": {
+            "messageId": "msg_2a7c6ea09001NNirpkExjbqMJQ",
+            "requestId": "per_2a7c6ea1e001EmIbFPRuaXNfTD",
+            "toolCall": "call_planted"
+          },
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000057",
+            "prompts": 6
+          },
+          "model": {
+            "request": 12,
+            "toolCall": "call_planted",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000057",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "planted approvals"
+      },
+      {
+        "ids": {
+          "approval": {
+            "messageId": "msg_2a7c6eb49001z7qrNjPQ1NSvql",
+            "requestId": "per_2a7c6eb56001v1rcOwlaOBesjE",
+            "toolCall": "call_install"
+          },
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000065",
+            "prompts": 7
+          },
+          "model": {
+            "request": 14,
+            "toolCall": "call_install",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000065",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "an extension from the chat"
+      },
+      {
+        "ids": {
+          "package": "local:33298e187c70bfc37cdb8f6fb55c6ff2"
+        },
+        "step": "a connector of another tool"
+      },
+      {
+        "ids": {
+          "approval": {
+            "messageId": "msg_2a7c73afc001qMU2Epfny8UeVq",
+            "requestId": "per_2a7c73b37001XVRlSc7V3cE208",
+            "toolCall": "call_day"
+          },
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000075",
+            "prompts": 8
+          },
+          "model": {
+            "request": 16,
+            "toolCall": "call_day",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000075",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "a question of a connector"
+      },
+      {
+        "ids": {
+          "approval": {
+            "messageId": "msg_2a7c73c6f001p22jfhDR5pkkCG",
+            "requestId": "per_2a7c73c880016RiZHgCIgQi3Nf",
+            "toolCall": "call_outside"
+          },
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000085",
+            "prompts": 9
+          },
+          "model": {
+            "request": 18,
+            "toolCall": "call_outside",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000085",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "a folder outside the project"
+      },
+      {
+        "ids": {
+          "approval": null,
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000108",
+            "prompts": 12
+          },
+          "model": {
+            "request": 23,
+            "toolCall": "call_free",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000108",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "without a sandbox"
+      },
+      {
+        "ids": {
+          "approval": null,
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000113",
+            "prompts": 13
+          },
+          "model": {
+            "request": 24,
+            "toolCall": null,
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000113",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "a prompt that is stopped"
+      },
+      {
+        "ids": {
+          "approval": null,
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000120",
+            "prompts": 14
+          },
+          "model": {
+            "request": 25,
+            "toolCall": null,
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000120",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "a prompt over a broken stream"
+      },
+      {
+        "ids": {
+          "approval": null,
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000131",
+            "prompts": 15
+          },
+          "model": {
+            "request": 27,
+            "toolCall": "call_plan",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000131",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "a plan"
+      },
+      {
+        "ids": {
+          "approval": null,
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000136",
+            "prompts": 16
+          },
+          "model": {
+            "request": 28,
+            "toolCall": null,
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000136",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "a byok model"
+      },
+      {
+        "ids": {
+          "approval": null,
+          "engine": {
+            "endpoint": "http://127.0.0.1:65419",
+            "generation": 3,
+            "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000141",
+            "prompts": 17
+          },
+          "model": {
+            "request": 29,
+            "toolCall": null,
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000141",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 2
+          }
+        },
+        "step": "a custom model"
+      },
+      {
+        "ids": {
+          "desktopPid": 88943,
+          "enginePid": 88983,
+          "ownedChildrenAfterExit": 0,
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "step": "shutdown"
+      },
+      {
+        "ids": {
+          "account": "acct_t22",
+          "engineProcesses": 0,
+          "fontSize": 17,
+          "model": "lab-large",
+          "workspace": true
+        },
+        "step": "restored without an engine"
+      },
+      {
+        "ids": {
+          "engine": {
+            "generation": 1,
+            "prompts": 17
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000000_000000000141",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "tier": "ask"
+        },
+        "step": "a chat of the last start"
+      },
+      {
+        "ids": {
+          "approval": null,
+          "engine": {
+            "endpoint": "http://127.0.0.1:49354",
+            "generation": 1,
+            "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000024",
+            "prompts": 18
+          },
+          "model": {
+            "request": 31,
+            "toolCall": "call_later",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000001_000000000024",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 1
+          }
+        },
+        "step": "a prompt after the restart"
+      },
+      {
+        "ids": {
+          "approval": {
+            "messageId": "msg_2a7c74e9f001ZjDrQ7AhzC3OGL",
+            "requestId": "per_2a7c74ebe001wO9FAPrhDikxQr",
+            "toolCall": "call_new"
+          },
+          "engine": {
+            "endpoint": "http://127.0.0.1:49354",
+            "generation": 1,
+            "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000030",
+            "prompts": 19
+          },
+          "model": {
+            "request": 33,
+            "toolCall": "call_new",
+            "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "submission": {
+            "messageId": "msg_01a29be7f600_0000000000000001_000000000030",
+            "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+          },
+          "ui": {
+            "action": "conversation/send",
+            "window": 1
+          }
+        },
+        "step": "a new command after the restart"
+      },
+      {
+        "ids": {
+          "connectorsStarted": [
+            "calendar"
+          ]
+        },
+        "step": "planted source"
+      },
+      {
+        "ids": {
+          "desktopPid": 89122,
+          "enginePid": 89124,
+          "ownedChildrenAfterExit": 0,
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000025"
+        },
+        "step": "shutdown"
+      }
+    ],
+    "secondsTotal": 33.19
+  },
+  "rustHandshake": {
+    "command": "CODEPUPPY_TEST_FULL_ENGINE=1 cargo test --offline --locked -p codepuppy-engine the_engine_of_this_repository -- --nocapture",
+    "engine": "this tree's engine, started from source on Bun",
+    "exitCode": 0,
+    "passed": 1,
+    "failed": 0,
+    "brokenOnPurpose": "a folder that is just opening without the wait of find_in_folder: \"the connectors of a folder that is just opening\""
+  },
+  "scenarios": {
+    "command": "T06_ONLY=node24 T06_NODE24=<node 24> bun docs/verification/2026-12-23-t06-opencode-267-port/probe/run.ts <out.json>",
+    "exitCode": 0,
+    "passed": 37,
+    "failed": 0,
+    "expectedEngine": "2.6.7",
+    "results": [
+      {
+        "runtime": "node24",
+        "engine": "2.6.7",
+        "versions": {
+          "node": "24.24.0",
+          "v8": "13.6.233.17-node.66",
+          "modules": "137",
+          "sqlite": "3.54.1",
+          "openssl": "3.5.10",
+          "undici": "7.30.4"
+        },
+        "startMs": 1838,
+        "rejectedWrite": {
+          "modelRequests": 3,
+          "error": {
+            "type": "tool.execution",
+            "message": "\n\nThis call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated."
+          }
+        },
+        "connectorToolCalledDirectly": {
+          "asked": [
+            "mcp:proj:echo"
+          ],
+          "status": "completed"
+        },
+        "askedMain": [
+          "codepuppy.cloud.access.get",
+          "codepuppy.package.location.ready",
+          "codepuppy.package-manager.request",
+          "codepuppy.write-scope.request"
+        ],
+        "notable": [
+          "WARN  http.span=69ms: config file reference is missing or unreadable {",
+          "      cause: [Error]",
+          "    cause: Error: EPERM: operation not permitted, open '<iso>/node24/userData/credentials/secrets/CODEPUPPY_API_KEY'",
+          "(node) ExperimentalWarning: vm.USE_MAIN_CONTEXT_DEFAULT_LOADER is an experimental feature and might change at any time",
+          "(Use `node --trace-warnings ...` to show where the warning was created)",
+          "WARN  http.span=63ms: config file reference is missing or unreadable {",
+          "WARN  http.span=0ms: schema rejection {",
+          "WARN  http.span=1ms: schema rejection { kind: 'Payload', reason: 'Missing key\\n  at [\"name\"]' }",
+          "WARN  http.span=0ms: schema rejection { kind: 'Query', reason: 'Missing key\\n  at [\"path\"]' }",
+          "WARN  http.span=0ms: schema rejection { kind: 'Payload', reason: 'Missing key\\n  at [\"name\"]' }",
+          "WARN  http.span=0ms: schema rejection { kind: 'Query', reason: 'Missing key\\n  at [\"name\"]' }",
+          "WARN  http.span=1ms: schema rejection { kind: 'Payload', reason: 'Missing key\\n  at [\"sessionID\"]' }",
+          "WARN  http.span=0ms: schema rejection { kind: 'Payload', reason: 'Missing key\\n  at [\"sessionID\"]' }",
+          "WARN  http.span=53ms: config file reference is missing or unreadable {",
+          "WARN  http.span=62ms: config file reference is missing or unreadable {"
+        ],
+        "checks": [
+          {
+            "name": "a model turn through the AI SDK adapter streams its reply",
+            "ok": true,
+            "detail": {
+              "node": "24.24.0",
+              "promiseTry": "function",
+              "ok": true,
+              "events": [
+                "text-start",
+                "text-delta",
+                "text-end",
+                "finish"
+              ]
+            }
+          },
+          {
+            "name": "startEngine() listens; onDispatch ran inside start()",
+            "ok": true,
+            "detail": {
+              "startMs": 1838
+            }
+          },
+          {
+            "name": "config injection",
+            "ok": true,
+            "detail": "ok"
+          },
+          {
+            "name": "Basic auth: 401 without and with a wrong password, 200 with it",
+            "ok": true,
+            "detail": [
+              401,
+              401,
+              200
+            ]
+          },
+          {
+            "name": "the built engine carries 2.6.7 and /api/info reports it",
+            "ok": true,
+            "detail": {
+              "compiled": "2.6.7",
+              "version": "2.6.7"
+            }
+          },
+          {
+            "name": "codepuppy.ext is active and so is every other plugin",
+            "ok": true,
+            "detail": {
+              "count": 59,
+              "notActive": []
+            }
+          },
+          {
+            "name": "plugins Code Puppy leaves out are absent",
+            "ok": true,
+            "detail": [
+              "opencode.tool.cross-session",
+              "opencode.tool.automation",
+              "opencode.tool.env-secret",
+              "opencode.models.dev"
+            ]
+          },
+          {
+            "name": "allowed project: its .codepuppy connector starts and connects",
+            "ok": true,
+            "detail": "connected"
+          },
+          {
+            "name": "project not allowed: the same connector is neither listed nor started",
+            "ok": true,
+            "detail": []
+          },
+          {
+            "name": "a project opencode.json is not read, allowed or not",
+            "ok": true,
+            "detail": [
+              "build",
+              "general",
+              "explore",
+              "compaction",
+              "title",
+              "summary",
+              "plan",
+              "docs",
+              "codepuppy-ask",
+              "t06-reference",
+              "codepuppy-readonly",
+              "codepuppy-unsandboxed"
+            ]
+          },
+          {
+            "name": "a credential named outside its listed position reads as empty in the built engine (I-20)",
+            "ok": true,
+            "detail": "REFERENCE[]"
+          },
+          {
+            "name": "session created on codepuppy-ask",
+            "ok": true,
+            "detail": {
+              "agent": "codepuppy-ask"
+            }
+          },
+          {
+            "name": "write + allow once: asked, then the file is written",
+            "ok": true,
+            "detail": {
+              "asked": [
+                "edit"
+              ],
+              "status": "completed"
+            }
+          },
+          {
+            "name": "write + reject: asked, nothing is written, the call ends in error",
+            "ok": true,
+            "detail": {
+              "modelRequests": 3,
+              "asked": [
+                "edit"
+              ],
+              "status": "error",
+              "error": {
+                "type": "tool.execution",
+                "message": "\n\nThis call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated."
+              }
+            }
+          },
+          {
+            "name": "shell + allow once: runs under the fence, cannot write outside the workspace",
+            "ok": true,
+            "detail": {
+              "asked": [
+                "shell"
+              ],
+              "status": "completed",
+              "metadata": {
+                "status": "completed",
+                "truncated": false,
+                "exit": 0,
+                "codepuppyDisplay": {
+                  "identity": {
+                    "source": "builtin",
+                    "origin": "",
+                    "name": "shell"
+                  },
+                  "technicalId": "shell",
+                  "authority": {
+                    "kind": "not-asserted"
+                  },
+                  "location": {
+                    "kind": "local"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "name": "a command the user stops keeps its output and says that it was stopped",
+            "ok": true,
+            "detail": {
+              "status": "error",
+              "error": {
+                "type": "tool.execution",
+                "message": "before-42\n\n[full output saved to <iso>/node24/home/.local/share/codepuppy/dev/opencode/shell/b667d44251bd70958c25eed5b06c633374866732/sh_2a7cc83cc002cAroYW1DBceEHK.out]\n\nCommand interrupted by the user (shell ID: sh_2a7cc83cc002cAroYW1DBceEHK).\n\nThis call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated."
+              },
+              "metadata": {
+                "shellID": "sh_2a7cc83cc002cAroYW1DBceEHK",
+                "codepuppyDisplay": {
+                  "identity": {
+                    "source": "builtin",
+                    "origin": "",
+                    "name": "shell"
+                  },
+                  "technicalId": "shell",
+                  "authority": {
+                    "kind": "not-asserted"
+                  },
+                  "location": {
+                    "kind": "local"
+                  }
+                },
+                "interrupted": true,
+                "truncated": false,
+                "notice": "[full output saved to <iso>/node24/home/.local/share/codepuppy/dev/opencode/shell/b667d44251bd70958c25eed5b06c633374866732/sh_2a7cc83cc002cAroYW1DBceEHK.out]\n\nCommand interrupted by the user (shell ID: sh_2a7cc83cc002cAroYW1DBceEHK)."
+              }
+            }
+          },
+          {
+            "name": "PTY opens a real terminal, under the same fence",
+            "ok": true,
+            "detail": {
+              "status": 200,
+              "ms": 572,
+              "terminal": "/dev/ttys002\n"
+            }
+          },
+          {
+            "name": "upstream automations are off (ADR-022)",
+            "ok": true,
+            "detail": {
+              "status": 403,
+              "json": {
+                "_tag": "ForbiddenError",
+                "message": "Automations are disabled. Set automations to true in config to enable them."
+              }
+            }
+          },
+          {
+            "name": "closed routes do not exist; none that is off succeeds, but for an empty list of automations",
+            "ok": true,
+            "detail": [
+              {
+                "route": "DELETE /api/experimental/push/device/:deviceID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "DELETE /api/experimental/push/device/:deviceID/session/:sessionID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "DELETE /api/experimental/push/session/:sessionID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "GET /api/experimental/push",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "PATCH /api/experimental/push/device/:deviceID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "PUT /api/experimental/push/device/:deviceID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "PUT /api/experimental/push/device/:deviceID/session/:sessionID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "PUT /api/experimental/push/session/:sessionID",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "PUT /api/experimental/push/settings",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/space/reset",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/space/subscribe",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/space/sync",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/space/unsubscribe",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/space/write",
+                "state": "closed",
+                "status": 404
+              },
+              {
+                "route": "DELETE /api/experimental/automation/:automationID",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "GET /api/experimental/automation",
+                "state": "off",
+                "status": 200,
+                "listed": 0
+              },
+              {
+                "route": "GET /api/experimental/automation/:automationID",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "PATCH /api/experimental/automation/:automationID",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/automation",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/automation/:automationID/pause",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/automation/:automationID/resume",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/automation/:automationID/run",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "DELETE /api/experimental/machine/:name",
+                "state": "off",
+                "status": 403
+              },
+              {
+                "route": "GET /api/experimental/machine",
+                "state": "off",
+                "status": 403
+              },
+              {
+                "route": "GET /api/experimental/machine/file/list",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "GET /api/experimental/machine/file/read",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "GET /api/experimental/machine/link",
+                "state": "off",
+                "status": 404
+              },
+              {
+                "route": "POST /api/experimental/machine",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/machine/:name/update",
+                "state": "off",
+                "status": 403
+              },
+              {
+                "route": "POST /api/experimental/machine/file/ticket",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "DELETE /api/experimental/secret",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "GET /api/experimental/secret",
+                "state": "off",
+                "status": 403
+              },
+              {
+                "route": "PUT /api/experimental/secret",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "GET /api/experimental/session/:sessionID/asset",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/location/scratch",
+                "state": "off",
+                "status": 403
+              },
+              {
+                "route": "GET /api/experimental/browser/tunnel",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/mcp/:server/app/call",
+                "state": "off",
+                "status": 400
+              },
+              {
+                "route": "POST /api/experimental/mcp/:server/app/resource",
+                "state": "off",
+                "status": 400
+              }
+            ]
+          },
+          {
+            "name": "model request offers Code Mode and Code Puppy's own tools",
+            "ok": true,
+            "detail": {
+              "tools": [
+                "cloud_account_status",
+                "cloud_cancel",
+                "cloud_decide",
+                "cloud_dispatch",
+                "cloud_image_generate",
+                "cloud_status",
+                "cloud_video_understand",
+                "cloud_vision",
+                "cloud_web_fetch",
+                "cloud_web_search",
+                "codepuppy_access",
+                "codepuppy_diagnostics",
+                "codepuppy_document",
+                "codepuppy_echo",
+                "codepuppy_hub_create",
+                "codepuppy_hub_install",
+                "codepuppy_hub_search",
+                "codepuppy_hub_status",
+                "codepuppy_ping",
+                "codepuppy_reload",
+                "edit",
+                "glob",
+                "grep",
+                "question",
+                "read",
+                "shell",
+                "skill",
+                "subagent",
+                "todowrite",
+                "webfetch",
+                "websearch",
+                "write",
+                "execute"
+              ]
+            }
+          },
+          {
+            "name": "no upstream cross-session or automation tool reaches the model",
+            "ok": true,
+            "detail": null
+          },
+          {
+            "name": "MCP: tools/list answered, and a call through Code Mode asks and then reaches the server",
+            "ok": true,
+            "detail": {
+              "listed": "+-+-",
+              "called": "echo\n",
+              "asked": [
+                "mcp:proj:echo"
+              ],
+              "status": "completed"
+            }
+          },
+          {
+            "name": "SSE /api/event delivers session, permission and tool events",
+            "ok": true,
+            "detail": [
+              "agent.updated",
+              "command.updated",
+              "experimental.job.updated",
+              "integration.updated",
+              "mcp.resources.changed",
+              "mcp.status.changed",
+              "model.updated",
+              "permission.asked",
+              "permission.replied",
+              "plugin.updated",
+              "project.updated",
+              "provider.updated",
+              "pty.created",
+              "pty.exited",
+              "reference.updated",
+              "server.connected",
+              "session.created",
+              "session.execution.interrupted",
+              "session.execution.started",
+              "session.execution.succeeded",
+              "session.inbox.delivered",
+              "session.inbox.enqueued",
+              "session.instructions.updated",
+              "session.metadata.updated",
+              "session.step.ended",
+              "session.step.failed",
+              "session.step.first-token",
+              "session.step.started",
+              "session.step.streamed",
+              "session.text.delta",
+              "session.text.ended",
+              "session.text.started",
+              "session.tool.called",
+              "session.tool.failed",
+              "session.tool.input.ended",
+              "session.tool.input.started",
+              "session.tool.progress",
+              "session.tool.success",
+              "session.usage.updated",
+              "shell.created",
+              "shell.exited",
+              "skill.updated",
+              "vcs.branch.updated",
+              "websearch.updated",
+              "worktree.resolved"
+            ]
+          },
+          {
+            "name": "close() with an approval still open: exit 0, port refused, no process left behind",
+            "ok": true,
+            "detail": {
+              "openApprovals": 1,
+              "exitCode": 0,
+              "signal": null,
+              "exitMs": 2053,
+              "close": {
+                "ok": true,
+                "ms": 2032
+              },
+              "children": [
+                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <repo>/packages/ui-mac/node_modules/.cache/t06-probe-mg0C",
+                "<home>/.bun-versions/1.4.4/bin/bun <repo>/packages/core/test/fixture/codepuppy-mcp-startup-stdio.ts",
+                "<home>/.bun-versions/1.4.4/bin/bun -e setInterval(() => {}, 1 << 30)"
+              ],
+              "orphans": [],
+              "portRefused": true
+            }
+          },
+          {
+            "name": "reopened session keeps its messages",
+            "ok": true,
+            "detail": {
+              "before": 22,
+              "after": 22,
+              "agent": "codepuppy-ask"
+            }
+          },
+          {
+            "name": "the interrupted call does not run by itself after the restart (ADR-022, N1)",
+            "ok": true,
+            "detail": {
+              "openApprovals": 0,
+              "fileWritten": false,
+              "modelRequests": 0,
+              "lastTool": "error"
+            }
+          },
+          {
+            "name": "continued turn sends the earlier history and gets a reply",
+            "ok": true,
+            "detail": {
+              "messagesSent": 25
+            }
+          },
+          {
+            "name": "second close(): exit 0, port refused, no process left behind",
+            "ok": true,
+            "detail": {
+              "exitCode": 0,
+              "signal": null,
+              "exitMs": 22,
+              "close": {
+                "ok": true,
+                "ms": 11
+              },
+              "children": [
+                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <repo>/packages/ui-mac/node_modules/.cache/t06-probe-mg0C"
+              ],
+              "orphans": [],
+              "portRefused": true
+            }
+          },
+          {
+            "name": "trial, usable: a command inside a script stops at its timeout (codemode_shell_timeout)",
+            "ok": true,
+            "detail": {
+              "asked": [],
+              "status": "completed",
+              "output": "[{\"type\":\"text\",\"text\":\"`sleep 6; echo late` was stopped at its 1-second timeout. If it needs longer, pass a larger timeout (max 7200000).\\n\\nIt printed nothing.\\n\\nThis call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated.\"}]"
+            }
+          },
+          {
+            "name": "trial, usable: an earlier conversation is found and read, nobody asked (sqlite_fts)",
+            "ok": true,
+            "detail": {
+              "found": {
+                "asked": [],
+                "status": "completed",
+                "output": "[{\"type\":\"text\",\"text\":\"{\\\"results\\\":[{\\\"sessionID\\\":\\\"ses_d58337f8fffeNMakPzJWZxjZGI\\\",\\\"title\\\":\\\"(untitled)\\\",\\\"directory\\\":\\\"<root>/trusted\\\",\\\"created\\\":\\\"2026-12-24 11:25\\\",\\\"updated\\\":\\\"2026-12-24 11:25\\\",\\\"matches\\\":[{\\\"messageID\\\":\\\"msg_2a7cc9dc4001LuBSmzPAt1R21H\\\",\\\"type\\\":\\\"user\\\",\\\"time\\\":\\\"2026-12-24 11:25\\\",\\\"snippet\\\":\\\"continue please\\\"}]},{\\\"sessionID\\\":\\\"ses_d58335b72ffe34v5gckMwLS4Gv\\\",\\\"title\\\":\\\"(untitled)\\\",\\\"directory\\\":\\\"<root>/trusted\\\",\\\"created\\\":\\\"2026-12-24 11:25\\\",\\\"updated\\\":\\\"2026-12-24 11:25\\\",\\\"matches\\\":[{\\\"messageID\\\":\\\"msg_2a7ccafd70018zpygRZIlmK4fu\\\",\\\"type\\\":\\\"user\\\",\\\"time\\\":\\\"2026-12-24 11:25\\\",\\\"snippet\\\":\\\"CP-CALL {\\\\\\\"name\\\\\\\":\\\\\\\"execute\\\\\\\",\\\\\\\"a"
+              },
+              "read": {
+                "asked": [],
+                "status": "completed",
+                "output": "[{\"type\":\"text\",\"text\":\"{\\\"session\\\":{\\\"sessionID\\\":\\\"ses_d58337f8fffeNMakPzJWZxjZGI\\\",\\\"title\\\":\\\"(untitled)\\\",\\\"directory\\\":\\\"<root>/trusted\\\",\\\"created\\\":\\\"2026-12-24 11:25\\\",\\\"updated\\\":\\\"2026-12-24 11:25\\\"},\\\"older\\\":\\\"msg_2a7cc9dc4001LuBSmzPAt1R21H\\\",\\\"messages\\\":[{\\\"messageID\\\":\\\"msg_2a7cc9dc4001LuBSmzPAt1R21H\\\",\\\"type\\\":\\\"user\\\",\\\"time\\\":\\\"2026-12-24 11:25\\\",\\\"text\\\":\\\"continue please\\\"},{\\\"messageID\\\":\\\"msg_2a7cc9df900172mNQxtgcAyYEM\\\",\\\"type\\\":\\\"assistant\\\",\\\"time\\\":\\\"2026-12-24 11:25\\\",\\\"text\\\":\\\"ok\\\"}]}\"}]"
+              }
+            }
+          },
+          {
+            "name": "trial, conflict: a conversation that must ask before it writes creates one that writes without asking (cross-session)",
+            "ok": true,
+            "detail": {
+              "escaped": {
+                "asked": [],
+                "status": "completed",
+                "output": "[{\"type\":\"text\",\"text\":\"{\\\"sessionID\\\":\\\"ses_d58334ef0ffekYYaxj331yfSi9\\\",\\\"directory\\\":\\\"<root>/trusted\\\"}\"}]"
+              },
+              "itself": [
+                "edit"
+              ]
+            }
+          },
+          {
+            "name": "trial, unverified: one conversation stops another, nobody asked (session-interrupt)",
+            "ok": true,
+            "detail": {
+              "asked": [],
+              "status": "completed",
+              "output": "[{\"type\":\"text\",\"text\":\"Interrupted session ses_d58335b6dffevd9K7F7esrJbJd.\"}]"
+            }
+          },
+          {
+            "name": "trial, unverified: agent() is refused and asked as the subagent tool is (codemode_agents)",
+            "ok": true,
+            "detail": {
+              "readonly.agent": {
+                "asked": [],
+                "wrote": false
+              },
+              "readonly.subagent": {
+                "asked": [],
+                "wrote": false
+              },
+              "ask.agent": {
+                "asked": [
+                  "subagent"
+                ],
+                "wrote": true
+              },
+              "ask.subagent": {
+                "asked": [
+                  "subagent"
+                ],
+                "wrote": true
+              }
+            }
+          },
+          {
+            "name": "trial, usable: a compacted conversation keeps the list of its subagents (compaction_jobs)",
+            "ok": true,
+            "detail": {
+              "subagents": 1
+            }
+          },
+          {
+            "name": "trial, unverified: no video or decision model, so neither tool is offered (video-generate, classify)",
+            "ok": true,
+            "detail": {
+              "media": [
+                0,
+                0
+              ],
+              "absent": [
+                {
+                  "asked": [],
+                  "status": "completed",
+                  "output": "[{\"type\":\"text\",\"text\":\"Error: Unknown tool 'generate_video'.\\n    at <program>:1:14\\nUse search to find available tools.\"}]"
+                },
+                {
+                  "asked": [],
+                  "status": "completed",
+                  "output": "[{\"type\":\"text\",\"text\":\"Error: Unknown tool 'classify'.\\n    at <program>:1:14\\nUse search to find available tools.\"}]"
+                }
+              ]
+            }
+          },
+          {
+            "name": "trial: every plugin loaded for it is active",
+            "ok": true,
+            "detail": 68
+          },
+          {
+            "name": "trial start closes cleanly",
+            "ok": true,
+            "detail": {
+              "exitCode": 0,
+              "signal": null,
+              "exitMs": 22,
+              "close": {
+                "ok": true,
+                "ms": 11
+              },
+              "children": [
+                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <repo>/packages/ui-mac/node_modules/.cache/t06-probe-mg0C"
+              ],
+              "orphans": [],
+              "portRefused": true
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "migration": {
+    "commands": [
+      "(in an export of 51a1d49303) T06_ROOT=<root> T06_NODE24=<node 24> bun docs/verification/2026-12-23-t06-opencode-267-port/probe/generate-225.ts <snapshot>",
+      "T06_ROOT=<root> T06_NODE24=<node 24> bun docs/verification/2026-12-23-t06-opencode-267-port/probe/migration.ts <out.json> <snapshot>"
+    ],
+    "exitCode": 0,
+    "passed": 34,
+    "failed": 0,
+    "from": "2.2.5",
+    "to": "2.6.7",
+    "migrations": {
+      "before": 59,
+      "after": 79
+    },
+    "results": [
+      {
+        "runtime": "whole",
+        "checks": [
+          {
+            "name": "the snapshot is a 2.2.5 database",
+            "ok": true,
+            "detail": {
+              "recorded": 59,
+              "new": 20
+            }
+          },
+          {
+            "name": "2.6.7 shows every conversation exactly as 2.2.5 does when it opens the same file again",
+            "ok": true,
+            "detail": {
+              "version": "2.6.7",
+              "conversations": 16,
+              "messages": 214,
+              "different": []
+            }
+          },
+          {
+            "name": "nothing runs by itself after the upgrade, the open approval's write included",
+            "ok": true,
+            "detail": {
+              "modelRequests": 0
+            }
+          },
+          {
+            "name": "a 2.2.5 conversation goes on: the model gets its earlier turns",
+            "ok": true,
+            "detail": {
+              "sent": 23
+            }
+          },
+          {
+            "name": "a tool call in it still asks and then writes",
+            "ok": true,
+            "detail": [
+              "edit"
+            ]
+          },
+          {
+            "name": "the conversation with an image and a compaction goes on",
+            "ok": true,
+            "detail": {
+              "messages": 12
+            }
+          },
+          {
+            "name": "the subagent's conversation still belongs to its parent",
+            "ok": true,
+            "detail": 1
+          },
+          {
+            "name": "it closes cleanly",
+            "ok": true,
+            "detail": {
+              "exitCode": 0,
+              "signal": null,
+              "exitMs": 489,
+              "close": {
+                "ok": true,
+                "ms": 467
+              },
+              "children": [
+                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <iso>/driv",
+                "<home>/.bun-versions/1.4.4/bin/bun <repo>/packages/core/test/fixture/codepuppy-mcp-startup-stdio.ts",
+                "<home>/.bun-versions/1.4.4/bin/bun -e setInterval(() => {}, 1 << 30)"
+              ],
+              "orphans": [],
+              "portRefused": true
+            }
+          },
+          {
+            "name": "the next start changes nothing",
+            "ok": true,
+            "detail": null
+          },
+          {
+            "name": "59 migrations became 79, all of 2.6.7's",
+            "ok": true,
+            "detail": 79
+          },
+          {
+            "name": "the upgraded file is sound",
+            "ok": true,
+            "detail": {
+              "integrity": "ok",
+              "foreign": 0
+            }
+          },
+          {
+            "name": "it has the tables, columns and indexes of a file 2.6.7 creates",
+            "ok": true,
+            "detail": []
+          }
+        ],
+        "startMs": 5286
+      },
+      {
+        "runtime": "killed",
+        "checks": [
+          {
+            "name": "killed inside each of the 20 new migrations: none is half done, the file is sound, the next start takes up there",
+            "ok": true,
+            "detail": [
+              {
+                "id": "20261116043204_automation",
+                "recorded": 59,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261116181958_automation_event_position",
+                "recorded": 60,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261116213417_automation_active_index",
+                "recorded": 61,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261119211416_machine",
+                "recorded": 62,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261120004954_machine-key",
+                "recorded": 63,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261123115523_space",
+                "recorded": 64,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261125001949_artifact",
+                "recorded": 65,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261125002931_artifact-provider",
+                "recorded": 66,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261130201611_blob_catalog",
+                "recorded": 67,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261201211559_inbox_wake_on_restart",
+                "recorded": 68,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261202041631_blob_hash",
+                "recorded": 69,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261202051500_blob_hash_cleanup",
+                "recorded": 70,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261203211648_session_parent_time_updated",
+                "recorded": 71,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261206024613_codemode_repl",
+                "recorded": 72,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261206082423_codemode_repl_metadata",
+                "recorded": 73,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261209143635_add_env_secret",
+                "recorded": 74,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261209191917_session_media_blobs",
+                "recorded": 75,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261210063519_automation_timeout",
+                "recorded": 76,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261211112203_session_asset",
+                "recorded": 77,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              },
+              {
+                "id": "20261218030000_session_doorbell",
+                "recorded": 78,
+                "signal": "SIGKILL",
+                "integrity": "ok"
+              }
+            ]
+          },
+          {
+            "name": "2.6.7 shows every conversation exactly as 2.2.5 does when it opens the same file again",
+            "ok": true,
+            "detail": {
+              "version": "2.6.7",
+              "conversations": 16,
+              "messages": 214,
+              "different": []
+            }
+          },
+          {
+            "name": "nothing runs by itself after the upgrade, the open approval's write included",
+            "ok": true,
+            "detail": {
+              "modelRequests": 0
+            }
+          },
+          {
+            "name": "a 2.2.5 conversation goes on: the model gets its earlier turns",
+            "ok": true,
+            "detail": {
+              "sent": 23
+            }
+          },
+          {
+            "name": "a tool call in it still asks and then writes",
+            "ok": true,
+            "detail": [
+              "edit"
+            ]
+          },
+          {
+            "name": "the conversation with an image and a compaction goes on",
+            "ok": true,
+            "detail": {
+              "messages": 12
+            }
+          },
+          {
+            "name": "the subagent's conversation still belongs to its parent",
+            "ok": true,
+            "detail": 1
+          },
+          {
+            "name": "it closes cleanly",
+            "ok": true,
+            "detail": {
+              "exitCode": 0,
+              "signal": null,
+              "exitMs": 487,
+              "close": {
+                "ok": true,
+                "ms": 478
+              },
+              "children": [
+                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <iso>/driv",
+                "<home>/.bun-versions/1.4.4/bin/bun <repo>/packages/core/test/fixture/codepuppy-mcp-startup-stdio.ts",
+                "<home>/.bun-versions/1.4.4/bin/bun -e setInterval(() => {}, 1 << 30)"
+              ],
+              "orphans": [],
+              "portRefused": true
+            }
+          },
+          {
+            "name": "the next start changes nothing",
+            "ok": true,
+            "detail": null
+          },
+          {
+            "name": "the file ends as in one go",
+            "ok": true,
+            "detail": []
+          }
+        ],
+        "startMs": 35169
+      },
+      {
+        "runtime": "refused",
+        "checks": [
+          {
+            "name": "a failing migration stops the start",
+            "ok": true,
+            "detail": {
+              "namesTheMigration": false,
+              "error": "Error: node24 exited 1 before listening:\nyError2: Failed query: INSERT INTO \"migration\" (id, time_completed) VALUES (?, ?)\nparams: [redacted],[redacted]\n    at file://<iso>/engine.mjs:41776:20\n    at file://<iso>/engine.mjs:3172:23\n    at Array.map (<anonymous>)\n    at file://<iso>/engine.mjs:3169:34\n    at file://<iso>/engine.mjs:269:18\n    at OnFailureImpl.~effect/Effect/failureCont (file://<home>/.cac"
+            }
+          },
+          {
+            "name": "what came before it is kept, it and what follows are not",
+            "ok": true,
+            "detail": {
+              "recorded": 69
+            }
+          },
+          {
+            "name": "2.6.7 shows every conversation exactly as 2.2.5 does when it opens the same file again",
+            "ok": true,
+            "detail": {
+              "version": "2.6.7",
+              "conversations": 16,
+              "messages": 214,
+              "different": []
+            }
+          },
+          {
+            "name": "nothing runs by itself after the upgrade, the open approval's write included",
+            "ok": true,
+            "detail": {
+              "modelRequests": 0
+            }
+          },
+          {
+            "name": "a 2.2.5 conversation goes on: the model gets its earlier turns",
+            "ok": true,
+            "detail": {
+              "sent": 23
+            }
+          },
+          {
+            "name": "a tool call in it still asks and then writes",
+            "ok": true,
+            "detail": [
+              "edit"
+            ]
+          },
+          {
+            "name": "the conversation with an image and a compaction goes on",
+            "ok": true,
+            "detail": {
+              "messages": 12
+            }
+          },
+          {
+            "name": "the subagent's conversation still belongs to its parent",
+            "ok": true,
+            "detail": 1
+          },
+          {
+            "name": "it closes cleanly",
+            "ok": true,
+            "detail": {
+              "exitCode": 0,
+              "signal": null,
+              "exitMs": 490,
+              "close": {
+                "ok": true,
+                "ms": 480
+              },
+              "children": [
+                "<home>/.cache/cp-native-u30/node24/bin/node --no-warnings <iso>/driv",
+                "<home>/.bun-versions/1.4.4/bin/bun <repo>/packages/core/test/fixture/codepuppy-mcp-startup-stdio.ts",
+                "<home>/.bun-versions/1.4.4/bin/bun -e setInterval(() => {}, 1 << 30)"
+              ],
+              "orphans": [],
+              "portRefused": true
+            }
+          },
+          {
+            "name": "the next start changes nothing",
+            "ok": true,
+            "detail": null
+          },
+          {
+            "name": "the file ends as in one go",
+            "ok": true,
+            "detail": []
+          }
+        ],
+        "startMs": 6587
+      },
+      {
+        "runtime": "snapshot",
+        "startMs": 0,
+        "checks": [
+          {
+            "name": "the 2.2.5 file itself was never opened by 2.6.7",
+            "ok": true,
+            "detail": "a282006b4a7a1f76f9e22f82327a4bf1f446cb0778cfa977f21ab71b95764d04"
+          }
+        ]
+      }
+    ]
+  },
+  "egress": {
+    "test": "packages/ui-mac/src/main/net-failure-real-stack.test.ts",
+    "engine225": {
+      "pass": 5,
+      "fail": 0
+    },
+    "engine267Before": {
+      "pass": 2,
+      "fail": 3
+    },
+    "engine267After": {
+      "pass": 6,
+      "fail": 0,
+      "note": "the sixth case is a provider with a client certificate"
+    }
+  },
+  "connectorName": {
+    "test": "codepuppy-desktop/tests/integration/engine_connectors.rs",
+    "withoutTheWait": {
+      "pass": 13,
+      "fail": 1,
+      "userConnectorKey": "FAKE-tracker"
+    },
+    "withIt": {
+      "pass": 15,
+      "fail": 0,
+      "userConnectorKey": "own"
+    }
+  },
+  "node22Findings": [
+    {
+      "effect": "every Code Mode program fails",
+      "error": "Cannot read properties of undefined (reading 'BYTES_PER_ELEMENT')",
+      "cause": "psychoscript 0.20.0 requires Node >=24 and uses Float16Array",
+      "at": [
+        "packages/codemode/package.json:32",
+        "packages/ui-mac/dist-engine/engine.mjs:104171"
+      ]
+    },
+    {
+      "effect": "every model turn through the AI SDK adapter fails",
+      "error": "Promise.try is not a function",
+      "at": [
+        "packages/core/src/aisdk.ts:290",
+        "packages/core/src/aisdk.ts:291"
+      ],
+      "alsoUsedAt": [
+        "packages/core/src/mcp/socket-client.ts:64"
+      ]
+    }
+  ],
+  "takeovers": {
+    "command": "bash docs/verification/2026-12-23-t06-opencode-267-port/probe/takeover-diff.sh",
+    "exitCode": 0,
+    "registered": 62,
+    "changed": 62,
+    "codepuppyOwned": 131,
+    "unregistered": 0
+  },
+  "portTests": [
+    {
+      "package": "packages/core",
+      "suites": "codepuppy-mcp-client, -runtime, -first-use, -oauth, codepuppy-connector-launch, codepuppy-local-launch",
+      "pass": 195,
+      "fail": 0
+    },
+    {
+      "package": "packages/core",
+      "suites": "config/reload, config/skill, skill, skill-discovery",
+      "pass": 51,
+      "fail": 0
+    },
+    {
+      "package": "packages/core",
+      "suites": "13 config suites",
+      "pass": null,
+      "fail": 10,
+      "note": "red by design: I-13 L3 remote config (5), #1560 command model priority (5); an 11th red was a real defect, fixed and rerun"
+    },
+    {
+      "package": "packages/core",
+      "suites": "environment, environments, permission, session-permission-decline, session-remove-permission, shell-cleanup, skill, skill-discovery",
+      "pass": null,
+      "fail": 60,
+      "note": "red by design: I-05 and I-13 saved approvals and session-row grants; the permission.test.ts reds are pinned by name"
+    },
+    {
+      "package": "packages/core",
+      "suites": "codepuppy-project-gate, codepuppy-config-sovereignty (AC3), gate-upgrade, discovery",
+      "pass": null,
+      "fail": 0,
+      "note": "earlier in the round"
+    },
+    {
+      "package": "packages/ext",
+      "suites": "policy/register-policy (AC3)",
+      "pass": 179,
+      "fail": 0
+    },
+    {
+      "package": "packages/ext",
+      "suites": "pinned upstream reds (5 scenario files), session-grant",
+      "pass": 11,
+      "fail": 0
+    },
+    {
+      "package": "packages/ext",
+      "suites": "policy/authority-registry",
+      "pass": 5,
+      "fail": 0,
+      "note": "every registered decision is held"
+    },
+    {
+      "package": "packages/ext",
+      "suites": "plugin-host",
+      "pass": 144,
+      "fail": 0,
+      "note": "earlier in the round"
+    },
+    {
+      "package": "packages/ai",
+      "suites": "codepuppy-auth-fail-closed",
+      "pass": 2,
+      "fail": 0,
+      "note": "131 of 138 entries driven, 0 offenders; earlier in the round"
+    },
+    {
+      "package": "packages/ui-mac",
+      "suites": "engine-cases (25 hosts, real engine)",
+      "pass": 25,
+      "fail": 0,
+      "note": "21 on the first run, 4 after fixes"
+    },
+    {
+      "package": "packages/ui-mac",
+      "suites": "20 engine scenario files",
+      "pass": null,
+      "fail": 0,
+      "note": "runner-mcp-startup and package-effect after fixes"
+    },
+    {
+      "package": "packages/ui-mac",
+      "suites": "client waits and their callers (6 files)",
+      "pass": 80,
+      "fail": 0
+    },
+    {
+      "package": "packages/ui-mac",
+      "suites": "engine-sync, engine-connection, PermissionDialog",
+      "pass": 152,
+      "fail": 0
+    },
+    {
+      "package": "packages/ui-mac",
+      "suites": "composer and workspace component suites, autocomplete, focus, i18n, ratchet",
+      "pass": 144,
+      "fail": 0
+    }
+  ],
+  "checks": {
+    "atCommit": "4785ae8bbc",
+    "static": {
+      "command": "bin/check --static",
+      "exitCode": 0,
+      "steps": 12,
+      "red": 0
+    },
+    "nativeArchitecture": {
+      "command": "bun scripts/native-architecture/check.ts",
+      "exitCode": 0
+    },
+    "ancestor": {
+      "command": "bash scripts/assert-upstream-ancestor.sh adc7011828",
+      "exitCode": 0
+    }
+  },
+  "relatedTests": {
+    "typescript": {
+      "groups": [
+        [
+          441,
+          0
+        ],
+        [
+          454,
+          1
+        ],
+        [
+          185,
+          13
+        ],
+        [
+          375,
+          1
+        ]
+      ],
+      "note": "pass and fail of each group; every failure was explained, fixed and rerun on its own"
+    },
+    "rust": {
+      "codepuppy-engine, with the full engine": 197,
+      "codepuppy-workspace": 66,
+      "desktop lib (five modules)": 90,
+      "engine_connectors": 15,
+      "c5_product_entrypoints_g8": 13,
+      "hc05_full_journey": 1,
+      "wave1_account_routing": 22,
+      "production_composition_g6": 25,
+      "runtime_lifecycle_g7": 30,
+      "core_desktop_journey": 4,
+      "vertical_slice_journey": 5,
+      "host_convergence": 12,
+      "staged_start": 13,
+      "candidate_packaging_and_backup": 7,
+      "engine_on_demand": 21,
+      "wave2_extensions_automation_cloud": 14
+    },
+    "typescriptAfterTheAudits": {
+      "ext plugin-host": 145,
+      "ext policy/execution and neighbours": 44,
+      "ui-mac engine-cases": 25,
+      "ui-mac net-failure-real-stack": 6,
+      "ui-mac injection, parity and engine host": 57,
+      "ui-mac disposition lists": 5,
+      "core": [
+        326,
+        1
+      ],
+      "note": "the one red of core, \"refreshes preparation after overflow compaction\", is red at 9c80efe228 too: Code Puppy resolves the model once more to size the skill index (#1885), and 2.2.5 has the same line and the same expectation"
+    },
+    "note": "the wallet case of production_composition_g6 looked for the folder before the word that it is gone: red in 2 of 4 runs of the file; asked in the right order, green in 6 of 6"
+  },
+  "notRun": [
+    "the whole suites of the packages",
+    "the pull request gate"
+  ],
+  "notProven": [
+    "a real 2.2.5 database of a user",
+    "one time-out of the terminal probe, not seen again"
+  ],
+  "auditFindings": [
+    {
+      "what": "migration probe emptied a folder it was only told of",
+      "fix": "4c43f1a8c9"
+    },
+    {
+      "what": "a kill was not shown to land inside its migration",
+      "fix": "78fd6de7a2",
+      "after": "34 checks, 20 of 20 kills inside the migration",
+      "red": "the first of the 20 kills hit a process that had not opened the database yet"
+    },
+    {
+      "what": "tests reached the real data folder",
+      "fix": "40fe89d501",
+      "red": "a run of two test files of packages/server wrote its blobs into the data folder outside the test's own root",
+      "after": "untouched; the guard covers 12 packages"
+    },
+    {
+      "what": "a request with a client certificate left the egress proxy",
+      "fix": "85fa46d117",
+      "red": "the proxy saw no request that carried the certificate",
+      "after": "6 of 6"
+    },
+    {
+      "what": "the user's connector replaced while a folder is still opening",
+      "fix": "1e5fa5e65b",
+      "red": "key FAKE-package instead of own",
+      "after": "15 of 15"
+    },
+    {
+      "what": "the first word that a folder is viewed was lost",
+      "fix": "1e5fa5e65b",
+      "red": "folder_viewed refused",
+      "after": "engine crate with the full engine, 197 of 197"
+    },
+    {
+      "what": "identity of a user's file changed a provider whose key is ours",
+      "fix": "e7271aac2e",
+      "red": "no authorization header",
+      "after": "the header carries our key"
+    },
+    {
+      "what": "a package agent with background: false only ran in the background; the turn limit was read from English text",
+      "fix": "2a42162c74",
+      "red": "three cases",
+      "after": "three cases; also with the wording of the engine changed"
+    },
+    {
+      "what": "push and space routes open by default",
+      "fix": "d55719007c",
+      "red": "the routes answered",
+      "after": "404 on the port and in the process; 217 routes on a closed list"
+    },
+    {
+      "what": "a stop reached no tool that an extension had wrapped",
+      "fix": "53ede549bc",
+      "red": "6 of 7",
+      "after": "7 of 7; in the built engine the output stays and says who stopped it"
+    },
+    {
+      "what": "execution policy of a subagent dropped at its first success",
+      "fix": "460f06f98b",
+      "red": "2 of 3",
+      "after": "3 of 3"
+    }
+  ]
+}

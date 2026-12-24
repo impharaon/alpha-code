@@ -62,7 +62,7 @@
 // execute.before 按工具名下;本仓自己持有的一份是 ext 的 exa 供应商(packages/ext/src/exa-websearch.ts,顶替上游那份)。纵深网照旧
 // 只抓一件事:**新的执行面**(新注册一个供应商 / 新消费 WebSearch.Service / 新写一个供应商端点)出现时停下来分类,不让它静默上线。
 //   网 A:生产源码里注册 web search 供应商或消费 WebSearch.Service 的文件,恰好是下面分好类的那些;
-//   网 B:生产源码里写着某个供应商端点的文件,恰好是五份上游供应商、ext 的 exa 供应商与登记过的纯说明。
+//   网 B:生产源码里写着某个供应商端点的文件,恰好是六份上游供应商、ext 的 exa 供应商与登记过的纯说明。
 // 两张网各有一条已知的坏:往真树的文件集合里多放一个这样的文件,网必须点名它。
 
 import { readFileSync } from "node:fs"
@@ -101,34 +101,38 @@ function productionSources(): Array<{ path: string; text: string }> {
 }
 const sources = productionSources()
 
-/** 网 A:注册 web search 供应商(上游 helper / 任何 `websearch.transform`)或消费 `WebSearch.Service` 的文件。 */
-const WEBSEARCH_SURFACE = [/WebSearchProvider\.register\(/, /\bwebsearch\.transform\(/, /\bWebSearch\.Service\b/]
+/** 网 A:注册 web search 供应商(上游 helper:2.6.7 起每个供应商经 `definePlugin` 声明;或任何 `websearch.transform`)或消费 `WebSearch.Service` 的文件。 */
+const WEBSEARCH_SURFACE = [/WebSearchProvider\.(?:register|definePlugin)\(/, /\bwebsearch\.transform\(/, /\bWebSearch\.Service\b/]
 const surfaceOf = (files: Array<{ path: string; text: string }>) => files.filter((file) => WEBSEARCH_SURFACE.some((pattern) => pattern.test(file.text))).map((file) => file.path).sort()
 const CLASSIFIED_SURFACE: Record<string, string> = {
   "packages/core/src/plugin/websearch/exa.ts": "上游 exa 供应商(ext 以同一个 id 顶替)",
   "packages/core/src/plugin/websearch/firecrawl.ts": "上游供应商,需要用户自己的 key",
   "packages/core/src/plugin/websearch/parallel.ts": "上游供应商",
+  "packages/core/src/plugin/websearch/perplexity.ts": "上游供应商(2.6.7 新增),需要用户自己的 key,没有 key 不列出",
   "packages/core/src/plugin/websearch/tavily.ts": "上游供应商,需要用户自己的 key",
   "packages/core/src/plugin/websearch/tinyfish.ts": "上游供应商",
   "packages/core/src/plugin/websearch/provider.ts": "上游供应商的注册 helper",
   "packages/core/src/plugin/provider/opencode.ts": "上游 OpenCode Console 的托管搜网,只在连了 Console 账户且远端配置开了它时注册",
   "packages/core/src/tool/plugin/websearch.ts": "唯一的 `websearch` 工具(ext 的 execute.before 按这个名字下主权判决)",
-  "packages/core/src/config/plugin/websearch.ts": "用户配置的供应商选择",
+  "packages/core/src/config/plugin/observers.ts": "用户配置的供应商选择(`opencode.config.websearch`,2.6.7 起住在这里)",
   "packages/core/src/config/plugin/policy.ts": "托管策略删供应商后重载",
   "packages/core/src/plugin/host.ts": "插件上下文的 websearch 域(转交给服务)",
-  "packages/core/src/plugin/internal.ts": "内置插件清单:把 WebSearch.Service 交给内置插件(供应商与工具都在上面列着)",
+  "packages/core/src/plugin/provider/claude-agent/index.ts": "上游 Claude 订阅供应商装它的搜网;整个插件 `opencode.provider.claude-agent` 在 Code Puppy 引擎里不加载(codepuppy-config-injection.ts)",
+  "packages/core/src/plugin/provider/claude-agent/websearch.ts": "同上:Claude 订阅的搜网,随该插件不加载",
+  "packages/core/src/session/context.ts": "只问有没有可用的供应商(`available()`),据此决定这一步给不给模型 `websearch` 工具;不搜网",
   "packages/plugin/src/promise/adapter.ts": "promise 插件适配层(转交给服务)",
   "packages/server/src/handlers/websearch.ts": "HTTP 路由 `/api/websearch`(转交给服务,同一个服务、同一批供应商)",
   "packages/ext/src/plugin.ts": "ext:默认选 exa、装 Code Puppy 的 exa 供应商(exa-websearch.ts)",
 }
 
 /** 网 B:写着某个供应商端点的文件。 */
-const ENDPOINT = /mcp\.exa\.ai|search\.parallel\.ai|api\.tavily\.com|mcp\.firecrawl\.dev|agent\.tinyfish\.ai/
+const ENDPOINT = /mcp\.exa\.ai|search\.parallel\.ai|api\.tavily\.com|mcp\.firecrawl\.dev|agent\.tinyfish\.ai|api\.perplexity\.ai/
 const endpointHolders = (files: Array<{ path: string; text: string }>) => files.filter((file) => ENDPOINT.test(file.text)).map((file) => file.path).sort()
 const CLASSIFIED_ENDPOINTS = [
   "packages/core/src/plugin/websearch/exa.ts",
   "packages/core/src/plugin/websearch/firecrawl.ts",
   "packages/core/src/plugin/websearch/parallel.ts",
+  "packages/core/src/plugin/websearch/perplexity.ts",
   "packages/core/src/plugin/websearch/tavily.ts",
   "packages/core/src/plugin/websearch/tinyfish.ts",
   "packages/ext/src/exa-websearch.ts",
@@ -140,7 +144,7 @@ describe("websearch 执行副本普查(#223 R3 · R4 起降为纵深)", () => {
     expect(surfaceOf(sources)).toEqual(Object.keys(CLASSIFIED_SURFACE).sort())
   })
 
-  test("网 B:写着供应商端点的生产文件,恰好是五份上游供应商、ext 的 exa 供应商与登记过的纯说明", () => {
+  test("网 B:写着供应商端点的生产文件,恰好是六份上游供应商、ext 的 exa 供应商与登记过的纯说明", () => {
     expect(endpointHolders(sources)).toEqual([...CLASSIFIED_ENDPOINTS].sort())
   })
 

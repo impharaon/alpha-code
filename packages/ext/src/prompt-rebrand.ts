@@ -30,7 +30,7 @@ export type RebrandRule = {
 }
 
 export const REBRAND_RULES: readonly RebrandRule[] = [
-  // ── 自指首句(2.x 的默认底座 + 六份按模型选的底座里自指的五份;anthropic.txt 不自指)──────
+  // ── 自指首句(默认底座 + 按模型选的整份底座;2.6.7 起 kimi / meta / meta-ember / anthropic 只在默认底座后面追加一段,不自指)──────
   {
     id: "identity-gpt",
     from: "You are an AI agent running in OpenCode, a coding agent harness.",
@@ -51,34 +51,28 @@ export const REBRAND_RULES: readonly RebrandRule[] = [
     file: "plugin/system-prompt/gpt-astra.txt",
   },
   {
+    id: "identity-gpt-6.2",
+    from: "You are an AI agent running in OpenCode, a coding agent harness.",
+    to: "You are an AI agent running in Code Puppy, a coding agent harness.",
+    file: "plugin/system-prompt/gpt-6.2.txt",
+  },
+  {
+    id: "identity-gpt-astra-6.3",
+    from: "You are an AI agent running in OpenCode, a coding agent harness.",
+    to: "You are an AI agent running in Code Puppy, a coding agent harness.",
+    file: "plugin/system-prompt/gpt-astra-6.3.txt",
+  },
+  {
     id: "identity-trinity",
     from: "You are opencode, an interactive CLI tool that helps users with software engineering tasks.",
     to: "You are Code Puppy, an interactive coding agent that helps users with software engineering tasks.",
     file: "plugin/system-prompt/trinity.txt",
   },
-  {
-    id: "identity-kimi",
-    from: "You are OpenCode, an interactive general AI agent running on a user's computer.",
-    to: "You are Code Puppy, an interactive general AI agent running on a user's computer.",
-    file: "plugin/system-prompt/kimi.txt",
-  },
-  {
-    id: "identity-meta",
-    from: "You are OpenCode, a coding agent that helps users with software engineering tasks.",
-    to: "You are Code Puppy, a coding agent that helps users with software engineering tasks.",
-    file: "plugin/system-prompt/meta.txt",
-  },
-  {
-    id: "tool-use-meta",
-    from: "# Tool Use - OpenCode Specifics",
-    to: "# Tool Use - Code Puppy Specifics",
-    file: "plugin/system-prompt/meta.txt",
-  },
   // ── #1994 §4.1.2:引擎的 worktree 提示(opencode.tools 在 context / compaction / generate 推的一段)指向的工具已由
   //    upstream-rehome.ts 移到 `codepuppy` namespace,这一段整句换成新路径 ─────────────────────────────────────
   {
     id: "worktree-hint",
-    from: "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session_move` and make the worktree the session's working directory.",
+    from: "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory.",
     to: "When you create a worktree outside the current working directory and intend to use it, call tools.codepuppy.session_move through `execute`; once the move has taken effect at the next safe boundary, run the work that depends on the new directory.",
     file: "tool/plugin/opencode.ts",
   },

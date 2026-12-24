@@ -7,7 +7,8 @@
 // 的 246 字散文,ticket-payload.json)、Z2 真零命中(`content: []`)。期望值是手写字面量(0.1.26 的措辞与实抓原文),不从被测代码派生。
 // 网络:引擎的 HttpClient 与 ext 都用进程里的 `fetch`(packages/util/src/effect/app-node-platform.ts:引擎起图时取它),本文件在起引擎
 // 之前换成桩:`mcp.exa.ai` 一律回当前实抓件,回环照常,其它任何主机直接抛错 —— 一个真实请求都发不出去(先证明引擎的请求确实经过桩)。
-// 已知的坏:同一份配置不装 ext、经用户配置选 exa(上游 exa.ts 在跑)⇒ 出错与 D 都塌成「没搜到」。
+// 已知的坏:同一份配置不装 ext、经用户配置选 exa(上游 exa.ts 在跑)⇒ D 塌成「没搜到」。OpenCode 2.6.7 起上游自己也说出 in-band 错误
+// (core/src/plugin/websearch/mcp.ts 读 `isError`),2.2.5 时这一臂同样塌成「没搜到」。
 //
 // 本文件由同名 `.test.ts` 宿主起独立 `bun test` 子进程跑。HOME / XDG 全在临时沙箱里,绝不碰 owner 的数据目录。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
@@ -141,9 +142,9 @@ describe("#1449 / #1445:Exa 的结局在模型面各是一句不同的话(Code P
     expect(new Set(four).size).toBe(4)
   })
 
-  test("已知的坏:不装 ext(上游 exa.ts 在跑)⇒ 出错与 D 都塌成「没搜到」", async () => {
+  test("已知的坏:不装 ext(上游 exa.ts 在跑)⇒ D 塌成「没搜到」;出错自 2.6.7 起上游也说得出", async () => {
     const upstream = await engineWith("websearch-upstream", false)
-    expect(await modelFace(upstream, sse({ content: [{ type: "text", text: inband[0]!.textHead }], isError: true }))).toBe(NO_RESULTS)
+    expect(await modelFace(upstream, sse({ content: [{ type: "text", text: inband[0]!.textHead }], isError: true }))).toContain(firstLine(inband[0]!.textHead))
     expect(await modelFace(upstream, sse({ content: [{ type: "text", text: notice }] }))).toBe(NO_RESULTS)
   }, 60_000)
 })

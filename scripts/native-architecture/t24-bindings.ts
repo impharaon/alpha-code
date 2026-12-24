@@ -1304,7 +1304,8 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
       { file: "packages/core/src/tool/plugin/write.ts", contains: ['export const name = "write"'] },
       { file: "packages/core/src/tool/plugin/glob.ts", contains: ['export const name = "glob"'] },
       { file: "packages/core/src/tool/plugin/grep.ts", contains: ['export const name = "grep"'] },
-      { file: "packages/ext/host/main/execution-file-worker.ts", contains: ["makeFiles"] },
+      { file: "packages/ext/host/main/execution-file-worker.ts", contains: ["localFiles"] },
+      { file: "packages/ext/engine/execution-local-files.js", contains: ["localFiles"] },
       { file: "packages/ext/host/main/execution-host.ts", contains: ["createExecutionFileClient"] },
     ],
     probes: /\/process-fence-engine\.test\.ts$/,
@@ -1850,7 +1851,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
   "location-viewed-not-idle": {
     action: "folder_viewed",
     proof: {
-      says: ["let viewed = engine.viewed.lock().unwrap().clone();", "let [directory] = viewed.as_slice() else"],
+      says: ["let viewed = told();", "let [directory] = viewed.as_slice() else", 'assert_eq!(told(), viewed, "opening: {is_opening}");'],
     },
     seen: ["codepuppy.location-view", "viewed"],
     says: { closure: "正被查看", gap: "不回收该目录" },

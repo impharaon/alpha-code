@@ -23,6 +23,7 @@
 
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, type Accessor, type JSX } from "solid-js"
 import type { EngineClient } from "../services/engine-client"
+import { pluginsLoaded } from "../../shared/engine-plugins-loaded"
 import { useCommand } from "./providers"
 import { claimOverlay, releaseOverlay } from "./overlay-stack"
 import { Tooltip } from "./Tooltip"
@@ -191,7 +192,9 @@ export function createComposerAutocomplete(opts: {
       const c = opts.sdk()
       if (!c || !dir) return [] // 同上:目录未定不问
       // 2.x agent list ("/api/agent"); agents are keyed by `id`
-      return c.api.agent.list({ location: { directory: dir } }).then((listed) => listed.data, () => [])
+      const location = { directory: dir }
+      await pluginsLoaded(() => c.api.plugin.list({ location })) // read once per folder, so an early empty answer would stay
+      return c.api.agent.list({ location }).then((listed) => listed.data, () => [])
     },
   )
   // file search — debounced on the @ query (parity: upstream searches on every keystroke via its

@@ -87,10 +87,10 @@ const REGISTERED_MENTIONS: string[] = []
  * 根 `package.json` 的 workspace 通配符 —— 钉住它,是因为**新增一个 workspace 根**正是上一版
  * 漏扫的成因。这里对不上就说明仓库布局变了:停下来确认枚举确实覆盖到新根,再更新本清单。
  */
-const KNOWN_WORKSPACE_GLOBS = ["packages/*", "packages/plugins/*", "services/*", "packages/stats/*"]
+const KNOWN_WORKSPACE_GLOBS = ["packages/*", "packages/plugins/*", "services/*", "packages/data/*"]
 
 /** 每个 workspace 根都必须**真的**有文件进到 FILES 里 —— 「漏扫某个根」由此变成可观测。 */
-const WORKSPACE_ROOT_PREFIXES = ["packages/plugins/", "services/", "packages/stats/"]
+const WORKSPACE_ROOT_PREFIXES = ["packages/plugins/", "services/", "packages/data/"]
 
 describe("Stream.runForEachWhile 类级禁令 (#647)", () => {
   // ── 覆盖面:先证明这个闸不是空的,且没有漏扫 ──────────────────────────────
@@ -117,8 +117,9 @@ describe("Stream.runForEachWhile 类级禁令 (#647)", () => {
       expect(hits.length, `workspace 根 ${prefix} 一个文件都没被扫到 —— 枚举漏了这一块`).toBeGreaterThan(0)
     }
     // 上一版可绕过的那个嵌套根里的文件,现在必须在集合里。原锚点 src/ingest.ts 已被上游 dc3182800 删除,
-    // packages/stats/server/src/stat-sync.ts 又随 OpenCode 2 换代删除(`#1662` parity B3),锚点移到同一嵌套根里仍在的文件。
-    expect(FILES.map((file) => file.path)).toContain("packages/stats/app/src/i18n.ts")
+    // packages/stats/server/src/stat-sync.ts 又随 OpenCode 2 换代删除(`#1662` parity B3);2.6.7 把整个 packages/stats 换成了
+    // packages/data(同样是嵌套 workspace 根),锚点移到那里。
+    expect(FILES.map((file) => file.path)).toContain("packages/data/app/app.config.ts")
     // 2.x 上那条有界读取的正确形态(runForEach + 超限中止)必须在集合里。
     expect(FILES.map((file) => file.path)).toContain("packages/core/src/tool/http-body.ts")
   })

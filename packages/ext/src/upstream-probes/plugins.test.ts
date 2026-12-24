@@ -4,13 +4,16 @@
 //   P2  Every model request runs exactly one of the plugin hooks `context`, `compaction`, `generate`, `title`: the
 //       request builder has exactly those four entries (core/src/session/model-request.ts `Service.of`), and on the
 //       real engine every `model.request` follows one of them. ext puts one callback on those four hooks (branding,
-//       attachment rewrite, output cap — packages/ext/src/plugin.ts); a fifth request kind would bypass it.
+//       attachment rewrite, output cap — packages/ext/src/plugin.ts); a fifth request kind would bypass it. A fifth entry,
+//       `provider` (2.6.7), is the last step those four share: provider headers and HTTP hooks. Called on its own it is a
+//       request without one of the four hooks, so its callers are pinned.
 //   P4  Plugins activate pre → package → post (core/src/plugin/supervisor.ts, lists in core/src/plugin/internal.ts):
 //       upstream's tools, agents, commands and skills register before a package plugin such as ext; config agents,
 //       browser, config commands / skills / providers and the policy plugin come after it. ext's `seal()`, tail rules
 //       and `holdAsk` are built on this (packages/ext/src/policy/index.ts), and so is the sidecar's readiness poll
 //       (packages/ext/host/main/sidecar-ext-ready.ts).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { readdirSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { RECORDER_PLUGIN_ID, startProbeEngine, until, type HookCall, type ProbeEngine } from "./engine.cases"
 
@@ -53,11 +56,24 @@ async function requestEntries(): Promise<string[]> {
 
 const ENTRY_HOOK: Record<string, string> = { primary: "context", compaction: "compaction", generate: "generate", title: "title" }
 
+/** The step the four kinds share, and who may call it past them: a plugin Code Puppy does not load (ui-mac HELD_UPSTREAM_PLUGINS). */
+const SHARED_STEP = "provider"
+const SHARED_STEP_CALLERS = ["tool/plugin/codemode-agents.ts"]
+
 function entryProblems(entries: string[]): string[] {
-  const unknown = entries.filter((entry) => !(entry in ENTRY_HOOK)).map((entry) => `request kind ${entry} has no hook ext listens on`)
+  const unknown = entries.filter((entry) => entry !== SHARED_STEP && !(entry in ENTRY_HOOK)).map((entry) => `request kind ${entry} has no hook ext listens on`)
   const missing = Object.keys(ENTRY_HOOK).filter((entry) => !entries.includes(entry)).map((entry) => `request kind ${entry} is gone`)
   return [...unknown, ...missing]
 }
+
+/** The files of core that call the shared step themselves, instead of one of the four kinds. */
+function sharedStepCallers(sources: Array<{ file: string; text: string }>): string[] {
+  return sources.filter((source) => source.file !== "session/model-request.ts" && /\brequests?\s*\.provider\(/.test(source.text)).map((source) => source.file).sort()
+}
+const coreSources = () =>
+  readdirSync(path.join(core, "src"), { recursive: true, encoding: "utf8" })
+    .filter((file) => file.endsWith(".ts"))
+    .map((file) => ({ file, text: readFileSync(path.join(core, "src", file), "utf8") }))
 
 /** Every model request must follow one of the four hooks: over a settled period the counts are equal. */
 function requestHookProblems(calls: HookCall[]): string[] {
@@ -69,6 +85,7 @@ function requestHookProblems(calls: HookCall[]): string[] {
 describe("P2 model request kinds and their hooks", () => {
   test("[packages/ext/src/plugin.ts] the request builder has exactly the four kinds ext hooks: primary/context, compaction, generate, title", async () => {
     expect(entryProblems(await requestEntries())).toEqual([])
+    expect(sharedStepCallers(coreSources())).toEqual(SHARED_STEP_CALLERS)
   })
 
   test("[packages/ext/src/plugin.ts] on the real engine every model request (turn, title, compaction, generate) follows one of the four hooks", async () => {
@@ -90,6 +107,7 @@ describe("P2 model request kinds and their hooks", () => {
   test("[packages/ext/src/plugin.ts] known bad: a fifth request kind and a model request without a hook are both rejected", async () => {
     expect(entryProblems([...(await requestEntries()), "summary"]).length).toBeGreaterThan(0)
     expect(requestHookProblems([...engine.hookCalls(), { hook: "model.request" }]).length).toBeGreaterThan(0)
+    expect(sharedStepCallers([...coreSources(), { file: "tool/plugin/another.ts", text: "yield* context.request.provider(scope, project, base)" }])).not.toEqual(SHARED_STEP_CALLERS)
   })
 })
 

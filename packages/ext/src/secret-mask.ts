@@ -20,7 +20,7 @@ import { Error as ToolError, type ToolEditor, type ToolContext } from "@opencode
 // Type only: a runtime relative import of the schema tool module splits Tool.Error from Core's in the engine.
 import type { Tool } from "../../schema/src/tool"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
-import { stripAnsi } from "../../session-ui/src/tools/ansi"
+import { stripAnsi } from "./ansi"
 import { toolCallKey } from "./policy/identity"
 import { DISPLAY_KEY } from "./policy/display"
 import { parseToolDisplaySnapshot, type ToolDisplaySnapshotV1 } from "../../schema/src/tool-identity"
@@ -497,14 +497,14 @@ export function createSecretMask(
           if (last?.type === "text" && last.text === note) fixed--
         }
         const result: Tool.Result = {
-          ...(output === undefined ? {} : { output: Object.keys(runtime.fields).length ? { ...(typeof output === "object" && output !== null ? output : {}), ...runtime.fields } : output }),
+          ...(output === undefined ? {} : { output: Object.keys(runtime).length ? { ...(typeof output === "object" && output !== null ? output : {}), ...runtime } : output }),
           content: view ? view.content :
             typeof input.result.content === "string"
               ? text(input.result.content)
               : input.result.content === undefined
                 ? undefined
-                : await Promise.all(input.result.content.map((item, index) => index >= fixed || (item.type === "text" && index === fixed - 1 && item.text === runtime.notice) ? Promise.resolve(item) : content(item))),
-          metadata: { ...withAttachments(state, input.call, metadata(payload.metadata, state), input.result.metadata?.toolCalls), ...shellRuntime(payload.metadata, input.facts).fields, ...(view ? { truncated: payload.metadata?.truncated } : {}) },
+                : await Promise.all(input.result.content.map((item, index) => index >= fixed || (item.type === "text" && index === fixed - 1 && isShellNotice(item.text, input.result, input.facts)) ? Promise.resolve(item) : content(item))),
+          metadata: { ...withAttachments(state, input.call, metadata(payload.metadata, state), input.result.metadata?.toolCalls), ...shellRuntime(payload.metadata, input.facts), ...(view ? { truncated: payload.metadata?.truncated } : {}) },
         }
         await finishProgress(state, false, input.call)
         return result
@@ -512,7 +512,7 @@ export function createSecretMask(
         failed("result", "call-hidden", cause, "tool-payload", input.tool)
         if (state) state.failed = true
         // Design §5: the dynamic payload is replaced, the verified execution state stays (AC-08: the exit code remains visible).
-        const safe = { ...hiddenMetadata(state, input.result.metadata), ...shellRuntime(input.result.metadata, input.facts).fields }
+        const safe = { ...hiddenMetadata(state, input.result.metadata), ...shellRuntime(input.result.metadata, input.facts) }
         try {
           await finishProgress(state, true, input.call)
         } catch (cause) {
@@ -588,7 +588,7 @@ export function createSecretMask(
         // A verified read tool's progress shares the turn's refresh instead of walking every root again.
         coverageGuard(await refreshFor(input.call, refreshClass), refreshClass)
         if (state?.failed) throw secretMaskFailure("HIDDEN_PRIOR", "Hidden tool output")
-        const runtime = shellRuntime(input.update, input.facts).fields
+        const runtime = shellRuntime(input.update, input.facts)
         if (state) { state.last = input.update; state.runtime = runtime }
         const safe = { ...withAttachments(state, input.call, metadata(input.update, state), input.update.toolCalls), ...runtime }
         if (state) state.published = safe
@@ -644,7 +644,7 @@ export function createSecretMask(
                   }
                   if (!Schema.isSchema(draft.output)) throw new ToolError({ message: ProtectedFiles.MASKING_FAILED_TEXT })
                   // The schema's own `make` runs the engine's Effect; this bundle's Effect cannot decode an engine schema.
-                  return { output: draft.output.make({ type: "text-page", content: ProtectedFiles.PROTECTED_FILE_TEXT, mime: "text/plain", offset: 1, truncated: false }), content: [{ type: "text", text: ProtectedFiles.PROTECTED_FILE_TEXT }], metadata: { truncated: false } }
+                  return { output: draft.output.make({ type: "text", offset: 1, content: ProtectedFiles.PROTECTED_FILE_TEXT }), content: [{ type: "text", text: ProtectedFiles.PROTECTED_FILE_TEXT }], metadata: { truncated: false } }
                 }
                 const before = await readExecutionFile(file.path).then((bytes) => new TextDecoder("utf-8", { fatal: true }).decode(bytes)).catch(() => undefined)
                 if (state) state.read = { before, requested: request.path, target: file.path }
@@ -656,9 +656,9 @@ export function createSecretMask(
               if (state) state.mutations = prepared.snapshots
               const result = await inner(prepared.mutation, context)
               if (!("replacements" in prepared)) return result
-              const count = prepared.replacements
-              const displayCount = (value: string) => value.replace(/\(1 replacement\)$/, `(${count} replacements)`)
-              return { ...result, output: { ...(result.output as object), replacements: count }, content: typeof result.content === "string" ? displayCount(result.content) : result.content?.map((item) => item.type === "text" ? { ...item, text: displayCount(item.text) } : item) }
+              // One merged span went in; the engine's own sentence (its output, and what the model reads) counts the real matches.
+              const counted = (value: string) => value.replace(/\(1 replacement\)$/, `(${prepared.replacements} replacements)`)
+              return { ...result, output: typeof result.output === "string" ? counted(result.output) : result.output, content: typeof result.content === "string" ? counted(result.content) : result.content?.map((item) => item.type === "text" ? { ...item, text: counted(item.text) } : item) }
             }
             return inner(input, {
               ...context,
@@ -728,12 +728,19 @@ export function replaceSecretBytes(bytes: Uint8Array, values: readonly Uint8Arra
   return Buffer.concat(pieces)
 }
 
+/** The numbers, flags and ids the engine shell reports about a run: in the tool's metadata, and in its structured output. */
+const SHELL_RUNTIME = ["status", "exit", "exitCode", "signal", "timeout", "truncated", "shellID", "pid", "wallTimeSeconds"] as const
+
 /** Only the verified engine shell's runtime envelope is authoritative; arbitrary tool fields remain dynamic. */
-function shellRuntime(value: unknown, facts: ToolFacts | undefined) {
-  if (facts?.identity.source !== "builtin" || facts.identity.name !== "shell" || typeof value !== "object" || value === null) return { fields: {}, notice: undefined }
-  const output = value as Parameters<typeof ShellResult.metadata>[0] & { status?: string; shellID?: string }
-  return {
-    fields: Object.fromEntries(Object.entries({ ...ShellResult.metadata(output), status: output.status, shellID: output.shellID }).filter(([, value]) => value !== undefined)),
-    notice: ShellResult.notice(output),
-  }
+function shellRuntime(value: unknown, facts: ToolFacts | undefined): Record<string, unknown> {
+  if (facts?.identity.source !== "builtin" || facts.identity.name !== "shell" || typeof value !== "object" || value === null) return {}
+  const run = value as Record<string, unknown>
+  return Object.fromEntries(SHELL_RUNTIME.flatMap((key) => (run[key] === undefined ? [] : [[key, run[key]]])))
+}
+
+/** Is this text the engine's own closing notice for the run its metadata describes? The timeout's length is only in the text. */
+function isShellNotice(text: string, result: Tool.Result, facts: ToolFacts | undefined) {
+  const run = shellRuntime(result.metadata, facts) as Parameters<typeof ShellResult.notice>[0]
+  const seconds = /^Command timed out after (\d+(?:\.\d+)?) seconds\./.exec(text)?.[1]
+  return text === ShellResult.notice(run, seconds === undefined ? undefined : Math.round(Number(seconds) * 1_000))
 }

@@ -7,7 +7,7 @@ import { ConfigCommand } from "@opencode/schema/config/command"
 import { AppProcess } from "@opencode/util/process"
 import path from "path"
 import { randomUUID } from "node:crypto"
-import { Effect, FiberSet, Option, Schema } from "effect"
+import { Effect, FiberSet, Result, SchemaIssue, SchemaParser } from "effect"
 import { ChildProcess } from "effect/process"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
@@ -21,7 +21,8 @@ import { CodePuppyProjectGate } from "../codepuppy-project-gate.js" // codepuppy
 import { ConfigMarkdown } from "../markdown.js"
 import { ConfigEntryObserver } from "./entry-observer.js"
 
-const decodeCommand = Schema.decodeUnknownOption(ConfigCommand.Info)
+const decodeCommand = SchemaParser.decodeUnknownResult(ConfigCommand.Info)
+const formatIssue = SchemaIssue.makeFormatterDefault()
 
 export const Plugin = define({
   id: "opencode.config.command",
@@ -128,7 +129,6 @@ export const Plugin = define({
                     description: command.description ?? name,
                   }
                   yield* subagents.start(recovery)
-                  yield* subagents.background(recovery)
                   return
                 }
                 // codepuppy(#1560) ── a model the user picked for this session (its `model`) out-ranks the command's and its
@@ -177,7 +177,9 @@ function loadDirectory(fs: FSUtil.Interface, directory: string, frontmatter: (fi
       .pipe(Effect.orElseSucceed(() => [] as string[]))
     return yield* Effect.forEach(files.toSorted(), (filepath) =>
       fs.readFileStringSafe(filepath).pipe(
-        Effect.map((content) => (content === undefined ? undefined : decode(directory, filepath, frontmatter(filepath, content)))),
+        Effect.flatMap((content) =>
+          content === undefined ? Effect.undefined : decode(directory, filepath, frontmatter(filepath, content)),
+        ),
         Effect.orElseSucceed(() => undefined),
       ),
     ).pipe(
@@ -188,22 +190,35 @@ function loadDirectory(fs: FSUtil.Interface, directory: string, frontmatter: (fi
   })
 }
 
-function decode(directory: string, filepath: string, content: string | undefined) {
+const decode = Effect.fnUntraced(function* (directory: string, filepath: string, content: string | undefined) {
   if (content === undefined) return
   const markdown = ConfigMarkdown.parseOption(content)
-  if (!markdown) return
-  const info = Option.getOrUndefined(decodeCommand({ ...markdown.data, template: markdown.content.trim() }))
-  if (!info) return
+  if (!markdown) {
+    yield* Effect.logWarning("command file skipped", { filepath, reason: "markdown" })
+    return
+  }
+  const info = decodeCommand({
+    ...ConfigMarkdown.joinLegacyVariant(markdown.data),
+    template: markdown.content.trim(),
+  })
+  if (Result.isFailure(info)) {
+    yield* Effect.logWarning("command file skipped", {
+      filepath,
+      reason: "frontmatter",
+      issue: formatIssue(info.failure),
+    })
+    return
+  }
   return {
     name: path
       .relative(directory, filepath)
       .replaceAll("\\", "/")
       .replace(/^(command|commands)\//, "")
       .replace(/\.md$/, ""),
-    info,
+    info: info.success,
     filepath,
   }
-}
+})
 // codepuppy ── end
 
 type InstructionNode = { source: string } | { boundValue: string }

@@ -2840,7 +2840,8 @@
         { "file": "packages/core/src/tool/plugin/write.ts", "contains": ["export const name = \"write\""] },
         { "file": "packages/core/src/tool/plugin/glob.ts", "contains": ["export const name = \"glob\""] },
         { "file": "packages/core/src/tool/plugin/grep.ts", "contains": ["export const name = \"grep\""] },
-        { "file": "packages/ext/host/main/execution-file-worker.ts", "contains": ["makeFiles"] },
+        { "file": "packages/ext/host/main/execution-file-worker.ts", "contains": ["localFiles"] },
+        { "file": "packages/ext/engine/execution-local-files.js", "contains": ["localFiles"] },
         { "file": "packages/ext/host/main/execution-host.ts", "contains": ["createExecutionFileClient"] }
       ],
       "probes": [{ "file": "packages/ui-mac/src/main/process-fence-engine.test.ts", "contains": ["fence"] }],

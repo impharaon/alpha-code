@@ -9,6 +9,32 @@ import { TestTools } from "../lib/tools"
 import { Recorder } from "../lib/recorder"
 
 describe("Claude tool steps", () => {
+  it.effect("a bare tool name and its MCP name both reach OpenCode once", () =>
+    Effect.gen(function* () {
+      const script = FakeClaude.replay("tools")
+      // Claude keeps the model's spelling in the assistant message but resolves it for hooks and MCP.
+      const first = script
+        .flatMap((step) => (step.type === "exchange" ? step.replies : []))
+        .find((message) => message.type === "assistant")
+      first.message.content[0].name = "lookup"
+      const claude = FakeClaude.make(script)
+      const test = yield* TestSessions.start(claude)
+      const prompt = TestTools.prompt()
+      const parts = yield* TestTools.step(test.model, prompt)
+      const calls = parts.filter((part) => part.type === "tool-call")
+      expect(calls.map((call) => call.toolName)).toEqual(["lookup", "lookup"])
+      expect(calls[0]!.toolCallId).toBe(first.message.content[0].id)
+      const received = claude.runs[0]!.received
+      const init = received.find((message) => message.request?.subtype === "initialize").request
+      expect(init.toolAliases).toEqual({ lookup: "mcp__opencode__lookup", confirm: "mcp__opencode__confirm" })
+      TestTools.append(prompt, parts, TestTools.output)
+      TestTools.append(prompt, yield* TestTools.step(test.model, prompt), TestTools.output)
+      expect(TestSessions.text(yield* TestTools.step(test.model, prompt))).toBe("COPPER-OTTER")
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
   it.effect("two tool steps keep one turn alive past the idle timeout and match every result to its call", () =>
     Effect.gen(function* () {
       const claude = FakeClaude.make(FakeClaude.replay("tools"))
@@ -334,9 +360,28 @@ describe("Claude tool steps", () => {
       expect(final.args.some((arg) => arg.startsWith("--resume="))).toBe(true)
       const init = final.received.find((message) => message.request?.subtype === "initialize").request
       expect(init.sdkMcpServers).toBeUndefined()
+      expect(init.toolAliases).toBeUndefined()
       expect(JSON.stringify(final.received.find((message) => message.type === "user").message.content)).toContain(
         "STEP-OTTER",
       )
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
+  it.effect("a tool list change lets the parked turn finish and answers calls to removed tools", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make(FakeClaude.replay("tools"))
+      const test = yield* TestSessions.start(claude)
+      const prompt = TestTools.prompt()
+      TestTools.append(prompt, yield* TestTools.step(test.model, prompt), TestTools.output)
+      const remaining = TestTools.tools.filter((tool) => tool.name !== "confirm")
+      yield* TestTools.step(test.model, prompt, remaining)
+      const last = claude.runs[0]!.received.findLast((message) => message.response?.response?.mcp_response)
+      expect(last.response.response.mcp_response.result).toEqual({
+        isError: true,
+        content: [{ type: "text", text: "This tool is no longer available." }],
+      })
       yield* test.registry.close()
       claude.check()
     }),

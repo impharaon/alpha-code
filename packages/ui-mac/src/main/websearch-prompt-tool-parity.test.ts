@@ -71,9 +71,11 @@ import { CLOUD_RUN_RETURN_TEMPLATE, CONTEXT_INJECTIONS, TOOL_TEXT } from "../../
 import { Effect } from "effect"
 import { OpenCodeTools } from "@opencode/core/tool/plugin/opencode"
 import { McpResourceTools } from "@opencode/core/tool/plugin/mcp-resource"
+import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
 import { Permission } from "@opencode/core/permission"
 import { Mcp } from "@opencode/core/mcp/index"
+import { Skill } from "@opencode/core/skill"
 import { definition } from "@opencode/core/tool/runtime"
 import { buildCodePuppyIdentity } from "../../../ext/host/main/codepuppy-identity"
 import { injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"
@@ -189,7 +191,7 @@ type SeedTool = { readonly name: string; readonly description: string; readonly 
 
 /**
  * #1994 §4.1.4:hosted 引擎里 ext 的工具表之外,还有引擎自己的管理 / 资源工具 —— 由上游插件的生产注册代码交来(`opencode.tools`、
- * `opencode.tools.mcp-resources`;它们的服务只在执行时用,注册时给空桩)。返回加进来的工具与它们登记的 namespace 说明。
+ * `opencode.tools.mcp-resources`;它们的服务只在执行时用,注册时给空桩;只有执行环境要说明是本机 —— 移动会话与 worktree 工具只在本机登记)。返回加进来的工具与它们登记的 namespace 说明。
  */
 async function upstreamManagementTools(): Promise<{ tools: SeedTool[]; namespaces: Map<string, string> }> {
   const tools: SeedTool[] = []
@@ -199,9 +201,11 @@ async function upstreamManagementTools(): Promise<{ tools: SeedTool[]; namespace
   for (const plugin of [OpenCodeTools.Plugin, McpResourceTools.Plugin])
     await Effect.runPromise(
       (plugin.effect(ctx as never) as Effect.Effect<void, never, never>).pipe(
+        Effect.provideService(Environment.Service, { local: true } as never),
         Effect.provideService(FileAccess.Service, {} as never),
         Effect.provideService(Permission.Service, {} as never),
         Effect.provideService(Mcp.Service, {} as never),
+        Effect.provideService(Skill.Service, {} as never),
       ) as Effect.Effect<void>,
     )
   return { tools, namespaces }
@@ -726,7 +730,7 @@ describe("#1994 AC-01 · 四层零 opencode:身份、工具定义、种子技能
     )
     const surfaces = await productSurfaces(seed)
     expect(surfaces.filter(([label]) => label.startsWith("tier0 tool name")).map(([, name]) => name)).toEqual(
-      expect.arrayContaining(seed.tools.map((tool) => `codepuppy_${tool.name}`)),
+      expect.arrayContaining(seed.tools.map((tool) => effectiveId(tool).replace(/^opencode_/, "codepuppy_"))),
     )
     for (const tier of ["tier0", "tier1", "tier2", "tier3"]) expect(surfaces.some(([label]) => label.startsWith(tier)), `${tier} 一条文字都没收到`).toBe(true)
     expect(surfaces.flatMap(([where, text]) => opencodeLeaks(text).map((leak) => `${where}: ${leak}`))).toEqual([])

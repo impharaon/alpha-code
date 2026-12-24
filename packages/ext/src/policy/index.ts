@@ -386,7 +386,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     const after = await classify([...offered.values()])
     return after?.every((target) => target.outcome === "writable" || target.outcome === "fixed" || target.outcome === "no-fence") ? "approved" : "not-offered"
   }
-  /** AB5: a background shell's result reaches the model as the engine's `<shell id="…" state="…">` notification. */
+  /** AB5: a background shell's result reaches the model as the engine's `<background-result kind="shell" id="…" …>` notification. */
   const approveBackgroundRefusedWrites = async (event: { sessionID: string; messages: unknown[] }) => {
     type MessageLike = { role?: unknown; content?: unknown; constructor: new (fields: Record<string, unknown>) => unknown }
     for (const [index, raw] of event.messages.entries()) {
@@ -394,13 +394,13 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       if (message.role !== "user" || !Array.isArray(message.content)) continue
       const text = (message.content[0] as { type?: unknown; text?: unknown } | undefined)?.text
       if (typeof text !== "string") continue
-      const shellID = /^<shell id="([^"]+)" state="/.exec(text)?.[1]
+      const shellID = /^<background-result kind="shell" id="([^"]+)" state="/.exec(text)?.[1]
       if (!shellID) continue
       const key = event.sessionID + "\0" + shellID
       const call = backgroundShells.get(key)
       if (call && !backgroundDecisions.has(key)) {
         backgroundShells.delete(key)
-        const body = text.slice(text.indexOf("\n") + 1).replace(/\n<\/shell>$/, "")
+        const body = text.slice(text.indexOf("\n") + 1).replace(/\n<\/background-result>$/, "")
         // The card belongs to the finished command, not to this request: it survives a stopped request (no signal).
         const decided = approveRefusedWrites(call, body).then(
           (outcome) => { if (outcome === "approved") backgroundOutcomes.set(key, "approved") },

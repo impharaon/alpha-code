@@ -1,21 +1,21 @@
 // #652 on OpenCode 2 (#1662 L4; ruling B, #1666 comment 6756103246): "we could not obtain a credential" must
 // never become "send an unauthenticated request". OpenCode 2 holds it natively at the provider layer — every provider
-// entry resolves its credential with Auth.optional / Auth.config, which fail before the socket opens — so the route
-// default is not re-taken. This file is the audit kept as a pin: every provider entry in package.json, built the way the
+// entry names its credential source (src/auth-source.ts), and reading a missing one fails before the socket opens
+// (src/route/auth.ts, MissingCredentialError) — so the route default is not re-taken. This file is the audit kept as a pin: every provider entry in package.json, built the way the
 // engine builds it (`module.model(id, settings)`, packages/core/src/model-resolver.ts) with no credential anywhere,
 // sends nothing without a credential. An upstream provider that declared `Auth.none`, or relied on a route default that
 // sends without one, turns it red and is named.
 //
-// Known-bad arm (measured, then restored): declaring `Auth.none` in providers/openai-compatible.ts turns the pin red,
-// naming both of its entries. Not covered here: the engine's own keyless inference for a configured provider with no
+// Known-bad arm (measured on 2.6.7, then restored): building ./providers/openai-compatible with `apiKey: false`, the
+// explicit keyless opt-out OpenCode 2.6.7 added, turns the pin red and names that entry. Not covered here: the engine's own keyless inference for a configured provider with no
 // key (packages/core/src/model-resolver.ts), which L5's BYOK fix keeps from being reached by an absent key file.
 import { describe, expect, test } from "bun:test"
-import { ConfigProvider, Effect, Layer } from "effect"
+import { ConfigProvider, Effect } from "effect"
 import { HttpClientRequest } from "effect/http"
-import { ai, DecisionClient, DecisionModel, ImageClient, ImageModel, LLMClient } from "../src/effect.js"
+import { ai } from "../src/effect.js"
 import { it } from "./lib/effect.js"
 import { withProcessEnv } from "./lib/env.js"
-import { dynamicResponse, type Handler } from "./lib/http.js"
+import { dynamicResponse, type Handler, type RuntimeEnv } from "./lib/http.js"
 
 const CREDENTIAL_HEADERS = ["authorization", "x-api-key", "api-key", "x-goog-api-key", "cf-aig-authorization"]
 
@@ -80,20 +80,35 @@ const build = (module: { model: (id: string, settings: Record<string, unknown>) 
   }
 }
 
-const drive = (model: unknown, sent: Sent[]) => {
-  const http = dynamicResponse(counting(sent))
-  if (model instanceof DecisionModel)
-    return ai.decision
-      .generate({ model, input: { ticket: "refund" }, questions: [{ name: "refund", type: "predicate", instructions: "Refund?" }] })
-      .pipe(Effect.provide(DecisionClient.layer.pipe(Layer.provide(http))))
-  if (model instanceof ImageModel)
-    return ai.image.generate({ model, prompt: "a lighthouse" }).pipe(Effect.provide(ImageClient.layer.pipe(Layer.provide(http))))
-  return LLMClient.generate(ai.request({ model: model as never, prompt: "Say hello." })).pipe(Effect.provide(http))
+const drive = (model: { readonly kind: string }, sent: Sent[]) => {
+  const run = (() => {
+    switch (model.kind) {
+      case "decision":
+        return ai.decision.generate({
+          model: model as never,
+          input: { ticket: "refund" },
+          questions: [{ name: "refund", type: "predicate", instructions: "Refund?" }],
+        })
+      case "image":
+        return ai.image.generate({ model: model as never, prompt: "a lighthouse" })
+      case "embedding":
+        return ai.embedding.generate({ model: model as never, values: ["The sky is red."] })
+      case "video":
+        return ai.video.start({ model: model as never, prompt: "a lighthouse" })
+      case "speech":
+        return ai.speech.generate({ model: model as never, text: "Say hello.", voice: "pin" as never })
+      case "transcription":
+        return ai.transcription.generate({ model: model as never, audio: new Uint8Array([1]) as never })
+      default:
+        return ai.generate({ model: model as never, prompt: "Say hello." })
+    }
+  })() as Effect.Effect<unknown, unknown, RuntimeEnv>
+  return run.pipe(Effect.provide(dynamicResponse(counting(sent))))
 }
 
 describe("audit pin: no provider entry sends a request without a credential", () => {
   test("the provider entries are enumerated (an empty list would make the pin vacuous)", () => {
-    expect(ENTRIES.length).toBeGreaterThan(80)
+    expect(ENTRIES.length).toBeGreaterThan(120)
   })
 
   // One case over every entry, so a new upstream provider does not change this file's registered test count.
@@ -103,20 +118,19 @@ describe("audit pin: no provider entry sends a request without a credential", ()
       let driven = 0
       for (const [key, file] of ENTRIES) {
         const module = yield* Effect.promise(() => import(new URL(`../${file}`, import.meta.url).href))
-        // Media-only entries (speech, transcription, video) export no `model`, so the engine cannot load them as a
-        // model; their routes take auth as a required field (route/media.ts).
+        // An entry without a `model` export has no default model, so the engine cannot load it as one.
         if (typeof module.model !== "function") continue
         const built = yield* Effect.try(() => build(module)).pipe(Effect.option)
         // A deployment the package refuses to construct sends nothing either.
         if (built._tag === "None") continue
         const sent: Sent[] = []
-        yield* drive(built.value, sent).pipe(noConfig, withProcessEnv(NO_AMBIENT), Effect.ignore)
+        yield* drive(built.value as { kind: string }, sent).pipe(noConfig, withProcessEnv(NO_AMBIENT), Effect.ignore)
         driven += 1
         if (sent.some((request) => !request.credential)) offenders.push(key)
       }
       expect(offenders).toEqual([])
       // Most entries are actually driven, so a construction change cannot empty the pin silently.
-      expect(driven).toBeGreaterThan(80)
+      expect(driven).toBeGreaterThan(120)
     }),
   )
 })

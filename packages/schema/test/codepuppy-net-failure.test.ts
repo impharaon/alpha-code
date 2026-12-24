@@ -206,14 +206,17 @@ describe("AC3 映射表:经出网代理 / 其它路径两列", () => {
     }
   })
 
-  // 形状取自 packages/ai/src/route/transport/http.ts:99(头部计时器;分块计时器 :124 同形,另带 http 上下文)。
-  test("OpenCode 2 模型请求自己的计时器:code Timeout 且不带 cause ⇒ timeout;带 cause 时由 cause 决定", () => {
-    const header = { name: "AI.Error.Transport", message: "Timed out waiting for response headers", code: "Timeout" }
-    const chunk = { ...header, message: "Timed out waiting for response data", http: { status: 200 } }
+  // 形状取自 OpenCode 2.6.7 实跑(packages/ai/src/route/executor.ts `timeoutError`、executor-service.ts `httpError`):头部计时器
+  // 不带 cause;分块计时器带 `BodyTimeoutError`(name / _tag 都是 TimeoutError)与 http 上下文;任务的 poll 截止不是联网失败。
+  test("OpenCode 2 模型请求自己的计时器 ⇒ timeout;带别的 cause 时由 cause 决定;poll 不归因", () => {
+    const header = { _tag: "Timeout", name: "AI.Error.Timeout", message: "Timed out waiting for response headers", operation: "request", scope: "headers", timeoutMs: 100 }
+    const body = Object.assign(new Error("Timed out waiting for response data"), { name: "TimeoutError", _tag: "TimeoutError", scope: "chunk", timeoutMs: 100 })
+    const chunk = { ...header, message: "Timed out waiting for response data", operation: "read", scope: "chunk", http: { status: 200 }, cause: body }
     for (const path of [PROXY, OTHER]) {
       expect(classifyNetFailure(header, path)).toEqual({ layer: "timeout", code: "Timeout" })
-      expect(classifyNetFailure(chunk, path)).toEqual({ layer: "timeout", code: "Timeout" })
+      expect(classifyNetFailure(chunk, path)).toEqual({ layer: "timeout", code: "TimeoutError" })
       expect(classifyNetFailure({ ...header, cause: new Error("boom") }, path)).toBeUndefined()
+      expect(classifyNetFailure({ ...header, message: "Generation g did not finish within 1s", operation: undefined, scope: "poll" }, path)).toBeUndefined()
     }
   })
 

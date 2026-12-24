@@ -41,6 +41,8 @@ impl Released {
 /// How often the engine of a folder a window has open is told that it is looked at: `LOCATION_VIEW_RENEW_MS`
 /// of `packages/util/src/codepuppy-location-view.ts`, where one report holds for 12 minutes.
 pub const VIEW_RENEW_MS: u64 = 5 * 60 * 1_000;
+/// How soon it is told again when it did not take that.
+pub const VIEW_RETRY_MS: u64 = 1_000;
 /// Reports of one folder whose identity is kept to tell a repeated one.
 const KNOWN_EVENTS: usize = 512;
 /// Changed files that are told apart; past them everything counts as changed.
@@ -95,8 +97,8 @@ struct Watch {
     news: Option<FolderNews>,
     /// Somebody looks at the folder and has not ended yet.
     looking: bool,
-    /// When its engine was last told that a window has it open.
-    viewed_ms: Option<u64>,
+    /// When its engine is told next that a window has it open; `None` for at once.
+    view_due_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,7 +137,7 @@ impl Entry {
         if self.open.windows.is_empty() {
             // Whoever shows it next looks at all of it, and its engine has to be told anew.
             self.watch.news = None;
-            self.watch.viewed_ms = None;
+            self.watch.view_due_ms = None;
         }
         true
     }
@@ -260,22 +262,29 @@ impl WorkspaceRegistry {
         }
     }
 
-    /// The open folders whose engine was last told [`VIEW_RENEW_MS`] or longer before `now_ms`, or never.
+    /// The open folders whose engine is to be told at `now_ms`, each again after [`VIEW_RENEW_MS`].
     pub fn views_due(&mut self, now_ms: u64) -> Vec<CanonicalDirectory> {
         let mut due = Vec::new();
         for Entry { open, watch, .. } in self.entries.iter_mut().filter(|entry| !entry.open.windows.is_empty()) {
-            if watch.viewed_ms.is_none_or(|told| now_ms.saturating_sub(told) >= VIEW_RENEW_MS) {
-                watch.viewed_ms = Some(now_ms);
+            if watch.view_due_ms.is_none_or(|due| now_ms >= due) {
+                watch.view_due_ms = Some(now_ms.saturating_add(VIEW_RENEW_MS));
                 due.push(open.directory.clone());
             }
         }
         due
     }
 
+    /// The engine did not take at `now_ms` that `folders` are looked at: they are due after [`VIEW_RETRY_MS`].
+    pub fn views_not_taken(&mut self, folders: &[CanonicalDirectory], now_ms: u64) {
+        for Entry { watch, .. } in self.entries.iter_mut().filter(|entry| folders.contains(&entry.open.directory)) {
+            watch.view_due_ms = Some(now_ms.saturating_add(VIEW_RETRY_MS));
+        }
+    }
+
     /// No engine knows that the open folders are looked at: each is due again.
     pub fn views_unknown(&mut self) {
         for entry in &mut self.entries {
-            entry.watch.viewed_ms = None;
+            entry.watch.view_due_ms = None;
         }
     }
 

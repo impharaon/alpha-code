@@ -15,8 +15,8 @@ import { readCredentialTable, credentialLayout } from "../../../ext/host/main/co
 //      codepuppy-discovery-sovereignty.test.ts。
 //   ② 模型与提供方清单(C7):真引擎的 `GET /api/provider` 里有注入的平台节点与 BYOK 节点;反向臂:去掉注入的
 //      `provider.use` 语句 ⇒ OpenCode 自己目录里的 provider 也出现。
-//   ③ 五个实验开关(§2.7 判据三臂;U1 起 todo 开、其余四个关),用引擎自己的 `Flag.resolve` 判:发布渠道 ⇒ 默认全关
-//      (local ⇒ 全开);项目 opencode.json 写 `experimental.all_flags: true` ⇒ 仍是我们的值(去掉注入的显式值 ⇒ 全开);
+//   ③ 引擎的实验开关(§2.7 判据三臂;U1 起 todo 开、其余全关),用引擎自己的 `Flag.resolve` 判:发布渠道 ⇒ 默认全关
+//      (local ⇒ 除「只能点名打开」的以外全开);项目 opencode.json 写 `experimental.all_flags: true` ⇒ 仍是我们的值(去掉注入的显式值 ⇒ 全开);
 //      启动 shell 里带 `OPENCODE_FLAGS=all` ⇒ 仍是我们的值(把它留在继承给引擎的环境里 ⇒ 全开)。
 //   ④ 出厂技能目录(接缝裁决 A):内联文档的 `skills` 列出的目录,启动后新写进去的技能不重启就出现(文件监听开着);
 //      反向臂:注入里没有这个目录 ⇒ 不出现。
@@ -33,6 +33,7 @@ import { readCredentialTable, credentialLayout } from "../../../ext/host/main/co
 // 改指临时目录,而上游在模块装载时就按它们算全局根目录 —— 放在独立进程里,既不会被同进程里先装载的上游模块抢先,
 // 也不会把改过的环境留给整包测试里排在后面的文件。
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import { ConfigFlag } from "@opencode/schema/config/flag"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as path from "node:path"
@@ -280,7 +281,7 @@ describe("C7 模型与提供方清单由 Code Puppy 投影", () => {
     expect(ids).not.toContain("lmstudio")
   }, 60_000)
 
-  // I-46(INT-upstream-upgrade-readiness,owner U-21):29 个上游服务商插件与 models.dev / wellknown / browser 不在引擎的插件清单里,
+  // I-46(INT-upstream-upgrade-readiness,owner U-21):上游服务商插件、models.dev / wellknown / browser 与 2.6.7 新增而未决定的插件不在引擎的插件清单里,
   // 平台节点与 BYOK 节点(连同 BYOK 模型)照常可用 —— 它们走 opencode.provider.dynamic 与 opencode.config.provider,不靠被关掉的那些。
   test("I-46:真引擎的 GET /api/plugin 里没有 UPSTREAM_ONLY_PLUGINS 的任何一个;平台与 BYOK 节点、BYOK 模型照常在", async () => {
     givenLoggedInWithByok()
@@ -317,10 +318,13 @@ describe("C7 模型与提供方清单由 Code Puppy 投影", () => {
   }, 60_000)
 })
 
-describe("五个实验开关(基线 §2.7 判据三臂;U1:todo 开、其余四个关)", () => {
-  const OURS = { todo: true, schedules: false, media_blob: false, artifacts: false, background_compaction: false }
-  const ALL_ON = { todo: true, schedules: true, media_blob: true, artifacts: true, background_compaction: true }
-  const ALL_OFF = { todo: false, schedules: false, media_blob: false, artifacts: false, background_compaction: false }
+describe("引擎的实验开关(基线 §2.7 判据三臂;U1:todo 开、其余全关)", () => {
+  // 期望值从引擎自己的登记表算:上游再加一个开关,注入没跟上时「配置臂」就红。
+  const table = (on: (key: ConfigFlag.Key) => boolean) => Object.fromEntries((Object.keys(ConfigFlag.registry) as ConfigFlag.Key[]).map((key) => [key, on(key)]))
+  const OURS = table((key) => key === "todo")
+  const ALL_OFF = table(() => false)
+  /** 通配(all_flags / OPENCODE_FLAGS=all / local 渠道)打开的那些:不含只能点名打开的;`localOnly` 的只在 local / dev 渠道开。 */
+  const wildcard = (local: boolean) => table((key) => !ConfigFlag.optInOnly.has(key) && (local || !ConfigFlag.localOnly.has(key)))
 
   async function resolveFlags(input: { channel: string; project?: Record<string, unknown>; content?: Record<string, unknown>; overrides?: string }) {
     const { Flag } = await import("@opencode/core/flag")
@@ -348,17 +352,17 @@ describe("五个实验开关(基线 §2.7 判据三臂;U1:todo 开、其余四�
       platform: process.platform,
     })
 
-  test("渠道臂:传给 start() 的是发布渠道 ⇒ 没有任何配置时五个开关默认关;反向臂:local ⇒ 全开", async () => {
+  test("渠道臂:传给 start() 的是发布渠道 ⇒ 没有任何配置时开关默认全关;反向臂:local ⇒ 默认打开", async () => {
     expect(options().app.channel).toBe(ENGINE_RELEASE_CHANNEL)
     expect(await resolveFlags({ channel: options().app.channel })).toEqual(ALL_OFF)
-    expect(await resolveFlags({ channel: "local" })).toEqual(ALL_ON)
+    expect(await resolveFlags({ channel: "local" })).toEqual(wildcard(true))
   })
 
   test("配置臂:项目 opencode.json 写 experimental.all_flags: true ⇒ 仍是注入的显式值;反向臂:去掉注入的显式值 ⇒ 全开", async () => {
     const project = { experimental: { all_flags: true } }
     expect(await resolveFlags({ channel: ENGINE_RELEASE_CHANNEL, project, content: injected() })).toEqual(OURS)
     const { experimental: _experimental, ...withoutFlags } = injected()
-    expect(await resolveFlags({ channel: ENGINE_RELEASE_CHANNEL, project, content: withoutFlags })).toEqual(ALL_ON)
+    expect(await resolveFlags({ channel: ENGINE_RELEASE_CHANNEL, project, content: withoutFlags })).toEqual(wildcard(false))
   })
 
   test("环境臂:启动 shell 里带 OPENCODE_FLAGS=all ⇒ sidecar 环境里没有它,仍是注入的值;反向臂:留在继承里 ⇒ 全开", async () => {
@@ -366,8 +370,32 @@ describe("五个实验开关(基线 §2.7 判据三臂;U1:todo 开、其余四�
     expect(forked.OPENCODE_DB).toBe("kept") // 前缀规则本身照旧
     expect(forked.OPENCODE_FLAGS).toBeUndefined()
     expect(await resolveFlags({ channel: ENGINE_RELEASE_CHANNEL, content: injected(), overrides: forked.OPENCODE_FLAGS })).toEqual(OURS)
-    expect(await resolveFlags({ channel: ENGINE_RELEASE_CHANNEL, content: injected(), overrides: "all" })).toEqual(ALL_ON)
+    expect(await resolveFlags({ channel: ENGINE_RELEASE_CHANNEL, content: injected(), overrides: "all" })).toEqual(table((key) => key === "todo" || wildcard(false)[key]!))
   })
+})
+
+// ADR-022(P-11):定时任务只由 Code Puppy 的本地调度触发。2.6.7 起上游自带的 automations 默认打开(顶层配置键,不再是实验开关),
+// 注入在最高优先级的内联文档里写死 false。
+describe("ADR-022:引擎自带的定时任务不开,Code Puppy 的本地调度是唯一触发者", () => {
+  const due = (sessionID: string) => ({ sessionID, name: "cp-double-fire", trigger: { type: "every", every: "1 hour" }, action: { type: "prompt", prompt: "x", to: { session: sessionID } } })
+  const create = async (name: string, content: Record<string, unknown>, file?: string) => {
+    const engine = await engineWith(name, { content: JSON.stringify(content), ...(file ? { file } : {}) }, undefined, { globalConfig: { automations: true } })
+    const session = ((await (await engine.send("POST", "/api/session", { location: { directory: engine.slot.projectDirectory } })).json()) as { data: { id: string } }).data
+    return { engine, response: await engine.send("POST", "/api/experimental/automation", due(session.id)) }
+  }
+
+  test("用户全局配置写 automations: true ⇒ 照样建不出上游的定时任务,模型也没有 automation 工具;反向臂:去掉注入的 false ⇒ 建得出", async () => {
+    const injection = inject()
+    const content = JSON.parse(injection.config.content) as Record<string, unknown>
+    expect(content.automations).toBe(false)
+    const held = await create("automations-held", content, injection.config.file)
+    expect([held.response.status, await held.response.text()]).toEqual([403, expect.stringContaining("Automations are disabled")])
+    expect(await settledIds(held.engine.get, "/api/plugin", "id", (ids) => ids.includes("opencode.config.policy"))).not.toContain("opencode.tool.automation")
+
+    const { automations: _automations, ...open } = content
+    const created = await create("automations-open", open, injection.config.file)
+    expect([created.response.status, await created.response.text()]).toEqual([200, expect.stringContaining("cp-double-fire")])
+  }, 60_000)
 })
 
 describe("接缝裁决 A / 裁决 r3 第 1 条:技能目录经显式文件的 skills 进引擎,启动后的变化不用重启就生效", () => {

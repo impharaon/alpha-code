@@ -261,9 +261,9 @@ async function verifyOpenCodeLifecycle(packageId: string, unsupported: PackageNo
   expect(session.status).toBe(200)
   const selected = (await inventory())[0]!
   const skillContext = { ...ctx(), sessionID: session.json.data.id }
-  const skillTool = () => probe().ctx.tool.list().then((tools: Array<{ name: string; execute: (input: unknown, context: unknown) => Promise<{ content: string; output: { name: string } }> }>) => tools.find(tool => tool.name === "skill")!)
+  const skillTool = () => probe().ctx.tool.list().then((tools: Array<{ name: string; execute: (input: unknown, context: unknown) => Promise<{ content: string; metadata: { name: string } }> }>) => tools.find(tool => tool.name === "skill")!)
   const instruction = await (await skillTool()).execute({ id: selected.id }, skillContext)
-  expect(instruction.output.name).toBe(selected.name)
+  expect(instruction.metadata.name).toBe(selected.name) // OpenCode 2.6.7 names the skill in the metadata only
   // A whole package lists the skill file as written (frontmatter included, as for Claude packages); the tool returns its body.
   expect(instruction.content).toContain(selected.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim())
   // AC-14 (docs/specs/local-plugin-install/plan.md r3): the content transaction returns disabled first and activation enables

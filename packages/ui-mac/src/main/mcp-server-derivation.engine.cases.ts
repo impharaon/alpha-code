@@ -46,13 +46,14 @@ test("disabled local MCP survives startup and the installed-list enable path con
   ledger = packageStoreFixture(userData)
   const root = ledger.paths.engine
   const pidFile = path.join(root, "mcp-pids")
-  // 真实 stdio 样本来自 core 的 mcp-modern-stdio.ts;它记录启动 pid 并提供 echo 工具。
-  await seedInstalledPackage({ id: "user:local-files", kind: "mcp", name: "local-files", desiredState: "disabled", leaf: { type: "local", command: [process.execPath, path.resolve(import.meta.dir, "../../../core/test/fixture/mcp-modern-stdio.ts")], environment: { MCP_PID_FILE: pidFile } } }, userData)
+  // 真实 stdio 样本来自 core 的 test/mcp/fixture/stdio.ts(2.6.7 起由 MCP_FIXTURE 说明是哪一代);它记录启动 pid 并提供 echo 工具。
+  const sample = path.resolve(import.meta.dir, "../../../core/test/mcp/fixture/stdio.ts")
+  const environment = { MCP_PID_FILE: pidFile, MCP_FIXTURE: JSON.stringify({ era: "modern" }) }
+  await seedInstalledPackage({ id: "user:local-files", kind: "mcp", name: "local-files", desiredState: "disabled", leaf: { type: "local", command: [process.execPath, sample], environment } }, userData)
   const host = codepuppyEngine({
     sandbox, name, modelBaseURL: model.baseURL,
     mcp: { "local-files": {
-      type: "local", command: [process.execPath, path.resolve(import.meta.dir, "../../../core/test/fixture/mcp-modern-stdio.ts")],
-      environment: { MCP_PID_FILE: pidFile }, enabled: false,
+      type: "local", command: [process.execPath, sample], environment, enabled: false,
     } },
   })
   const engine = await host.start()

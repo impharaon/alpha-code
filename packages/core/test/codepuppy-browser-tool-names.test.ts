@@ -9,7 +9,7 @@
 // HOME, XDG_*, TMPDIR and the database are isolated by the shared test preload (bunfig.toml, I-08) before any module loads.
 import { describe, expect } from "bun:test"
 
-const { Duration, Effect, Layer, LayerMap, Stream } = await import("effect")
+const { Duration, Effect, Layer, Stream } = await import("effect")
 const { App } = await import("@opencode/core/app")
 const { ConfigPluginSource } = await import("@opencode/core/config/plugin/source")
 const { AppNodeBuilder } = await import("@opencode/core/effect/app-node-builder")
@@ -27,6 +27,7 @@ const { Bus } = await import("../src/bus")
 const { Database } = await import("../src/database/database")
 const { tempGlobalLayer } = await import("./fixture/global")
 const { offlineModels } = await import("./fixture/models")
+const { makeLocationServiceMap } = await import("./fixture/location-service-map")
 const { tmpdirScoped } = await import("./fixture/tmpdir")
 const { testEffect } = await import("./lib/effect")
 
@@ -40,8 +41,8 @@ const unexpected = (pkg: string) =>
 const instances = Layer.effect(
   LocationServiceMap.Service,
   Effect.gen(function* () {
-    const map = yield* LayerMap.make(
-      (ref: ReturnType<typeof Location.Ref.make>) => Instance.layer(ref, { discovery: false, replacements: bindings }),
+    const map = yield* makeLocationServiceMap(
+      (ref) => Instance.layer(ref, { discovery: false, replacements: bindings }),
       { idleTimeToLive: Duration.infinity },
     )
     const bindings: any = [
@@ -62,6 +63,8 @@ const instances = Layer.effect(
             resolve: (name: string) => Effect.succeed({ directory: "", name }),
             check: () => Effect.succeed(false),
             update: unexpected,
+            follows: () => Effect.succeed(false),
+            reject: () => Effect.succeed(false),
             which: () => Effect.undefined,
           }),
         ),

@@ -1,6 +1,6 @@
 /** H2's approved Core/Plugin seam. Exact anchors fail the build on upstream drift. */
 export function packageManagerShellSource(code: string, file: string): string | undefined {
-  const sources = ["core/src/shell", "core/src/plugin/hooks", "core/src/plugin/host", "core/src/tool/plugin/shell", "plugin/src/effect/shell", "plugin/src/promise/shell", "plugin/src/promise/adapter"]
+  const sources = ["core/src/shell", "core/src/plugin/hooks", "core/src/plugin/host", "plugin/src/effect/shell", "plugin/src/promise/shell", "plugin/src/promise/adapter"]
   const source = sources.find((source) => file.endsWith(`/${source}.ts`))
   if (!source) return
   const replace = (from: string, to: string) => {
@@ -34,32 +34,51 @@ export function packageManagerShellSource(code: string, file: string): string | 
             hook: (name, callback) =>`)
     return code
   }
-  if (source === "core/src/tool/plugin/shell") {
-    replace("metadata: { sessionID: context.sessionID },", "metadata: { sessionID: context.sessionID, messageID: context.messageID, callID: context.id },")
-    return code
-  }
-  code = types + 'import { executionHost } from "@opencode/util/codepuppy-execution"\n' + code
-  replace("type Active = {", "type Active = {\n  delegate?: PreparedShellDelegate")
-  replace("        commands.delete(id)", '        if (command.delegate && command.info.status === "running") yield* Effect.promise(() => command.delegate!.cancel("cancelled"))\n        commands.delete(id)')
-  replace("        const id = Shell.ID.ascending()\n        const args = ShellSelect.args(invocation.shell, invocation.command)", `        const id = Shell.ID.ascending()
-        const metadata = input.metadata
+  code = types + code
+  // The run pool owns stop and removal; a delegated run hears about both before its process does.
+  const cancelled = '  readonly cancelled?: (reason: "cancelled" | "timeout") => Effect.Effect<void>'
+  replace("type CommandProcess = {", `type CommandProcess = {\n${cancelled}`)
+  replace("type StartedCommand = {", `type StartedCommand = {\n${cancelled}`)
+  replace("              pid: proc.pid,\n", "              pid: proc.pid,\n              ...(proc.cancelled ? { cancelled: proc.cancelled } : {}),\n")
+  replace("    yield* run.process.remove().pipe(Effect.ignore)\n", `    if (run.info.status === "running" && run.process.cancelled) yield* run.process.cancelled("cancelled")
+    yield* run.process.remove().pipe(Effect.ignore)
+`)
+  replace('      yield* store(run)\n      yield* run.process.signal("SIGTERM").pipe(Effect.ignore)', `      yield* store(run)
+      if (run.process.cancelled) yield* run.process.cancelled(reason === "timeout" ? "timeout" : "cancelled")
+      yield* run.process.signal("SIGTERM").pipe(Effect.ignore)`)
+  // Prepared last, once nothing but the spawn is left to fail: the lease then ends in the run's own scope.
+  replace("        const args = ShellSelect.args(invocation.shell, invocation.command)\n", "")
+  replace("        yield* annotate(info)\n\n        const baseInput: RunCreateInput = {", `        yield* annotate(info)
+
+        const call = input.toolCall
         const decision = yield* (executionHost()?.decide(executionScope?.origin) ?? Effect.succeed({ fenced: true as const }))
-        const prepared: { input: PreparedShellExecution; delegate?: PreparedShellDelegate } | undefined = decision.fenced && typeof metadata?.sessionID === "string" && typeof metadata.messageID === "string" && typeof metadata.callID === "string"
-          ? { input: { fenced: true, shellID: id, sessionID: metadata.sessionID, messageID: metadata.messageID, callID: metadata.callID, command: invocation.command, cwd: invocation.cwd, shell: invocation.shell } } : undefined
+        const prepared: { input: PreparedShellExecution; delegate?: PreparedShellDelegate } | undefined = decision.fenced && target.local && call
+          ? { input: { fenced: true, shellID: id, sessionID: call.sessionID, messageID: call.assistantMessageID, callID: call.callID, command: invocation.command, cwd: invocation.cwd, shell: invocation.shell } } : undefined
         if (prepared) yield* hooks.trigger("shell", "codepuppy.prepared", prepared).pipe(Effect.provideService(ExecutionScope, undefined))
         const delegate = prepared?.delegate
-        const args = ShellSelect.args(invocation.shell, delegate?.executionSource ?? invocation.command)`)
-  replace('                    stdin: "ignore",', `                    stdin: "ignore",
-                    ...(delegate ? { additionalFds: { ["fd" + delegate.privateInput.fd]: { type: "input" as const, stream: Stream.make(delegate.privateInput.data) } } } : {}),`)
-  replace("              const command: Active = {", `              if (delegate) yield* Effect.tryPromise({ try: () => delegate.bindProcess({ pid: handle.pid }), catch: (cause) => new AppProcess.AppProcessError({ command: invocation.command, cause }) })
-              const command: Active = {
-                delegate,`)
-  replace('                          if (!(yield* end({ status: "timeout" }))) return', `                          if (!(yield* end({ status: "timeout" }))) return
-                          if (delegate) yield* Effect.promise(() => delegate.cancel("timeout"))`)
-  replace("                  yield* outputDone.await", "                  yield* outputDone.await\n                  if (delegate) yield* Effect.promise(() => delegate.finish())")
-  // The spawn failure path also closes the Shell capture (#1758); the lease finishes on every outcome.
-  replace('          ).pipe(Effect.catchTag("AppProcessError", (error) => Effect.gen(function* () {', `          ).pipe(
-            Effect.ensuring(delegate ? Effect.promise(() => delegate.finish()) : Effect.void),
-            Effect.catchTag("AppProcessError", (error) => Effect.gen(function* () {`)
+        const args = ShellSelect.args(invocation.shell, delegate?.executionSource ?? invocation.command)
+
+        const baseInput: RunCreateInput = {`)
+  replace("const spawnInput = { ...baseInput, target, executionScope, capture }", "const spawnInput = { ...baseInput, target, executionScope, capture, delegate }")
+  // The private input is a pipe of this process, which the daemon cannot pass on.
+  replace("if (daemonRuns && target.local && !capture) {", "if (daemonRuns && target.local && !capture && !delegate) {")
+  replace("type SpawnExtra = {", "type SpawnExtra = {\n  readonly delegate: PreparedShellDelegate | undefined")
+  replace("      if (input.target.local) {\n        const handle = ", `      if (input.target.local) {
+        const delegate = input.delegate
+        const finished = delegate ? Effect.promise(() => delegate.finish()) : Effect.void
+        // The lease ends on every outcome: a failed spawn, a removal and a closing Location only close this scope.
+        yield* Effect.addFinalizer(() => finished)
+        const handle = `)
+  replace('              stdin: "ignore",\n', `              stdin: "ignore",
+              ...(delegate ? { additionalFds: { ["fd" + delegate.privateInput.fd]: { type: "input" as const, stream: Stream.make(delegate.privateInput.data) } } } : {}),
+`)
+  replace("            Effect.mapError(asProcessError),\n            Effect.tapError(", `            Effect.mapError(asProcessError),
+            Effect.tap((spawned) => delegate ? Effect.tryPromise({ try: () => delegate.bindProcess({ pid: spawned.pid }), catch: asProcessError }) : Effect.void),
+            Effect.tapError(`)
+  replace("          pid: handle.pid,\n          output: capture,\n", `          pid: handle.pid,
+          ...(delegate ? { cancelled: (reason: "cancelled" | "timeout") => Effect.promise(() => delegate.cancel(reason)) } : {}),
+          output: capture,
+`)
+  replace("          afterExit: outputDone.await,\n", "          afterExit: outputDone.await.pipe(Effect.andThen(finished)),\n")
   return code
 }

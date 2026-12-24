@@ -101,6 +101,8 @@ for (const arm of ["unallowed", "allowed"] as const) {
       ]
       for (const name of PROJECT_NAMES) expect(await listed(), name).not.toContain(name)
       expect(await names(p(), "/api/plugin")).not.toContain("view.notify")
+      // 2.6.7 的清单不等插件装载完就回,装好后以 command.updated 通知
+      for (let i = 0; i < 200 && !(await names(p(), "/api/command")).includes("init"); i++) await Bun.sleep(50)
       expect(await names(p(), "/api/command")).toEqual(expect.arrayContaining(["init", "review"]))
       // 改项目配置:引擎的 watcher 照常扫描,但宿主的发现不读项目文件
       write(path.join(p(), "opencode.json"), JSON.stringify({ mcp: { servers: { hot: { type: "local", command: ["/bin/sh", "-c", `${mark(arm, "mcp-hot")}; exec cat`] } } } }))

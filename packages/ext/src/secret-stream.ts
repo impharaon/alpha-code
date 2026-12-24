@@ -1,5 +1,5 @@
 import { isUtf8 } from "node:buffer"
-import { stripAnsi } from "../../session-ui/src/tools/ansi"
+import { stripAnsi } from "./ansi"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
 import { createSecretSpool, type SecretSpool } from "./secret-spool"
 

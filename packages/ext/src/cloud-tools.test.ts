@@ -132,7 +132,7 @@ describe("AC-02 N5 — run return into the originating session", () => {
         location: { directory: "/work/project" },
         session: {
           context: async () => {
-            if (missing) throw Object.assign(new Error("gone"), { _tag: "Session.NotFoundError" })
+            if (missing) throw Object.assign(new Error("gone"), { _tag: "SessionNotFoundError" })
             return stored
           },
           synthetic: async (input: { metadata?: Record<string, unknown> }) => {

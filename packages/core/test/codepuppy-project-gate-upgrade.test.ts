@@ -155,7 +155,8 @@ it.live("读取点:上游目录消费者恰好五个、Markdown 解码调用恰�
       "config/plugin/skill.ts",
       "config/plugin/source.ts",
     ]
-    const markdown = ["config/plugin/agent.ts", "config/plugin/command.ts", "config/plugin/compatibility.ts", "config/plugin/skill-file.ts", "config/plugin/skill.ts", "plugin/provider/opencode.ts"]
+    // 2.6.7 把继承技能(opencode.config.compatibility)的读取并进了 skill.ts,那里因此有两处。
+    const markdown = ["config/plugin/agent.ts", "config/plugin/command.ts", "config/plugin/skill-file.ts", "config/plugin/skill.ts", "config/plugin/skill.ts", "plugin/provider/opencode.ts"]
     expect(() => requireCallers(directoryCallers(contents), directories)).not.toThrow()
     expect(() => requireCallers(markdownCallers(contents), markdown)).not.toThrow()
     // 从真实上游源文件复制一个读取点,不手写替身格式;同一清点器必须点名新增消费者。
@@ -175,7 +176,7 @@ it.live("读取点:上游目录消费者恰好五个、Markdown 解码调用恰�
     }]
     const skillCopy = [...contents, {
       file: "config/plugin/codepuppy-unreviewed.ts",
-      text: contents.find((item) => item.file === "config/plugin/compatibility.ts")!.text,
+      text: contents.find((item) => item.file === "config/plugin/skill.ts")!.text,
     }]
     expect(() => requireCallers(directoryCallers(renamedDirectory), directories)).toThrow("unreviewed.ts")
     expect(() => requireCallers(markdownCallers(skillCopy), markdown)).toThrow("unreviewed.ts")

@@ -3,6 +3,7 @@ import { describe, expect } from "bun:test"
 import { Effect, Layer } from "effect"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { PermissionPolicy } from "@opencode/core/permission/policy"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Skill } from "@opencode/core/skill"
 import { SkillInstructions } from "@opencode/core/skill/instructions"
@@ -53,7 +54,9 @@ describe("SkillInstructions", () => {
     let skills = [hidden, denied, manual, effect]
     return Effect.gen(function* () {
       const instructions = yield* SkillInstructions.Service
-      const initialized = yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))
+      const initialized = yield* instructions
+        .load(PermissionPolicy.fromRules(agent.permissions))
+        .pipe(Effect.flatMap(readInitial))
 
       expect(initialized.text).toBe(
         [
@@ -75,7 +78,7 @@ describe("SkillInstructions", () => {
       // codepuppy(#1885): the index is a snapshot that is always present; an empty one is not a removal.
       skills = []
       const emptied = yield* instructions
-        .load(agent.permissions)
+        .load(PermissionPolicy.fromRules(agent.permissions))
         .pipe(Effect.flatMap((context) => readUpdate(context, initialized)))
       expect(emptied.text).toContain("The current skill index replaces the previous index")
       expect(emptied.text).not.toContain("no longer available")
@@ -95,11 +98,13 @@ describe("SkillInstructions", () => {
     let skills = [effect]
     return Effect.gen(function* () {
       const instructions = yield* SkillInstructions.Service
-      const initialized = yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))
+      const initialized = yield* instructions
+        .load(PermissionPolicy.fromRules(agent.permissions))
+        .pipe(Effect.flatMap(readInitial))
 
       skills = [effect, debugging]
       const added = yield* instructions
-        .load(agent.permissions)
+        .load(PermissionPolicy.fromRules(agent.permissions))
         .pipe(Effect.flatMap((context) => readUpdate(context, initialized)))
       expect(added.text).toContain("The current skill index replaces the previous index")
       expect(added.text).toContain("<id>debugging</id>")
@@ -107,7 +112,7 @@ describe("SkillInstructions", () => {
 
       skills = [Skill.Info.make({ ...debugging, description: "Diagnose hard bugs v2" })]
       const dropped = yield* instructions
-        .load(agent.permissions)
+        .load(PermissionPolicy.fromRules(agent.permissions))
         .pipe(Effect.flatMap((context) => readUpdate(context, added)))
       expect(dropped.text).toContain("<description>Diagnose hard bugs v2</description>")
       expect(dropped.text).not.toContain("<id>effect</id>")
@@ -122,7 +127,7 @@ describe("SkillInstructions", () => {
     })
     return Effect.gen(function* () {
       const instructions = yield* SkillInstructions.Service
-      const text = (yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))).text
+      const text = (yield* instructions.load(PermissionPolicy.fromRules(agent.permissions)).pipe(Effect.flatMap(readInitial))).text
       expect(text).not.toContain("<available_skills>")
       expect(text).toContain(SkillInstructions.HINT)
     }).pipe(Effect.provide(layer(() => [effect])))
@@ -138,7 +143,7 @@ describe("SkillInstructions", () => {
     })
     return Effect.gen(function* () {
       const instructions = yield* SkillInstructions.Service
-      const text = (yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))).text
+      const text = (yield* instructions.load(PermissionPolicy.fromRules(agent.permissions)).pipe(Effect.flatMap(readInitial))).text
       expect(text).not.toContain("<available_skills>")
       expect(text).toContain(SkillInstructions.HINT)
     }).pipe(Effect.provide(layer(() => [effect])))
@@ -155,7 +160,8 @@ describe("SkillInstructions", () => {
     return Effect.gen(function* () {
       const instructions = yield* SkillInstructions.Service
       expect(
-        (yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))).text,
+        (yield* instructions.load(PermissionPolicy.fromRules(agent.permissions)).pipe(Effect.flatMap(readInitial)))
+          .text,
       ).toContain("<name>Effect</name>")
     }).pipe(Effect.provide(layer(() => [effect])))
   })
@@ -171,7 +177,7 @@ describe("SkillInstructions", () => {
     })
     return Effect.gen(function* () {
       const instructions = yield* SkillInstructions.Service
-      const text = (yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))).text
+      const text = (yield* instructions.load(PermissionPolicy.fromRules(agent.permissions)).pipe(Effect.flatMap(readInitial))).text
       expect(text).not.toContain("<available_skills>")
       expect(text).toContain(SkillInstructions.HINT)
     }).pipe(Effect.provide(layer(() => [effect])))

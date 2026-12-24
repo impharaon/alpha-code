@@ -23,7 +23,7 @@ use codepuppy_workspace::{
 };
 use feature_workspace::{ChangeAction, WorkspaceTab};
 
-use super::receipts::nothing;
+use super::receipts::{Scope, nothing};
 use super::*;
 use crate::composition::local::protected_for_user;
 use crate::runtime::LeaseBook;
@@ -569,6 +569,11 @@ fn lookup_job(work: impl FnOnce() -> Settle<WorkspaceScope> + Send + 'static) ->
     Job::on(LaneName::Folder, work).within(&[])
 }
 
+/// The clock by which an open folder is due to be named to its engine again.
+fn now_ms(clock: &dyn ClockPort) -> u64 {
+    clock.monotonic().nanos() / 1_000_000
+}
+
 impl HostCore {
     pub(super) fn workspace_effect(&mut self, effect: WorkspaceEffect) -> Result<(), HostError> {
         match effect {
@@ -612,6 +617,33 @@ impl HostCore {
         for window in self.windows.ids() {
             // A window with nothing open has nothing to close.
             self.preview(codepuppy_preview::Command::Close { window }).ok();
+        }
+    }
+
+    /// Tells the engine that runs which folders the windows have open, each when its turn comes, so that it
+    /// does not take them for idle. None is started or kept for it.
+    pub(super) fn report_viewed_folders(&mut self, engine: &Arc<LazyEngine>) {
+        let generation = self.server.generation();
+        if engine.running_generation() != Some(generation) {
+            return;
+        }
+        let due = self.workspace.service.viewed_folders_due(now_ms(self.kernel.clock.as_ref()));
+        if due.is_empty() {
+            return;
+        }
+        let (engine, clock) = (Arc::clone(engine), Arc::clone(&self.kernel.clock));
+        let tell = move || -> Settle<WorkspaceScope> {
+            let left = engine.folders_viewed(generation, due);
+            Box::new(move |own, standing, _| {
+                // Another engine is told of every folder.
+                if standing.is_current() {
+                    own.service.views_not_taken(&left, now_ms(clock.as_ref()));
+                }
+                None
+            })
+        };
+        if self.submit(Job::on(LaneName::Engine, tell).within(&[Scope::Engine])).is_err() {
+            self.workspace.service.views_unknown();
         }
     }
 
@@ -1819,7 +1851,7 @@ impl DesktopHost {
     /// them for idle. Asked again and again; each folder is named when its turn comes.
     pub fn viewed_folders_due(&self) -> Vec<CanonicalDirectory> {
         let core = self.core.borrow();
-        core.workspace.service.viewed_folders_due(core.kernel.clock.monotonic().nanos() / 1_000_000)
+        core.workspace.service.viewed_folders_due(now_ms(core.kernel.clock.as_ref()))
     }
 
     /// What the engine adapter reported about a workspace's files and changes.

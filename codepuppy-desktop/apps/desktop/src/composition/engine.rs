@@ -1369,11 +1369,15 @@ impl LazyEngine {
 
     /// Tells the engine of `generation` that the windows have `folders` open. It is not held for that: a
     /// window that only stays open is no reason to keep an engine nobody uses. Never on the UI thread.
-    pub fn folders_viewed(&self, generation: EngineGeneration, folders: &[CanonicalDirectory]) {
-        let Some(live) = self.live_of(generation) else { return };
-        for folder in folders {
-            live.folder_viewed(folder);
-        }
+    /// Returns those it did not take.
+    pub fn folders_viewed(
+        &self,
+        generation: EngineGeneration,
+        mut folders: Vec<CanonicalDirectory>,
+    ) -> Vec<CanonicalDirectory> {
+        let live = self.live_of(generation);
+        folders.retain(|folder| !live.as_ref().is_some_and(|live| live.folder_viewed(folder)));
+        folders
     }
 
     /// Opens `directories` in the fence of the engine of `generation`. See

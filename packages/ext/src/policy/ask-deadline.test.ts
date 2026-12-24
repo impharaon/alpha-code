@@ -110,8 +110,8 @@ describe("ADR-038 approval deadline on OpenCode 2", () => {
     }
   })
 
-  test("the deadline failure takes the session runner's dismissal path, so the step ends with this message", () => {
-    const failure = Permission.unansweredError({ action: "edit", resources: ["a"], timeoutMs: 300_000 })
+  test("the deadline failure takes the session runner's dismissal path, so the step ends with this message", async () => {
+    const failure = await Permission.unansweredError({ action: "edit", resources: ["a"], timeoutMs: 300_000 })
     // step.ts writes a QuestionTool.CancelledError's message on the tool call; model-request recovers it as a decline.
     expect(failure._tag).toBe("QuestionTool.CancelledError")
     expect(failure).toBeInstanceOf(QuestionTool.CancelledError)

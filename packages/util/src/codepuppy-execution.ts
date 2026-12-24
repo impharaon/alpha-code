@@ -82,7 +82,22 @@ export interface ExecutionFiles {
   readonly remove: (path: string) => Effect.Effect<void, ExecutionFileError>
   readonly move: (from: string, to: string) => Effect.Effect<void, ExecutionFileError>
   readonly mkdir: (path: string) => Effect.Effect<void, ExecutionFileError>
+  readonly append: (path: string, bytes: Uint8Array) => Effect.Effect<void, ExecutionFileError>
+  readonly realpath: (path: string) => Effect.Effect<string, ExecutionFileError>
 }
+
+/** Every file primitive the execution host answers; nothing outside this list may reach a raw handle. */
+export const EXECUTION_FILE_METHODS = Object.values({
+  read: "read",
+  write: "write",
+  stat: "stat",
+  list: "list",
+  remove: "remove",
+  move: "move",
+  mkdir: "mkdir",
+  append: "append",
+  realpath: "realpath",
+} satisfies { readonly [Method in keyof ExecutionFiles]: Method })
 
 export interface ExecutionLifecycleHost {
   readonly spawner: (origin: ExecutionOrigin | undefined) => ChildProcessSpawner["Service"]

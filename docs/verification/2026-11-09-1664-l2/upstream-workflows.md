@@ -62,6 +62,20 @@ comm -13 <(git ls-tree --name-only e56ae0c036 .github/workflows/ | sed 's#.*/##'
 | `triage-pr-standards.yml` | triage-pr-standards | pull_request_target(opened / edited / synchronize) | —;`check-standards`、`check-compliance`: **pull-requests write** | 无 | 同上:合入后每个进 `alpha` 的 PR |
 | `deploy.yml`(已在 `alpha`) | deploy | push(`dev`、`production`、`beta`);workflow_dispatch | contents read、id-token write | 有(`deploy`) | `dev` 推送时触发,`deploy` 被守卫挡 |
 
+### OpenCode 2.6.7(`adc7011828`)的增减
+
+2026-12-24 用 `git ls-tree --name-only adc7011828 .github/workflows/` 与上表比对:删掉 `bot-docs-locale.yml`、`nightly-beta.yml`、`release-dry-run.yml`,
+新增下面 10 个。停用脚本的清单已换成该提交的全部上游 workflow。
+
+| 文件 | 触发器 | 写权限 | 仓库守卫 | 在本 fork 会在哪里触发 |
+| --- | --- | --- | --- | --- |
+| `_build-desktop.yml`、`_build-engines.yml` | workflow_call | 无 | 无 | 只被 `release.yml` 一类调用 |
+| `bot-catalog-refresh.yml` | schedule(`23 8 * * *`);workflow_dispatch | contents / pull-requests / actions | 有 | 合入后每天触发,被守卫挡 |
+| `check-ai-rs.yml`、`check-cli-rs.yml`、`check-desktop.yml` | pull_request(按 paths);push(`dev`);workflow_dispatch | 无 | 无 | 改到这些路径的 PR,含最终 PR;只读 |
+| `release-ai-rs.yml` | pull_request(本文件);workflow_dispatch | id-token(只在手动发布的 job) | 见文件 | 最终 PR 会命中检查部分 |
+| `release-cli-rs.yml` | pull_request(按 paths);workflow_dispatch | id-token、contents(发布 job) | 有(`plan`) | 最终 PR 会命中,`plan` 被守卫挡 |
+| `triage-close-linked.yml`、`triage-slop.yml` | pull_request_target;workflow_dispatch(前者) | issues、pull-requests | 有 | 合入后进 `alpha` 的 PR 会触发,被守卫挡 |
+
 四类触发点的读法:
 
 - **`dev` 推送**:`dev` 是本 fork 的上游镜像,`sync-upstream-push.yml` 每次同步成功都会推它,推上去的提交里就带着这些文件。
@@ -76,6 +90,6 @@ comm -13 <(git ls-tree --name-only e56ae0c036 .github/workflows/ | sed 's#.*/##'
 bash scripts/disable-upstream-workflows.sh     # 合入 alpha 之后由编排器运行
 ```
 
-它对上表 21 个文件逐个读状态,不是 `disabled_manually` 的就 `gh workflow disable`,再读回;最后列出仓库里所有仍是
+它对清单里的每个文件逐个读状态,不是 `disabled_manually` 的就 `gh workflow disable`,再读回;最后列出仓库里所有仍是
 `active` 的 workflow,凡不是上面那 5 个 Code Puppy 自己的,一律算失败 —— 防的是之后又有上游 workflow 随同步进来、
 而这张清单没跟上。任何一个读不到、停不掉或读回不对,脚本以非零退出。

@@ -44,7 +44,7 @@ pub use memory::{
     MemoryInjection, MemoryPorts, MemoryProjection, MemoryScope, MemoryService, build_injection, decode_memory,
     encode_memory, memory_context_limit, memory_revision,
 };
-pub use registry::{Attached, FolderChange, FolderNews, Released, VIEW_RENEW_MS, WorkspaceRegistry};
+pub use registry::{Attached, FolderChange, FolderNews, Released, VIEW_RENEW_MS, VIEW_RETRY_MS, WorkspaceRegistry};
 pub use terminal::{TERMINAL_LINE_CELLS, TERMINAL_LINES, TerminalText};
 
 use codepuppy_contracts::entities::{
@@ -289,6 +289,12 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
     /// window leaves it.
     pub fn viewed_folders_due(&self, now_ms: u64) -> Vec<CanonicalDirectory> {
         self.registry().views_due(now_ms)
+    }
+
+    /// The engine did not take at `now_ms` that `folders` are looked at. They are named again after
+    /// [`VIEW_RETRY_MS`], as long as some window shows them.
+    pub fn views_not_taken(&self, folders: &[CanonicalDirectory], now_ms: u64) {
+        self.registry().views_not_taken(folders, now_ms);
     }
 
     /// What [`Self::viewed_folders_due`] named did not get to the engine, or another engine runs now: every
@@ -943,7 +949,12 @@ mod tests {
         assert_eq!(service.viewed_folders_due(VIEW_RENEW_MS - 1), []);
         assert_eq!(service.viewed_folders_due(VIEW_RENEW_MS).len(), 1);
         service.views_unknown();
-        assert_eq!(service.viewed_folders_due(VIEW_RENEW_MS).len(), 1, "another engine was never told");
+        let told = service.viewed_folders_due(VIEW_RENEW_MS);
+        assert_eq!(told.len(), 1, "another engine was never told");
+        service.views_not_taken(&told, VIEW_RENEW_MS);
+        assert_eq!(service.viewed_folders_due(VIEW_RENEW_MS + VIEW_RETRY_MS - 1), []);
+        assert_eq!(service.viewed_folders_due(VIEW_RENEW_MS + VIEW_RETRY_MS), told, "until the engine took it");
+        assert_eq!(service.viewed_folders_due(2 * VIEW_RENEW_MS), []);
         service.handle(detach(2)).unwrap();
         assert!(!report("evt_6", "/repo/e.txt"), "nothing is kept of a folder nobody shows");
         assert_eq!((service.take_folder_news(&id), service.viewed_folders_due(u64::MAX)), (None, Vec::new()));

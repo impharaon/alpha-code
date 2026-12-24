@@ -8,12 +8,16 @@ import {
   discoverAuthorizationServerMetadata,
   discoverOAuthServerInfo,
   extractWWWAuthenticateParams,
-  OAuthError, // codepuppy(#1994)
+  IssuerMismatchError,
+  OAuthError,
+  OAuthErrorCode,
   parseErrorResponse,
   RegistrationRejectedError, // codepuppy(#1994)
+  refreshAuthorization,
   resourceUrlFromServerUrl,
   selectClientAuthMethod,
   UnauthorizedError,
+  type AuthProvider,
   type FetchLike,
   type OAuthClientProvider,
   type OAuthDiscoveryState,
@@ -21,32 +25,38 @@ import {
   type StoredOAuthTokens,
 } from "@modelcontextprotocol/client"
 import { OAuthMetadataSchema, OpenIdProviderDiscoveryMetadataSchema } from "@modelcontextprotocol/core"
-import { Cause, Deferred, Effect } from "effect"
+import { Cause, Clock, Data, Deferred, Duration, Effect, Exit, Option, Result, Schema } from "effect"
 import { FetchHttpClient } from "effect/http"
-import type { ServerResponse } from "node:http"
-import type { AddressInfo } from "node:net"
-import { ConfigMCP } from "@opencode/schema/config/mcp"
+import type { IncomingMessage, ServerResponse } from "node:http"
 import { Credential } from "../credential.js"
+import type { Identity } from "../identity.js"
+import { OauthLoopback } from "../oauth/loopback.js"
 import { OauthCallbackPage } from "../oauth/page.js"
+import { OauthRedirect } from "../oauth/redirect.js"
 import type { Integration } from "../integration.js"
 import { ErrorSummary } from "../util/error-summary.js"
+import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { parseFailureCode, withFailureCode, type McpOAuthFailureCode } from "@opencode/schema/codepuppy-net-failure" // codepuppy(#1994)
+import { McpTarget } from "./target.js"
 
 /** Client ID Metadata Document: servers that support CIMD accept this URL as the client_id without registration. */
 export const CLIENT_METADATA_URL = "https://opencode.ai/oauth/opencode/client.json"
 
-// Refresh tokens rotate, so concurrent refreshes of the same token share one request or the second gets invalid_grant.
-const refreshes = new Map<string, ReturnType<FetchLike>>()
+// The authorization server refused the refresh token or the client: only a new login helps.
+class RefreshRejected extends Data.TaggedError("McpOAuth.RefreshRejected")<{ readonly message: string }> {}
 
-const refreshKey = (url: string | URL, init: RequestInit | undefined) => {
-  if (!(init?.body instanceof URLSearchParams) || init.body.get("grant_type") !== "refresh_token") return undefined
-  return [String(url), init.body.get("client_id") ?? "", init.body.get("refresh_token") ?? ""].join("\u0000")
-}
+// Discovery named another authorization server than the one that issued the credential. Its tokens are not sent
+// there; the credential stays for its own server, and a new login is needed meanwhile.
+class IssuerChanged extends Data.TaggedError("McpOAuth.IssuerChanged")<{ readonly message: string }> {}
 
-// Bun's and Node's fetch types both apply here and the SDK's FetchLike wants Bun's Response, so the
-// overload is picked by annotation and clone() is pinned to the type it was called on. A tool call
-// can stay silent for minutes, so Bun's idle deadline is off; the MCP execution timeout still applies.
-const share = (pending: ReturnType<FetchLike>) => pending.then((response) => response.clone() as typeof response)
+// Like other MCP clients: refreshing this close to expiry leaves short-lived tokens alone until they are due.
+const REFRESH_AHEAD = Duration.seconds(30)
+
+const rejections = new Set<string>([
+  OAuthErrorCode.InvalidGrant,
+  OAuthErrorCode.InvalidClient,
+  OAuthErrorCode.UnauthorizedClient,
+])
 
 // codepuppy(#2000): some providers answer a token request for a client they no longer know with a non-RFC 6749 body
 // (Supabase: HTTP 422 {"message":"Unrecognized client_id"}). The SDK reads that as a server error, keeps the dead
@@ -70,40 +80,86 @@ const jsonRecord = (text: string): Record<string, unknown> | undefined => {
   }
 }
 
-// Requests use `FetchHttpClient.Fetch`, which an embedder can replace, rather than the global fetch.
-const sender = Effect.gen(function* () {
-  const fetch = yield* FetchHttpClient.Fetch
-  const raw: FetchLike = (url, init) => fetch(url, { ...init, timeout: false } as BunFetchRequestInit)
-  const base: FetchLike = (url, init) =>
-    init?.body instanceof URLSearchParams && init.body.has("grant_type") ? raw(url, init).then(restateClientRejection) as ReturnType<FetchLike> : raw(url, init)
-  const send: FetchLike = (url, init) => {
-    const key = refreshKey(url, init)
-    if (key === undefined) return base(url, init)
-    const current = refreshes.get(key)
-    if (current) return share(current)
-    const pending = base(url, init).finally(() => {
-      if (refreshes.get(key) === pending) refreshes.delete(key)
-    })
-    refreshes.set(key, pending)
-    return share(pending)
-  }
-  return send
-})
 
-export const loggedFetch = (fields: { readonly server: string; readonly directory?: string }) =>
+// Unlogged, for requests whose failure may quote a token (codepuppy(I-01) revocation) and as the base of `loggedFetch`.
+const sender = (target: McpTarget.Remote | undefined) =>
+  Effect.gen(function* () {
+    const fetch = yield* FetchHttpClient.Fetch
+    const configured = target?.config.headers
+    // Bun's idle deadline is off because a tool call can stay silent for minutes; the MCP execution timeout still
+    // applies. Requests use `FetchHttpClient.Fetch`, which an embedder can replace, rather than the global fetch.
+    // OAuth requests to the server's own origin carry its configured headers, which a gateway in front of it
+    // (Cloudflare Access) may require; other origins never receive them.
+    const raw: FetchLike = (url, init) => {
+      if (!configured || (url instanceof URL ? url : URL.parse(url))?.origin !== target?.url.origin)
+        return fetch(url, { ...init, timeout: false } as BunFetchRequestInit)
+      const headers = new Headers(configured)
+      new Headers(init?.headers).forEach((value, key) => headers.set(key, value))
+      return fetch(url, { ...init, headers, timeout: false } as BunFetchRequestInit)
+    }
+    const send: FetchLike = (url, init) =>
+      init?.body instanceof URLSearchParams && init.body.has("grant_type")
+        ? (raw(url, init).then(restateClientRejection) as ReturnType<FetchLike>)
+        : raw(url, init)
+    return send
+  })
+
+export const loggedFetch = ({
+  target,
+  ...fields
+}: {
+  readonly server: string
+  readonly directory?: string
+  readonly target?: McpTarget.Remote
+}) =>
   Effect.gen(function* () {
     const run = Effect.runPromiseWith(yield* Effect.context())
-    const send = yield* sender
+    const send = yield* sender(target)
+    const annotations = (url: string | URL, init: RequestInit | undefined, operation?: "refresh" | "exchange") => ({
+      ...fields,
+      requestID: crypto.randomUUID(),
+      origin: url instanceof URL ? url.origin : URL.parse(url)?.origin,
+      method: init?.method ?? "GET",
+      ...(operation ? { operation } : {}),
+    })
+    const logFailure = (error: unknown, started: number, init: RequestInit | undefined) => {
+      if (init?.signal?.aborted) return Effect.logDebug("mcp http request aborted")
+      return Effect.logWarning("mcp http request failed", {
+        errors: ErrorSummary.from(error),
+        durationMs: Date.now() - started,
+      })
+    }
     const request: FetchLike = (url, init) => {
       const grant = init?.body instanceof URLSearchParams ? init.body.get("grant_type") : undefined
       const operation = grant === "refresh_token" ? "refresh" : grant === "authorization_code" ? "exchange" : undefined
       const started = Date.now()
+      if (!operation) {
+        return Promise.resolve()
+          .then(() => send(url, init))
+          .then(
+            async (response) => {
+              if (response.status === 401 || response.status === 403) {
+                await run(
+                  Effect.logWarning("mcp http authentication rejected", {
+                    status: response.status,
+                    durationMs: Date.now() - started,
+                  }).pipe(Effect.annotateLogs(annotations(url, init))),
+                )
+              }
+              return response
+            },
+            async (error: unknown) => {
+              await run(logFailure(error, started, init).pipe(Effect.annotateLogs(annotations(url, init))))
+              throw error
+            },
+          )
+      }
       return run(
         Effect.gen(function* () {
-          if (operation) yield* Effect.logInfo("mcp oauth request started")
+          yield* Effect.logInfo("mcp oauth request started")
           const response = yield* Effect.tryPromise({ try: () => send(url, init), catch: (error) => error })
           const result = { status: response.status, durationMs: Date.now() - started }
-          if (operation && !response.ok) {
+          if (!response.ok) {
             const error = yield* Effect.tryPromise(async () => parseErrorResponse(await response.clone().text())).pipe(
               Effect.orElseSucceed(() => undefined),
             )
@@ -112,29 +168,13 @@ export const loggedFetch = (fields: { readonly server: string; readonly director
               error: error?.code,
               message: error?.message,
             })
+            return response
           }
-          if (operation && response.ok) {
-            yield* Effect.logInfo("mcp oauth request succeeded", result)
-          }
-          if (!operation && (response.status === 401 || response.status === 403)) {
-            yield* Effect.logWarning("mcp http authentication rejected", result)
-          }
+          yield* Effect.logInfo("mcp oauth request succeeded", result)
           return response
         }).pipe(
-          Effect.onError((cause) => {
-            if (init?.signal?.aborted) return Effect.logDebug("mcp http request aborted")
-            return Effect.logWarning("mcp http request failed", {
-              errors: ErrorSummary.from(Cause.squash(cause)),
-              durationMs: Date.now() - started,
-            })
-          }),
-          Effect.annotateLogs({
-            ...fields,
-            requestID: crypto.randomUUID(),
-            origin: new URL(url).origin,
-            method: init?.method ?? "GET",
-            ...(operation ? { operation } : {}),
-          }),
+          Effect.onError((cause) => logFailure(Cause.squash(cause), started, init)),
+          Effect.annotateLogs(annotations(url, init, operation)),
         ),
       )
     }
@@ -144,21 +184,61 @@ export const loggedFetch = (fields: { readonly server: string; readonly director
 // A configured authorization server document stands in for RFC 9728 discovery: the SDK reuses this
 // state instead of probing the resource server, whose well-known path may not exist.
 const configuredDiscovery = async (input: {
-  readonly config: typeof ConfigMCP.Remote.Type
+  readonly target: McpTarget.Remote
   readonly fetchFn: FetchLike
 }): Promise<OAuthDiscoveryState | undefined> => {
-  const url = input.config.oauth ? input.config.oauth.auth_server_metadata_url : undefined
-  if (!url) return undefined
-  const response = await input.fetchFn(url, { headers: { accept: "application/json" } })
+  if (!input.target.metadata) return undefined
+  const response = await input.fetchFn(input.target.metadata, { headers: { accept: "application/json" } })
   if (!response.ok) throw new Error(`HTTP ${response.status} trying to load OAuth authorization server metadata`)
   const body = await response.json()
   const metadata = OAuthMetadataSchema.safeParse(body).data ?? OpenIdProviderDiscoveryMetadataSchema.parse(body)
   return {
     authorizationServerUrl: metadata.issuer,
     authorizationServerMetadata: metadata,
-    resourceMetadata: { resource: resourceUrlFromServerUrl(input.config.url).toString() },
+    resourceMetadata: { resource: resourceUrlFromServerUrl(input.target.url).toString() },
   }
 }
+
+// Entra's multi-tenant authorities (common, organizations) name the literal `{tenantid}` template as the
+// issuer, which the SDK's check rejects. Forgive the tenant segment on the same origin and nothing else.
+const tenantTemplate = (expected: string, received: string) => {
+  const url = URL.parse(expected)
+  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return false
+  if (url.username || url.password || url.search || url.hash) return false
+  const segments = url.pathname.split("/")
+  return Boolean(segments[1]) && received === url.origin + ["", "{tenantid}", ...segments.slice(2)].join("/")
+}
+
+// RFC 8414 §3.3 compares the issuer with the URL its metadata was discovered at. The SDK forgives only the trailing slash
+// URL parsing adds to that URL, not one the authorization server adds to its issuer (JumpCloud), nor Entra's template.
+const forgivableIssuer = (error: unknown): error is IssuerMismatchError =>
+  error instanceof IssuerMismatchError &&
+  error.kind === "metadata" &&
+  error.received !== undefined &&
+  error.expected !== undefined &&
+  (error.expected.replace(/\/$/, "") === error.received.replace(/\/$/, "") ||
+    tenantTemplate(error.expected, error.received))
+
+// Without validation any issuer passes, so the retry holds it to the one the failed check reported.
+const discover = (serverUrl: URL, options: { readonly resourceMetadataUrl?: URL; readonly fetchFn: FetchLike }) =>
+  discoverOAuthServerInfo(serverUrl, options).catch(async (error: unknown) => {
+    if (!forgivableIssuer(error)) throw error
+    const info = await discoverOAuthServerInfo(serverUrl, { ...options, skipIssuerMetadataValidation: true })
+    if (info.authorizationServerMetadata?.issuer !== error.received) throw error
+    return info
+  })
+
+/** Authorization server metadata (RFC 8414 or OpenID Connect discovery) for an issuer URL. */
+export const discoverMetadata = (authorizationServer: string, fetchFn: FetchLike) =>
+  discoverAuthorizationServerMetadata(authorizationServer, { fetchFn }).catch(async (error: unknown) => {
+    if (!forgivableIssuer(error)) throw error
+    const metadata = await discoverAuthorizationServerMetadata(authorizationServer, {
+      fetchFn,
+      skipIssuerValidation: true,
+    })
+    if (metadata?.issuer !== error.received) throw error
+    return metadata
+  })
 
 interface Store {
   readonly tokens: () => Promise<StoredOAuthTokens | undefined>
@@ -170,82 +250,63 @@ interface Store {
 }
 
 interface Options {
-  readonly config: typeof ConfigMCP.Remote.Type
+  readonly target: McpTarget.Remote
   readonly store: Store
-  readonly fetch: FetchLike
-  /** Absent on connect: the provider then refuses to register a client or redirect, ending in needs_auth. */
-  readonly redirect?: {
-    readonly url: string
+  readonly redirect: {
+    readonly url: () => string
+    readonly registered: string[]
     readonly state: string
     readonly open: (url: URL) => void | Promise<void>
   }
   readonly clientMetadataUrl?: string
-  readonly discovery?: OAuthDiscoveryState
-  readonly invalidate?: OAuthClientProvider["invalidateCredentials"]
+  readonly discovery: OAuthDiscoveryState
 }
 
 const provider = (options: Options): OAuthClientProvider => {
-  const oauth = options.config.oauth || undefined
+  const oauth = options.target.config.oauth || undefined
   const client = oauth?.client_id ? { client_id: oauth.client_id, client_secret: oauth.client_secret } : undefined
   const redirect = options.redirect
-  // A missing redirectUrl selects the client-credentials grant in the SDK, so connect still names one.
-  const redirectUrl = redirect?.url ?? oauth?.redirect_uri ?? "http://127.0.0.1/callback"
-  const refuse = (what: string) => new UnauthorizedError(`MCP server "${options.config.url}" requires ${what}`)
-  const identity = new URL(options.config.url)
-  identity.hash = ""
-  let discovery: OAuthDiscoveryState | undefined = options.discovery
+  let discovery = options.discovery
   return {
-    redirectUrl,
-    discoveryState: async () => {
-      discovery ??= await configuredDiscovery({ config: options.config, fetchFn: options.fetch })
-      return discovery
+    get redirectUrl() {
+      return redirect.url()
     },
+    discoveryState: async () => discovery,
     saveDiscoveryState: (state) => {
       discovery = state
     },
-    // The SDK sends no RFC 8707 resource when the server publishes no resource metadata; some
-    // authorization servers require one, so fall back to the configured URL.
-    validateResourceURL: async (_serverUrl, resource) => {
-      if (!resource) return identity
-      if (!checkResourceAllowed({ requestedResource: identity, configuredResource: resource }))
-        throw new Error(`Protected resource ${resource} does not cover ${identity}`)
-      const canonical = new URL(resource)
-      // The transport dials the configured URL with extra query parameters and some servers echo
-      // that back as the resource. Query is transport detail, not identity: the token stays bound
-      // to the configured URL so a later refresh names the same resource the login did.
-      if (canonical.origin === identity.origin && canonical.pathname === identity.pathname) return identity
-      return canonical
-    },
+    validateResourceURL: async (_serverUrl, resource) => selectResource(options.target, resource),
     ...(options.clientMetadataUrl ? { clientMetadataUrl: options.clientMetadataUrl } : {}),
-    ...(redirect ? { state: () => redirect.state } : {}),
+    state: () => redirect.state,
     clientMetadata: {
-      redirect_uris: [redirectUrl],
+      redirect_uris: redirect.registered,
       // codepuppy(I-01): DCR consent identifies the shipped client; no upstream logo is claimed.
-      client_name: "Code Puppy",
-      client_uri: "https://codepuppy.cn",
+      ...(tryCodePuppyBootstrap()
+        ? { client_name: "Code Puppy", client_uri: "https://codepuppy.cn" }
+        : {
+            client_name: "opencode",
+            client_uri: "https://opencode.ai",
+            logo_uri: "https://opencode.ai/web-app-manifest-512x512.png",
+          }),
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: client?.client_secret ? "client_secret_post" : "none",
       ...(oauth?.scope ? { scope: oauth.scope } : {}),
     },
-    clientInformation: async () => {
-      if (client) return client
-      const stored = await options.store.clientInformation()
-      if (!stored && !redirect) throw refuse("a login before it can register a client")
-      return stored
-    },
+    clientInformation: async () => client ?? (await options.store.clientInformation()),
     saveClientInformation: (info) => options.store.saveClientInformation(info),
     tokens: () => options.store.tokens(),
     saveTokens: (tokens) => options.store.saveTokens(tokens),
     redirectToAuthorization: (url) => {
-      if (!redirect) throw refuse("user authorization")
       if (url.protocol !== "http:" && url.protocol !== "https:")
         throw new Error(
-          `MCP server "${options.config.url}" returned a ${url.protocol} authorization URL; only http and https are supported`,
+          `MCP server "${options.target.config.url}" returned a ${url.protocol} authorization URL; only http and https are supported`,
         )
+      // Google issues a refresh token only when asked with its own access_type, not the offline_access scope.
+      if (url.hostname === "accounts.google.com" && !url.searchParams.has("access_type"))
+        url.searchParams.set("access_type", "offline")
       return redirect.open(url)
     },
-    ...(options.invalidate ? { invalidateCredentials: options.invalidate } : {}),
     saveCodeVerifier: (verifier) => options.store.saveCodeVerifier(verifier),
     codeVerifier: async () => {
       const verifier = await options.store.codeVerifier()
@@ -253,6 +314,17 @@ const provider = (options: Options): OAuthClientProvider => {
       return verifier
     },
   }
+}
+
+// The SDK sends no RFC 8707 resource when the server publishes no resource metadata; some
+// authorization servers require one, so fall back to the configured URL.
+const selectResource = (target: McpTarget.Remote, resource: string | undefined) => {
+  const identity = new URL(target.url)
+  identity.hash = ""
+  if (!resource) return identity
+  if (!checkResourceAllowed({ requestedResource: identity, configuredResource: resource }))
+    throw new Error(`Protected resource ${resource} does not cover ${identity}`)
+  return McpTarget.withoutDialParams(new URL(resource), identity)
 }
 
 const memoryStore = (): Store => {
@@ -275,19 +347,60 @@ const memoryStore = (): Store => {
   }
 }
 
-export const clientFromCredential = (credential: Credential.OAuth) =>
-  credential.metadata?.client as StoredOAuthClientInformation | undefined
+// Where the login found its authorization server and which resource it named, so a refresh need not discover them.
+const Discovery = Schema.Struct({ authorizationServer: Schema.String, resource: Schema.String })
+
+// The client the login registered or was given. Fields beyond these are kept for the SDK, which reads more of them.
+const Client = Schema.StructWithRest(
+  Schema.Struct({
+    client_id: Schema.String,
+    client_secret: Schema.optional(Schema.String),
+    redirect_uris: Schema.optional(Schema.Array(Schema.String)),
+  }),
+  [Schema.Record(Schema.String, Schema.Unknown)],
+)
+
+// A field that is corrupt or was stored by an older version reads as absent, and the others still apply.
+const lenient = <S extends Schema.Top>(schema: S) =>
+  Schema.optional(schema.pipe(Schema.catchDecoding(() => Effect.succeedNone)))
+
+/** What a login stores with its credential, as far as a refresh or the next login reads it. */
+const Metadata = Schema.Struct({
+  scope: lenient(Schema.String),
+  issuer: lenient(Schema.String),
+  discovery: lenient(Discovery),
+  client: lenient(Client),
+})
+const decodeMetadata = Schema.decodeUnknownOption(Metadata)
+const metadataOf = (credential: Credential.OAuth): typeof Metadata.Type =>
+  Option.getOrElse(decodeMetadata(credential.metadata ?? {}), () => ({}))
+
+/** codepuppy(I-01): the scope a stored login was granted, which a step-up login must ask for again. */
+export const grantedScope = (credential: Credential.OAuth) => metadataOf(credential).scope
+
+export const clientFromCredential = (credential: Credential.OAuth) => metadataOf(credential).client
+
+// A client without registered redirect URIs (a client ID metadata document) is not tied to one port.
+const coversRedirects = (client: typeof Client.Type, registered: ReadonlyArray<string>) =>
+  client.redirect_uris === undefined || registered.every((uri) => client.redirect_uris?.includes(uri))
+
+const registeredPort = (client: typeof Client.Type | undefined, path: string) => {
+  const uri = (client?.redirect_uris ?? [])
+    .flatMap((value) => URL.parse(value) ?? [])
+    .find((url) => url.hostname === "127.0.0.1" && url.pathname === path && url.port)
+  return uri ? Number(uri.port) : undefined
+}
 
 // codepuppy(I-01): one RFC 7009 path for explicit disconnect and a completed replacement login.
 // Use the same discovery and host-private fetch as login. Failure must not strand disconnect or discard a new login;
 // logs carry only server/status, never the token, client secret, response body or a fetch exception containing them.
 export const revoke = (input: {
   readonly name: string
-  readonly config: typeof ConfigMCP.Remote.Type
+  readonly target: McpTarget.Remote
   readonly credential: Credential.OAuth
 }) => Effect.gen(function* () {
   if (!input.credential.access && !input.credential.refresh) return
-  const send = yield* sender
+  const send = yield* sender(input.target)
   // The SDK's OIDC schema strips RFC 7009 fields. Retain only the validated extensions, keyed by issuer.
   const revocationMetadata = OAuthMetadataSchema.pick({ issuer: true, revocation_endpoint: true, revocation_endpoint_auth_methods_supported: true }).strip()
   const documents = new Map<string, typeof revocationMetadata._output>()
@@ -299,17 +412,17 @@ export const revoke = (input: {
     }
     return response
   }
-  const oauth = input.config.oauth || undefined
+  const oauth = input.target.config.oauth || undefined
   const client = clientFromCredential(input.credential) ?? (oauth?.client_id
     ? { client_id: oauth.client_id, client_secret: oauth.client_secret }
     : undefined)
   if (!client) return
-  const issuer = input.credential.metadata?.issuer ?? clientFromCredential(input.credential)?.issuer
-  const discovery = yield* Effect.tryPromise(() => configuredDiscovery({ config: input.config, fetchFn }))
+  const issuer = metadataOf(input.credential).issuer ?? clientFromCredential(input.credential)?.issuer
+  const discovery = yield* Effect.tryPromise(() => configuredDiscovery({ target: input.target, fetchFn }))
   // A resource may expose its AS only in an authentication challenge; saved tokens already identify that issuer.
   const discovered = discovery?.authorizationServerMetadata ?? (typeof issuer === "string"
-    ? yield* Effect.tryPromise(() => discoverAuthorizationServerMetadata(issuer, { fetchFn }))
-    : (yield* Effect.tryPromise(() => discoverOAuthServerInfo(input.config.url, { fetchFn }))).authorizationServerMetadata)
+    ? yield* Effect.tryPromise(() => discoverMetadata(issuer, fetchFn))
+    : (yield* Effect.tryPromise(() => discover(input.target.url, { fetchFn }))).authorizationServerMetadata)
   const metadata = discovered && { ...discovered, ...documents.get(discovered.issuer) }
   if (!metadata || !("revocation_endpoint" in metadata) || !metadata.revocation_endpoint) return
   if (issuer && issuer !== metadata.issuer) {
@@ -351,97 +464,131 @@ const toCredential = (input: {
   readonly serverUrl: string
   readonly tokens: StoredOAuthTokens
   readonly client: StoredOAuthClientInformation | undefined
+  readonly discovery: typeof Discovery.Type | undefined
+  /** The scope requested, kept when the token response leaves `scope` out (RFC 6749 §5.1: then it was granted). */
+  readonly scope?: string
+  readonly now: number
 }) =>
   Credential.OAuth.make({
     type: "oauth",
     methodID: input.methodID,
     access: input.tokens.access_token,
     refresh: input.tokens.refresh_token ?? "",
-    // 0 is non-expiring; toTokens then omits expires_in so the SDK does not force a refresh.
-    expires: input.tokens.expires_in ? Date.now() + input.tokens.expires_in * 1000 : 0,
+    // 0 means the server gave no lifetime, so the token is only refreshed after a 401.
+    expires: input.tokens.expires_in ? input.now + input.tokens.expires_in * 1000 : 0,
     metadata: {
       serverUrl: input.serverUrl,
       tokenType: input.tokens.token_type,
-      ...(input.tokens.scope ? { scope: input.tokens.scope } : {}),
+      ...((input.tokens.scope ?? input.scope) ? { scope: input.tokens.scope ?? input.scope } : {}),
       ...(input.tokens.issuer ? { issuer: input.tokens.issuer } : {}),
+      ...(input.discovery ? { discovery: input.discovery } : {}),
       ...(input.client ? { client: input.client } : {}),
     },
   })
 
-const toTokens = (credential: Credential.OAuth): StoredOAuthTokens => {
-  const metadata = credential.metadata ?? {}
-  return {
-    access_token: credential.access,
-    token_type: typeof metadata.tokenType === "string" ? metadata.tokenType : "Bearer",
-    ...(credential.refresh ? { refresh_token: credential.refresh } : {}),
-    ...(credential.expires ? { expires_in: Math.max(0, Math.floor((credential.expires - Date.now()) / 1000)) } : {}),
-    ...(typeof metadata.scope === "string" ? { scope: metadata.scope } : {}),
-    ...(typeof metadata.issuer === "string" ? { issuer: metadata.issuer } : {}),
-  }
-}
-
 /**
- * A provider for one credential the caller already selected, or none. It never looks up the active credential
- * itself: it reads and refreshes only the selected row, and a provider made without one stays anonymous.
+ * Bearer tokens for one credential the caller already selected, or none. It never looks up the active credential
+ * itself: it reads and refreshes only the selected row, and one made without a credential stays anonymous. A
+ * connection never starts a login, so a token the server refuses and cannot be refreshed ends in needs_auth.
  */
 export const connectProvider = Effect.fnUntraced(function* (input: {
-  readonly config: typeof ConfigMCP.Remote.Type
+  readonly server: string
+  readonly target: McpTarget.Remote
   readonly credential: Credential.Info | undefined
-}) {
-  const credentials = yield* Credential.Service
-  const run = Effect.runPromiseWith(yield* Effect.context())
-  const fetch = yield* sender
+}): Effect.fn.Return<AuthProvider, never, Credential.Service> {
   const found = input.credential
-  if (!found || found.value.type !== "oauth") return provider({ config: input.config, store: memoryStore(), fetch })
+  // Without onUnauthorized the transport answers a 401 with UnauthorizedError.
+  if (found?.value.type !== "oauth") return { token: async () => undefined }
   const id = found.id
-  const methodID = found.value.methodID
-  const read = async () => {
-    const stored = await run(credentials.get(id))
-    return stored?.value.type === "oauth" ? stored.value : undefined
+  const credentials = yield* Credential.Service
+  const fetchFn = yield* loggedFetch({ server: input.server, target: input.target })
+  const run = Effect.runPromiseWith(yield* Effect.context())
+  const read = credentials.get(id).pipe(Effect.map((row) => (row?.value.type === "oauth" ? row.value : undefined)))
+  // Only a refresh after a 401 signs out: one ahead of expiry that is rejected still sends the current token.
+  const refresh = (
+    stale: (current: Credential.OAuth, now: number) => boolean,
+    options: { readonly signOut: boolean; readonly resourceMetadataUrl?: URL },
+  ) =>
+    credentials.refresh(id, {
+      stale,
+      refresh: (current) =>
+        exchange({ target: input.target, fetchFn, current, resourceMetadataUrl: options.resourceMetadataUrl }).pipe(
+          Effect.tapError((error) =>
+            options.signOut && error instanceof RefreshRejected
+              ? Effect.logWarning("mcp oauth credential invalidated", { credentialID: id, reason: error.message }).pipe(
+                  Effect.andThen(credentials.remove(id)),
+                )
+              : Effect.void,
+          ),
+        ),
+    })
+  const due = (current: Credential.OAuth, now: number) => Credential.expiring(current, now, REFRESH_AHEAD)
+  const refused = () => new UnauthorizedError(`MCP server "${input.target.config.url}" requires user authorization`)
+  // The token last sent. A 401 refreshes only while the row still holds it: another connection or process may
+  // have refreshed it already.
+  let presented: string | undefined
+  // A refresh token rejected ahead of expiry is not sent again until a 401 decides.
+  let spent: string | undefined
+  return {
+    token: () =>
+      run(
+        Effect.gen(function* () {
+          const current = yield* read
+          // Refreshing ahead needs the discovery the login saved. If it fails, the current token goes out and a
+          // 401 decides.
+          const ahead =
+            current?.refresh &&
+            current.refresh !== spent &&
+            metadataOf(current).discovery &&
+            due(current, yield* Clock.currentTimeMillis)
+          const value = ahead
+            ? yield* refresh(due, { signOut: false }).pipe(
+                Effect.tapError((error) =>
+                  error instanceof RefreshRejected
+                    ? Effect.sync(() => {
+                        spent = current.refresh
+                      })
+                    : Effect.void,
+                ),
+                Effect.orElseSucceed(() => current),
+              )
+            : current
+          presented = value?.access
+          return presented
+        }),
+      ),
+    onUnauthorized: (context) =>
+      run(
+        Effect.gen(function* () {
+          const rejected = presented
+          if (!(yield* read)?.refresh) return yield* Effect.fail(refused())
+          const value = yield* refresh((current) => current.access === rejected, {
+            signOut: true,
+            resourceMetadataUrl: extractWWWAuthenticateParams(context.response).resourceMetadataUrl,
+          }).pipe(
+            Effect.catch((error) =>
+              error instanceof RefreshRejected || error instanceof IssuerChanged
+                ? Effect.fail(refused())
+                : // Not a lost login: keep the credential and fail this attempt so the next one tries again. An OAuth
+                  // error names only its code: its description can quote the server's whole response.
+                  Effect.fail(
+                    new OAuthError(
+                      OAuthErrorCode.TemporarilyUnavailable,
+                      `Could not refresh the OAuth token: ${
+                        error instanceof OAuthError
+                          ? error.code
+                          : error instanceof Error
+                            ? error.message
+                            : String(error)
+                      }`,
+                    ),
+                  ),
+            ),
+          )
+          if (!value) return yield* Effect.fail(refused())
+        }),
+      ),
   }
-  // Refresh tokens rotate and the row is shared across connections: only drop it while it still holds ours.
-  let presented = found.value.refresh
-  return provider({
-    config: input.config,
-    fetch,
-    invalidate: async (scope) => {
-      if (scope === "verifier" || scope === "discovery") return
-      const oauth = await read()
-      if (!oauth || oauth.refresh !== presented) return
-      await run(Effect.logWarning("mcp oauth credential invalidated", { credentialID: id, scope }))
-      await run(credentials.remove(id))
-    },
-    store: {
-      tokens: async () => {
-        const oauth = await read()
-        if (!oauth) return undefined
-        presented = oauth.refresh
-        return toTokens(oauth)
-      },
-      saveTokens: async (tokens) => {
-        const previous = await read()
-        const value = toCredential({
-          methodID,
-          serverUrl: input.config.url,
-          tokens,
-          client: previous ? clientFromCredential(previous) : undefined,
-        })
-        presented = value.refresh
-        await run(credentials.update(id, { value }))
-      },
-      clientInformation: async () => {
-        const oauth = await read()
-        return oauth ? clientFromCredential(oauth) : undefined
-      },
-      saveClientInformation: async (client) => {
-        const oauth = await read()
-        if (!oauth) return
-        await run(credentials.update(id, { value: { ...oauth, metadata: { ...oauth.metadata, client } } }))
-      },
-      codeVerifier: async () => undefined,
-      saveCodeVerifier: async () => {},
-    },
-  })
 })
 
 // codepuppy(#1994) AC-03:协议可达的 OAuth 终态按结构化字段归类,写登记码前缀(不含 code / token / client secret)。
@@ -468,6 +615,7 @@ const failureText = (code: McpOAuthFailureCode | undefined, error: string | unde
   code ? OAUTH_FAILURE_TEXT[code] : `Authorization failed${error && SAFE_OAUTH_ERROR.test(error) ? ` (${error})` : ""}`
 const pageText = new WeakMap<Error, string>()
 const codedOAuthError = (error: string | undefined, description: string | undefined) => {
+  if (!tryCodePuppyBootstrap()) return new Error(description ?? error)
   const code = oauthFailureCode(error, description)
   const text = failureText(code, error)
   const failure = new Error(code ? withFailureCode(code, text) : text)
@@ -483,6 +631,7 @@ const registrationErrorCode = (body: string): string | undefined => {
   }
 }
 const codedAuthFailure = (error: unknown): Error => {
+  if (!tryCodePuppyBootstrap()) return error instanceof Error ? error : new Error(String(error))
   if (error instanceof RegistrationRejectedError) {
     if (error.status >= 500) return new Error(withFailureCode("transport", `Client registration failed (HTTP ${error.status})`))
     const code = oauthFailureCode(registrationErrorCode(error.body), undefined) ?? "invalid_client"
@@ -499,13 +648,6 @@ const codedAuthFailure = (error: unknown): Error => {
 }
 const displayText = (error: Error | string) =>
   typeof error === "string" ? (parseFailureCode(error)?.text ?? error) : (pageText.get(error) ?? parseFailureCode(error.message)?.text ?? error.message)
-
-/** The loopback port a stored registration was bound to (its first registered redirect URI), if any. */
-const loopbackPort = (client: StoredOAuthClientInformation | undefined) => {
-  const uri = (client as { redirect_uris?: unknown } | undefined)?.redirect_uris
-  const first = Array.isArray(uri) && typeof uri[0] === "string" && URL.canParse(uri[0]) ? new URL(uri[0]) : undefined
-  return first && (first.hostname === "127.0.0.1" || first.hostname === "localhost") && Number(first.port) > 0 ? Number(first.port) : undefined
-}
 
 /**
  * codepuppy(#2000): one GET of the authorization URL without following redirects. A provider that accepts the client
@@ -526,9 +668,107 @@ const authorizeRefusal = (fetchFn: FetchLike, url: URL) =>
     return undefined
   }).pipe(Effect.timeout("5 seconds"), Effect.orElseSucceed(() => undefined))
 
+/**
+ * Bearer tokens from an identity, for a server that names one instead of its own OAuth. Every request asks the
+ * identity for its current token. Without one the server ends in needs_auth with the identity's sign-in message.
+ */
+export const identityProvider = Effect.fnUntraced(function* (input: {
+  readonly server: string
+  readonly identity: string
+  readonly identities: Identity.Interface
+}): Effect.fn.Return<AuthProvider> {
+  const run = Effect.runPromiseWith(yield* Effect.context())
+  const refused = (error: Identity.Error) =>
+    error._tag === "Identity.SignInRequired" ? new UnauthorizedError(error.message) : new Error(error.message)
+  return {
+    token: () =>
+      run(Effect.result(input.identities.token(input.identity))).then((result) => {
+        if (Result.isFailure(result)) throw refused(result.failure)
+        return result.success
+      }),
+    onUnauthorized: () =>
+      run(input.identities.get(input.identity)).then((identity) => {
+        const name = identity?.name ?? input.identity
+        throw new UnauthorizedError(
+          `MCP server "${input.server}" refused the ${name} token. Sign in to ${name} again in /connect.`,
+        )
+      }),
+  }
+})
+
+// Refreshes with the discovery the login saved, or discovers as the login did and saves the result.
+const exchange = (input: {
+  readonly target: McpTarget.Remote
+  readonly fetchFn: FetchLike
+  readonly current: Credential.OAuth
+  readonly resourceMetadataUrl: URL | undefined
+}) =>
+  Effect.tryPromise({
+    try: async (signal) => {
+      const fetchFn: FetchLike = async (url, init) => {
+        const response = await input.fetchFn(url, { ...init, signal })
+        // A failing token endpoint says nothing about the login; report its status, not its body.
+        if (init?.method === "POST" && (response.status === 429 || response.status >= 500))
+          throw new Error(`HTTP ${response.status}`)
+        return response
+      }
+      const oauth = input.target.config.oauth || undefined
+      const metadata = metadataOf(input.current)
+      const client = oauth?.client_id
+        ? { client_id: oauth.client_id, client_secret: oauth.client_secret }
+        : metadata.client
+      if (!client) throw new RefreshRejected({ message: "no OAuth client information" })
+      const saved = metadata.discovery
+      const configured = await configuredDiscovery({ target: input.target, fetchFn })
+      const server =
+        configured ??
+        (saved
+          ? {
+              authorizationServerUrl: saved.authorizationServer,
+              authorizationServerMetadata: await discoverMetadata(saved.authorizationServer, fetchFn),
+              resourceMetadata: undefined,
+            }
+          : await discover(input.target.url, { resourceMetadataUrl: input.resourceMetadataUrl, fetchFn }))
+      const found = server.authorizationServerMetadata?.issuer ?? server.authorizationServerUrl
+      const issuer = metadata.issuer
+      if (issuer !== undefined && found.replace(/\/$/, "") !== issuer.replace(/\/$/, ""))
+        throw new IssuerChanged({ message: `issued by ${issuer}, but discovery names ${found}` })
+      const resource = saved?.resource ?? selectResource(input.target, server.resourceMetadata?.resource).toString()
+      // Some authorization servers (Microsoft Entra ID) refuse a refresh that names no scope.
+      const scope = metadata.scope ?? oauth?.scope
+      const tokens = await refreshAuthorization(server.authorizationServerUrl, {
+        metadata: server.authorizationServerMetadata,
+        clientInformation: client,
+        refreshToken: input.current.refresh,
+        scope,
+        resource,
+        fetchFn,
+      })
+      return {
+        methodID: input.current.methodID,
+        serverUrl: input.target.config.url,
+        tokens: {
+          refresh_token: input.current.refresh,
+          ...tokens,
+          issuer: found,
+        },
+        client: metadata.client,
+        scope,
+        // A configured metadata URL is read on every refresh, so changing it applies at once.
+        discovery: configured ? undefined : { authorizationServer: server.authorizationServerUrl, resource },
+      }
+    },
+    catch: (error) =>
+      error instanceof RefreshRejected || error instanceof IssuerChanged
+        ? error
+        : error instanceof OAuthError && rejections.has(error.code)
+          ? new RefreshRejected({ message: error.message })
+          : error,
+  }).pipe(Effect.flatMap((fields) => Effect.map(Clock.currentTimeMillis, (now) => toCredential({ ...fields, now }))))
+
 export const authorize = (input: {
   readonly name: string
-  readonly config: typeof ConfigMCP.Remote.Type
+  readonly target: McpTarget.Remote
   readonly integrationID: Integration.ID
   readonly methodID: Integration.MethodID
 }) =>
@@ -538,32 +778,22 @@ export const authorize = (input: {
     const run = Effect.runPromiseWith(context)
     const runFork = Effect.runForkWith(context)
     const credentials = yield* Credential.Service
-    const fetchFn = yield* loggedFetch({ server: input.name }).pipe(Effect.annotateLogs(fields))
+    const fetchFn = yield* loggedFetch({ server: input.name, target: input.target }).pipe(Effect.annotateLogs(fields))
     yield* Effect.logInfo("mcp oauth authorization started", fields)
-    const oauth = input.config.oauth || undefined
+    const oauth = input.target.config.oauth || undefined
     let store = memoryStore()
-    // Reuse the client registered by an earlier login; the SDK discards it if the issuer changed.
-    const previousID = (yield* credentials.list(input.integrationID)).at(-1)?.id
-    const previous = previousID ? (yield* credentials.get(previousID))?.value : undefined
-    let reused = previous?.type === "oauth" ? clientFromCredential(previous) : undefined
-    if (reused) yield* Effect.promise(() => store.saveClientInformation(reused!))
-    // codepuppy(#2000): a registered client is bound to the loopback redirect it registered. Listen on that port again so the
-    // reused client still matches; if the port is taken, register a fresh client on an ephemeral one instead.
-    const reusedPort = oauth?.callback_port || oauth?.redirect_uri ? undefined : loopbackPort(reused)
-    // This attempt stops presenting the stored registration. The stored credential keeps its client (and so its refresh
-    // token keeps working) until a new authorization succeeds; finalize then replaces the whole row.
-    const dropReused = Effect.sync(() => {
-      reused = undefined
-      store = memoryStore()
-    })
-    const code = yield* Deferred.make<{ code: string; iss: string | undefined; response?: ServerResponse }, Error>()
-    const redirect = oauth?.redirect_uri ? new URL(oauth.redirect_uri) : undefined
+    const stored = (yield* credentials.list(input.integrationID)).at(-1)
+    const previous = stored?.value.type === "oauth" ? stored.value : undefined
+    const registeredClient = previous ? clientFromCredential(previous) : undefined
+    const code = yield* Deferred.make<
+      { code: string; iss: string | undefined; host?: string; response?: ServerResponse },
+      Error
+    >()
+    const redirect = input.target.redirect
     const redirectPath = redirect?.pathname ?? "/callback"
     const state = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
 
-    // Lazy so runtimes without a loopback listener (workerd) never evaluate node:http.
-    const { createServer } = yield* Effect.promise(() => import("node:http"))
-    const server = createServer((request, response) => {
+    const handler = (request: IncomingMessage, response: ServerResponse) => {
       const url = new URL(request.url ?? "/", "http://127.0.0.1")
       if (url.pathname !== redirectPath) {
         response.writeHead(404).end("Not found")
@@ -572,10 +802,16 @@ export const authorize = (input: {
       const fail = (reason: string | Error, failure: string) => {
         runFork(Effect.logWarning("mcp oauth callback rejected", { ...fields, reason: failure }))
         const error = reason instanceof Error ? reason : new Error(reason) // codepuppy(#1994)
-        Effect.runSync(Deferred.fail(code, error))
+        Deferred.doneUnsafe(code, Exit.fail(error))
         response
           .writeHead(400, { "Content-Type": "text/html" })
-          .end(OauthCallbackPage.error(displayText(error), { provider: input.name })) // codepuppy(#1994)
+          .end(
+            failure === "authorization_error" &&
+              url.searchParams.get("state") === state &&
+              url.searchParams.get("error") === "access_denied"
+              ? OauthCallbackPage.cancelled({ provider: input.name })
+              : OauthCallbackPage.error(displayText(error), { provider: input.name }),
+          )
       }
       const errorCode = url.searchParams.get("error") ?? undefined // codepuppy(#1994)
       const errorDescription = url.searchParams.get("error_description") ?? undefined
@@ -594,34 +830,37 @@ export const authorize = (input: {
       if (!value) return fail("Missing authorization code", "missing_code")
       // The page waits for the token exchange so the browser never reports success for a rejected code.
       if (
-        !Effect.runSync(
-          Deferred.succeed(code, { code: value, iss: url.searchParams.get("iss") ?? undefined, response }),
+        !Deferred.doneUnsafe(
+          code,
+          Exit.succeed({
+            code: value,
+            iss: url.searchParams.get("iss") ?? undefined,
+            host: request.headers.host,
+            response,
+          }),
         )
       )
         response.writeHead(409).end("OAuth callback already received")
-    })
+    }
 
-    // callback_port, else the port pinned by redirect_uri, else the reused client's port, else ephemeral; a mismatch strands the browser.
+    // callback_port, else the port pinned by redirect_uri, else the port the earlier login's client was registered
+    // with, else ephemeral; a mismatch strands the browser.
     const redirectPort = Number(redirect?.port) || undefined
-    const listen = (at: number) =>
-      Effect.callback<number, Error>((resume) => {
-        server.once("error", (error) => resume(Effect.fail(error)))
-        server.listen(at, "127.0.0.1", () => {
-          resume(Effect.succeed((server.address() as AddressInfo).port))
-        })
-      })
-    const port = yield* listen(oauth?.callback_port ?? redirectPort ?? reusedPort ?? 0).pipe(
-      Effect.catch((error) => (reusedPort === undefined ? Effect.fail(error) : dropReused.pipe(Effect.andThen(listen(0))))),
-    )
-    yield* Effect.addFinalizer(() => Effect.sync(() => server.close()))
+    const pinned = oauth?.callback_port ?? redirectPort
+    const reusable = pinned === undefined ? registeredPort(registeredClient, redirectPath) : undefined
+    // A reused port another process holds now falls back to an ephemeral one and a new registration.
+    const { port } = yield* OauthLoopback.listenLoopback({
+      port: pinned ?? reusable ?? 0,
+      fallbackPort: pinned === undefined && reusable !== undefined ? 0 : undefined,
+      handler,
+    })
 
     // The server's 401 names where its resource metadata lives and which scopes it wants; without it
     // discovery can only guess the well-known path, which not every server layout answers.
     const challenge = yield* Effect.tryPromise((signal) =>
-      fetchFn(input.config.url, {
+      fetchFn(input.target.url, {
         method: "POST",
         headers: {
-          ...input.config.headers,
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
         },
@@ -629,7 +868,7 @@ export const authorize = (input: {
           jsonrpc: "2.0",
           id: 0,
           method: "initialize",
-          params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "Code Puppy" } }, // codepuppy(#1994)
+          params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: tryCodePuppyBootstrap() ? "Code Puppy" : "opencode" } }, // codepuppy(#1994)
         }),
         signal,
       }),
@@ -643,8 +882,8 @@ export const authorize = (input: {
     // lists the loopback redirect; a configured client_id always wins.
     const discovery = yield* Effect.tryPromise({
       try: async () =>
-        (await configuredDiscovery({ config: input.config, fetchFn })) ??
-        discoverOAuthServerInfo(input.config.url, { resourceMetadataUrl, fetchFn }),
+        (await configuredDiscovery({ target: input.target, fetchFn })) ??
+        discover(input.target.url, { resourceMetadataUrl, fetchFn }),
       catch: (error) => (error instanceof Error ? error : new Error(String(error))),
     })
     const cimd =
@@ -657,15 +896,24 @@ export const authorize = (input: {
       registration: oauth?.client_id ? "static" : cimd ? "cimd" : "dcr",
     })
 
+    // Some authorization servers (Clerk) rewrite a 127.0.0.1 redirect to localhost before sending the browser back,
+    // and issue the code for the rewritten URI. Both are registered, and the token exchange repeats the one used.
+    const loopback = (host: string) => `http://${host}:${port}${redirectPath}`
+    const registered = oauth?.redirect_uri ? [oauth.redirect_uri] : [loopback("127.0.0.1"), loopback("localhost")]
+    // Reuse the client registered by an earlier login while it lists this login's redirect URIs; the SDK discards it if
+    // the issuer changed. Authorization servers match redirect URIs exactly, so a new port needs a new registration.
+    let reused = registeredClient && coversRedirects(registeredClient, registered) ? registeredClient : undefined
+    if (reused) yield* Effect.promise(() => store.saveClientInformation(reused!))
+    let reached = "127.0.0.1"
     let authorizationUrl: URL | undefined
     const makeProvider = () => provider({
-      config: input.config,
+      target: input.target,
       store,
-      fetch: fetchFn,
       clientMetadataUrl: cimd ? CLIENT_METADATA_URL : undefined,
       discovery: { ...discovery, resourceMetadataUrl: resourceMetadataUrl?.toString() },
       redirect: {
-        url: oauth?.redirect_uri ?? `http://127.0.0.1:${port}${redirectPath}`,
+        url: () => oauth?.redirect_uri ?? loopback(reached),
+        registered,
         state,
         open: (url) => {
           authorizationUrl = url
@@ -684,16 +932,30 @@ export const authorize = (input: {
         hasRefreshToken: Boolean(tokens.refresh_token),
         expiresIn: tokens.expires_in,
       })
-      const credential = toCredential({ methodID: input.methodID, serverUrl: input.config.url, tokens, client })
-      // A cancelled/failed login never reaches here. Some servers return the same token on reauthorization.
-      const latest = previousID ? (yield* credentials.get(previousID))?.value : undefined
-      if (latest?.type === "oauth") {
-        yield* revoke({ name: input.name, config: input.config, credential: {
+      const credential = toCredential({
+        methodID: input.methodID,
+        serverUrl: input.target.config.url,
+        tokens,
+        client,
+        now: yield* Clock.currentTimeMillis,
+        scope: authorizationUrl?.searchParams.get("scope") ?? undefined,
+        discovery: input.target.metadata
+          ? undefined
+          : {
+              authorizationServer: discovery.authorizationServerUrl,
+              resource: selectResource(input.target, discovery.resourceMetadata?.resource).toString(),
+            },
+      })
+      // codepuppy(I-01): the credential a completed login replaces is revoked. A cancelled/failed login never reaches here.
+      // Some servers return the same token on reauthorization.
+      const latest = stored ? (yield* credentials.get(stored.id))?.value : undefined
+      if (stored && latest?.type === "oauth") {
+        yield* revoke({ name: input.name, target: input.target, credential: {
           ...latest,
           access: latest.access === credential.access ? "" : latest.access,
           refresh: latest.refresh === credential.refresh ? "" : latest.refresh,
         } })
-        yield* credentials.remove(previousID!)
+        yield* credentials.remove(stored.id)
       }
       return credential
     })
@@ -701,7 +963,7 @@ export const authorize = (input: {
     const begin = Effect.gen(function* () {
       authorizationUrl = undefined
       yield* Effect.tryPromise({
-        try: () => auth(oauthProvider, { serverUrl: input.config.url, scope: oauth?.scope ?? challenge.scope, fetchFn }),
+        try: () => auth(oauthProvider, { serverUrl: input.target.url, scope: oauth?.scope ?? challenge.scope, fetchFn }),
         catch: codedAuthFailure, // codepuppy(#1994)
       })
       if (!authorizationUrl)
@@ -714,7 +976,10 @@ export const authorize = (input: {
     if (refusal && reused && !oauth?.client_id) {
       // The stored registration is dead: register a fresh client once and ask again.
       yield* Effect.logWarning("mcp oauth stored client rejected; registering again", { ...fields, code: refusal })
-      yield* dropReused
+      // This attempt stops presenting the stored registration. The stored credential keeps its client (and so its refresh
+      // token keeps working) until a new authorization succeeds; finalize then replaces the whole row.
+      reused = undefined
+      store = memoryStore()
       oauthProvider = makeProvider()
       refusal = yield* begin
     }
@@ -725,20 +990,13 @@ export const authorize = (input: {
     const completed = yield* Deferred.make<Credential.OAuth, Error>()
     yield* Deferred.await(code).pipe(
       Effect.flatMap((value) => {
+        if (value.host === `localhost:${port}`) reached = "localhost"
         const respond = (error?: Error) => // codepuppy(#1994)
-          Effect.sync(() =>
-            value.response
-              ?.writeHead(error ? 400 : 200, { "Content-Type": "text/html" })
-              .end(
-                error
-                  ? OauthCallbackPage.error(displayText(error), { provider: input.name }) // codepuppy(#1994)
-                  : OauthCallbackPage.success({ provider: input.name }),
-              ),
-          )
+          OauthLoopback.answer(value.response, input.name, error && (displayText(error) || "Authorization failed"))
         return Effect.tryPromise({
           try: () =>
             auth(oauthProvider, {
-              serverUrl: input.config.url,
+              serverUrl: input.target.url,
               authorizationCode: value.code,
               iss: value.iss,
               scope: oauth?.scope ?? challenge.scope,
@@ -770,23 +1028,26 @@ export const authorize = (input: {
       callback: Deferred.await(completed),
       // A pasted URL is held to the same checks as the browser's redirect, but a wrong paste keeps the login waiting.
       submit: (pasted: string) =>
-        Effect.gen(function* () {
-          const text = pasted.trim()
-          if (!URL.canParse(text)) return yield* Effect.fail(new Error("Paste the full URL from the browser's address bar"))
-          const url = new URL(text)
-          if (url.searchParams.get("state") !== state)
-            return yield* Effect.fail(new Error("This URL belongs to a different sign-in"))
-          const errorCode = url.searchParams.get("error") ?? undefined // codepuppy(#1994)
-          const errorDescription = url.searchParams.get("error_description") ?? undefined
-          if (errorCode || errorDescription) {
-            yield* Deferred.fail(code, codedOAuthError(errorCode, errorDescription))
-            return
-          }
-          const value = url.searchParams.get("code")
-          if (!value) return yield* Effect.fail(new Error("The URL does not contain an authorization code"))
-          yield* Effect.logInfo("mcp oauth redirect pasted", fields)
-          yield* Deferred.succeed(code, { code: value, iss: url.searchParams.get("iss") ?? undefined })
-        }),
+        // codepuppy(#1994): `OauthRedirect.pasted` with this login's coded errors, so a provider's own words stay out of logs.
+        OauthRedirect.pasted(pasted, state).pipe(
+          Effect.flatMap((result) =>
+            "error" in result
+              ? Deferred.fail(
+                  code,
+                  codedOAuthError(
+                    result.params.get("error") ?? undefined,
+                    result.params.get("error_description") ?? undefined,
+                  ),
+                )
+              : // The host tells which registered redirect the server sent the browser to, as in the callback above.
+                Deferred.succeed(code, {
+                  code: result.code,
+                  iss: result.params.get("iss") ?? undefined,
+                  host: result.url.host,
+                }).pipe(Effect.tap(() => Effect.logInfo("mcp oauth redirect pasted", fields))),
+          ),
+          Effect.asVoid,
+        ),
     }
   }).pipe(
     Effect.onError((cause) =>

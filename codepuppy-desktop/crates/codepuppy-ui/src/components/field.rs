@@ -243,7 +243,7 @@ impl Part for TextField {
         };
         let described = around.described(draw);
         let style = draw.style(TextSize::Label, Weight::Regular);
-        let font = if self.is_code { style.family(draw.theme.typography.mono) } else { style };
+        let font = if self.is_code { draw.theme.typography.as_code(style) } else { style };
         let above = draw.inset(32.0, TextSize::Label);
         let before = if self.icon.is_some() { 8.0 } else { 10.0 };
         let text = draw.host.text_box(&TextBox {
@@ -253,6 +253,7 @@ impl Part for TextField {
             preedit: self.preedit.as_deref(),
             placeholder: &self.placeholder.as_ref().map(|words| draw.say(words)).unwrap_or_default(),
             described: described.as_deref(),
+            active: None,
             is_selected: draw.selected == Some(&*self.key),
             is_editable: self.is_enabled && !self.is_read_only,
             is_enabled: self.is_enabled,
@@ -383,7 +384,7 @@ impl Part for TextArea {
         };
         let described = around.described(draw);
         let style = draw.style(TextSize::Label, Weight::Regular);
-        let font = if self.is_code { style.family(draw.theme.typography.mono) } else { style };
+        let font = if self.is_code { draw.theme.typography.as_code(style) } else { style };
         let line = font.size * leading::NORMAL;
         let text = draw.host.text_box(&TextBox {
             key: &self.key,
@@ -392,6 +393,7 @@ impl Part for TextArea {
             preedit: self.preedit.as_deref(),
             placeholder: &self.placeholder.as_ref().map(|words| draw.say(words)).unwrap_or_default(),
             described: described.as_deref(),
+            active: None,
             is_selected: draw.selected == Some(&*self.key),
             is_editable: self.is_enabled && !self.is_read_only,
             is_enabled: self.is_enabled,
@@ -500,6 +502,7 @@ impl Part for SearchField {
             preedit: self.preedit.as_deref(),
             placeholder: &draw.say(self.placeholder.as_ref().unwrap_or(&self.label)),
             described: None,
+            active: None,
             is_selected: draw.selected == Some(&*self.key),
             is_editable: self.is_enabled,
             is_enabled: self.is_enabled,
@@ -645,6 +648,7 @@ impl Part for InlineEdit {
             preedit: self.preedit.as_deref(),
             placeholder: "",
             described: None,
+            active: None,
             is_selected: draw.selected == Some(&*self.key),
             is_editable: true,
             is_enabled: true,

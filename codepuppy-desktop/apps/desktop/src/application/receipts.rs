@@ -17,6 +17,7 @@
 
 use super::use_cases::{HostEffect, HostReceipt, Own, UseCase};
 use super::*;
+use crate::runtime::LaneWork;
 
 /// What a job can be of, from the widest to the narrowest. A job is of the data root in any case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,6 +74,7 @@ pub(super) struct Job<S: UseCase> {
     not_begun: Option<Settle<S>>,
     is_told: bool,
     has_kept_place: bool,
+    draws_all: bool,
 }
 
 impl<S: UseCase> Job<S> {
@@ -88,7 +90,14 @@ impl<S: UseCase> Job<S> {
             not_begun: None,
             is_told: true,
             has_kept_place: false,
+            draws_all: true,
         }
+    }
+
+    /// `work` that looks at a folder, for [`HostCore::look_up`]: whichever of the request lanes is free by then
+    /// takes it.
+    pub(super) fn look(work: impl FnOnce() -> Settle<S> + Send + 'static) -> Self {
+        Self::on(LaneName::REQUESTS[0], work)
     }
 
     /// Asked for in `window`, which hears why it failed.
@@ -142,6 +151,12 @@ impl<S: UseCase> Job<S> {
         self.has_kept_place = true;
         self
     }
+
+    /// However the job ends, its receipt says itself which windows are drawn for it. Else they all are.
+    pub(super) const fn draws_what_it_says(mut self) -> Self {
+        self.draws_all = false;
+        self
+    }
 }
 
 fn told<S: UseCase>(end: impl FnOnce(&mut Own<'_, S>, Standing, &mut Effects) + Send + 'static) -> Settle<S> {
@@ -162,11 +177,12 @@ pub(super) struct HostWork {
     not_begun: Option<HostReceipt>,
     is_told: bool,
     has_kept_place: bool,
+    draws_all: bool,
 }
 
 impl<S: UseCase> From<Job<S>> for HostWork {
     fn from(job: Job<S>) -> Self {
-        let Job { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place } = job;
+        let Job { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place, draws_all } = job;
         Self {
             lane,
             window,
@@ -177,6 +193,7 @@ impl<S: UseCase> From<Job<S>> for HostWork {
             not_begun: not_begun.map(S::receipt),
             is_told,
             has_kept_place,
+            draws_all,
         }
     }
 }
@@ -200,6 +217,7 @@ pub(super) struct Ticket {
     lost: Option<HostReceipt>,
     not_begun: Option<HostReceipt>,
     is_told: bool,
+    draws_all: bool,
 }
 
 /// What a receipt has the host do after it, in order.
@@ -274,8 +292,17 @@ impl HostCore {
     /// Refused work comes back with its reason and what settles it as lost. The next step of something is not
     /// run any more once its account has gone from the account domain, which this thread may not know yet.
     fn queue_work(&mut self, job: HostWork, is_next: bool) -> Result<(), (TaskSubmitError, Option<HostReceipt>)> {
-        let HostWork { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place } = job;
-        let ticket = Ticket { origin: self.origin(window, within, request), lost, not_begun, is_told };
+        let (lane, has_kept_place) = (job.lane, job.has_kept_place);
+        let (ticket, work) = self.ticketed(job, is_next);
+        let to = self.lane(lane);
+        let queued = if has_kept_place { to.submit_kept(ticket, work) } else { to.submit(ticket, work) };
+        queued.map_err(|refused| (refused.reason, refused.meta.lost))
+    }
+
+    /// `job` as a lane takes it, asked for now.
+    pub(super) fn ticketed(&mut self, job: HostWork, is_next: bool) -> (Ticket, LaneWork<Option<HostReceipt>>) {
+        let HostWork { window, within, request, work, lost, not_begun, is_told, draws_all, .. } = job;
+        let ticket = Ticket { origin: self.origin(window, within, request), lost, not_begun, is_told, draws_all };
         let is_bound = is_next && within.contains(&Scope::Account) && self.start.account_known();
         let account = self.account.service().filter(|_| is_bound).cloned();
         let epoch = ticket.origin.account;
@@ -284,9 +311,12 @@ impl HostCore {
             (!is_over).then(work)
         };
         self.kernel.count_work();
-        let to = self.lane(lane);
-        let queued = if has_kept_place { to.submit_kept(ticket, work) } else { to.submit(ticket, work) };
-        queued.map_err(|refused| (refused.reason, refused.meta.lost))
+        (ticket, Box::new(work))
+    }
+
+    /// Whether what `ticket` was asked for is still there.
+    pub(super) fn is_wanted(&self, ticket: &Ticket) -> bool {
+        self.standing(&ticket.origin).is_current()
     }
 
     fn origin(&mut self, window: Option<WindowId>, within: &'static [Scope], what: Option<&'static str>) -> Origin {
@@ -326,7 +356,9 @@ impl HostCore {
         if ended.is_empty() {
             return false;
         }
+        let mut draws_all = false;
         for outcome in ended {
+            draws_all |= outcome.meta().draws_all;
             match outcome {
                 LaneOutcome::Completed { meta, result: Some(receipt) } => self.end(&meta.origin, Some(receipt), None),
                 LaneOutcome::Completed { meta, result: None } | LaneOutcome::NotBegun { meta } => {
@@ -339,7 +371,10 @@ impl HostCore {
                 }
             }
         }
-        self.kernel.redraw();
+        if draws_all {
+            self.kernel.redraw();
+        }
+        self.begin_look_ups();
         true
     }
 

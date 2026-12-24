@@ -13,17 +13,20 @@ use codepuppy_permissions::can_remember;
 use codepuppy_permissions::fingerprint::classify_risk;
 use codepuppy_platform::ContainmentError;
 use codepuppy_session::SubmissionState as SessionSubmission;
+use codepuppy_session::composer::{AGENTS_COMMAND, Offer, OfferGroup, OfferSection};
+use codepuppy_session::record::{ChatFigures, ContextGroups, ContextSource, ContextUsage, SourceKind};
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent, TimelineRow};
 use codepuppy_session::tool_display::{ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance};
 use codepuppy_session::{
     AttachmentRef, DraftKey, Elicitation, ElicitationState, ScrollAnchor, Snapshot as SessionSnapshot,
     TranscriptPrefetchState, ViewportKey,
 };
-use codepuppy_ui::Message;
+use codepuppy_ui::{I18nCatalog, Message};
 use feature_conversation::{
-    AttachmentChipView, ChatView, ChipStatus, ElicitationControl, ElicitationFieldView, ElicitationStatus,
-    ElicitationView, ExecutionView, InlineApprovalView, ProvenanceView, QueuedPromptView, SubmissionState,
-    TimelineAnchor, TimelineItemView, TimelineScroll, ToolCardView, ToolStatusView, ViewProps,
+    AttachmentChipView, ChatView, CheckpointView, ChipStatus, ContextDetailView, ContextView, ElicitationControl,
+    ElicitationFieldView, ElicitationStatus, ElicitationView, ExecutionView, InlineApprovalView, OfferGroupView,
+    OfferLineView, OffersView, ProvenanceView, QueuedPromptView, SubmissionState, TimelineAnchor, TimelineItemView,
+    TimelineScroll, ToolCardView, ToolStatusView, ViewProps,
 };
 
 use crate::application::approval_desk::PendingApproval;
@@ -96,6 +99,102 @@ pub fn file_attachment(path: &Path) -> AttachmentRef {
     }
 }
 
+/// The address of the file at `path` of `folder`.
+pub fn address_in(folder: &CanonicalDirectory, path: &str) -> String {
+    file_url(&Path::new(folder.as_str()).join(path).to_string_lossy())
+}
+
+/// The attachment of a picture that was pasted: it goes along as it is, because no file has it.
+pub fn pasted_picture(png: &[u8], name: &str) -> AttachmentRef {
+    let mime = String::from("image/png");
+    AttachmentRef {
+        url: format!("data:{mime};base64,{}", codepuppy_platform::crypto::encode_base64(png)),
+        mime,
+        filename: Some(name.to_owned()),
+    }
+}
+
+/// The name of `offer` in the list of the composer and what it says of it, for a chat of `tier`.
+pub fn offer_words(offer: &Offer, tier: PermissionTier, catalog: &I18nCatalog) -> (String, String) {
+    let said = |name: Message, detail: Message| (catalog.text(name).to_owned(), catalog.text(detail).to_owned());
+    match offer {
+        Offer::Command(command) => {
+            let known = match command.name.as_str() {
+                "init" => Some(Message::ComposerInit),
+                "review" => Some(Message::ComposerReview),
+                "skill-creator" => Some(Message::ComposerSkillCreator),
+                "agent-creator" => Some(Message::ComposerAgentCreator),
+                "customize-codepuppy" => Some(Message::ComposerCustomize),
+                "integrate-project" => Some(Message::ComposerIntegrate),
+                "codepuppy-workspace" => Some(Message::ComposerWorkspace),
+                _ => None,
+            };
+            let own = || command.description.clone().unwrap_or_default();
+            (format!("/{}", command.name), known.map_or_else(own, |known| catalog.text(known).to_owned()))
+        }
+        Offer::ManageAgents => (format!("/{AGENTS_COMMAND}"), catalog.text(Message::ComposerAgents).to_owned()),
+        Offer::Attach => said(Message::ConversationAttach, Message::ComposerAttachDetail),
+        Offer::OpenTerminal => said(Message::ComposerTerminal, Message::ComposerTerminalDetail),
+        Offer::Plan { enabled: false, .. } => {
+            (catalog.text(Message::ComposerPlan).to_owned(), catalog.tier_has_its_agent(tier))
+        }
+        Offer::Plan { on: true, .. } => said(Message::ComposerPlanOff, Message::ComposerPlanOffDetail),
+        Offer::Plan { .. } => said(Message::ComposerPlan, Message::ComposerPlanDetail),
+        Offer::Agent { name, on } => {
+            let detail = if *on { Message::ComposerModeOn } else { Message::ComposerModeDetail };
+            (catalog.agent_mode(name), catalog.text(detail).to_owned())
+        }
+        Offer::Subagent { name, description } => {
+            let detail = match name.as_str() {
+                "general" => catalog.text(Message::ComposerAgentGeneral).to_owned(),
+                "explore" => catalog.text(Message::ComposerAgentExplore).to_owned(),
+                _ => description.clone().unwrap_or_default(),
+            };
+            (format!("@{name}"), detail)
+        }
+        Offer::File { path } => (path.clone(), String::new()),
+        Offer::Resource(resource) if resource.uri.contains('{') => {
+            (resource.name.clone(), catalog.resource_template(&resource.server))
+        }
+        Offer::Resource(resource) => (resource.name.clone(), resource.server.clone()),
+        Offer::Extensions => said(Message::ComposerExtensions, Message::ComposerExtensionsDetail),
+    }
+}
+
+/// The open list of a composer as the page shows it.
+pub fn offers_view(
+    groups: &[OfferGroup],
+    marked: usize,
+    query: &str,
+    tier: PermissionTier,
+    catalog: &I18nCatalog,
+) -> OffersView {
+    let line = |offer: &Offer| {
+        let (name, detail) = offer_words(offer, tier, catalog);
+        OfferLineView { name, detail, enabled: offer.is_enabled() }
+    };
+    let title = |section| match section {
+        OfferSection::BuiltinCommands => Message::ComposerCommandsBuiltin,
+        OfferSection::Skills => Message::ComposerCommandsSkills,
+        OfferSection::ProjectCommands => Message::ComposerCommandsProject,
+        OfferSection::ConnectorCommands => Message::ComposerCommandsConnectors,
+        OfferSection::Add => Message::ComposerGroupAdd,
+        OfferSection::Subagents => Message::ComposerGroupAgents,
+        OfferSection::Files => Message::ComposerGroupFiles,
+        OfferSection::Resources => Message::ComposerGroupResources,
+        OfferSection::Extensions => Message::ComposerGroupExtensions,
+    };
+    let group = |group: &OfferGroup| {
+        let is_unsearched = group.section == Some(OfferSection::Files) && query.is_empty();
+        let hint = is_unsearched.then_some(match group.offers.is_empty() {
+            true => Message::ComposerSearchFiles,
+            false => Message::ComposerChangedFiles,
+        });
+        OfferGroupView { title: group.section.map(title), hint, lines: group.offers.iter().map(line).collect() }
+    };
+    OffersView { groups: groups.iter().map(group).collect(), marked }
+}
+
 /// Which tool cards of a window are open: what the settings say of commands and file edits, but for the
 /// cards the window turned over.
 #[derive(Clone, Copy, Debug)]
@@ -120,11 +219,16 @@ impl ToolCardFolds<'_> {
     }
 }
 
-fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>) -> TimelineItemView {
+/// What a page shows of `row`, which the turn that runs still writes if `is_writing`.
+fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>, is_writing: bool) -> TimelineItemView {
     match &row.part.content {
         PartContent::Text(text) => match row.message.role {
-            MessageRole::User => TimelineItemView::UserText { text: text.text.clone() },
-            MessageRole::Assistant => TimelineItemView::AssistantText { text: text.text.clone() },
+            MessageRole::User => {
+                TimelineItemView::UserText { message: row.message.id.clone(), text: text.text.clone() }
+            }
+            MessageRole::Assistant => {
+                TimelineItemView::AssistantText { text: text.text.clone(), is_streaming: is_writing }
+            }
         },
         PartContent::Reasoning(reasoning) => TimelineItemView::Reasoning { summary: reasoning.summary.clone() },
         PartContent::ToolCall(call) => TimelineItemView::ToolCard(ToolCardView {
@@ -158,8 +262,19 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
     let first = timeline.first_row(&session.scroll_anchor(viewport), reasoning);
     page.anchor = first.map_or(TimelineAnchor::FollowTail, |item| TimelineAnchor::Pinned { item });
     page.total_rows = timeline.row_count(reasoning);
-    let rows = timeline.rows(feature_conversation::viewport(page.total_rows, page.anchor), reasoning);
-    page.timeline = rows.into_iter().map(|row| timeline_item(row, folds)).collect();
+    let in_view = feature_conversation::viewport(page.total_rows, page.anchor);
+    let rows = timeline.rows(in_view.clone(), reasoning);
+    let running = match timeline.status() {
+        ExecutionStatus::Running { turn_id } => Some(turn_id),
+        _ => None,
+    };
+    let last = page.total_rows.checked_sub(1);
+    let shown = in_view.zip(rows).map(|(place, row)| {
+        // A turn writes at the end. Before its first word the last row is one of the turn before.
+        let is_writing = Some(place) == last && running == Some(&row.message.turn_id);
+        timeline_item(row, folds, is_writing)
+    });
+    page.timeline = shown.collect();
 }
 
 /// The anchor the session domain keeps for the chat `id` once `page` was moved by `scroll`.
@@ -285,6 +400,9 @@ pub fn props(
                 ExecutionView::Disconnected { pending_reconcile: *pending_reconcile }
             }
         };
+        props.checkpoint =
+            timeline.checkpoint().map(|_| CheckpointView { discards: timeline.discards(), detail: None });
+        props.moving = session.moving.contains_key(timeline.session_id());
         props.queued = timeline
             .dock()
             .queue()
@@ -308,6 +426,63 @@ pub fn props(
         allow_always: can_remember(&pending.facts),
     });
     props
+}
+
+/// How full the context is, and with what while that `is_open`. `own_rule` names the rules that are this
+/// application's by their files.
+pub fn context_view(
+    usage: &ContextUsage,
+    is_open: bool,
+    own_rule: fn(&str) -> Option<Message>,
+    catalog: &I18nCatalog,
+) -> ContextView {
+    let named = |(name, amount): (Message, u64)| (catalog.text(name).to_owned(), catalog.amount(amount));
+    let source = |source: &ContextSource| {
+        let (name, kind) = match (source.kind, source.name.as_str()) {
+            (SourceKind::Rule, name) => (own_rule(name).map_or(name, |own| catalog.text(own)), Message::ContextRule),
+            (SourceKind::Skill, name) => (name, Message::ContextSkill),
+            (SourceKind::Connector, name) => (name, Message::ContextConnector),
+            (SourceKind::Memory, _) => (catalog.text(Message::ContextMemory), Message::ContextMemory),
+        };
+        let kind = catalog.text(kind).to_owned();
+        let amount = source.tokens.map(|tokens| catalog.amount(tokens));
+        (name.to_owned(), amount.map_or(kind.clone(), |amount| format!("{kind}  {amount}")))
+    };
+    let detail = is_open.then(|| {
+        let ContextGroups { rules, skills, conversation, files } = usage.groups;
+        let left = usage.window.map(|window| (Message::ContextLeft, window.saturating_sub(usage.used)));
+        let groups = [
+            (Message::ContextRules, rules),
+            (Message::ContextSkills, skills),
+            (Message::ContextConversation, conversation),
+            (Message::ContextFiles, files),
+        ];
+        ContextDetailView {
+            groups: groups.into_iter().chain(left).map(named).collect(),
+            sources: usage.sources.iter().map(source).collect(),
+            can_compact: usage.can_be_compacted(),
+        }
+    });
+    ContextView { percent: usage.percent(), amount: catalog.used_of(usage.used, usage.window), detail }
+}
+
+/// The figures of a chat, with when it `started` and was `updated` as the clock of the user showed it.
+pub fn figures_view(
+    figures: &ChatFigures,
+    started: &str,
+    updated: &str,
+    catalog: &I18nCatalog,
+) -> Vec<(String, String)> {
+    let of = |name: Message, said: String| (catalog.text(name).to_owned(), said);
+    vec![
+        of(Message::ChatInfoMessages, figures.messages.to_string()),
+        of(Message::ChatInfoQuestions, figures.questions.to_string()),
+        of(Message::ChatInfoToolCalls, figures.tool_calls.to_string()),
+        of(Message::ChatInfoInput, catalog.amount(figures.input)),
+        of(Message::ChatInfoOutput, catalog.amount(figures.output)),
+        of(Message::ChatInfoStarted, started.to_owned()),
+        of(Message::ChatInfoUpdated, updated.to_owned()),
+    ]
 }
 
 #[cfg(test)]

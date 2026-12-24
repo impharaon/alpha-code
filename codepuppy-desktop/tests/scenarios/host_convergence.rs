@@ -228,10 +228,10 @@ fn a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one(
     let pane = host.preview_pane(id).unwrap();
     assert_eq!(shown(&pane.status).as_deref(), Some("read from the linked folder"), "{:?}", pane.status);
 
-    // Leaving that workspace takes its file off the pane: it was authorised for the other one.
+    // Leaving that workspace takes its file off the pane, and its tab with it.
     assert_eq!(link(&other), Ok(LinkOutcome::Delivered(id)));
     host.flush_background();
-    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::BlockedNotAuthorised);
+    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::Empty);
 }
 
 #[test]
@@ -370,7 +370,7 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
         assert_eq!(host.job_error(w1), None);
     }
     let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
-    let full = LaneLoad { waiting: PLACES - 1, running: 1, unread: 0, capacity: PLACES };
+    let full = LaneLoad { waiting: PLACES - 1, running: 1, unread: 0, capacity: PLACES, is_held: false };
     assert_eq!(load("decision"), full, "the diagnostics say which lane is full");
     // The automations have a lane of their own: a run is started while the decisions still wait.
     let staging = inbox.hold();
@@ -836,9 +836,14 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
     ask(&host, "apr_meanwhile", &session, &host.chat(w2).unwrap().directory);
     assert_eq!(pending(&host), [request("apr_meanwhile")]);
     assert!(admitted(&host).is_empty(), "an engine event does not wait for the prompt either");
-    // Pressing send again sends nothing again: this very prompt is already on its way.
+    // Pressing send again sends nothing again: this very prompt is already on its way, and is all that is left
+    // once what window two typed is kept on the disk.
     press_only(&mut rt1, "models/send");
-    assert_eq!((host.pending_background_jobs(), host.job_error(w1)), (1, None));
+    wait_until("the end of everything but the prompt", || {
+        host.poll_background();
+        host.pending_background_jobs() == 1
+    });
+    assert_eq!(host.job_error(w1), None);
 
     gate.open();
     host.flush_background();

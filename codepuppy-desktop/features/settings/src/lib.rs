@@ -13,9 +13,9 @@ use codepuppy_ui::{Message, Node};
 mod full;
 
 pub use full::{
-    AlertKind, CapabilityDocumentStatus, CapabilityDocumentView, EndpointKind, FeatureAction, FontSlot, GeneralToggle,
-    MEMORY_MAX_ITEMS, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, NO_OS_SANDBOX, SAVED_RULES,
-    SavedRuleView, SettingsSectionTab, SettingsTextField, ViewProps, intent_action, view,
+    AlertKind, CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, EndpointKind, FeatureAction,
+    FontSlot, GeneralToggle, MEMORY_MAX_ITEMS, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView,
+    NO_OS_SANDBOX, SAVED_RULES, SavedRuleView, SettingsSectionTab, SettingsTextField, ViewProps, intent_action, view,
 };
 
 /// Font sizes offered by the page: every size the document accepts.

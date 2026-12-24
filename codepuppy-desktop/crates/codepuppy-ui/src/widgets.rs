@@ -159,6 +159,9 @@ pub(crate) struct TextBox<'a> {
     pub placeholder: &'a str,
     /// What a reader hears after the name: a hint, or what is wrong.
     pub described: Option<&'a str>,
+    /// The key of the entry of a list the text searches that Return picks; a reader hears it while the
+    /// keyboard stays here.
+    pub active: Option<&'a str>,
     /// All of the text is selected.
     pub is_selected: bool,
     pub is_editable: bool,
@@ -239,6 +242,8 @@ pub(crate) fn text_box<S: 'static>(shown: &TextBox<'_>, send: Option<&Dispatch<S
         return col().w_full().child(input).child(drawn);
     }
     let composing = shown.preedit.filter(|text| !text.is_empty());
+    // What is typed takes the place of the placeholder, so the caret stands before it.
+    let is_placeholder = shown.content.is_empty() && composing.is_none();
     let drawn = drawn_text(shown, composing.is_some(), palette);
     let is_selected = shown.is_selected && !shown.content.is_empty();
     // Text wider than the field wraps in it, with the caret on its last line.
@@ -282,10 +287,11 @@ pub(crate) fn text_box<S: 'static>(shown: &TextBox<'_>, send: Option<&Dispatch<S
     // A dialog starts at its first field.
     let mut edited = col()
         .key(key)
+        .label(shown.label)
         .focusable(true)
         .autofocus()
         .no_focus_ring()
-        .active_descendant(key)
+        .active_descendant(shown.active.unwrap_or(key))
         .cursor(Cursor::Text)
         .w_full()
         .min_h(shown.least)
@@ -293,7 +299,7 @@ pub(crate) fn text_box<S: 'static>(shown: &TextBox<'_>, send: Option<&Dispatch<S
         .pr(right)
         .pb(bottom)
         .pl(left)
-        .child(line.child(caret));
+        .child(line.child(if is_placeholder { caret.pin(Some(0.0), None, None, Some(0.0)) } else { caret }));
     let on_return: Vec<UiIntent> = [shown.commit, shown.submit].into_iter().flatten().collect();
     if let Some(send) = send.filter(|_| !on_return.is_empty() && composing.is_none() && !shown.is_multiline) {
         let send = Rc::clone(send);
@@ -330,6 +336,7 @@ fn plain_box<'a>(key: &'a str, label: &'a str, content: &'a str, theme: &Desktop
         preedit: None,
         placeholder: "",
         described: None,
+        active: None,
         is_selected: false,
         is_editable: true,
         is_enabled: true,

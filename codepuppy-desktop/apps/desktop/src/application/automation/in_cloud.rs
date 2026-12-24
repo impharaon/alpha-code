@@ -264,7 +264,7 @@ impl HostCore {
     }
 
     /// Whether the cloud is to start an automation that is switched on or off.
-    fn is_wanted(&self, enabled: bool) -> bool {
+    fn is_to_start(&self, enabled: bool) -> bool {
         enabled && !self.automations().service().is_some_and(codepuppy_automation::AutomationService::paused)
     }
 
@@ -277,7 +277,7 @@ impl HostCore {
         options: TaskOptions,
     ) -> Result<(), HostError> {
         let form = form(&task.name, &task.schedule, &task.prompt)?;
-        let (made, on) = (task.id.clone(), self.is_wanted(task.enabled));
+        let (made, on) = (task.id.clone(), self.is_to_start(task.enabled));
         self.ask_cloud(Asked {
             window,
             press: Press::Make,
@@ -299,7 +299,7 @@ impl HostCore {
         let form = self.cloud_form(window, &id)?;
         let enabled =
             self.automations().service().and_then(|service| service.task(&id)).is_some_and(|task| task.enabled);
-        let on = self.is_wanted(enabled);
+        let on = self.is_to_start(enabled);
         self.ask_cloud(Asked {
             window,
             press: Press::Save(ticket),
@@ -375,7 +375,7 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let press = Press::Enable(id.clone());
         let place = self.automations().service().and_then(|service| service.cloud_place(&id)).cloned();
-        let on = self.is_wanted(enabled);
+        let on = self.is_to_start(enabled);
         let Some(place) = place.filter(|place| on || !is_gone(place)) else {
             return self.automation_job(AutomationJob::pressed(window, press, move |host, ids, clock| {
                 host.set_enabled(&id, enabled, ids, clock)
@@ -404,8 +404,21 @@ impl HostCore {
         })
     }
 
-    /// Pauses all automations or lets them go on. The cloud switches all of its own or none.
-    pub(super) fn pause_automations(&mut self, window: WindowId, paused: bool) -> Result<(), HostError> {
+    /// Pauses all automations, or lets them go on. A second press waits for the first.
+    pub(in crate::application) fn pause_automations(
+        &mut self,
+        window: WindowId,
+        paused: bool,
+    ) -> Result<(), HostError> {
+        if !self.begins(window, &Press::PauseAll)? {
+            return Ok(());
+        }
+        let begun = self.pause_on_both_sides(window, paused);
+        self.has_begun(window, &Press::PauseAll, begun)
+    }
+
+    /// The same here and in the cloud, which switches all of its own or none.
+    fn pause_on_both_sides(&mut self, window: WindowId, paused: bool) -> Result<(), HostError> {
         let service = self.automations().service();
         let turns = service.into_iter().flat_map(|service| {
             service.in_the_cloud().filter_map(|(id, place)| {
@@ -535,7 +548,7 @@ impl HostCore {
             Some((service.workspace_directory(&run.automation)?.clone(), run.files.first()?.clone()))
         });
         let (project, file) = known.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::NoReport))?;
-        if self.chat_folder(window).as_ref() == Some(&project) {
+        if self.chat_folder(window) == Some(&project) {
             self.show_project_file(window, file);
             return Ok(());
         }

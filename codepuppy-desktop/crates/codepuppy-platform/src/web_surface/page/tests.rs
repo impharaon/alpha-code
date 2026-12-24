@@ -94,7 +94,7 @@ fn an_mcp_app_stays_in_the_frame_of_its_shell_and_at_its_own_origin() {
 fn a_page_has_its_own_documents_and_no_file_beside_them() {
     let answer = |url: &str| Answer { url: url.to_owned(), headers: Vec::new(), body: Arc::from(url.as_bytes()) };
     let answers = vec![answer("codepuppy-mcp-app://shell-a1/"), answer("codepuppy-mcp-app://app-a1")];
-    let page = Page { url: String::new(), answers, cookie: None, capture: Cell::default() };
+    let page = Page { url: String::new(), answers, format: None, cookie: None, capture: Cell::default() };
     let body = |url: &str| page.answer(url).map(|answer| answer.body.to_vec());
     assert_eq!(body("codepuppy-mcp-app://shell-a1/#x"), Some(b"codepuppy-mcp-app://shell-a1/".to_vec()));
     assert_eq!(body("codepuppy-mcp-app://app-a1/"), Some(b"codepuppy-mcp-app://app-a1".to_vec()));

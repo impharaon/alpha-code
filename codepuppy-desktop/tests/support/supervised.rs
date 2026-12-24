@@ -3,6 +3,9 @@
 //! view knows of the disk, ends that run if it hangs and removes the home afterwards.
 #![allow(dead_code)]
 
+#[path = "home.rs"]
+mod home;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -92,7 +95,7 @@ fn chosen(names: &[&'static str]) -> (Vec<&'static str>, Vec<String>) {
 
 /// Has `run` start in `home`, which is all the system's web view knows of the disk.
 pub fn at_home<'a>(run: &'a mut Command, home: &Path) -> &'a mut Command {
-    run.envs([(HOME, home), ("CFFIXED_USER_HOME", home)])
+    home::live_in(run.env(HOME, home), home)
 }
 
 fn supervise(words: &[String], program: impl Fn(&Path) -> Command) -> i32 {

@@ -98,6 +98,10 @@ impl FolderFilesPort for PlatformWorkspaceFs {
         place_below(root, path).map_err(file_failure)?.to_str().map(str::to_owned).ok_or(FileFailure::Outside)
     }
 
+    fn real(&self, root: &CanonicalDirectory, path: &str) -> Result<PathBuf, FileFailure> {
+        Ok(pinned_file(root, path).map_err(file_failure)?.file)
+    }
+
     fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
         let (mut file, _) =
             open_contained_file(&pinned_file(root, path).map_err(file_failure)?).map_err(file_failure)?;
@@ -146,6 +150,12 @@ pub fn restat_directory(requested_path: &str) -> Result<DirectoryStat, Directory
         Err(_) => Err(DirectoryStatFailure::Unreadable),
     }
 }
+
+mod looks;
+mod places;
+
+pub use looks::restat_within;
+pub use places::{FoundPlace, PlacesSought, own_folder};
 
 /// Reads granted workspace files in chunks, never more than its ceiling.
 #[derive(Clone, Copy, Debug)]
@@ -311,8 +321,8 @@ fn folder_entries(root: &CanonicalDirectory, relative: &str, limit: usize) -> Re
 }
 
 /// The file tree of the workspace `root` with the folders in `expanded` open. An expanded folder
-/// that has gone, cannot be read or leads out of the workspace shows as a folder without entries;
-/// only the root itself has to be readable.
+/// that cannot be read or leads out of the workspace has one row that says so; only the root itself has to
+/// be readable.
 pub fn list_tree(root: &CanonicalDirectory, expanded: &BTreeSet<String>) -> Result<Vec<TreeRow>, ContainmentError> {
     list_tree_with_limits(root, expanded, &BTreeMap::new(), TREE_ROWS)
 }
@@ -352,8 +362,9 @@ impl TreeListing<'_> {
             let path = below(&name);
             let opens = kind == TreeRowKind::Folder && self.expanded.contains(&path);
             self.rows.push(TreeRow { path: path.clone(), name, depth, kind });
-            if opens {
-                self.push_folder(&path, depth.saturating_add(1)).ok();
+            if opens && self.push_folder(&path, depth.saturating_add(1)).is_err() {
+                let (path, name, depth) = (format!("{path}/"), String::new(), depth.saturating_add(1));
+                self.rows.push(TreeRow { path, name, depth, kind: TreeRowKind::Unreadable });
             }
         }
         let count = beyond + unnamed;
@@ -534,6 +545,15 @@ impl WorkspaceGit {
         Err(GitError::Outside)
     }
 
+    /// Where the workspace lies in its repository, with a `/` at the end; nothing at its top.
+    pub fn prefix(&self) -> Result<String, GitError> {
+        self.inside_a_repository()?;
+        let printed = self.read(&["rev-parse", "--show-prefix"])?;
+        // A line break may be part of a name; only the one that ends the answer is not.
+        let prefix = printed.strip_suffix(b"\n").unwrap_or(&printed);
+        String::from_utf8(prefix.to_vec()).map_err(|_| GitError::Refused)
+    }
+
     fn inside_a_repository(&self) -> Result<(), GitError> {
         let (status, printed) = self.run(&["rev-parse", "--is-inside-work-tree"], GIT_READ_TIMEOUT)?;
         if status.success() && printed.starts_with(b"true") { Ok(()) } else { Err(GitError::NoRepository) }
@@ -616,6 +636,10 @@ impl FolderGitPort for PlatformFolderGit {
 
     fn revert(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError> {
         WorkspaceGit::new(root.clone())?.revert(path)
+    }
+
+    fn prefix(&self, root: &CanonicalDirectory) -> Result<String, GitError> {
+        WorkspaceGit::new(root.clone())?.prefix()
     }
 }
 

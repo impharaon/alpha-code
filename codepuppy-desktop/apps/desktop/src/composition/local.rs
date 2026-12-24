@@ -31,17 +31,18 @@ use codepuppy_permissions::directory_fence::{
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::CapabilityRule;
-use codepuppy_platform::fence::real_path;
+use codepuppy_platform::fence::{is_there, real_path};
 use codepuppy_platform::system::scheduled_wake::jobs_in_home;
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
-    FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, restat_directory,
-    xdg_environment,
+    ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
+    own_folder, restat_directory, restat_within, user_home,
 };
 use codepuppy_preview::{
     AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
 };
 use codepuppy_settings::SettingsService;
+use codepuppy_storage::io::classify;
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, write_durable};
 use codepuppy_workspace::{
     DirectoryRequest, DomainError as WorkspaceError, IdentityOptions, MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR,
@@ -50,6 +51,7 @@ use codepuppy_workspace::{
 };
 
 use super::engine::{DirectoryOpened, EngineDemand, LazyEngine};
+use super::free_places::{HOMEBREW, ToolPlaces, tool_homes};
 use super::{PlatformWriteHardening, SettingsPortsBox};
 
 /// The directory of every open workspace, as the host attached it. The preview adapter reads it on
@@ -143,8 +145,9 @@ impl codepuppy_preview::Ports for LocalPreviewAuthority {
     }
 }
 
-/// The largest workspace file a preview of this host reads.
-pub const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest workspace file a preview of this host reads, as in the released client
+/// (`FILE_VIEWER_DOC_MAX_BYTES`, `packages/ui-mac/src/shared/file-viewer.ts`).
+pub const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The reader of the workspace files [`LocalPreviewAuthority`] authorises.
 pub fn workspace_file_reader() -> PlatformPreviewReader {
@@ -161,18 +164,19 @@ impl EngineProjects {
         Self(engine)
     }
 
-    /// See [`codepuppy_engine::project_of`]. None is started to say it.
-    pub fn name(&self, directory: &CanonicalDirectory) -> Option<ProjectId> {
+    /// What the engine that has `directory` open calls its project, or the next one to open it will. None is
+    /// started to say it, and none is held while the folder itself is looked at, which may never answer.
+    pub fn name(self, directory: &CanonicalDirectory) -> Option<ProjectId> {
         let demand = EngineDemand {
             policy: ActivationPolicy::OnEvent,
             reason: ActivationReason::RequiredHook,
             ..EngineDemand::user("permissions.project")
         };
-        let running = self.0.as_ref().and_then(|engine| Some((engine, engine.running_generation()?)));
-        let told = running.and_then(|(engine, generation)| {
-            engine.on_connection_of(generation, demand, |engine| codepuppy_engine::project_of(directory, Some(engine)))
+        let told = self.0.and_then(|engine| {
+            let running = engine.running_generation()?;
+            engine.on_connection_of(running, demand, |engine| codepuppy_engine::project_opened_by(engine, directory))?
         });
-        told.unwrap_or_else(|| codepuppy_engine::project_of(directory, None))
+        told.unwrap_or_else(|| codepuppy_engine::project_of(directory))
     }
 }
 
@@ -187,13 +191,14 @@ const CREDENTIAL_STORES: [LayoutKey; 4] =
 /// `protected` with what the home of the user who runs this process keeps. It looks at the disk, so
 /// never from a frame.
 pub fn protected_for_user(protected: ProtectedRoots) -> ProtectedRoots {
-    let home = xdg_environment().ok().map(|user| user.home);
-    protected_for(protected, home.as_deref())
+    let home = user_home().ok();
+    protected_for(protected, home.as_deref(), &HOMEBREW)
 }
 
-/// `protected` with what its data roots, `home` and the pages of the wallet keep, each location also under the
-/// path it really has: a fence knows no other, and a folder of settings is often a link into a repository.
-fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoots {
+/// `protected` with what its data roots, `home`, the prefixes of `homebrew` and the pages of the wallet keep,
+/// each location also under the path it really has: a fence knows no other, and a folder of settings is often a
+/// link into a repository.
+fn protected_for(protected: ProtectedRoots, home: Option<&Path>, homebrew: &[&str]) -> ProtectedRoots {
     // The configuration every managed engine starts from, and the tool policy its extension goes by.
     let policy = format!("{}/data/opencode/{TOOL_POLICY_FOLDER}", relative_path(LayoutKey::Opencode));
     let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
@@ -202,21 +207,43 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoo
     let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), |listed, home| {
         listed.with_home(home).with_own_files(home, &jobs_in_home(), |folder| Path::new(folder).is_dir())
     });
+    let listed = homebrew.iter().fold(listed, |listed, prefix| match real_path(&format!("{prefix}/bin/brew")) {
+        Some(launcher) => listed.with_homebrew(prefix, &launcher, is_there),
+        None => listed,
+    });
     let pages = web_view_storage().and_then(|folder| CanonicalDirectory::new(folder.to_str()?).ok());
     pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(real_path)
 }
 
+/// How long a fence waits for the folders the user granted.
+pub(super) const FOLDERS_ANSWER: Duration = Duration::from_secs(2);
+
+/// Which of `folders`, which the user granted, are open: those that still are what they were then, as `found`
+/// says. One whose drive does not answer stays granted. What is known of it is its real path of that time, and a
+/// fence goes by real paths: whatever a link leads to by now is open by its own path or not at all.
+fn still_opened(
+    folders: &[CanonicalDirectory],
+    found: Vec<Option<Result<DirectoryStat, DirectoryStatFailure>>>,
+    listed: &ProtectedRoots,
+) -> impl Iterator<Item = CanonicalDirectory> {
+    folders.iter().zip(found).filter_map(|(folder, found)| match found {
+        Some(found) => found.ok()?.still_opened(folder.as_str(), listed),
+        None => (!listed.closes(folder)).then(|| folder.clone()),
+    })
+}
+
 /// The fence everything that works for the user in this data root starts from: it writes `scratch`,
-/// the temporary folders and `folders`, which the user granted. The data root, whose real folder is
-/// `data_root`, stays read-only, what is protected stays closed in every folder that is granted and
-/// the credential files are out of reach (ADR-051#sandbox). There is no way to the network in it yet.
+/// the temporary folders, `folders`, which the user granted, and what the package managers and the usual tools
+/// write. The data root, whose real folder is `data_root`, stays read-only but for the caches of the package
+/// managers, what is protected stays closed in every folder that is granted and the credential files are out of
+/// reach (ADR-051#sandbox). There is no way to the network in it yet.
 pub(super) fn data_root_fence(
     layout: &ResolvedDataLayout,
     folders: &[CanonicalDirectory],
     data_root: CanonicalDirectory,
     scratch: CanonicalDirectory,
 ) -> Option<FencePolicySpec> {
-    let home = xdg_environment().ok().map(|user| user.home);
+    let home = user_home().ok();
     data_root_fence_of(layout, folders, data_root, scratch, home.as_deref(), None)
 }
 
@@ -234,20 +261,24 @@ pub(super) fn data_root_fence_of(
     let spelled = CanonicalDirectory::new(layout.root().to_str()?).ok();
     let roots = [Some(data_root.clone()), spelled.filter(|spelled| *spelled != data_root)];
     let listed = ProtectedRoots::new(roots.into_iter().flatten().collect());
-    let listed = protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home);
+    let listed = protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home, &HOMEBREW);
     let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
     let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().ok()?;
-    for folder in folders.iter().map(CanonicalDirectory::as_str) {
-        let found = restat_directory(folder).ok();
-        if let Some(folder) = found.and_then(|found| found.still_opened(folder, &listed))
-            && !writable_roots.contains(&folder)
-        {
+    // Both looks begin here, so that no drive is waited for longer than once.
+    let tools = home.and_then(tool_homes).map(ToolPlaces::seek);
+    let looked: Vec<_> = folders.iter().map(CanonicalDirectory::as_str).collect();
+    for folder in still_opened(folders, restat_within(&looked, FOLDERS_ANSWER), &listed) {
+        if !writable_roots.contains(&folder) {
             writable_roots.push(folder);
         }
     }
+    let open = tools.map(|tools| tools.open_in(layout, &listed, FOLDERS_ANSWER)).unwrap_or_default();
+    writable_roots.extend(open.caches);
+    let caches = own_folder(&data_root, relative_path(LayoutKey::PackageManagers));
     Some(FencePolicySpec {
         writable_roots,
-        engine_storage: Vec::new(),
+        free_places: open.places,
+        engine_storage: caches.into_iter().collect(),
         scratch,
         protected: listed.configuration().iter().map(FenceTarget::from).collect(),
         desktop_data_root: Some(data_root),
@@ -293,12 +324,12 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
 /// anew under that fence first, and gives up on that within five seconds itself.
 pub(crate) const FENCE_REVISION: Duration = Duration::from_secs(6);
 
-/// [`LocalDirectoryApprovals`] for a request of an engine that runs, which came from the folder
-/// `project`: the directories are opened in the fence of that engine too, and their rules are kept where
+/// [`LocalDirectoryApprovals`] for a request of an engine that runs, which calls the project it came from
+/// `engines`: the directories are opened in the fence of that engine too, and their rules are kept where
 /// its extension looks for them.
 pub struct ProjectDirectoryApprovals<'a> {
     pub local: LocalDirectoryApprovals<'a>,
-    pub project: Option<CanonicalDirectory>,
+    pub engines: Option<ProjectId>,
     /// `None` for a host without engines.
     pub engine: Option<Arc<LazyEngine>>,
 }
@@ -335,9 +366,7 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         scope: &ApprovalScope,
         rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        let projects = EngineProjects::new(self.engine.clone());
-        let engines = self.project.as_ref().and_then(|directory| projects.name(directory));
-        let partitions = partitions_of(scope, self.local.account.as_ref(), engines);
+        let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
         if partitions.is_empty() {
             return Err(MutationFailure::definite(StorageFailure::Other));
         }
@@ -556,17 +585,23 @@ impl MemoryContext {
     /// Whose memories were written here before, by this run or an earlier one: a project that is closed
     /// now may still have a chat that runs. `None` when nothing ever was.
     fn written_before(&self) -> Result<Option<Vec<MemoryContextKey>>, MutationFailure<StorageFailure>> {
-        let unlisted = || MutationFailure::definite(StorageFailure::Other);
+        let unlisted = |error: &io::Error| MutationFailure::definite(classify(error));
         let folder = match codepuppy_platform::directory_identity(&self.folder) {
             Ok(folder) => folder.canonical,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(unlisted()),
+            Err(error) => return Err(unlisted(&error)),
         };
-        let root = CanonicalDirectory::new(folder.to_string_lossy()).map_err(|_| unlisted())?;
+        let root = CanonicalDirectory::new(folder.to_string_lossy())
+            .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
         // Every one of them: a file that was passed over would go on telling what it holds.
         let all = BTreeMap::from([(String::new(), usize::MAX)]);
         let listed = codepuppy_platform::filesystem::list_tree_with_limits(&root, &BTreeSet::new(), &all, usize::MAX)
-            .map_err(|_| unlisted())?;
+            .map_err(|error| match error {
+            ContainmentError::Io(kind) => unlisted(&kind.into()),
+            ContainmentError::Missing | ContainmentError::Outside | ContainmentError::NotAFile => {
+                MutationFailure::definite(StorageFailure::Other)
+            }
+        })?;
         let key = |name: &str| match read_raw(&folder.join(name)) {
             Ok(RawReadOutcome::Bytes(bytes)) => MemoryContextKey::of_file(&String::from_utf8_lossy(&bytes)),
             _ => None,
@@ -607,7 +642,7 @@ mod tests {
         let root = DataRoot::new("/data").unwrap();
         let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root });
         let layout = layout.unwrap();
-        let listed = protected_for(ProtectedRoots::new(vec![CanonicalDirectory::new("/data").unwrap()]), None);
+        let listed = protected_for(ProtectedRoots::new(vec![CanonicalDirectory::new("/data").unwrap()]), None, &[]);
         let at = |path: &Path| ProtectedLocation::Subtree(path.to_str().unwrap().to_owned());
         let sorted = |mut listed: Vec<ProtectedLocation>| {
             listed.sort_unstable();
@@ -626,6 +661,18 @@ mod tests {
         let storage = codepuppy_engine::resolve_engine_storage(&layout, &roots, None).unwrap();
         let configuration = sorted(vec![at(&storage.config), at(&storage.data.join(TOOL_POLICY_FOLDER))]);
         assert_eq!(listed.configuration(), configuration);
+    }
+
+    /// The drive of a folder the user granted may be away when an engine or a terminal starts.
+    #[test]
+    fn a_granted_folder_that_does_not_answer_stays_open_by_its_real_path_and_a_protected_one_closed() {
+        let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
+        let listed = ProtectedRoots::new(vec![folder("/data")]);
+        let [silent, moved, missing, own] = ["/share/project", "/work/link", "/work/gone", "/data/engine"].map(folder);
+        let elsewhere = DirectoryStat { canonical_dir: folder("/elsewhere"), device_id: 1, inode_id: 2 };
+        let found = vec![None, Some(Ok(elsewhere)), Some(Err(DirectoryStatFailure::Missing)), None];
+        let open: Vec<_> = still_opened(&[silent.clone(), moved, missing, own], found, &listed).collect();
+        assert_eq!(open, [silent]);
     }
 
     #[test]

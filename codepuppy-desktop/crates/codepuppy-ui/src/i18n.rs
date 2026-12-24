@@ -108,6 +108,10 @@ messages! {
     FrameRailShow = "app.rail.show" { zh: "展开右栏", en: "Show the right sidebar" }
     FrameRailHide = "app.rail.hide" { zh: "收起右栏", en: "Hide the right sidebar" }
     FrameNoticeClose = "app.notice.close" { zh: "关闭", en: "Close" }
+    FrameSidebar = "app.sidebar" { zh: "左栏", en: "Left sidebar" }
+    FrameSidebarResize = "app.sidebar.resize" { zh: "调整左栏宽度", en: "Resize the left sidebar" }
+    FrameRail = "app.rail" { zh: "右栏", en: "Right sidebar" }
+    FrameRailResize = "app.rail.resize" { zh: "调整右栏宽度", en: "Resize the right sidebar" }
     FrameAvatarSignedOut = "app.avatar.signed-out" { zh: "我", en: "Me" }
     AccountSignedOut = "account.signed-out" { zh: "未登录", en: "Not signed in" }
     AppOperationFailed = "app.operation.failed" { zh: "操作没有完成，请重试", en: "That didn’t work. Try again." }
@@ -120,6 +124,10 @@ messages! {
         zh: "后台处理已停止，请重新打开应用",
         en: "Background work has stopped. Reopen the app."
     }
+    AppEngineUnconfirmed = "app.engine-unconfirmed" {
+        zh: "还不能确认上一个引擎已退出，这次没有启动，请再试一次",
+        en: "Couldn’t confirm that the previous engine quit, so none was started. Try again."
+    }
     AppItemChanged = "app.item-changed" {
         zh: "这一项已变化或不存在，请重新选择",
         en: "This item changed or no longer exists. Choose it again."
@@ -127,6 +135,26 @@ messages! {
     AppRecordUnreadable = "app.record-unreadable" {
         zh: "本地记录读不出来，原文件没有改动",
         en: "The local records can’t be read. The file was left as it is."
+    }
+    AppRecordRefused = "app.record-refused" {
+        zh: "本地记录没有接受这次改动，什么也没有变",
+        en: "The local records didn’t take this change. Nothing changed."
+    }
+    AppDataNoPermission = "app.data.no-permission" {
+        zh: "没有权限写入 Code Puppy 的数据文件夹，没有保存，请检查文件夹权限后重试",
+        en: "Code Puppy isn’t allowed to write to its data folder, so nothing was saved. Check the folder’s permissions and try again."
+    }
+    AppDataBlocked = "app.data.blocked" {
+        zh: "数据文件的位置被别的文件或文件夹占用，请移开后再试",
+        en: "Something else is where a data file belongs. Move it away and try again."
+    }
+    AppKeychainUnavailable = "app.keychain-unavailable" {
+        zh: "系统钥匙串不可用，没有保存，请解锁钥匙串后再试",
+        en: "The system keychain isn’t available, so nothing was saved. Unlock it and try again."
+    }
+    AppServiceMissing = "app.service-missing" {
+        zh: "这个版本没有接上这项服务，没有执行任何操作",
+        en: "This version isn’t connected to that service. Nothing was done."
     }
     AppLinkUnusable = "app.link-unusable" { zh: "这个链接打不开，没有执行任何操作", en: "This link can’t be opened. Nothing was done." }
     StatusFollowupQueue = "app.status.followup-queue" {
@@ -262,6 +290,10 @@ messages! {
         zh: "设置文件已损坏，没有保存，请先在设置里修复",
         en: "The settings file is damaged, so nothing was saved. Repair it in Settings first."
     }
+    SettingsErrorNoReadPermission = "settings.error.no-read-permission" {
+        zh: "无法读取现有设置，请检查设置文件的读取权限后重试",
+        en: "Existing settings could not be read. Check read permissions for the settings file and try again."
+    }
     SettingsErrorRevisionConflict = "settings.error.revision-conflict" {
         zh: "设置已在其他窗口修改，请确认后重新保存",
         en: "Settings changed in another window. Review and save again."
@@ -340,6 +372,10 @@ messages! {
         en: "Memory changed elsewhere. Reload it before saving."
     }
     SettingsMemoryUnavailable = "settings.memory.unavailable" { zh: "暂时读不到记忆", en: "Memory can’t be read right now" }
+    SettingsMemoryNoText = "settings.memory.no-text" {
+        zh: "记忆文件不是文本，没有改动它，请用其他应用修正",
+        en: "The memory file isn’t text and was left as it is. Correct it in another app."
+    }
     SettingsMemorySave = "settings.memory.save" { zh: "保存记忆", en: "Save memory" }
     SettingsMemoryReload = "settings.memory.reload" { zh: "重新载入记忆", en: "Reload memory" }
     SettingsMemoryCandidates = "settings.memory.candidates" { zh: "待确认的记忆", en: "Memory waiting for your confirmation" }
@@ -385,6 +421,30 @@ messages! {
         zh: "数据已清除，但系统里还留着 Code Puppy 的定时启动，请再清一次",
         en: "The data was cleared, but the system still starts Code Puppy on a schedule. Clear again."
     }
+    SettingsClearKeepsKey = "settings.clear.keeps-key" {
+        zh: "macOS 钥匙串里的 com.tide.codepuppy.desktop 会留下。加密的文件删掉后它什么也打不开；不想留的话，可以在“钥匙串访问”里删掉",
+        en: "The com.tide.codepuppy.desktop entry in the macOS keychain stays. It opens nothing once the encrypted files are gone, and you can delete it in Keychain Access."
+    }
+    SettingsClearCredentialsTitle = "settings.clear.credentials.title" { zh: "清除凭证", en: "Clear credentials" }
+    SettingsClearCredentialsDetail = "settings.clear.credentials.detail" {
+        zh: "将删除登录凭证与密钥,并退出登录。\n\n会话数据不受影响。连接器(MCP)的密钥与登录仍会保留。",
+        en: "This deletes your sign-in credentials and keys and signs you out.\n\nYour chats aren’t affected. The keys and sign-ins of connectors (MCP) stay."
+    }
+    SettingsClearCredentialsConfirm = "settings.clear.credentials.confirm" { zh: "清除并登出", en: "Clear and sign out" }
+    SettingsClearDataTitle = "settings.clear.data.title" { zh: "永久删除全部数据?", en: "Permanently delete all data?" }
+    SettingsClearDataAll = "settings.clear.data.all" {
+        zh: "将删除全部数据。此操作不可撤销。",
+        en: "This deletes all data. It can’t be undone."
+    }
+    SettingsClearDataSize = "settings.clear.data.size" {
+        zh: "将删除约 {} 数据。此操作不可撤销。",
+        en: "This deletes about {} of data. It can’t be undone."
+    }
+    SettingsClearDataDetail = "settings.clear.data.detail" {
+        zh: "· 应用数据(设置/日志/密钥/凭证)\n· 当前环境安装物\n· 会话数据库、项目元数据与引擎凭证\n\n不会触碰:你的项目文件、各项目内 .codepuppy 目录、其他应用的数据与配置。",
+        en: "· App data (settings, logs, keys, credentials)\n· Everything installed in this environment\n· The chat database, project metadata and engine credentials\n\nNot touched: your project files, the .codepuppy folder in each project, and the data and configuration of other apps."
+    }
+    SettingsClearDataConfirm = "settings.clear.data.confirm" { zh: "永久删除", en: "Delete permanently" }
     SettingsClearIncomplete = "settings.clear.incomplete" {
         zh: "没有清完，剩下的内容还在这台电脑上，请再清一次",
         en: "Not everything was cleared. The rest is still on this computer. Clear again."
@@ -394,6 +454,22 @@ messages! {
         en: "Engine and capability configuration"
     }
     SettingsCapabilityApply = "settings.capability.apply" { zh: "保存能力配置", en: "Save capability configuration" }
+    SettingsCapabilityBroken = "settings.capability.broken" {
+        zh: "现有能力配置格式有误，没有生效，请在下面改好后保存",
+        en: "The capability configuration has an invalid format and isn’t in effect. Correct it below and save it."
+    }
+    SettingsCapabilityNoText = "settings.capability.no-text" {
+        zh: "现有能力配置不是文本，没有生效，请用其他应用修正这个文件",
+        en: "The capability configuration isn’t text and isn’t in effect. Correct this file in another app."
+    }
+    SettingsCapabilityInvalid = "settings.capability.invalid" {
+        zh: "能力配置格式有误，没有保存，请修正格式后再保存",
+        en: "The capability configuration has an invalid format and wasn’t saved. Correct the format and save it again."
+    }
+    SettingsCapabilityNoPlugins = "settings.capability.no-plugins" {
+        zh: "这里不能新增插件，没有保存，请去掉新增的插件后再保存",
+        en: "Plugins can’t be added here, so nothing was saved. Take out the added plugin and save again."
+    }
 
     // ── workspace, account, customization ───────────────────────────────────────────────
     WorkspaceChoose = "workspace.choose" { zh: "选择工作目录", en: "Choose a folder" }
@@ -404,6 +480,18 @@ messages! {
     WorkspaceFolderMissing = "workspace.folder.missing" {
         zh: "找不到这个文件夹，请检查后重试，或选择其他文件夹",
         en: "This folder can’t be found. Check it and try again, or choose another folder."
+    }
+    WorkspaceFolders = "workspace.folders" { zh: "工作区", en: "Workspace" }
+    WorkspaceDefaultFolder = "workspace.folder.default" { zh: "默认工作区", en: "Default workspace" }
+    WorkspaceDefaultFolderFailed = "workspace.folder.default-failed" {
+        zh: "没能建立默认工作区，请选择其他文件夹",
+        en: "The default workspace couldn’t be created. Choose another folder."
+    }
+    WorkspaceOpenProject = "workspace.open-project" { zh: "打开项目…", en: "Open project…" }
+    WorkspaceOpenProjectTitle = "workspace.open-project.title" { zh: "打开项目", en: "Open project" }
+    WorkspaceOpenProjectFailed = "workspace.open-project.failed" {
+        zh: "打开项目失败，请重试",
+        en: "Could not open the project. Try again."
     }
     WorkspaceFolderExpand = "workspace.folder.expand" { zh: "展开目录", en: "Expand folder" }
     WorkspaceFolderCollapse = "workspace.folder.collapse" { zh: "收起目录", en: "Collapse folder" }
@@ -446,7 +534,110 @@ messages! {
     WorkspaceDiffOpen = "workspace.diff.open" { zh: "打开", en: "Open" }
     WorkspaceDiffStage = "workspace.diff.stage" { zh: "暂存", en: "Stage" }
     WorkspaceDiffRevert = "workspace.diff.revert" { zh: "撤销改动", en: "Revert" }
+    WorkspacePreviewZoomFit = "workspace.preview.zoom-fit" { zh: "适合宽度", en: "Fit width" }
+    WorkspacePreviewZoomActual = "workspace.preview.zoom-actual" { zh: "原始大小", en: "Actual size" }
+    WorkspacePreviewZoomOut = "workspace.preview.zoom-out" { zh: "缩小", en: "Zoom out" }
+    WorkspacePreviewZoomIn = "workspace.preview.zoom-in" { zh: "放大", en: "Zoom in" }
+    WorkspacePreviewZoomLeast = "workspace.preview.zoom-least" { zh: "已经是最小", en: "Already at the smallest size" }
+    WorkspacePreviewZoomMost = "workspace.preview.zoom-most" { zh: "已经是最大", en: "Already at the largest size" }
+    WorkspacePreviewNotLaidOut = "workspace.preview.not-laid-out" {
+        zh: "无法还原原始版式，已改为呈现提取出的文字与表格。",
+        en: "The original layout couldn’t be shown. This is the text and tables of the document."
+    }
+    WorkspaceImageCopy = "workspace.image.copy" { zh: "复制图片", en: "Copy image" }
+    WorkspaceImageNotCopied = "workspace.image.not-copied" {
+        zh: "图片操作未完成，请重试",
+        en: "That didn’t work. Try again."
+    }
+    WorkspaceImageTooLarge = "workspace.image.too-large" {
+        zh: "图片太大，剪贴板放不下，请用“保存到…”",
+        en: "This image is too large for the clipboard. Use “Save to…” instead."
+    }
+    WorkspaceFilesShown = "workspace.files.shown" { zh: "显示哪些文件", en: "Files to show" }
+    WorkspaceFilesAll = "workspace.files.all" { zh: "全部", en: "All" }
+    WorkspaceFilesFailed = "workspace.files.failed" { zh: "没能读取这个目录。", en: "Couldn't read this folder." }
+    WorkspaceFilesEmpty = "workspace.files.empty" { zh: "这个目录是空的", en: "This folder is empty" }
+    WorkspaceFolderMenu = "workspace.folder.menu" { zh: "文件夹操作", en: "Folder actions" }
+    WorkspaceReviewLabel = "workspace.review.label" { zh: "审查", en: "Review" }
+    WorkspaceReviewShown = "workspace.review.shown" { zh: "显示哪些改动", en: "Changes to show" }
+    WorkspaceReviewAll = "workspace.review.all" { zh: "全部改动", en: "All changes" }
+    WorkspaceReviewNone = "workspace.review.none" { zh: "没有改动", en: "No changes" }
+    WorkspaceFilesProduced = "workspace.files.produced" { zh: "本次产出", en: "From this chat" }
+    WorkspaceProducedLabel = "workspace.produced.label" { zh: "本机写成", en: "Written on this Mac" }
+    WorkspaceProducedEmpty = "workspace.produced.empty" { zh: "这次对话还没有产出文件", en: "This chat hasn’t written any files yet" }
+    WorkspaceProducedFailed = "workspace.produced.failed" {
+        zh: "读不到本次对话写成的文件",
+        en: "Couldn’t read the files this chat wrote"
+    }
+    WorkspaceProducedChecked = "workspace.produced.checked" { zh: "已检查", en: "Checked" }
+    WorkspaceProducedUnchecked = "workspace.produced.unchecked" { zh: "未经结构检查", en: "Structure not checked" }
+    WorkspacePreviewIsolated = "workspace.preview.isolated" { zh: "隔离", en: "Isolated" }
+    WorkspacePreviewReading = "workspace.preview.reading" { zh: "正在读取文件内容…", en: "Reading file…" }
+    WorkspaceFileMenu = "workspace.file.menu" { zh: "文件操作", en: "File actions" }
+    WorkspaceFilePrevious = "workspace.file.previous" { zh: "上一个文件", en: "Previous file" }
+    WorkspaceFileNoPrevious = "workspace.file.no-previous" { zh: "没有上一个文件", en: "No previous file" }
+    WorkspaceFileNext = "workspace.file.next" { zh: "下一个文件", en: "Next file" }
+    WorkspaceFileNoNext = "workspace.file.no-next" { zh: "没有下一个文件", en: "No next file" }
+    WorkspaceFileOpenWindow = "workspace.file.open-window" { zh: "在独立窗口打开", en: "Open in a separate window" }
+    WorkspaceTurnLabel = "workspace.turn.label" { zh: "本回合变更", en: "Changes this turn" }
+    WorkspaceTurnFiles = "workspace.turn.files" { zh: "{count} 个文件", en: "Files: {count}" }
+    WorkspaceTurnCounts = "workspace.turn.counts" {
+        zh: "{added} 处新增、{removed} 处删除",
+        en: "{added} additions, {removed} deletions"
+    }
+    WorkspaceTurnLayout = "workspace.turn.layout" { zh: "对照视图", en: "Diff view" }
+    WorkspaceTurnUnified = "workspace.turn.unified" { zh: "统一", en: "Unified" }
+    WorkspaceTurnSplit = "workspace.turn.split" { zh: "拆分", en: "Split" }
+    WorkspaceTurnExpandAll = "workspace.turn.expand-all" { zh: "全部展开", en: "Expand all" }
+    WorkspaceTurnCollapseAll = "workspace.turn.collapse-all" { zh: "全部收起", en: "Collapse all" }
+    WorkspaceTurnAdded = "workspace.turn.added" { zh: "新增", en: "Added" }
+    WorkspaceTurnModified = "workspace.turn.modified" { zh: "修改", en: "Modified" }
+    WorkspaceTurnDeleted = "workspace.turn.deleted" { zh: "删除", en: "Deleted" }
+    WorkspaceTurnWholeFile = "workspace.turn.whole-file" { zh: "查看整份文件", en: "View the whole file" }
+    WorkspaceTurnBlock = "workspace.turn.block" { zh: "改动块", en: "Change" }
+    WorkspaceTurnPreviousBlock = "workspace.turn.previous-block" { zh: "上一处改动块", en: "Previous change" }
+    WorkspaceTurnNextBlock = "workspace.turn.next-block" { zh: "下一处改动块", en: "Next change" }
+    WorkspaceTurnUnfold = "workspace.turn.unfold" {
+        zh: "展开未更改的 {count} 行",
+        en: "Show {count} unchanged lines"
+    }
+    WorkspaceTurnNoText = "workspace.turn.no-text" {
+        zh: "此文件没有可显示的文本对照",
+        en: "This file has no text changes to show"
+    }
+    WorkspaceTurnTooLarge = "workspace.turn.too-large" { zh: "变更过大，已折叠", en: "Too large to show" }
+    WorkspaceTurnNoRepository = "workspace.turn.no-repository" {
+        zh: "这个项目还没有版本管理",
+        en: "This project isn’t under version control yet"
+    }
+    WorkspaceTurnNoRepositoryNext = "workspace.turn.no-repository.next" {
+        zh: "把项目放进版本管理后，这里会显示每一轮对话产生的改动。",
+        en: "Once it is, the changes of every turn show up here."
+    }
+    WorkspaceTurnClean = "workspace.turn.clean" { zh: "本回合没有文件变更", en: "No files changed this turn" }
+    WorkspaceTurnCleanNext = "workspace.turn.clean.next" {
+        zh: "助手在回合中修改文件后，改动会显示在这里。",
+        en: "When the assistant edits files in a turn, the changes show up here."
+    }
+    WorkspaceTurnFailed = "workspace.turn.failed" { zh: "没有读到本回合的改动", en: "The changes of this turn couldn’t be read" }
     WorkspaceTerminalNew = "workspace.terminal.new" { zh: "新建终端", en: "New terminal" }
+    WorkspaceTerminalNone = "workspace.terminal.none" { zh: "还没有终端", en: "No terminals yet" }
+    WorkspaceTerminalNoneNext = "workspace.terminal.none.next" {
+        zh: "新建一个，或在输入框里让助手替你跑命令。",
+        en: "Create one, or ask the assistant to run commands for you from the composer."
+    }
+    WorkspaceTerminalNumbered = "workspace.terminal.numbered" { zh: "终端 {number}", en: "Terminal {number}" }
+    WorkspaceTerminalRunning = "workspace.terminal.running" { zh: "运行中", en: "Running" }
+    WorkspaceTerminalIdle = "workspace.terminal.idle" { zh: "空闲", en: "Idle" }
+    WorkspaceTerminalFenced = "workspace.terminal.fenced" {
+        zh: "沙箱开启 · 你的部分终端配置可能不生效",
+        en: "Sandbox on · some of your shell config may not apply"
+    }
+    WorkspaceTerminalFencedShort = "workspace.terminal.fenced.short" { zh: "沙箱开启", en: "Sandbox on" }
+    WorkspaceTerminalFencedDetail = "workspace.terminal.fenced.detail" {
+        zh: "终端只能写入当前项目和 Code Puppy 自己的目录。你的 shell 配置里凡是要往主目录写缓存的步骤（例如补全缓存）会被拦下，而且不会报错 —— 表现通常是补全变慢或不灵。不写文件的设置（别名、提示符、PATH）照常生效。联网也一样：助手和终端只能经 Code Puppy 的出网闸门访问已登记的地址，其它地址会被拒绝并留下记录；Code Puppy 应用自身的联网（模型目录、登录、检查更新）不在这道沙箱之内，照常直连。",
+        en: "The terminal can only write inside the current project and Code Puppy's own folders. Steps in your shell config that write caches to your home folder (completion caches, for example) are blocked silently — completion may feel slow or stop working. Settings that don't write files (aliases, prompt, PATH) work as usual. Network access works the same way: the assistant and the terminal can only reach registered addresses through Code Puppy's egress gate; anything else is refused and logged. Code Puppy's own traffic (model catalog, sign-in, update checks) is outside this sandbox and connects as before."
+    }
     WorkspaceTerminalClose = "workspace.terminal.close" { zh: "关闭终端", en: "Close terminal" }
     WorkspaceFileDirty = "workspace.file.dirty" { zh: "未保存", en: "Unsaved" }
     WorkspaceFileProtected = "workspace.file.protected" { zh: "受保护", en: "Protected" }
@@ -481,6 +672,35 @@ messages! {
     WorkspaceFileElsewhere = "workspace.file.elsewhere" {
         zh: "修改还在，可以放弃修改或选择其他文件",
         en: "Your changes are still here. Discard them or choose another file."
+    }
+    WorkspaceFileOpenWith = "workspace.file.open-with" { zh: "用默认应用打开", en: "Open with default app" }
+    WorkspaceFileOpenFailed = "workspace.file.open-failed" {
+        zh: "没有打开这个文件，请重试",
+        en: "This file couldn’t be opened. Try again."
+    }
+    WorkspaceFileNoApplication = "workspace.file.no-application" {
+        zh: "没有应用能打开这个文件",
+        en: "No app can open this file."
+    }
+    WorkspaceFileQuickLook = "workspace.file.quick-look" { zh: "快速查看", en: "Quick Look" }
+    WorkspaceFileRevealInFinder = "workspace.file.reveal-in-finder" { zh: "在访达中显示", en: "Show in Finder" }
+    WorkspaceFileReveal = "workspace.file.reveal" { zh: "打开所在目录", en: "Open containing folder" }
+    WorkspaceFileSaveCopy = "workspace.file.save-copy" { zh: "保存到…", en: "Save to…" }
+    WorkspaceFileCopyFailed = "workspace.file.copy-failed" {
+        zh: "没有保存下来，请重试",
+        en: "The copy couldn’t be saved. Try again."
+    }
+    WorkspaceFileCopyRefused = "workspace.file.copy-refused" {
+        zh: "不能保存到这里，请换一个位置",
+        en: "It can’t be saved here. Choose another place."
+    }
+    WorkspaceFileCopyTaken = "workspace.file.copy-taken" {
+        zh: "那里刚多了一个同名文件，没有覆盖它，请另选名字",
+        en: "Another file has just taken that name and was left alone. Choose another name."
+    }
+    WorkspaceLinkOutside = "workspace.link.outside" {
+        zh: "这个链接指向的文件不在当前项目里",
+        en: "This link points to a file outside the current project"
     }
     WorkspaceDiskFull = "workspace.disk.full" {
         zh: "磁盘空间不足，腾出空间后再试",
@@ -518,32 +738,19 @@ messages! {
     WorkspaceAutoSaveFailed = "workspace.auto-save.failed" { zh: "没有保存下来", en: "Couldn’t save" }
     WorkspaceAutoSaveUnconfirmed = "workspace.auto-save.unconfirmed" { zh: "保存结果未确认", en: "Not sure it was saved" }
     AccountSignIn = "account.sign-in" { zh: "登录 Code Puppy", en: "Sign in to Code Puppy" }
-    AccountTitle = "account.title" { zh: "Code Puppy 账户", en: "Code Puppy account" }
     AccountSignedOutPrompt = "account.signed-out.prompt" {
         zh: "登录后即可使用 Code Puppy 模型与云能力",
         en: "Sign in to use Code Puppy models and cloud features."
     }
-    AccountEditionLabel = "account.edition.label" { zh: "服务区域", en: "Service region" }
-    AccountEditionCn = "account.edition.cn" { zh: "中国大陆", en: "Mainland China" }
-    AccountEditionIntl = "account.edition.intl" { zh: "国际版", en: "International" }
     AccountPkceWaiting = "account.pkce.waiting" {
         zh: "请在浏览器中完成登录，完成后会自动回到这里",
         en: "Finish signing in in your browser. You’ll come back here automatically."
     }
     AccountPkceCancel = "account.pkce.cancel" { zh: "取消登录", en: "Cancel sign-in" }
     AccountPkceHint = "account.pkce.hint" { zh: "浏览器页面上应显示的代码", en: "Code your browser should show" }
-    AccountIdentityLabel = "account.identity.label" { zh: "当前账户", en: "Signed in as" }
-    AccountRouteLabel = "account.route.label" { zh: "连接方式", en: "Connection" }
-    AccountRouteRelay = "account.route.relay" { zh: "平台中继", en: "Platform relay" }
-    AccountRouteDirect = "account.route.direct" { zh: "直连", en: "Direct" }
-    AccountMembershipActive = "account.membership.active" { zh: "会员有效", en: "Membership active" }
-    AccountMembershipGrace = "account.membership.grace" { zh: "会员宽限期", en: "Membership grace period" }
-    AccountMembershipSuspended = "account.membership.suspended" { zh: "会员已暂停", en: "Membership suspended" }
     AccountMembershipNone = "account.membership.none" { zh: "未开通会员", en: "No membership" }
     AccountBalanceLabel = "account.balance.label" { zh: "余额", en: "Balance" }
-    AccountBalanceUnknown = "account.balance.unknown" { zh: "余额暂不可用", en: "Balance unavailable" }
     AccountSignOut = "account.sign-out" { zh: "退出登录", en: "Sign out" }
-    AccountSwitch = "account.switch" { zh: "切换账户", en: "Switch account" }
     AccountReauthRequired = "account.reauth.required" {
         zh: "登录已失效，请重新登录",
         en: "Your sign-in has expired. Sign in again."
@@ -557,20 +764,100 @@ messages! {
         zh: "这次登录没有完成，请重新登录",
         en: "This sign-in wasn’t completed. Sign in again."
     }
+    AccountNotKept = "account.not-kept" {
+        zh: "已登录，但不确定有没有存到这台电脑，下次打开可能要重新登录",
+        en: "You’re signed in, but it may not be stored on this computer. You may have to sign in again next time."
+    }
+    AccountNotKeptKeychain = "account.not-kept.keychain" {
+        zh: "已登录，但系统钥匙串不可用，没有存下来，下次打开要重新登录",
+        en: "You’re signed in, but the system keychain isn’t available, so it wasn’t stored. You’ll have to sign in again next time."
+    }
+    AccountNotKeptFull = "account.not-kept.full" {
+        zh: "已登录，但磁盘空间不足，没有存下来，下次打开要重新登录",
+        en: "You’re signed in, but the disk is full, so it wasn’t stored. You’ll have to sign in again next time."
+    }
+    AccountNotKeptNoPermission = "account.not-kept.no-permission" {
+        zh: "已登录，但没有权限写入 Code Puppy 的数据文件夹，下次打开要重新登录",
+        en: "You’re signed in, but Code Puppy isn’t allowed to write to its data folder. You’ll have to sign in again next time."
+    }
     AccountChanged = "account.changed" {
         zh: "账户已切换，这次操作没有执行，请重试",
         en: "The account changed, so this wasn’t done. Try again."
     }
     AccountReauth = "account.reauth" { zh: "重新登录", en: "Sign in again" }
-    AccountRefresh = "account.refresh" { zh: "刷新账户状态", en: "Refresh account" }
-    AccountWalletOpen = "account.wallet.open" { zh: "打开钱包", en: "Open wallet" }
-    AccountWalletClose = "account.wallet.close" { zh: "关闭钱包", en: "Close wallet" }
     AccountWalletUnavailable = "account.wallet.unavailable" {
         zh: "当前环境暂未启用内置钱包视图，请在浏览器中打开账户页",
         en: "Built-in wallet view is unavailable; open your account in the browser."
     }
-    AccountCloudTasksLabel = "account.cloud-tasks.label" { zh: "云端任务", en: "Cloud tasks" }
-    AccountCloudEmpty = "account.cloud-tasks.empty" { zh: "暂无运行中的云端任务", en: "No active cloud tasks" }
+    AccountSignedOutTitle = "account.signed-out.title" {
+        zh: "登录后可以查看账户与用量",
+        en: "Sign in to see your account and usage"
+    }
+    AccountSignInShort = "account.sign-in.short" { zh: "登录", en: "Sign in" }
+    AccountNameless = "account.nameless" { zh: "我的账户", en: "My account" }
+    AccountFreeAllowance = "account.free-allowance" {
+        zh: "免费用户每月有免费额度",
+        en: "Free accounts have a free allowance every month"
+    }
+    AccountPlans = "account.plans" { zh: "查看套餐", en: "See plans" }
+    AccountManage = "account.manage" { zh: "管理账户", en: "Manage account" }
+    AccountTopUp = "account.top-up" { zh: "充值", en: "Top up" }
+    AccountWeekQuota = "account.week-quota" { zh: "7 天额度", en: "7-day quota" }
+    AccountSpend = "account.spend" { zh: "最近 7 日花费", en: "Spent in the last 7 days" }
+    AccountSpendTotal = "account.spend.total" { zh: "合计", en: "Total" }
+    AccountSpendNothing = "account.spend.nothing" { zh: "花费", en: "Spent" }
+    AccountToday = "account.today" { zh: "今天", en: "Today" }
+    AccountSpendChat = "account.spend.chat" { zh: "对话", en: "Chat" }
+    AccountSpendWeb = "account.spend.web" { zh: "联网搜索与读网页", en: "Web search and pages" }
+    AccountSpendVision = "account.spend.vision" { zh: "识图与视频", en: "Images and video" }
+    AccountSpendGenerate = "account.spend.generate" { zh: "生成图片与文档", en: "Made images and documents" }
+    AccountSpendDecide = "account.spend.decide" { zh: "批量判断", en: "Batch decisions" }
+    AccountSpendOther = "account.spend.other" { zh: "其它", en: "Other" }
+    AccountBills = "account.bills" { zh: "账单", en: "Bills" }
+    AccountBillsEmpty = "account.bills.empty" { zh: "还没有账单记录", en: "No bills yet" }
+    AccountBillsExport = "account.bills.export" { zh: "导出", en: "Export" }
+    AccountBillsNotExported = "account.bills.not-exported" {
+        zh: "账单没有存下来，请换个位置重试",
+        en: "The bills weren’t saved. Try another place."
+    }
+    AccountBillTime = "account.bill.time" { zh: "时间", en: "Time" }
+    AccountBillContent = "account.bill.content" { zh: "内容", en: "What for" }
+    AccountBillKind = "account.bill.kind" { zh: "类型", en: "Kind" }
+    AccountBillAmount = "account.bill.amount" { zh: "金额", en: "Amount" }
+    LedgerPayment = "account.ledger.payment" { zh: "充值", en: "Top-up" }
+    LedgerBonus = "account.ledger.bonus" { zh: "赠送", en: "Gift" }
+    LedgerSubscription = "account.ledger.subscription" { zh: "开通会员", en: "Membership" }
+    LedgerHeld = "account.ledger.held" { zh: "预扣冻结", en: "Held" }
+    LedgerSettled = "account.ledger.settled" { zh: "结算", en: "Settled" }
+    LedgerReleased = "account.ledger.released" { zh: "预扣释放", en: "Released" }
+    LedgerUsage = "account.ledger.usage" { zh: "用量结算", en: "Usage" }
+    LedgerAllowanceUsed = "account.ledger.allowance-used" { zh: "额度使用", en: "Allowance used" }
+    LedgerAllowanceReset = "account.ledger.allowance-reset" { zh: "额度重置", en: "Allowance reset" }
+    LedgerAllowanceExpired = "account.ledger.allowance-expired" { zh: "额度过期", en: "Allowance expired" }
+    LedgerDebt = "account.ledger.debt" { zh: "欠费", en: "Owed" }
+    LedgerRefund = "account.ledger.refund" { zh: "退款", en: "Refund" }
+    LedgerCorrection = "account.ledger.correction" { zh: "调整", en: "Correction" }
+    AccountServiceUnreachable = "account.service.unreachable" {
+        zh: "暂时连不上账户服务",
+        en: "The account service can’t be reached right now"
+    }
+    AccountMenu = "account.menu" { zh: "账户与偏好", en: "Account and preferences" }
+    AccountMenuReading = "account.menu.reading" { zh: "正在读取账户…", en: "Reading your account…" }
+    AccountMenuSignedIn = "account.menu.signed-in" { zh: "已登录", en: "Signed in" }
+    AccountMenuPlatform = "account.menu.platform" { zh: "平台计费", en: "Billed by Code Puppy" }
+    AccountMenuSignedOut = "account.menu.signed-out" {
+        zh: "登录后同步平台额度与云能力",
+        en: "Sign in for your allowance and the cloud"
+    }
+    AccountMenuSignIn = "account.menu.sign-in" { zh: "登录 / 注册", en: "Sign in / sign up" }
+    AccountMenuMember = "account.menu.member" { zh: "会员", en: "Membership" }
+    AccountMenuToday = "account.menu.today" { zh: "今日用量", en: "Used today" }
+    AccountMenuPlan = "account.menu.plan" { zh: "管理订阅", en: "Manage plan" }
+    AccountMenuAppearance = "account.menu.appearance" { zh: "外观", en: "Appearance" }
+    AccountMenuNotCopied = "account.menu.not-copied" { zh: "没能复制", en: "It couldn’t be copied" }
+    AccountMenuFollowsSystem = "account.menu.follows-system" { zh: "系统", en: "System" }
+    AccountMenuHelp = "account.menu.help" { zh: "帮助与反馈", en: "Help and feedback" }
+    AccountMenuCopied = "account.menu.copied" { zh: "已复制", en: "Copied" }
     CloudUnreachable = "cloud.unreachable" {
         zh: "云服务暂时连不上，请检查网络后重试",
         en: "The cloud can’t be reached. Check your connection and try again."
@@ -581,6 +868,10 @@ messages! {
         en: "This is over the cloud limit. Make it smaller and try again."
     }
     CloudRefused = "cloud.refused" { zh: "云服务没有接受这次请求", en: "The cloud didn’t accept this request." }
+    CloudAnswerUnreadable = "cloud.answer-unreadable" {
+        zh: "这个版本读不懂云服务的回答，请更新应用",
+        en: "This version doesn’t understand the cloud’s answer. Update the app."
+    }
     CustomizationEmpty = "customization.empty" { zh: "还没有安装扩展", en: "No extensions installed yet" }
     CustomizationPackagesLabel = "customization.packages.label" { zh: "已安装的扩展", en: "Installed extensions" }
     CustomizationChannelsLabel = "customization.channels.label" { zh: "扩展类型", en: "Extension types" }
@@ -616,6 +907,11 @@ messages! {
     CustomizationStatusEnabled = "customization.status.enabled" { zh: "已启用", en: "Enabled" }
     CustomizationStatusDisabled = "customization.status.disabled" { zh: "已停用", en: "Disabled" }
     CustomizationStatusPendingReload = "customization.status.pending-reload" { zh: "待生效", en: "Takes effect after reload" }
+    CustomizationWordOff = "customization.word.off" { zh: "已关闭", en: "Off" }
+    CustomizationWordApplies = "customization.word.applies" { zh: "正在生效", en: "Applying" }
+    CustomizationWordSignIn = "customization.word.sign-in" { zh: "需要登录", en: "Sign in needed" }
+    CustomizationWordConfirm = "customization.word.confirm" { zh: "需要确认", en: "Needs your approval" }
+    CustomizationWordCrashed = "customization.word.crashed" { zh: "启动异常", en: "Failed to start" }
     CustomizationConsentAllow = "customization.consent.allow" { zh: "同意并继续安装", en: "Allow and install" }
     CustomizationTestConnection = "customization.connector.test" { zh: "连接测试", en: "Test connection" }
     CustomizationConnectorHealthy = "customization.connector.healthy" { zh: "连接正常", en: "Connection healthy" }
@@ -746,6 +1042,14 @@ messages! {
     AutomationColumnResult = "automation.column.result" { zh: "结果", en: "Result" }
     AutomationColumnActions = "automation.column.actions" { zh: "操作", en: "Actions" }
     AutomationRunStopped = "automation.run.stopped" { zh: "已停止", en: "Stopped" }
+    AutomationRunWaits = "automation.run.waits" {
+        zh: "你收回了一个文件夹权限，正在进行的任务结束后，这次运行会按新的权限开始",
+        en: "You took back access to a folder. This run starts with the new permissions once the work in progress has ended."
+    }
+    AutomationRunWaited = "automation.run.waited" {
+        zh: "上次运行比计划时间晚开始：你收回了一个文件夹权限，它等到能按新的权限运行时才开始",
+        en: "The last run started later than planned: you had taken back access to a folder, and it waited until it could run with the new permissions."
+    }
     AutomationRunTimedOut = "automation.run.timed-out" { zh: "超时", en: "Timed out" }
     AutomationResultShow = "automation.result.show" { zh: "查看结果", en: "View result" }
     AutomationOpenChat = "automation.open-chat" { zh: "打开会话", en: "Open chat" }
@@ -903,6 +1207,18 @@ messages! {
         zh: "这个会话已不存在，草稿已保留，可在新会话中发送",
         en: "This session no longer exists. Your draft is kept; send it in a new session."
     }
+    ConversationUnread = "conversation.unread" {
+        zh: "对话读取失败，重新打开这个对话会再读一次",
+        en: "Couldn’t load this conversation. Open it again to read it once more."
+    }
+    ConversationSessionsUnread = "conversation.sessions.unread" {
+        zh: "历史对话读取失败，重新打开列表会再读一次",
+        en: "Couldn’t load your past chats. Open the list again to read them once more."
+    }
+    ConversationControlRefused = "conversation.control-refused" {
+        zh: "引擎没有接受这次操作，对话没有变化",
+        en: "The engine didn’t accept this. The conversation hasn’t changed."
+    }
     ConversationRejectedSelection = "conversation.rejected.selection" {
         zh: "所选模型或助手不可用，这条消息没有发送，草稿已保留",
         en: "The selected model or agent isn’t available, so this message wasn’t sent. Your draft is kept."
@@ -946,10 +1262,139 @@ messages! {
         en: "Queued. It sends when the current answer finishes."
     }
     ConversationSteered = "conversation.steered" { zh: "已插入当前回答", en: "Added to the current answer" }
+    ConversationEditResend = "conversation.edit" { zh: "编辑重发", en: "Edit and resend" }
+    ConversationEditFailed = "conversation.edit.failed" {
+        zh: "无法载入这条消息进行编辑",
+        en: "Couldn’t prepare this message for editing"
+    }
+    ComposerOffers = "composer.offers" { zh: "可以选用的内容", en: "What you can pick" }
+    ComposerPick = "composer.offers.pick" { zh: "选用", en: "Pick" }
+    ComposerNoMatches = "composer.offers.none" { zh: "无匹配", en: "No matches" }
+    ComposerChooseFiles = "composer.files.choose" { zh: "选择文件…", en: "Choose files…" }
+    ComposerCopyImage = "composer.image.pasted" { zh: "粘贴的图片.png", en: "pasted image.png" }
+    ComposerDialogFailed = "composer.files.dialog-failed" {
+        zh: "无法打开文件选择窗口，请把文件拖进来",
+        en: "The file dialog couldn’t be opened. Drop the files here instead."
+    }
+    ComposerCommandsBuiltin = "composer.group.builtin" { zh: "内置命令", en: "Built-in commands" }
+    ComposerCommandsSkills = "composer.group.skills" { zh: "技能", en: "Skills" }
+    ComposerCommandsProject = "composer.group.project" { zh: "项目", en: "Project" }
+    ComposerCommandsConnectors = "composer.group.connectors" { zh: "MCP", en: "MCP" }
+    ComposerGroupAdd = "composer.group.add" { zh: "添加", en: "Add" }
+    ComposerGroupAgents = "composer.group.agents" { zh: "助手", en: "Assistants" }
+    ComposerGroupFiles = "composer.group.files" { zh: "文件", en: "Files" }
+    ComposerGroupResources = "composer.group.resources" { zh: "MCP 资源", en: "MCP resources" }
+    ComposerGroupExtensions = "composer.group.extensions" { zh: "扩展", en: "Extensions" }
+    ComposerChangedFiles = "composer.files.changed" {
+        zh: "Git 变更文件 · 输入 @关键词搜索全部项目文件",
+        en: "Git changes · type @ and a query to search all project files"
+    }
+    ComposerSearchFiles = "composer.files.search" {
+        zh: "输入 @关键词搜索项目文件…",
+        en: "Type @ and a query to search project files…"
+    }
+    ComposerInit = "composer.command.init" {
+        zh: "初始化项目说明（生成 AGENTS.md 引导）",
+        en: "Initialize project guidance (generates AGENTS.md)"
+    }
+    ComposerReview = "composer.command.review" {
+        zh: "审查代码改动（未提交 / 分支 / PR）",
+        en: "Review code changes (uncommitted / branch / PR)"
+    }
+    ComposerAgents = "composer.command.agents" {
+        zh: "打开 Agent 管理（消息内用 @ 指派）",
+        en: "Open Agent management (assign with @ in messages)"
+    }
+    ComposerSkillCreator = "composer.command.skill-creator" { zh: "创建自定义技能", en: "Create a custom skill" }
+    ComposerAgentCreator = "composer.command.agent-creator" { zh: "创建自定义 Agent", en: "Create a custom Agent" }
+    ComposerCustomize = "composer.command.customize" {
+        zh: "配置与定制 Code Puppy（连接器 / 技能 / 治理）",
+        en: "Configure Code Puppy (connectors / skills / governance)"
+    }
+    ComposerIntegrate = "composer.command.integrate" {
+        zh: "导入外部生态内容（.claude / .agents）",
+        en: "Import external ecosystem content (.claude / .agents)"
+    }
+    ComposerWorkspace = "composer.command.workspace" {
+        zh: "总结与记忆写入默认工作区「Code Puppy」",
+        en: "Summarize and write memories to the default workspace “Code Puppy”"
+    }
+    ComposerAttachDetail = "composer.add.attach" {
+        zh: "选择图片 / PDF 作为附件",
+        en: "Choose an image or PDF attachment"
+    }
+    ComposerTerminal = "composer.add.terminal" { zh: "打开终端", en: "Open terminal" }
+    ComposerTerminalDetail = "composer.add.terminal.detail" {
+        zh: "打开终端面板（输出不会自动进入上下文）",
+        en: "Open the terminal panel (output is not added to context automatically)"
+    }
+    ComposerPlan = "composer.add.plan" { zh: "计划模式", en: "Plan mode" }
+    ComposerPlanDetail = "composer.add.plan.detail" {
+        zh: "先出方案再动手",
+        en: "Make a plan before editing (plan agent)"
+    }
+    ComposerPlanOff = "composer.add.plan-off" { zh: "关闭计划模式", en: "Turn off plan mode" }
+    ComposerPlanOffDetail = "composer.add.plan-off.detail" {
+        zh: "回到默认（build）",
+        en: "Return to the default build agent"
+    }
+    ComposerModeDetail = "composer.add.mode" { zh: "切换本会话的主档", en: "Switch the primary agent for this session" }
+    ComposerModeOn = "composer.add.mode-on" { zh: "已开启", en: "Enabled" }
+    ComposerAgentGeneral = "composer.agent.general" {
+        zh: "通用子任务：调研与多步骤执行",
+        en: "General subtask research and multi-step execution"
+    }
+    ComposerAgentExplore = "composer.agent.explore" {
+        zh: "快速探索代码库、按模式找文件",
+        en: "Quickly explore the codebase and find files by pattern"
+    }
+    ComposerExtensions = "composer.extensions" { zh: "扩展市场…", en: "Extension marketplace…" }
+    ComposerExtensionsDetail = "composer.extensions.detail" {
+        zh: "浏览连接器 / 技能 / 插件",
+        en: "Browse connectors, skills, and plugins"
+    }
+    ContextUsed = "context.used" { zh: "上下文", en: "Context" }
+    ContextFilling = "context.filling" { zh: "上下文占用", en: "What fills the context" }
+    ContextRules = "context.rules" { zh: "规则与记忆", en: "Rules and memory" }
+    ContextSkills = "context.skills" { zh: "技能", en: "Skills" }
+    ContextConversation = "context.conversation" { zh: "对话", en: "Conversation" }
+    ContextFiles = "context.files" { zh: "文件与工具结果", en: "Files and tool results" }
+    ContextLeft = "context.left" { zh: "剩余", en: "Left" }
+    ContextRule = "context.kind.rule" { zh: "规则", en: "Rule" }
+    ContextSkill = "context.kind.skill" { zh: "技能", en: "Skill" }
+    ContextConnector = "context.kind.connector" { zh: "连接器", en: "Connector" }
+    ContextMemory = "context.kind.memory" { zh: "长期记忆", en: "Long-term memory" }
+    ContextRuleIdentity = "context.rule.identity" { zh: "Code Puppy 身份", en: "Code Puppy identity" }
+    ContextRuleBehavior = "context.rule.behavior" { zh: "Code Puppy 行为规则", en: "Code Puppy response rules" }
+    ContextCompact = "context.compact" { zh: "压缩对话", en: "Compact conversation" }
+    ContextCompactFailed = "context.compact.failed" {
+        zh: "没能压缩对话，可以再试一次",
+        en: "The conversation couldn’t be compacted. You can try again."
+    }
+    ChatInfo = "chat.info" { zh: "会话信息", en: "Chat info" }
+    ChatInfoMessages = "chat.info.messages" { zh: "消息", en: "Messages" }
+    ChatInfoQuestions = "chat.info.questions" { zh: "你的提问", en: "Your questions" }
+    ChatInfoToolCalls = "chat.info.tool-calls" { zh: "工具调用", en: "Tool calls" }
+    ChatInfoInput = "chat.info.input" { zh: "输入用量", en: "Input usage" }
+    ChatInfoOutput = "chat.info.output" { zh: "输出用量", en: "Output usage" }
+    ChatInfoStarted = "chat.info.started" { zh: "开始", en: "Started" }
+    ChatInfoUpdated = "chat.info.updated" { zh: "最近更新", en: "Last updated" }
+    ChatInfoGone = "chat.info.gone" { zh: "找不到这个会话", en: "This chat can’t be found" }
+    ChatInfoUnread = "chat.info.unread" { zh: "暂时读不到会话信息", en: "The chat info can’t be read right now" }
+    ChatExport = "chat.export" { zh: "导出会话", en: "Export chat" }
+    ChatExportMarkdown = "chat.export.markdown" { zh: "导出 Markdown", en: "Export Markdown" }
+    ChatExportJson = "chat.export.json" { zh: "导出 JSON", en: "Export JSON" }
+    ChatExportFailed = "chat.export.failed" { zh: "没能导出", en: "The export failed" }
+    ConversationReverted = "conversation.reverted" { zh: "已回退到检查点", en: "Reverted to a checkpoint" }
+    ConversationRevertedUndo = "conversation.reverted.undo" { zh: "撤销回退", en: "Undo" }
     ConversationStop = "conversation.stop" { zh: "停止回答", en: "Stop answering" }
     ConversationEngineStuck = "conversation.engine-stuck" {
-        zh: "上一个引擎还没有退出，没有发送，请复制草稿后重新打开应用",
-        en: "The previous engine hasn’t quit, so nothing was sent. Copy your draft, then reopen the app."
+        zh: "上一个引擎还没有退出，没有发送，请重新打开应用，文字会保留",
+        en: "The previous engine hasn’t quit, so nothing was sent. Reopen the app; your text is kept."
+    }
+    ConversationEngineUnconfirmed = "conversation.engine-unconfirmed" {
+        zh: "还不能确认上一个引擎已退出，没有发送，草稿已保留，请再发送一次",
+        en: "Couldn’t confirm that the previous engine quit, so nothing was sent. Your draft is kept; send it again."
     }
     ConversationAttachmentUnusable = "conversation.attachment.unusable" {
         zh: "这不是可以添加的文件，请选择其他文件",
@@ -974,8 +1419,87 @@ messages! {
     ConversationSessionsLabel = "conversation.sessions.label" { zh: "历史对话", en: "Past chats" }
     ConversationSessionsSearch = "conversation.sessions.search" { zh: "搜索对话", en: "Search chats" }
     ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }
+
+    HomeGreeting = "home.greeting" { zh: "我们要处理什么？", en: "What shall we work on?" }
+
+    // The sidebar with the chats of every project (`shell/chat-sidebar.tsx` of the released client).
+    ShellProjects = "shell.projects" { zh: "项目", en: "Projects" }
+    ShellProjectAdd = "shell.project.add" { zh: "添加项目", en: "Add project" }
+    ShellProjectNewChat = "shell.project.new-chat" { zh: "在此项目新建对话", en: "New chat in this project" }
+    ShellProjectActions = "shell.project.actions" { zh: "{} 的操作", en: "Actions for {}" }
+    ShellProjectArchive = "shell.project.archive" { zh: "归档项目", en: "Archive project" }
+    ShellProjectsArchived = "shell.projects.archived" { zh: "已归档 {} 个项目", en: "Archived projects: {}" }
+    ShellProjectRestore = "shell.project.restore" { zh: "恢复「{}」", en: "Restore “{}”" }
+    ShellProjectsRestore = "shell.projects.restore" { zh: "全部恢复", en: "Restore all" }
+    ShellChatsMore = "shell.chats.more" { zh: "显示另外 {} 个", en: "Show {} more" }
+    ShellChatsFailed = "shell.chats.failed" { zh: "读不到项目与对话", en: "Projects and chats could not be read" }
+    ShellChatsNone = "shell.chats.none" { zh: "还没有对话", en: "No chats yet" }
+    ShellCustomize = "shell.customize" { zh: "定制", en: "Customize" }
+    ShellPackages = "shell.packages" { zh: "已安装扩展包", en: "Installed packages" }
+    ShellPackagesLoading = "shell.packages.loading" { zh: "读取中…", en: "Reading…" }
+    ShellPackagesFailed = "shell.packages.failed" { zh: "读不到已安装列表", en: "The installed packages could not be read" }
+    ShellPackagesNone = "shell.packages.none" { zh: "还没有安装扩展包", en: "No packages installed yet" }
+    ShellPackageOfProject = "shell.package.of-project" { zh: "本项目", en: "This project" }
+    ShellAutomationsFailed = "shell.automations.failed" { zh: "{} 个任务上次运行失败", en: "Last run failed: {}" }
+    ShellRetry = "shell.retry" { zh: "重试", en: "Try again" }
+    ShellChatRunning = "shell.chat.running" { zh: "正在回答", en: "Answering" }
+    ShellChatActions = "shell.chat.actions" { zh: "对话操作", en: "Chat actions" }
+    ShellChatRename = "shell.chat.rename" { zh: "重命名", en: "Rename" }
+    ShellChatCopy = "shell.chat.copy" { zh: "复制对话内容", en: "Copy chat" }
+    ShellChatDelete = "shell.chat.delete" { zh: "删除", en: "Delete" }
+    ShellAgeNow = "shell.age.now" { zh: "刚刚", en: "now" }
+    ShellAgeMinutes = "shell.age.minutes" { zh: "{} 分钟", en: "{} min" }
+    ShellAgeHours = "shell.age.hours" { zh: "{} 小时", en: "{} h" }
+    ShellAgeYesterday = "shell.age.yesterday" { zh: "昨天", en: "yesterday" }
+    ShellAgeDays = "shell.age.days" { zh: "{} 天", en: "{} d" }
+    ShellRenameTitle = "shell.rename.title" { zh: "重命名对话", en: "Rename chat" }
+    ShellRenameField = "shell.rename.field" { zh: "名称", en: "Name" }
+    ShellRenameFailed = "shell.rename.failed" { zh: "改名没有成功,可以再试一次", en: "The chat was not renamed. Try again." }
+    ShellDeleteTitle = "shell.delete.title" { zh: "删除这个对话?", en: "Delete this chat?" }
+    ShellDeleteDetail = "shell.delete.detail" { zh: "「{}」和它的全部消息会被删除。", en: "“{}” and all of its messages will be deleted." }
+    ShellDeleteFailed = "shell.delete.failed" { zh: "删除没有成功,可以再试一次", en: "The chat was not deleted. Try again." }
+    ShellCopyUnread = "shell.copy.unread" { zh: "没能取到对话内容", en: "The chat could not be read" }
+    ShellCopyFailed = "shell.copy.failed" { zh: "没能写入剪贴板", en: "The chat could not be copied" }
+    ShellSaidByUser = "shell.said-by.user" { zh: "用户", en: "User" }
+    ShellSaidByAssistant = "shell.said-by.assistant" { zh: "助手", en: "Assistant" }
+    ShellCopied = "shell.copied" { zh: "已复制对话内容", en: "Chat copied" }
+    ShellSave = "shell.save" { zh: "保存", en: "Save" }
+    ShellBack = "shell.back" { zh: "返回", en: "Back" }
+    ShellSearch = "shell.search" { zh: "搜索…", en: "Search…" }
+    ShellGoneTitle = "shell.gone.title" { zh: "这个对话已不存在", en: "This chat no longer exists" }
+    ShellGoneDetail = "shell.gone.detail" {
+        zh: "它可能已被删除,或在另一台引擎上。",
+        en: "It may have been deleted, or it is on another engine."
+    }
+    ShellGoneHome = "shell.gone.home" { zh: "回到首页", en: "Go to home" }
+    PaletteTitle = "palette.title" { zh: "搜索与命令", en: "Search and commands" }
+    PaletteHint = "palette.hint" {
+        zh: "搜索对话、文件、扩展、设置与操作",
+        en: "Search chats, files, extensions, settings and actions"
+    }
+    PaletteResults = "palette.results" { zh: "结果", en: "Results" }
+    PaletteStart = "palette.start" { zh: "输入以搜索", en: "Type to search" }
+    PaletteSearching = "palette.searching" { zh: "正在搜索…", en: "Searching…" }
+    PaletteNothing = "palette.nothing" { zh: "没有找到匹配的内容", en: "Nothing found" }
+    PaletteFailed = "palette.failed" { zh: "没能搜索项目文件", en: "Project files could not be searched" }
+    PaletteChoose = "palette.choose" { zh: "选择", en: "Choose" }
+    PaletteOpen = "palette.open" { zh: "打开", en: "Open" }
+    PaletteSettings = "palette.settings" { zh: "设置", en: "Settings" }
+    PaletteChats = "palette.chats" { zh: "对话", en: "Chats" }
+    PaletteFiles = "palette.files" { zh: "项目文件", en: "Project files" }
+    PaletteExtensions = "palette.extensions" { zh: "扩展", en: "Extensions" }
+    PaletteCommands = "palette.commands" { zh: "快捷操作", en: "Actions" }
+    PaletteFileOpens = "palette.file-opens" { zh: "在右栏预览", en: "Opens beside the chat" }
+    PaletteInProject = "palette.in-project" { zh: "本项目", en: "This project" }
+    PaletteInstalled = "palette.installed" { zh: "已安装", en: "Installed" }
+    PaletteOpenProject = "palette.open-project" { zh: "打开项目", en: "Open project" }
+    PaletteOpenSettings = "palette.open-settings" { zh: "打开设置", en: "Open settings" }
+    PaletteToChat = "palette.to-chat" { zh: "切到对话", en: "Go to chats" }
+    PaletteToExtensions = "palette.to-extensions" { zh: "切到定制中心", en: "Go to customize" }
+    PaletteToAutomations = "palette.to-automations" { zh: "切到自动化", en: "Go to automations" }
     ElicitationSubmit = "conversation.elicitation.submit" { zh: "提交回答", en: "Submit answer" }
     ElicitationCancel = "conversation.elicitation.cancel" { zh: "取消提问", en: "Cancel question" }
+    ElicitationOpenPage = "conversation.elicitation.open-page" { zh: "打开网页", en: "Open page" }
     ElicitationTimedOut = "conversation.elicitation.timed-out" { zh: "提问已超时", en: "The question timed out" }
     ToolProvenanceCloud = "tool.provenance.cloud" { zh: "Code Puppy 云能力", en: "Code Puppy cloud" }
     ToolProvenanceBuiltin = "tool.provenance.builtin" { zh: "内置工具", en: "Built-in tool" }
@@ -1018,6 +1542,14 @@ messages! {
         zh: "这个位置受保护，不能授权写入",
         en: "This location is protected and can’t be opened for writing."
     }
+    ApprovalNotTaken = "approval.not-taken" {
+        zh: "还没有允许，请求还在等，请重新回答",
+        en: "Nothing was allowed yet. The request is still waiting; answer it again."
+    }
+    ApprovalFolderClosed = "approval.folder-closed" {
+        zh: "这个文件夹不能单独放开，请求还在等，可以拒绝后换一个位置",
+        en: "This folder can’t be opened on its own. The request is still waiting; you can deny it and use another place."
+    }
 
     // ── permission tiers ────────────────────────────────────────────────────────────────
     PermissionTierLabel = "permission.tier.label" { zh: "会话权限", en: "Session permissions" }
@@ -1052,19 +1584,37 @@ messages! {
     // ── commands ────────────────────────────────────────────────────────────────────────
     CommandThemeToggle = "command.theme.toggle" { zh: "切换浅色与深色", en: "Toggle light and dark" }
     CommandWindowNew = "command.window.new" { zh: "新建窗口", en: "New Window" }
+    CommandSidebarToggle = "command.sidebar.toggle" { zh: "显示或隐藏左栏", en: "Show or hide the left sidebar" }
+    CommandRailToggle = "command.rail.toggle" { zh: "显示或隐藏右栏", en: "Show or hide the right sidebar" }
+    CommandGoBack = "command.go.back" { zh: "后退", en: "Back" }
+    CommandGoForward = "command.go.forward" { zh: "前进", en: "Forward" }
+    CommandZoomReset = "command.zoom.reset" { zh: "实际大小", en: "Actual Size" }
+    CommandZoomIn = "command.zoom.in" { zh: "放大", en: "Zoom In" }
+    CommandZoomOut = "command.zoom.out" { zh: "缩小", en: "Zoom Out" }
+    CommandFullScreen = "command.full-screen" { zh: "切换全屏显示", en: "Toggle Full Screen" }
 
     // ── native menus ────────────────────────────────────────────────────────────────────
     MenuFile = "menu.file" { zh: "文件", en: "File" }
     MenuEdit = "menu.edit" { zh: "编辑", en: "Edit" }
     MenuView = "menu.view" { zh: "视图", en: "View" }
     MenuWindow = "menu.window" { zh: "窗口", en: "Window" }
+    MenuAbout = "menu.app.about" { zh: "关于 Code Puppy", en: "About Code Puppy" }
+    MenuServices = "menu.app.services" { zh: "服务", en: "Services" }
+    MenuHide = "menu.app.hide" { zh: "隐藏 Code Puppy", en: "Hide Code Puppy" }
+    MenuHideOthers = "menu.app.hide-others" { zh: "隐藏其他", en: "Hide Others" }
+    MenuShowAll = "menu.app.show-all" { zh: "全部显示", en: "Show All" }
+    MenuQuit = "menu.app.quit" { zh: "退出 Code Puppy", en: "Quit Code Puppy" }
     EditUndo = "menu.edit.undo" { zh: "撤销", en: "Undo" }
     EditRedo = "menu.edit.redo" { zh: "重做", en: "Redo" }
     EditCut = "menu.edit.cut" { zh: "剪切", en: "Cut" }
     EditCopy = "menu.edit.copy" { zh: "复制", en: "Copy" }
     EditPaste = "menu.edit.paste" { zh: "粘贴", en: "Paste" }
     EditSelectAll = "menu.edit.select-all" { zh: "全选", en: "Select All" }
+    LinkOpen = "menu.link.open" { zh: "打开链接", en: "Open Link" }
+    LinkCopy = "menu.link.copy" { zh: "复制链接", en: "Copy Link" }
     WindowMinimize = "menu.window.minimize" { zh: "最小化", en: "Minimize" }
+    WindowMaximize = "menu.window.maximize" { zh: "最大化", en: "Maximize" }
+    WindowAllToFront = "menu.window.all-to-front" { zh: "前置全部窗口", en: "Bring All to Front" }
     WindowClose = "menu.window.close" { zh: "关闭窗口", en: "Close Window" }
 
     // ── words of the components ─────────────────────────────────────────────────────────
@@ -1084,6 +1634,10 @@ messages! {
     CommonPressKeys = "common.press-keys" { zh: "按下新的组合", en: "Press the new keys" }
     CommonChoose = "common.choose" { zh: "请选择", en: "Choose" }
     CommonLocation = "common.location" { zh: "位置", en: "Location" }
+    CommonCopy = "common.copy" { zh: "复制", en: "Copy" }
+    CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }
+    CodeCopy = "code.copy" { zh: "复制代码", en: "Copy code" }
+    AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
     StatusIdle = "status.idle" { zh: "空闲", en: "Idle" }
     StatusPending = "status.pending" { zh: "等待中", en: "Waiting" }
@@ -1225,28 +1779,46 @@ impl Message {
     }
 }
 
+/// `number` with a comma between thousands.
+pub fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut shown = String::with_capacity(digits.len() + digits.len() / 3);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            shown.push(',');
+        }
+        shown.push(digit);
+    }
+    shown
+}
+
+/// `fen` in yuan: `¥1,234.50`.
+pub fn yuan(fen: u64) -> String {
+    format!("¥{}.{:02}", grouped(fen / 100), fen % 100)
+}
+
 /// A money amount as shown to the user, from integer minor units (never through a float):
-/// `¥12.34`, `$0.05`, `-¥1.00`; currencies without a symbol here read `12.34 EUR`. The same in
+/// `¥1,234.50`, `$0.05`, `−¥1.00`; currencies without a symbol here read `12.34 EUR`. The same in
 /// every locale.
 pub fn format_money(money: &MoneyMinor) -> String {
     let code = money.currency.as_str();
-    let decimals: u32 = match code {
-        "JPY" | "KRW" => 0,
-        _ => 2,
-    };
     let magnitude = money.amount_minor.unsigned_abs();
-    let sign = if money.amount_minor < 0 { "-" } else { "" };
-    let number = if decimals == 0 {
-        magnitude.to_string()
-    } else {
-        let scale = 10u64.pow(decimals);
-        format!("{}.{:0width$}", magnitude / scale, magnitude % scale, width = decimals as usize)
+    let sign = if money.amount_minor < 0 { "−" } else { "" };
+    let number = match code {
+        "JPY" | "KRW" => grouped(magnitude),
+        _ => format!("{}.{:02}", grouped(magnitude / 100), magnitude % 100),
     };
     match code {
         "CNY" => format!("{sign}¥{number}"),
         "USD" => format!("{sign}${number}"),
         _ => format!("{sign}{number} {code}"),
     }
+}
+
+/// [`format_money`] of what an amount was changed by: `+¥1,234.50`.
+pub fn format_change(money: &MoneyMinor) -> String {
+    let sign = if money.amount_minor > 0 { "+" } else { "" };
+    format!("{sign}{}", format_money(money))
 }
 
 /// The catalog of one locale.
@@ -1272,6 +1844,11 @@ impl I18nCatalog {
         }
     }
 
+    /// Text of `message`, which leaves a place open for `words`.
+    pub fn filled(&self, message: Message, words: &str) -> String {
+        self.text(message).replacen("{}", words, 1)
+    }
+
     /// Text of a typed key, `None` when no message has that key.
     pub fn resolve(&self, key: &I18nKey) -> Option<&'static str> {
         self.resolve_str(key.as_str())
@@ -1292,6 +1869,77 @@ impl I18nCatalog {
         match self.locale {
             Locale::ZhCn => format!("{font_size} 磅"),
             Locale::EnUs => format!("{font_size} pt"),
+        }
+    }
+
+    /// What the next prompt of a chat that was taken back does to the `count` messages after that point.
+    pub fn discarded_messages(&self, count: usize) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("发送后将丢弃此后 {count} 条消息。"),
+            Locale::EnUs => format!("{count} later message(s) will be discarded when you send."),
+        }
+    }
+
+    /// Why a chat cannot plan while its `tier` works as an agent of its own.
+    pub fn tier_has_its_agent(&self, tier: PermissionTier) -> String {
+        let tier = self.text(Message::permission_tier(tier));
+        match self.locale {
+            Locale::ZhCn => format!("「{tier}」权限档固定使用它自己的 Agent"),
+            Locale::EnUs => format!("The “{tier}” permission profile uses its own agent"),
+        }
+    }
+
+    /// An amount of what goes to a model or comes from it, short enough to compare.
+    pub fn amount(&self, amount: u64) -> String {
+        let grouped = || {
+            let digits = amount.to_string();
+            let groups: Vec<&str> =
+                digits.as_bytes().rchunks(3).rev().filter_map(|of| std::str::from_utf8(of).ok()).collect();
+            groups.join(",")
+        };
+        let (unit, name) = match self.locale {
+            Locale::ZhCn => (10_000, " 万"),
+            Locale::EnUs => (1_000, "k"),
+        };
+        match amount {
+            0..10_000 => grouped(),
+            _ if amount >= 100 * unit => format!("{}{name}", (amount + unit / 2) / unit),
+            _ => format!("{:.1}{name}", amount as f64 / unit as f64),
+        }
+    }
+
+    /// How much of `window` is `used`; `None` when it is not known how much there is.
+    pub fn used_of(&self, used: u64, window: Option<u64>) -> String {
+        let (used, window) = (self.amount(used), window.map(|window| self.amount(window)));
+        match (self.locale, window) {
+            (Locale::ZhCn, Some(window)) => format!("已用 {used} / 共 {window}"),
+            (Locale::ZhCn, None) => format!("已用 {used}"),
+            (Locale::EnUs, Some(window)) => format!("{used} of {window} used"),
+            (Locale::EnUs, None) => format!("{used} used"),
+        }
+    }
+
+    /// Where an export is now.
+    pub fn exported_to(&self, path: &str) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("已导出 {path}"),
+            Locale::EnUs => format!("Exported {path}"),
+        }
+    }
+
+    /// The chat works as the user's agent `name`.
+    pub fn agent_mode(&self, name: &str) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("{name} 模式"),
+            Locale::EnUs => format!("{name} mode"),
+        }
+    }
+
+    /// What is still to do with a resource of the connector `server` whose address has gaps.
+    pub fn resource_template(&self, server: &str) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("{server} · 模板，发送前先填好花括号里的值"),
+            Locale::EnUs => format!("{server} · template, fill in the braces before sending"),
         }
     }
 
@@ -1349,6 +1997,8 @@ impl I18nCatalog {
             | Node::Code { .. }
             | Node::RasterImage { .. }
             | Node::NativeRegion { .. }
+            | Node::NativePage { .. }
+            | Node::Terminal { .. }
             | Node::ApprovalBanner { .. } => {}
             Node::Heading { message, .. }
             | Node::Notice { message, .. }
@@ -1358,6 +2008,10 @@ impl I18nCatalog {
             | Node::Textbox { message, .. } => check(message),
             Node::Section { title_message, .. } => check(title_message),
             Node::VirtualList { label_message, .. } => check(label_message),
+            Node::Diff { label_message, rows, .. } => {
+                check(label_message);
+                rows.iter().filter_map(crate::DiffRow::message_key).for_each(check);
+            }
             Node::ActionList { label_message, buttons, .. } => {
                 check(label_message);
                 buttons.iter().for_each(|button| check(button.message));
@@ -1367,14 +2021,7 @@ impl I18nCatalog {
                 check(placeholder_message);
             }
             Node::Badge { label, .. } => label.message_key().into_iter().for_each(check),
-            Node::Head { title, buttons, .. } => {
-                title.message_key().into_iter().for_each(&mut check);
-                buttons.iter().for_each(|button| check(button.message));
-            }
-            Node::NavList { label_message, entries, .. } => {
-                check(label_message);
-                entries.iter().filter_map(|entry| entry.label.message_key()).for_each(check);
-            }
+            Node::Sidebar(sidebar) => sidebar.messages().into_iter().for_each(check),
             Node::Listbox { message: label, choices, .. } | Node::Tabs { label_message: label, tabs: choices, .. } => {
                 check(label);
                 choices.iter().filter_map(crate::Choice::message_key).for_each(check);
@@ -1386,6 +2033,9 @@ impl I18nCatalog {
             }),
         }
         node.children().iter().for_each(|child| self.collect_missing(child, missing));
+        if let Node::Sidebar(sidebar) = node {
+            sidebar.nodes().into_iter().for_each(|part| self.collect_missing(part, missing));
+        }
     }
 }
 
@@ -1410,6 +2060,18 @@ mod tests {
             }
             assert_eq!(Message::from_key(message.key()), Some(message));
         }
+    }
+
+    #[test]
+    fn an_amount_is_short_and_grouped_as_the_language_does() {
+        let of = |locale| move |amount| I18nCatalog::new(locale).amount(amount);
+        let (zh, en) = (of(Locale::ZhCn), of(Locale::EnUs));
+        assert_eq!([zh(0), zh(950), zh(9_999)], ["0", "950", "9,999"]);
+        assert_eq!([zh(10_000), zh(128_400), zh(1_234_567)], ["1.0 万", "12.8 万", "123 万"]);
+        assert_eq!([en(9_999), en(12_345), en(200_000)], ["9,999", "12.3k", "200k"]);
+        let used = |locale, window| I18nCatalog::new(locale).used_of(12_000, window);
+        assert_eq!(used(Locale::ZhCn, Some(200_000)), "已用 1.2 万 / 共 20.0 万");
+        assert_eq!([used(Locale::ZhCn, None), used(Locale::EnUs, None)], ["已用 1.2 万", "12.0k used"]);
     }
 
     #[test]
@@ -1497,12 +2159,14 @@ mod tests {
         let money = |amount, code| MoneyMinor::new(amount, CurrencyCode::parse(code).unwrap());
         assert_eq!(format_money(&money(1234, "CNY")), "¥12.34");
         assert_eq!(format_money(&money(5, "USD")), "$0.05");
-        assert_eq!(format_money(&money(-100, "CNY")), "-¥1.00");
+        assert_eq!(format_money(&money(-100, "CNY")), "−¥1.00");
         assert_eq!(format_money(&money(0, "CNY")), "¥0.00");
         assert_eq!(format_money(&money(1999, "EUR")), "19.99 EUR");
-        assert_eq!(format_money(&money(1500, "JPY")), "1500 JPY");
-        assert_eq!(format_money(&money(i64::MIN, "USD")), "-$92233720368547758.08");
-        assert_eq!(format_money(&money(250_000, "USD")), "$2500.00");
+        assert_eq!(format_money(&money(1500, "JPY")), "1,500 JPY");
+        assert_eq!(format_money(&money(i64::MIN, "USD")), "−$92,233,720,368,547,758.08");
+        assert_eq!(format_money(&money(250_000, "USD")), "$2,500.00");
+        assert_eq!(yuan(123_450), "¥1,234.50");
+        assert_eq!([5, 0, -5].map(|amount| format_change(&money(amount, "CNY"))), ["+¥0.05", "¥0.00", "−¥0.05"]);
     }
 
     #[test]
@@ -1514,10 +2178,6 @@ mod tests {
         assert_eq!(zh.text(Message::risk(RiskClassification::High)), "高风险");
         assert_eq!(en.text(Message::risk(RiskClassification::High)), "High risk");
         assert_eq!(zh.text(Message::ToolProvenanceCloud), "Code Puppy 云能力");
-        assert_eq!(zh.text(Message::AccountEditionCn), "中国大陆");
-        assert_eq!(zh.text(Message::AccountEditionIntl), "国际版");
-        assert_eq!(zh.text(Message::AccountRouteRelay), "平台中继");
-        assert_eq!(zh.text(Message::AccountRouteDirect), "直连");
         assert_eq!(zh.text(Message::CustomizationSkills), "技能");
         assert_eq!(zh.text(Message::CustomizationAgents), "助手");
         assert_eq!(zh.text(Message::CustomizationConnectors), "连接器");
@@ -1582,11 +2242,6 @@ mod tests {
         let zh = I18nCatalog::new(Locale::ZhCn);
         let en = I18nCatalog::new(Locale::EnUs);
         for (message, chinese, english) in [
-            (Message::AccountWalletOpen, "打开钱包", "Open wallet"),
-            (Message::AccountWalletClose, "关闭钱包", "Close wallet"),
-            (Message::AccountRefresh, "刷新账户状态", "Refresh account"),
-            (Message::AccountCloudTasksLabel, "云端任务", "Cloud tasks"),
-            (Message::AccountCloudEmpty, "暂无运行中的云端任务", "No active cloud tasks"),
             (
                 Message::AccountWalletUnavailable,
                 "当前环境暂未启用内置钱包视图，请在浏览器中打开账户页",

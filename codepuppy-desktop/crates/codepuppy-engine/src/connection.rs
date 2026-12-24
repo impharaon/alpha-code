@@ -18,7 +18,8 @@ use codepuppy_contracts::entities::{
     ServerOwner, SessionId, WslPathMapping,
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
-use codepuppy_session::{HistorySnapshot, ListedChat};
+use codepuppy_session::{ChatListing, HistorySnapshot};
+use codepuppy_workspace::{ToolWrite, TurnPatch};
 use serde_json::json;
 
 use crate::client::wire::lock;
@@ -31,7 +32,10 @@ use crate::sse::{EngineApproval, EngineElicitation, EngineEventStream, EngineSub
 
 pub(crate) mod connectors;
 pub(crate) mod directories;
+mod files;
 pub(crate) mod history;
+mod offers;
+mod records;
 
 pub use self::connectors::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInState,
@@ -258,9 +262,19 @@ impl EngineConnectionHandle {
         history::fetch(self, session)
     }
 
-    /// The conversations the engine keeps in `directory`, the latest first.
-    pub fn list_chats(&self, directory: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
-        history::list(self, directory)
+    /// Every project the engine keeps with the conversations in it, the latest first.
+    pub fn list_chats(&self) -> Result<ChatListing, EngineReadError> {
+        history::list(self)
+    }
+
+    /// What the last turn of `session` changed in the files of its folder.
+    pub fn turn_changes(&self, session: &SessionId) -> Result<Vec<TurnPatch>, EngineReadError> {
+        history::turn_changes(self, session)
+    }
+
+    /// What the tools of `session` and of the subagents it sent out wrote.
+    pub fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+        history::tool_writes(self, session)
     }
 
     /// The approvals a session waits for, as after events were missed.

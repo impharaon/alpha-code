@@ -8,8 +8,9 @@
 //! starts is the world around them ([`scene`]): the models, the platform, the key store and the folder. A start
 //! knows of the one before it what lies on the disk, and which sessions to expect there.
 //!
-//! The engine is the one of this repository. In front of its port stands a [door](DOOR), which writes down what the
-//! engine is asked and can be told to break the network: nothing in the host is replaced for that.
+//! The engine is the one of this repository, or that of a candidate (`tests/support/candidate.rs`). In front of its
+//! port stands a [door](DOOR), which writes down what the engine is asked and can be told to break the network:
+//! nothing in the host is replaced for that.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -19,6 +20,8 @@ mod candidate;
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -180,10 +183,9 @@ impl Shared {
         Door { log: self.folder.join("asked-of-the-engine"), away: self.folder.join("away") }
     }
 
-    /// The engine of this repository behind its door.
+    /// The engine behind its door.
     fn engine(&self) -> EngineInstall {
-        let (engine, source) = engine_of(&self.folder);
-        assert_eq!(source, "repository", "these scenes are about the engine of the sources");
+        let (engine, _) = engine_of(&self.folder);
         let Door { log, away } = self.door();
         let entry = self.folder.join("app/door.ts");
         let names = json!([engine.entry, log, away]);
@@ -234,7 +236,7 @@ fn scene(name: &str, starts: &[fn(Run, &Shared)]) {
     let mut processes = vec![std::process::id()];
     for phase in 1..=starts.len() {
         let mut program = Command::new(std::env::current_exe().unwrap());
-        program
+        home::live_in(&mut program, &shared.folder.join("home"))
             .args([name, "--exact", "--nocapture", "--test-threads=1"])
             .env(PHASE, phase.to_string())
             .env(SHARED, serde_json::to_string(&shared).unwrap())
@@ -297,12 +299,6 @@ fn is_idle(rt: &Runtime<WindowShell>) -> bool {
     status == Some(ExecutionStatus::Idle) && host.pending_background_jobs() == 0
 }
 
-/// The texts of the chat a window shows, from the first to the last.
-fn rows(rt: &Runtime<WindowShell>) -> Vec<String> {
-    let rows = drawn(rt).into_iter();
-    rows.filter(|(key, _)| key.starts_with("conversation/item-") && key.ends_with(":body")).map(|row| row.1).collect()
-}
-
 impl<'a> Run<'a> {
     /// The application was started and has a window. Nothing is drawn yet.
     fn start(machine: &'a Machine) -> Self {
@@ -357,7 +353,7 @@ impl<'a> Run<'a> {
         choose(&mut self.rt, "models/picker-option-platform", FLASH.0);
         go(&mut self.rt, Surface::Workspace);
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
-        press(&mut self.rt, "workspace/choose");
+        press(&mut self.rt, "workspace/open-folder");
         self.wait("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
         go(&mut self.rt, Surface::Conversation);
     }

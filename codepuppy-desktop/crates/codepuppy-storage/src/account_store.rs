@@ -96,7 +96,8 @@ impl CredentialFileStore {
     fn sealed(&self, plaintext: &Value) -> Result<Vec<u8>, MutationFailure<StorageFailure>> {
         let bytes = serde_json::to_vec(plaintext).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
         // No key store: refuse rather than write a login credential in plaintext.
-        let sealed = self.sealer.seal(&bytes).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        let sealed =
+            self.sealer.seal(&bytes).map_err(|_| MutationFailure::definite(StorageFailure::KeyStoreUnavailable))?;
         let envelope = json!({ "v": ENVELOPE_VERSION, "enc": encode_base64(&sealed) });
         serde_json::to_vec(&envelope).map_err(|_| MutationFailure::definite(StorageFailure::Other))
     }

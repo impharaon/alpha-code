@@ -204,6 +204,18 @@ fn a_clear_gives_up_on_what_never_comes_to_rest() {
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
 }
 
+/// The data root is empty and the account could not say that a credential went: whoever asked hears of it.
+#[test]
+fn a_credential_that_may_be_left_behind_is_told_with_the_data_root_emptied() {
+    let mut clearing = Clearing::new();
+    let ticket = clearing.press();
+    clearing.begin_wipe(ticket);
+    let emptied = Some(Emptied { removed: Ok(()), domains: first_run() });
+    let effects = clearing.settle(ticket, StepEnded::Wiped { credentials_gone: false, emptied });
+    assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
+    assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
+}
+
 /// Something runs again as the wipe begins. The first time nothing was removed, and the windows go on with what
 /// they had; once the data root was emptied they show what is left.
 #[test]
@@ -211,7 +223,7 @@ fn a_wipe_that_finds_something_running_removes_nothing_and_can_be_repeated() {
     let mut clearing = Clearing::new();
     let ticket = clearing.press();
     clearing.begin_wipe(ticket);
-    let effects = clearing.settle(ticket, StepEnded::Kept { domains: None });
+    let effects = clearing.settle(ticket, StepEnded::Kept { subsystem: ClearSubsystem::EngineSidecars, domains: None });
     assert!(matches!(&effects[..], [ClearEffect::Return, ClearEffect::Tell(..)]) && is_told(&effects, None));
     let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
     assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&stopped_at), NOT_STARTED));
@@ -221,7 +233,8 @@ fn a_wipe_that_finds_something_running_removes_nothing_and_can_be_repeated() {
     clearing.around.submitted += 1;
     let effects = clearing.settle(ticket, wiped());
     assert!(matches!(&effects[..], [ClearEffect::Leave { again: true }, ClearEffect::Wipe(step)] if step.again));
-    let effects = clearing.settle(ticket, StepEnded::Kept { domains: Some(first_run()) });
+    let effects = clearing
+        .settle(ticket, StepEnded::Kept { subsystem: ClearSubsystem::BackgroundWriters, domains: Some(first_run()) });
     assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
     assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
 
@@ -266,7 +279,7 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     assert_eq!(state.summary, summary, "the page and theme stay");
 
     // Nothing is removed after all.
-    state.return_after_data_clear(left);
+    state.return_after_data_clear(left, false);
     let parts = &state.parts;
     assert!(parts.models().form().is_some() && !parts.extensions().import_input().is_empty());
     assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("/project", "/project/a.png"));

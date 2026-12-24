@@ -11,7 +11,7 @@
 // A round is one request that leaves this machine, a retry of the engine as well. It is in the ledger before it leaves. All runs share
 // one ledger, and at the total nothing is sent any more (`./ledger.ts`, `./relay.ts`). Run it with `--rounds 1` first.
 //
-// It needs OPENCODE_TEST_HOME and the four XDG folders in it (`../isolation.ts`). The engine never gets the key, only a placeholder. The profile is made for the run and removed after it, because the conversation is
+// It runs in a home of its own (`../isolation.ts`). The engine never gets the key, only a placeholder. The profile is made for the run and removed after it, because the conversation is
 // in there. A report has neither the question nor the answer nor the key.
 import "../isolation"
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"

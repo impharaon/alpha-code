@@ -51,6 +51,7 @@ pub struct Button {
     pub icon: Option<Mark>,
     pub trailing: Option<IconName>,
     pub is_pill: bool,
+    pub is_wide: bool,
     pub is_busy: bool,
     pub press: Option<UiIntent>,
     pub(crate) gate: Gate,
@@ -67,6 +68,7 @@ impl Button {
             icon: None,
             trailing: None,
             is_pill: false,
+            is_wide: false,
             is_busy: false,
             press: None,
             gate: Gate::default(),
@@ -102,6 +104,8 @@ impl Button {
         fn trailing(name: IconName) => trailing = Some(name);
         /// Round at both ends.
         fn pill() => is_pill = true;
+        /// As wide as the column; beside others it has an equal share of the row.
+        fn wide() => is_wide = true;
         /// Its action is going on: a turning ring takes the place of the words, and it cannot be pressed.
         fn busy(is_busy: bool) => is_busy = is_busy;
         /// What a press sends.
@@ -164,6 +168,9 @@ impl Button {
         if self.is_first {
             button = button.autofocus();
         }
+        if self.is_wide {
+            button = button.w_full().shrink();
+        }
         button = ringed(button, palette);
         match (is_usable, press) {
             (true, Some(press)) => {
@@ -222,7 +229,7 @@ impl Part for Button {
     }
 
     fn width(&self) -> Width {
-        Width::Own
+        if self.is_wide { Width::Full } else { Width::Own }
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {

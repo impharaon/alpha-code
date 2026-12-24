@@ -14,7 +14,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::PreviewRequestId;
 use crate::content::OfficeFormat;
-use crate::service::MAX_TEXT_PREVIEW_BYTES;
+use crate::read::MAX_TEXT_PREVIEW_BYTES;
 
 /// Bounds of one conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -107,6 +107,8 @@ pub enum OfficeAdvisory {
     EmbeddedContentOmitted,
     /// The pages carry the text with its headings and tables, and not how it looks.
     TextOnly,
+    /// They stand in for the layout, which the view could not draw.
+    LayoutFailed,
     /// Some of the text is missing: it is beyond the bounds, or the document does not say what it is.
     TextOmitted,
 }

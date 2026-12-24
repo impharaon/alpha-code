@@ -155,6 +155,8 @@ pub enum CloudRoute {
     ArchiveKeywords,
     WalletTicket,
     LedgerPage,
+    /// What the account has, for display.
+    AccountOverview,
     /// The schedules the cloud keeps for the account.
     Schedules,
     ScheduleMake,
@@ -173,6 +175,7 @@ impl CloudRoute {
             | Self::JobStatus
             | Self::ArchiveKeywords
             | Self::LedgerPage
+            | Self::AccountOverview
             | Self::Schedules
             | Self::FiredJobs
             | Self::JobFiles => HttpMethod::Get,
@@ -205,6 +208,7 @@ impl CloudRoute {
             | Self::ArchiveKeywords
             | Self::WalletTicket
             | Self::LedgerPage
+            | Self::AccountOverview
             | Self::Schedules
             | Self::ScheduleEnd
             | Self::FiredJobs
@@ -539,6 +543,25 @@ impl<'a> CloudRequestPlanner<'a> {
             query: call.task.iter().map(|task| ("task", task.clone())).collect(),
             body,
             uploads: call.uploads.clone(),
+        })
+    }
+
+    /// Plans the question what the account of `epoch` has: its balance, its plan and its usage.
+    pub fn plan_account_overview(
+        &self,
+        epoch: AccountEpoch,
+        request_id: RequestId,
+    ) -> Result<DirectCloudHttpRequest, DomainError> {
+        self.plan(RequestSpec {
+            epoch,
+            request_id,
+            route: CloudRoute::AccountOverview,
+            auth: CloudAuthMode::PlatformAccess,
+            tool: None,
+            job: None,
+            query: Vec::new(),
+            body: Vec::new(),
+            uploads: Vec::new(),
         })
     }
 

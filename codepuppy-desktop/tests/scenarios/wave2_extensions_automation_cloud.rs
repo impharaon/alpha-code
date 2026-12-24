@@ -45,6 +45,8 @@ mod packages;
 
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -59,6 +61,7 @@ use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::application::extensions_host::{CustomizationError, InstallRefusal, LedgerRecovery};
+use codepuppy_desktop::bindings::sidebar::task_key;
 use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostError, PlatformWriteHardening, Surface};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::package_validator::{AdmissionDiagnosticCode, PathViolation};
@@ -215,6 +218,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(refused(&error), Some(&InstallRefusal::UndeclaredGrant(String::from("network"))));
     assert!(!ledger.exists(), "a refused package never reaches the ledger");
     let mut rt = runtime(host.open_window(Surface::Customization), false);
+    press(&mut rt, "customization/tab-skills");
     assert!(element(&rt, "customization/empty").is_some());
 
     // Install: one transaction, and the engine reads the full snapshot the ledger derives from it.
@@ -354,6 +358,7 @@ fn a_customization_press_changes_the_ledger_off_the_frame_and_in_order() {
     host.install_package(&install(&definition("office"), false, false)).unwrap();
     host.extensions_loaded(HashMap::from([(office.clone(), content(&definition("office")))]));
     let mut rt = runtime(host.open_window(Surface::Customization), false);
+    press(&mut rt, "customization/tab-skills");
     press(&mut rt, "customization/installed-item");
     let state = |host: &DesktopHost| host.package_state(&office.id, &office.scope);
     let enabled = |rt: &codepuppy_ui::host::Runtime<codepuppy_desktop::WindowShell>| {
@@ -524,7 +529,8 @@ fn a_ledger_that_cannot_be_read_after_a_commit_keeps_the_last_good_snapshot_and_
         Some(PackageRuntimeState::Active),
         "the rows read before stay"
     );
-    let rt = runtime(host.open_window(Surface::Customization), false);
+    let mut rt = runtime(host.open_window(Surface::Customization), false);
+    press(&mut rt, "customization/tab-skills");
     assert!(element(&rt, "customization/installed-item").is_some(), "the page is not shown empty");
 }
 
@@ -594,7 +600,7 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
         host_of(&rt).settle_automation(&run.run_id, TurnOutcome::Completed { report: report.clone() }).unwrap();
     assert!(matches!(settled, RunPhase::Succeeded { .. }), "{settled:?}");
     refresh(&mut rt);
-    press(&mut rt, "automation/task#0");
+    press(&mut rt, &task_key(&run.automation));
     assert!(element(&rt, "automation/run-0-status").is_some(), "the run is in the history");
     let mutations = inbox.mutations();
     press(&mut rt, "automation/result#0");
@@ -654,7 +660,7 @@ fn of_two_consecutive_runs_the_automations_page_shows_the_latest() {
 
     // The page reports the latest run, and its report is the one reopened.
     refresh(&mut rt);
-    press(&mut rt, "automation/task#0");
+    press(&mut rt, &task_key(&second.automation));
     let statuses = [0, 1, 2].map(|run| text_of(&rt, &format!("automation/run-{run}-status")));
     let said = |message| Some(codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::ZhCn).text(message).to_owned());
     let expected = [said(Message::AutomationRunSucceeded), said(Message::AutomationRunFailed), None];
@@ -744,7 +750,7 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     use codepuppy_desktop::application::approval_desk::{
         ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalReplyPort, DecisionContext, DecisionStores,
     };
-    use codepuppy_desktop::composition::local::{EngineProjects, LocalDirectoryApprovals};
+    use codepuppy_desktop::composition::local::LocalDirectoryApprovals;
     use codepuppy_permissions::DomainError;
     use codepuppy_permissions::directory_fence::ProtectedRoots;
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -755,13 +761,12 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     let replies = RecordingReplies::new(&composition);
     let port: Arc<dyn ApprovalReplyPort> = replies.clone();
     let directory = LocalDirectoryApprovals { stores: &composition.policy, account: None };
-    let (protected, projects) = (ProtectedRoots::default(), EngineProjects::default());
+    let protected = ProtectedRoots::default();
     let stores = DecisionStores {
         policy: &composition.policy,
         replies: Some(&port),
         directory: &directory,
         protected: &protected,
-        projects: &projects,
     };
     let fence = EpochFence {
         account_epoch: codepuppy_contracts::entities::AccountEpoch::new(1),
@@ -925,7 +930,8 @@ mod on_a_managed_engine {
             let activator =
                 Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
             let instance = Mutex::new(Some(instance));
-            Self { root, app, activator, instance, generation: AtomicU64::new(1) }
+            // Apart from those of the host it belongs to.
+            Self { root, app, activator, instance, generation: AtomicU64::new(100) }
         }
 
         fn host(&self, outside: &Outside) -> DesktopHost {
@@ -1043,13 +1049,15 @@ mod on_a_managed_engine {
         path.to_str().unwrap().to_owned()
     }
 
-    /// A host with somebody signed in, and `acme:notes`, which needs the secrets `ids`.
+    /// A host with somebody signed in, and `acme:notes`, which needs the secrets `ids`. Its own engine is gone
+    /// for want of work.
     fn signed_in(bench: &Bench, outside: &Outside, ids: &[&str]) -> (DesktopHost, WindowId) {
         let host = bench.host(outside);
         let (window, _rt) = open_drawn(&host, Surface::Settings);
         poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
         sign_in(&host, outside, window, "user-7");
         host.install_package(&install(&with_secrets(ids), false, false)).unwrap();
+        production::engine_idles_out(&host, outside);
         (host, window)
     }
 
@@ -1063,7 +1071,7 @@ mod on_a_managed_engine {
         bench.record("acme:notes", &[("token", &own)]);
         change_something(&host, "first");
         let engine = bench.run(&host);
-        let started = bench.heard("start")[0]["credentials"].as_object().unwrap().clone();
+        let started = bench.heard("start").pop().unwrap()["credentials"].as_object().unwrap().clone();
         let folder = bench.credentials_of("acme:notes").file_name().unwrap().to_str().unwrap().to_owned();
         assert_eq!(started.len(), 2);
         assert_eq!(started[&own], json!({ "value": "FAKE-one", "use": { "kind": "package", "key": folder } }));
@@ -1531,7 +1539,7 @@ mod with_the_engine_of_this_repository {
         wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
         go(&mut rt, Surface::Workspace);
         fill(&mut rt, "workspace/folder-input", folder.as_str());
-        press(&mut rt, "workspace/choose");
+        press(&mut rt, "workspace/open-folder");
         wait(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
         machine.gateway.says_next("hello");
         asks(&mut rt, "hi", "hello");
@@ -1573,7 +1581,7 @@ mod with_the_engine_of_this_repository {
         std::fs::create_dir(&other).unwrap();
         let other = CanonicalDirectory::new(other.to_str().unwrap()).unwrap();
         go(&mut rt, Surface::Workspace);
-        press(&mut rt, "workspace/switch");
+        crate::rail::of_folder(&mut rt, codepuppy_ui::Message::WorkspaceSwitchFolder);
         fill(&mut rt, "workspace/folder-input", other.as_str());
         press(&mut rt, "workspace/open-folder");
         wait(&mut rt, "the other folder", |rt| host_of(rt).chat(id_of(rt)).is_some_and(|chat| chat.directory == other));

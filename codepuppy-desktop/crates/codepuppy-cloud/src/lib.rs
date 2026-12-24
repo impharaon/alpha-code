@@ -45,10 +45,11 @@ pub use tools::{
 };
 pub use video_archive::{
     ArchiveResponseClass, ArchiveTurnOutcome, ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn,
-    ContentBlockSource, CutClip, EndedVideo, KeywordHit, LedgerAmount, LedgerCursor, LedgerPage, LedgerTransaction,
-    ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh, ModerationVerdict,
-    SourceRange, VideoAction, VideoAnswer, VideoAsk, VideoCloudRecovery, VideoFailure, VideoPlan, VideoSource,
-    VideoStanding, VideoState, VideoTranscript, WalletSessionGrant, WalletTicketExchange,
+    ContentBlockSource, CutClip, DaySpend, EndedVideo, KeywordHit, LedgerAmount, LedgerCursor, LedgerKind, LedgerPage,
+    LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh,
+    ModerationVerdict, SourceRange, SpendSource, VideoAction, VideoAnswer, VideoAsk, VideoCloudRecovery, VideoFailure,
+    VideoPlan, VideoSource, VideoStanding, VideoState, VideoTranscript, WalletSessionGrant, WalletTicketExchange,
+    daily_spend, decode_ledger_page, spend_sources,
 };
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, RequestId};

@@ -100,7 +100,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         icon,
         label: catalog.text(label),
         shortcut: None,
-        count: 0,
+        attention: None,
         is_selected: shell.surface == surface,
         is_last: false,
     });
@@ -163,16 +163,16 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     let frame = WindowFrame {
         modes_label: catalog.text(Message::NavLabel),
         modes: &modes,
-        account: ("U", "u"),
+        account: Some(action_button("app/account", "u", true, false, &theme, |_: &mut Shell| {})),
         controls_end: 0.0,
         title: "",
         tools: None,
         rail_toggle: None,
         sidebar: None,
-        page: PageSlot { key: shell.surface.key(), body, is_subtle: false },
+        page: PageSlot { key: shell.surface.key(), body, is_subtle: false, is_whole: false },
         rail: None,
         notice: None,
-        dialog: None,
+        over: Vec::new(),
     };
     window_frame(frame, &theme, |s: &mut Shell, intent| {
         if let FrameIntent::Pressed(key) = intent
@@ -347,9 +347,9 @@ fn keyboard_reaches_every_control_and_shortcuts_run_commands() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.surface, Surface::Settings);
     assert_eq!(rt.state.commands.last(), Some(&Command::SurfaceSettings));
-    rt.key(KeyEvent { key: Key::Command('2'), mods: Mods::CMD });
+    rt.key(KeyEvent { key: Key::Command('1'), mods: Mods::CMD });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.surface, Surface::Models);
+    assert_eq!(rt.state.surface, Surface::Conversation);
 }
 
 #[test]

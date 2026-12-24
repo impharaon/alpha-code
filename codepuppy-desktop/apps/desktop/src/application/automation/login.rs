@@ -61,7 +61,7 @@ impl HostCore {
     }
 
     /// Has the system start the application when the user logs in, or not any more.
-    pub(super) fn start_at_login(&mut self, window: WindowId, on: bool) -> Result<(), HostError> {
+    pub(in crate::application) fn start_at_login(&mut self, window: WindowId, on: bool) -> Result<(), HostError> {
         if !self.begins(window, &Press::Login)? {
             return Ok(());
         }
@@ -86,7 +86,7 @@ impl HostCore {
     }
 
     /// Opens the page of the system where the user allows it.
-    pub(super) fn allow_start_at_login(&mut self, window: WindowId) -> Result<(), HostError> {
+    pub(in crate::application) fn allow_start_at_login(&mut self, window: WindowId) -> Result<(), HostError> {
         let Some(login) = &mut self.own::<AutomationScope>().login else { return Ok(()) };
         // Whatever the user does there is read as soon as they are back.
         login.asked = None;

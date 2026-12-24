@@ -20,7 +20,15 @@ use crate::application::CustomizationWindow;
 use crate::application::extensions_host::{ConsentView, ExtensionsView, PackageView};
 use crate::windows::dots;
 
-const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> RuntimeStatus {
+/// What `package` is called in `language`; never by its id as it stands, which says where it is from too.
+pub fn name_of(package: &LedgerPackage, language: &str) -> String {
+    let named = package.texts.as_ref().map(|texts| texts.text(language).name.trim());
+    let id = package.key.id.as_str();
+    let bare = id.split_once(':').map_or(id, |(_, name)| name);
+    named.filter(|name| !name.is_empty()).unwrap_or(bare).to_owned()
+}
+
+pub(super) const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> RuntimeStatus {
     match state {
         PackageRuntimeState::Active => RuntimeStatus::Enabled,
         PackageRuntimeState::Disabled => RuntimeStatus::Disabled,
@@ -49,6 +57,29 @@ pub fn skill_ref(asked: &AskedSkill) -> Option<SkillRef> {
     Some(SkillRef { project, server, uri, content: (*content)?, revision: *revision })
 }
 
+/// The page of the Customization Center that has `package`: the first of those it has something for.
+pub fn channel_of(package: &LedgerPackage) -> CustomizationChannel {
+    let has = |kind| package.components.iter().any(|component| component.kind == kind);
+    let pages = [
+        (LedgerComponentKind::Mcp, CustomizationChannel::Connectors),
+        (LedgerComponentKind::Skill, CustomizationChannel::Skills),
+        (LedgerComponentKind::Agent, CustomizationChannel::Agents),
+    ];
+    let page = pages.into_iter().find(|(kind, _)| has(*kind));
+    page.map_or(CustomizationChannel::Packages, |(_, channel)| channel)
+}
+
+/// Whether the page `channel` lists `package`.
+pub fn lists(channel: CustomizationChannel, package: &LedgerPackage) -> bool {
+    let kind = match channel {
+        CustomizationChannel::Skills => LedgerComponentKind::Skill,
+        CustomizationChannel::Agents => LedgerComponentKind::Agent,
+        CustomizationChannel::Connectors => LedgerComponentKind::Mcp,
+        CustomizationChannel::Packages => return true,
+    };
+    package.components.iter().any(|component| component.kind == kind)
+}
+
 /// The Customization Center of `window`, for the project open in its chat and what the window was
 /// `asked` to agree to. Package texts are shown in `language`.
 pub fn props(
@@ -59,15 +90,6 @@ pub fn props(
     language: &str,
 ) -> ViewProps {
     let item = |package: &LedgerPackage| ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() };
-    let wanted = |package: &LedgerPackage| {
-        let kind = match window.channel() {
-            CustomizationChannel::Skills => LedgerComponentKind::Skill,
-            CustomizationChannel::Agents => LedgerComponentKind::Agent,
-            CustomizationChannel::Connectors => LedgerComponentKind::Mcp,
-            CustomizationChannel::Packages => return true,
-        };
-        package.components.iter().any(|component| component.kind == kind)
-    };
     let describe = |package: &LedgerPackage| {
         package.components.iter().map(|component| component.name.as_str()).collect::<Vec<_>>().join(" · ")
     };
@@ -78,7 +100,7 @@ pub fn props(
         ..ViewProps::default()
     };
     for PackageView { package, state, connector, transport, awaits_project_trust, options, .. } in
-        view.packages.iter().filter(|row| wanted(&row.package))
+        view.packages.iter().filter(|row| lists(window.channel(), &row.package))
     {
         if window.selected() == Some(&item(package)) {
             props.options.clone_from(options);

@@ -60,7 +60,7 @@ macro_rules! stroked {
         }
     };
 }
-use stroked;
+pub(crate) use stroked;
 
 macro_rules! icons {
     ($($name:ident = $id:literal $body:literal)+) => {
@@ -150,6 +150,35 @@ enum Ink {
 struct Layer {
     ink: Ink,
     drawing: Icon,
+}
+
+impl BrandName {
+    /// The product a package or a tool called `name` is for, as the released client recognizes it
+    /// (`extensions/brand-of.ts`).
+    pub fn of(name: &str) -> Option<BrandName> {
+        let name = name.to_lowercase();
+        let has = |part: &str| name.contains(part);
+        let is_part = |letter: char| letter.is_ascii_alphanumeric() || letter == '_';
+        let says = |word: &str| name.split(|letter| !is_part(letter)).any(|part| part == word);
+        let known = [
+            (has("github"), Self::Github),
+            (has("excel") || has("xlsx"), Self::Excel),
+            (says("word") || has("docx"), Self::Word),
+            (has("powerpoint") || has("pptx") || says("ppt"), Self::Ppt),
+            (says("pdf"), Self::Pdf),
+            (has("sqlite"), Self::Sqlite),
+            (has("figma"), Self::Figma),
+            (has("slack"), Self::Slack),
+            (has("notion"), Self::Notion),
+            (has("linear"), Self::Linear),
+            (says("drive"), Self::Drive),
+            (has("gmail"), Self::Gmail),
+            (has("chrome") || has("浏览器"), Self::Chrome),
+            (has("vscode") || has("vs code"), Self::Vscode),
+            (has("libreoffice"), Self::Libreoffice),
+        ];
+        known.into_iter().find_map(|(is_it, brand)| is_it.then_some(brand))
+    }
 }
 
 impl ProviderMark {

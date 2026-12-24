@@ -19,6 +19,7 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_contracts::window::WindowRestoreV1;
 use serde::{Deserialize, Serialize};
 
+use crate::layout::{LayoutChange, SidebarLayoutV1};
 use crate::sha256::revision_of;
 
 /// Document version marker; only `1` is accepted.
@@ -54,11 +55,16 @@ pub struct AppStateV1 {
     pub onboarding_completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_active_workspace: Option<CanonicalDirectory>,
+    /// Every folder the user worked in, the last one first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_workspaces: Vec<CanonicalDirectory>,
     #[serde(default)]
     pub surface_diagnostics_opt_in: bool,
     /// Where the window that was used last left off.
     #[serde(default, skip_serializing_if = "left_nothing")]
     pub window: WindowRestoreV1,
+    #[serde(default, skip_serializing_if = "SidebarLayoutV1::is_default")]
+    pub sidebar: SidebarLayoutV1,
 }
 
 fn left_nothing(window: &WindowRestoreV1) -> bool {
@@ -72,6 +78,7 @@ pub enum AppStateCommand {
     SetLastActiveWorkspace(Option<CanonicalDirectory>),
     SetSurfaceDiagnostics(bool),
     SetSelectedModel(Option<ModelKey>),
+    ChangeSidebar(LayoutChange),
 }
 
 impl AppStateV1 {
@@ -80,9 +87,16 @@ impl AppStateV1 {
         let mut next = self.clone();
         match command {
             AppStateCommand::CompleteOnboarding => next.onboarding_completed = true,
-            AppStateCommand::SetLastActiveWorkspace(directory) => next.last_active_workspace = directory,
+            AppStateCommand::SetLastActiveWorkspace(directory) => {
+                if let Some(directory) = &directory {
+                    next.recent_workspaces.retain(|recent| recent != directory);
+                    next.recent_workspaces.insert(0, directory.clone());
+                }
+                next.last_active_workspace = directory;
+            }
             AppStateCommand::SetSurfaceDiagnostics(opt_in) => next.surface_diagnostics_opt_in = opt_in,
             AppStateCommand::SetSelectedModel(model) => next.window.selected_model = model,
+            AppStateCommand::ChangeSidebar(change) => next.sidebar.change(change),
         }
         next
     }
@@ -423,11 +437,22 @@ mod tests {
         let text = String::from_utf8(encoded.clone()).unwrap();
         assert_eq!(
             text,
-            "{\n  \"v\": 1,\n  \"onboardingCompleted\": true,\n  \"lastActiveWorkspace\": \"/Users/a/repo\",\n  \"surfaceDiagnosticsOptIn\": true\n}\n"
+            "{\n  \"v\": 1,\n  \"onboardingCompleted\": true,\n  \"lastActiveWorkspace\": \"/Users/a/repo\",\n  \"recentWorkspaces\": [\n    \"/Users/a/repo\"\n  ],\n  \"surfaceDiagnosticsOptIn\": true\n}\n"
         );
         assert_eq!(decode_app_state(&RawReadOutcome::Bytes(encoded)).state(), state);
         let cleared = state.apply(AppStateCommand::SetLastActiveWorkspace(None));
         assert!(!String::from_utf8(encode_app_state(&cleared).unwrap()).unwrap().contains("lastActiveWorkspace"));
+    }
+
+    #[test]
+    fn a_folder_worked_in_again_is_the_first_of_the_recent_ones_and_a_closed_one_stays_among_them() {
+        let folder = |name: &str| CanonicalDirectory::new(format!("/work/{name}")).unwrap();
+        let mut state = AppStateV1::default();
+        for command in [Some(folder("a")), Some(folder("b")), Some(folder("c")), Some(folder("a")), None] {
+            state = state.apply(AppStateCommand::SetLastActiveWorkspace(command));
+        }
+        assert_eq!(state.last_active_workspace, None);
+        assert_eq!(state.recent_workspaces, [folder("a"), folder("c"), folder("b")]);
     }
 
     #[test]

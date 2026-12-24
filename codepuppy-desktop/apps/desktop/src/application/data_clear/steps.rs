@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::EnginePurpose;
-use codepuppy_platform::RootOwnership;
+use codepuppy_platform::{RootOwnership, WalletOwner};
 use codepuppy_workspace::{ClearAbortReason, WipeAuthorization};
 
 use super::{CLEAR_RECHECK, ClearReceipt, ClearTicket, StepEnded, Wipe};
@@ -88,17 +88,34 @@ impl Quiesce {
     }
 }
 
+/// Forgets the credentials of `account`, and for a data clear also what its sign-in announced. Whether the
+/// credentials went.
+pub(super) fn forget_account(account: &AccountService, level: ClearLevel) -> bool {
+    let is_gone = account.forget_all_credentials().persisted.is_ok();
+    if level == ClearLevel::Data {
+        // Nothing the account before still brings is taken any more.
+        account.forget_discovery();
+    }
+    is_gone
+}
+
 impl Wipe {
-    /// Ends what was started since, forgets the credentials of `account` and, for a data clear, empties
+    /// Ends what was started since, forgets the credentials of the account and, for a data clear, empties
     /// `root`. Whoever signed in beside an earlier wipe of this clear is forgotten with the rest. Nothing goes
-    /// while something still runs.
-    pub(super) fn run(self, account: Option<Arc<AccountService>>, root: &ClearedRoot) -> ClearReceipt {
+    /// while something still runs, and nothing is written behind `writes` before this is over.
+    pub(super) fn run(self, root: &ClearedRoot, writes: &WriteGate) -> ClearReceipt {
         std::thread::sleep(self.pause);
-        if !self.running.end(self.until) {
+        let alone = writes.shut(self.until);
+        let runs = if alone.is_none() {
+            Some(ClearSubsystem::BackgroundWriters)
+        } else {
+            (!self.running.end(self.until)).then_some(ClearSubsystem::EngineSidecars)
+        };
+        if let Some(subsystem) = runs {
             let domains = self.again.then(|| root.read());
-            return ClearReceipt { ticket: self.ticket, ended: StepEnded::Kept { domains } };
+            return ClearReceipt { ticket: self.ticket, ended: StepEnded::Kept { subsystem, domains } };
         }
-        let credentials_gone = account.is_some_and(|account| account.forget_all_credentials().persisted.is_ok());
+        let credentials_gone = root.account.as_ref().is_some_and(|account| forget_account(account, self.level));
         let emptied = match self.held.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             Some(leave) if self.level == ClearLevel::Data => {
                 // The ledger is a database this host holds open; nothing of it may be written back.
@@ -139,6 +156,9 @@ pub(super) struct ClearedRoot {
     pub(super) fence: EpochFence,
     pub(super) journal: ApprovalDecisionJournalStore,
     pub(super) egress: Option<Arc<EngineEgress>>,
+    pub(super) account: Option<Arc<AccountService>>,
+    /// What the pages of the wallet left with the system, outside the data root.
+    pub(super) web_surfaces: Option<Arc<dyn AccountEpochSink>>,
     pub(super) extensions: Arc<Mutex<ExtensionsHost>>,
     pub(super) packages: PackagesLedgerSource,
     pub(super) runtime_snapshot: ExtensionRuntimeSnapshotStore,
@@ -162,8 +182,18 @@ impl ClearedRoot {
         host.look()
     }
 
-    /// Removes everything `authorization` allows and reads every domain from what is there then. The
-    /// extensions ledger was closed before.
+    /// Ends the wallet of whoever was signed in and has what its pages stored with the system removed, which the
+    /// data root still names. Whether nothing is left.
+    fn forget_wallets(&self) -> bool {
+        let Some(sink) = &self.web_surfaces else { return true };
+        if let Some(epoch) = self.account.as_ref().map(|account| account.snapshot().epoch) {
+            sink.account_epoch_changed(epoch, WalletOwner::Nobody);
+        }
+        sink.wipe_ended_epochs().failures.is_empty()
+    }
+
+    /// Removes everything `authorization` allows and reads every domain from what is there then. The account
+    /// was forgotten and the extensions ledger closed before.
     pub(super) fn empty(&self, authorization: &WipeAuthorization) -> Emptied {
         self.diagnostics.frame().note_blocking();
         if let Some(egress) = &self.egress {
@@ -172,10 +202,11 @@ impl ClearedRoot {
         // First what would start the application again: should this process end in between, the next start
         // registers it for what is still there.
         let wakes_gone = self.wakes.as_ref().is_none_or(ScheduledWakes::clear);
+        let wallets_gone = self.forget_wallets();
         let removed = match self.wiper.wipe(authorization) {
-            Ok(_) if wakes_gone => Ok(()),
-            Ok(_) => Err(ClearAbortReason::WakesLeft),
-            Err(_) => Err(ClearAbortReason::WipeFailed),
+            Ok(_) if !wakes_gone => Err(ClearAbortReason::WakesLeft),
+            Ok(_) if wallets_gone => Ok(()),
+            _ => Err(ClearAbortReason::WipeFailed),
         };
         Emptied { removed, domains: self.read() }
     }

@@ -99,7 +99,7 @@ impl HostCore {
         let staged = self.mint_question().map_err(|_| HostError::RandomSource)?;
         let question = Question {
             staged: staged.clone(),
-            workspace_directory: new.project.or_else(|| self.chat_folder(window)),
+            workspace_directory: new.project.or_else(|| self.chat_folder(window).cloned()),
             text: format!("{INSTRUCTION}{}", new.sentence),
         };
         let sentence = new.sentence;

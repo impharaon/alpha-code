@@ -18,11 +18,12 @@ mod tests;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::ports::MonotonicInstant;
-use codepuppy_session::SessionService;
 use codepuppy_workspace::{ClearAbortReason, ClearError, WipeAuthorization};
 
 use super::sidecar_answers::ShutAnswers;
+use super::use_cases::WindowPart;
 use super::*;
+use crate::bindings::dialog::ClearQuestion;
 use crate::bindings::status::clear_error;
 use crate::windows::LeftInWindow;
 use steps::{ClearedDomains, Emptied, Quiesce, Running};
@@ -46,9 +47,27 @@ pub(super) struct ClearScope {
     left: Option<Left>,
 }
 
+/// What a window asks before it clears anything.
+#[derive(Default)]
+pub(crate) struct ClearWindow {
+    question: Option<ClearQuestion>,
+}
+
+impl WindowPart for ClearWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.question = self.question.or(left.question);
+    }
+}
+
+impl ClearWindow {
+    pub(crate) const fn question(&self) -> Option<ClearQuestion> {
+        self.question
+    }
+}
+
 /// What the windows held of the data root.
 struct Left {
-    chats: SessionService,
+    chats: LeftChats,
     windows: BTreeMap<WindowId, LeftInWindow>,
 }
 
@@ -118,9 +137,9 @@ pub(super) struct ClearReceipt {
 enum StepEnded {
     /// Whether every engine, terminal and answer under way has ended.
     Quiesced { quiet: bool },
-    /// Something ran again as the wipe began, so it removed nothing. `domains` is what the data root holds if
-    /// an earlier wipe of this clear had emptied it.
-    Kept { domains: Option<Box<ClearedDomains>> },
+    /// Something ran again as the wipe began, so it removed nothing: what is named by `subsystem`. `domains` is
+    /// what the data root holds if an earlier wipe of this clear had emptied it.
+    Kept { subsystem: ClearSubsystem, domains: Option<Box<ClearedDomains>> },
     /// The credentials went, or did not; `emptied` is what became of the data root, if it was to go.
     Wiped { credentials_gone: bool, emptied: Option<Emptied> },
     /// The step was not done, for this reason if it is not that of the clear, or nobody heard its end.
@@ -244,19 +263,21 @@ impl DataClear {
         // Put back by whatever goes on with the clear; without that it is over.
         match ended {
             StepEnded::Quiesced { quiet } => self.quiesced(pressed, quiet, around, effects),
-            StepEnded::Kept { domains } if pressed.is_emptied => {
+            StepEnded::Kept { domains, .. } if pressed.is_emptied => {
                 self.end(pressed, Err(ClearAbortReason::WipeFailed), domains, effects);
             }
-            StepEnded::Kept { .. } => {
+            StepEnded::Kept { subsystem, .. } => {
                 if let Some(leave) = take(&pressed.held) {
-                    self.coordinator.stopped(leave, ClearSubsystem::EngineSidecars).ok();
+                    self.coordinator.stopped(leave, subsystem).ok();
                 }
                 effects.extend([ClearEffect::Return, ClearEffect::Tell(ticket.window, None)]);
             }
             StepEnded::Wiped { credentials_gone, emptied: None } => {
                 self.end(pressed, went(credentials_gone), None, effects);
             }
-            StepEnded::Wiped { emptied: Some(emptied), .. } => self.emptied(pressed, emptied, around, effects),
+            StepEnded::Wiped { credentials_gone, emptied: Some(emptied) } => {
+                self.emptied(pressed, credentials_gone, emptied, around, effects);
+            }
             StepEnded::Lost(error) => {
                 match take(&pressed.held) {
                     Some(leave) => effects.push(ClearEffect::WipeHere { leave, running: pressed.running }),
@@ -304,12 +325,14 @@ impl DataClear {
         self.pressed = Some(pressed);
     }
 
-    /// The data root was emptied and read again. Whatever a window started beside that lands first and is
+    /// The data root was emptied and read again. It is not done while a credential could not be removed for
+    /// certain. Whatever a window started beside that lands first and is
     /// wiped too: only contents that were read with nothing else running are the first-run state the
     /// windows show.
     fn emptied(
         &mut self,
         mut pressed: PressedClear,
+        credentials_gone: bool,
         emptied: Emptied,
         around: &Around,
         effects: &mut Vec<ClearEffect>,
@@ -323,7 +346,7 @@ impl DataClear {
             return;
         }
         let Emptied { removed, domains } = emptied;
-        self.end(pressed, went(alone).and(removed), Some(domains), effects);
+        self.end(pressed, went(credentials_gone && alone).and(removed), Some(domains), effects);
     }
 
     /// Ends `pressed`, `done` or with what is left of it, and has every window show that.

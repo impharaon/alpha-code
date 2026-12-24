@@ -13,6 +13,8 @@
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -697,8 +699,8 @@ fn a_packaged_desktop_runs_the_engine_of_its_own_bundle_and_no_other() {
     let root = home.join("data-root");
     let start = || -> Output {
         let mut command = Command::new(&program);
-        command.env_clear().env("HOME", &home).current_dir(&home).arg("--engine-smoke").arg("--data-root").arg(&root);
-        command.output().unwrap()
+        home::live_in(command.env_clear(), &home).current_dir(&home);
+        command.arg("--engine-smoke").arg("--data-root").arg(&root).output().unwrap()
     };
     let refused = |code: &str| {
         let output = start();

@@ -4,11 +4,12 @@
 //! start every change of the sign-in runs on the account lane, in the order it was asked for and
 //! after the stored sign-in was restored. Without one it runs where it was asked.
 //!
-//! What a signed-in account has in the cloud (membership, balance, tasks) and its wallet session are
-//! asked for on the cloud lane, so an answer that takes its time never holds up a sign-out.
+//! What a signed-in account has in the cloud (membership, balance, bills, tasks: [`overview`]) and its wallet
+//! session are asked for on the cloud lane, so an answer that takes its time never holds up a sign-out.
 //!
-//! The wallet opens with the session the website answers with for this account, in a partition of that
-//! account's own; the user's browser, which may be signed in as somebody else, takes no part in it.
+//! The wallet opens in a window of its own ([`wallet`]) with the session the website answers with for this
+//! account, in a partition of that account's own; the user's browser, which may be signed in as somebody
+//! else, takes no part in it.
 //!
 //! A new epoch ends the wallet session of the one before where it is published, in memory. What that
 //! session left on the disk is removed on the account lane, before the next change of the sign-in.
@@ -18,11 +19,20 @@ use std::time::Instant;
 use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration};
 use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AccountId;
+use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_platform::WalletOwner;
 use codepuppy_platform::web_surface::WebsiteSession;
 use codepuppy_ui::Message;
+use feature_account::WebPage;
 
+use self::overview::{AccountAnswer, AccountReads};
 use super::*;
+use crate::bindings::status;
+
+pub(crate) mod menu;
+pub(crate) mod overview;
+pub(crate) mod wallet;
 
 /// The account domain of a host and its sign-in seams.
 struct AccountHost {
@@ -47,9 +57,13 @@ pub(super) struct AccountScope {
     restored_epoch: Option<AccountEpoch>,
     /// The epoch whose membership and balance are being read.
     status_due: Option<AccountEpoch>,
+    /// What the account service said to the account of `published_epoch`.
+    reads: AccountReads,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
     wipe: EpochWipe,
     wallet_page: Option<Arc<dyn WalletPagePort>>,
+    /// The window of the website's pages about the account, while it is open.
+    wallet: Option<wallet::WalletWindow>,
     egress: Option<Arc<EngineEgress>>,
 }
 
@@ -75,8 +89,10 @@ pub(super) struct AccountStart {
 pub(super) enum AccountEffect {
     /// A call may have renewed the credentials it was made with, or learned that the sign-in is over.
     CredentialsUsed(Option<CredentialGeneration>),
-    /// The platform said what the account of `epoch` has. A press waits for it when `is_asked`.
-    StatusFound { epoch: AccountEpoch, found: Result<AccountStatusV1, CloudError>, is_asked: bool },
+    /// The platform said what the account of `epoch` may use, or did not.
+    StatusFound { epoch: AccountEpoch, found: Result<AccountStatusV1, CloudError> },
+    /// The account service said to the account of `epoch` what it has or paid for, or did not.
+    Said { epoch: AccountEpoch, answer: AccountAnswer },
     /// A change of the sign-in that `window` asked for, or its restore, ended.
     Ended { window: Option<WindowId>, ended: Result<AccountDone, HostError> },
     /// Nobody heard how it ended.
@@ -127,9 +143,11 @@ impl AccountScope {
             epoch_log: Vec::new(),
             restored_epoch: None,
             status_due: None,
+            reads: AccountReads::default(),
             web_surfaces: parts.web_surfaces,
             wipe: EpochWipe::Settled,
             wallet_page: parts.wallet_page,
+            wallet: None,
             egress: parts.egress,
         }
     }
@@ -169,9 +187,9 @@ impl AccountScope {
         self.egress.as_ref()
     }
 
-    /// What shows the wallet of the account in a window.
-    pub(super) const fn wallet_page(&self) -> Option<&Arc<dyn WalletPagePort>> {
-        self.wallet_page.as_ref()
+    /// What must forget an earlier account beside this host.
+    pub(super) const fn web_surfaces(&self) -> Option<&Arc<dyn AccountEpochSink>> {
+        self.web_surfaces.as_ref()
     }
 
     /// `change`, a change of the sign-in or its restore, for the account lane.
@@ -218,7 +236,7 @@ pub(super) enum AccountDone {
     Started { edition: AccountEditionChoice, nonce: String },
     Cancelled,
     SignedOut,
-    SignedIn { stored: bool },
+    SignedIn { not_kept: Option<MutationFailure<StorageFailure>> },
 }
 
 /// What a change of the sign-in works with, on whichever thread it runs.
@@ -248,7 +266,7 @@ impl AccountSeams {
                 let exchange = self.service.accept_pkce_callback(callback)?;
                 let grant = self.gateway.exchange(&exchange)?;
                 let applied = self.service.complete_sign_in(exchange.expected_epoch, grant)?;
-                Ok(AccountDone::SignedIn { stored: applied.persisted.is_ok() })
+                Ok(AccountDone::SignedIn { not_kept: applied.persisted.err() })
             }
         }
     }
@@ -275,18 +293,17 @@ impl HostCore {
     pub(super) fn account_effect(&mut self, effect: AccountEffect) -> Result<(), HostError> {
         match effect {
             AccountEffect::CredentialsUsed(held) => self.credentials_used(held),
-            AccountEffect::StatusFound { epoch, found, is_asked } => {
+            AccountEffect::StatusFound { epoch, found } => {
                 self.account.status_due.take_if(|due| *due == epoch);
-                let failed = self.account_status_arrived(epoch, found);
-                return if is_asked { failed } else { Ok(()) };
+                if let Ok(status) = found {
+                    self.account_status_arrived(epoch, status);
+                }
             }
+            AccountEffect::Said { epoch, answer } => self.account_said(epoch, answer),
             AccountEffect::Ended { window, ended } => {
                 self.start.account_restored();
                 if let Err(error) = self.account_ended(ended) {
-                    // A callback belongs to no window: the newest one says why the sign-in failed.
-                    if let Some(window) = window.or_else(|| self.windows.newest()) {
-                        self.windows.tell(window, error);
-                    }
+                    self.tell_asker(window, error);
                 }
                 self.restore_cloud();
                 self.look_up_registration();
@@ -317,24 +334,14 @@ impl HostCore {
         }
     }
 
-    /// Takes over what the platform said the account of `epoch` has. The domain refuses it for an earlier
-    /// account.
-    fn account_status_arrived(
-        &mut self,
-        epoch: AccountEpoch,
-        found: Result<AccountStatusV1, CloudError>,
-    ) -> Result<(), HostError> {
-        let status = match found {
-            Ok(status) => status,
-            Err(CloudError::StaleEpoch) => return Ok(()),
-            Err(_) => return Err(HostError::OperationRefused(Message::AccountBalanceUnknown)),
-        };
-        let Some(account) = &self.account.host else { return Ok(()) };
+    /// Takes over what the platform said the account of `epoch` may use. The domain refuses it for an
+    /// earlier account.
+    fn account_status_arrived(&mut self, epoch: AccountEpoch, status: AccountStatusV1) {
+        let Some(account) = &self.account.host else { return };
         let status = codepuppy_account::Command::RecordAccountStatus { expected_epoch: epoch, status };
         if account.service.apply(status).is_ok() {
             self.publish_account();
         }
-        Ok(())
     }
 
     fn account_seams(&self) -> Result<AccountSeams, HostError> {
@@ -374,6 +381,7 @@ impl HostCore {
         let Some(account) = self.account.host.as_mut() else { return Err(HostError::AccountUnavailable) };
         let snapshot = account.service.snapshot();
         let restored = matches!(ended, Ok(AccountDone::Restored { .. }));
+        let mut not_kept = None;
         let outcome = match ended {
             Ok(AccountDone::Started { edition, nonce }) => {
                 account.edition = edition;
@@ -388,7 +396,10 @@ impl HostCore {
                 self.account.wipe = EpochWipe::Due;
                 None
             }
-            Ok(AccountDone::SignedIn { stored }) => Some(LinkOutcome::SignedIn { stored }),
+            Ok(AccountDone::SignedIn { not_kept: failure }) => {
+                not_kept = failure;
+                Some(LinkOutcome::SignedIn { stored: not_kept.is_none() })
+            }
             Ok(AccountDone::Cancelled) => {
                 account.pending_nonce = None;
                 return Ok(None);
@@ -411,24 +422,24 @@ impl HostCore {
         if restored {
             self.restore_stored_models();
         }
-        if outcome == Some(LinkOutcome::SignedIn { stored: false }) {
+        if let Some(failure) = not_kept {
             // The account works until the application ends; the user hears that it was not kept.
             // The link belongs to no window, so the newest one says it.
             if let Some(window) = self.windows.newest() {
-                self.windows.tell(window, HostError::OperationRefused(Message::SettingsErrorWriteFailed));
+                self.windows.tell(window, HostError::OperationRefused(status::sign_in_not_kept(&failure)));
             }
         }
         if snapshot.auth_state == AuthState::SignedIn {
             // The pending runs come first: they were waiting for the account.
             self.restore_cloud();
             // Without a cloud connection the balance stays unknown, and the page says so.
-            self.ask_account_status(None).ok();
+            if self.shows_account() { self.account_page_opened() } else { self.look_at_account() }
         }
         Ok(outcome)
     }
 
-    fn ask_account_status(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
-        self.read_account_status(window)?;
+    fn ask_account_status(&mut self) -> Result<(), HostError> {
+        self.read_account_status()?;
         self.account.status_due = Some(self.account.published_epoch);
         Ok(())
     }
@@ -436,14 +447,6 @@ impl HostCore {
     /// Whether the platform is being asked what the account has. Without the lane that asks nothing is.
     pub(super) fn is_reading_account_status(&self) -> bool {
         self.account.status_due == Some(self.account.published_epoch) && self.kernel.lanes.cloud.pending() > 0
-    }
-
-    /// Reads the account's status and cloud tasks again, for a press of `window`.
-    fn refresh_account(&mut self, window: WindowId) -> Result<(), HostError> {
-        self.require_sign_in()?;
-        let unavailable = |_| HostError::OperationRefused(Message::AccountBalanceUnknown);
-        self.ask_account_status(Some(window)).map_err(unavailable)?;
-        self.follow_account_cloud(Some(window))
     }
 
     fn require_sign_in(&self) -> Result<(), HostError> {
@@ -455,78 +458,21 @@ impl HostCore {
         }
     }
 
-    /// Opens the wallet of the signed-in account, for a press of `window`: the website is asked for a
-    /// session of that account, and the isolated surface of the account opens with it. What the website or
-    /// the disk refuses shows in the window and opens nothing else in its place. An answer that comes after
-    /// the account or the window is gone is dropped.
-    fn open_wallet(&mut self, window: WindowId) -> Result<(), HostError> {
-        self.require_sign_in()?;
-        let AccountSeams { service, gateway, .. } = self.account_seams()?;
-        let unavailable = || HostError::OperationRefused(Message::AccountWalletUnavailable);
-        let page = self.account.wallet_page.clone().ok_or_else(unavailable)?;
-        let surfaces = self.account.web_surfaces.clone();
-        let account = service.snapshot().account.ok_or(HostError::Account(AccountError::NotSignedIn))?;
-        let epoch = self.account.published_epoch;
-        page.await_wallet_page(window);
-        let open = move || -> Settle<AccountScope> {
-            let (opened, refused) = match service.wallet_session(gateway.as_ref(), epoch) {
-                Ok(_) if !page.is_awaited_in(window) => (None, None),
-                Ok(session) => {
-                    let session = WebsiteSession { account, ticket: session.ticket, expires_at: session.expires_at };
-                    let vouched = WalletOwner::Vouched(session);
-                    let opened = surfaces.map(|surfaces| surfaces.account_epoch_changed(epoch, vouched));
-                    (opened, page.open_wallet_page(window).err().map(|_| unavailable()))
-                }
-                Err(AccountError::StaleEpoch) => (None, None),
-                Err(AccountError::Gateway(GatewayError::Refused)) => {
-                    (None, Some(HostError::OperationRefused(Message::AccountReauthRequired)))
-                }
-                Err(_) => (None, Some(unavailable())),
-            };
-            Box::new(move |own, standing, _| {
-                // Nobody waits for the wallet of an account that is gone.
-                if !standing.is_current() {
-                    return None;
-                }
-                let current = own.epoch_log.iter_mut().rfind(|change| change.epoch == epoch);
-                if let (Some(current), Some(opened)) = (current, opened) {
-                    current.wiped.wallet = opened.wallet;
-                }
-                refused
-            })
+    /// The account page of `window`.
+    pub(super) fn account_page(&self, window: WindowId) -> feature_account::ViewProps {
+        self.account_props(self.windows.get(&window).map_or(self.kernel.locale, |state| state.summary.locale))
+    }
+
+    fn account_props(&self, locale: Locale) -> feature_account::ViewProps {
+        let host = self.account.host.as_ref();
+        let sign_in = host.filter(|_| self.start.account_known()).map(|account| account.service.snapshot());
+        let state = if host.is_some() && sign_in.is_none() {
+            feature_account::AccountViewState::Reading
+        } else {
+            let nonce = host.and_then(|account| account.pending_nonce.as_deref());
+            account_binding::state(sign_in.as_ref(), nonce, &self.account.reads, locale)
         };
-        Ok(self.submit(Job::on(LaneName::Cloud, open).asked_in(window).within(&[Scope::Account]))?)
-    }
-
-    /// Where the wallet is that is open for the account shown now.
-    fn open_wallet_address(&self) -> Option<String> {
-        let current = self.account.epoch_log.last().filter(|last| last.epoch == self.account.published_epoch);
-        current.and_then(|current| current.wiped.wallet.clone())
-    }
-
-    pub(super) fn account_props(&self, settings: &SettingsSnapshot) -> feature_account::ViewProps {
-        let manual = account_binding::manual_endpoints(settings.endpoints.as_ref());
-        match &self.account.host {
-            Some(account) => {
-                let route = self.resolve(settings).ok().map(|selection| selection.route_mode);
-                let props = account_binding::props(
-                    &account.service.snapshot(),
-                    account.edition,
-                    route,
-                    account.pending_nonce.as_deref(),
-                    manual,
-                );
-                let cloud_runs = account_binding::cloud_runs(&self.cloud_activity());
-                feature_account::ViewProps { cloud_runs, wallet: self.open_wallet_address(), ..props }
-            }
-            None => account_binding::props(
-                &AccountSnapshot::signed_out(self.account.published_epoch),
-                AccountEditionChoice::default(),
-                None,
-                None,
-                manual,
-            ),
-        }
+        feature_account::ViewProps { state, edition: self.account.edition().unwrap_or_default() }
     }
 
     pub(super) fn resolve(&self, settings: &SettingsSnapshot) -> Result<RouteSelection, HostError> {
@@ -554,6 +500,7 @@ impl HostCore {
             let revoked_tunnels =
                 self.account.egress.as_ref().map_or(0, |egress| egress.account_changed(snapshot.epoch));
             self.account.published_epoch = snapshot.epoch;
+            self.account.reads = AccountReads::default();
             let models_epoch = self.models.snapshot().account_epoch;
             let fence = self.fence();
             let withdrawn_approvals = self.approvals.view().pending.len();
@@ -562,6 +509,11 @@ impl HostCore {
             if let Some(engine) = self.server.engine() {
                 engine.account_changed(snapshot.epoch);
             }
+            if !self.conversation.snapshot().projects.is_known() {
+                // Nobody is left to say which chats there are.
+                self.warm_up_again();
+            }
+            self.read_for_the_next_account();
             // The start an open picker waits for was among them.
             if self.windows.values().any(|state| state.summary.picker_open) {
                 self.models.ask_again();
@@ -585,6 +537,7 @@ impl HostCore {
                 frozen_cloud_runs,
                 preview_effects,
             });
+            self.wallet_follows(snapshot.epoch, snapshot.auth_state);
         }
         self.wipe_ended_epochs();
         self.sync_provider_keys();
@@ -695,26 +648,22 @@ impl DesktopHost {
     }
 
     /// A press on the account page. The press carries the account epoch the window showed, not
-    /// the current one: a window still drawn for an earlier account cannot sign out or switch the
-    /// account that replaced it.
+    /// the current one: a window still drawn for an earlier account cannot sign out the account that
+    /// replaced it.
     pub fn account_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let action = {
             let core = self.core.borrow();
             if !core.windows.contains_key(&window) {
                 return Err(HostError::UnknownWindow);
             }
-            let settings = core.settings.shared_snapshot();
             let shown = core.shown_epoch(window);
-            feature_account::intent_action(&core.account_props(&settings), intent).map(|action| match action {
+            feature_account::intent_action(&core.account_page(window), intent).map(|action| match action {
                 AccountAction::SignOut { .. } => AccountAction::SignOut { epoch: shown },
-                AccountAction::SwitchAccount { .. } => AccountAction::SwitchAccount { epoch: shown },
                 AccountAction::Reauthenticate { .. } => AccountAction::Reauthenticate { epoch: shown },
-                AccountAction::RefreshAccount { .. } => AccountAction::RefreshAccount { epoch: shown },
-                AccountAction::OpenWallet { .. } => AccountAction::OpenWallet { epoch: shown },
-                other @ (AccountAction::ChooseEdition(_)
-                | AccountAction::SignIn(_)
-                | AccountAction::CancelSignIn
-                | AccountAction::CloseWallet) => other,
+                AccountAction::Read { what, .. } => AccountAction::Read { what, epoch: shown },
+                AccountAction::ExportBills { .. } => AccountAction::ExportBills { epoch: shown },
+                AccountAction::OpenWeb { page, .. } => AccountAction::OpenWeb { page, epoch: shown },
+                other @ (AccountAction::SignIn(_) | AccountAction::CancelSignIn) => other,
             })
         };
         match action {
@@ -729,40 +678,36 @@ impl DesktopHost {
         let change = {
             let mut guard = self.core.borrow_mut();
             let core = &mut *guard;
-            if !core.windows.contains_key(&window) {
+            if !core.windows.contains_key(&window) && !core.account.is_wallet(window) {
                 return Err(HostError::UnknownWindow);
             }
             core.mark(StartupMilestone::InputReady);
             let account = core.account.host.as_mut().ok_or(HostError::AccountUnavailable)?;
             let epoch = account.service.snapshot().epoch;
             match action {
-                AccountAction::ChooseEdition(edition) => {
-                    account.edition = edition;
-                    core.kernel.redraw();
-                    return Ok(());
-                }
                 AccountAction::CancelSignIn => AccountChange::Cancel,
                 AccountAction::SignIn(edition) => AccountChange::Start(edition),
                 // A press of a window drawn for an earlier account is dropped.
                 AccountAction::SignOut { epoch: shown }
-                | AccountAction::SwitchAccount { epoch: shown }
                 | AccountAction::Reauthenticate { epoch: shown }
-                | AccountAction::RefreshAccount { epoch: shown }
-                | AccountAction::OpenWallet { epoch: shown }
+                | AccountAction::Read { epoch: shown, .. }
+                | AccountAction::ExportBills { epoch: shown }
+                | AccountAction::OpenWeb { epoch: shown, .. }
                     if shown != epoch =>
                 {
                     return Ok(());
                 }
-                AccountAction::RefreshAccount { .. } => return core.refresh_account(window),
-                AccountAction::OpenWallet { .. } => return core.open_wallet(window),
-                AccountAction::CloseWallet => {
-                    core.close_wallet(window);
+                AccountAction::Read { what, .. } => {
+                    core.read_account(what);
                     return Ok(());
                 }
-                AccountAction::SignOut { epoch: shown } => AccountChange::SignOut(shown),
-                AccountAction::SwitchAccount { .. } | AccountAction::Reauthenticate { .. } => {
-                    AccountChange::Start(account.edition)
+                AccountAction::ExportBills { .. } => {
+                    core.export_bills(window);
+                    return Ok(());
                 }
+                AccountAction::OpenWeb { page, .. } => return core.open_web(window, page),
+                AccountAction::SignOut { epoch: shown } => AccountChange::SignOut(shown),
+                AccountAction::Reauthenticate { .. } => AccountChange::Start(account.edition),
             }
         };
         self.change_account(Some(window), change).map(|_| ())
@@ -831,8 +776,10 @@ mod tests {
         SystemHttpClient, WebSurfaceHandle,
     };
     use codepuppy_workspace::{ClearLevel, ClearSubsystem};
+    use feature_account::wallet::WALLET_VIEW_KEY;
 
     use super::*;
+    use crate::application::UserFiles;
     use crate::composition::production::{HostSeams, production_ports};
     use crate::composition::{HostConfig, HostEnvironment, PlatformWriteHardening, compose};
     use crate::runtime::RuntimeDiagnostics;
@@ -981,6 +928,7 @@ mod tests {
                 engine: None,
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
+                user_files: UserFiles::default(),
             };
             // Composed without the key store: nothing of a test reaches the keychain.
             let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
@@ -1033,7 +981,7 @@ mod tests {
         }
 
         fn open_wallet(&self) {
-            self.act(AccountAction::OpenWallet { epoch: self.epoch() });
+            self.act(AccountAction::OpenWeb { page: WebPage::TopUp, epoch: self.epoch() });
         }
 
         fn pages(&self) -> Vec<String> {
@@ -1052,16 +1000,12 @@ mod tests {
             shown.collect()
         }
 
-        /// What the window says about its last press.
-        fn said(&self) -> Option<Message> {
-            self.host.job_error(self.window).map(|error| match error {
-                HostError::OperationRefused(said) => said,
-                other => panic!("{other:?}"),
-            })
-        }
-
-        fn page_says(&self, text: &str) -> bool {
-            format!("{:?}", self.host.page(self.window).unwrap()).contains(text)
+        /// What the window of the website's pages shows; nothing without one.
+        fn wallet_says(&self) -> Option<String> {
+            let page = self.host.wallet_page(self.host.wallet_window()?).unwrap();
+            let says = |error| matches!(error, Some(HostError::OperationRefused(Message::AccountWalletUnavailable)));
+            assert!(!says(self.host.job_error(self.window)), "it is said there and nowhere else");
+            Some(format!("{page:?}"))
         }
 
         /// How many wallet surfaces the last account change closed, and how many sessions it wiped.
@@ -1083,9 +1027,9 @@ mod tests {
         desktop.open_wallet();
         assert_eq!(desktop.pages(), [] as [&str; 0]);
         let session = format!("alpha_session=ticket-of-b-{SECRET}-refresh; Path=/; HttpOnly; SameSite=Lax; Secure");
-        let wallet = "https://codepuppy.cn/wallet";
+        let wallet = "https://codepuppy.cn/wallet?tab=recharge";
         assert_eq!(desktop.wallets(), [(wallet.to_owned(), session)]);
-        assert!(desktop.page_says(wallet) && !desktop.page_says(SECRET));
+        assert!(desktop.wallet_says().is_some_and(|page| page.contains(WALLET_VIEW_KEY) && !page.contains(SECRET)));
         let opened = root.wallets();
         let kept = root.kept();
         assert_eq!(kept.len(), 1, "the session the website answered with is in its partition");
@@ -1109,8 +1053,9 @@ mod tests {
         desktop.open_wallet();
         let of_a = root.wallets();
         assert_eq!(root.kept().len(), 1);
-        assert!(desktop.page_says("account/wallet-address"));
+        assert!(desktop.wallet_says().is_some());
         desktop.act(AccountAction::SignOut { epoch: desktop.epoch() });
+        assert_eq!(desktop.wallet_says(), None, "its window goes with it");
         assert_eq!((root.wallets(), desktop.wallets()), (Vec::new(), Vec::new()));
         assert_eq!(desktop.ended(), (1, 1));
 
@@ -1120,7 +1065,7 @@ mod tests {
         assert_eq!(root.kept().len(), 1);
         desktop.sign_in("c");
         assert_eq!(root.wallets(), [] as [&str; 0], "b is gone without a sign-out in between");
-        assert!(!desktop.page_says("account/wallet-address"), "and so is what the page said of its wallet");
+        assert_eq!(desktop.wallet_says(), None, "and so is the window of its wallet");
         assert_eq!(desktop.ended(), (1, 1));
         desktop.open_wallet();
         let of_c = root.wallets();
@@ -1136,7 +1081,8 @@ mod tests {
         let (answer, held) = mpsc::channel();
         *desktop.website.held.lock().unwrap() = Some(held);
         let epoch = desktop.epoch();
-        desktop.host.account_action(desktop.window, AccountAction::OpenWallet { epoch }).unwrap();
+        let open = AccountAction::OpenWeb { page: WebPage::TopUp, epoch };
+        desktop.host.account_action(desktop.window, open).unwrap();
         let until = |done: &dyn Fn() -> bool| {
             let deadline = Instant::now() + std::time::Duration::from_secs(20);
             while !done() {
@@ -1151,13 +1097,14 @@ mod tests {
         answer.send(()).unwrap();
         desktop.settle();
         assert_eq!((root.wallets(), desktop.pages()), (Vec::new(), Vec::new()));
-        assert_ne!(desktop.said(), Some(Message::AccountWalletUnavailable), "nobody waits for it any more");
+        assert_eq!(desktop.wallet_says(), None, "nobody waits for it any more");
         desktop.sign_in("b");
         assert_eq!((root.wallets(), desktop.wallets()), (Vec::new(), Vec::new()));
     }
 
     #[test]
     fn a_wallet_the_website_does_not_vouch_for_opens_nothing() {
+        // A renewal does not work here either, so nothing says that the sign-in is over.
         for refusal in [GatewayError::Refused, GatewayError::Unreachable] {
             let root = Root::new();
             let desktop = Desktop::on(&root);
@@ -1166,6 +1113,8 @@ mod tests {
             desktop.open_wallet();
             assert_eq!(desktop.website.wallets.lock().unwrap().len(), 1, "it was asked");
             assert_eq!((root.wallets(), desktop.pages()), (Vec::new(), Vec::new()), "{refusal:?}");
+            let said = desktop.wallet_says().unwrap();
+            assert!(said.contains("account.unreachable") && !said.contains(WALLET_VIEW_KEY), "{said}");
         }
     }
 
@@ -1178,8 +1127,7 @@ mod tests {
         desktop.sign_in("b");
         desktop.open_wallet();
         assert_eq!(desktop.pages(), [] as [&str; 0], "the browser may be signed in as somebody else");
-        assert_eq!(desktop.said(), Some(Message::AccountWalletUnavailable));
+        assert!(desktop.wallet_says().is_some_and(|page| page.contains("account.wallet.unavailable")));
         assert_eq!(desktop.wallets(), []);
-        assert!(!desktop.page_says("account/wallet-address"));
     }
 }

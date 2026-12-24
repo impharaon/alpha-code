@@ -5,9 +5,12 @@ use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
-use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
+use codepuppy_contracts::terminal::{TerminalLine, TerminalLook, TerminalRun};
+use codepuppy_ui::components::{close_key, overlay_layer, popup_key};
+use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use codepuppy_ui::{
-    DesktopTheme, I18nCatalog, Locale, RenderContext, ThemeChoice, UiIntent, action_list_key, option_key, render_node,
+    Choice, DesktopTheme, DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, I18nCatalog, Locale, RenderContext,
+    ThemeChoice, UiIntent, action_list_key, diff_part_key, list_item_key, option_key, render_node,
 };
 
 use super::*;
@@ -24,9 +27,11 @@ struct Window {
 fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
     let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
     let catalog = I18nCatalog::new(window.locale);
-    render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
-        w.intents.push(intent);
-    })
+    let page =
+        render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
+            w.intents.push(intent);
+        });
+    col().w_full().h_full().child(page).child(overlay_layer())
 }
 
 fn runtime(node: Node, locale: Locale) -> Runtime<Window> {
@@ -58,6 +63,60 @@ fn press(rt: &mut Runtime<Window>, key: &str) -> Option<UiIntent> {
     (rt.state.intents.len() > before).then(|| rt.state.intents.last().copied()).flatten()
 }
 
+/// Opens the menu keyed `menu`, behind a right click when it has no button, and gives its entries: the words,
+/// the key, and whether it can be pressed.
+fn entries(rt: &mut Runtime<Window>, menu: &str) -> Vec<(String, String, bool)> {
+    let (x, y) = rt.find(menu).unwrap_or_else(|| panic!("{menu} not drawn"));
+    if menu == FOLDER_MENU_KEY {
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+    } else {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+    }
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    let of_menu = format!("{}#", popup_key(menu));
+    let entries = rt.elements().into_iter().filter_map(|info| {
+        let key = info.key.filter(|key| key.starts_with(&of_menu))?;
+        Some((info.label?.to_string(), key.to_string(), !info.disabled))
+    });
+    entries.collect()
+}
+
+/// The words of the entries of [`entries`].
+fn words(entries: &[(String, String, bool)]) -> Vec<&str> {
+    entries.iter().map(|(words, ..)| words.as_str()).collect()
+}
+
+/// The entries of the menu keyed `menu` on the page of `props`. The menu is closed again: a page without a
+/// window shares what is open with the next one.
+fn offered(props: &ViewProps, menu: &str) -> Vec<(String, String, bool)> {
+    let mut rt = runtime(view(props), Locale::ZhCn);
+    let entries = entries(&mut rt, menu);
+    close_menu(&mut rt);
+    entries
+}
+
+fn close_menu(rt: &mut Runtime<Window>) {
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+}
+
+/// Presses `words` in the menu keyed `menu` and gives what the page takes it for.
+fn press_entry(props: &ViewProps, menu: &str, words: &str) -> Option<FeatureAction> {
+    let mut rt = runtime(view(props), Locale::ZhCn);
+    let entries = entries(&mut rt, menu);
+    let (_, key, _) = entries.iter().find(|entry| entry.0 == words).unwrap_or_else(|| panic!("{words}: {entries:?}"));
+    let pressed = press(&mut rt, key).and_then(|intent| intent_action(props, intent));
+    close_menu(&mut rt);
+    pressed
+}
+
+fn on(tab: WorkspaceTab) -> ViewProps {
+    ViewProps { tab, ..page() }
+}
+
 fn directory() -> CanonicalDirectory {
     CanonicalDirectory::new("/Users/a/repo").unwrap()
 }
@@ -70,23 +129,19 @@ fn lease(id: u64) -> ResourceLease {
     }
 }
 
-fn item(path: &str, depth: u16, kind: FileNodeKind) -> FileTreeItemView {
+fn item(path: &str, kind: FileNodeKind) -> FileTreeItemView {
     let name = path.rsplit('/').next().unwrap().to_owned();
-    FileTreeItemView { path: path.to_owned(), name, depth, kind, dirty: false, protected: false }
+    FileTreeItemView { path: path.to_owned(), name, kind, dirty: false, protected: false }
 }
 
 fn page() -> ViewProps {
-    let mut main = item("src/main.rs", 1, FileNodeKind::File);
+    let mut main = item("src/main.rs", FileNodeKind::File);
     main.dirty = true;
-    main.protected = true;
     ViewProps {
-        files: vec![
-            item("src", 0, FileNodeKind::Folder { expanded: true }),
-            main,
-            item("docs", 0, FileNodeKind::Folder { expanded: false }),
-        ],
-        selected_file: Some(String::from("src/main.rs")),
-        changes: vec![
+        has_chat: true,
+        folder: String::from("src"),
+        files: FilesState::Listed(vec![item("src/bin", FileNodeKind::Folder), main]),
+        changes: Some(vec![
             ChangedFileView {
                 path: String::from("src/main.rs"),
                 kind: ChangeKind::Modified,
@@ -94,7 +149,7 @@ fn page() -> ViewProps {
                 deletions: 1,
             },
             ChangedFileView { path: String::from("README.md"), kind: ChangeKind::Added, additions: 12, deletions: 0 },
-        ],
+        ]),
         selected_change: Some(String::from("src/main.rs")),
         hunks: vec![UnifiedDiffHunkView {
             header: String::from("@@ -1,2 +1,3 @@"),
@@ -106,8 +161,8 @@ fn page() -> ViewProps {
         }],
         auto_save: AutoSaveStatus::Saved,
         terminals: vec![
-            TerminalTabView { lease: lease(7), title: String::from("zsh"), running: true },
-            TerminalTabView { lease: lease(8), title: String::from("cargo test"), running: true },
+            TerminalTabView { lease: lease(7), title: String::from("zsh"), running: true, ended: false },
+            TerminalTabView { lease: lease(8), title: String::from("cargo test"), running: true, ended: false },
         ],
         selected_terminal: Some(LeaseId::new(7)),
         preview: PreviewPaneView {
@@ -119,6 +174,7 @@ fn page() -> ViewProps {
                 integrity: Some(IntegrityBadge::Verified),
                 body: PreviewBodyView::Text { text: String::from("fn main() {}") },
             },
+            ..PreviewPaneView::default()
         },
         ..ViewProps::for_directory(Some(directory()))
     }
@@ -137,7 +193,7 @@ fn preview_states() -> Vec<PreviewPaneState> {
         PreviewPaneState::Ready {
             format: PreviewFormat::Office(OfficeKindView::Docx),
             integrity: Some(IntegrityBadge::Verified),
-            body: PreviewBodyView::Document { pages: vec![DocumentPageView::default()], more: true },
+            body: PreviewBodyView::Document { pages: vec![DocumentPageView::default()], more: true, instead: true },
         },
         PreviewPaneState::Ready {
             format: PreviewFormat::Image,
@@ -174,23 +230,47 @@ fn preview_states() -> Vec<PreviewPaneState> {
 }
 
 #[test]
-fn the_header_names_the_open_directory_or_offers_to_choose_one_in_both_locales() {
-    for directory in [None, Some(directory())] {
-        let tree = view(&ViewProps::for_directory(directory.clone()));
-        assert_eq!(tree.validate(), Ok(()));
-        for locale in Locale::ALL {
-            assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{directory:?} {locale:?}");
-        }
+fn the_tabs_there_are_follow_from_what_the_window_has() {
+    use WorkspaceTab::{Files, Preview, Review, Terminal};
+    let tabs = |props: &ViewProps| props.rail().tabs().collect::<Vec<_>>();
+    // Nothing changed in a chat that does not exist, and there is no terminal without a folder.
+    assert_eq!(tabs(&ViewProps::for_directory(None)), [Files]);
+    assert_eq!(tabs(&ViewProps::for_directory(Some(directory()))), [Files, Terminal]);
+    assert_eq!(tabs(&page()), [Review, Files, Terminal, Preview]);
+
+    // What git says of the folder is there without a chat, once the user asked for it.
+    let new = ViewProps::for_directory(Some(directory()));
+    assert_eq!(press_entry(&new, FOLDER_MENU_KEY, "全部改动"), Some(FeatureAction::ShowReview(ReviewShown::All)));
+    let asked = ViewProps { review_shown: ReviewShown::All, ..new.clone() };
+    assert_eq!(tabs(&asked), [Review, Files, Terminal]);
+    assert!(!ViewProps { tab: Review, ..new }.is_on(Review), "there was no turn");
+
+    // The one that is gone gives its place to the files.
+    let closed = ViewProps { preview: PreviewPaneView::default(), ..on(Preview) };
+    let rt = runtime(view(&closed), Locale::ZhCn);
+    assert_eq!(a11y(&rt, "workspace/tab-files").is_selected(), Some(true));
+    assert!(has(&rt, FILES_KEY) && !has(&rt, "workspace/tab-preview"));
+
+    let mut rt = runtime(view(&page()), Locale::ZhCn);
+    let row = a11y(&rt, TABS_KEY);
+    assert_eq!((row.role(), row.label()), (A11yRole::TabList, Some("工作区")));
+    for tab in tabs(&page()) {
+        let pressed = press(&mut rt, tab.key()).and_then(|intent| intent_action(&page(), intent));
+        assert_eq!(pressed, Some(FeatureAction::SelectTab(tab)));
     }
-    let open = view(&ViewProps::for_directory(Some(directory())));
-    assert!(open.find("workspace/directory").is_some() && open.find("workspace/choose").is_none());
-    let closed = view(&ViewProps::for_directory(None));
-    assert!(closed.find("workspace/directory").is_none() && closed.find("workspace/choose").is_some());
+    let label = |rt: &Runtime<Window>, tab: WorkspaceTab| a11y(rt, tab.key()).label().unwrap().to_owned();
+    assert!(label(&rt, Preview).starts_with("main.rs"), "the tab has the name of the file");
+    let counted = ViewProps { turn: changed(false, true), ..page() };
+    let counted = a11y(&runtime(view(&counted), Locale::ZhCn), Review.key());
+    assert_eq!(counted.description(), Some("2"), "how many files the turn changed");
+    let close = press(&mut rt, &close_key(TABS_KEY, 3)).unwrap();
+    assert_eq!(intent_action(&page(), close), Some(FeatureAction::ClosePreview));
+    assert_eq!(intent_action(&closed, close), None);
 }
 
 #[test]
 fn every_page_state_validates_and_every_key_resolves_in_both_locales() {
-    for tab in WorkspaceTab::ALL {
+    for tab in [WorkspaceTab::Review, WorkspaceTab::Files, WorkspaceTab::Terminal, WorkspaceTab::Preview] {
         for state in preview_states() {
             for directory in [None, Some(directory())] {
                 for auto_save in [
@@ -205,7 +285,7 @@ fn every_page_state_validates_and_every_key_resolves_in_both_locales() {
                         directory: directory.clone(),
                         auto_save,
                         preview: PreviewPaneView { state: state.clone(), ..PreviewPaneView::default() },
-                        terminal_output: Some(String::from("$ ")),
+                        terminal: Some(pane("$ ")),
                         ..page()
                     };
                     let tree = view(&props);
@@ -224,45 +304,46 @@ fn every_page_state_validates_and_every_key_resolves_in_both_locales() {
 }
 
 #[test]
-fn the_file_tree_lists_rows_and_opens_or_toggles_them() {
-    let props = page();
+fn the_files_of_one_folder_are_listed_with_the_way_back_to_the_first() {
+    let props = ViewProps { folder: String::from("src/app"), ..page() };
     let mut rt = runtime(view(&props), Locale::ZhCn);
-    let tabs = a11y(&rt, TABS_KEY);
-    assert_eq!((tabs.role(), tabs.label()), (A11yRole::TabList, Some("工作区")));
-    assert_eq!(a11y(&rt, "workspace/tab-files").is_selected(), Some(true));
-    let tree = a11y(&rt, FILES_KEY);
-    assert_eq!((tree.role(), tree.label()), (A11yRole::ListBox, Some("文件")));
-    let choices: Vec<Choice> =
-        props.files.iter().map(|row| Choice::text(FILE_OPTION_KEY, file_label(row), false, true)).collect();
-    let folder = a11y(&rt, &option_key(&choices, 0));
-    assert_eq!((folder.role(), folder.label()), (A11yRole::ListBoxOption, Some("▾ src")));
-    let main = a11y(&rt, &option_key(&choices, 1));
-    assert_eq!(
-        (main.role(), main.label(), main.is_selected()),
-        (A11yRole::ListBoxOption, Some("  main.rs ●"), Some(true))
-    );
-    assert_eq!(a11y(&rt, "workspace/file-dirty").role(), A11yRole::Status);
-    assert_eq!(a11y(&rt, "workspace/file-protected").role(), A11yRole::Status);
-    let auto_save = a11y(&rt, "workspace/auto-save");
-    assert_eq!(auto_save.role(), A11yRole::Status);
+    let list = a11y(&rt, FILES_KEY);
+    assert_eq!((list.role(), list.label()), (A11yRole::ListBox, Some("文件")));
+    let row = |index| format!("{FILE_OPTION_KEY}#{index}");
+    let folder = a11y(&rt, &row(0));
+    assert_eq!((folder.role(), folder.label()), (A11yRole::ListBoxOption, Some("bin")));
+    assert_eq!(a11y(&rt, &row(1)).label(), Some("main.rs ●"), "an edit of it is not in the file");
+    let mut pressed = |key: &str| press(&mut rt, key).and_then(|intent| intent_action(&props, intent));
+    let shows = |path: &str| Some(FeatureAction::ShowFolder { path: path.to_owned() });
+    assert_eq!(pressed(&row(0)), shows("src/bin"));
+    assert_eq!(pressed(&row(1)), Some(FeatureAction::OpenFile { path: String::from("src/main.rs") }));
+    assert_eq!(pressed(&list_item_key(WAY_KEY, 0)), shows(""), "the open folder, by its name");
+    assert_eq!(pressed(&list_item_key(WAY_KEY, 1)), shows("src"));
+    let there = UiIntent::Choose { listbox: WAY_KEY, index: 2 };
+    assert_eq!(intent_action(&props, there), None, "it is there");
 
-    let intent = press(&mut rt, &option_key(&choices, 0)).unwrap();
-    assert_eq!(
-        intent_action(&props, intent),
-        Some(FeatureAction::ToggleFolder { path: String::from("src"), expand: false })
-    );
-    let intent = press(&mut rt, &option_key(&choices, 2)).unwrap();
-    assert_eq!(
-        intent_action(&props, intent),
-        Some(FeatureAction::ToggleFolder { path: String::from("docs"), expand: true })
-    );
-    let intent = press(&mut rt, &option_key(&choices, 1)).unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::OpenFile { path: String::from("src/main.rs") }));
+    let shown = |files| ViewProps { files, ..page() };
+    let failed = shown(FilesState::Failed);
+    let mut rt = runtime(view(&failed), Locale::ZhCn);
+    let again = press(&mut rt, "workspace/files-read").and_then(|intent| intent_action(&failed, intent));
+    assert_eq!(again, Some(FeatureAction::ReadFolder));
+    assert_eq!(intent_action(&page(), UiIntent::Command(READ_FOLDER_COMMAND)), None);
+    for (files, key) in [
+        (FilesState::Failed, "workspace/files-failed"),
+        (FilesState::Reading, "workspace/files-loading"),
+        (FilesState::Listed(Vec::new()), "workspace/files-empty"),
+    ] {
+        let rt = runtime(view(&shown(files)), Locale::ZhCn);
+        assert!(
+            has(&rt, key) && !has(&rt, FILES_KEY) && has(&rt, &list_item_key(WAY_KEY, 0)),
+            "{key}: the way back stays"
+        );
+    }
 }
 
 #[test]
 fn changes_offer_open_stage_and_revert_and_show_the_unified_diff() {
-    let props = ViewProps { tab: WorkspaceTab::Changes, ..page() };
+    let props = ViewProps { review_shown: ReviewShown::All, ..on(WorkspaceTab::Review) };
     let mut rt = runtime(view(&props), Locale::ZhCn);
     assert!(!has(&rt, FILES_KEY), "the file tree is not drawn on the changes tab");
     let list = a11y(&rt, CHANGES_KEY);
@@ -295,88 +376,86 @@ fn changes_offer_open_stage_and_revert_and_show_the_unified_diff() {
             .map(|line| line.map(String::from))
     );
     // Without a selected change no diff is drawn.
-    let unselected = view(&ViewProps { selected_change: None, ..props });
+    let unselected = view(&ViewProps { selected_change: None, ..props.clone() });
     assert!(unselected.find(HUNKS_KEY).is_none());
+    let none = view(&ViewProps { changes: Some(Vec::new()), ..props.clone() });
+    assert!(none.find("workspace/changes-none").is_some() && none.find(CHANGES_KEY).is_none());
+
+    let entry = |words| press_entry(&props, REVIEW_MENU_KEY, words);
+    assert_eq!(entry("本回合变更"), Some(FeatureAction::ShowReview(ReviewShown::Turn)));
+    assert_eq!(entry("全部改动"), Some(FeatureAction::ShowReview(ReviewShown::All)));
 }
 
 #[test]
-fn switching_tabs_keeps_every_terminal_lease() {
-    let props = page();
+fn only_the_button_of_its_tab_closes_a_terminal() {
+    let props = on(WorkspaceTab::Terminal);
     let mut rt = runtime(view(&props), Locale::ZhCn);
-    let strip = a11y(&rt, "workspace/terminal-strip");
-    assert_eq!((strip.role(), strip.label()), (A11yRole::Group, Some("终端")));
-    let terminals: Vec<Choice> = props
-        .terminals
-        .iter()
-        .map(|terminal| Choice::text(TERMINAL_OPTION_KEY, terminal.title.clone(), false, true))
-        .collect();
-    let zsh = a11y(&rt, &option_key(&terminals, 0));
-    assert_eq!((zsh.role(), zsh.label(), zsh.is_selected()), (A11yRole::Tab, Some("zsh"), Some(true)));
+    let strip = a11y(&rt, TERMINALS_KEY);
+    assert_eq!((strip.role(), strip.label()), (A11yRole::TabList, Some("终端")));
+    let tab = |index| list_item_key(TERMINALS_KEY, index);
+    let zsh = a11y(&rt, &tab(0));
+    assert_eq!((zsh.role(), zsh.is_selected()), (A11yRole::Tab, Some(true)));
+    assert!(zsh.label().unwrap().starts_with("zsh"));
 
-    let intent = press(&mut rt, "workspace/tab-changes").unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::SelectTab(WorkspaceTab::Changes)));
-    let switched = ViewProps { tab: WorkspaceTab::Changes, ..props.clone() };
-    let rt_switched = runtime(view(&switched), Locale::ZhCn);
-    assert_eq!(
-        a11y(&rt_switched, &option_key(&terminals, 1)).label(),
-        Some("cargo test"),
-        "the strip outlives the tab"
-    );
-
-    let intent = press(&mut rt, &option_key(&terminals, 1)).unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::SelectTerminal { lease: LeaseId::new(8) }));
-    let intent = press(&mut rt, "workspace/terminal-new").unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::NewTerminal));
-    let intent = press(&mut rt, "workspace/terminal-close").unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::CloseTerminal { lease: lease(7) }));
-
-    // Only the close button ever asks to close a terminal.
-    let closing: Vec<UiIntent> = rt
-        .state
-        .intents
-        .iter()
-        .copied()
-        .filter(|intent| matches!(intent_action(&props, *intent), Some(FeatureAction::CloseTerminal { .. })))
-        .collect();
-    assert_eq!(closing, [UiIntent::Command(CLOSE_TERMINAL_COMMAND)]);
-    let nothing_selected = ViewProps { selected_terminal: None, ..props };
-    assert_eq!(intent_action(&nothing_selected, UiIntent::Command(CLOSE_TERMINAL_COMMAND)), None);
-    let rt = runtime(view(&nothing_selected), Locale::ZhCn);
-    assert!(a11y(&rt, "workspace/terminal-close").is_disabled());
+    let mut pressed = |key: &str| press(&mut rt, key).and_then(|intent| intent_action(&props, intent));
+    assert_eq!(pressed("workspace/tab-files"), Some(FeatureAction::SelectTab(WorkspaceTab::Files)));
+    assert_eq!(pressed(&tab(1)), Some(FeatureAction::SelectTerminal { lease: LeaseId::new(8) }));
+    assert_eq!(pressed("workspace/terminal-add"), Some(FeatureAction::NewTerminal));
+    let close = |index| close_key(TERMINALS_KEY, index);
+    assert_eq!(pressed(&close(1)), Some(FeatureAction::CloseTerminal { lease: lease(8) }));
+    assert_eq!(pressed(&close(0)), Some(FeatureAction::CloseTerminal { lease: lease(7) }));
+    let asked = rt.state.intents.iter().filter_map(|intent| intent_action(&props, *intent));
+    assert_eq!(asked.filter(|action| matches!(action, FeatureAction::CloseTerminal { .. })).count(), 2);
 }
 
 #[test]
-fn an_authorised_preview_shows_its_text_format_and_history() {
-    let props = page();
+fn an_authorised_preview_shows_its_text_and_the_way_through_the_files_that_were_open() {
+    let props = on(WorkspaceTab::Preview);
     let mut rt = runtime(view(&props), Locale::ZhCn);
-    let pane = a11y(&rt, "workspace/preview");
-    assert_eq!((pane.role(), pane.label()), (A11yRole::Group, Some("预览")));
     let text = a11y(&rt, "workspace/preview-text");
     assert_eq!(text.label(), Some("预览"));
     assert!(text.is_read_only());
-    let aria =
-        rt.elements().into_iter().find(|info| info.key.as_deref() == Some("workspace/preview-text")).unwrap().role;
-    assert_eq!(aria, "textbox");
     let preview_text = codepuppy_ui::widgets::preview_text_key("workspace/preview-text");
-    assert_eq!(
-        rt.elements()
-            .into_iter()
-            .find(|info| info.key.as_deref() == Some(preview_text.as_str()))
-            .unwrap()
-            .text
-            .as_deref(),
-        Some("fn main() {}")
-    );
-    let format = a11y(&rt, "workspace/preview-format");
-    assert_eq!((format.role(), format.label()), (A11yRole::Status, Some("</>")));
-    assert_eq!(a11y(&rt, "workspace/preview-integrity").role(), A11yRole::Status);
-    assert_eq!(a11y(&rt, "workspace/preview-back").role(), A11yRole::Button);
-    assert!(a11y(&rt, "workspace/preview-forward").is_disabled());
+    let shown = rt.elements().into_iter().find(|info| info.key.as_deref() == Some(preview_text.as_str())).unwrap();
+    assert_eq!(shown.text.as_deref(), Some("fn main() {}"));
+    assert!(!has(&rt, "workspace/preview-integrity"), "nobody recorded what a file of the folder says");
 
-    let intent = press(&mut rt, "workspace/preview-back").unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::PreviewBack));
-    assert_eq!(press(&mut rt, "workspace/preview-forward"), None, "a disabled button asks for nothing");
+    let entries = entries(&mut rt, FILE_MENU_KEY);
+    assert_eq!(entries.iter().map(|(_, _, can)| *can).take(2).collect::<Vec<_>>(), [true, false], "{entries:?}");
+    let back = press(&mut rt, &entries[0].1).unwrap();
+    assert_eq!(intent_action(&props, back), Some(FeatureAction::PreviewBack));
     assert_eq!(intent_action(&props, UiIntent::Command(PREVIEW_FORWARD_COMMAND)), None);
+
+    // What the chat produced says whether it is what was recorded of it.
+    let mut product = props;
+    product.preview.file = None;
+    for (integrity, says) in [(IntegrityBadge::Verified, "内容已核验"), (IntegrityBadge::Unverified, "内容未核验")]
+    {
+        let body = PreviewBodyView::Text { text: String::from("a") };
+        product.preview.state =
+            PreviewPaneState::Ready { format: PreviewFormat::Code, integrity: Some(integrity), body };
+        let rt = runtime(view(&product), Locale::ZhCn);
+        let said = a11y(&rt, "workspace/preview-integrity");
+        assert_eq!((said.role(), said.label()), (A11yRole::Label, Some(says)));
+    }
+}
+
+/// What became of a save stands with the file, whether it is still edited or not.
+#[test]
+fn what_became_of_a_save_is_said_with_the_file() {
+    for (save, says) in [
+        (AutoSaveStatus::Off, None),
+        (AutoSaveStatus::Saving, Some("正在保存…")),
+        (AutoSaveStatus::Saved, Some("已保存")),
+        (AutoSaveStatus::Failed, Some("没有保存下来")),
+        (AutoSaveStatus::Unconfirmed, Some("保存结果未确认")),
+    ] {
+        for draft in [None, Some(DraftView::default())] {
+            let rt = runtime(view(&ViewProps { auto_save: save, draft, ..on(WorkspaceTab::Preview) }), Locale::ZhCn);
+            assert_eq!(has(&rt, "workspace/auto-save"), says.is_some());
+            assert!(says.is_none_or(|says| a11y(&rt, "workspace/auto-save").label() == Some(says)), "{save:?}");
+        }
+    }
 }
 
 #[test]
@@ -385,7 +464,7 @@ fn a_refused_or_mismatched_preview_alerts_and_shows_no_body() {
         rt.elements().into_iter().any(|info| info.text.as_deref().is_some_and(|text| text.contains(SECRET)))
     };
     // Control: a ready preview of the same content does show it, so the scan below can see a leak.
-    let mut props = page();
+    let mut props = on(WorkspaceTab::Preview);
     props.preview.state = PreviewPaneState::Ready {
         format: PreviewFormat::Code,
         integrity: Some(IntegrityBadge::Verified),
@@ -406,7 +485,7 @@ fn a_refused_or_mismatched_preview_alerts_and_shows_no_body() {
         }
         assert!(!shows_secret(&rt), "{state:?} shows no body text");
         assert!(!has(&rt, "workspace/preview-text") && !has(&rt, PREVIEW_SURFACE_KEY), "{state:?}");
-        assert!(!has(&rt, "workspace/preview-format") && !has(&rt, "workspace/preview-integrity"), "{state:?}");
+        assert!(!has(&rt, "workspace/preview-integrity"), "{state:?}");
     }
 }
 
@@ -423,7 +502,7 @@ fn a_preview_that_did_not_load_says_why_and_loads_the_same_file_again() {
                 | PreviewPaneState::NotConverted
                 | PreviewPaneState::Failed
         );
-        let mut props = page();
+        let mut props = on(WorkspaceTab::Preview);
         props.preview =
             PreviewPaneView { file: Some(String::from("docs/plan.md")), state, ..PreviewPaneView::default() };
         let mut rt = runtime(view(&props), Locale::ZhCn);
@@ -446,21 +525,16 @@ fn a_preview_that_did_not_load_says_why_and_loads_the_same_file_again() {
 }
 
 #[test]
-fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
+fn what_is_shown_stands_in_the_surface_that_a_native_view_covers() {
     let loading = ViewProps {
         preview: PreviewPaneView {
-            state: PreviewPaneState::Loading {
-                format: Some(PreviewFormat::Office(OfficeKindView::Pptx)),
-                percent: Some(45),
-            },
+            state: PreviewPaneState::Loading { format: None, percent: None },
             ..PreviewPaneView::default()
         },
-        ..page()
+        ..on(WorkspaceTab::Preview)
     };
     let rt = runtime(view(&loading), Locale::EnUs);
     assert_eq!(a11y(&rt, "workspace/preview-loading").label(), Some("Loading…"));
-    assert_eq!(a11y(&rt, "workspace/preview-progress").label(), Some("45%"));
-    assert_eq!(a11y(&rt, "workspace/preview-format").label(), Some("PPTX"));
 
     let mcp = ViewProps {
         preview: PreviewPaneView {
@@ -471,11 +545,10 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
             },
             ..PreviewPaneView::default()
         },
-        ..page()
+        ..on(WorkspaceTab::Preview)
     };
     let rt = runtime(view(&mcp), Locale::EnUs);
     assert!(rt.find(PREVIEW_SURFACE_KEY).is_some(), "the surface region is laid out for the native view");
-    assert_eq!(a11y(&rt, "workspace/preview-format").label(), Some("MCP"));
     assert!(!has(&rt, "workspace/preview-integrity"), "a live view claims no verification");
 
     let ready = |format, body| ViewProps {
@@ -483,7 +556,7 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
             state: PreviewPaneState::Ready { format, integrity: Some(IntegrityBadge::Verified), body },
             ..PreviewPaneView::default()
         },
-        ..page()
+        ..on(WorkspaceTab::Preview)
     };
     // The surface holds what is shown, so an accessibility client finds it there too.
     let in_surface = |rt: &Runtime<Window>, key: &str| {
@@ -497,13 +570,16 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
         |title: Option<&str>, text: &str| DocumentPageView { title: title.map(str::to_owned), text: text.into() };
     let pages = vec![sheet(Some("预算"), "Item │ Cost"), sheet(None, "")];
     let office = PreviewFormat::Office(OfficeKindView::Xlsx);
-    let rt = runtime(view(&ready(office, PreviewBodyView::Document { pages, more: true })), Locale::EnUs);
+    let rt =
+        runtime(view(&ready(office, PreviewBodyView::Document { pages, more: true, instead: true })), Locale::EnUs);
     in_surface(&rt, "workspace/preview-pages");
     assert_eq!(
         a11y(&rt, "workspace/preview-pages").value(),
         Some("━━ 1 · 预算 ━━\n\nItem │ Cost\n\n━━ 2 ━━\n\n—\n\n…")
     );
     assert_eq!(a11y(&rt, "workspace/preview-text-only").label(), Some("TXT"));
+    let said = "The original layout couldn’t be shown. This is the text and tables of the document.";
+    assert_eq!(a11y(&rt, "workspace/preview-not-laid-out").label(), Some(said));
 
     let png = ImageView { media_type: Some("image/png"), size: Some((48, 32)), bytes: 1_587, ..ImageView::default() };
     let facts = "image/png · 48 × 32 · 1.5 KB";
@@ -539,14 +615,138 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
 
     let empty = ViewProps::for_directory(None);
     let rt = runtime(view(&empty), Locale::EnUs);
-    assert_eq!(a11y(&rt, "workspace/preview-empty").label(), Some("Choose a file to preview it here"));
-    assert_eq!(a11y(&rt, "workspace/choose").label(), Some("Choose a folder"));
-    assert!(!has(&rt, TABS_KEY) && !has(&rt, "workspace/terminal-strip"));
+    assert_eq!(a11y(&rt, "workspace/choose").label(), Some("Open project…"));
+    assert!(!has(&rt, FILES_KEY) && rt.find(FOLDER_MENU_KEY).is_none());
+}
+
+#[test]
+fn a_document_offers_the_sizes_there_are_from_where_it_stands() {
+    const COMMANDS: [(&str, &str, ZoomStep); 4] = [
+        ("适合宽度", ZOOM_FIT_COMMAND, ZoomStep::FitWidth),
+        ("原始大小", ZOOM_ACTUAL_COMMAND, ZoomStep::ActualSize),
+        ("缩小", ZOOM_OUT_COMMAND, ZoomStep::Smaller),
+        ("放大", ZOOM_IN_COMMAND, ZoomStep::Larger),
+    ];
+    let shown = |zoom, laying_out| ViewProps {
+        preview: PreviewPaneView {
+            zoom,
+            laying_out,
+            state: PreviewPaneState::Ready {
+                format: PreviewFormat::Office(OfficeKindView::Docx),
+                integrity: Some(IntegrityBadge::Verified),
+                body: PreviewBodyView::NativeSurface,
+            },
+            ..PreviewPaneView::default()
+        },
+        ..on(WorkspaceTab::Preview)
+    };
+    let at = |percent, can_shrink, can_grow| Some(ZoomView { percent, can_shrink, can_grow });
+    // The four commands in their order: whether each has something to do.
+    let cases = [
+        (at(None, true, true), [false, true, true, true]),
+        (at(Some(100), true, true), [true, false, true, true]),
+        (at(Some(50), false, true), [true, true, false, true]),
+        (at(Some(300), true, false), [true, true, true, false]),
+    ];
+    for (zoom, can) in cases {
+        let props = shown(zoom, false);
+        assert!(view(&props).find("workspace/preview-laying-out").is_none());
+        let entries = offered(&props, FILE_MENU_KEY);
+        for ((words, command, step), can) in COMMANDS.into_iter().zip(can) {
+            assert!(entries.iter().any(|entry| entry.0 == words && entry.2 == can), "{zoom:?} {entries:?}");
+            let taken = intent_action(&props, UiIntent::Command(command));
+            assert_eq!(taken, can.then_some(FeatureAction::Zoom(step)), "{zoom:?} {words}");
+        }
+    }
+    let waiting = runtime(view(&shown(at(None, true, true), true)), Locale::ZhCn);
+    assert!(waiting.find("workspace/preview-laying-out").is_some() && waiting.find(PREVIEW_SURFACE_KEY).is_some());
+
+    // Text has no size of its own, and neither has a document behind the lines that are typed.
+    let editing = ViewProps { draft: Some(DraftView::default()), ..shown(at(None, true, true), false) };
+    for props in [on(WorkspaceTab::Preview), editing] {
+        assert!(!words(&offered(&props, FILE_MENU_KEY)).contains(&"适合宽度"));
+        for (_, command, _) in COMMANDS {
+            assert_eq!(intent_action(&props, UiIntent::Command(command)), None, "{command}");
+        }
+    }
+}
+
+#[test]
+fn the_list_of_files_has_them_all_or_the_documents_the_chat_wrote() {
+    let listed =
+        |produced| ViewProps { tab: WorkspaceTab::Files, files_shown: FilesShown::Produced, produced, ..page() };
+    let choose = |listbox, index| UiIntent::Choose { listbox, index };
+    let all = ViewProps { tab: WorkspaceTab::Files, ..page() };
+    for (index, shown) in FilesShown::ALL.into_iter().enumerate() {
+        let taken = intent_action(&all, choose(FILES_SHOWN_KEY, index));
+        assert_eq!(taken, Some(FeatureAction::ShowFiles(shown)));
+    }
+    assert_eq!(intent_action(&all, choose(PRODUCED_KEY, 0)), None);
+
+    let file = |path: &str, is_checked| ProducedFileView { path: path.to_owned(), is_checked };
+    let files = listed(ProducedState::Files(vec![file("out/plan.docx", true), file("notes.md", false)]));
+    let mut rt = runtime(view(&files), Locale::ZhCn);
+    assert!(!has(&rt, FILES_KEY));
+    let row = |index| list_item_key(PRODUCED_KEY, index);
+    let check = |index| a11y(&rt, &format!("{}:check", row(index))).label().unwrap().to_owned();
+    assert_ne!(check(0), check(1), "whether its structure was checked");
+    let opened = press(&mut rt, &row(1)).and_then(|intent| intent_action(&files, intent));
+    assert_eq!(opened, Some(FeatureAction::OpenFile { path: String::from("notes.md") }));
+    let chosen = |listbox, index| intent_action(&files, choose(listbox, index));
+    assert_eq!((chosen(PRODUCED_KEY, 2), chosen(FILES_KEY, 0)), (None, None));
+
+    for (state, key, reads_again) in [
+        (ProducedState::Reading, "workspace/produced-loading", false),
+        (ProducedState::Files(Vec::new()), "workspace/produced-state", false),
+        (ProducedState::Failed, "workspace/produced-read", true),
+    ] {
+        let props = listed(state);
+        let page = view(&props);
+        assert_eq!(page.validate(), Ok(()));
+        assert!(page.find(key).is_some(), "{key}");
+        let taken = intent_action(&props, UiIntent::Command(PRODUCED_READ_COMMAND));
+        assert_eq!(taken, reads_again.then_some(FeatureAction::ReadProduced), "{key}");
+    }
+}
+
+#[test]
+fn a_picture_that_is_drawn_can_be_copied_wherever_it_is_from() {
+    let shown = |picture, file: Option<&str>| ViewProps {
+        preview: PreviewPaneView {
+            file: file.map(str::to_owned),
+            state: PreviewPaneState::Ready {
+                format: PreviewFormat::Image,
+                integrity: Some(IntegrityBadge::Verified),
+                body: PreviewBodyView::Image(ImageView { picture, ..ImageView::default() }),
+            },
+            ..PreviewPaneView::default()
+        },
+        ..on(WorkspaceTab::Preview)
+    };
+    let drawn = || PictureView::Drawn { width: 1, height: 1, rgba: [1, 2, 3, 255].into() };
+    // With and without a file, which another program could open, too.
+    for (props, copies, opens) in [
+        (shown(drawn(), Some("a.png")), true, true),
+        (shown(drawn(), None), true, false),
+        (shown(PictureView::Unreadable, Some("a.png")), false, true),
+        (shown(PictureView::Decoding, None), false, false),
+        (on(WorkspaceTab::Preview), false, true),
+    ] {
+        let page = view(&props);
+        let entries = offered(&props, FILE_MENU_KEY);
+        assert_eq!(words(&entries).contains(&"复制图片"), copies, "{entries:?}");
+        assert_eq!(words(&entries).contains(&"用默认应用打开"), opens, "{entries:?}");
+        let taken = intent_action(&props, UiIntent::Command(COPY_IMAGE_COMMAND));
+        assert_eq!(taken, copies.then_some(FeatureAction::CopyImage));
+        if let Some(Node::RasterImage { open, .. }) = page.find(PICTURE_KEY) {
+            assert_eq!(*open, opens.then_some(OPEN_WITH_COMMAND));
+        }
+    }
 }
 
 #[test]
 fn intents_only_apply_to_the_state_shown() {
-    let props = page();
+    let props = on(WorkspaceTab::Files);
     let closed = ViewProps::for_directory(None);
     assert_eq!(intent_action(&closed, UiIntent::Command("workspace.choose")), Some(FeatureAction::ChooseDirectory));
     // With a folder open the same command goes on to another one.
@@ -558,27 +758,22 @@ fn intents_only_apply_to_the_state_shown() {
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: DRAFT_KEY, index: 0 }), None);
     assert_eq!(intent_action(&closed, UiIntent::Command(NEW_TERMINAL_COMMAND)), None);
     assert_eq!(intent_action(&closed, UiIntent::Choose { listbox: TABS_KEY, index: 1 }), None);
-    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: TABS_KEY, index: 2 }), None);
-    let changes = ViewProps { tab: WorkspaceTab::Changes, ..props.clone() };
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: TABS_KEY, index: 4 }), None);
+    let changes = ViewProps { review_shown: ReviewShown::All, ..on(WorkspaceTab::Review) };
     assert_eq!(intent_action(&changes, UiIntent::Choose { listbox: FILES_KEY, index: 0 }), None);
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: CHANGES_KEY, index: 0 }), None);
     assert_eq!(intent_action(&changes, UiIntent::Choose { listbox: CHANGES_KEY, index: 6 }), None);
-    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FILES_KEY, index: 3 }), None);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FILES_KEY, index: 2 }), None);
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: TERMINALS_KEY, index: 2 }), None);
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: HUNKS_KEY, index: 0 }), None);
     assert_eq!(intent_action(&props, UiIntent::Command("settings.repair")), None);
-}
-
-fn text_of(rt: &Runtime<Window>, key: &str) -> Option<String> {
-    let inner = codepuppy_ui::widgets::preview_text_key(key);
-    rt.elements().into_iter().find(|info| info.key.as_deref() == Some(inner.as_str()))?.text
 }
 
 #[test]
 fn a_typed_path_opens_a_folder_and_an_open_one_can_be_closed() {
     let nothing_typed = ViewProps::for_directory(None);
     let mut rt = runtime(view(&nothing_typed), Locale::ZhCn);
-    assert!(has(&rt, FOLDER_INPUT_KEY) && !has(&rt, "workspace/close"));
+    assert!(has(&rt, FOLDER_INPUT_KEY) && rt.find(FOLDER_MENU_KEY).is_none());
     assert!(a11y(&rt, "workspace/open-folder").is_disabled());
     assert_eq!(press(&mut rt, "workspace/open-folder"), None);
     for blank in ["", "  "] {
@@ -595,46 +790,108 @@ fn a_typed_path_opens_a_folder_and_an_open_one_can_be_closed() {
     );
     assert_eq!(intent_action(&typed, UiIntent::Command(CLOSE_FOLDER_COMMAND)), None);
 
-    // With a folder open the line is a terminal's, so nothing typed there is taken for a path.
+    // With a folder open there is no such line, so nothing typed is taken for a path.
     let open = ViewProps { typed: String::from("/etc"), ..page() };
-    let mut rt = runtime(view(&open), Locale::ZhCn);
-    assert!(!has(&rt, "workspace/open-folder"));
+    assert!(!has(&runtime(view(&open), Locale::ZhCn), "workspace/open-folder"));
     assert_eq!(intent_action(&open, UiIntent::Command(OPEN_FOLDER_COMMAND)), None);
-    let intent = press(&mut rt, "workspace/close").unwrap();
-    assert_eq!(intent_action(&open, intent), Some(FeatureAction::CloseWorkspace));
+    assert_eq!(press_entry(&open, FOLDER_MENU_KEY, "关闭工作目录"), Some(FeatureAction::CloseWorkspace));
 }
 
 #[test]
 fn an_open_folder_can_be_left_for_another_one_that_is_typed() {
     let open = ViewProps { typed: String::from("ls"), ..page() };
-    let mut rt = runtime(view(&open), Locale::ZhCn);
-    assert_eq!(a11y(&rt, "workspace/switch").label(), Some("切换文件夹"));
-    let intent = press(&mut rt, "workspace/switch").unwrap();
-    assert_eq!(intent_action(&open, intent), Some(FeatureAction::ChooseDirectory));
+    assert_eq!(press_entry(&open, FOLDER_MENU_KEY, "切换文件夹"), Some(FeatureAction::SwitchDirectory));
 
     let choosing = ViewProps { switching: true, typed: String::from(" /Users/a/other "), ..page() };
+    assert_eq!(press_entry(&choosing, FOLDER_MENU_KEY, "切换文件夹"), None);
     let mut rt = runtime(view(&choosing), Locale::ZhCn);
-    assert!(a11y(&rt, "workspace/switch").is_disabled());
-    assert!(has(&rt, "workspace/directory") && has(&rt, FILES_KEY), "the open folder stays until the other is found");
+    assert_eq!(intent_action(&choosing, UiIntent::Command(SWITCH_FOLDER_COMMAND)), None);
+    let intent = press(&mut rt, "workspace/open-project").unwrap();
+    assert_eq!(intent_action(&choosing, intent), Some(FeatureAction::ChooseDirectory));
+    assert!(
+        rt.find(FOLDER_MENU_KEY).is_some() && has(&rt, FILES_KEY),
+        "the open folder stays until the other is found"
+    );
     assert_eq!(a11y(&rt, FOLDER_INPUT_KEY).label(), Some("工作目录路径"));
     let intent = press(&mut rt, "workspace/open-folder").unwrap();
     let other = FeatureAction::OpenDirectory { path: String::from("/Users/a/other") };
     assert_eq!(intent_action(&choosing, intent), Some(other));
     let intent = press(&mut rt, "workspace/keep-folder").unwrap();
     assert_eq!(intent_action(&choosing, intent), Some(FeatureAction::KeepDirectory));
-    // The path is no input of the terminal, which can still be interrupted.
-    assert!(a11y(&rt, "workspace/terminal-send").is_disabled());
-    assert_eq!(intent_action(&choosing, UiIntent::Command(SEND_TERMINAL_COMMAND)), None);
-    assert!(intent_action(&choosing, UiIntent::Command(INTERRUPT_TERMINAL_COMMAND)).is_some());
+}
+
+#[test]
+fn a_folder_is_picked_from_the_list_only_while_one_is_chosen() {
+    let folder = |path: &str, label: &str| FolderChoiceView {
+        directory: CanonicalDirectory::new(path).unwrap(),
+        label: label.to_owned(),
+    };
+    let folders = vec![folder("/Users/a/code-puppy", "Code Puppy · 默认工作区"), folder("/Users/a/repo", "repo")];
+    let none = ViewProps { folders: folders.clone(), ..ViewProps::for_directory(None) };
+    let mut rt = runtime(view(&none), Locale::ZhCn);
+    let row = |index| format!("{FOLDER_OPTION_KEY}#{index}");
+    assert_eq!(a11y(&rt, &row(0)).label(), Some("Code Puppy · 默认工作区"));
+    let intent = press(&mut rt, &row(1)).unwrap();
+    let repo = FeatureAction::OpenDirectory { path: String::from("/Users/a/repo") };
+    assert_eq!(intent_action(&none, intent), Some(repo));
+    assert_eq!(intent_action(&none, UiIntent::Choose { listbox: FOLDERS_KEY, index: 2 }), None);
+
+    let open = ViewProps { folders, ..page() };
+    assert!(!has(&runtime(view(&open), Locale::ZhCn), &row(0)));
+    assert_eq!(intent_action(&open, UiIntent::Choose { listbox: FOLDERS_KEY, index: 0 }), None);
+}
+
+#[test]
+fn a_file_is_handed_on_unless_it_may_not_be_shown_or_is_gone() {
+    let shown = |state| ViewProps {
+        preview: PreviewPaneView { file: Some(String::from("a.bin")), state, ..PreviewPaneView::default() },
+        has_finder: true,
+        ..on(WorkspaceTab::Preview)
+    };
+    let path = || String::from("a.bin");
+    let ways = [
+        ("快速查看", FeatureAction::QuickLook { path: path() }),
+        ("保存到…", FeatureAction::SaveCopy { path: path() }),
+        ("在访达中显示", FeatureAction::RevealFile { path: path() }),
+        ("用默认应用打开", FeatureAction::OpenWith { path: path() }),
+    ];
+    use PreviewPaneState::{Empty, Failed, Gone, IntegrityMismatch, NotAuthorised, TooLarge, Unsupported};
+    for state in [Unsupported, TooLarge, Failed] {
+        let props = shown(state);
+        for (words, action) in &ways {
+            assert_eq!(press_entry(&props, FILE_MENU_KEY, words).as_ref(), Some(action));
+        }
+    }
+    let elsewhere = ViewProps { has_finder: false, ..shown(Unsupported) };
+    let reveal = Some(FeatureAction::RevealFile { path: path() });
+    assert_eq!(press_entry(&elsewhere, FILE_MENU_KEY, "打开所在目录"), reveal);
+    for state in [Empty, Gone, NotAuthorised, IntegrityMismatch] {
+        let props = shown(state);
+        if props.rail().has_preview {
+            let other =
+                ViewProps { preview: PreviewPaneView { can_back: true, ..props.preview.clone() }, ..props.clone() };
+            let entries = offered(&other, FILE_MENU_KEY);
+            assert_eq!(entries.len(), 2, "only the way to other files: {entries:?}");
+        }
+        for command in [OPEN_WITH_COMMAND, REVEAL_FILE_COMMAND, SAVE_COPY_COMMAND] {
+            assert_eq!(intent_action(&props, UiIntent::Command(command)), None, "{:?}", props.preview.state);
+        }
+    }
 }
 
 #[test]
 fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
-    let shown = ViewProps { editable: true, ..page() };
-    let mut rt = runtime(view(&shown), Locale::ZhCn);
+    let shown = ViewProps { edit: FileEdit::Yes, ..on(WorkspaceTab::Preview) };
+    let rt = runtime(view(&shown), Locale::ZhCn);
     assert!(has(&rt, "workspace/preview-text") && !has(&rt, DRAFT_KEY));
-    let intent = press(&mut rt, "workspace/file-edit").unwrap();
-    assert_eq!(intent_action(&shown, intent), Some(FeatureAction::EditFile));
+    assert_eq!(press_entry(&shown, FILE_MENU_KEY, "编辑文件"), Some(FeatureAction::EditFile));
+    // The app keeps a protected file itself. The entry stays and says why.
+    for (edit, offers) in [(FileEdit::No, None), (FileEdit::Protected, Some(false))] {
+        let props = ViewProps { edit, ..shown.clone() };
+        let entries = offered(&props, FILE_MENU_KEY);
+        assert_eq!(entries.iter().find(|entry| entry.0 == "编辑文件").map(|entry| entry.2), offers);
+        assert_eq!(intent_action(&props, UiIntent::Command(EDIT_FILE_COMMAND)), None);
+    }
 
     let line = |index: usize, text: &str| (index, text.to_owned());
     let draft = DraftView {
@@ -652,9 +909,8 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
     };
     let edited = ViewProps { typed: String::from("3"), draft: Some(draft.clone()), ..shown };
     let mut rt = runtime(view(&edited), Locale::ZhCn);
-    assert!(!has(&rt, "workspace/preview-text") && !has(&rt, "workspace/file-edit"));
+    assert!(!has(&rt, "workspace/preview-text"));
     assert_eq!(a11y(&rt, FOLDER_INPUT_KEY).label(), Some("编辑文件"));
-    assert!(a11y(&rt, "workspace/terminal-send").is_disabled(), "the line is the file's");
     let code = rt.elements().into_iter().find(|info| info.key.as_deref() == Some("workspace/draft-diff"));
     assert_eq!(code.unwrap().text.as_deref(), Some("-three\n+3"));
 
@@ -683,10 +939,10 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
         assert!(a11y(&runtime(view(&props), Locale::ZhCn), "workspace/file-save").is_disabled());
         assert_eq!(intent_action(&props, UiIntent::Command(SAVE_FILE_COMMAND)), None);
     }
-    // With its terminal chosen the line is the terminal's again, and the file can be gone back to.
+    // With no line of it selected there is none to type in, and the file can be gone back to.
     let away = ViewProps { draft: Some(DraftView { selected: None, ..draft }), ..edited };
     let rt = runtime(view(&away), Locale::ZhCn);
-    assert_eq!(a11y(&rt, FOLDER_INPUT_KEY).label(), Some("终端"));
+    assert!(!has(&rt, FOLDER_INPUT_KEY));
     assert_eq!(intent_action(&away, UiIntent::Command(EDIT_FILE_COMMAND)), Some(FeatureAction::EditFile));
 }
 
@@ -702,7 +958,7 @@ fn an_edit_that_is_not_in_its_file_says_why_and_offers_the_one_way_out() {
         let problem = Some(DraftProblemView { message: Message::WorkspaceDiskFull, step });
         // What is typed may say what the disk does by now: the way out is there all the same.
         let draft = DraftView { lines: vec![(0, String::new())], line_count: 1, problem, ..DraftView::default() };
-        let props = ViewProps { draft: Some(draft.clone()), ..page() };
+        let props = ViewProps { draft: Some(draft.clone()), ..on(WorkspaceTab::Preview) };
         let tree = view(&props);
         assert_eq!((tree.validate(), I18nCatalog::new(Locale::EnUs).missing_keys(&tree)), (Ok(()), Vec::new()));
         let mut rt = runtime(tree, Locale::ZhCn);
@@ -725,7 +981,7 @@ fn an_edit_that_is_not_in_its_file_says_why_and_offers_the_one_way_out() {
 fn an_edit_of_a_file_that_takes_none_offers_to_give_it_up_or_to_go_elsewhere() {
     let problem = DraftProblemView { message: Message::WorkspaceFileOutside, step: DraftStep::Elsewhere };
     let draft = DraftView { changed: true, line_count: 1, problem: Some(problem), ..DraftView::default() };
-    let props = ViewProps { draft: Some(draft), ..page() };
+    let props = ViewProps { draft: Some(draft), ..on(WorkspaceTab::Preview) };
     let tree = view(&props);
     assert_eq!((tree.validate(), I18nCatalog::new(Locale::EnUs).missing_keys(&tree)), (Ok(()), Vec::new()));
     let mut rt = runtime(tree, Locale::ZhCn);
@@ -739,51 +995,67 @@ fn an_edit_of_a_file_that_takes_none_offers_to_give_it_up_or_to_go_elsewhere() {
     assert_eq!(intent_action(&props, discard), Some(FeatureAction::DiscardFile));
 }
 
-#[test]
-fn the_selected_terminal_shows_what_it_wrote_and_takes_a_line_or_an_interrupt() {
-    let props =
-        ViewProps { terminal_output: Some(String::from("$ make\ndone")), typed: String::from("ls -la"), ..page() };
-    let mut rt = runtime(view(&props), Locale::ZhCn);
-    assert_eq!(text_of(&rt, TERMINAL_OUTPUT_KEY).as_deref(), Some("$ make\ndone"));
-    assert!(a11y(&rt, TERMINAL_OUTPUT_KEY).is_read_only());
-    assert!(!a11y(&rt, FOLDER_INPUT_KEY).is_read_only());
-    let typed = |input: &str| Some(FeatureAction::TypeInTerminal { lease: lease(7), input: String::from(input) });
-    let intent = press(&mut rt, "workspace/terminal-send").unwrap();
-    assert_eq!(intent_action(&props, intent), typed("ls -la\r"));
-    let intent = press(&mut rt, "workspace/terminal-interrupt").unwrap();
-    assert_eq!(intent_action(&props, intent), typed("\u{3}"), "the typed line stays unsent");
-    let empty = ViewProps { typed: String::new(), ..props.clone() };
-    assert_eq!(intent_action(&empty, UiIntent::Command(SEND_TERMINAL_COMMAND)), typed("\r"));
+/// A terminal that shows `text`.
+fn pane(text: &str) -> TerminalPane {
+    let run =
+        TerminalRun { text: text.to_owned(), columns: text.len() as u16, column: 0, look: TerminalLook::default() };
+    let lines = vec![Arc::new(TerminalLine { runs: vec![run], wraps: false })];
+    let view = Arc::new(TerminalView { columns: 80, rows: 1, lines, ..TerminalView::default() });
+    TerminalPane { view, has_focus: false, shell: Some(String::from("zsh")), fenced: true }
+}
 
-    // Another one selected: it is the one written to.
-    let other = ViewProps { selected_terminal: Some(LeaseId::new(8)), ..empty };
-    assert_eq!(
-        intent_action(&other, UiIntent::Command(SEND_TERMINAL_COMMAND)),
-        Some(FeatureAction::TypeInTerminal { lease: lease(8), input: String::from("\r") })
-    );
-    // None selected: no output of another terminal, and nothing to type into.
-    let none = ViewProps { selected_terminal: None, ..props };
-    let rt = runtime(view(&none), Locale::ZhCn);
-    assert!(!has(&rt, TERMINAL_OUTPUT_KEY) && !has(&rt, FOLDER_INPUT_KEY) && !has(&rt, "workspace/terminal-send"));
-    assert_eq!(intent_action(&none, UiIntent::Command(SEND_TERMINAL_COMMAND)), None);
+/// The line under the terminal.
+fn foot(rt: &Runtime<Window>) -> Option<String> {
+    let key = codepuppy_ui::terminal_foot_key(TERMINAL_SCREEN_KEY);
+    rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key.as_str()))?.text.map(|text| text.to_string())
 }
 
 #[test]
-fn a_terminal_that_ended_says_so_keeps_its_text_and_takes_nothing() {
-    let mut props = ViewProps { terminal_output: Some(String::from("bye")), ..page() };
-    props.terminals[0].running = false;
+fn the_selected_terminal_shows_its_screen_and_hears_what_is_done_on_it() {
+    let props = ViewProps { terminal: Some(pane("$ make")), ..on(WorkspaceTab::Terminal) };
+    let mut rt = runtime(view(&props), Locale::ZhCn);
+    let screen = a11y(&rt, TERMINAL_SCREEN_KEY);
+    assert_eq!((screen.role(), screen.label()), (A11yRole::Terminal, Some("zsh")));
+    assert_eq!(foot(&rt).as_deref(), Some("运行中 · zsh · 沙箱开启 · 你的部分终端配置可能不生效 · 80×1"));
+    assert!(press(&mut rt, TERMINAL_SCREEN_KEY).is_some());
+    let heard = |props: &ViewProps| {
+        let acts = rt.state.intents.iter().filter_map(|intent| intent_action(props, *intent));
+        acts.filter_map(|action| match action {
+            FeatureAction::ActOnTerminal { lease, act } => Some((lease, act)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    let acts = heard(&props);
+    assert!(acts.iter().any(|(_, act)| matches!(act, TerminalAct::Fits { columns: 2.., rows: 2.. })), "{acts:?}");
+    assert!(acts.iter().any(|(_, act)| matches!(act, TerminalAct::Press { clicks: 1, .. })), "{acts:?}");
+    assert!(acts.iter().all(|(on, _)| *on == lease(7)));
+    // Another one selected: it is the one that hears.
+    let other = ViewProps { selected_terminal: Some(LeaseId::new(8)), ..props.clone() };
+    assert!(heard(&other).iter().all(|(on, _)| *on == lease(8)));
+    // None selected: no screen of another terminal, and nobody hears.
+    let none = ViewProps { selected_terminal: None, ..props };
+    assert_eq!(heard(&none), []);
+    assert!(!has(&runtime(view(&none), Locale::ZhCn), TERMINAL_SCREEN_KEY));
+}
+
+#[test]
+fn a_terminal_that_ended_says_so_and_keeps_its_screen() {
+    let mut props = ViewProps { terminal: Some(pane("bye")), ..on(WorkspaceTab::Terminal) };
+    assert!(!has(&runtime(view(&props), Locale::ZhCn), "workspace/terminal-ended"));
+    (props.terminals[0].running, props.terminals[0].ended) = (false, true);
     let rt = runtime(view(&props), Locale::ZhCn);
-    let tabs = ["zsh ○", "cargo test"].map(|title| Choice::text(TERMINAL_OPTION_KEY, title.to_owned(), false, true));
-    assert_eq!(a11y(&rt, &option_key(&tabs, 0)).label(), Some("zsh ○"));
-    assert_eq!(text_of(&rt, TERMINAL_OUTPUT_KEY).as_deref(), Some("bye"));
-    assert!(!has(&rt, FOLDER_INPUT_KEY) && !has(&rt, "workspace/terminal-send"));
-    for command in [SEND_TERMINAL_COMMAND, INTERRUPT_TERMINAL_COMMAND] {
-        assert_eq!(intent_action(&props, UiIntent::Command(command)), None);
-    }
-    assert_eq!(
-        intent_action(&props, UiIntent::Command(CLOSE_TERMINAL_COMMAND)),
-        Some(FeatureAction::CloseTerminal { lease: lease(7) })
-    );
+    assert!(has(&rt, "workspace/terminal-ended") && has(&rt, TERMINAL_SCREEN_KEY));
+    assert!(foot(&rt).unwrap().starts_with("空闲 · zsh"), "{:?}", foot(&rt));
+}
+
+#[test]
+fn a_folder_without_a_terminal_says_how_to_get_one() {
+    let props = ViewProps { terminals: Vec::new(), selected_terminal: None, ..on(WorkspaceTab::Terminal) };
+    let mut rt = runtime(view(&props), Locale::ZhCn);
+    assert!(has(&rt, "workspace/terminal-none") && !has(&rt, TERMINALS_KEY));
+    let intent = press(&mut rt, "workspace/terminal-new").unwrap();
+    assert_eq!(intent_action(&props, intent), Some(FeatureAction::NewTerminal));
 }
 
 #[test]
@@ -791,22 +1063,119 @@ fn the_row_that_counts_unlisted_entries_lists_the_next_batch_while_there_is_one(
     let mut props = page();
     let omitted = |path: &str, name: &str, more| FileTreeItemView {
         name: name.to_owned(),
-        ..item(path, 1, FileNodeKind::Omitted { more })
+        ..item(path, FileNodeKind::Omitted { more })
     };
-    let rows = [omitted("src/", "… +12", true), omitted("", "… +7", true), omitted("docs/", "… +1", false)];
-    props.files.extend(rows);
-    let choices: Vec<Choice> =
-        props.files.iter().map(|row| Choice::text(FILE_OPTION_KEY, file_label(row), false, true)).collect();
+    let rows = vec![omitted("src/", "… +12", true), omitted("", "… +7", true), omitted("docs/", "… +1", false)];
+    props.files = FilesState::Listed(rows);
     let mut rt = runtime(view(&props), Locale::ZhCn);
-    for (index, label, folder) in [(3, "  … +12", "src"), (4, "  … +7", "")] {
-        let row = a11y(&rt, &option_key(&choices, index));
+    let key = |index| format!("{FILE_OPTION_KEY}#{index}");
+    for (index, label, folder) in [(0, "… +12", "src"), (1, "… +7", "")] {
+        let row = a11y(&rt, &key(index));
         assert_eq!((row.label(), row.is_disabled()), (Some(label), false));
-        let intent = press(&mut rt, &option_key(&choices, index)).unwrap();
+        let intent = press(&mut rt, &key(index)).unwrap();
         let more = FeatureAction::LoadMoreFiles { folder: folder.to_owned() };
         assert_eq!(intent_action(&props, intent), Some(more));
     }
     // What no listing can name offers nothing.
-    assert!(a11y(&rt, &option_key(&choices, 5)).is_disabled());
-    assert_eq!(press(&mut rt, &option_key(&choices, 5)), None);
-    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FILES_KEY, index: 5 }), None);
+    assert!(a11y(&rt, &key(2)).is_disabled());
+    assert_eq!(press(&mut rt, &key(2)), None);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FILES_KEY, index: 2 }), None);
+}
+
+fn turn(state: TurnState) -> ViewProps {
+    ViewProps { turn: state, ..on(WorkspaceTab::Review) }
+}
+
+fn changed(split: bool, can_split: bool) -> TurnState {
+    let head = |name: &str, whole: bool| {
+        DiffRow::File(DiffFile {
+            folder: Arc::from("src/"),
+            name: Arc::from(name),
+            kind: (!whole).then(|| Message::WorkspaceTurnDeleted.key()),
+            additions: 1,
+            deletions: 1,
+            open: whole,
+            whole,
+        })
+    };
+    let line = |kind| DiffLine { kind, number: Some(7), text: Arc::from("let a = 1;") };
+    let rows = [
+        (head("main.rs", true), None),
+        (DiffRow::Blocks { at: 0, count: 2 }, None),
+        (DiffRow::Fold { count: 6, opens: true }, Some(0)),
+        (DiffRow::Line(line(DiffLineTint::Added)), Some(1)),
+        (DiffRow::Pair(Some(line(DiffLineTint::Removed)), None), Some(1)),
+        (DiffRow::Fold { count: 6, opens: false }, Some(2)),
+        (head("old.rs", false), None),
+        (DiffRow::Note { message: Message::WorkspaceTurnNoText.key() }, None),
+    ];
+    let path: Arc<str> = Arc::from("src/main.rs");
+    let (rows, places): (Vec<_>, Vec<_>) =
+        rows.into_iter().map(|(row, segment)| (row, TurnPlace { path: Arc::clone(&path), segment })).unzip();
+    let summary = String::from("2");
+    TurnState::Changed(TurnChangesView {
+        files: 2,
+        summary,
+        split,
+        can_split,
+        all_open: false,
+        rows: rows.into(),
+        places: places.into(),
+    })
+}
+
+#[test]
+fn the_changes_of_a_turn_say_what_they_are_and_every_part_of_them_does_one_thing() {
+    let says = |state: TurnState, key: &str| {
+        let page = view(&turn(state));
+        page.validate().unwrap();
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            assert_eq!(I18nCatalog::new(locale).missing_keys(&page), Vec::<&str>::new());
+        }
+        match page.find(key) {
+            Some(Node::Notice { message, .. } | Node::Alert { message, .. } | Node::Button { message, .. }) => {
+                Some(*message)
+            }
+            _ => None,
+        }
+    };
+    let state = "workspace/turn-state";
+    assert_eq!(says(TurnState::Reading, state), Some(Message::CommonLoading.key()));
+    assert_eq!(says(TurnState::NoRepository, state), Some(Message::WorkspaceTurnNoRepository.key()));
+    assert_eq!(says(TurnState::Clean, "workspace/turn-next"), Some(Message::WorkspaceTurnCleanNext.key()));
+    assert_eq!(says(TurnState::Failed, state), Some(Message::WorkspaceTurnFailed.key()));
+    assert_eq!(says(changed(false, true), "workspace/turn-all"), Some(Message::WorkspaceTurnExpandAll.key()));
+
+    let asked = |state: TurnState, key: &str| {
+        let props = turn(state);
+        let mut rt = runtime(view(&props), Locale::ZhCn);
+        let action = press(&mut rt, key).and_then(|intent| intent_action(&props, intent));
+        match action {
+            Some(FeatureAction::Review(action)) => Some(action),
+            None => None,
+            other => panic!("{other:?}"),
+        }
+    };
+    let path: Arc<str> = Arc::from("src/main.rs");
+    let row = |row, press| diff_part_key(TURN_KEY, row, press);
+    let shown = || changed(false, true);
+    assert_eq!(asked(TurnState::Failed, "workspace/turn-read"), Some(TurnAction::Read));
+    assert_eq!(asked(shown(), "workspace/turn-all"), Some(TurnAction::ToggleAll));
+    assert_eq!(asked(shown(), "workspace/turn-split"), Some(TurnAction::Split(true)));
+    assert_eq!(asked(changed(true, true), "workspace/turn-unified"), Some(TurnAction::Split(false)));
+    assert_eq!(asked(changed(false, false), "workspace/turn-split"), None, "there is no room");
+    let toggle = TurnAction::ToggleFile { path: Arc::clone(&path) };
+    assert_eq!(asked(shown(), &row(0, DiffPress::Open)), Some(toggle));
+    let props = turn(shown());
+    let whole = press(&mut runtime(view(&props), Locale::ZhCn), &row(0, DiffPress::Whole)).unwrap();
+    assert_eq!(intent_action(&props, whole), Some(FeatureAction::OpenFile { path: path.to_string() }));
+    let on = |onwards| Some(TurnAction::GoOn { path: Arc::clone(&path), onwards });
+    assert_eq!(asked(shown(), &row(1, DiffPress::NextBlock)), on(true));
+    assert_eq!(asked(shown(), &row(1, DiffPress::PreviousBlock)), on(false), "it brings the first one into view again");
+    let unfold = TurnAction::Unfold { path, segment: 0 };
+    assert_eq!(asked(shown(), &row(2, DiffPress::Open)), Some(unfold));
+    assert_eq!(asked(shown(), &row(5, DiffPress::Open)), None, "nobody knows these lines");
+    // A press on a page that shows something else by now asks for nothing.
+    let next = UiIntent::Diff { diff: TURN_KEY, row: 1, press: DiffPress::NextBlock };
+    assert_eq!(intent_action(&page(), next), None);
 }

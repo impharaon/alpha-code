@@ -10,6 +10,8 @@
 
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/processes.rs"]
 mod processes;
 #[path = "../support/production.rs"]
@@ -43,7 +45,8 @@ use codepuppy_desktop::composition::managed_engine::{ManagedEngineActivator, Man
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostConfig, HostEnvironment, HostSeams, LaunchMode, LaunchOptions, ScheduledWakes,
-    Surface, WaitingWindow, WindowShell, claim_data_root, compose_for_profile, launch_config, run_at, wake,
+    Surface, WaitingWindow, WindowShell, claim_data_root, compose_for_profile, launch_config, production_host, run_at,
+    wake,
 };
 use codepuppy_platform::crypto::sha256;
 use codepuppy_platform::system::scheduled_wake::{
@@ -54,6 +57,7 @@ use codepuppy_platform::{
     directory_identity,
 };
 use codepuppy_ui::host::{App, Env};
+use codepuppy_workspace::AppStateCommand;
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
 use processes::{ENDS_WITHIN, Started, open_application};
 use production::*;
@@ -489,8 +493,7 @@ fn without_a_window(root: &Path, mode: &str) -> Output {
     let home = TempRoot::new("ownership-home", BuildChannel::Dev);
     std::fs::create_dir_all(&home.path).unwrap();
     let mut command = Command::new(PROGRAM);
-    command.env("HOME", &home.path).arg(mode).arg("--data-root").arg(root);
-    command.output().unwrap()
+    home::live_in(&mut command, &home.path).arg(mode).arg("--data-root").arg(root).output().unwrap()
 }
 
 /// Puts an engine into `root` that answers the engine's protocol. Each one notes, when it starts, which of
@@ -773,6 +776,24 @@ fn the_program_opens_once_a_process_that_stood_still_has_died() {
     let answered = claim_instance(&root.path, &launch, PATIENCE).unwrap();
     assert!(matches!(answered, InstanceClaim::HandedOver), "the program has no application: {answered:?}");
     assert_eq!(program.ended(Duration::ZERO, || {}), None);
+}
+
+/// Where a path leads can change while the application runs. It stays with the data root it claimed.
+#[test]
+fn the_application_writes_in_the_data_root_it_claimed_wherever_the_path_leads_by_then() {
+    let [root, other, link] =
+        ["ownership-root", "ownership-other", "ownership-link"].map(|name| TempRoot::new(name, BuildChannel::Dev));
+    for folder in [&root, &other] {
+        std::fs::create_dir_all(&folder.path).unwrap();
+    }
+    std::os::unix::fs::symlink(&root.path, &link.path).unwrap();
+    let host = production_host(None, link.claim()).unwrap();
+    std::fs::remove_file(&link.path).unwrap();
+    std::os::unix::fs::symlink(&other.path, &link.path).unwrap();
+
+    host.apply_app_state(AppStateCommand::CompleteOnboarding).unwrap();
+    let written = |root: &TempRoot| std::fs::read_dir(&root.path).unwrap().count();
+    assert_eq!((written(&root), written(&other)), (1, 0));
 }
 
 /// A run without a window that writes or starts an engine does neither on the data root of another process,

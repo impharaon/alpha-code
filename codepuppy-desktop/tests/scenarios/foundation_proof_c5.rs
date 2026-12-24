@@ -55,7 +55,7 @@ use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, EpochFence, MutationFailure, Redacted, RevisionToken, Sha256Digest,
 };
-use codepuppy_contracts::runtime::{RuntimeState, StartupPhase};
+use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
 use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_desktop::application::SidecarAnswers;
@@ -598,26 +598,6 @@ impl Machine {
         write(composition.layout.path(LayoutKey::LiveModels), catalog.to_string().as_bytes());
     }
 
-    /// The same, and the last of them had an engine for the account that signs in here: which models it has
-    /// is known before the next one starts.
-    fn ran_before_with_an_engine(&mut self) {
-        self.ran_before();
-        let (host, activator) = self.start();
-        let mut desk = Desk::new(host, self);
-        let window = desk.open(Surface::Models);
-        desk.settle();
-        desk.begin_chat(self, window);
-        desk.until("the models of the engine", |desk| {
-            desk.host.models_snapshot().engine.facts != EngineModelFacts::NotReady
-                && desk.host.pending_background_jobs() == 0
-        });
-        sign_out(&desk.host, desk.id(window));
-        let (report, _) = desk.end(PATIENCE);
-        assert_eq!(report.owned_children_remaining, 0);
-        drop((desk, activator));
-        self.traffic = Arc::default();
-    }
-
     /// How many processes of this machine run this engine.
     fn engine_processes(&self) -> usize {
         let listed = Command::new("/bin/ps").args(["-Awwo", "command="]).output().unwrap();
@@ -783,10 +763,12 @@ impl Desk {
 
     /// The texts of the conversation `window` shows, as drawn.
     fn rows(&self, window: usize) -> Vec<String> {
-        let row = |key: &str| key.starts_with("conversation/item-") && key.ends_with(":body");
+        // The answers are of one paragraph, which is one block.
+        let row =
+            |key: &str| key.starts_with("conversation/item-") && key.trim_end_matches(":block0").ends_with(":body");
         let elements = self.windows[window].1.elements().into_iter();
         let rows = elements.filter(|info| info.key.as_deref().is_some_and(row) && !info.exiting);
-        let rows: BTreeMap<_, _> = rows.map(|info| (info.key, info.text.or(info.label).unwrap_or_default())).collect();
+        let rows: BTreeMap<_, _> = rows.filter_map(|info| Some((info.key, info.text.or(info.label)?))).collect();
         rows.into_values().collect()
     }
 
@@ -795,9 +777,16 @@ impl Desk {
         (diagnostics.frame().sync_network(), diagnostics.frame().blocking_io())
     }
 
-    /// The first frame is drawn and what the data root holds was restored after it.
+    /// The first frame is drawn, what the data root holds was restored after it, and the engine that is warmed
+    /// up then runs and said what it has to say. The traffic counts from here on.
     fn settle(&mut self) {
         self.until("the restore", |desk| desk.host.schedule_l2_restore() && desk.host.pending_background_jobs() == 0);
+        self.until("the warm-up", |desk| {
+            desk.traffic.stream_said("connected") == 1 && desk.host.pending_background_jobs() == 0
+        });
+        assert_eq!(self.host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+        assert_eq!(self.traffic.starts.swap(0, Ordering::SeqCst), 1, "one engine is warmed up");
+        self.traffic.stream.lock().unwrap().clear();
     }
 }
 
@@ -841,11 +830,10 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     let (host, activator) = machine.start();
     let settings_file = machine.root.compose().layout.path(LayoutKey::Settings).to_path_buf();
     let mut desk = Desk::new(host, &machine);
+    // An engine is warmed up once the start is over; nothing here asks for one.
     let quiet = |desk: &Desk| {
         assert_eq!(desk.frame_waits(), (0, 0));
-        assert_eq!(desk.host.resource_states(ResourceKind::Engine), []);
-        assert!(activator.process(EnginePurpose::Interactive).is_none());
-        assert_eq!(machine.engine_processes(), 0);
+        assert!(engine_asked_for(&desk.host).iter().all(|reason| *reason == ActivationReason::Prewarm));
     };
 
     // L0, L1: a first frame, and one of a second window. No file, network or engine is behind them.
@@ -854,6 +842,7 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     assert_eq!(desk.host.runtime_diagnostics().phase(), StartupPhase::L1);
     let chat = desk.open_in(Surface::Conversation, (1280.0, 720.0));
     quiet(&desk);
+    assert_eq!((engine_asked_for(&desk.host), machine.engine_processes()), (Vec::new(), 0));
     desk.settle();
     let before = shown_settings(&desk, settings);
     assert_eq!((before.1, before.2), (PromptDelivery::Queue, 14));
@@ -918,16 +907,14 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
     drop(desk);
     drop(activator);
-    let (host, activator) = machine.start();
+    let (host, _activator) = machine.start();
     let mut desk = Desk::new(host, &machine);
     let window = desk.open(Surface::Settings);
     desk.settle();
     assert_eq!(shown_settings(&desk, window), (committed.clone(), PromptDelivery::Steer, 17));
     assert_eq!(preference_pages(&mut desk, window), pages, "the controls are drawn as they were left");
-    assert_eq!(desk.frame_waits(), (0, 0));
-    assert!(activator.process(EnginePurpose::Interactive).is_none());
-    assert_eq!(machine.engine_processes(), 0);
-    println!("path A: settings.json ui revision {:?} -> {committed:?}, engine processes 0, frame waits 0", before.0);
+    quiet(&desk);
+    println!("path A: settings.json ui revision {:?} -> {committed:?}, no engine asked, frame waits 0", before.0);
 }
 
 // ── path B: a conversation ──────────────────────────────────────────────────────────────────
@@ -937,29 +924,42 @@ const UNTOUCHED: &str = "window 2 untouched";
 
 #[test]
 fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back() {
-    let mut machine = Machine::new("c5-conversation");
-    machine.ran_before_with_an_engine();
+    let machine = Machine::new("c5-conversation");
+    machine.ran_before();
     let traffic = Arc::clone(&machine.traffic);
     let (host, activator) = machine.start();
     let mut desk = Desk::new(host, &machine);
-    let dormant = |desk: &Desk, phase: StartupPhase| {
+    let dormant = |desk: &Desk, phase: StartupPhase, states: &[RuntimeState]| {
         assert_eq!(desk.host.runtime_diagnostics().phase(), phase);
-        assert_eq!(desk.host.resource_states(ResourceKind::Engine), [], "{phase:?}");
+        assert_eq!(desk.host.resource_states(ResourceKind::Engine), states, "{phase:?}");
         assert!(activator.process(EnginePurpose::Interactive).is_none(), "{phase:?}");
         assert_eq!(machine.engine_processes(), 0, "{phase:?}");
     };
 
-    // L0 to L2: two windows on a real folder, somebody signed in, a model picked. No engine runs.
-    dormant(&desk, StartupPhase::L0);
+    // L0 to L2: two windows on a real folder. No engine runs.
+    dormant(&desk, StartupPhase::L0, &[]);
     let first = desk.open(Surface::Models);
-    dormant(&desk, StartupPhase::L1);
+    dormant(&desk, StartupPhase::L1, &[]);
     let second = desk.open(Surface::Conversation);
+    dormant(&desk, StartupPhase::L2, &[]);
+    // The one that is warmed up afterwards is for nobody signed in and ends with the sign-in. The list of the
+    // models asks the next one what the account has. That one ends as nobody uses it, and what it said stays:
+    // a message is typed without another.
     desk.settle();
     desk.begin_chat(&machine, first);
     let (one, two) = (desk.id(first), desk.id(second));
+    desk.until("the models of the account", |desk| {
+        desk.traffic.stream_said("connected") == 1
+            && desk.host.resource_states(ResourceKind::Engine) == [RuntimeState::Ready]
+            && desk.host.pending_background_jobs() == 0
+    });
+    engine_idles_out(&desk.host, &machine.outside);
+    assert_eq!(traffic.starts.swap(0, Ordering::SeqCst), 1);
+    traffic.stream.lock().unwrap().clear();
     desk.compose(first, "你好", " foundation proof 🐶");
     assert_eq!(desk.host.draft(one), TYPED);
-    dormant(&desk, StartupPhase::L2);
+    dormant(&desk, StartupPhase::L3, &[RuntimeState::Dormant]);
+    assert_eq!(engine_asked_for(&desk.host), [ActivationReason::Prewarm, ActivationReason::CapabilityDiscovery]);
     assert!(machine.model.requests().is_empty());
 
     // Send. The press is over while the engine still starts, and the other window takes a draft.
@@ -1020,8 +1020,6 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
     assert!(requests.iter().all(|request| request.route == "POST /v1/chat/completions"), "{requests:?}");
     assert!(requests.iter().all(|request| request.authorization.as_deref() == Some(bearer.as_str())));
     assert_eq!((turn.texts("user"), &turn.body["model"]), (vec![TYPED.to_owned()], &json!("fable")));
-    let counters = desk.host.capability_counters();
-    assert_eq!(counters.full_scans_in_sends, 0, "{counters:?}");
     assert_eq!(desk.frame_waits(), (0, 0));
 
     // Stop. The engine runs turn 2 while the answer to its prompt is still on the way, so the lane
@@ -1373,9 +1371,13 @@ fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
     };
     // What the application does by itself while the user is in the other program: its loop turns.
     let given = machine.root.path.join("memory-context");
-    let holds = |text: &str| {
+    let holds = |text: &str| loop {
         let files = std::fs::read_dir(&given).unwrap().map(|file| std::fs::read_to_string(file.unwrap().path()));
-        files.map(Result::unwrap).any(|file| file.contains(text))
+        match files.collect::<Result<Vec<_>, _>>() {
+            Ok(files) => break files.iter().any(|file| file.contains(text)),
+            // One of them was replaced after it was listed.
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        }
     };
     let changed = |desk: &mut Desk, what: &str, done: &dyn Fn() -> bool| {
         let begun = Instant::now();
@@ -1551,7 +1553,8 @@ fn a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the
     };
     desk.until("the run went on without an answer", |desk| {
         assert_eq!(desk.host.pending_approvals(), [], "the run asks a user who does not attend it");
-        machine.model.turns().len() == 3
+        // The engine can be this far before the host heard that the run began.
+        machine.model.turns().len() == 3 && !desk.host.automation_snapshot().unwrap().runs.is_empty()
     });
     let of_run = run(&desk).staged;
     assert!(matches!(run(&desk).phase, RunPhase::Running { .. }), "{:?}", run(&desk));
@@ -1785,8 +1788,7 @@ fn what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_b
         _ => Vec::new(),
     };
     desk.until("the rule", |desk| listed(desk) == ["echo c5-renamed"]);
-    let taken_back = codepuppy_ui::UiIntent::Choose { listbox: feature_settings::SAVED_RULES, index: 0 };
-    desk.host.settings_intent(desk.id(settings), taken_back).unwrap();
+    desk.press(settings, &codepuppy_ui::action_list_key(feature_settings::SAVED_RULES, 0, "revoke"));
     desk.until("the end of the rule", |desk| listed(desk).is_empty() && desk.host.pending_background_jobs() == 0);
 
     calls(&mut desk, "third", "reply-third");

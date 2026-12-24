@@ -44,7 +44,6 @@ impl Press {
     /// something first looks whether there is anything to do, and begins its press itself.
     pub(super) fn of(action: &AutomationAction) -> Option<Self> {
         match action {
-            AutomationAction::SetPaused(_) => Some(Self::PauseAll),
             AutomationAction::SetEnabled { id, .. } => Some(Self::Enable(id.clone())),
             AutomationAction::RunNow(id) => Some(Self::Run(id.clone())),
             AutomationAction::CancelRun(run) => Some(Self::Stop(run.clone())),
@@ -156,6 +155,15 @@ impl TaskPage {
         if row == Row::Name { &mut self.name } else { &mut self.prompt }
     }
 
+    /// The window has what it `left` again, unless it went to another page since. What was on its way then has
+    /// come to its end where nobody saw it: the ledger says how.
+    pub(super) fn take_back(&mut self, left: Self) {
+        if self.of.is_none() {
+            *self = left;
+            self.rows.retain(|_, edit| edit.saving != Saving::UnderWay);
+        }
+    }
+
     /// The text of `row` is as the ledger has it.
     fn forget_typed(&mut self, row: Row) {
         *self.typed(row) = None;
@@ -199,6 +207,13 @@ pub(crate) struct Asked {
     pub(super) heard: MonotonicInstant,
     /// It is being looked up.
     pub(super) is_looked_up: bool,
+}
+
+impl NewTask {
+    /// As it was left. The model that read the sentence was ended meanwhile.
+    pub(super) fn taken_back(self) -> Self {
+        Self { question: None, ..self }
+    }
 }
 
 impl Default for NewTask {
@@ -494,6 +509,7 @@ impl HostCore {
             let is_listed = part.filter.has(in_cloud);
             part.select(id, is_listed);
         }
+        self.windows.redraw(window);
     }
 
     /// Changes what `window` keeps of the automations.
@@ -527,6 +543,7 @@ impl HostCore {
             return Ok(false);
         }
         part.begin(press.clone());
+        self.windows.redraw(window);
         Ok(true)
     }
 
@@ -541,11 +558,6 @@ impl HostCore {
             self.on_automation_page(window, |part| part.end(press));
         }
         begun
-    }
-
-    /// The folder the window works in, which is where a new automation works.
-    pub(super) fn chat_folder(&self, window: WindowId) -> Option<CanonicalDirectory> {
-        self.windows.get(&window)?.chat.as_ref().map(|chat| chat.directory.clone())
     }
 
     /// Makes the automation `window` wrote.
@@ -580,7 +592,7 @@ impl HostCore {
             next_due: None,
             queued: None,
         };
-        let project = new.project.or_else(|| self.chat_folder(window));
+        let project = new.project.or_else(|| self.chat_folder(window).cloned());
         let options = TaskOptions { notify: new.notify, ..TaskOptions::default() };
         self.on_automation_page(window, |part| part.new_task().failure = None);
         if !self.begins(window, &Press::Make)? {

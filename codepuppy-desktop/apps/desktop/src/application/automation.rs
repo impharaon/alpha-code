@@ -16,7 +16,7 @@ use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId, E
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_session::timeline::PartPayload;
-use feature_automation::{Row, RunRef, TaskFilter};
+use feature_automation::{Row, RunRef, SideView, TaskFilter};
 
 use self::automation_host::ScheduleNeed;
 use self::automation_wakes::ScheduledWakes;
@@ -201,7 +201,19 @@ pub(crate) struct AutomationWindow {
     counted: Option<i64>,
 }
 
-impl WindowPart for AutomationWindow {}
+impl WindowPart for AutomationWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.selected = self.selected.take().or(left.selected);
+        self.awaited_run = self.awaited_run.take().or(left.awaited_run);
+        self.awaited_file = self.awaited_file.take().or(left.awaited_file);
+        if self.filter == TaskFilter::default() {
+            self.filter = left.filter;
+        }
+        self.new = self.new.take().or(left.new.map(NewTask::taken_back));
+        self.page.take_back(left.page);
+        self.tickets = self.tickets.max(left.tickets);
+    }
+}
 
 impl AutomationWindow {
     /// The new automation, as far as it is written.
@@ -468,6 +480,8 @@ impl HostCore {
     ) -> Result<T, AutomationError> {
         self.finish_jobs();
         self.kernel.redraw();
+        let writes = Arc::clone(&self.kernel.writes);
+        let _writing = writes.enter(|_| {});
         self.own::<AutomationScope>().change(act)
     }
 
@@ -534,7 +548,7 @@ impl HostCore {
     /// Opens `report` in the preview pane of `window` and goes to the page that has the pane. A window
     /// that went elsewhere while the report was read stays there.
     fn show_report(&mut self, window: WindowId, report: PreviewResourceRef) -> Result<(), HostError> {
-        self.preview(codepuppy_preview::Command::Open { window, resource: report })?;
+        self.show_preview(window, report)?;
         if self.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Automations) {
             self.switch_surface(window, Surface::Workspace);
         }
@@ -727,8 +741,19 @@ impl HostCore {
         jobs.runs().iter().any(|run| !run.is_frozen() && run.job() == Some(job))
     }
 
+    /// The page of the automations in the window of `state`.
     pub(super) fn automation_props(&self, state: &WindowState) -> feature_automation::ViewProps {
-        automation_binding::props(&automation_binding::Shown {
+        self.shown_automations(state, automation_binding::props)
+    }
+
+    /// The automations as the sidebar of `state` lists them.
+    pub(super) fn automation_side(&self, state: &WindowState) -> SideView {
+        self.shown_automations(state, automation_binding::side)
+    }
+
+    /// What `word` makes of the automations as the window of `state` shows them.
+    fn shown_automations<T>(&self, state: &WindowState, word: impl Fn(&automation_binding::Shown<'_>) -> T) -> T {
+        word(&automation_binding::Shown {
             view: &self.automation.view,
             part: state.parts.automation(),
             folder: state.chat.as_ref().map(|chat| &chat.directory),
@@ -751,12 +776,22 @@ const fn unstarted_because(error: &AutomationError) -> RunFailureReason {
 }
 
 impl DesktopHost {
+    /// How many automations failed when they last ran, for the narrow bar.
+    pub(crate) fn failed_automations(&self) -> usize {
+        automation_binding::failed(&self.core.borrow().automation.view)
+    }
+
     /// A press on the automations page.
     pub fn automation_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            feature_automation::intent_action(&core.automation_props(state), intent)
+            // What was typed is no part of a press: it counts as it is now.
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.automations());
+            drawn.map_or_else(
+                || feature_automation::intent_action(&core.automation_props(state), intent),
+                |drawn| feature_automation::intent_action(drawn, intent),
+            )
         };
         match action {
             Some(action) => self.automation_action(window, action),
@@ -780,7 +815,6 @@ impl DesktopHost {
         core.kernel.redraw();
         let mut begun = Ok(());
         match action {
-            AutomationAction::Select(id) => core.select_automation(window, Some(id)),
             AutomationAction::Filter(filter) => core.on_automation_page(window, |part| part.filter = filter),
             AutomationAction::StartNew => core.on_automation_page(window, |part| {
                 part.new_task();
@@ -800,11 +834,6 @@ impl DesktopHost {
             AutomationAction::SaveName(id) => begun = core.save_automation_text(window, id, Row::Name),
             AutomationAction::SavePrompt(id) => begun = core.save_automation_text(window, id, Row::Prompt),
             AutomationAction::SaveAgain { id, row } => begun = core.save_automation_again(window, id, row),
-            AutomationAction::SetLogin(on) => begun = core.start_at_login(window, on),
-            AutomationAction::AllowLogin => begun = core.allow_start_at_login(window),
-            AutomationAction::SetPaused(paused) => {
-                begun = core.pause_automations(window, paused);
-            }
             AutomationAction::SetEnabled { id, enabled } => {
                 begun = core.turn_automation(window, id, enabled);
             }
@@ -958,6 +987,7 @@ mod tests {
     use super::startup::GIVES_UP_AFTER;
     use super::*;
     use crate::HostEnvironment;
+    use crate::bindings::sidebar::{ALLOW_LOGIN_KEY, LOGIN_KEY, NEW_KEY, PAUSE_KEY};
     use crate::composition::StartOrder;
     use crate::composition::engine::{
         DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts,
@@ -993,6 +1023,8 @@ mod tests {
         EngineOnceTold,
         /// The engine ends before the turn starts.
         EngineAtSteer,
+        /// The user takes a folder back once the engine has confirmed which runs nobody attends.
+        FolderOnceTold,
     }
 
     /// What the desktop's extension in the engine was told of the runs nobody attends.
@@ -1040,6 +1072,8 @@ mod tests {
         extension: Extension,
         /// The generation of the engine that runs.
         running: AtomicU64,
+        /// The user takes a folder back, which [`Engines`] has not heard yet.
+        takes_back: AtomicBool,
         /// Prompts that were staged on an engine that did not know them as unattended.
         unannounced: AtomicUsize,
         /// Turns that started while the engine took them for attended: what they ask for would wait
@@ -1371,6 +1405,9 @@ mod tests {
             if inbox.is_next(Loss::EngineOnceTold) {
                 self.0.end();
             }
+            if inbox.is_next(Loss::FolderOnceTold) {
+                inbox.takes_back.store(true, Ordering::SeqCst);
+            }
             answer
         }
     }
@@ -1391,6 +1428,8 @@ mod tests {
         fails: bool,
         /// No engine starts at all.
         offline: bool,
+        /// How many had started when the user last took a folder back.
+        taken_back_from: usize,
         /// The engine that started last.
         latest: Option<Running>,
         watcher: Option<Arc<dyn EngineLossWatcher>>,
@@ -1466,6 +1505,22 @@ mod tests {
 
         fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
             self.state.lock().unwrap().watcher = Some(watcher);
+        }
+
+        fn refresh_models(&self, instance: EngineInstanceId) -> bool {
+            !self.has_a_folder_taken_back(instance)
+        }
+
+        fn folder_taken_back(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.taken_back_from = state.starts.len();
+        }
+
+        fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
+            if self.inbox.takes_back.swap(false, Ordering::SeqCst) {
+                self.folder_taken_back();
+            }
+            instance.0 <= self.state.lock().unwrap().taken_back_from as u64
         }
     }
 
@@ -1800,6 +1855,19 @@ mod tests {
         (window, rt)
     }
 
+    /// [`open`] while the engine that is warmed up for it still starts, and goes on starting until it is let go.
+    fn open_as_it_starts(world: &World, host: &DesktopHost) -> (WindowId, Runtime<crate::WindowShell>) {
+        world.engines.hold(true);
+        let shell = host.open_window(Surface::Automations);
+        let window = shell.window();
+        let mut rt = shell.headless((960.0, 2000.0), Env::new(false, 2.0));
+        assert_eq!(world.engines.starts(), [], "nothing starts before the first frame");
+        rt.frame(0.0);
+        drive(host, "the start", |_| world.engines.starts().len() == 1);
+        redraw(&mut rt);
+        (window, rt)
+    }
+
     fn redraw(rt: &mut Runtime<crate::WindowShell>) {
         rt.invalidate();
         rt.frame(1.0 / 60.0);
@@ -2028,18 +2096,20 @@ mod tests {
         let host = world.start();
         let (window, _rt) = open(&host);
         let elsewhere = host.open_window(Surface::Settings).window();
+        let warmed_up = world.engines.starts().len();
         world.engines.fail_next();
         world.clock.advance_millis(HOUR);
         drive(&host, "the refusal", |host| host.job_error(window).is_some());
         assert_eq!(host.job_error(window), Some(AutomationError::EngineOffline.into()));
         assert_eq!(host.job_error(elsewhere), None);
         rest(&host);
+        let asked = || world.engines.starts().len() - warmed_up;
         let not_started = RunPhase::Failed { reason: RunFailureReason::NotStarted };
-        assert_eq!((only_run(&host).phase, world.engines.starts().len()), (not_started, 1), "nobody asks again yet");
+        assert_eq!((only_run(&host).phase, asked()), (not_started, 1), "nobody asks again yet");
 
         world.pass(RETRY_AFTER);
         drive(&host, "the run", runs_now);
-        assert_eq!((world.inbox().counts(), world.engines.starts().len()), ((1, 1, 1), 2));
+        assert_eq!((world.inbox().counts(), asked()), ((1, 1, 1), 2));
         assert_eq!(runs(&host).len(), 1, "it takes the place of what was on record");
     }
 
@@ -2054,7 +2124,7 @@ mod tests {
         // It is flown to New York, where it is one o'clock at night.
         world.clock.wall.store(-300, Ordering::SeqCst);
         rest(&host);
-        assert_eq!(world.engines.starts(), []);
+        assert_eq!(runs(&host), []);
         world.pass(ZONE_EVERY);
         rest(&host);
         assert_eq!(drawn(&mut rt, "automation/next-run").as_deref(), Some("今天 09:00"));
@@ -2073,14 +2143,15 @@ mod tests {
         let world = World::new("paused").with_hourly();
         let host = world.start();
         let (_, mut rt) = open(&host);
-        press(&mut rt, "automation/pause-all");
+        let warmed_up = world.engines.starts();
+        press(&mut rt, PAUSE_KEY);
         rest(&host);
         assert!(host.automation_snapshot().unwrap().paused);
         assert_eq!(drawn(&mut rt, "automation/next-run").as_deref(), Some("已暂停"));
         world.clock.advance_millis(3 * HOUR);
         host.on_system_wake();
         rest(&host);
-        assert_eq!((runs(&host), world.engines.starts()), (Vec::new(), Vec::new()));
+        assert_eq!((runs(&host), world.engines.starts()), (Vec::new(), warmed_up));
 
         // What the user starts runs all the same.
         press(&mut rt, "automation/run-now");
@@ -2089,7 +2160,7 @@ mod tests {
         world.pass(FOLLOW_EVERY);
         drive(&host, "the end", has_ended);
 
-        press(&mut rt, "automation/pause-all");
+        press(&mut rt, PAUSE_KEY);
         rest(&host);
         assert_eq!(runs(&host).len(), 1, "no slot of the pause is made up for");
         world.clock.advance_millis(HOUR);
@@ -2127,11 +2198,11 @@ mod tests {
         rest(&host);
         assert_eq!(jobs.asked(), 1);
 
-        press(&mut rt, "automation/pause-all");
+        press(&mut rt, PAUSE_KEY);
         rest(&host);
         assert_eq!(jobs.times(), []);
         jobs.refuse(Some(SystemFailure::NotPermitted));
-        press(&mut rt, "automation/pause-all");
+        press(&mut rt, PAUSE_KEY);
         rest(&host);
         assert_eq!((jobs.times(), jobs.asked()), (Vec::new(), 2), "whoever turned it off is not asked again");
         jobs.refuse(None);
@@ -2366,7 +2437,8 @@ mod tests {
         let (_, _rt) = open(&host);
         normal.clock.advance_millis(HOUR);
         drive(&host, "the run", runs_now);
-        let expected = restored_first(&host);
+        let mut expected = restored_first(&host);
+        assert!(expected.remove("window-layout"), "only a window has use for that: {expected:?}");
         assert!(["model-catalog", "sqlite", "scheduler"].iter().all(|part| expected.contains(*part)), "{expected:?}");
 
         let world = World::new("restored-woken").with_hourly();
@@ -2500,10 +2572,10 @@ mod tests {
             redraw(&mut rt);
             assert!(rt.elements().iter().any(|element| element.text.as_deref() == Some(words)), "{refusal:?}");
             // One that is paused is not due by itself, whatever the system does.
-            press(&mut rt, "automation/pause-all");
+            press(&mut rt, PAUSE_KEY);
             rest(&host);
             jobs.refuse(None);
-            press(&mut rt, "automation/pause-all");
+            press(&mut rt, PAUSE_KEY);
             rest(&host);
             assert!(!has(&mut rt, "automation/remark"));
             host.shutdown(PATIENCE);
@@ -2535,7 +2607,7 @@ mod tests {
         let (window, mut rt) = open(host);
         rest(host);
         if !has(&mut rt, SENTENCE) {
-            press(&mut rt, "automation/new");
+            press(&mut rt, NEW_KEY);
         }
         type_into(&mut rt, SENTENCE, UNCLEAR);
         (window, rt)
@@ -2581,7 +2653,7 @@ mod tests {
         let (_, mut rt) = unclear(&host);
         rest(&host);
         assert!(reads(&mut rt, &said(Message::AutomationNoTimeSaid)));
-        assert_eq!((asked(&world).len(), world.engines.starts().len()), (0, 0), "nobody asked for it");
+        assert_eq!(asked(&world), [], "nobody asked for it");
 
         press(&mut rt, ASK);
         // Pressed again, it is the same question.
@@ -2704,9 +2776,6 @@ mod tests {
         }
     }
 
-    const LOGIN: &str = "automation/login";
-    const ALLOW: &str = "automation/login-allow";
-
     /// The switch at the foot of the list says what the system has, also when the user changes it there.
     #[test]
     fn starting_at_login_is_what_the_system_says_and_what_it_refuses_is_said() {
@@ -2714,19 +2783,19 @@ mod tests {
         let host = world.start();
         let (window, mut rt) = open(&host);
         rest(&host);
-        assert!(!has(&mut rt, LOGIN), "a program that lies in no application has none");
+        assert!(!has(&mut rt, LOGIN_KEY), "a program that lies in no application has none");
         let entry = Arc::new(Entry::default());
         host.start_at_login_by(Arc::clone(&entry) as Arc<dyn LoginItemPort>);
         let shown = || host.core.borrow().automation.login.as_ref().unwrap().shown();
         rest(&host);
-        assert!(has(&mut rt, LOGIN) && !has(&mut rt, ALLOW));
+        assert!(has(&mut rt, LOGIN_KEY) && !has(&mut rt, ALLOW_LOGIN_KEY));
         assert_eq!((shown(), entry.is()), (Some((false, false)), LoginItemState::Off));
-        press(&mut rt, LOGIN);
+        press(&mut rt, LOGIN_KEY);
         rest(&host);
         assert_eq!((shown(), entry.is()), (Some((true, false)), LoginItemState::On));
 
         entry.refuses(true);
-        press(&mut rt, LOGIN);
+        press(&mut rt, LOGIN_KEY);
         rest(&host);
         assert_eq!((shown(), entry.is()), (Some((true, false)), LoginItemState::On), "it stays as it is");
         assert!(host.job_error(window).is_some());
@@ -2735,7 +2804,7 @@ mod tests {
             said(Message::AutomationLoginNotOff)
         );
         entry.refuses(false);
-        press(&mut rt, LOGIN);
+        press(&mut rt, LOGIN_KEY);
         rest(&host);
         assert_eq!((shown(), entry.is()), (Some((false, false)), LoginItemState::Off));
 
@@ -2760,16 +2829,16 @@ mod tests {
         host.start_at_login_by(Arc::clone(&entry) as Arc<dyn LoginItemPort>);
         let (_, mut rt) = open(&host);
         rest(&host);
-        press(&mut rt, LOGIN);
+        press(&mut rt, LOGIN_KEY);
         rest(&host);
-        assert!(has(&mut rt, "automation/login-waits"));
-        press(&mut rt, ALLOW);
+        assert!(has(&mut rt, "app/automations-login-waits"));
+        press(&mut rt, ALLOW_LOGIN_KEY);
         rest(&host);
         assert_eq!(entry.opened(), 1);
         entry.becomes(LoginItemState::On);
         world.clock.advance_millis(11_000);
         rest(&host);
-        assert!(has(&mut rt, LOGIN) && !has(&mut rt, ALLOW), "it is allowed now");
+        assert!(has(&mut rt, LOGIN_KEY) && !has(&mut rt, ALLOW_LOGIN_KEY), "it is allowed now");
     }
 
     /// Clears the data as the settings page does, and what the system still has when that is over.
@@ -3100,6 +3169,170 @@ mod tests {
         assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
     }
 
+    /// A window shows the first task when the one it had is gone. What was pressed before it drew that is
+    /// about the one that was there.
+    #[test]
+    fn a_task_another_window_deleted_does_not_take_the_next_one_with_it() {
+        let world = World::new("deleted-elsewhere").with_hourly();
+        let host = world.start();
+        let (first, mut rt) = open(&host);
+        let task = AutomationTask {
+            id: AutomationId::new("other").unwrap(),
+            ..host.automation_snapshot().unwrap().tasks[0].clone()
+        };
+        host.upsert_automation(task.clone()).unwrap();
+        let (second, mut other) = open(&host);
+        for window in [first, second] {
+            host.core.borrow_mut().select_automation(window, Some(task.id.clone()));
+        }
+        press(&mut other, "automation/more");
+        let (x, y) = other.find(&codepuppy_ui::components::menu_item_key("automation/more", 0)).unwrap();
+
+        choose(&mut rt, "automation/more", 0);
+        rest(&host);
+        other.pointer_down(x, y);
+        other.pointer_up(x, y);
+        redraw(&mut other);
+        rest(&host);
+        let left: Vec<_> = host.automation_snapshot().unwrap().tasks.into_iter().map(|task| task.id).collect();
+        assert_eq!((left, host.job_error(first)), (vec![hourly()], None));
+        assert!(host.job_error(second).is_some(), "it was gone");
+    }
+
+    /// The chat goes on with what it began with. The run does not begin beside it, and its page says why.
+    #[test]
+    fn a_run_waits_for_the_engine_without_a_folder_that_was_taken_back_and_its_page_says_so() {
+        for by_hand in [false, true] {
+            waits_for_the_engine_without_a_folder_that_was_taken_back(by_hand);
+        }
+    }
+
+    fn waits_for_the_engine_without_a_folder_that_was_taken_back(by_hand: bool) {
+        let world = World::new(if by_hand { "taken-back-by-hand" } else { "taken-back" }).with_hourly();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        let (engine, generation) = chat_turn(&host, "ses_chat");
+        world.engines.folder_taken_back();
+        if by_hand {
+            host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        } else {
+            world.clock.advance_millis(HOUR);
+        }
+        drive(&host, "the run on record", |host| !runs(host).is_empty());
+        for _ in 0..3 {
+            world.pass(FOLLOW_EVERY);
+            rest(&host);
+        }
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::WaitsForEngine, (0, 0, 0)));
+        assert_eq!((engine.running_generation(), host.job_error(window)), (Some(generation), None));
+        assert!(reads(&mut rt, &said(Message::AutomationRunWaits)));
+        assert_eq!(drawn(&mut rt, "automation/state").as_deref(), Some("等待运行"));
+        assert_eq!(drawn(&mut rt, "automation/run-0-time").as_deref(), Some(""), "it has not begun");
+
+        engine.turn_ended_in(&session("ses_chat"), generation);
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the run", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+        world.inbox().finish(&only_run(&host), completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        assert!(reads(&mut rt, &said(Message::AutomationRunWaited)));
+        assert_ne!(drawn(&mut rt, "automation/run-0-time").as_deref(), Some(""));
+    }
+
+    /// One that is stopped before anybody was asked to begin it has no chat to open and took no time.
+    #[test]
+    fn a_run_that_is_stopped_while_it_waits_never_began() {
+        let world = World::new("taken-back-stopped").with_hourly();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        let (engine, generation) = chat_turn(&host, "ses_chat");
+        world.engines.folder_taken_back();
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run on record", |host| !runs(host).is_empty());
+        rest(&host);
+        press(&mut rt, "automation/stop-run");
+        drive(&host, "the end", has_ended);
+        engine.turn_ended_in(&session("ses_chat"), generation);
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Cancelled, (0, 0, 0)));
+        let core = host.core.borrow();
+        let page = core.automation_props(core.windows.get(&window).unwrap()).page;
+        let feature_automation::PageView::Task(shown) = page else { panic!("{page:?}") };
+        let run = &shown.runs.rows[0];
+        assert_eq!((run.has_chat, run.time.as_str(), shown.remark.as_ref()), (false, "", None));
+    }
+
+    /// The user takes the folder back while the engine is asked about the run. That is on record at once, and the
+    /// run begins in its place on the engine that follows.
+    #[test]
+    fn a_folder_that_is_taken_back_while_a_run_is_due_is_on_record_until_the_run_begins() {
+        let world = World::new("taken-back-meanwhile").with_hourly();
+        let host = world.start();
+        let (_, mut rt) = open(&host);
+        let (engine, generation) = chat_turn(&host, "ses_chat");
+        *world.inbox().loss.lock().unwrap() = Some(Loss::FolderOnceTold);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the record", has_ended);
+        let record = only_run(&host);
+        assert_eq!(record.phase, RunPhase::Failed { reason: RunFailureReason::NotReady });
+        assert_eq!((world.inbox().counts(), drawn(&mut rt, "automation/run-0-time").as_deref()), ((0, 0, 0), Some("")));
+
+        world.pass(RETRY_AFTER);
+        drive(&host, "the run that waits", |host| only_run(host).phase == RunPhase::WaitsForEngine);
+        engine.turn_ended_in(&session("ses_chat"), generation);
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the run", runs_now);
+        assert_eq!((only_run(&host).run_id, world.inbox().counts()), (record.run_id, (1, 1, 1)));
+    }
+
+    /// A wake stays no longer for a run that waits than for a slot that is due.
+    #[test]
+    fn a_wake_gives_up_on_a_run_that_waits_while_no_engine_starts() {
+        let world = World::new("taken-back-woken").with_hourly();
+        let host = world.start();
+        let (_, rt) = open(&host);
+        chat_turn(&host, "ses_chat");
+        world.engines.folder_taken_back();
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run on record", |host| !runs(host).is_empty());
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+
+        world.engines.go_offline(true);
+        let host = world.start();
+        let ends = ends_every_turn(&world);
+        assert_eq!(woken(&world, &host), Woken::Done);
+        drop(ends);
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::WaitsForEngine, (0, 0, 0)));
+        host.shutdown(PATIENCE);
+        drop(host);
+        world.engines.go_offline(false);
+        let host = world.start_for_schedule();
+        drive(&host, "the run", runs_now);
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
+    /// It was sent before the folder was taken back and has not begun: it keeps no engine it is not to run on.
+    #[test]
+    fn a_staged_run_begins_on_the_engine_that_follows_the_one_a_folder_was_taken_back_from() {
+        let world = World::new("taken-back-staged").with_hourly();
+        let host = world.start_for_schedule();
+        world.inbox().lose(Loss::StageReceipt);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", |host| !runs(host).is_empty());
+        rest(&host);
+        world.inbox().unreachable.store(0, Ordering::SeqCst);
+        world.engines.folder_taken_back();
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Staged, (1, 0, 0)));
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the turn", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+    }
+
     #[test]
     fn a_turn_lost_with_its_engine_starts_on_the_next_one_only_once_that_knows_nobody_attends_it() {
         let world = World::new("unattended-next").with_hourly();
@@ -3149,6 +3382,7 @@ mod tests {
         asks_to_run_as(&world, "codepuppy-unsandboxed");
         let host = world.start();
         let (window, mut rt) = open(&host);
+        let warmed_up = world.engines.starts();
         world.clock.advance_millis(HOUR);
         drive(&host, "the refusal", has_ended);
         rest(&host);
@@ -3156,7 +3390,7 @@ mod tests {
         assert_eq!(phase, RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused });
         let recorded = serde_json::to_value(phase).unwrap();
         assert_eq!(recorded, serde_json::json!({ "kind": "failed", "reason": "unsandboxed-refused" }));
-        assert_eq!((world.inbox().counts(), world.engines.starts()), ((0, 0, 0), Vec::new()));
+        assert_eq!((world.inbox().counts(), &world.engines.starts()), ((0, 0, 0), &warmed_up));
         assert_eq!(host.job_error(window), None);
         // The page has a note for this reason and for no other.
         assert!(drawn(&mut rt, "automation/run-0-result").is_some_and(|said| said.contains("无沙盒")));
@@ -3166,7 +3400,7 @@ mod tests {
         press(&mut rt, "automation/run-now");
         drive(&host, "the second refusal", |host| runs(host).len() == 2);
         rest(&host);
-        assert_eq!((world.inbox().counts(), world.engines.starts()), ((0, 0, 0), Vec::new()));
+        assert_eq!((world.inbox().counts(), &world.engines.starts()), ((0, 0, 0), &warmed_up));
     }
 
     #[test]
@@ -3189,11 +3423,9 @@ mod tests {
         for while_starting in [true, false] {
             let world = World::new(if while_starting { "close-starting" } else { "close-running" }).with_hourly();
             let host = world.start();
-            let (window, mut rt) = open(&host);
-            world.engines.hold(while_starting);
+            let (window, mut rt) = if while_starting { open_as_it_starts(&world, &host) } else { open(&host) };
             press(&mut rt, "automation/run-now");
             assert_eq!(host.job_error(window), None);
-            drive(&host, "the start", |_| world.engines.starts().len() == 1);
             if !while_starting {
                 drive(&host, "the run", runs_now);
             }
@@ -3218,10 +3450,8 @@ mod tests {
     fn an_engine_that_starts_slowly_holds_up_neither_the_page_nor_any_lane() {
         let world = World::new("slow-start").with_hourly();
         let host = world.start();
-        let (window, mut rt) = open(&host);
-        world.engines.hold(true);
+        let (window, mut rt) = open_as_it_starts(&world, &host);
         press(&mut rt, "automation/run-now");
-        drive(&host, "the start", |_| world.engines.starts().len() == 1);
 
         // The ledger takes a change, and the engine lane reads for the conversations.
         press(&mut rt, "automation/enabled");
@@ -3242,7 +3472,7 @@ mod tests {
         for ready in [false, true] {
             let world = World::new(&format!("account-{ready}")).with_hourly();
             let host = world.start();
-            let (window, _rt) = open(&host);
+            let (window, _rt) = if ready { open(&host) } else { open_as_it_starts(&world, &host) };
             let run_now = || host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
             let engine = host.core.borrow().server.engine().cloned().unwrap();
             if ready {
@@ -3254,13 +3484,10 @@ mod tests {
                 rest(&host);
             }
             let before = (runs(&host), world.inbox().counts());
-            world.engines.hold(!ready);
             run_now();
             let key = engine.key(EnginePurpose::Interactive).unwrap();
             let deadline = Instant::now() + PATIENCE;
-            while world.engines.starts().is_empty()
-                || ready && engine.registry().view(&key).unwrap().occupancy.leases == 0
-            {
+            while ready && engine.registry().view(&key).unwrap().occupancy.leases == 0 {
                 assert!(Instant::now() < deadline, "the engine was not asked for");
                 std::thread::sleep(Duration::from_millis(1));
             }

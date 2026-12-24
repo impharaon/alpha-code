@@ -14,6 +14,10 @@ pub(super) fn draws(_profile: WebSurfaceProfile) -> bool {
     false
 }
 
+pub(super) fn lays_out() -> bool {
+    false
+}
+
 pub(super) fn give(_order: Order) {}
 
 pub(super) fn host(_handle: WebSurfaceHandle, _container: &dyn HasWindowHandle) {}

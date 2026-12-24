@@ -4,11 +4,10 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::{
-    Curve, El, Icon, LoopSpec, OverlayTarget, StateAccess, TextStyle, Transition, TxHandler, el, row, spacer, text,
-};
+use rune::{Curve, El, Icon, LoopSpec, OverlayTarget, TextStyle, Transition, TxHandler, el, row, spacer, text};
 
 use super::layout::{TextSize, Weight};
+use super::memory::Send;
 use super::{Gate, Memory};
 use crate::i18n::{I18nCatalog, Message};
 use crate::icons::{BrandName, IconName, brand_icon, icon, provider_mark};
@@ -101,11 +100,56 @@ pub(crate) struct Draw<'a> {
     /// The key of the text field whose text is selected.
     pub selected: Option<&'a str>,
     pub memory: Memory,
-    pub send: Rc<dyn Fn(StateAccess<'_>, UiIntent)>,
+    pub send: Send,
     pub host: &'a dyn Host,
 }
 
+/// What rows are drawn with that are made as they come into view: the page as it was when their list was
+/// drawn. They hold no nodes of the page.
+#[derive(Clone)]
+pub(crate) struct Later {
+    catalog: I18nCatalog,
+    theme: DesktopTheme,
+    memory: Memory,
+    send: Send,
+}
+
+/// The page of [`Later`].
+struct NoNodes;
+
+impl Host for NoNodes {
+    fn node(&self, _: &Node) -> El {
+        el()
+    }
+
+    fn node_in_popup(&self, _: &Node, _: &str) -> El {
+        el()
+    }
+
+    fn text_box(&self, _: &TextBox<'_>) -> El {
+        el()
+    }
+}
+
+impl Later {
+    pub fn draw(&self, drawn: impl FnOnce(&Draw<'_>) -> El) -> El {
+        drawn(&Draw {
+            catalog: &self.catalog,
+            theme: &self.theme,
+            selected: None,
+            memory: self.memory.clone(),
+            send: Rc::clone(&self.send),
+            host: &NoNodes,
+        })
+    }
+}
+
 impl Draw<'_> {
+    pub fn later(&self) -> Later {
+        let (memory, send) = (self.memory.clone(), Rc::clone(&self.send));
+        Later { catalog: *self.catalog, theme: *self.theme, memory, send }
+    }
+
     pub fn palette(&self) -> &'static Palette {
         self.theme.palette
     }
@@ -208,8 +252,10 @@ impl Draw<'_> {
         let style = self.style(size, Weight::Strong);
         let style = if size.is_large() {
             style.lh(style.size * leading::TIGHT).tracking(style.size * tracking::TIGHT)
-        } else {
+        } else if size == TextSize::Title {
             style.lh(style.size * leading::SNUG)
+        } else {
+            style.lh(style.size * leading::NORMAL)
         };
         let words = text(self.say(words)).font(style).color(self.palette().text_primary.color()).shrink().wrap();
         words.role(Role::Heading.aria()).level(level)

@@ -59,7 +59,7 @@ pub struct Snapshot {
 impl Snapshot {
     /// References of runs staged and not yet finished.
     pub fn staged(&self) -> Vec<&StagedPromptRef> {
-        self.runs.iter().filter(|run| !run.phase.is_terminal()).map(|run| &run.staged).collect()
+        self.runs.iter().filter(|run| run.phase.is_sent()).map(|run| &run.staged).collect()
     }
 }
 
@@ -241,6 +241,10 @@ pub struct UnattendedRun {
 /// is answered by policy or waits for a person. An engine that starts knows of none, and writes in none of
 /// their projects.
 pub trait UnattendedRunsPort: Send + Sync {
+    /// Whether a run may start now. `false` while the engine that runs still has a permission the user took
+    /// back: nobody is there to say no to the run, so it waits for the engine that takes its place. Nor does
+    /// that engine confirm any.
+    fn takes_runs(&self) -> bool;
     /// Puts `runs` in place of what the engine was told before, opens their projects in its fence and
     /// waits, for a limited time, until it works by both. `None` when it did not say so: no turn of theirs
     /// may start then. An engine that works by them already is not told again.

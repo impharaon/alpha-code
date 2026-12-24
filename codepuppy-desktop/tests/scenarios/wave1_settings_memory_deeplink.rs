@@ -525,6 +525,13 @@ fn each_memory_candidate_is_confirmed_or_dismissed_with_its_own_button() {
     assert!(stored.contains("- [x] use two-space indents"), "{stored}");
     assert!(stored.contains("- [ ] run the gate before pushing"), "{stored}");
 
+    // Window 2 still shows both. A press on the first is about that one, and the other keeps waiting.
+    let (x, y) = rt2.find(&codepuppy_ui::action_list_key("settings/memory-candidates", 0, "dismiss")).unwrap();
+    rt2.pointer_down(x, y);
+    rt2.pointer_up(x, y);
+    refresh(&mut rt2);
+    assert_eq!(fs::read_to_string(&file).unwrap(), stored, "the row it was pressed in has another one by now");
+
     // Window 2 sees it and dismisses the other: it is deleted from the file.
     refresh(&mut rt2);
     assert_eq!(candidates(id2), ["run the gate before pushing"]);
@@ -617,8 +624,11 @@ fn a_data_clear_empties_the_data_root_and_nothing_outside_it() {
     write(&outside.path.join("keep.txt"), b"not the desktop's");
     let composition = sealed_composition(&root);
     write(&memory_file(&composition), b"- answer in English\n");
+    let bytes = composition.wiper.bytes();
+    assert!(bytes > 0);
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside.path, root.path.join("linked-elsewhere")).unwrap();
+    assert_eq!(composition.wiper.bytes(), bytes, "what a link leads to does not go and does not count");
     let gateway = Arc::new(ScriptedGateway::default());
     let clock = clock();
     let host = start(&composition, &gateway, Extras { clock: Arc::clone(&clock), ..Extras::none() });

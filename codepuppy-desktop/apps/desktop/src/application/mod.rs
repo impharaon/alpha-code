@@ -49,7 +49,7 @@ use codepuppy_ui::{
     Column, Command, CommandRegistry, DesktopTheme, Locale, Message, Node, StartupTimeline, ThemeChoice, UiIntent,
 };
 use codepuppy_workspace::{
-    AppStateCommand, AppStateDocument, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
+    AppStateCommand, AppStateDocument, AppStateV1, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
     Command as WorkspaceCommand, DataClearCoordinator, DeepLinkError, DeepLinkQueue, DeepLinkRoute, IdentityOptions,
     Ingested, MemoryEntryId, MemoryScope, Snapshot as WorkspaceSnapshot, WorkspaceService,
 };
@@ -85,11 +85,12 @@ use crate::composition::{
 };
 use crate::navigation::{self, Surface};
 use crate::runtime::{
-    CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError,
+    DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError, Waker, WriteGate,
 };
 use crate::shell::WindowShell;
-use crate::windows::{ChatSlot, Opening, Presented, WindowManager, WindowState, WindowSummary};
+use crate::windows::{ChatSlot, Opening, Presented, PresentedPage, WindowManager, WindowState, WindowSummary};
 
+use self::account::menu::AccountWindow;
 use self::account::{AccountEffect, AccountScope, AccountStart};
 use self::approval_desk::{
     ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalOrigin, ApprovalReplyPort, ControlFailure, DecisionContext,
@@ -100,25 +101,27 @@ use self::automation::{AutomationEffect, AutomationScope, AutomationWindow};
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
 use self::background::ScheduleTicker;
 use self::cloud::{CloudEffect, CloudHost, CloudScope};
-use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow};
+use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow, LeftChats, Unsent};
 use self::customization::{ExtensionsEffect, ExtensionsScope};
-use self::data_clear::{ClearDone, ClearScope};
+use self::data_clear::{ClearDone, ClearScope, ClearWindow};
 use self::engine_events::{EngineEffect, ServerScope};
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::kernel::{Kernel, LaneName};
 use self::models::{ModelsEffect, ModelsScope, ModelsStart, ModelsWindow};
 use self::notices::Notices;
 use self::pages::{Drawing, Place};
+use self::palette::{PaletteEffect, PaletteScope, PaletteWindow};
 use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
+use self::shell::{ShellEffect, ShellScope, ShellWindow};
 use self::startup::StagedStart;
-use self::use_cases::{Own, WindowPart};
-use self::workspace::{WorkspaceEffect, WorkspacePart, WorkspaceScope, WorkspaceStart};
+use self::use_cases::{Own, WindowPart, put_back};
+use self::workspace::{WorkspaceEffect, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
-mod account;
+pub(crate) mod account;
 pub mod approval_desk;
-mod approvals;
+pub(crate) mod approvals;
 pub(crate) mod automation;
 pub mod automation_host;
 pub mod automation_wakes;
@@ -134,13 +137,16 @@ mod input;
 mod kernel;
 mod links;
 mod local_import;
+mod look_ups;
 pub(crate) mod memory_worker;
 mod models;
 pub mod notices;
 pub(crate) mod pages;
+mod palette;
 mod receipts;
 mod settings;
 pub(crate) mod settings_writer;
+mod shell;
 mod sidebar;
 mod sidecar_answers;
 pub mod startup;
@@ -149,6 +155,7 @@ mod web_views;
 mod window;
 mod workspace;
 
+pub(crate) use account::wallet::WalletFrame;
 pub(crate) use customization::CustomizationWindow;
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
@@ -156,8 +163,8 @@ pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume, Woken};
 pub(crate) use use_cases::WindowParts;
-pub(crate) use workspace::WorkspaceWindow;
-pub use workspace::{PreviewViewsPort, WorkspaceFacts};
+pub use workspace::{FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};
+pub(crate) use workspace::{WorkspacePart, WorkspaceWindow};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
 /// desktop baseline.
@@ -221,6 +228,8 @@ pub enum HostError {
     #[error("no memory is available")]
     MemoryUnavailable,
     #[error(transparent)]
+    Memory(#[from] codepuppy_workspace::MemoryError),
+    #[error(transparent)]
     Clear(#[from] ClearError),
     #[error("the window has no chat workspace")]
     NoWorkspace,
@@ -242,6 +251,8 @@ pub enum HostError {
     Cloud(#[from] codepuppy_cloud::DomainError),
     #[error("no cloud connection is available")]
     CloudOffline,
+    #[error("this build has no way to the cloud")]
+    CloudNotConnected,
     #[error(transparent)]
     Preview(#[from] codepuppy_preview::DomainError),
     #[error(transparent)]
@@ -250,6 +261,8 @@ pub enum HostError {
     Models(#[from] ModelsError),
     #[error(transparent)]
     Settings(#[from] SettingsError),
+    #[error(transparent)]
+    Capability(#[from] codepuppy_settings::CapabilityEditError),
     #[error(transparent)]
     Busy(#[from] TaskSubmitError),
     #[error("the engine refused a prompt whose draft was replaced since: {0:?}")]
@@ -291,6 +304,8 @@ struct HostCore {
     automation: AutomationScope,
     cloud: CloudScope,
     workspace: WorkspaceScope,
+    shell: ShellScope,
+    palette: PaletteScope,
     data_clear: ClearScope,
 }
 
@@ -345,10 +360,12 @@ impl DesktopHost {
             roots,
             automations,
             cloud_state,
+            unsent_texts,
             preview_reader,
             engine,
             workspace_fs,
             workspace_disk,
+            user_files,
             pty,
             account_link,
             diagnostics,
@@ -387,7 +404,8 @@ impl DesktopHost {
         let fence = EpochFence { account_epoch: account.epoch(), engine_generation, workspace_id: None };
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
-        let settings = SettingsScope::start(settings, app_state.clone(), memory, &diagnostics);
+        let writes = Arc::<WriteGate>::default();
+        let settings = SettingsScope::start(settings, app_state.clone(), memory, &diagnostics, &writes);
         let models = ModelsScope::start(
             ModelsStart {
                 registration,
@@ -428,6 +446,7 @@ impl DesktopHost {
         if !is_staged {
             cloud.read_here(account.epoch());
         }
+        let shell = ShellScope::start(app_state.clone());
         let workspace = WorkspaceStart {
             folders: workspace_fs,
             pty,
@@ -435,12 +454,13 @@ impl DesktopHost {
             default_directory,
             disk: workspace_disk,
             app_state,
+            user_files,
             authority: preview_authority,
             reader: preview_reader,
             views: preview_views,
         };
         let mut core = HostCore {
-            kernel: Kernel::start(diagnostics, clock, ids, locale, timeline),
+            kernel: Kernel::start(diagnostics, writes, clock, ids, locale, timeline),
             start: StagedStart::new(order, credential_files),
             links: DeepLinkQueue::default(),
             windows: WindowManager::default(),
@@ -448,12 +468,14 @@ impl DesktopHost {
             account,
             server: ServerScope::start(engine_generation, prompts, engine_control, engine),
             models,
-            conversation: ConversationScope::default(),
+            conversation: ConversationScope::start(unsent_texts, is_staged),
             approvals: ApprovalHost::start(fence.clone(), approval_journal, replies, policy, protected),
             extensions,
             automation,
             cloud,
             workspace: WorkspaceScope::start(workspace, &fence),
+            shell,
+            palette: PaletteScope::default(),
             data_clear: ClearScope::start(wiper),
         };
         if !is_staged {
@@ -505,11 +527,12 @@ impl HostCore {
 
     /// The account epoch `window` showed, or the current one before its first frame.
     pub(super) fn shown_epoch(&self, window: WindowId) -> AccountEpoch {
+        self.epoch_shown_in(self.windows.get(&window))
+    }
+
+    fn epoch_shown_in(&self, window: Option<&WindowState>) -> AccountEpoch {
         let current = self.account.service().map_or(self.account.epoch(), |account| account.snapshot().epoch);
-        self.windows
-            .get(&window)
-            .and_then(|state| state.presented.as_ref())
-            .map_or(current, |presented| presented.account_epoch)
+        window.and_then(|state| state.presented.as_ref()).map_or(current, |presented| presented.account_epoch)
     }
 }
 

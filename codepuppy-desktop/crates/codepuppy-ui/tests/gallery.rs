@@ -60,21 +60,23 @@ fn nothing_leaves_the_window_at_any_size_of_text() {
         for locale in Locale::ALL {
             for font_size in [8, 14, 28, 72] {
                 let rt = drawn(scene, locale, font_size);
-                // What has neither a key nor words is paint, cut off at the edge of what it is on. The rows of
-                // a table scroll sideways in their place.
+                // What has neither a key nor words is paint, cut off at the edge of what it is on. What is in a
+                // place that scrolls sideways, as a table or lines of code, comes into view there. The split
+                // view cuts a long line at the edge of its half.
                 let all = rt.elements();
-                let in_a_table = |info: &ElementInfo| {
-                    let mut above = std::iter::successors(info.parent, |at| all[*at].parent);
-                    above.any(|at| all[at].key.as_deref().is_some_and(|key| key.ends_with(":rows")))
+                let leaves = |info: &ElementInfo| info.rect[0] < -0.5 || info.rect[0] + info.rect[2] > WINDOW.0 + 0.5;
+                let scrolls_sideways = |info: &ElementInfo| {
+                    std::iter::successors(info.parent, |at| all[*at].parent).any(|at| all[at].scroll_axes[0])
                 };
-                let shown = all.iter().filter(|info| (info.key.is_some() || info.text.is_some()) && !in_a_table(info));
-                outside.extend(
-                    shown.filter(|info| info.rect[0] < -0.5 || info.rect[0] + info.rect[2] > WINDOW.0 + 0.5).map(
-                        |info| {
-                            format!("{scene} {locale:?} {font_size}: {:?} {:?} {:?}", info.key, info.text, info.rect)
-                        },
-                    ),
-                );
+                let is_cut_in_its_half = |info: &ElementInfo| {
+                    let half = info.parent.map(|at| &all[at]).filter(|_| scene == "split" && info.key.is_none());
+                    half.is_some_and(|half| half.clips && !leaves(half))
+                };
+                let is_shown = |info: &ElementInfo| info.key.is_some() || info.text.is_some();
+                let shown = all.iter().filter(|info| is_shown(info) && leaves(info));
+                outside.extend(shown.filter(|info| !scrolls_sideways(info) && !is_cut_in_its_half(info)).map(|info| {
+                    format!("{scene} {locale:?} {font_size}: {:?} {:?} {:?}", info.key, info.text, info.rect)
+                }));
             }
         }
     }
@@ -87,12 +89,22 @@ fn every_control_is_named_and_reached_by_its_key() {
         let roles = "button switch checkbox radio tab textbox slider combobox option menuitem";
         roles.split(' ').any(|control| control == role)
     };
+    // The entries of a list that a text field leads through: the keyboard stays in the field, which names the
+    // one that is chosen.
+    let led_from_a_field = |rt: &Runtime<Window>, key: &str| {
+        let nodes = rt.accessibility_tree().nodes;
+        let list = |key: &str| key.rsplit_once('#').map(|(list, _)| list.to_owned());
+        let chosen = nodes.iter().find_map(|(_, node)| node.active_descendant());
+        let chosen = nodes.iter().find(|(id, _)| Some(*id) == chosen).and_then(|(_, node)| node.author_id());
+        chosen.is_some_and(|chosen| list(chosen).is_some() && list(chosen) == list(key))
+    };
     for scene in SCENES {
         let rt = drawn(scene, Locale::ZhCn, 14);
         for info in rt.elements().into_iter().filter(|info| is_control(info.role)) {
             let name = info.label.clone().unwrap_or_default();
             assert!(info.key.is_some() && !name.is_empty(), "{scene}: {info:?}");
-            assert!(info.focusable || info.disabled || info.role == "button", "{scene}: {info:?}");
+            let is_led = info.role == "option" && led_from_a_field(&rt, info.key.as_deref().unwrap());
+            assert!(info.focusable || info.disabled || info.role == "button" || is_led, "{scene}: {info:?}");
         }
     }
 }

@@ -1,10 +1,11 @@
 //! Automations binding: projects the automation ledger the host last copied, and what a window does with it,
-//! into the list and the page of the automations. Runs, their staging and their reconciliation belong to the
+//! into what the sidebar lists of the automations and into their page. Runs, their staging and their reconciliation belong to the
 //! automation host; this binding only words what it reads.
 
 use codepuppy_automation::{
-    CloudJobState, CloudPlace, CloudRun, CronDays, EndedRun, GONE, LinkedCloudJob, LocalTime, LocalZone, Plan, Repeat,
-    RunFailureReason, RunPhase, RunRecord, SaidTime, ScheduleSpec, TaskOptions, limits, read_schedule, upcoming,
+    AutomationService, AutomationTask, CloudJobState, CloudPlace, CloudRun, CronDays, EndedRun, GONE, LinkedCloudJob,
+    LocalTime, LocalZone, Plan, Repeat, RunFailureReason, RunPhase, RunRecord, SaidTime, ScheduleSpec, TaskOptions,
+    limits, read_schedule, upcoming,
 };
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, CloudJobId};
 use codepuppy_contracts::ports::MonotonicInstant;
@@ -14,9 +15,8 @@ use codepuppy_platform::system::notifications::{Notice, NotificationTarget};
 use codepuppy_ui::components::{SaveStatus, Status};
 use codepuppy_ui::{IconName, Locale, Message, Tone};
 use feature_automation::{
-    ChoiceView, CloudJobView, ContentView, NewView, PageView, Part, PlanView, Reading, Remark, RowState, RunRef,
-    RunView, RunsView, SettingsView, SideList, SideView, Standing, TaskFilter, TaskRow, TaskState, TaskView, Toggle,
-    ViewProps,
+    ChoiceView, CloudJobView, ContentView, NewView, PageView, PlanView, Reading, Remark, RowState, RunRef, RunView,
+    RunsView, SettingsView, SideList, SideView, Standing, TaskFilter, TaskRow, TaskState, TaskView, Toggle, ViewProps,
 };
 
 use crate::application::automation::AutomationWindow;
@@ -107,7 +107,7 @@ pub struct Settings {
 
 impl Settings {
     pub(crate) fn of(
-        service: &codepuppy_automation::AutomationService,
+        service: &AutomationService,
         id: &AutomationId,
         page: Option<&TaskPage>,
         now: MonotonicInstant,
@@ -224,7 +224,7 @@ fn custom(locale: Locale) -> String {
     String::from(if locale == Locale::ZhCn { "自定义时间" } else { "Custom" })
 }
 
-/// The list and the page of the automations.
+/// The page of the automations.
 pub fn props(shown: &Shown<'_>) -> ViewProps {
     let page = match shown.part.shown(shown.view) {
         Page::Unread => PageView::Loading,
@@ -235,7 +235,83 @@ pub fn props(shown: &Shown<'_>) -> ViewProps {
             shown.task_view(&task.id).map_or(PageView::Unreadable, |task| PageView::Task(Box::new(task)))
         }
     };
-    ViewProps { part: Part::Page, side: shown.side(), page }
+    ViewProps { page }
+}
+
+/// The automations as the sidebar lists them, with the one the page shows.
+pub fn side(shown: &Shown<'_>) -> SideView {
+    let service = shown.view.service();
+    let tasks: Vec<(&AutomationTask, bool)> = service
+        .into_iter()
+        .flat_map(|service| service.tasks().map(|task| (task, service.cloud_place(&task.id).is_some())))
+        .collect();
+    let on_page = match shown.part.shown(shown.view) {
+        Page::Task(task) => Some(&task.id),
+        _ => None,
+    };
+    let filter = shown.part.filter();
+    let list = match (service, shown.view.is_read()) {
+        (None, _) => SideList::Unreadable,
+        (Some(_), false) => SideList::Loading,
+        (Some(service), true) => {
+            let row = |(task, in_cloud): &(&AutomationTask, bool)| {
+                let (status, detail) = shown.row_words(service, &task.id);
+                TaskRow {
+                    id: task.id.clone(),
+                    name: task.name.clone(),
+                    detail,
+                    status,
+                    is_in_cloud: *in_cloud,
+                    is_shown: on_page == Some(&task.id),
+                }
+            };
+            SideList::Tasks(tasks.iter().filter(|(_, in_cloud)| filter.has(*in_cloud)).map(row).collect())
+        }
+    };
+    let paused = Toggle {
+        is_on: service.is_some_and(AutomationService::paused),
+        is_busy: shown.part.waits_for(&Press::PauseAll),
+    };
+    SideView {
+        list,
+        paused: (!tasks.is_empty()).then_some(paused),
+        filter,
+        counts: TaskFilter::ALL.map(|filter| tasks.iter().filter(|(_, in_cloud)| filter.has(*in_cloud)).count()),
+        login: shown.login.map(|(is_on, _)| Toggle { is_on, is_busy: shown.part.waits_for(&Press::Login) }),
+        login_waits: shown.login.is_some_and(|(_, waits)| waits),
+    }
+}
+
+/// How many automations failed when they last ran, as the list marks them.
+pub fn failed(view: &AutomationView) -> usize {
+    let Some(service) = view.service() else { return 0 };
+    let has_failed = |task: &&AutomationTask| {
+        running(service, &task.id).is_none() && !is_paused(service, &task.id) && has_failed(service, &task.id)
+    };
+    service.tasks().filter(has_failed).count()
+}
+
+/// Whether the automation is switched off, or all are paused.
+fn is_paused(service: &AutomationService, id: &AutomationId) -> bool {
+    service.paused() || service.task(id).is_none_or(|task| !task.enabled)
+}
+
+/// The run of an automation that has not ended.
+fn running<'a>(service: &'a AutomationService, id: &AutomationId) -> Option<&'a RunRecord> {
+    service.history(id).into_iter().rev().find(|run| !run.phase.is_terminal())
+}
+
+/// The runs of an automation, the newest first.
+fn runs<'a>(service: &'a AutomationService, id: &AutomationId) -> Vec<LastRun<'a>> {
+    let here = service.history(id).into_iter().map(LastRun::Here);
+    let mut runs: Vec<_> = here.chain(service.cloud_history(id).map(LastRun::InCloud)).collect();
+    runs.reverse();
+    runs.sort_by_key(|run| std::cmp::Reverse(run.at()));
+    runs
+}
+
+fn has_failed(service: &AutomationService, id: &AutomationId) -> bool {
+    runs(service, id).first().is_some_and(|run| run.standing().status == Status::Error)
 }
 
 /// How the last run of an automation went, wherever it was made.
@@ -266,84 +342,20 @@ impl Shown<'_> {
         String::from(if self.locale == Locale::ZhCn { zh } else { en })
     }
 
-    /// Whether the automation is switched off, or all are paused.
-    fn is_paused(&self, id: &AutomationId) -> bool {
-        let service = self.view.service();
-        service.is_none_or(|service| service.paused() || service.task(id).is_none_or(|task| !task.enabled))
-    }
-
-    /// The runs of an automation, the newest first.
-    fn runs(&self, id: &AutomationId) -> Vec<LastRun<'_>> {
-        let Some(service) = self.view.service() else { return Vec::new() };
-        let here = service.history(id).into_iter().map(LastRun::Here);
-        let mut runs: Vec<_> = here.chain(service.cloud_history(id).map(LastRun::InCloud)).collect();
-        runs.reverse();
-        runs.sort_by_key(|run| std::cmp::Reverse(run.at()));
-        runs
-    }
-
-    fn running(&self, id: &AutomationId) -> Option<&RunRecord> {
-        self.view.service()?.history(id).into_iter().rev().find(|run| !run.phase.is_terminal())
-    }
-
     /// `02:14`: how long a run goes on.
     fn elapsed(&self, run: &RunRecord) -> String {
         clock_text(self.now.epoch_millis().saturating_sub(run.started_at.epoch_millis()))
     }
 
-    fn side(&self) -> SideView {
-        let service = self.view.service();
-        let tasks: Vec<_> = service
-            .into_iter()
-            .flat_map(|service| service.tasks().map(|task| (task, service.cloud_place(&task.id).is_some())))
-            .collect();
-        let shown = match self.part.shown(self.view) {
-            Page::Task(task) => Some(&task.id),
-            _ => None,
-        };
-        let list = match (service.is_some(), self.view.is_read()) {
-            (false, _) => SideList::Unreadable,
-            (true, false) => SideList::Loading,
-            (true, true) => {
-                let listed = tasks.iter().filter(|(_, in_cloud)| self.part.filter().has(*in_cloud));
-                let row = |(task, in_cloud): &(&codepuppy_automation::AutomationTask, bool)| {
-                    let (status, detail) = self.row_words(&task.id);
-                    TaskRow {
-                        id: task.id.clone(),
-                        name: task.name.clone(),
-                        detail,
-                        status,
-                        is_in_cloud: *in_cloud,
-                        is_shown: shown == Some(&task.id),
-                    }
-                };
-                SideList::Tasks(listed.map(row).collect())
-            }
-        };
-        let paused = Toggle {
-            is_on: service.is_some_and(codepuppy_automation::AutomationService::paused),
-            is_busy: self.part.waits_for(&Press::PauseAll),
-        };
-        SideView {
-            list,
-            paused: (!tasks.is_empty()).then_some(paused),
-            filter: self.part.filter(),
-            counts: TaskFilter::ALL.map(|filter| tasks.iter().filter(|(_, in_cloud)| filter.has(*in_cloud)).count()),
-            login: self.login.map(|(is_on, _)| Toggle { is_on, is_busy: self.part.waits_for(&Press::Login) }),
-            login_waits: self.login.is_some_and(|(_, waits)| waits),
-        }
-    }
-
     /// The dot of an automation in the list and the words under its name.
-    fn row_words(&self, id: &AutomationId) -> (Status, String) {
-        if let Some(run) = self.running(id) {
-            let words = self.said("运行中", "Running");
-            return (Status::Running, format!("{words} · {}", self.elapsed(run)));
+    fn row_words(&self, service: &AutomationService, id: &AutomationId) -> (Status, String) {
+        if let Some(run) = running(service, id) {
+            return (run_status(run), self.goes_on(run));
         }
-        if self.is_paused(id) {
+        if is_paused(service, id) {
             return (Status::Idle, self.said("已暂停", "Paused"));
         }
-        let last = self.runs(id).first().copied();
+        let last = runs(service, id).first().copied();
         let status = last.map_or(Status::Pending, |run| run.standing().status);
         if let Some(run) = last.filter(|_| status == Status::Error) {
             let LocalTime { month, day, .. } = self.view.zone().local(run.at());
@@ -351,6 +363,14 @@ impl Shown<'_> {
             return (status, format!("{words} · {month:02}-{day:02}"));
         }
         (status, self.next_run(id))
+    }
+
+    /// What a run does that has not ended: `运行中 · 02:14`, or it has yet to begin.
+    fn goes_on(&self, run: &RunRecord) -> String {
+        if run.phase == RunPhase::WaitsForEngine {
+            return self.said("等待运行", "Pending");
+        }
+        format!("{} · {}", self.said("运行中", "Running"), self.elapsed(run))
     }
 
     /// When the automation runs next.
@@ -419,18 +439,18 @@ impl Shown<'_> {
         let task = service.task(id)?;
         let page = self.part.page(id);
         let place = service.cloud_place(id);
-        let running = self.running(id);
-        let is_paused = self.is_paused(id);
-        let state = match running {
+        let is_paused = is_paused(service, id);
+        let state = match running(service, id) {
             Some(run) => TaskState::Running {
                 run: run.run_id.clone(),
-                time: format!("{} {}", self.said("运行中", "Running"), self.elapsed(run)),
+                status: run_status(run),
+                words: self.goes_on(run).replace(" · ", " "),
                 is_stopping: self.part.waits_for(&Press::Stop(run.run_id.clone())),
             },
             None if is_paused => TaskState::Paused,
             None => TaskState::Waiting,
         };
-        let runs = self.runs(id);
+        let runs = runs(service, id);
         let ended = runs.iter().filter(|run| is_over(**run)).count();
         let succeeded = runs.iter().filter(|run| run.standing().status == Status::Success).count();
         let succeeded = match (ended, runs.is_empty()) {
@@ -460,7 +480,7 @@ impl Shown<'_> {
             schedule: schedule_label(&task.schedule, self.view.zone(), self.locale),
             enabled: Toggle { is_on: task.enabled, is_busy: self.part.waits_for(&Press::Enable(id.clone())) },
             is_starting: self.part.waits_for(&Press::Run(id.clone())),
-            remark: if is_paused { None } else { self.remark(place) },
+            remark: if is_paused { None } else { self.remark(place, runs.first().copied()) },
             next_run: if is_paused { self.said("已暂停", "Paused") } else { self.next_run(id) },
             succeeded,
             average: self.average(&runs),
@@ -474,22 +494,30 @@ impl Shown<'_> {
         })
     }
 
-    /// What keeps an automation from running as it says.
-    fn remark(&self, place: Option<&CloudPlace>) -> Option<Remark> {
-        let words = match place {
-            Some(place) => match place.stopped_by.as_deref()? {
+    /// What keeps an automation from running as it says, or kept its `last` run from it.
+    fn remark(&self, place: Option<&CloudPlace>, last: Option<LastRun<'_>>) -> Option<Remark> {
+        let info = |words| Remark { tone: Tone::Info, words };
+        let last = last.and_then(|run| if let LastRun::Here(run) = run { Some(run) } else { None });
+        if last.is_some_and(|run| run.phase == RunPhase::WaitsForEngine) {
+            return Some(info(Message::AutomationRunWaits));
+        }
+        let hindrance = match place {
+            Some(place) => place.stopped_by.as_deref().map(|why| match why {
                 "consecutive_failures" => Message::AutomationCloudFailing,
                 "stuck_job" => Message::AutomationCloudStuck,
                 "execution_grant_missing" | "execution_grant_expired" => Message::AutomationCloudGrant,
                 GONE => Message::AutomationCloudGone,
                 _ => Message::AutomationCloudStopped,
-            },
-            None => match self.view.wakes_refused()? {
+            }),
+            None => self.view.wakes_refused().map(|why| match why {
                 SystemFailure::NotPermitted => Message::AutomationWakesRefused,
                 _ => Message::AutomationWakesFailed,
-            },
+            }),
         };
-        Some(Remark { tone: Tone::Warning, words })
+        let was_late = last.is_some_and(|run| run.waited_for_engine && run.was_sent);
+        hindrance
+            .map(|words| Remark { tone: Tone::Warning, words })
+            .or_else(|| was_late.then(|| info(Message::AutomationRunWaited)))
     }
 
     /// How long a run takes that succeeds, as far as that is known.
@@ -516,7 +544,8 @@ impl Shown<'_> {
 
     fn runs_view(&self, runs: &[LastRun<'_>], shows_all: bool) -> RunsView {
         let ended = runs.iter().filter(|run| is_over(**run)).count();
-        let open = runs.len() - ended;
+        let waiting = runs.iter().filter(|run| is_waiting(**run)).count();
+        let open = runs.len() - ended - waiting;
         let is_cut = !shows_all && runs.len() > RECENT;
         let mut counts = match self.locale {
             Locale::ZhCn => format!("已结束 {ended} 次"),
@@ -526,6 +555,12 @@ impl Shown<'_> {
             counts.push_str(&match self.locale {
                 Locale::ZhCn => format!("，运行中 {open} 次"),
                 Locale::EnUs => format!(", {open} running"),
+            });
+        }
+        if waiting > 0 {
+            counts.push_str(&match self.locale {
+                Locale::ZhCn => format!("，等待运行 {waiting} 次"),
+                Locale::EnUs => format!(", {waiting} pending"),
             });
         }
         if is_cut {
@@ -559,7 +594,7 @@ impl Shown<'_> {
                     } else {
                         standing
                     },
-                    time: if is_running {
+                    time: if run.phase.is_sent() {
                         self.elapsed(run)
                     } else {
                         duration(run).map(clock_text).unwrap_or_default()
@@ -574,7 +609,7 @@ impl Shown<'_> {
                     cloud_jobs: run.cloud_jobs.iter().rev().map(|job| self.cloud_job(job)).collect(),
                     is_running,
                     has_result: matches!(run.phase, RunPhase::Succeeded { .. }),
-                    has_chat: !is_running && has_project && was_admitted(&run.phase),
+                    has_chat: !is_running && has_project && was_admitted(run),
                 }
             }
             LastRun::InCloud(run) => RunView {
@@ -622,6 +657,11 @@ impl Shown<'_> {
     }
 }
 
+/// Whether nobody was asked to begin it yet.
+fn is_waiting(run: LastRun<'_>) -> bool {
+    matches!(run, LastRun::Here(run) if run.phase == RunPhase::WaitsForEngine)
+}
+
 const fn is_over(run: LastRun<'_>) -> bool {
     match run {
         LastRun::Here(run) => run.phase.is_terminal(),
@@ -632,7 +672,7 @@ const fn is_over(run: LastRun<'_>) -> bool {
 /// How long a run took, in milliseconds.
 fn duration(run: &RunRecord) -> Option<i64> {
     let took = run.updated_at.epoch_millis().saturating_sub(run.started_at.epoch_millis());
-    (run.phase.is_terminal() && was_admitted(&run.phase) && took >= 0).then_some(took)
+    (run.phase.is_terminal() && was_admitted(run) && took >= 0).then_some(took)
 }
 
 /// `02:14`, or `1:02:14` from an hour on.
@@ -643,21 +683,19 @@ fn clock_text(millis: i64) -> String {
 }
 
 /// Whether the engine had what the run was told, so there is a chat of it.
-const fn was_admitted(phase: &RunPhase) -> bool {
-    !matches!(
-        phase,
-        RunPhase::Failed {
-            reason: RunFailureReason::NotStarted
-                | RunFailureReason::NotReady
-                | RunFailureReason::EngineRefused
-                | RunFailureReason::NotAdmitted
-                | RunFailureReason::UnsandboxedRefused
-        }
-    )
+const fn was_admitted(run: &RunRecord) -> bool {
+    use RunFailureReason::{EngineRefused, NotAdmitted};
+    run.was_sent && !matches!(run.phase, RunPhase::Failed { reason: EngineRefused | NotAdmitted })
+}
+
+/// The dot of a run that has not ended.
+fn run_status(run: &RunRecord) -> Status {
+    standing(&run.phase).status
 }
 
 const fn standing(phase: &RunPhase) -> Standing {
     let (status, word) = match phase {
+        RunPhase::WaitsForEngine => (Status::Pending, Message::AutomationRunPending),
         RunPhase::PendingStage | RunPhase::Staged => (Status::Running, Message::AutomationRunPending),
         RunPhase::Running { .. } => (Status::Running, Message::AutomationRunRunning),
         RunPhase::Succeeded { .. } => (Status::Success, Message::AutomationRunSucceeded),
@@ -701,6 +739,7 @@ pub fn notice(EndedRun { run, name, .. }: &EndedRun, locale: Locale) -> Notice {
 fn result_label(run: &RunRecord, locale: Locale) -> Option<String> {
     let said = |zh: &str, en: &str| Some(String::from(if locale == Locale::ZhCn { zh } else { en }));
     match &run.phase {
+        RunPhase::WaitsForEngine => said("等新的文件夹权限生效", "Waiting for the new folder permissions"),
         RunPhase::PendingStage | RunPhase::Staged | RunPhase::Running { .. } => None,
         RunPhase::Succeeded { .. } => run.summary.clone().or_else(|| said("已完成", "Done")),
         RunPhase::Cancelled => said("你停止了这次运行", "You stopped this run"),

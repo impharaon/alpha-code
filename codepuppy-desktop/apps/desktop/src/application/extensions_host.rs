@@ -30,6 +30,7 @@
 //! - A connector's authorization is a committed ledger row. Whether an instance of it runs is the
 //!   resource registry's business: reclaiming an idle one never touches the row (ADR-059#runtime).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -296,6 +297,8 @@ pub struct ExtensionsView {
     pub unserved_shell: Option<String>,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
+    /// The ledger cannot be read: the packages are those read last, or none.
+    pub is_unreadable: bool,
 }
 
 impl ExtensionsView {
@@ -446,6 +449,11 @@ pub trait ConnectorLauncher: Send + Sync {
     fn opened(&self, _folders: &[CanonicalDirectory], _on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
         Vec::new()
     }
+
+    /// Work is about to begin in `folder`, where whatever runs connectors by itself may have been told of `on`
+    /// or not: it has only just started, opened the folder or still to hear of a change. Returns when it was, or
+    /// when it could not be; the work begins either way, and [`Self::follow`] and [`Self::opened`] come as ever.
+    fn prepare(&self, _folder: &CanonicalDirectory, _on: &[ConnectorLaunch]) {}
 }
 
 /// A start failed because the connector's service wants the user to sign in.
@@ -1228,6 +1236,8 @@ pub struct ExtensionsHost {
     /// Pages and projections read this copy, so drawing a frame never queries the database (R5).
     committed: Committed,
     recovery: LedgerRecovery,
+    /// How many manifests [`Self::read_committed`] read so far.
+    manifest_scans: Cell<u64>,
     /// How often [`Self::look`] was asked.
     looks: u64,
 }
@@ -1454,6 +1464,7 @@ impl ExtensionsHost {
             roots,
             supervisor,
             unsaved: Vec::new(),
+            manifest_scans: Cell::new(0),
             looks: 0,
             last_seen: now,
             loaded: HashMap::new(),
@@ -1494,6 +1505,7 @@ impl ExtensionsHost {
     /// Reads the committed rows and the runtime snapshot they derive.
     fn read_committed(&self, db: &PackagesDb) -> Result<Committed, PackagesDbError> {
         let packages = db.installed_packages()?;
+        self.manifest_scans.set(self.manifest_scans.get() + packages.len() as u64);
         let mut trust = BTreeMap::new();
         for package in &packages {
             if let InstallScope::Project { project_id } = &package.key.scope
@@ -1593,7 +1605,7 @@ impl ExtensionsHost {
     }
 
     /// The connectors that are on, with what each is started from.
-    fn launches(&self) -> Vec<ConnectorLaunch> {
+    pub fn launches(&self) -> Vec<ConnectorLaunch> {
         self.connectors_on().map(|(package, connector)| self.launch_of(package, connector, None)).collect()
     }
 
@@ -1737,6 +1749,11 @@ impl ExtensionsHost {
         self.recovery
     }
 
+    /// How many package manifests were read from the ledger so far.
+    pub const fn manifest_scans(&self) -> u64 {
+        self.manifest_scans.get()
+    }
+
     /// The open ledger, or `None` when this data root has none yet.
     fn existing(&self) -> Result<Option<&PackagesDb>, CustomizationError> {
         match &self.ledger {
@@ -1869,6 +1886,7 @@ impl ExtensionsHost {
             skills: self.asked_skills.clone(),
             unserved_shell: self.unserved_shell.clone(),
             turned: self.turned.clone(),
+            is_unreadable: matches!(self.ledger, Ledger::Unavailable(_)),
         }
     }
 
@@ -2237,6 +2255,15 @@ impl ExtensionsHost {
         self.running.retain(|run| run.install.end().is_none());
         let same = |run: &&RunningInstall| run.subject == *subject && run.account == account;
         self.running.iter().find(same).map(|run| run.install.clone())
+    }
+
+    /// How many hold the only install that has not ended, its own side among them.
+    #[cfg(test)]
+    pub(super) fn who_hold_the_install(&self) -> usize {
+        let mut running = self.running.iter().filter(|run| run.install.end().is_none());
+        let (install, other) = (running.next(), running.next());
+        assert!(other.is_none(), "two installs are on their way");
+        install.map_or(0, |run| Arc::strong_count(&run.install.0))
     }
 
     /// Takes back the question the user was asked about `subject`, in a window or for a chat: who asks for it

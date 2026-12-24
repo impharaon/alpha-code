@@ -53,8 +53,9 @@ pub enum TaskState {
     /// A run of it goes on.
     Running {
         run: AutomationRunId,
-        /// How long it has.
-        time: String,
+        status: Status,
+        /// What it does, and for how long.
+        words: String,
         /// It was told to stop.
         is_stopping: bool,
     },
@@ -147,7 +148,7 @@ fn head(task: &TaskView) -> Node {
         TaskState::Running { is_stopping: true, .. } => {
             nodes![mark(Status::Running, Message::AutomationStopping.into())]
         }
-        TaskState::Running { time, .. } => nodes![mark(Status::Running, time.clone().into())],
+        TaskState::Running { status, words, .. } => nodes![mark(status.clone(), words.clone().into())],
     };
     let fact = |key: &'static str, icon: IconName, words: ChoiceLabel| -> Node {
         let icon = Glyph::new(format!("{key}-icon"), icon).size(12).ink(Ink::Muted);

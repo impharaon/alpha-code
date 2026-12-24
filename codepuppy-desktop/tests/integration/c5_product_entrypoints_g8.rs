@@ -21,6 +21,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -43,6 +45,7 @@ use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, SelectedInvalidReason, SendBlockReason};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
+use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::application::approval_desk::EngineControl;
 use codepuppy_desktop::application::extensions_host::{
@@ -64,7 +67,7 @@ use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
-use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key};
+use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key, list_item_key};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_conversation::COMPOSER;
@@ -96,9 +99,8 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     sign_in(&world, &mut rt, "account/sign-in", "acct_a");
     let opened = world.browser.opened().pop().unwrap();
     assert!(opened.contains("code_challenge_method=S256"), "{opened}");
-    assert_eq!(value(&rt, "account/balance"), yuan(100_000));
-    assert_text_fields(&rt, "account/balance");
-    assert_eq!(badge(&rt, "account/membership"), Some(Message::AccountMembershipActive.key()));
+    assert_eq!(balance(&rt), yuan(100_000));
+    assert_eq!(label_of(&rt, "account/picture").as_deref(), Some("acct_a@example.test"));
     let offered = host.models_snapshot().choices;
     assert!(offered.iter().any(|model| model.key.model_id.as_str() == "deepseek-v4-flash"), "{offered:?}");
     assert_eq!(world.platform.askers("GET /v1/models"), ["acct_a"]);
@@ -107,11 +109,13 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     // The browser, which may be signed in as somebody else, is not asked for anything.
     let kept = || std::fs::read_dir(&partitions).into_iter().flatten().count();
     let pages = world.browser.opened();
-    assert_eq!((kept(), text_of(&rt, "account/wallet-address")), (0, None));
-    press(&mut rt, "account/wallet");
+    let wallet = || host.epoch_log().pop().unwrap().wiped.wallet;
+    assert_eq!((kept(), wallet()), (0, None));
+    press(&mut rt, "account/top-up");
     assert_eq!(world.platform.count("POST /api/auth/desktop-session"), 1);
     assert_eq!(world.browser.opened(), pages, "no page but the one of the sign-in");
-    assert_eq!(text_of(&rt, "account/wallet-address"), Some(format!("{}/wallet", world.platform.url)));
+    assert_eq!(wallet(), Some(format!("{}/wallet?tab=recharge", world.platform.url)));
+    assert!(host.open_wallet().is_some(), "it has a window of its own");
     assert_eq!(kept(), 1);
 
     // The user's dispatch and three tools of an engine are refused at the same moment. One renewal
@@ -165,7 +169,7 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
 
     // The user switches; the browser signs account b in while that answer is still on its way.
     world.platform.state().signing_in = "acct_b".into();
-    press_only(&mut rt, "account/switch");
+    start_sign_in(&mut rt, OTHER_ACCOUNT);
     until(&mut rt, "the authorize page", |_| world.browser.opened().last().unwrap().contains("/auth/authorize"));
     let link = format!("codepuppy://auth/callback?state={}&code=code-b", world.browser.last_state());
     host.ingest_deep_link(&link).unwrap();
@@ -178,15 +182,17 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     assert_eq!(change.wiped.closed.len(), 1, "the wallet of account a is closed: {change:?}");
     assert_eq!(change.wiped.wiped.len(), 1, "the wallet's partition is gone: {change:?}");
     assert_eq!(change.wiped.failures, []);
-    assert_eq!((kept(), text_of(&rt, "account/wallet-address")), (0, None), "account b has opened none");
+    assert_eq!((kept(), wallet()), (0, None), "account b has opened none");
+    assert!(host.open_wallet().is_none(), "and the window of account a is gone with it");
     assert_eq!(change.revoked_tunnels, 1);
     assert_eq!(change.frozen_cloud_runs, 2, "the task it had and the one it asked for");
     assert!(!carries(&mut tunnel), "the tunnel of account a is closed");
     assert_eq!(proxy_status(&mut connect(&out, "registry.npmjs.org:443")), "HTTP/1.1 407");
     let late = late.recv().unwrap();
     assert!(matches!(late, Ok(DispatchOutcome::DiscardedStaleEpoch { .. })), "{late:?}");
-    assert_eq!(value(&rt, "account/balance"), yuan(700), "account b sees its own balance");
-    assert!(element(&rt, "account/cloud-empty").is_some(), "and none of the tasks of account a");
+    assert_eq!(balance(&rt), yuan(700), "account b sees its own balance");
+    let of_b = |run: &&codepuppy_cloud::PendingRun| run.epoch == change.epoch;
+    assert_eq!(host.cloud_snapshot().unwrap().pending.iter().filter(of_b).count(), 0, "and no task of account a");
     assert_eq!(host.job_error(id_of(&rt)), None);
     world.nothing_left_this_computer();
 }
@@ -257,14 +263,15 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Pro");
     let pro = model_key(ModelSource::Platform, PLATFORM, "deepseek-v4-pro");
     assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro.clone()));
-    assert_eq!(host.window_models(id_of(&rt)).send_block, None);
+    // Another account has another engine, which the open picker has just started.
+    until(&mut rt, "the models of its engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
     go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-models");
     choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Pro");
     world.platform.state().models.retain(|model| model != "deepseek-v4-pro");
     world.engine.state().platform.retain(|(_, model)| model != "deepseek-v4-pro");
+    // To look at the account has it asked what it may use.
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/refresh");
     let gone = SelectedInvalidReason::ProviderGone;
     go(&mut rt, Surface::Models);
     assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro), "the choice is the user's");
@@ -281,8 +288,8 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Flash");
     assert_eq!(host.window_models(id_of(&rt)).send_block, None);
     world.platform.state().without_credit.insert("acct_m".into());
+    // To look at the account has it asked what it may use.
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/refresh");
     let credit = SelectedInvalidReason::NeedsCredit;
     go(&mut rt, Surface::Settings);
     assert_eq!(says(&rt, "settings/models-needs-credit"), Some(Message::selected_invalid(credit).key()));
@@ -307,6 +314,7 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     let world = World::new("g8-conversation");
     let host = world.start();
     let mut rt = window(&host, Surface::Conversation);
+    until(&mut rt, "the chats", |rt| host_of(rt).session_snapshot().projects.is_known());
     ready_to_chat(&world, &mut rt, "acct_c");
     assert_text_fields(&rt, COMPOSER);
 
@@ -325,7 +333,8 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     assert_eq!(asked.iter().filter(|(control, _)| of_film(control)).count(), 1, "{asked:?}");
     let session = send(&world, &mut rt, "整理会议记录");
     let files = world.engine.state().posted[0]["files"].clone();
-    assert_eq!(files[0]["name"], "会议.mp4", "{files}");
+    // Its bytes stay here (`packages/ext/src/staged-attachment-part.ts`).
+    assert_eq!(files[0]["name"], "codepuppy-media.json", "{files}");
     world.engine.say(&session, "第一条需求");
     until(&mut rt, "the answer", |rt| shows(rt, "第一条需求"));
 
@@ -417,9 +426,13 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     });
     press(&mut rt, "conversation/send");
     until(&mut rt, "the new turn", |_| world.engine.prompts_of("重新开始") == 1);
-    assert_eq!(world.engine.start_count(), 2);
+    // The one that was warmed up said which chats there are and ended with the sign-in. The next one was asked
+    // which models the account has and took the messages until it died.
+    let asked_for = [ActivationReason::Prewarm, ActivationReason::CapabilityDiscovery, ActivationReason::UserAction];
+    assert_eq!(engine_asked_for(host_of(&rt)), asked_for);
+    assert_eq!(world.engine.start_count(), asked_for.len());
     assert!(!carries(&mut tunnel), "the connection of the engine that is gone is closed");
-    let first = connect(&world.engine.state().ways[0], "docs.example.test:443");
+    let first = connect(&world.engine.state().ways[1], "docs.example.test:443");
     assert_eq!(proxy_status(&mut { first }), "HTTP/1.1 407");
     for sent in ["整理会议记录", "继续整理", "重新开始"] {
         assert_eq!(world.engine.prompts_of(sent), 1, "{sent}");
@@ -429,35 +442,6 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
 }
 
 // ── 4. workspace and preview ────────────────────────────────────────────────────────────────
-
-/// Opens a terminal in the window and returns the process of its shell.
-fn terminal(rt: &mut Runtime<WindowShell>) -> u32 {
-    press(rt, "workspace/terminal-new");
-    until(rt, "the terminal", |rt| element(rt, "workspace/terminal-send").is_some());
-    let said = told(rt, "echo pid=$$.", |line| line.starts_with("pid=") && !line.contains('$'));
-    said.trim_start_matches("pid=").trim_end_matches('.').parse().unwrap()
-}
-
-/// Types `line` in the terminal of the window and returns the first line that `answers`.
-fn told(rt: &mut Runtime<WindowShell>, line: &str, answers: impl Fn(&str) -> bool) -> String {
-    fill(rt, "workspace/folder-input", line);
-    press(rt, "workspace/terminal-send");
-    let answer = |rt: &Runtime<WindowShell>| {
-        // The page draws the output from the first thing the shell wrote on.
-        node(rt, "workspace/terminal-output")?;
-        let output = value(rt, "workspace/terminal-output");
-        output.lines().map(str::trim).find(|line| answers(line)).map(str::to_owned)
-    };
-    until(rt, line, |rt| answer(rt).is_some());
-    answer(rt).unwrap()
-}
-
-/// Whether a process runs; one that ended and was not looked at yet does not.
-fn runs(process: u32) -> bool {
-    let listed = Command::new("/bin/ps").args(["-p", &process.to_string(), "-o", "stat="]).output().unwrap();
-    let state = String::from_utf8_lossy(&listed.stdout).trim().to_owned();
-    !state.is_empty() && !state.starts_with('Z')
-}
 
 /// AC-06, AC-10: a window without a folder stays without one; the folder the user opens shows its
 /// files and what git says about them; each window has terminals of its own; and the preview of a
@@ -477,23 +461,28 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     let data_root = world.root.path.to_str().unwrap();
     assert_eq!(host.chat(id), None, "no folder was chosen");
     assert!(host.workspaces_snapshot().open.is_empty());
-    assert!(element(&rt, "workspace/directory").is_none() && element(&rt, "workspace/terminal-new").is_none());
+    assert!(element(&rt, feature_workspace::WAY_KEY).is_none() && element(&rt, "workspace/tab-terminal").is_none());
     assert!(!drawn(&rt).iter().any(|(_, text)| text.contains(data_root)), "the data root is never offered");
 
     assert_text_fields(&rt, "workspace/folder-input");
     fill(&mut rt, "workspace/folder-input", &folder);
-    press(&mut rt, "workspace/choose");
-    until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "▸ src").is_some());
-    assert_eq!(text_of(&rt, "workspace/directory").as_deref(), Some(folder.as_str()));
-    choose(&mut rt, "workspace/file", "▸ src");
-    until(&mut rt, "the folder below", |rt| offers(rt, "workspace/file", "  ▸ inner").is_some());
-    choose(&mut rt, "workspace/file", "  ▸ inner");
-    until(&mut rt, "the file below", |rt| offers(rt, "workspace/file", "    main.rs").is_some());
+    press(&mut rt, "workspace/open-folder");
+    until(&mut rt, "the folder", |rt| rail::lists(rt, "src"));
+    let name = world.folder.path.file_name().unwrap().to_str().unwrap();
+    let way = |rt: &Runtime<WindowShell>, at| label_of(rt, &list_item_key(feature_workspace::WAY_KEY, at));
+    let is_in =
+        |rt: &Runtime<WindowShell>, folder| rt.elements().iter().any(|info| info.text.as_deref() == Some(folder));
+    assert!(is_in(&rt, name), "the open folder has its name");
+    rail::enter(&mut rt, "src");
+    rail::enter(&mut rt, "inner");
+    rail::finds(&mut rt, "main.rs");
+    assert_eq!([way(&rt, 0), way(&rt, 1)].map(Option::unwrap), [name, "src"]);
+    assert!(is_in(&rt, "inner"));
 
     // What git says: seen line by line, put back, staged.
     std::fs::write(world.folder.path.join("src/inner/main.rs"), "two\n").unwrap();
     std::fs::write(world.folder.path.join("src/lib.rs"), "library\n").unwrap();
-    press(&mut rt, "workspace/tab-changes");
+    rail::of_folder(&mut rt, Message::WorkspaceReviewAll);
     let change = |entry, part| action_list_key("workspace/changes", entry, part);
     until(&mut rt, "both changes", |rt| element(rt, &change(1, "open")).is_some());
     press(&mut rt, &change(0, "open"));
@@ -504,7 +493,7 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     until(&mut rt, "the change to go", |rt| element(rt, &change(1, "open")).is_none());
     assert_eq!(std::fs::read_to_string(world.folder.path.join("src/inner/main.rs")).unwrap(), "one\n");
     press(&mut rt, &change(0, "stage"));
-    until(&mut rt, "nothing left to stage", |rt| element(rt, "workspace/changes").is_none());
+    until(&mut rt, "nothing left to stage", |rt| element(rt, "workspace/changes-none").is_some());
     let staged = Command::new("git").args(["diff", "--name-only"]).current_dir(&world.folder.path).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&staged.stdout), "", "git has it staged");
     assert_eq!(std::fs::read_to_string(world.folder.path.join("src/lib.rs")).unwrap(), "library\n");
@@ -512,7 +501,7 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     // Two windows, a terminal each. The one that closes takes its own along and no other.
     let mut other = window(&host, Surface::Workspace);
     let (mine, theirs) = (terminal(&mut rt), terminal(&mut other));
-    assert_eq!(told(&mut other, "pwd", |line| line.ends_with("folder")), folder);
+    told(&mut other, &format!("test \"$PWD\" = '{folder}' && echo here=$((1+1))."), |line| line == "here=2.");
     host.close_window(id);
     drop(rt);
     until(&mut other, "the end of the closed window's shell", |_| !runs(mine));
@@ -520,17 +509,17 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     let mut rt = other;
 
     // A preview belongs to its folder: opening another one takes it away.
-    choose(&mut rt, "workspace/file", "README.md");
+    rail::enter(&mut rt, "README.md");
     until(&mut rt, "the preview", |rt| node(rt, "workspace/preview-text").is_some());
     assert_eq!(value(&rt, "workspace/preview-text"), "# read me\n");
     let second = TempRoot::new("g8-workspace-second", BuildChannel::Dev);
     std::fs::create_dir_all(&second.path).unwrap();
-    press(&mut rt, "workspace/close");
+    rail::of_folder(&mut rt, Message::WorkspaceClose);
     until(&mut rt, "the closed folder", |rt| element(rt, "workspace/choose").is_some());
     until(&mut rt, "the end of the shell", |_| !runs(theirs));
     fill(&mut rt, "workspace/folder-input", second.path.to_str().unwrap());
     press(&mut rt, "workspace/open-folder");
-    until(&mut rt, "the second folder", |rt| element(rt, "workspace/directory").is_some());
+    until(&mut rt, "the second folder", |rt| element(rt, feature_workspace::WAY_KEY).is_some());
     let page = format!("{:?}", host.page(id_of(&rt)).unwrap());
     assert!(!page.contains("read me") && !page.contains(&folder), "nothing of the first folder is left: {page}");
     assert_eq!(host.job_error(id_of(&rt)), None);
@@ -583,14 +572,13 @@ fn the_preview_refuses_a_file_that_is_not_the_recorded_one() {
     composed.environment.preview_authority = Some(Arc::new(recorded));
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Workspace);
-    until(&mut rt, "the file", |rt| offers(rt, "workspace/file", "report.md").is_some());
-    choose(&mut rt, "workspace/file", "report.md");
+    rail::enter(&mut rt, "report.md");
     until(&mut rt, "the preview", |rt| node(rt, "workspace/preview-text").is_some());
     assert_eq!(value(&rt, "workspace/preview-text"), "the report");
 
     // The same length, one byte changed.
     std::fs::write(&report, "the rep0rt").unwrap();
-    choose(&mut rt, "workspace/file", "report.md");
+    rail::enter(&mut rt, "report.md");
     until(&mut rt, "the refusal", |rt| element(rt, "workspace/preview-blocked").is_some());
     assert_eq!(says(&rt, "workspace/preview-blocked"), Some(Message::WorkspaceIntegrityMismatch.key()));
     assert!(!format!("{:?}", host.page(id_of(&rt)).unwrap()).contains("rep0rt"));
@@ -866,6 +854,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     host.upsert_automation(hourly(&world, "brief", "写一份晨报")).unwrap();
     host.shutdown(PATIENCE);
     drop((rt, host));
+    let earlier = world.engine.start_count();
 
     // An hour later the operating system starts the application for its schedule, without a window.
     world.clock.advance_millis(3_600_000);
@@ -881,16 +870,16 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
         host.flush_background();
     }
     assert_eq!((sent(), runs_of(&host).len()), (1, 1), "one slot, one run");
-    assert_eq!(world.engine.start_count(), 1, "one primary engine");
+    assert_eq!(world.engine.start_count() - earlier, 1, "one primary engine");
     world.engine.say(&session, "今天有三件事");
     world.engine.end_turn(&session);
     keep_going(&world, &host, "the end of the run", |host| has_ended(host, 0));
 
     // A window comes up and shows its report. The engine is only read for it, and only once.
     let mut rt = window(&host, Surface::Automations);
-    press(&mut rt, "automation/new");
+    press(&mut rt, "app/new-automation");
     assert_text_fields(&rt, "automation/sentence");
-    choose(&mut rt, "automation/task", "brief");
+    show_automation(&mut rt, "brief");
     let last_run = |rt: &Runtime<WindowShell>| text_of(rt, "automation/run-0-status");
     let succeeded = Some(said(&rt, Message::AutomationRunSucceeded));
     assert_eq!(last_run(&rt), succeeded);
@@ -938,7 +927,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     world.platform.state().jobs.insert(job.to_owned(), json!("completed"));
     keep_going(&world, &host, "the end of the run", |host| has_ended(host, 1));
     let mut rt = window(&host, Surface::Automations);
-    choose(&mut rt, "automation/task", "brief");
+    show_automation(&mut rt, "brief");
     assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);
     assert_eq!(world.platform.state().dispatched.len(), 1);
 
@@ -959,7 +948,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     let runs = runs_of(&host);
     assert_eq!((runs.len(), sent()), (3, 3), "every run was sent once: {runs:?}");
     assert_eq!((&runs[2].run_id, &runs[2].staged), (&lost.run_id, &lost.staged));
-    choose(&mut rt, "automation/task", "brief");
+    show_automation(&mut rt, "brief");
     assert_eq!(last_run(&rt), succeeded);
     world.nothing_left_this_computer();
 }
@@ -979,11 +968,12 @@ fn the_automation_entry_has_a_model_read_what_no_phrase_fits() {
     until(&mut rt, "the keywords", |rt| host_of(rt).moderate_text("合成词", None) != ModerationVerdict::Clear);
     go(&mut rt, Surface::Automations);
     fill(&mut rt, sentence, "饭点前把合成词发出去");
+    until(&mut rt, "the engine every window starts", |_| world.engine.start_count() == 1);
     press(&mut rt, "automation/ask-model");
     let blocked = said(&rt, Message::AutomationModelBlocked);
     until(&mut rt, "the refusal", |rt| reads(rt, &blocked));
     assert!(world.engine.state().prompts.is_empty(), "it went to a model");
-    assert_eq!(world.engine.start_count(), 0, "nor did an engine start for it");
+    assert_eq!(world.engine.start_count(), 1, "nor did an engine start for it");
 
     empty(&mut rt, sentence);
     fill(&mut rt, sentence, "饭点前检查部署");
@@ -1095,6 +1085,8 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-general");
     press_only(&mut rt, "settings/clear-data");
+    until(&mut rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+    press_only(&mut rt, "app/clear-dialog:confirm");
     until(&mut rt, "the reset", |rt| matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. }));
     assert!(!runs(first) && !runs(second), "no terminal is left");
     refresh(&mut other);
@@ -1213,7 +1205,7 @@ fn two_windows_share_the_account_and_keep_everything_else_apart() {
     }
     ready_to_chat(&world, &mut rt, "acct_w");
     go(&mut other, Surface::Account);
-    assert_eq!(value(&other, "account/balance"), yuan(100_000), "one sign-in serves both");
+    assert_eq!(balance(&other), yuan(100_000), "one sign-in serves both");
     go(&mut other, Surface::Conversation);
     fill(&mut rt, COMPOSER, "from the first");
     fill(&mut other, COMPOSER, "from the second");
@@ -1232,7 +1224,6 @@ fn two_windows_share_the_account_and_keep_everything_else_apart() {
     // doing nothing.
     world.platform.state().models.retain(|model| model != "deepseek-v4-flash");
     go(&mut other, Surface::Account);
-    press(&mut other, "account/refresh");
     go(&mut other, Surface::Conversation);
     press(&mut other, "conversation/send");
     assert!(element(&other, WINDOW_ERROR_KEY).is_some());
@@ -1336,10 +1327,9 @@ fn an_engine_process_that_asks_for_one_kind_of_item_gets_no_other() {
     let activator =
         Arc::new(ManagedEngineActivator::new(&world.root.layout(), &roots, config, instance.ownership()).unwrap());
     let host = world.compose_on(activator.clone(), instance).desktop_host(world.config(Some(world.directory())));
-    let mut rt = window(&host, Surface::Models);
+    // The engine that is warmed up for the first window has it.
     install_plugin(&world, &host, &guard);
-    // Nobody knows yet which models there are: the engine is asked.
-    press(&mut rt, "models/picker");
+    let mut rt = window(&host, Surface::Models);
     until(&mut rt, "the engine", |_| activator.process(EnginePurpose::Interactive).is_some());
     let told = || -> Vec<Value> {
         let output = activator.process(EnginePurpose::Interactive).unwrap().output();

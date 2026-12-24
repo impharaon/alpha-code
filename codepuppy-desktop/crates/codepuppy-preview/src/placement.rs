@@ -15,6 +15,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 
 use crate::DomainError;
+use crate::content::OfficeFormat;
 
 /// Placement rectangle in logical pixels of the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -28,10 +29,42 @@ pub struct NativeBounds {
 /// What a native web view shows.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NativeTarget {
-    /// Verified document bytes (HTML or a rich block) served to the preview sandbox by digest.
-    Document { resource: PreviewResourceRef, digest: Sha256Digest },
+    /// Verified document bytes served to the preview sandbox by digest: HTML, a rich block or, with its
+    /// `format`, a document that is laid out there.
+    Document { resource: PreviewResourceRef, digest: Sha256Digest, format: Option<OfficeFormat> },
     /// A live MCP application view.
     McpApp { view_id: McpAppViewId },
+}
+
+/// How large a document stands in its view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PageZoom {
+    /// As wide as the view.
+    #[default]
+    FitWidth,
+    Percent(u16),
+}
+
+impl PageZoom {
+    pub const ACTUAL_SIZE: Self = Self::Percent(100);
+    /// The sizes there are, in percent.
+    const STEPS: [u16; 12] = [50, 67, 75, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+
+    const fn percent(self) -> u16 {
+        match self {
+            Self::FitWidth => 100,
+            Self::Percent(percent) => percent,
+        }
+    }
+
+    /// The next size above this one, counted from the actual size when it fits the width.
+    pub fn larger(self) -> Option<Self> {
+        Self::STEPS.into_iter().find(|step| *step > self.percent()).map(Self::Percent)
+    }
+
+    pub fn smaller(self) -> Option<Self> {
+        Self::STEPS.into_iter().rev().find(|step| *step < self.percent()).map(Self::Percent)
+    }
 }
 
 /// The view placed in a window's slot.
@@ -42,6 +75,7 @@ pub struct ActiveNativePlacement {
     /// The mode the view belongs to; any other mode hides it.
     pub mode: SurfaceMode,
     pub bounds: NativeBounds,
+    pub zoom: PageZoom,
     /// The authorisation the view was placed under.
     pub fence: EpochFence,
 }
@@ -163,6 +197,13 @@ impl NativePlacementCoordinator {
         let entry = self.windows.entry(window).or_default();
         entry.slot = Some(placement);
         Ok(entry.view())
+    }
+
+    /// The document in `window`'s slot stands at `zoom` now.
+    pub fn zoom(&mut self, window: WindowId, zoom: PageZoom) {
+        if let Some(placement) = self.windows.get_mut(&window).and_then(|entry| entry.slot.as_mut()) {
+            placement.zoom = zoom;
+        }
     }
 
     /// Empties `window`'s slot.

@@ -22,15 +22,13 @@ use feature_customization::{
 
 use super::extensions_host::{
     AskedSkill, AwaitedInstall, ConnectorRuntime, ConnectorTurn, CustomizationServices, ExtensionsLook, InstallEnd,
-    InstallStep, PackageFetch, ShownFile, Verdict,
+    InstallStep, PackageFetch, PackageView, ShownFile, Verdict,
 };
 use super::local_import::read_import;
 use super::receipts::nothing;
 use super::*;
-use crate::runtime::CacheCounters;
+use crate::bindings::sidebar::PackageList;
 use crate::windows::PageTextField;
-
-mod capabilities;
 
 /// The extensions ledger and where it opens from; page presses change it on the background lane.
 pub(super) struct ExtensionsScope {
@@ -39,6 +37,8 @@ pub(super) struct ExtensionsScope {
     view: ExtensionsView,
     /// Which look at the host that is.
     seen: u64,
+    /// The ledger was opened: what is not in the view is not installed.
+    is_read: bool,
     /// Opens the ledger of a staged start, for the host or for an engine that asks first.
     restore: Arc<ExtensionsRestore>,
     /// Opens the ledger again after a data clear.
@@ -51,8 +51,6 @@ pub(super) struct ExtensionsScope {
     fetching: usize,
     /// The presses that wait for an install another one began.
     joined: Vec<(Press, AwaitedInstall)>,
-    /// What the installed packages offer, for sends.
-    capabilities: CapabilityCache,
     /// How often a window pressed for something that is answered later.
     presses: u64,
 }
@@ -72,7 +70,17 @@ pub struct CustomizationWindow {
     said: Option<Message>,
 }
 
-impl WindowPart for CustomizationWindow {}
+impl WindowPart for CustomizationWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        put_back(&mut self.import_input, left.import_input);
+        self.waiting.extend(left.waiting);
+        self.said = self.said.take().or(left.said);
+        // What was typed is of the entry that is selected.
+        if self.selected.is_none() && self.channel == CustomizationChannel::default() {
+            (self.channel, self.selected, self.option_drafts) = (left.channel, left.selected, left.option_drafts);
+        }
+    }
+}
 
 impl CustomizationWindow {
     pub const fn channel(&self) -> CustomizationChannel {
@@ -143,12 +151,24 @@ impl ExtensionsRestore {
         if !std::mem::replace(&mut *due, false) {
             return;
         }
-        let ledger = self.source.open();
-        let mut opened = ExtensionsHost::open(ledger, self.snapshot.clone(), self.generation, self.clock.as_ref());
-        let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
-        opened.take_over(&mut held);
-        *held = opened;
+        put_ledger(host, self.source.open(), self.snapshot.clone(), self.generation, self.clock.as_ref());
     }
+}
+
+/// Opens an extensions host over `ledger` in the place of `host`, whose ledger closes with it, and looks at
+/// what it holds. What is connected to it stays.
+fn put_ledger(
+    host: &Mutex<ExtensionsHost>,
+    ledger: crate::composition::PackagesLedger,
+    snapshot: ExtensionRuntimeSnapshotStore,
+    generation: EngineGeneration,
+    clock: &dyn ClockPort,
+) -> ExtensionsLook {
+    let mut opened = ExtensionsHost::open(ledger, snapshot, generation, clock);
+    let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
+    opened.take_over(&mut held);
+    *held = opened;
+    held.look()
 }
 
 /// How far one step of a press got it.
@@ -196,6 +216,7 @@ impl ExtensionsScope {
         Self {
             view: host.view(),
             seen: 0,
+            is_read: !is_staged,
             host: Arc::new(Mutex::new(host)),
             restore: Arc::new(restore),
             source,
@@ -204,7 +225,6 @@ impl ExtensionsScope {
             swept: None,
             fetching: 0,
             joined: Vec::new(),
-            capabilities: CapabilityCache::default(),
             presses: 0,
         }
     }
@@ -240,6 +260,23 @@ impl ExtensionsScope {
     fn look_again(&mut self) {
         let look = self.lock().look();
         self.show(look);
+    }
+
+    /// The installed packages for a sidebar.
+    pub(super) fn listed(&self) -> PackageList<'_> {
+        match &self.view {
+            _ if !self.is_read => PackageList::Loading,
+            view if view.is_unreadable => PackageList::Failed,
+            view => PackageList::Known(&view.packages),
+        }
+    }
+
+    /// Shows what a look at the host found, unless a later one is shown already.
+    fn show(&mut self, look: ExtensionsLook) {
+        let ExtensionsLook { number, view } = look;
+        if number > self.seen {
+            (self.seen, self.view) = (number, view);
+        }
     }
 
     /// The lane for what a plugin needs of the outside besides its files: theirs, or `beside` while those of
@@ -448,17 +485,22 @@ impl HostCore {
             restore.run(&host);
             let look = host.lock().unwrap_or_else(PoisonError::into_inner).look();
             let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
+                own.is_read = true;
                 own.show(look);
                 None
             });
             settle
         });
-        self.queue(open.if_lost(|_, _, effects| effects.look_again(ExtensionsEffect::LookAgain)))
+        self.queue(open.if_lost(|own, _, effects| {
+            own.is_read = true;
+            effects.look_again(ExtensionsEffect::LookAgain);
+        }))
     }
 
     /// [`Self::open_stored_extensions`] on this thread. Off the frame only.
     pub(super) fn open_extensions_here(&mut self) {
         self.extensions.restore.run(&self.extensions.host);
+        self.extensions.is_read = true;
         self.read_extensions_here();
     }
 
@@ -498,20 +540,49 @@ impl HostCore {
         }
     }
 
+    /// Shows the installed package `item` in `window`, on the page that is open if it lists it, or else on the
+    /// one that lists them all.
+    pub(super) fn open_package(&mut self, window: WindowId, item: ItemRef) {
+        let is_it = |row: &&PackageView| row.package.key.id == item.id && row.package.key.scope == item.scope;
+        let package = self.extensions.view.packages.iter().find(is_it).map(|row| &row.package);
+        let shown = self.windows.get(&window).map(|state| state.parts.extensions().channel());
+        let lists_it = package.zip(shown).is_some_and(|(package, shown)| customization_binding::lists(shown, package));
+        self.show_package(window, (!lists_it).then_some(CustomizationChannel::Packages), Some(item));
+        self.windows.redraw(window);
+    }
+
     /// Opens the extensions host over `ledger` in place of the one held (whose ledger closes with
     /// it) and shows what it holds. The worker is idle whenever this runs: a data clear finished
     /// every queued job first.
     pub(super) fn reopen_extensions(&mut self, ledger: crate::composition::PackagesLedger) {
         let generation = self.server.generation();
         let snapshot = self.extensions.runtime_snapshot.clone();
-        let mut host = ExtensionsHost::open(ledger, snapshot, generation, self.kernel.clock.as_ref());
-        let look = {
-            let mut held = self.extensions_host();
-            host.take_over(&mut held);
-            *held = host;
-            held.look()
-        };
+        let look = put_ledger(&self.extensions.host, ledger, snapshot, generation, self.kernel.clock.as_ref());
         self.extensions.show(look);
+    }
+
+    /// Opens the ledger once more that could not be read, behind every change that is queued.
+    pub(super) fn retry_extensions(&mut self) -> Result<(), HostError> {
+        let scope = &self.extensions;
+        let (host, source) = (Arc::clone(&scope.host), scope.source.clone());
+        let (snapshot, clock) = (scope.runtime_snapshot.clone(), Arc::clone(&scope.clock));
+        let generation = self.server.generation();
+        let open = Job::on(LaneName::Host, move || {
+            let look = put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
+                own.is_read = true;
+                own.show(look);
+                None
+            });
+            settle
+        });
+        self.queue(open.if_lost(|own, _, effects| {
+            own.is_read = true;
+            effects.look_again(ExtensionsEffect::LookAgain);
+        }))?;
+        self.own::<ExtensionsScope>().is_read = false;
+        self.kernel.redraw();
+        Ok(())
     }
 
     fn reclaim_idle_connectors(&mut self) -> bool {
@@ -668,7 +739,8 @@ impl HostCore {
     /// Runs an extensions change on the UI thread after the worker finished, and publishes it.
     pub(super) fn extensions_inline<T>(&mut self, act: impl FnOnce(&mut ExtensionsHost, &dyn ClockPort) -> T) -> T {
         self.finish_jobs();
-        let clock = Arc::clone(&self.kernel.clock);
+        let (clock, writes) = (Arc::clone(&self.kernel.clock), Arc::clone(&self.kernel.writes));
+        let _writing = writes.enter(|_| {});
         let (result, look) = act_and_look(&self.extensions.host, |host| act(host, clock.as_ref()));
         self.extensions.show(look);
         self.kernel.redraw();
@@ -908,7 +980,13 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            feature_customization::intent_action(&core.customization_props(window, state), intent)
+            let mut props = core.customization_props(window, state);
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.customization());
+            if let Some(drawn) = drawn {
+                // What was typed counts as it is now.
+                props = feature_customization::ViewProps { import_path: props.import_path, ..drawn.clone() };
+            }
+            feature_customization::intent_action(&props, intent)
         };
         match action {
             Some(action) => self.customization_action(window, action),
@@ -1140,9 +1218,9 @@ impl DesktopHost {
         self.core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(loaded));
     }
 
-    /// What reading and reusing the capability snapshot cost so far.
-    pub fn capability_counters(&self) -> CacheCounters {
-        self.core.borrow().extensions.capabilities.counters()
+    /// How many package manifests were read from the ledger so far. A send reads none.
+    pub fn manifest_scans(&self) -> u64 {
+        self.core.borrow().extensions.lock().manifest_scans()
     }
 
     /// What the engine adapter knows about a connector.
@@ -1948,7 +2026,7 @@ mod tests {
         let desk = Desk::new("alone");
         let mut rt = desk.start_alone();
         press(&mut rt, "customization/refresh");
-        assert_eq!(failure(&rt), Some(Message::AppOperationFailed.key()));
+        assert_eq!(failure(&rt), Some(Message::AppServiceMissing.key()));
         assert_eq!(notice(&rt), None);
     }
 
@@ -2827,6 +2905,9 @@ mod tests {
                     }
                 }
                 until(&mut rt, &case, |_| desk.web.times(&offer.address()) > fetched);
+                // Its files do not come yet, so whoever holds it from now on came to wait for it.
+                let holds = |rt: &Runtime<WindowShell>| host(rt).core.borrow().extensions_host().who_hold_the_install();
+                let before = holds(&rt);
                 match then {
                     Page(window) => press_install(&rt, window),
                     Chat => {
@@ -2835,10 +2916,9 @@ mod tests {
                         chats.push(std::thread::spawn(move || answers.answer(&engine(), &request)));
                     }
                 }
-                let asked = std::time::Instant::now();
                 until(&mut rt, &case, |rt| {
                     assert!(page(rt).find("customization/request").is_none(), "{case}: nobody is asked again");
-                    asked.elapsed() > Duration::from_millis(150)
+                    holds(rt) > before
                 });
                 desk.web.stall(None);
                 settle(&mut rt);

@@ -13,7 +13,9 @@
 //! and copies the bytes of the tunnel. DNS happens in the dialer, and only for a destination that
 //! is admitted already.
 
-use std::collections::BTreeMap;
+mod upstream;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
@@ -24,6 +26,7 @@ use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PackageId};
 use codepuppy_contracts::primitives::{LeaseId, Redacted, Sha256Digest};
 
 use crate::crypto::{SecretSource, constant_time_eq, decode_base64, mint_token};
+pub use upstream::UserProxyDialer;
 
 /// Largest accepted request head, including the terminating blank line.
 pub const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
@@ -45,9 +48,18 @@ impl EgressHost {
     /// machine (`localhost`, `*.localhost`).
     pub fn is_non_public(&self) -> bool {
         match self {
-            Self::Name(name) => name == "localhost" || name.ends_with(".localhost"),
+            Self::Name(_) => self.is_this_computer(),
             Self::Ipv4(address) => is_non_public_ip(IpAddr::V4(*address)),
             Self::Ipv6(address) => is_non_public_ip(IpAddr::V6(*address)),
+        }
+    }
+
+    /// Whether this always means the computer the program runs on (`isLoopbackHost`).
+    pub fn is_this_computer(&self) -> bool {
+        match self {
+            Self::Name(name) => name == "localhost" || name.ends_with(".localhost"),
+            Self::Ipv4(address) => address.is_loopback() || address.is_unspecified(),
+            Self::Ipv6(address) => address.is_loopback() || address.is_unspecified(),
         }
     }
 }
@@ -695,8 +707,8 @@ fn still_admits(
 pub enum DialScope {
     /// The plugin MCP server's own endpoint: this machine, without DNS.
     OwnLoopback,
-    /// The user or the product authorised this name, wherever its DNS answer points (a company host
-    /// behind a VPN resolves to a private address).
+    /// The user or the product authorised this host, wherever it is (a service of the user in their own
+    /// network, a company host behind a VPN), except on this machine.
     Authorized,
     /// Every address the name resolves to is public, and only those are dialled.
     PublicOnly,
@@ -933,8 +945,9 @@ impl EgressProxyHost {
     }
 
     /// Decides one parsed request: binds it to a live lease, keeps plugin MCP leases on their
-    /// own endpoint, refuses clear forwarding and non-public destinations for engine leases,
-    /// and asks the egress policy about the rest.
+    /// own endpoint, refuses clear forwarding and this computer for engine leases, and asks the
+    /// egress policy about the rest. Outside the public internet only what is allowed by itself is
+    /// reached, such as a service the user set up there; nobody is asked about anything else.
     pub fn authorize(&self, head: &ProxyRequestHead, decisions: &dyn EgressDecisionPort) -> GateVerdict {
         let Some(credential) = &head.credential else {
             return GateVerdict::Refuse(GateRefusal::ProxyAuthRequired);
@@ -966,11 +979,15 @@ impl EgressProxyHost {
                 GateVerdict::Refuse(GateRefusal::MethodNotConnect)
             }
             (LeaseScope::Engine, ProxyRequestForm::Connect) => {
-                if target.host.is_non_public() {
+                if target.host.is_this_computer() {
                     return GateVerdict::Refuse(GateRefusal::NonPublicDestination);
                 }
                 let context = EgressRequestContext { lease, fence: record.fence };
-                Self::decided(lease, target.clone(), decisions.decide(&context, &target))
+                let decision = decisions.decide(&context, &target);
+                if target.host.is_non_public() && decision != EgressDecision::Allow {
+                    return GateVerdict::Refuse(GateRefusal::NonPublicDestination);
+                }
+                Self::decided(lease, target, decision)
             }
         }
     }
@@ -1120,6 +1137,16 @@ pub enum DialFailure {
     Unreachable,
     #[error("the connection timed out")]
     TimedOut,
+    #[error("the network proxy set up on this computer does not answer")]
+    ProxyUnreachable,
+    #[error("the network proxy set up on this computer did not let the connection through")]
+    ProxyRefused,
+    #[error("the network proxy set up on this computer asks for a login")]
+    ProxyLogin,
+    #[error("the network proxy set up on this computer is an HTTPS one, which is not supported")]
+    ProxyUnsupported,
+    #[error("the network proxy set up on this computer leads back to this app")]
+    ProxyLoop,
 }
 
 impl DialFailure {
@@ -1128,7 +1155,12 @@ impl DialFailure {
         match self {
             Self::NonPublic => 403,
             Self::Unresolved => 503,
-            Self::Unreachable => 502,
+            Self::Unreachable
+            | Self::ProxyUnreachable
+            | Self::ProxyRefused
+            | Self::ProxyLogin
+            | Self::ProxyUnsupported
+            | Self::ProxyLoop => 502,
             Self::TimedOut => 504,
         }
     }
@@ -1147,17 +1179,22 @@ pub struct DirectDialer;
 impl EgressDialer for DirectDialer {
     fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure> {
         let deadline = Instant::now() + within;
-        let addresses = match &target.host {
-            EgressHost::Ipv4(address) => vec![SocketAddr::from((*address, target.port))],
-            EgressHost::Ipv6(address) => vec![SocketAddr::from((*address, target.port))],
-            EgressHost::Name(name) if name == "localhost" => {
-                vec![(Ipv6Addr::LOCALHOST, target.port).into(), (Ipv4Addr::LOCALHOST, target.port).into()]
-            }
-            EgressHost::Name(name) => resolve(name, target.port, within)?,
-        };
-        check_addresses(&target.host, scope, &addresses)?;
-        connect_any(&addresses, deadline)
+        connect_any(&addresses_of(target, scope, within)?, deadline)
     }
+}
+
+/// Where `target` is, if `scope` lets all of it be reached.
+fn addresses_of(target: &EgressTarget, scope: DialScope, within: Duration) -> Result<Vec<SocketAddr>, DialFailure> {
+    let addresses = match &target.host {
+        EgressHost::Ipv4(address) => vec![SocketAddr::from((*address, target.port))],
+        EgressHost::Ipv6(address) => vec![SocketAddr::from((*address, target.port))],
+        EgressHost::Name(name) if name == "localhost" => {
+            vec![(Ipv6Addr::LOCALHOST, target.port).into(), (Ipv4Addr::LOCALHOST, target.port).into()]
+        }
+        EgressHost::Name(name) => resolve(name, target.port, within)?,
+    };
+    check_addresses(&target.host, scope, &addresses)?;
+    Ok(addresses)
 }
 
 /// Refuses the addresses `scope` excludes: one private address among public ones refuses them all,
@@ -1165,7 +1202,7 @@ impl EgressDialer for DirectDialer {
 fn check_addresses(host: &EgressHost, scope: DialScope, addresses: &[SocketAddr]) -> Result<(), DialFailure> {
     let refused = match scope {
         DialScope::OwnLoopback => !addresses.iter().all(|address| address.ip().is_loopback()),
-        DialScope::Authorized => host.is_non_public(),
+        DialScope::Authorized => host.is_this_computer(),
         DialScope::PublicOnly => host.is_non_public() || addresses.iter().any(|address| is_non_public_ip(address.ip())),
     };
     if refused { Err(DialFailure::NonPublic) } else { Ok(()) }
@@ -1250,6 +1287,18 @@ struct OpenConnections {
     sockets: BTreeMap<u64, Vec<TcpStream>>,
 }
 
+/// The ports this process serves policy proxies on.
+static OWN_PORTS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+fn lock_ports() -> MutexGuard<'static, BTreeSet<u16>> {
+    OWN_PORTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether one of our own proxies listens on `port` of this computer.
+fn is_own_port(port: u16) -> bool {
+    lock_ports().contains(&port)
+}
+
 struct ServerState {
     proxy: Arc<EgressProxyHost>,
     decisions: Arc<dyn EgressDecisionPort>,
@@ -1287,6 +1336,7 @@ impl LoopbackEgressServer {
     ) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
+        lock_ports().insert(port);
         let open = Mutex::new(OpenConnections { listening: true, ..OpenConnections::default() });
         let state = Arc::new(ServerState { proxy, decisions, dialer, limits, open, ended: Condvar::new() });
         let accepting = Arc::clone(&state);
@@ -1400,6 +1450,10 @@ impl ServerState {
                 Ok(client) => self.begin(client),
                 Err(_) => thread::sleep(ACCEPT_RETRY),
             }
+        }
+        // Forgotten first: once it is free, the port may be another program's.
+        if let Ok(address) = listener.local_addr() {
+            lock_ports().remove(&address.port());
         }
         drop(listener);
         self.open().listening = false;
@@ -2147,7 +2201,7 @@ mod tests {
         let proxy = host();
         let token = proxy.mint_engine_lease(fence(1, 1)).unwrap().token.expose_secret().clone();
         assert_eq!(
-            proxy.admit(&connect("2852039166:80", &token), &Unreachable),
+            proxy.admit(&connect("2852039166:80", &token), &Policy(EgressDecision::AllowPublic)),
             GateVerdict::Refuse(GateRefusal::NonPublicDestination)
         );
         assert_eq!(
@@ -2226,7 +2280,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_binds_requests_to_live_leases_and_refuses_metadata_without_asking_policy() {
+    fn the_gate_binds_requests_to_live_leases_and_never_leads_to_this_computer() {
         let proxy = host();
         let lease = proxy.mint_engine_lease(fence(1, 1)).unwrap();
         let token = lease.token.expose_secret().clone();
@@ -2247,12 +2301,32 @@ mod tests {
                 GateVerdict::Refuse(GateRefusal::InvalidProxyCredential)
             );
         }
-        for metadata in ["169.254.169.254:80", "[fe80::1]:443", "localhost:8080", "127.0.0.1:22"] {
+        let local =
+            ["localhost:8080", "db.localhost:1", "127.0.0.1:22", "127.1:22", "0.0.0.0:80", "[::1]:443", "[::]:1"];
+        for own in local.into_iter().chain(["[::ffff:127.0.0.1]:22"]) {
             assert_eq!(
-                proxy.admit(&connect(metadata, &token), &Unreachable),
+                proxy.admit(&connect(own, &token), &Unreachable),
                 GateVerdict::Refuse(GateRefusal::NonPublicDestination),
-                "{metadata}"
+                "{own}"
             );
+        }
+        // In the network of the user only what they set up is reached. Nobody is asked about the rest.
+        for private in ["192.168.1.50:8443", "100.80.1.2:443", "10.1:443", "169.254.169.254:80", "[fd7a:115c::1]:443"] {
+            let target = parse_request_head(&connect(private, &token)).unwrap().target;
+            let ask = EgressDecision::NeedsApproval { host: String::from("x"), port: 1 };
+            let unknown = EgressDecision::Deny { reason: EgressDenyReason::Unregistered };
+            for (decision, verdict) in [
+                (
+                    EgressDecision::Allow,
+                    GateVerdict::Tunnel { lease: lease.lease, target, scope: DialScope::Authorized },
+                ),
+                (EgressDecision::AllowPublic, GateVerdict::Refuse(GateRefusal::NonPublicDestination)),
+                (ask, GateVerdict::Refuse(GateRefusal::NonPublicDestination)),
+                (unknown, GateVerdict::Refuse(GateRefusal::NonPublicDestination)),
+            ] {
+                let said = proxy.admit(&connect(private, &token), &Policy(decision.clone()));
+                assert_eq!(said, verdict, "{private} {decision:?}");
+            }
         }
         assert_eq!(
             proxy.admit(
@@ -2617,11 +2691,19 @@ mod tests {
             let answer = read_to_end(&served.send(&request));
             assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")), "{answer}");
         }
-        for private in ["127.0.0.1:80", "10.0.0.1:443", "localhost:443", "[::1]:443", "169.254.169.254:80", "127.1:80"]
-        {
-            let answer = read_to_end(&served.connect(private));
-            assert!(answer.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{private}: {answer}");
-            assert!(answer.contains("denied (reason=unregistered) — the destination is not a public address"));
+        // Not even what is allowed by itself leads to this computer, and what lets everything through not into the
+        // network of the user.
+        let by_mode = Served::deciding(EgressDecision::AllowPublic);
+        for (served, hosts) in [
+            (&served, ["127.0.0.1:80", "127.1:80", "localhost:443", "[::1]:443"]),
+            (&by_mode, ["127.0.0.1:80", "10.0.0.1:443", "[fd00::1]:443", "169.254.169.254:80"]),
+        ] {
+            for private in hosts {
+                let answer = read_to_end(&served.connect(private));
+                assert!(answer.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{private}: {answer}");
+                assert!(answer.contains("denied (reason=unregistered) — the destination is not a public address"));
+            }
+            assert!(served.dialled().is_empty());
         }
         let token = served.lease.token.expose_secret();
         // The body of a refused request is read, so the client receives the answer and no reset.
@@ -2751,6 +2833,46 @@ mod tests {
             assert_eq!(answer.contains("reason=dial-failed"), status != 403, "{answer}");
             assert_eq!(served.dialled(), vec![(String::from("example.com:443"), DialScope::PublicOnly)]);
         }
+    }
+
+    /// Serves the engine of `lease` with the proxy of the user the settings `printed` name.
+    fn behind_the_proxy_of_the_user(printed: &str) -> (LoopbackEgressServer, MintedLease) {
+        let proxy = Arc::new(host());
+        let lease = proxy.mint_engine_lease(fence(1, 1)).unwrap();
+        let decisions: Arc<dyn EgressDecisionPort> = Arc::new(Policy(EgressDecision::Allow));
+        let dialer = Arc::new(UserProxyDialer::fixed(printed));
+        (LoopbackEgressServer::start(proxy, decisions, dialer, EgressServerLimits::default()).unwrap(), lease)
+    }
+
+    #[test]
+    fn what_the_gate_admitted_goes_on_through_the_proxy_of_the_user() {
+        use crate::network::user_proxy::ProxyKind;
+        use upstream::test_proxies::{GREETING, LET_THROUGH, UserProxyServer, settings};
+
+        let user = UserProxyServer::start(ProxyKind::Http, LET_THROUGH);
+        let (server, lease) = behind_the_proxy_of_the_user(&user.settings());
+        let connected = |server: &LoopbackEgressServer, lease: &MintedLease| {
+            let client = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            client.set_read_timeout(Some(LONG)).unwrap();
+            write_all(&client, &connect("model.invalid:443", lease.token.expose_secret())).unwrap();
+            client
+        };
+        let client = connected(&server, &lease);
+        assert_eq!(read_exactly(&client, ESTABLISHED.len()), ESTABLISHED);
+        assert_eq!(read_exactly(&client, GREETING.len()), GREETING);
+        write_all(&client, b"ping").unwrap();
+        assert_eq!(read_exactly(&client, 4), b"ping");
+        let asked = user.asked.recv_timeout(LONG).unwrap();
+        assert!(asked.starts_with("CONNECT model.invalid:443 "), "it finds the name, not this computer: {asked}");
+        assert!(!asked.contains(lease.token.expose_secret()), "what lets the engine through stays here");
+
+        // The user may have set up one of our own proxies, by hand or by a program that copied it.
+        let (looped, lease) = behind_the_proxy_of_the_user(&settings("HTTPS", server.port()));
+        let refusal = read_to_end(&connected(&looped, &lease));
+        assert!(refusal.starts_with("HTTP/1.1 502 ") && refusal.contains("leads back to this app"), "{refusal}");
+        assert!(server.stop(LONG));
+        let refusal = read_to_end(&connected(&looped, &lease));
+        assert!(refusal.starts_with("HTTP/1.1 502 ") && refusal.contains("does not answer"), "{refusal}");
     }
 
     #[test]
@@ -2909,6 +3031,9 @@ mod tests {
             assert!(!refused(&site, DialScope::Authorized, list), "an authorised company host may be private");
         }
         assert!(refused(&name("localhost"), DialScope::Authorized, &loopback), "this machine is never a site");
+        let own = EgressHost::Ipv4(Ipv4Addr::new(10, 0, 0, 8));
+        assert!(!refused(&own, DialScope::Authorized, &addresses(&["10.0.0.8:443"])), "nor need it have a name");
+        assert!(refused(&own, DialScope::PublicOnly, &addresses(&["10.0.0.8:443"])));
         assert!(!refused(&name("localhost"), DialScope::OwnLoopback, &loopback));
         assert!(refused(&name("localhost"), DialScope::OwnLoopback, &public));
     }

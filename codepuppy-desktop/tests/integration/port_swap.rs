@@ -232,6 +232,10 @@ impl FolderFilesPort for MemoryFolder {
         if path.split('/').any(|name| name == "..") { Err(FileFailure::Outside) } else { Ok(path.to_owned()) }
     }
 
+    fn real(&self, root: &CanonicalDirectory, path: &str) -> Result<PathBuf, FileFailure> {
+        FolderFilesPort::read(self, root, path).map(|_| Path::new(root.as_str()).join(path))
+    }
+
     fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
         self.place(root, path)?;
         Folder::read(self, path).ok_or(FileFailure::Missing)
@@ -300,6 +304,10 @@ impl FolderGitPort for MemoryFolder {
         let staged = self.staged.lock().unwrap().get(path).cloned();
         self.put(path, &staged.ok_or(GitError::Refused)?);
         Ok(())
+    }
+
+    fn prefix(&self, _: &CanonicalDirectory) -> Result<String, GitError> {
+        Ok(String::new())
     }
 }
 

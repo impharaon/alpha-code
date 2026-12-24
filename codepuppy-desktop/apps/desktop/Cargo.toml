@@ -106,12 +106,28 @@ name = "failure_reasons"
 path = "../../tests/scenarios/failure_reasons.rs"
 
 [[test]]
+name = "account_usage"
+path = "../../tests/scenarios/account_usage.rs"
+
+[[test]]
+name = "wallet_window"
+path = "../../tests/scenarios/wallet_window.rs"
+
+[[test]]
 name = "model_choice"
 path = "../../tests/scenarios/model_choice.rs"
 
 [[test]]
 name = "engine_on_demand"
 path = "../../tests/scenarios/engine_on_demand.rs"
+
+[[test]]
+name = "conversation_page"
+path = "../../tests/scenarios/conversation_page.rs"
+
+[[test]]
+name = "conversation_engine"
+path = "../../tests/scenarios/conversation_engine.rs"
 
 [[test]]
 name = "sending"
@@ -174,6 +190,18 @@ test = false
 name = "native_app_update"
 path = "../../tests/integration/native_app_update.rs"
 harness = false
+
+[[test]]
+name = "native_files"
+path = "../../tests/integration/native_files.rs"
+
+[[test]]
+name = "native_review"
+path = "../../tests/integration/native_review.rs"
+
+[[test]]
+name = "native_terminal"
+path = "../../tests/integration/native_terminal.rs"
 
 [[test]]
 name = "native_system"

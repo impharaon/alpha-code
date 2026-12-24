@@ -199,6 +199,7 @@ fn tree(scratch: &Scratch, expanded: &[&str]) -> Vec<String> {
         TreeRowKind::Folder => format!("{} {}/", row.depth, row.path),
         TreeRowKind::File => format!("{} {}", row.depth, row.path),
         TreeRowKind::Omitted { count, .. } => format!("{} … +{count}", row.depth),
+        TreeRowKind::Unreadable => format!("{} {} unreadable", row.depth, row.path),
     };
     rows.into_iter().map(row).collect()
 }
@@ -443,6 +444,7 @@ fn git_never_reaches_outside_the_workspace_or_into_its_own_storage() {
     put(&scratch, "inner/a.txt", "changed\n");
     put(&scratch, "b.txt", "changed\n");
     assert_eq!(listed(&inner), [(String::from("a.txt"), GitChangeKind::Modified, 1, 1)]);
+    assert_eq!((git.prefix(), inner.prefix()), (Ok(String::new()), Ok(String::from("inner/"))));
     for path in ["../b.txt", "/etc/hosts", ".git/config", "sub/.GIT/config", "", "."] {
         for refused in [inner.stage(path), inner.revert(path), inner.hunks(path).map(drop)] {
             assert_eq!(refused, Err(GitError::Outside), "{path}");
@@ -454,6 +456,7 @@ fn git_never_reaches_outside_the_workspace_or_into_its_own_storage() {
     let plain = Scratch::new("no-repository");
     let outside = WorkspaceGit::new(root(&plain)).unwrap();
     assert_eq!(outside.changes(), Err(GitError::NoRepository));
+    assert_eq!(outside.prefix(), Err(GitError::NoRepository));
 }
 
 #[cfg(unix)]

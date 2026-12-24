@@ -415,7 +415,7 @@ pub(crate) fn picker_intent_action(props: &PickerProps, intent: UiIntent) -> Opt
     match intent {
         UiIntent::Command(ADD_CUSTOM_PROVIDER_COMMAND) => Some(PickerAction::AddCustomProvider),
         UiIntent::Command(REPAIR_CUSTOM_PROVIDERS_COMMAND) => Some(PickerAction::RepairCustomProviders),
-        UiIntent::Command(_) | UiIntent::Placed { .. } => None,
+        UiIntent::Command(_) | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
         UiIntent::Choose { listbox: VARIANT_KEY, index } => match index.checked_sub(1) {
             None => Some(PickerAction::SelectVariant(None)),
             Some(position) => {

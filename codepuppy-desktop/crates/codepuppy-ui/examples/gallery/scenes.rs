@@ -2,22 +2,29 @@
 //! pages; `tests/gallery.rs` walks through them.
 
 use codepuppy_ui::components::{
-    AlertDialog, Badge, BadgeLook, Button, ButtonLook, Checkbox, Checked, ConsentDialog, ConsentItem, ContextMenu,
-    Dialog, Divider, Figure, Glyph, IconButton, Ink, InlineEdit, Item, KeyHints, Loader, LogoSize, Mark, Menu,
-    MenuItem, Meter, NumberStepper, Place, Popover, Pressable, RadioGroup, Risk, RiskTag, SearchField, Segmented,
-    Select, Sheet, ShortcutField, Skeleton, Slider, Spacer, Stack, StackedMeter, Status, StatusMark, Switch, Tabs,
-    Text, TextArea, TextField, TextSize, Toast, ToastLook, Toasts, Tooltip, UploadRing,
+    AlertDialog, Badge, BadgeLook, Button, ButtonLook, Checkbox, Checked, CommandPalette, ConsentDialog, ConsentItem,
+    ContextMenu, Dialog, Divider, Figure, Glyph, IconButton, Ink, InlineEdit, Item, KeyHints, Loader, LogoSize, Mark,
+    Markdown, Menu, MenuItem, Meter, NumberStepper, PaletteGroup, PaletteItem, PaletteSends, Place, Popover, Pressable,
+    RadioGroup, Risk, RiskTag, SearchField, Segmented, Select, Sheet, ShortcutField, Skeleton, Slider, Spacer, Stack,
+    StackedMeter, Status, StatusMark, Switch, Tabs, TerminalTabs, Text, TextArea, TextField, TextSize, Toast,
+    ToastLook, Toasts, Tooltip, UploadRing,
 };
 use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
 
 #[path = "patterns.rs"]
 mod patterns;
+#[path = "rail.rs"]
+mod rail;
 
 /// The names of the pages.
-pub const SCENES: [&str; 19] = [
+pub const SCENES: [&str; 31] = [
     "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet", "notices",
-    "settings", "form", "catalog", "process", "approval", "page", "table", "nodes",
+    "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges", "written", "nodes",
+    "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty", "palette",
 ];
+
+/// An answer that is being written.
+const WRITTEN: &str = "先看目录里有什么：\n\n```sh\nls -la\n";
 
 pub struct Gallery {
     pub scene: &'static str,
@@ -34,13 +41,22 @@ impl Gallery {
         match intent {
             UiIntent::Choose { index, .. } => self.chosen = index,
             UiIntent::Command(_) => self.is_on = !self.is_on,
-            UiIntent::Placed { .. } => {}
+            UiIntent::Terminal { .. } | UiIntent::Diff { .. } | UiIntent::Placed { .. } => {}
         }
     }
 
     /// The page named by `scene`.
     pub fn page(&self) -> Node {
+        // What stands in the right rail goes to its edges.
         let rows = match self.scene {
+            "changes" => return rail::changes(false),
+            "split" => return rail::changes(true),
+            "tree" => return rail::tree(self.chosen),
+            "code" => return rail::code(),
+            "excerpt" => return rail::excerpt(),
+            "cards" => return rail::cards(),
+            "picture" => return rail::picture(),
+            "empty" => return rail::empty(self.chosen),
             "buttons" => buttons(),
             "status" => status(),
             "choices" => self.choices(),
@@ -59,7 +75,11 @@ impl Gallery {
             "approval" => patterns::approval(),
             "page" => patterns::page(self.is_on),
             "table" => patterns::table(),
+            "answer" => nodes![Markdown::new("gallery/answer", include_str!("answer.txt"))],
+            "edges" => nodes![Markdown::new("gallery/edges", include_str!("edges.txt"))],
+            "written" => nodes![Markdown::new("gallery/written", WRITTEN).streaming(true)],
             "nodes" => patterns::plain(self.chosen, self.is_on),
+            "palette" => nodes![behind(), palette(self.chosen)],
             _ => Vec::new(),
         };
         Stack::column("gallery/page").gap(16).padding([24, 24, 24, 24]).children(rows).into()
@@ -196,6 +216,13 @@ impl Gallery {
                 closable,
                 self.chosen % 3
             )),
+            TerminalTabs::new(
+                "gallery/terminals",
+                "终端".to_owned(),
+                [1, 2].map(|number| Item::new(format!("终端 {number}")).running(number == 1).closes("gallery.press")),
+                self.chosen % 2,
+                IconButton::new("gallery/terminal-add", IconName::Plus, "新建".to_owned()).press("gallery.press"),
+            ),
             Stack::row("gallery/segments").gap(12).children(nodes![
                 Segmented::new("gallery/seg", "范围".to_owned(), segments.clone(), self.chosen % 2),
                 Segmented::new("gallery/seg-sm", "范围".to_owned(), segments, self.chosen % 2).sm(),
@@ -234,6 +261,22 @@ fn alert() -> AlertDialog {
         .cancel("gallery.press")
         .danger()
         .error("项目正在使用中，先停止它的任务。".to_owned())
+}
+
+fn palette(active: usize) -> CommandPalette {
+    let found = |group, icon, label: &str, place: &str, end: Option<&str>| {
+        let item = PaletteItem::new(group, icon, label);
+        PaletteItem { place: Some(place.to_owned()), end: end.map(str::to_owned), ..item }
+    };
+    let rows = vec![
+        found(PaletteGroup::Settings, IconName::Settings, "自动保存", "设置 › 通用", None),
+        found(PaletteGroup::Chats, IconName::Message, "把自动保存改成每五分钟一次", "小狗", Some("昨天")),
+        found(PaletteGroup::Files, IconName::File, "autosave.md", "docs/guide", Some("在右栏预览")),
+    ];
+    let press = UiIntent::Command("gallery.press");
+    let sends =
+        PaletteSends { open: press, steps: [press; 2], over: "gallery/palette-over", retry: press, close: press };
+    CommandPalette::new("gallery/palette", "自动保存", sends).rows(rows).active(active.min(2))
 }
 
 fn consent() -> ConsentDialog {

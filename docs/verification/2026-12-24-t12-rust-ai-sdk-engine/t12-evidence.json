@@ -7,7 +7,7 @@
     "AC-17"
   ],
   "ac03Status": "isolated-verified-pending-adr037-production-switch",
-  "codepuppyRevision": "fbf1443294a92ddee6c2e0460bb84baa18c1600d",
+  "codepuppyRevision": "c1ab9a2d949e8d2503a65d0cdb2d66195f85e355",
   "upstream": {
     "source": "anomalyco/opencode",
     "revision": "adc701182843aa571988547015c31c3117d3b82f",
@@ -41,17 +41,17 @@
     "scripts/native-sdk-probe/capability-inventory.ts": "6c574f7bcbdca2eeaba47d0726f6ebc6198862928cd149b64b4d51c4e41428b6",
     "scripts/native-sdk-probe/client-certificate.ts": "0b6ff70c3d7d7b96d736df6d4bab1f2024d8014dab6c69612c8fd90cbac54f33",
     "scripts/native-sdk-probe/compare-turns.ts": "fcf1599c3173f4f59a992b90f68c955b6096760c79762c03c6a463934aaecf7c",
-    "scripts/native-sdk-probe/driver.ts": "09e64c181053be29ce7d58419b92358262be01199d85f75232889dde718a92b7",
-    "scripts/native-sdk-probe/isolation.ts": "7a645dc60fa977ca54c5d516849b39e4693f857d6b6f8bed0c89f9e5e905e675",
-    "scripts/native-sdk-probe/managed-engine.ts": "883d677c9d1810e4d93a1fc002c2f885d894f2a7e604483950dccfc71f83f3b4",
+    "scripts/native-sdk-probe/driver.ts": "a3a42c691d95fc3a49c3f395ce71f1876ebb7602a0bb09875bec6f409326cfd9",
+    "scripts/native-sdk-probe/isolation.ts": "b0252e91d30a1b64411b645b55e1b22e7bc9f8d0d1f4e729949a2d1b38d138ee",
+    "scripts/native-sdk-probe/managed-engine.ts": "5680b81a30c00ff8065604aafee8ec70141e084df738945e1c8bdfcabfbd083b",
     "scripts/native-sdk-probe/model-endpoint.ts": "a089906ec5befe2a5d80aa3cd05412281ce6183c79802c672efd3aa2f7b907d3",
-    "scripts/native-sdk-probe/parity-cases.ts": "4beb82c72b87235740892346ab9cd2fdafccee8b80d87b621af8a7eebbc2da28",
+    "scripts/native-sdk-probe/parity-cases.ts": "cd2b6013ef3d3112c62ef0bbb7a09238ac9af88a96f299d2e34ac3faed920567",
     "scripts/native-sdk-probe/parity.ts": "5b07e8399da27a5de4e931e5258feffbf74b3d821f36854fddbee6aed5d453d1",
     "scripts/native-sdk-probe/reversed-engine.ts": "fcedd16e4fe5efabbf72f8623d6c27ebe7ce696a37c816a53ee8b96f75c572a9",
     "scripts/native-sdk-probe/rust-engine.ts": "50fef234e1ff2c189d6301ff3f77ee4d645a3211a3347b44914c5f72631d6c2d",
     "scripts/native-sdk-probe/switch-axes.ts": "4a732f915a9bcf84b4439e20e15cb857405086a0795af4909ad783f459e5755a",
     "scripts/native-sdk-probe/turns.ts": "b33334fb164f1e26909a86e229dba4341bf2b8d2c1c21800fd4a22cdf2cbad46",
-    "scripts/native-sdk-probe/verify-t12.ts": "587592c538267a68dd69d6349a1975bc95fd5fc7fe4a984afea7550790401e17"
+    "scripts/native-sdk-probe/verify-t12.ts": "ee5529453959b83f7ca0dd0b95887d3e689331ab5608026b1681245d2bcb9441"
   },
   "builds": {
     "native267": {
@@ -3089,14 +3089,14 @@
         "fails": [
           "platform: a hook changes the request: both hooks ran once for each request",
           "platform: text: both hooks ran once for each request",
-          "platform: tool and next step: both hooks ran once for each request",
           "platform: a tool that is refused: both hooks ran once for each request",
+          "platform: tool and next step: both hooks ran once for each request",
           "platform: a tool that has to be approved: both hooks ran once for each request",
           "platform: after a new key: both hooks ran once for each request",
           "platform: the provider gets the request a hook changed",
           "byok: text: both hooks ran once for each request",
-          "byok: tool and next step: both hooks ran once for each request",
           "byok: a tool that is refused: both hooks ran once for each request",
+          "byok: tool and next step: both hooks ran once for each request",
           "byok: a tool that has to be approved: both hooks ran once for each request",
           "byok: a hook changes the request: both hooks ran once for each request",
           "byok: the provider gets the request a hook changed",
@@ -3217,16 +3217,20 @@
   },
   "clientCertificate": {
     "native267": {
-      "holds": false,
-      "throughTheProxy": false,
-      "certificateShown": [],
-      "answered": false
+      "holds": true,
+      "throughTheProxy": true,
+      "certificateShown": [
+        "engine"
+      ],
+      "answered": true
     },
     "native267RustAi": {
-      "holds": false,
-      "throughTheProxy": false,
-      "certificateShown": [],
-      "answered": false
+      "holds": true,
+      "throughTheProxy": true,
+      "certificateShown": [
+        "engine"
+      ],
+      "answered": true
     }
   },
   "sideBySide": {
@@ -3598,10 +3602,10 @@
       "pluginHooks": {
         "question": "Do the hooks for request and response run once for every request?",
         "today": [
-          "packages/core/src/session/model-request.ts:668"
+          "packages/core/src/session/model-request.ts:683"
         ],
         "target": [
-          "packages/core/src/session/model-request.ts:668",
+          "packages/core/src/session/model-request.ts:683",
           "packages/codepuppy-engine-native/engine/text-operations.ts:139"
         ],
         "answer": "The request goes through the executor of the engine with the hooks that came with the step. A hook sees, changes or replaces both bodies.",
@@ -3635,10 +3639,10 @@
       "approvals": {
         "question": "Is a tool still approved before it runs?",
         "today": [
-          "packages/core/src/session/model-request.ts:619"
+          "packages/core/src/session/model-request.ts:634"
         ],
         "target": [
-          "packages/core/src/session/model-request.ts:619"
+          "packages/core/src/session/model-request.ts:634"
         ],
         "answer": "Same code. The engine asks, an approved command runs and is heard, and a refused one does not run.",
         "open": "The approval card of the desktop was not in front of this engine."
@@ -3661,7 +3665,6 @@
     ]
   },
   "notVerified": [
-    "A request with a client certificate goes past the proxy of the environment, with either SDK: `packages/core/src/effect/client-tls` has a connection of its own. `client-certificate.ts` is the case.",
     "Providers and gateways outside this machine. `live/run.ts` is the command for that, and what it finds is not in this receipt.",
     "Windows, and the packaged candidate. Its builder takes the module in and proves what runs (T23, T25).",
     "Production still asks its models through TypeScript (ADR-037#switch)."

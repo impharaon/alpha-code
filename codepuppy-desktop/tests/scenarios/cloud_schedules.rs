@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use codepuppy_automation::AutomationTask;
+use codepuppy_desktop::bindings::sidebar::{NEW_KEY, PAUSE_KEY, task_key};
 use codepuppy_desktop::{DesktopHost, PlatformWriteHardening, Surface, WindowShell};
 use codepuppy_storage::{AutomationsFileStore, resolve_data_layout};
 use codepuppy_ui::Message;
@@ -65,7 +66,7 @@ fn reads(rt: &Runtime<WindowShell>, words: &str) -> bool {
 /// Writes `sentence` on the page of a new automation and makes it, in the cloud or here.
 fn make(rt: &mut Runtime<WindowShell>, sentence: &str, in_cloud: bool) {
     if element(rt, TextInput::Sentence.key()).is_none() {
-        press(rt, "automation/new");
+        press(rt, NEW_KEY);
     }
     if value(rt, TextInput::Sentence.key()).is_empty() {
         fill(rt, TextInput::Sentence.key(), sentence);
@@ -168,7 +169,7 @@ fn a_change_whose_answer_got_lost_is_looked_up_and_stands_on_both_sides() {
     for sentence in [DAILY, "每周一 10 点整理周报"] {
         make(&mut rt, sentence, true);
     }
-    press(&mut rt, "automation/task#0");
+    press(&mut rt, &task_key(&tasks(&host)[0].id));
     press(&mut rt, "automation/tab#1");
     fates(&world, &[Fate::AnswerLost]);
     fill(&mut rt, TextInput::Prompt.key(), "，每条一句");
@@ -179,7 +180,7 @@ fn a_change_whose_answer_got_lost_is_looked_up_and_stands_on_both_sides() {
     assert_eq!(told, json!(tasks(&host)[0].prompt), "{:?}", page(&rt));
 
     fates(&world, &[Fate::Done, Fate::AnswerLost]);
-    press(&mut rt, "automation/pause-all");
+    press(&mut rt, PAUSE_KEY);
     settled(&mut rt);
     let on = kept(&world).iter().filter(|kept| kept["enabled"] == true).count();
     assert_eq!((on, host.automation_snapshot().unwrap().paused), (0, true), "{:?}", drawn(&rt));
@@ -249,18 +250,18 @@ fn pausing_all_turns_every_schedule_or_none() {
     let paused = || host.automation_snapshot().unwrap().paused;
 
     fates(&world, &[Fate::Done, Fate::Refused(429, "rate_limited")]);
-    press(&mut rt, "automation/pause-all");
+    press(&mut rt, PAUSE_KEY);
     settled(&mut rt);
     assert_eq!((on(), paused()), (vec![true, true, false], false), "the first is switched back on");
     let refused = said(&rt, Message::AutomationCloudRateLimited);
     assert!(reads(&rt, &refused), "{:?}", drawn(&rt));
 
-    press(&mut rt, "automation/pause-all");
+    press(&mut rt, PAUSE_KEY);
     settled(&mut rt);
     assert_eq!((on(), paused()), (vec![false, false, false], true));
     pass(&world, &mut rt, 2 * 3_600_000);
     assert_eq!(runs_of(&host), []);
-    press(&mut rt, "automation/pause-all");
+    press(&mut rt, PAUSE_KEY);
     settled(&mut rt);
     assert_eq!((on(), paused()), (vec![true, true, false], false), "whoever has to look at one does so");
 }
@@ -371,8 +372,7 @@ fn a_schedule_the_cloud_does_not_have_any_more_says_so_and_is_made_again_on_requ
     assert!(!reads(&rt, &said(&rt, Message::AutomationCloudGone)));
 
     // Of whoever signs in next the cloud has none of them, which says nothing about these.
-    go(&mut rt, Surface::Account);
-    press(&mut rt, "account/sign-out");
+    sign_out_by_menu(&mut rt);
     settled(&mut rt);
     let asked = || world.platform.count("GET /v1/cloud/schedules");
     let before = asked();

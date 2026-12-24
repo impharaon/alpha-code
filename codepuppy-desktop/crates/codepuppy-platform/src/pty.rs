@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -102,6 +102,16 @@ pub trait PtySupervisor: Send + Sync {
     fn write(&self, session: PtySessionHandle, input: &[u8]) -> Result<(), PtyError>;
 
     fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError>;
+
+    /// `wake` is called from now on whenever a session has output nobody took yet, or ended: on any
+    /// thread, and once for however much comes before it is taken. One that never calls it is asked now
+    /// and then.
+    fn wake_on_output(&self, _wake: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// Whether what runs in `session` is fenced in.
+    fn is_fenced(&self, _session: PtySessionHandle) -> bool {
+        false
+    }
 
     /// The output since the last call, in order; empty when there is none. Never waits for more.
     fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError>;
@@ -220,8 +230,9 @@ fn shell_of(
     };
     let mut env: Vec<(OsString, OsString)> =
         names.iter().filter_map(|name| variable(name).map(|value| (OsString::from(name), value))).collect();
-    // The page shows text: programs that draw a screen are told that this terminal has none.
-    env.push((OsString::from("TERM"), OsString::from("dumb")));
+    // The page draws the screen of an xterm; a command runner over pipes has none.
+    let terminal = if target == HostTarget::Windows { "dumb" } else { "xterm-256color" };
+    env.push((OsString::from("TERM"), OsString::from(terminal)));
     // An application started from the Finder has no locale; a shell without one garbles other scripts.
     let localized = ["LANG", "LC_ALL", "LC_CTYPE"];
     if target != HostTarget::Windows && !env.iter().any(|(name, _)| localized.iter().any(|known| name == known)) {
@@ -258,21 +269,37 @@ struct OutputState {
     abandoned: bool,
 }
 
+/// Who is told that there is output, once somebody wants to know.
+type OnOutput = OnceLock<Arc<dyn Fn() + Send + Sync>>;
+
 #[derive(Default)]
 struct Output {
     state: Mutex<OutputState>,
     room: Condvar,
+    heard: Arc<OnOutput>,
 }
 
 impl Output {
+    fn tell(&self) {
+        if let Some(wake) = self.heard.get() {
+            wake();
+        }
+    }
+
     fn push(&self, bytes: &[u8]) {
         let mut state = locked(&self.state);
         while state.bytes >= OUTPUT_BUFFER_BYTES && !state.abandoned {
             state = self.room.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
-        if !state.abandoned {
-            state.bytes += bytes.len();
-            state.chunks.push_back(bytes.to_vec());
+        if state.abandoned {
+            return;
+        }
+        let is_first = state.chunks.is_empty();
+        state.bytes += bytes.len();
+        state.chunks.push_back(bytes.to_vec());
+        drop(state);
+        if is_first {
+            self.tell();
         }
     }
 
@@ -315,6 +342,7 @@ impl Output {
                 }
             }
             locked(&output.state).open -= 1;
+            output.tell();
         };
         thread::Builder::new().name(String::from("terminal-output")).spawn(reader).map(drop)
     }
@@ -360,16 +388,21 @@ struct Session {
     child: ManagedChild,
     input: Input,
     output: Arc<Output>,
+    is_fenced: bool,
 }
 
 impl Session {
-    fn start(spec: &PtySessionSpec, fence: Option<&CompiledSeatbeltProfile>) -> io::Result<Self> {
+    fn start(
+        spec: &PtySessionSpec,
+        fence: Option<&CompiledSeatbeltProfile>,
+        heard: &Arc<OnOutput>,
+    ) -> io::Result<Self> {
         // `script` would start and report a missing program only as text on the terminal.
         if !std::fs::metadata(&spec.program)?.is_file() {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
         let mut child = ManagedChild::spawn(&command_of(spec, fence)?)?;
-        let output = Arc::new(Output::default());
+        let output = Arc::new(Output { heard: Arc::clone(heard), ..Output::default() });
         if let Some(pipe) = child.take_stdout() {
             output.follow(pipe)?;
         }
@@ -377,7 +410,7 @@ impl Session {
             output.follow(pipe)?;
         }
         let pipe = child.take_stdin().ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        Ok(Self { child, input: Input::start(pipe)?, output })
+        Ok(Self { child, input: Input::start(pipe)?, output, is_fenced: fence.is_some() })
     }
 
     /// Ends every process of the session; `false` when one may still run. `kill_at` is asked each
@@ -583,6 +616,8 @@ struct Shared {
     sessions: Mutex<Sessions>,
     /// Notified when a session has started or ended.
     changed: Condvar,
+    /// Who is told that a session has output.
+    heard: Arc<OnOutput>,
 }
 
 impl Shared {
@@ -644,7 +679,7 @@ impl SystemPtySupervisor {
         let SessionTerms { fence, env } = (self.fence)(&spec.working_dir)?;
         let env = spec.env.iter().cloned().chain(env).collect();
         let spec = PtySessionSpec { env, ..spec.clone() };
-        Session::start(&spec, fence.as_ref()).map_err(|error| PtyError::Spawn(error.kind()))
+        Session::start(&spec, fence.as_ref(), &self.shared.heard).map_err(|error| PtyError::Spawn(error.kind()))
     }
 }
 
@@ -711,6 +746,14 @@ impl PtySupervisor for SystemPtySupervisor {
             Ok(done) if done.status.success() => Ok(()),
             _ => Err(unknown),
         }
+    }
+
+    fn wake_on_output(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.shared.heard.set(wake).ok();
+    }
+
+    fn is_fenced(&self, session: PtySessionHandle) -> bool {
+        self.sessions().running.get(&session).is_some_and(|session| session.is_fenced)
     }
 
     fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
@@ -832,11 +875,14 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_starts_in_its_folder_without_a_screen_and_with_named_variables_only() {
+    fn a_shell_starts_in_its_folder_on_an_xterm_and_with_named_variables_only() {
         let spec = interactive_shell(Path::new("/project"), PtySize { columns: 100, rows: 30 });
         assert_eq!((spec.working_dir.as_path(), spec.size.columns), (Path::new("/project"), 100));
         let value = |name: &str| spec.env.iter().find(|(known, _)| known == name).map(|(_, value)| value.clone());
-        assert_eq!(value("TERM"), Some(OsString::from("dumb")));
+        let on = |target| shell_of(target, Path::new("/project"), spec.size, |_| None).env;
+        let terminal = |env: Vec<(OsString, OsString)>| env.into_iter().find(|(name, _)| name == "TERM").unwrap().1;
+        assert_eq!(terminal(on(HostTarget::MacOs)), "xterm-256color");
+        assert_eq!(terminal(on(HostTarget::Windows)), "dumb", "a command runner over pipes has no screen");
         // Cargo sets this one for every test: a variable of the desktop itself does not pass.
         assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && value("CARGO_MANIFEST_DIR").is_none());
     }
@@ -1062,6 +1108,29 @@ mod tests {
         }
 
         #[test]
+        fn output_wakes_whoever_takes_it_once_until_it_is_taken_and_so_does_the_end() {
+            let (terminals, (wake, woken)) = (supervisor(), channel());
+            terminals.wake_on_output(Arc::new(move || wake.send(()).unwrap()));
+            let ask = "echo one; read _; echo two; echo three; read _";
+            let session = terminals.open(&lease(1), &shell(&["-c", ask])).unwrap();
+            woken.recv_timeout(LONG).expect("somebody has to look for the first output");
+            let mut next = 0;
+            read_until(&terminals, session, &mut next, |text| text.contains("one"));
+            while woken.try_recv().is_ok() {}
+            terminals.write(session, b"\r").unwrap();
+            woken.recv_timeout(LONG).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert!(woken.try_recv().is_err(), "nobody took the first of it yet");
+            read_until(&terminals, session, &mut next, |text| text.contains("three"));
+            while woken.try_recv().is_ok() {}
+            terminals.write(session, b"\r").unwrap();
+            while terminals.take_output(session).is_ok() {
+                woken.recv_timeout(LONG).expect("nobody would look at a terminal that ended");
+            }
+            assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
+        }
+
+        #[test]
         fn output_nobody_takes_is_bounded_and_does_not_keep_a_session_from_ending() {
             let terminals = supervisor();
             let session = terminals.open(&lease(1), &shell(&["-c", "echo shell=$$.; exec /usr/bin/yes"])).unwrap();
@@ -1147,6 +1216,7 @@ mod tests {
             let terminals = SystemPtySupervisor::new(move |folder| {
                 let spec = FencePolicySpec {
                     writable_roots: vec![real(folder)],
+                    free_places: Vec::new(),
                     engine_storage: Vec::new(),
                     scratch: real(folder),
                     protected: Vec::new(),

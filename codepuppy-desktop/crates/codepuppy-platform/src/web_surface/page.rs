@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
+use codepuppy_preview::{OfficeFormat, PageZoom};
 
 use super::partitioned::app_origin_of;
 use super::{CaptureFrame, SessionCookie, SurfacePlacement, SurfacePolicy, WebSurfaceHandle, url_parts};
@@ -19,6 +20,11 @@ pub trait PageEvents: Send + Sync {
     fn loaded(&self, _handle: WebSurfaceHandle) {}
     /// A page of `handle` could not be loaded. What it showed before is still there, if anything.
     fn failed(&self, _handle: WebSurfaceHandle) {}
+    /// The document of the preview `handle` could not be laid out, and nothing of it is shown. May come
+    /// from any thread.
+    fn not_laid_out(&self, _handle: WebSurfaceHandle) {}
+    /// The page the wallet `handle` shows is called `title` now.
+    fn titled(&self, _handle: WebSurfaceHandle, _title: &str) {}
     /// The wallet `handle` was to go to `url`, another website's page: that one is for the user's browser.
     fn leaves(&self, _handle: WebSurfaceHandle, _url: &str) {}
     /// The MCP App of `handle` sent `message`, as JSON.
@@ -56,6 +62,11 @@ pub(super) enum Order {
     Place {
         handle: WebSurfaceHandle,
         placement: SurfacePlacement,
+    },
+    /// Shows the document of a preview at another size.
+    Zoom {
+        handle: WebSurfaceHandle,
+        zoom: PageZoom,
     },
     /// Gives the MCP App a message, a credit for the next one of its own, or both.
     Tell {
@@ -98,6 +109,8 @@ pub(super) fn store_id(partitions: &Path, name: &str) -> StoreId {
 pub(super) struct Page {
     pub(super) url: String,
     pub(super) answers: Vec<Answer>,
+    /// The format of a document that is laid out. Its view is seen once that is done.
+    pub(super) format: Option<OfficeFormat>,
     /// What a wallet is signed in with before it is loaded.
     pub(super) cookie: Option<SessionCookie>,
     /// Where the pixels go once the page is loaded. Dropped without them, there are none.

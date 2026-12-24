@@ -2,20 +2,25 @@
 //! page or domain it addresses. Adding a command adds one row here; nothing else dispatches it.
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_ui::Command;
+use codepuppy_ui::{Column, Command};
+use codepuppy_workspace::ZoomStep;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{FeatureAction as ModelsAction, PickerAction};
 use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::FeatureAction as WorkspaceAction;
 
-use crate::navigation::Surface;
+use crate::navigation::{Surface, TrailStep};
 
 /// Where a command goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandRoute {
     /// Switch the window to a page.
     Navigate(Surface),
+    /// Open a column beside the page, or close it.
+    ToggleColumn(Column),
+    /// Open the search over everything.
+    Search,
     Conversation(ConversationAction),
     Models(ModelsAction),
     Picker(PickerAction),
@@ -34,6 +39,14 @@ pub enum CommandRoute {
     CollapseApproval,
     /// Open another window of the same host, in the language and theme of the one that asked.
     NewWindow,
+    /// Go to a new chat in the folder the window is in.
+    NewChat,
+    /// Go along the chats the window was in.
+    Trail(TrailStep),
+    /// Draw every window larger or smaller.
+    Zoom(ZoomStep),
+    /// Take the window full screen, or bring it back.
+    FullScreen,
 }
 
 /// The route of `command`.
@@ -45,7 +58,9 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::SurfaceCustomization => CommandRoute::Navigate(Surface::Customization),
         Command::SurfaceAutomations => CommandRoute::Navigate(Surface::Automations),
         Command::SurfaceAccount => CommandRoute::Navigate(Surface::Account),
-        Command::SurfaceWorkspace => CommandRoute::Navigate(Surface::Workspace),
+        Command::ChatSearch => CommandRoute::Search,
+        Command::SidebarToggle => CommandRoute::ToggleColumn(Column::Sidebar),
+        Command::RailToggle => CommandRoute::ToggleColumn(Column::Rail),
         Command::ConversationStop => CommandRoute::Conversation(ConversationAction::Stop),
         Command::ApprovalAllowOnce => {
             CommandRoute::Conversation(ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce))
@@ -69,6 +84,13 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::CustomizationRefresh => CommandRoute::Customization(CustomizationAction::RefreshCatalog),
         Command::ApprovalDismiss => CommandRoute::CollapseApproval,
         Command::WindowNew => CommandRoute::NewWindow,
+        Command::SessionNew => CommandRoute::NewChat,
+        Command::GoBack => CommandRoute::Trail(TrailStep::Back),
+        Command::GoForward => CommandRoute::Trail(TrailStep::Forward),
+        Command::ZoomReset => CommandRoute::Zoom(ZoomStep::Reset),
+        Command::ZoomIn => CommandRoute::Zoom(ZoomStep::In),
+        Command::ZoomOut => CommandRoute::Zoom(ZoomStep::Out),
+        Command::FullScreen => CommandRoute::FullScreen,
     }
 }
 
@@ -83,6 +105,8 @@ mod tests {
             .into_iter()
             .filter_map(|command| match route(command) {
                 CommandRoute::Navigate(surface) => Some(surface),
+                // The workspace stands in the rail.
+                CommandRoute::ToggleColumn(Column::Rail) => Some(Surface::Workspace),
                 _ => None,
             })
             .collect();

@@ -221,11 +221,19 @@ fn open_projects(ports: &EngineRuntimePorts, runs: &[UnattendedRun]) -> bool {
 }
 
 impl UnattendedRunsPort for UnattendedList<'_> {
+    fn takes_runs(&self) -> bool {
+        self.on_demand.is_none_or(|engine| !engine.has_a_folder_taken_back(self.demand.purpose))
+    }
+
     fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>> {
         let runs = self.with_questions(runs);
         self.keep_from_windows(&runs);
         if let Some(on_demand) = self.on_demand {
             self.on_confirmed(on_demand, &runs, |_| ())?;
+        }
+        // It may have been taken back just now, or from the engine a run was sent to and has not begun on.
+        if !self.takes_runs() {
+            return None;
         }
         Some(Box::new(ConfirmedEngine { list: self, runs }))
     }
@@ -257,6 +265,7 @@ impl AutomationEnginePort for ConfirmedEngine<'_> {
     fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
         let Some(engine) = self.list.on_demand else { return self.list.engine.stage(request) };
         let staged = self.list.on_confirmed(engine, &self.runs, |ports| {
+            engine.prepare(ports, request.workspace_directory.as_ref());
             let staged = ports.automation.stage(request);
             if !matches!(staged, Err(MutationFailure::Definite { .. })) {
                 // The run keeps the engine until it is settled.
@@ -434,6 +443,8 @@ fn rested(now: MonotonicInstant, since: Option<MonotonicInstant>, pause: Duratio
 /// The automation domain of one data root.
 pub struct AutomationHost {
     service: Result<AutomationService, DomainError>,
+    /// The ledger was read once.
+    is_read: bool,
     storage: Box<dyn AutomationStoragePort>,
     /// The engine of scheduled runs and recovery.
     engine: Option<Arc<dyn AutomationEnginePort>>,
@@ -462,6 +473,7 @@ const BY_HAND: EngineDemand = EngineDemand::automation(ActivationPolicy::OnDeman
 pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
     questions: Vec<StagedPromptRef>,
+    is_read: bool,
     recovered: Vec<RecoveredRun>,
     zone: LocalZone,
     wakes: Option<Arc<WakePlan>>,
@@ -504,6 +516,7 @@ impl AutomationHost {
     ) -> Self {
         Self {
             service: Ok(AutomationService::default()),
+            is_read: false,
             storage,
             engine,
             on_demand,
@@ -520,6 +533,7 @@ impl AutomationHost {
     /// demand, only an unfinished run starts it.
     pub(crate) fn restore(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) {
         self.service = AutomationService::load(self.storage.as_ref());
+        self.is_read = true;
         self.zone = LocalZone::default();
         let recovers = self.engine.is_some();
         let recovered = self.with(false, ids, clock, |service, ctx| {
@@ -550,6 +564,7 @@ impl AutomationHost {
     /// and nothing is written.
     pub fn reload(&mut self) {
         self.service = AutomationService::load(self.storage.as_ref());
+        self.is_read = true;
         self.recovered.clear();
         self.plan_wakes();
     }
@@ -559,6 +574,7 @@ impl AutomationHost {
         AutomationView {
             service: self.service.clone(),
             questions: self.questions.iter().map(|question| question.staged.clone()).collect(),
+            is_read: self.is_read,
             recovered: self.recovered.clone(),
             zone: self.zone.clone(),
             wakes: self.wakes.clone(),
@@ -615,8 +631,8 @@ impl AutomationHost {
         let done = act(service, &ctx);
         self.zone = zone;
         self.watch.watched().ended.extend(service.take_ended());
-        // One that is not read yet goes on to be read.
-        if self.wakes.is_some() {
+        // Of a ledger nobody read yet nobody knows what is due.
+        if self.is_read {
             self.plan_wakes();
         }
         Ok(done?)
@@ -848,14 +864,18 @@ impl AutomationHost {
         .ok();
     }
 
+    /// A run whose turn has not begun does not keep an engine it is not to run on either.
     fn release_ended(&self) {
         let (Some(on_demand), Ok(service)) = (&self.on_demand, &self.service) else { return };
         let held = on_demand.running_turns();
         if held.is_empty() {
             return;
         }
-        let ended = service.snapshot().runs.into_iter().filter(|run| run.phase.is_terminal());
-        for run in ended.filter(|run| held.contains(&run.staged.session_id)) {
+        let leaves = on_demand.has_a_folder_taken_back(SCHEDULED.purpose);
+        let is_over = |run: &RunRecord| run.phase.is_terminal() || (leaves && run.phase == RunPhase::Staged);
+        for run in
+            service.snapshot().runs.into_iter().filter(is_over).filter(|run| held.contains(&run.staged.session_id))
+        {
             on_demand.work_settled(&run.staged.session_id);
         }
     }
@@ -939,7 +959,7 @@ impl AutomationView {
 
     /// Whether the ledger was read, so that what is not in it is not there.
     pub(crate) const fn is_read(&self) -> bool {
-        self.wakes.is_some()
+        self.is_read
     }
 
     /// Why the system does not start the application when something is due, if it does not.
@@ -968,17 +988,18 @@ impl AutomationView {
             return None;
         }
         let due = service.due_at(clock.now_utc(), &self.zone);
-        // A slot that finds a run active needs to know whether that run has ended meanwhile.
-        let look_up =
-            service.has_unfinished() && (due != DueWork::Nothing || rested(now, watched.followed, FOLLOW_EVERY));
+        let looks_again = rested(now, watched.followed, FOLLOW_EVERY);
         let need = match due {
             DueWork::Start => ScheduleNeed::Start,
-            _ if look_up => ScheduleNeed::LookUp,
+            DueWork::Waits if looks_again => ScheduleNeed::Start,
+            // A slot that finds a run active needs to know whether that run has ended meanwhile.
+            DueWork::Passed if service.has_unfinished() => ScheduleNeed::LookUp,
             DueWork::Passed => ScheduleNeed::Ledger,
+            DueWork::Nothing if looks_again && service.has_unfinished() => ScheduleNeed::LookUp,
             DueWork::Nothing if service.goes_by_the_wall() && rested(now, watched.zone_read, ZONE_EVERY) => {
                 ScheduleNeed::Zone
             }
-            DueWork::Nothing => return None,
+            DueWork::Waits | DueWork::Nothing => return None,
         };
         watched.under_way = true;
         Some((ScheduleTurn(Arc::clone(&self.watch)), need))
@@ -1006,7 +1027,7 @@ impl AutomationView {
         !service.has_unfinished() && service.due_at(clock.now_utc(), &self.zone) == DueWork::Nothing
     }
 
-    /// Whether a run has not ended.
+    /// Whether a run that was sent has not ended.
     pub(crate) fn has_unfinished(&self) -> bool {
         self.service.as_ref().is_ok_and(AutomationService::has_unfinished)
     }

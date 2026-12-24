@@ -1,4 +1,4 @@
-//! The list and the pages of the automations rendered headlessly, and what their presses mean.
+//! The pages of the automations rendered headlessly, and what their presses mean.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_contracts::entities::{AutomationId, AutomationRunId, CloudJobId};
@@ -21,22 +21,6 @@ fn run_id(value: &str) -> AutomationRunId {
 
 fn choice(offered: &[&str], chosen: usize) -> ChoiceView {
     ChoiceView { offered: offered.iter().map(|words| (*words).to_owned()).collect(), chosen: Some(chosen) }
-}
-
-fn row(name: &str, status: Status, is_in_cloud: bool) -> TaskRow {
-    let (id, detail) = (id(name), String::from("明天 09:00"));
-    TaskRow { id, name: name.to_owned(), detail, status, is_in_cloud, is_shown: name == "daily" }
-}
-
-fn side() -> SideView {
-    SideView {
-        list: SideList::Tasks(vec![row("daily", Status::Success, false), row("weekly", Status::Idle, true)]),
-        paused: Some(Toggle::default()),
-        filter: TaskFilter::All,
-        counts: [2, 1, 1],
-        login: Some(Toggle::default()),
-        login_waits: false,
-    }
 }
 
 fn settings() -> SettingsView {
@@ -70,6 +54,11 @@ fn run(value: &str, status: Status, word: Message) -> RunView {
         has_chat: !is_running,
         standing: Standing { status, word },
     }
+}
+
+/// The state of a task whose run `value` goes on.
+fn goes_on(value: &str, words: &str) -> TaskState {
+    TaskState::Running { run: run_id(value), status: Status::Running, words: words.to_owned(), is_stopping: false }
 }
 
 fn task(tab: DetailTab) -> TaskView {
@@ -114,12 +103,7 @@ fn new(reading: Reading) -> NewView {
 }
 
 fn on(page: PageView) -> ViewProps {
-    ViewProps { part: Part::Page, side: side(), page }
-}
-
-/// The list left of the page of `props`.
-fn beside(props: &ViewProps) -> Node {
-    view(&ViewProps { part: Part::Side, ..props.clone() })
+    ViewProps { page }
 }
 
 fn shows(task: TaskView) -> ViewProps {
@@ -128,19 +112,24 @@ fn shows(task: TaskView) -> ViewProps {
 
 struct Window {
     node: Node,
+    locale: Locale,
     intents: Vec<UiIntent>,
 }
 
 fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
     let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
-    let catalog = I18nCatalog::new(Locale::ZhCn);
+    let catalog = I18nCatalog::new(window.locale);
     render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
         w.intents.push(intent);
     })
 }
 
 fn runtime(node: Node) -> Runtime<Window> {
-    let window = Window { node, intents: Vec::new() };
+    runtime_in(Locale::ZhCn, node)
+}
+
+fn runtime_in(locale: Locale, node: Node) -> Runtime<Window> {
+    let window = Window { node, locale, intents: Vec::new() };
     let mut rt = Runtime::new(window, window_view, (900.0, 1600.0), Env::new(false, 2.0));
     rt.frame(0.0);
     rt
@@ -171,10 +160,9 @@ fn meant(rt: &mut Runtime<Window>, props: &ViewProps) -> Vec<FeatureAction> {
         .collect()
 }
 
-/// Presses `key` of what is drawn from `props`, on the page or in the sidebar.
+/// What a press of `key` means on the page of `props`.
 fn pressed(props: &ViewProps, key: &str) -> Vec<FeatureAction> {
-    let drawn = [view(props), beside(props)].into_iter().find(|node| runtime(node.clone()).find(key).is_some());
-    let mut rt = runtime(drawn.unwrap_or_else(|| panic!("{key} is not drawn")));
+    let mut rt = runtime(view(props));
     press(&mut rt, key);
     meant(&mut rt, props)
 }
@@ -199,8 +187,12 @@ fn every_state_is_well_formed_and_has_words_in_both_languages() {
         settings: cloud.clone(),
         ..new(Reading::Nothing)
     })));
-    let running =
-        |is_stopping| TaskState::Running { run: run_id("run_2"), time: String::from("运行中 02:14"), is_stopping };
+    let running = |is_stopping| TaskState::Running {
+        run: run_id("run_2"),
+        status: Status::Running,
+        words: String::from("运行中 02:14"),
+        is_stopping,
+    };
     for tab in DetailTab::ALL {
         for state in [TaskState::Waiting, TaskState::Paused, running(false), running(true)] {
             let settings = SettingsView {
@@ -219,12 +211,7 @@ fn every_state_is_well_formed_and_has_words_in_both_languages() {
         let never = TaskView { succeeded: None, average: None, runs: RunsView::default(), ..task(tab) };
         pages.push(PageView::Task(Box::new(never)));
     }
-    let mut sides = vec![side(), SideView { login_waits: true, ..side() }];
-    let lists = [SideList::Loading, SideList::Unreadable, SideList::Tasks(Vec::new())];
-    sides.extend(lists.map(|list| SideView { list, paused: None, login: None, ..side() }));
-    let drawn = pages.into_iter().map(|page| view(&on(page)));
-    let drawn = drawn.chain(sides.into_iter().map(|side| beside(&ViewProps { side, ..on(PageView::Loading) })));
-    for tree in drawn {
+    for tree in pages.into_iter().map(|page| view(&on(page))) {
         assert_eq!(tree.validate(), Ok(()));
         for locale in Locale::ALL {
             assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{locale:?}");
@@ -234,26 +221,8 @@ fn every_state_is_well_formed_and_has_words_in_both_languages() {
 }
 
 #[test]
-fn the_list_names_every_automation_with_what_is_next_and_goes_to_the_one_pressed() {
-    let props = on(PageView::Loading);
-    let rt = runtime(beside(&props));
-    let words = ["automation/task#0:name", "automation/task#0:detail"].map(|key| text(&rt, key).unwrap());
-    assert_eq!(words, ["daily", "明天 09:00"]);
-    let cloud = |index: usize| element(&rt, &format!("automation/task#{index}:cloud")).is_some();
-    assert_eq!((cloud(0), cloud(1)), (false, true));
-
-    assert_eq!(pressed(&props, "automation/task#1"), [FeatureAction::Select(id("weekly"))]);
-    assert_eq!(pressed(&props, "automation/filter#2"), [FeatureAction::Filter(TaskFilter::Cloud)]);
-    assert_eq!(pressed(&props, "automation/new"), [FeatureAction::StartNew]);
-    assert_eq!(pressed(&props, "automation/login"), [FeatureAction::SetLogin(true)]);
-    assert_eq!(pressed(&props, "automation/pause-all"), [FeatureAction::SetPaused(true)]);
-
-    let is_on = Some(Toggle { is_on: true, is_busy: false });
-    let side = SideView { paused: is_on, login: is_on, login_waits: true, ..side() };
-    let props = ViewProps { side, ..on(PageView::NoneHere(TaskFilter::Cloud)) };
-    assert_eq!(pressed(&props, "automation/pause-all"), [FeatureAction::SetPaused(false)]);
-    assert_eq!(pressed(&props, "automation/login"), [FeatureAction::SetLogin(false)]);
-    assert_eq!(pressed(&props, "automation/login-allow"), [FeatureAction::AllowLogin]);
+fn a_page_with_none_leads_to_a_new_one_and_to_all_there_are() {
+    let props = on(PageView::NoneHere(TaskFilter::Cloud));
     assert_eq!(pressed(&props, "automation/none-all"), [FeatureAction::Filter(TaskFilter::All)]);
     assert_eq!(pressed(&props, "automation/none-new"), [FeatureAction::StartNew]);
 }
@@ -261,10 +230,9 @@ fn the_list_names_every_automation_with_what_is_next_and_goes_to_the_one_pressed
 #[test]
 fn a_control_whose_press_is_on_its_way_takes_no_second_one() {
     let busy = Toggle { is_on: true, is_busy: true };
-    let side = SideView { paused: Some(busy), login: Some(busy), ..side() };
     let task = TaskView { enabled: busy, is_starting: true, ..task(DetailTab::Runs) };
-    let props = ViewProps { side, ..on(PageView::Task(Box::new(task))) };
-    for key in ["automation/pause-all", "automation/login", "automation/enabled", "automation/run-now"] {
+    let props = shows(task);
+    for key in ["automation/enabled", "automation/run-now"] {
         assert_eq!(pressed(&props, key), [], "{key}");
     }
     let props = on(PageView::New(Box::new(NewView { is_busy: true, ..new(Reading::Nothing) })));
@@ -290,8 +258,7 @@ fn the_page_of_an_automation_switches_runs_and_removes_it() {
     assert_eq!(meant(&mut rt, &props), [FeatureAction::Delete(daily())]);
 
     // While it runs there is a way to stop it where there was one to start it.
-    let state = TaskState::Running { run: run_id("run_3"), time: String::from("运行中 00:04"), is_stopping: false };
-    let props = shows(TaskView { state, ..task(DetailTab::Runs) });
+    let props = shows(TaskView { state: goes_on("run_3", "运行中 00:04"), ..task(DetailTab::Runs) });
     let rt = runtime(view(&props));
     assert_eq!(text(&rt, "automation/state").as_deref(), Some("运行中 00:04"));
     assert!(rt.find("automation/run-now").is_none());
@@ -302,8 +269,7 @@ fn the_page_of_an_automation_switches_runs_and_removes_it() {
 fn a_run_of_the_table_offers_what_can_be_done_with_it() {
     let mut shown = task(DetailTab::Runs);
     shown.runs.rows.insert(0, run("run_3", Status::Running, Message::AutomationRunRunning));
-    shown.state =
-        TaskState::Running { run: run_id("run_3"), time: String::from("运行中 00:04"), is_stopping: false };
+    shown.state = goes_on("run_3", "运行中 00:04");
     let cloud = RunView {
         run: RunRef::InCloud(CloudJobId::new("job_1").unwrap()),
         has_chat: false,

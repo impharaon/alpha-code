@@ -129,23 +129,25 @@ fn service_in_workspace(adapter: &Adapter) -> PreviewService {
     service
 }
 
-fn fetch_of(outcome: &Outcome) -> (PreviewRequestId, ReadGrant) {
+/// What a read is asked for with, but for its grant.
+type Asked = (PreviewRequestId, ReadCheck);
+
+fn fetch_of(outcome: &Outcome) -> (Asked, ReadGrant) {
     outcome
         .effects
         .iter()
         .find_map(|effect| match effect {
-            Effect::Fetch { request, grant, .. } => Some((*request, grant.clone())),
+            Effect::Fetch { request, grant, check, .. } => Some(((*request, check.clone()), grant.clone())),
             _ => None,
         })
         .unwrap_or_else(|| panic!("no fetch in {outcome:?}"))
 }
 
-fn deliver(service: &mut PreviewService, adapter: &Adapter, request: PreviewRequestId, chunks: &[Vec<u8>]) -> Outcome {
-    for (index, bytes) in chunks.iter().enumerate() {
-        let command = Command::ChunkArrived { window: WINDOW, request, index: index as u32, bytes: bytes.clone() };
-        service.apply(command, adapter).unwrap();
-    }
-    service.apply(Command::FetchFinished { window: WINDOW, request }, adapter).unwrap()
+/// Ends the read `asked` for with `chunks`, once they went through its check.
+fn deliver(service: &mut PreviewService, adapter: &Adapter, asked: Asked, chunks: &[Vec<u8>]) -> Outcome {
+    let (request, check) = asked;
+    let read = check.check(chunks);
+    service.apply(Command::ReadEnded { window: WINDOW, request, read }, adapter).unwrap()
 }
 
 fn open(service: &mut PreviewService, adapter: &Adapter, resource: PreviewResourceRef) -> Outcome {
@@ -225,13 +227,14 @@ fn an_account_switch_evicts_run_artifact_content_at_once() {
     // A read still in flight when the account changes is cancelled and its late chunks are ignored.
     let other = artifact("job_2", "art_job_2_0_bbbbbbbb");
     let other_chunks = serve_artifact(&adapter, &other, "notes.txt", b"later", 2);
-    let (request, _) = fetch_of(&open(&mut service, &adapter, other));
+    let (asked, _) = fetch_of(&open(&mut service, &adapter, other));
+    let request = asked.0;
     let back =
         Command::FenceChanged { account_epoch: AccountEpoch::new(3), engine_generation: EngineGeneration::new(1) };
     let outcome = service.apply(back, &adapter).unwrap();
     assert!(outcome.effects.contains(&Effect::CancelFetch { window: WINDOW, request }));
     assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
-    deliver(&mut service, &adapter, request, &other_chunks);
+    deliver(&mut service, &adapter, asked, &other_chunks);
     assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised, "stale answers show nothing");
 }
 
@@ -242,15 +245,11 @@ fn tampered_chunks_and_content_are_rejected() {
     let chunks = serve_artifact(&adapter, &report, "report.txt", b"0123456789", 1);
     let mut service = service();
 
-    let (request, _) = fetch_of(&open(&mut service, &adapter, report.clone()));
-    service
-        .apply(Command::ChunkArrived { window: WINDOW, request, index: 0, bytes: chunks[0].clone() }, &adapter)
-        .unwrap();
-    let tampered = Command::ChunkArrived { window: WINDOW, request, index: 1, bytes: b"45X7".to_vec() };
-    let outcome = service.apply(tampered, &adapter).unwrap();
+    let (asked, _) = fetch_of(&open(&mut service, &adapter, report.clone()));
+    let tampered = [chunks[0].clone(), b"45X7".to_vec(), chunks[2].clone()];
+    deliver(&mut service, &adapter, asked.clone(), &tampered);
     assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
-    assert!(outcome.effects.contains(&Effect::CancelFetch { window: WINDOW, request }));
-    service.apply(Command::FetchFinished { window: WINDOW, request }, &adapter).unwrap();
+    deliver(&mut service, &adapter, asked, &chunks);
     assert_eq!(status(&service), PreviewStatus::IntegrityMismatch, "the mismatch is final");
 
     // Only a final digest recorded: the whole content is checked when the read ends.
@@ -271,10 +270,8 @@ fn tampered_chunks_and_content_are_rejected() {
     assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
 
     // Chunks out of order are not reassembled.
-    let (request, _) = fetch_of(&open(&mut service, &adapter, report));
-    service
-        .apply(Command::ChunkArrived { window: WINDOW, request, index: 1, bytes: chunks[1].clone() }, &adapter)
-        .unwrap();
+    let (asked, _) = fetch_of(&open(&mut service, &adapter, report));
+    deliver(&mut service, &adapter, asked, &[chunks[1].clone(), chunks[0].clone(), chunks[2].clone()]);
     assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
 }
 
@@ -369,7 +366,7 @@ fn a_new_entry_supersedes_the_read_in_flight() {
     let mut service = service_in_workspace(&adapter);
     let (stale, _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
     let outcome = open(&mut service, &adapter, file("b.txt"));
-    assert!(outcome.effects.contains(&Effect::CancelFetch { window: WINDOW, request: stale }));
+    assert!(outcome.effects.contains(&Effect::CancelFetch { window: WINDOW, request: stale.0 }));
     let (request, _) = fetch_of(&outcome);
     deliver(&mut service, &adapter, stale, &first);
     assert!(matches!(status(&service), PreviewStatus::Loading { .. }));
@@ -381,14 +378,17 @@ fn a_new_entry_supersedes_the_read_in_flight() {
 }
 
 #[test]
-fn loading_reports_chunk_progress() {
+fn a_read_that_takes_its_time_says_how_far_it_is() {
     let adapter = Adapter::default();
-    let chunks = serve_file(&adapter, "big.txt", b"0123456789abcdef");
+    serve_file(&adapter, "big.txt", b"0123456789abcdef");
     let mut service = service_in_workspace(&adapter);
-    let (request, _) = fetch_of(&open(&mut service, &adapter, file("big.txt")));
-    service
-        .apply(Command::ChunkArrived { window: WINDOW, request, index: 0, bytes: chunks[0].clone() }, &adapter)
-        .unwrap();
+    let ((request, _), _) = fetch_of(&open(&mut service, &adapter, file("big.txt")));
+    let far = |request, received_bytes| {
+        let progress = ChunkProgress { received_bytes, total_bytes: Some(16), chunks: 1 };
+        Command::ReadGoesOn { window: WINDOW, request, progress }
+    };
+    service.apply(far(request, 4), &adapter).unwrap();
+    service.apply(far(PreviewRequestId::new(u64::MAX), 8), &adapter).unwrap();
     let PreviewStatus::Loading { progress, .. } = status(&service) else { panic!("not loading") };
     assert_eq!((progress.received_bytes, progress.total_bytes, progress.chunks), (4, Some(16), 1));
     assert_eq!(progress.percent(), Some(25));
@@ -517,6 +517,117 @@ fn office_conversion_is_bounded_checked_and_cancellable() {
     assert!(outcome.effects.contains(&Effect::CancelConversion { window: WINDOW, request: job.request }));
 }
 
+#[test]
+fn a_document_is_laid_out_in_the_view_and_its_text_shown_when_that_fails() {
+    let adapter = Adapter::default();
+    let plan = artifact("job_1", "art_job_1_0_eeeeeeee");
+    let chunks = office_document(&adapter, &plan, b"PK\x03\x04docx-bytes");
+    let digest = Sha256Digest::hash_bytes(b"PK\x03\x04docx-bytes");
+    let mut service = service_in_workspace(&adapter);
+    service.lay_out_documents(vec![OfficeFormat::Docx]);
+    let laid_out = |service: &PreviewService| match status(service) {
+        PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Web { profile, target }, .. }) => {
+            assert_eq!(profile, WebSurfaceProfile::HtmlPreviewSandbox);
+            Some(target)
+        }
+        _ => None,
+    };
+
+    let (request, _) = fetch_of(&open(&mut service, &adapter, plan.clone()));
+    let shown = deliver(&mut service, &adapter, request, &chunks);
+    assert!(!shown.effects.iter().any(|effect| matches!(effect, Effect::ConvertOffice(_))), "{shown:?}");
+    let target = NativeTarget::Document { resource: plan.clone(), digest, format: Some(OfficeFormat::Docx) };
+    assert_eq!(laid_out(&service), Some(target.clone()));
+    assert!(service.document(&digest).is_some(), "the view loads it");
+    service.apply(Command::ShowRegion { window: WINDOW, shown: true }, &adapter).unwrap();
+    let place = Command::PlaceNative { window: WINDOW, mode: SurfaceMode::Chat, bounds: bounds() };
+    service.apply(place, &adapter).unwrap();
+    assert!(service.pane(WINDOW).unwrap().native.placement.is_some());
+
+    // Another document failed: this one stays as it is.
+    let ended = |source_digest, is_drawn| Command::LayoutEnded { window: WINDOW, source_digest, is_drawn };
+    let is_laying_out = |service: &PreviewService| service.pane(WINDOW).unwrap().laying_out.is_some();
+    for is_drawn in [true, false] {
+        let other = ended(Sha256Digest::hash_bytes(b"other"), is_drawn);
+        assert_eq!(service.apply(other, &adapter).unwrap(), Outcome::default());
+        assert_eq!((laid_out(&service), is_laying_out(&service)), (Some(target.clone()), true));
+    }
+    service.apply(ended(digest, true), &adapter).unwrap();
+    assert_eq!((laid_out(&service), is_laying_out(&service)), (Some(target.clone()), false));
+
+    // A page that ended for good after it was shown has nothing to show either.
+    let failed = ended(digest, false);
+    let job = conversion_of(&service.apply(failed.clone(), &adapter).unwrap());
+    assert_eq!((job.source_digest, job.format), (digest, OfficeFormat::Docx));
+    assert!(service.document(&digest).is_some(), "the converter reads it");
+    assert_eq!(service.pane(WINDOW).unwrap().native.placement, None, "the view goes");
+    let pages = Command::OfficePagesArrived {
+        window: WINDOW,
+        request: job.request,
+        source_digest: digest,
+        pages: vec![page(0)],
+        advisories: vec![OfficeAdvisory::TextOnly],
+        finished: true,
+    };
+    service.apply(pages, &adapter).unwrap();
+    let PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Office(rendition), .. }) = status(&service) else {
+        panic!("not ready")
+    };
+    assert_eq!(rendition.advisories, [OfficeAdvisory::LayoutFailed, OfficeAdvisory::TextOnly]);
+
+    // Opened again, it is laid out again. The text is still there if that fails once more.
+    let (request, _) = fetch_of(&open(&mut service, &adapter, plan));
+    deliver(&mut service, &adapter, request, &chunks);
+    assert_eq!((laid_out(&service), is_laying_out(&service)), (Some(target), true));
+    assert!(service.apply(failed, &adapter).unwrap().effects.is_empty());
+    assert!(matches!(status(&service), PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Office(_), .. })));
+}
+
+#[test]
+fn a_document_keeps_its_size_until_another_one_is_opened() {
+    let adapter = Adapter::default();
+    let (plan, next) = (artifact("job_1", "art_job_1_0_eeeeeeee"), artifact("job_1", "art_job_1_1_ffffffff"));
+    let chunks = [&plan, &next].map(|of| office_document(&adapter, of, b"PK\x03\x04docx-bytes"));
+    let mut service = service_in_workspace(&adapter);
+    service.lay_out_documents(vec![OfficeFormat::Docx]);
+    let show = |service: &mut PreviewService, outcome: Outcome, chunks: &[Vec<u8>]| {
+        deliver(service, &adapter, fetch_of(&outcome).0, chunks);
+        let place = Command::PlaceNative { window: WINDOW, mode: SurfaceMode::Chat, bounds: bounds() };
+        service.apply(place, &adapter).unwrap();
+        let pane = service.pane(WINDOW).unwrap();
+        assert_eq!(pane.native.placement.unwrap().zoom, pane.zoom);
+        pane.zoom
+    };
+    let opened = open(&mut service, &adapter, plan.clone());
+    assert_eq!(show(&mut service, opened, &chunks[0]), PageZoom::FitWidth);
+    service.apply(Command::Zoom { window: WINDOW, zoom: PageZoom::Percent(150) }, &adapter).unwrap();
+    assert_eq!(service.pane(WINDOW).unwrap().native.placement.unwrap().zoom, PageZoom::Percent(150));
+    // It was written anew and is read again.
+    let again = open(&mut service, &adapter, plan);
+    assert_eq!(show(&mut service, again, &chunks[0]), PageZoom::Percent(150));
+    let opened = open(&mut service, &adapter, next);
+    assert_eq!(show(&mut service, opened, &chunks[1]), PageZoom::FitWidth);
+    service.apply(Command::Zoom { window: WINDOW, zoom: PageZoom::Percent(50) }, &adapter).unwrap();
+    let back = service.apply(Command::Back { window: WINDOW }, &adapter).unwrap();
+    assert_eq!(show(&mut service, back, &chunks[0]), PageZoom::FitWidth);
+}
+
+#[test]
+fn a_document_grows_and_shrinks_by_the_sizes_there_are() {
+    let mut zoom = PageZoom::default();
+    assert_eq!((zoom.larger(), zoom.smaller()), (Some(PageZoom::Percent(110)), Some(PageZoom::Percent(90))));
+    let mut seen = Vec::new();
+    while let Some(larger) = zoom.larger() {
+        zoom = larger;
+        seen.push(zoom);
+    }
+    assert_eq!(seen, [110, 125, 150, 175, 200, 250, 300].map(PageZoom::Percent));
+    while let Some(smaller) = zoom.smaller() {
+        zoom = smaller;
+    }
+    assert_eq!(zoom, PageZoom::Percent(50));
+}
+
 fn html_report(adapter: &Adapter) -> (PreviewResourceRef, Vec<Vec<u8>>) {
     let report = artifact("job_1", "art_job_1_0_12121212");
     let chunks = serve_artifact(adapter, &report, "report.html", b"<h1>report</h1>", 1);
@@ -549,7 +660,7 @@ fn covering_window_ui_hides_the_native_view_and_restores_focus() {
     assert_eq!(placement.profile, WebSurfaceProfile::HtmlPreviewSandbox);
     assert_eq!(
         placement.target,
-        NativeTarget::Document { resource: report, digest: Sha256Digest::hash_bytes(b"<h1>report</h1>") }
+        NativeTarget::Document { resource: report, digest: Sha256Digest::hash_bytes(b"<h1>report</h1>"), format: None }
     );
 
     let focus = A11yNodeKey::new("workspace/preview-surface").unwrap();
@@ -889,11 +1000,11 @@ fn cancel_and_close_stop_the_read() {
     let adapter = Adapter::default();
     serve_file(&adapter, "a.txt", b"abc");
     let mut service = service_in_workspace(&adapter);
-    let (request, _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
+    let ((request, _), _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
     let cancelled = service.apply(Command::Cancel { window: WINDOW }, &adapter).unwrap();
     assert_eq!(cancelled.effects, [Effect::CancelFetch { window: WINDOW, request }]);
     assert_eq!(status(&service), PreviewStatus::Failed(PreviewFailure::Cancelled));
-    let (request, _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
+    let ((request, _), _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
     let closed = service.apply(Command::Close { window: WINDOW }, &adapter).unwrap();
     assert_eq!(closed.effects, [Effect::CancelFetch { window: WINDOW, request }]);
     let pane = service.pane(WINDOW).unwrap();
@@ -982,9 +1093,11 @@ fn each_window_holds_at_most_one_native_view() {
         target: NativeTarget::Document {
             resource: artifact("job_1", id),
             digest: Sha256Digest::hash_bytes(id.as_bytes()),
+            format: None,
         },
         mode: SurfaceMode::Chat,
         bounds: bounds(),
+        zoom: PageZoom::default(),
         fence: fence.clone(),
     };
     let mut coordinator = NativePlacementCoordinator::default();
@@ -1117,11 +1230,41 @@ fn a_file_that_cannot_be_read_is_not_one_that_is_refused() {
             || shown == PreviewStatus::BlockedNotAuthorised;
         assert_eq!(reads, refused, "{why:?}");
 
-        let (request, _) = fetch_of(&service.apply(open, &adapter).unwrap());
-        let failed = |request| Command::ReadFailed { window: WINDOW, request, error: why };
+        let ((request, _), _) = fetch_of(&service.apply(open, &adapter).unwrap());
+        let failed = |request| Command::ReadEnded { window: WINDOW, request, read: Err(why.into()) };
         service.apply(failed(PreviewRequestId::new(u64::MAX)), &adapter).unwrap();
         assert!(matches!(status(&service), PreviewStatus::Loading { .. }), "an answer to another read");
         service.apply(failed(request), &adapter).unwrap();
         assert_eq!(status(&service), shown, "{why:?} while it was read");
+    }
+}
+
+/// The files the released client shows as text (`renderers/registry.ts`), and what of them its own
+/// "open files with" leaves to the system.
+#[test]
+fn every_text_file_of_the_released_client_is_one_here_and_opens_in_the_editor() {
+    let code = "ts tsx js jsx mjs cjs py rb go rs java kt swift c h cc cpp hpp cs php scss less vue svelte zig lua \
+                diff patch ini conf mdx json geojson txt log xml yml yaml toml css sh sql md markdown";
+    for extension in code.split_whitespace() {
+        let name = format!("src/a.{}", extension.to_uppercase());
+        assert!(kind_of_extension(&name).is_some_and(ContentKind::is_text) && opens_in_editor(&name), "{name}");
+    }
+    for table in ["a.csv", "a.tsv", "a.tab"] {
+        assert!(kind_of_extension(table).is_some_and(ContentKind::is_text) && !opens_in_editor(table), "{table}");
+    }
+    for other in ["a.svg", "a.png", "a.docx", "a.pdf", "a.html", "a.xhtml", "a.bin", "Makefile", ".env"] {
+        assert!(!opens_in_editor(other), "{other}");
+    }
+    assert_eq!(kind_of_extension("a.xhtml"), Some(ContentKind::SandboxedHtml));
+}
+
+/// What the released client lists of what a chat wrote (`local-artifacts.ts`, `isDocument`).
+#[test]
+fn a_document_is_what_is_made_to_be_read_and_no_source_or_setting() {
+    for name in "a.docx b.xlsx c.pptx d.pdf e.html f.png g.svg h.md i.csv j.TXT k.log".split_whitespace() {
+        assert!(is_document(name), "{name}");
+    }
+    for name in ["a.rs", "b.json", "c.css", "d.yaml", "e.sh", "f.bin", "Makefile", ".md", ""] {
+        assert!(!is_document(name), "{name}");
     }
 }

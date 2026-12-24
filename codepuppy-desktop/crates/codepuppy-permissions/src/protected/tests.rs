@@ -93,6 +93,15 @@ fn of_a_folder_of_jobs_only_those_of_the_application_are_protected() {
     }
 }
 
+#[test]
+fn the_command_of_the_application_is_protected_and_what_is_installed_beside_it_is_not() {
+    let protected = ProtectedRoots::default().with_home(&dir("/Users/a"));
+    let standing =
+        |name: &str| protected.standing(&format!("/Users/a/{COMMAND_FOLDER_IN_HOME}/{name}"), &[dir("/Users/a")]);
+    assert_eq!(standing("codepuppy"), WriteStanding::Protected);
+    assert_eq!(standing("uv"), WriteStanding::Writable);
+}
+
 /// The engine's storage lies in the data root and is open; the tool policy lies in that storage.
 #[test]
 fn the_storage_of_the_engine_is_open_but_not_what_it_is_governed_by() {
@@ -142,4 +151,41 @@ fn the_file_system_itself_is_no_folder_to_grant() {
     }
     assert!(!is_file_system("/Users") && !is_file_system("C:/work"));
     assert!(ProtectedRoots::default().protects(&target("/", "/", 1, 1)));
+}
+
+/// A free place can be a link of the user's, and what it leads to is what would be open.
+#[test]
+fn a_place_that_leads_to_the_home_or_to_something_protected_is_not_free() {
+    let protected = listed();
+    let folder = |path: &str| OpenPlace::Folder(path.to_owned());
+    for (place, free) in [
+        (folder("/Users/a/.bun/bin"), true),
+        (folder("/Users/a/tools"), true),
+        (folder("/Users/a"), false),
+        (folder("/Users"), false),
+        (folder("/"), false),
+        (folder(DATA), false),
+        (folder("/Users/a/Library/Application Support"), false),
+        (folder(&format!("{DATA}/state")), false),
+        (OpenPlace::File("/Users/a/.config/opencode/x".to_owned()), false),
+        // It holds a protected folder, which stays closed in it.
+        (folder("/Users/a/.config"), true),
+    ] {
+        assert_eq!(protected.may_be_free(&place, "/Users/a"), free, "{place:?}");
+    }
+}
+
+#[test]
+fn of_a_homebrew_that_is_there_its_command_and_what_it_installed_are_protected() {
+    let brew = |is_there: fn(&str) -> bool| {
+        let protected = ProtectedRoots::default().with_homebrew("/usr/local", "/usr/local/Homebrew/bin/brew", is_there);
+        move |path: &str| protected.standing(path, &[dir("/usr/local")]) == WriteStanding::Protected
+    };
+    let closed = brew(|path| path != "/usr/local/opt");
+    for path in ["bin/brew", "Homebrew/Library/Homebrew/brew.sh", "Cellar/node/24/bin/node"] {
+        assert!(closed(&format!("/usr/local/{path}")), "{path}");
+    }
+    assert!(!closed("/usr/local/bin/tsc") && !closed("/usr/local/opt/x") && !closed("/usr/local/lib/node_modules/x"));
+    let nobody = brew(|_| false);
+    assert!(!nobody("/usr/local/bin/brew") && !nobody("/usr/local/Cellar/x"));
 }

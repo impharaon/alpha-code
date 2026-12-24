@@ -28,7 +28,7 @@ use codepuppy_account::{AuthState, Edition};
 use codepuppy_contracts::entities::{
     A11yNodeKey, ApprovalRequestId, ApprovalScope, ArtifactId, CanonicalDirectory, CanonicalToolId, CloudJobId,
     MessageId, PartId, PreviewResourceRef, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin, TurnId,
-    WebSurfaceProfile,
+    WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -40,7 +40,10 @@ use codepuppy_desktop::application::approval_desk::EngineControl;
 use codepuppy_desktop::{DesktopHost, HostConfig, Surface};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_permissions::partitions::account_partition;
-use codepuppy_preview::{Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewStatus};
+use codepuppy_preview::{
+    Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewRequestId, PreviewStatus,
+    ReadCheck,
+};
 use codepuppy_session::timeline::{
     EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, LiveEvent, LiveOutcome, MessageRole,
     PartPayload, TextPart, TimelineEvent,
@@ -50,6 +53,7 @@ use codepuppy_session::tool_display::{
 };
 use codepuppy_session::{AttachmentRef, MediaKind, PrefetchKey, TranscriptPrefetchState};
 use codepuppy_storage::PolicyDocument;
+use codepuppy_ui::components::Markdown;
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, approval_part_key};
 use feature_conversation::{COMPOSER, TimelineScroll};
@@ -83,11 +87,17 @@ fn badge(page: &Node, key: &str) -> Option<String> {
     }
 }
 
+/// What the body or title of a timeline row reads. An answer is Markdown.
+fn said<'a>(page: &'a Node, row: &str) -> Option<&'a str> {
+    match page.find(&format!("{row}:body")) {
+        Some(Node::Text { text, .. }) => Some(text),
+        other => <&Markdown>::try_from(other?).ok().map(|answer| answer.text.as_str()),
+    }
+}
+
 /// The slot of the first timeline row whose body or title reads `text`.
 fn row_with(page: &Node, text: &str) -> Option<String> {
-    (0..24)
-        .map(|slot| format!("conversation/item-{slot:02}"))
-        .find(|row| matches!(page.find(&format!("{row}:body")), Some(Node::Text { text: shown, .. }) if shown == text))
+    (0..24).map(|slot| format!("conversation/item-{slot:02}")).find(|row| said(page, row) == Some(text))
 }
 
 fn tool_report(origin: ToolOrigin, claimed: ToolAuthority, title: &str, summary: &str) -> ReportedToolCall {
@@ -131,24 +141,20 @@ fn write_facts(workspace: codepuppy_contracts::entities::CanonicalDirectory, tar
     }
 }
 
-fn fetch_of(effects: &[Effect]) -> (codepuppy_preview::PreviewRequestId, codepuppy_contracts::entities::WindowId) {
+fn fetch_of(effects: Vec<Effect>) -> (PreviewRequestId, WindowId, ReadCheck) {
     effects
-        .iter()
+        .into_iter()
         .find_map(|effect| match effect {
-            Effect::Fetch { request, window, .. } => Some((*request, *window)),
+            Effect::Fetch { request, window, check, .. } => Some((request, window, check)),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("no fetch in {effects:?}"))
+        .expect("a read is asked for")
 }
 
-/// Delivers a read the preview domain asked for, chunk by chunk, as the read adapter would.
+/// Delivers a read the preview domain asked for, as the read adapter would.
 fn deliver(host: &DesktopHost, chunks: &[Vec<u8>]) {
-    let (request, window) = fetch_of(&host.take_preview_effects());
-    for (index, bytes) in chunks.iter().enumerate() {
-        let index = u32::try_from(index).unwrap();
-        host.preview_command(PreviewCommand::ChunkArrived { window, request, index, bytes: bytes.clone() }).unwrap();
-    }
-    host.preview_command(PreviewCommand::FetchFinished { window, request }).unwrap();
+    let (request, window, check) = fetch_of(host.take_preview_effects());
+    host.preview_command(PreviewCommand::ReadEnded { window, request, read: check.check(chunks) }).unwrap();
 }
 
 struct Journey {
@@ -517,6 +523,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         ],
         execution: HistoryExecution::Running { turn_id: Some(turn.clone()) },
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };
@@ -560,19 +567,15 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     press(&mut rt, "conversation/history-older");
     let scrolled = host_of(&rt).page(window).unwrap();
     assert!(row_with(&scrolled, "第29条").is_none(), "scrolling back leaves the newest message");
-    let first_shown = (0..24)
-        .find_map(|slot| match scrolled.find(&format!("conversation/item-{slot:02}:body")) {
-            Some(Node::Text { text, .. }) => Some(text.clone()),
-            _ => None,
-        })
-        .unwrap();
+    let first_shown = (0..24).find_map(|slot| said(&scrolled, &format!("conversation/item-{slot:02}"))).unwrap();
     host_of(&rt).set_surface(window, Surface::Settings);
     refresh(&mut rt);
     host_of(&rt).set_surface(window, Surface::Conversation);
     refresh(&mut rt);
     let back = host_of(&rt).page(window).unwrap();
-    assert!(
-        matches!(back.find("conversation/item-00:body"), Some(Node::Text { text, .. }) if text == &first_shown),
+    assert_eq!(
+        said(&back, "conversation/item-00"),
+        Some(first_shown),
         "the place in the history outlives the page switch"
     );
     assert!(row_with(&back, "第29条").is_none());
@@ -583,13 +586,13 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     // AC-20: the workspace diff, a file preview read chunk by chunk and verified.
     let host = host_of(&rt);
     let diff = WorkspaceFacts {
-        files: Vec::new(),
-        changes: vec![ChangedFileView {
+        changes: Some(vec![ChangedFileView {
             path: String::from("src/report.rs"),
             kind: ChangeKind::Modified,
             additions: 1,
             deletions: 1,
-        }],
+        }]),
+        is_git_asked: true,
         hunks: [(
             String::from("src/report.rs"),
             vec![UnifiedDiffHunkView {
@@ -601,13 +604,16 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
             }],
         )]
         .into(),
+        ..WorkspaceFacts::default()
     };
     host.report_workspace(chat.workspace.clone(), diff);
     let file_chunks =
         previews.serve_file(&chat.workspace, &chat.directory, "src/report.rs", b"fn report() -> Csv {}\n");
     host.set_surface(window, Surface::Workspace);
     refresh(&mut rt);
-    press(&mut rt, "workspace/tab-changes");
+    let all = feature_workspace::FeatureAction::ShowReview(feature_workspace::ReviewShown::All);
+    host_of(&rt).workspace_action(window, all).unwrap();
+    refresh(&mut rt);
     press(&mut rt, &codepuppy_ui::action_list_key("workspace/changes", 0, "open"));
     assert!(element(&rt, "workspace/hunks").is_some(), "the selected change's hunks are drawn");
     let hunks = text_of(&rt, &codepuppy_ui::action_list_key("workspace/hunks", 2, "text"));
@@ -661,7 +667,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     refresh(&mut rt);
     assert_eq!(host_of(&rt).take_preview_effects(), [Effect::HideNative { window }], "leaving chat mode hides it");
     world.gateway.will_grant(grant("b", Edition::Cn, None));
-    browser_sign_in(&mut rt, &world.gateway, "account/switch", "code-b");
+    browser_sign_in(&mut rt, &world.gateway, OTHER_ACCOUNT, "code-b");
     let host = host_of(&rt);
     let second_epoch = host.account_snapshot().unwrap().epoch;
     assert!(second_epoch > first_epoch);

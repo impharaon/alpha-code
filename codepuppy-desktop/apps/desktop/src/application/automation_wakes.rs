@@ -16,7 +16,7 @@ use codepuppy_platform::packaging::application_identifier;
 use codepuppy_platform::system::scheduled_wake::{
     LaunchdWakes, ScheduledWakePort, WAKE_LINK, WakeJob, WakeName, WakeTime, WakeTimes,
 };
-use codepuppy_platform::{HostTarget, host_target, xdg_environment};
+use codepuppy_platform::{HostTarget, host_target, user_home};
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR: u32 = 60;
@@ -47,7 +47,7 @@ impl ScheduledWakes {
         if host_target() != HostTarget::MacOs {
             return None;
         }
-        let home = xdg_environment().ok()?.home;
+        let home = user_home().ok()?;
         let port = Arc::new(LaunchdWakes::of_user(application_identifier(layout.channel), &home));
         Some(Self { port, program })
     }

@@ -51,6 +51,7 @@ last_reviewed: 2026-12-24
 
 - 每个引擎共 105 次请求，没有一次去别的地址。探针与 `sidecar.ts` 一样先设好本机直连名单、系统证书和环境代理，再载入引擎，所以去外网的请求会落到出网代理上：故意问一次 `refused.invalid`，代理就看到它。少了这几行，同一个请求看不到。
 - 逐步对账：按正文的哈希，把每次请求从模块、两个钩子一直跟到模型端。每次恰好经模块问一次、发一次、释放一次。Rust 版共问 108 步，多出的 3 步由钩子直接作答。
+- 带客户端证书的请求也经过环境代理：代理开隧道并收到自己的登录名，证书出示给隧道另一头的模型端，两种 SDK 一样（[client-certificate.ts](../../../scripts/native-sdk-probe/client-certificate.ts)）。引擎构建时由 [undici-dispatcher-transform.ts](../../../packages/ext/engine/undici-dispatcher-transform.ts) 改掉官方那条绕过代理的连接。
 - 每次请求只带本线路的密钥。运行中换掉平台密钥，下一次请求就用新的。环境变量里放的同名密钥一次也没有出现。没有密钥的自定义端点不会被请求。
 - 两个引擎写进数据库的会话、消息和分段逐行相同。两种引擎各开始一段会话，再各自接着聊，四种组合发出的下一次请求相同，工具调用、文本和思考签名都与供应商给的一致。
 
@@ -89,9 +90,9 @@ last_reviewed: 2026-12-24
 ## 复现
 
 ```sh
-# OPENCODE_TEST_HOME 指向新建的临时目录，四个 XDG_*_HOME 指向它里面，否则拒绝启动
+# 每条命令自己新建一个隔离的 home，结束后删除，不需要设变量。给了 OPENCODE_TEST_HOME 就用它，指到真实 home 则拒绝启动
 bun scripts/native-sdk-probe/verify-t12.ts docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json   # 约两分钟
-bun scripts/native-sdk-probe/client-certificate.ts   # 客户端证书经代理，现在应当失败
+bun scripts/native-sdk-probe/client-certificate.ts   # 只跑客户端证书经代理这一项
 bun scripts/native-sdk-probe/live/check.ts      # 真实供应商那条命令的本机验证，约三分钟
 bun scripts/native-architecture/g9.ts
 ```
@@ -113,6 +114,5 @@ bun scripts/native-architecture/g9.ts
 ## 没有证明的
 
 - 真实供应商与网关：主会话另行执行，结果不在这份回执里。
-- 带客户端证书的请求。引擎的 `packages/core/src/effect/client-tls` 自己建连接，绕过环境代理，两种 SDK 一样。用例是 [client-certificate.ts](../../../scripts/native-sdk-probe/client-certificate.ts)，临时换成走代理的连接时它通过。修复在 `packages/core`，不在这一项里。
 - Windows，以及打包后的候选包（T23、T25）。
 - MCP 工具与子代理没有在这两个引擎里跑。

@@ -14,9 +14,13 @@ use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, WindowShell};
+use codepuppy_desktop::runtime::ResourceKind;
+use codepuppy_desktop::{
+    Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, Surface, WindowShell,
+};
 use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{
     AccountFacts, ByokCatalogProvider, ByokModelMeta, CatalogError, CatalogFacts, CatalogModel, EngineModelsSnapshot,
@@ -25,8 +29,10 @@ use codepuppy_models::{
 use codepuppy_permissions::directory_fence::{DirectoryTargets, ProtectedRoots};
 use codepuppy_platform::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
 use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
-use codepuppy_ui::Locale;
+use codepuppy_ui::components::Component;
+use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
+use codepuppy_ui::{ChoiceLabel, Command, Locale, Node};
 
 /// Tall enough that every settings section, with its full option lists, is drawn without scrolling.
 pub const VIEWPORT: (f32, f32) = (960.0, 4000.0);
@@ -489,12 +495,12 @@ pub fn refresh(rt: &mut Runtime<WindowShell>) {
     rt.frame(0.0);
 }
 
-pub fn element(rt: &Runtime<WindowShell>, key: &str) -> Option<ElementInfo> {
+pub fn element<S>(rt: &Runtime<S>, key: &str) -> Option<ElementInfo> {
     rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key) && !info.exiting)
 }
 
 /// The text a keyed text element shows.
-pub fn text_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+pub fn text_of<S>(rt: &Runtime<S>, key: &str) -> Option<String> {
     element(rt, key).and_then(|info| info.text)
 }
 
@@ -504,7 +510,7 @@ pub fn label_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
 }
 
 /// Presses `key` and draws the next frames, without waiting for queued settings writes.
-pub fn press_only(rt: &mut Runtime<WindowShell>, key: &str) {
+pub fn press_only<S>(rt: &mut Runtime<S>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -522,6 +528,55 @@ pub fn settle_writes(rt: &mut Runtime<WindowShell>) {
 
 pub fn press(rt: &mut Runtime<WindowShell>, key: &str) {
     press_only(rt, key);
+    settle_writes(rt);
+}
+
+/// Not a button of the page: signing in as somebody else goes by its command while an account is signed in.
+pub const OTHER_ACCOUNT: &str = "command:account.sign-in";
+
+/// Starts a sign-in with `button` of the page, or as somebody else ([`OTHER_ACCOUNT`]).
+pub fn start_sign_in(rt: &mut Runtime<WindowShell>, button: &str) {
+    if button != OTHER_ACCOUNT {
+        return press_only(rt, button);
+    }
+    let window = rt.state.window();
+    rt.state.host().run_command(window, Command::AccountSignIn).unwrap();
+    rt.invalidate();
+    rt.frame(0.0);
+}
+
+/// Signs out the way a user does: at the end of the menu of the picture.
+pub fn sign_out_by_menu(rt: &mut Runtime<WindowShell>) {
+    press_only(rt, ACCOUNT_KEY);
+    press(rt, "account/sign-out");
+}
+
+/// The balance the page of the account shows; empty while it is not read.
+pub fn balance(rt: &Runtime<WindowShell>) -> String {
+    let page = rt.state.host().page(rt.state.window()).unwrap();
+    match page.find("account/balance") {
+        Some(Node::Component(Component::Figure(balance))) => match &balance.value {
+            ChoiceLabel::Text(shown) => shown.clone(),
+            other => panic!("{other:?}"),
+        },
+        None => String::new(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Leaves the page of the account and opens it again, which has everything asked for anew. Waits for no answer.
+pub fn reopen_account(rt: &mut Runtime<WindowShell>) {
+    let window = rt.state.window();
+    for surface in [Surface::Conversation, Surface::Account] {
+        rt.state.host().set_surface(window, surface);
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+}
+
+/// The same, and waits for the answers.
+pub fn look_at_account_again(rt: &mut Runtime<WindowShell>) {
+    reopen_account(rt);
     settle_writes(rt);
 }
 
@@ -635,13 +690,22 @@ pub fn type_font_size(rt: &mut Runtime<WindowShell>, size: u32) {
     }
 }
 
-/// Every interactive element has an accessible name.
+/// Everything that can have the focus or be operated has an accessible name.
 pub fn assert_accessible(rt: &Runtime<WindowShell>) {
     const INTERACTIVE: [&str; 6] = ["button", "switch", "option", "textbox", "tab", "radio"];
-    for info in rt.elements().into_iter().filter(|info| INTERACTIVE.contains(&info.role)) {
-        let name = info.label.clone().or(info.accessible_name.clone()).unwrap_or_default();
-        assert!(!name.trim().is_empty(), "{:?} ({}) has no accessible name", info.key, info.role);
-    }
+    let nameless = |info: &ElementInfo| {
+        let name = info.label.as_ref().or(info.accessible_name.as_ref());
+        name.is_none_or(|name| name.trim().is_empty())
+    };
+    let elements = rt.elements();
+    // The box of a text has the keyboard and puts the reader on the text itself, which has its key.
+    let is_text = |info: &ElementInfo| info.role == "textbox" && !nameless(info);
+    let texts: Vec<_> = elements.iter().filter(|info| is_text(info)).filter_map(|info| info.key.clone()).collect();
+    let is_box = |info: &ElementInfo| info.role == "group" && info.key.as_ref().is_some_and(|key| texts.contains(key));
+    let asked = |info: &ElementInfo| (info.focusable && !is_box(info)) || INTERACTIVE.contains(&info.role);
+    let nameless = elements.iter().filter(|info| asked(info) && nameless(info));
+    let nameless: Vec<_> = nameless.map(|info| (&info.key, info.role)).collect();
+    assert_eq!(nameless, [], "without an accessible name");
 }
 
 /// One drawn element as the tests compare it.
@@ -666,6 +730,13 @@ pub fn rendered(rt: &Runtime<WindowShell>) -> Vec<Drawn> {
             disabled: info.disabled,
         })
         .collect()
+}
+
+/// Why the engines of `host` were started or asked for, in order.
+pub fn engine_asked_for(host: &DesktopHost) -> Vec<ActivationReason> {
+    let activations = host.runtime_diagnostics().activations();
+    let engines = activations.iter().filter(|entry| entry.kind == Some(ResourceKind::Engine));
+    engines.map(|entry| entry.record.reason).collect()
 }
 
 pub fn host_of(rt: &Runtime<WindowShell>) -> &DesktopHost {

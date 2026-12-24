@@ -1,5 +1,5 @@
-//! Automations: the list in the sidebar, the page of one automation (its runs, what it does, its settings)
-//! and the page a new one is made on, as the released client has them.
+//! Automations: the page of one automation (its runs, what it does, its settings) and the page a new one is
+//! made on, as the released client has them, and what the sidebar lists of them.
 //!
 //! The pages render what they are given and decide nothing about schedules or runs. Showing the result of a
 //! run is read-only: it names a run that ended and never starts the automation again.
@@ -49,22 +49,10 @@ impl TextInput {
     }
 }
 
-/// What the automations of a window show.
+/// What the page of the automations shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
-    /// What of it is drawn.
-    pub part: Part,
-    pub side: SideView,
     pub page: PageView,
-}
-
-/// A place of the window the automations are drawn in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Part {
-    /// The middle.
-    Page,
-    /// The list left of it.
-    Side,
 }
 
 /// What stands in the middle.
@@ -94,17 +82,10 @@ pub struct ChoiceView {
     pub chosen: Option<usize>,
 }
 
-/// A press on the page or in the list, in the words of the automations.
+/// A press on the page, in the words of the automations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeatureAction {
-    Select(AutomationId),
     Filter(TaskFilter),
-    /// Pause all automations, or let them go on.
-    SetPaused(bool),
-    /// Start the application when the user logs in, or not.
-    SetLogin(bool),
-    /// Open the page of the system where the user allows that.
-    AllowLogin,
     StartNew,
     CancelNew,
     UseTemplate(usize),
@@ -161,9 +142,6 @@ pub struct Standing {
 }
 
 pub fn view(props: &ViewProps) -> Node {
-    if props.part == Part::Side {
-        return side::view(&props.side);
-    }
     let page = match &props.page {
         PageView::Loading => side::loading("automation/loading"),
         PageView::Unreadable => side::unreadable("automation/unreadable"),
@@ -174,7 +152,7 @@ pub fn view(props: &ViewProps) -> Node {
     Node::Column { key: "automation/root", children: vec![page] }
 }
 
-/// What a press on what [`view`] drew from `props` means, whichever part that was.
+/// What a press on what [`view`] drew from `props` means.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     if intent.command() == Some(Command::AutomationRunNow) {
         return match &props.page {
@@ -182,11 +160,12 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             _ => None,
         };
     }
-    side::action(&props.side, intent).or_else(|| match &props.page {
+    match &props.page {
         PageView::New(new) => new::action(new, intent),
         PageView::Task(task) => task::action(task, intent),
-        PageView::Loading | PageView::Unreadable | PageView::NoneHere(_) => None,
-    })
+        PageView::NoneHere(_) => side::action(intent),
+        PageView::Loading | PageView::Unreadable => None,
+    }
 }
 
 /// Something to know about an automation, over its numbers.

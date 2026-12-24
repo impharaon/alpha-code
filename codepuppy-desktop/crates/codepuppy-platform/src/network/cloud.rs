@@ -42,6 +42,8 @@ use crate::network::{ambiguity, percent_encode};
 
 /// Default deadline of one cloud request.
 pub const DEFAULT_CLOUD_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the page of the account waits for what it shows (`packages/ui-mac/src/main/codepuppy-account.ts`).
+const DISPLAY_READ_TIMEOUT: Duration = Duration::from_secs(8);
 /// Longest `error.code` kept from a refusal body.
 const MAX_ERROR_CODE_BYTES: usize = 128;
 
@@ -144,15 +146,15 @@ impl CloudRouteTable {
 
     /// The routes the desktop baseline sends (`packages/ui-mac/src/main/cloud-native-tools.ts`
     /// with `CODEPUPPY_PATHS` of `packages/ext/host/shared/codepuppy-config.ts`): the five synchronous tools on
-    /// the platform gateway, account status and the jobs API on the cloud endpoint, and the chat
-    /// archive on the website. Video understanding is a job whose clip travels with its envelope;
-    /// the gateway's `/v1/tools/video` serves its own jobs only. The wallet session belongs to the
-    /// account gateway. The ledger page and the reconciliation lookup stay unmapped: the cloud has
-    /// no read of a job by its request id, and an address it does not know would pass for one that
-    /// says nothing was received.
+    /// the platform gateway, account status and the jobs API on the cloud endpoint, what the account
+    /// has and its ledger on the account service, and the chat archive on the website. Video
+    /// understanding is a job whose clip travels with its envelope; the gateway's `/v1/tools/video`
+    /// serves its own jobs only. The wallet session belongs to the account gateway. The
+    /// reconciliation lookup stays unmapped: the cloud has no read of a job by its request id, and
+    /// an address it does not know would pass for one that says nothing was received.
     pub fn desktop_baseline() -> Self {
         let mut table = Self::new();
-        let entries: [(CloudRoute, EndpointKey, &str); 18] = [
+        let entries: [(CloudRoute, EndpointKey, &str); 20] = [
             (CloudRoute::WebSearch, EndpointKey::Platform, "/v1/tools/web_search"),
             (CloudRoute::WebFetch, EndpointKey::Platform, "/v1/tools/web_fetch"),
             (CloudRoute::Vision, EndpointKey::Platform, "/v1/tools/vision"),
@@ -169,6 +171,8 @@ impl CloudRouteTable {
             (CloudRoute::ScheduleMake, EndpointKey::Cloud, "/v1/cloud/schedules"),
             (CloudRoute::ScheduleChange, EndpointKey::Cloud, "/v1/cloud/schedules/{schedule}"),
             (CloudRoute::ScheduleEnd, EndpointKey::Cloud, "/v1/cloud/schedules/{schedule}"),
+            (CloudRoute::AccountOverview, EndpointKey::Account, "/v1/account/summary"),
+            (CloudRoute::LedgerPage, EndpointKey::Account, "/v1/billing/transactions"),
             (CloudRoute::ArchiveTurn, EndpointKey::Web, "/api/chat-archive/turns"),
             (CloudRoute::ArchiveKeywords, EndpointKey::Web, "/api/chat-archive/keywords"),
         ];
@@ -274,7 +278,11 @@ impl PlatformCloudTransport {
         let url = HttpUrl::parse(&text).map_err(|_| CloudFailure::ContractIncompatible)?;
         let bearer =
             self.credentials.bearer(target.epoch, target.auth, target.route).ok_or(CloudFailure::Unauthorized)?;
-        HttpRequest::new(verb, url, self.timeout)
+        let timeout = match target.route {
+            CloudRoute::AccountOverview | CloudRoute::LedgerPage => self.timeout.min(DISPLAY_READ_TIMEOUT),
+            _ => self.timeout,
+        };
+        HttpRequest::new(verb, url, timeout)
             .header("Accept", "application/json")
             .and_then(|request| request.header("X-Request-Id", target.request_id.as_str()))
             .and_then(|request| request.bearer(bearer.clone()))

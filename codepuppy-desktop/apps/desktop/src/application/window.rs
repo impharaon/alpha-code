@@ -1,14 +1,18 @@
 //! Window use cases: opening and closing windows, switching pages and running closed commands.
 
 use codepuppy_ui::FrameIntent;
-use codepuppy_ui::frame::ACCOUNT_KEY;
+use codepuppy_workspace::LayoutChange;
 
+use super::shell::arrange_columns;
 use super::*;
+use crate::navigation::FIRST_PAGE;
+use crate::shell::SystemAsk;
 
 impl HostCore {
     /// Switches `window` to `surface`; a native preview view follows its mode. The workspace opens beside
     /// the chat, which the window goes to for it.
     pub(super) fn switch_surface(&mut self, window: WindowId, surface: Surface) {
+        self.keep_way_back(window, surface);
         let Some(state) = self.windows.get_mut(&window) else { return };
         let before = state.summary.surface;
         let surface = if surface == Surface::Workspace {
@@ -22,6 +26,9 @@ impl HostCore {
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
         }
+        if surface == Surface::Account && before != surface {
+            self.account_page_opened();
+        }
         self.windows.redraw(window);
         if before.mode() != surface.mode() {
             // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
@@ -31,13 +38,41 @@ impl HostCore {
 }
 
 impl HostCore {
-    /// `window` does not say any more why something failed.
-    fn close_notice(&mut self, window: WindowId) {
-        self.unsent_read(window);
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.job_error = None;
-            self.windows.redraw(window);
+    /// The user dragged the edge of `column` to `width`.
+    fn resize_column(&mut self, window: WindowId, column: Column, width: f32) {
+        let Some(state) = self.windows.get_mut(&window) else { return };
+        if !state.columns.resize(column, width) {
+            return;
         }
+        let width = state.columns.width(column, true);
+        self.windows.redraw(window);
+        if column == Column::Sidebar {
+            // Wider than the type holds is none a screen has.
+            self.arrange(LayoutChange::ResizeSidebar(width.clamp(0.0, f32::from(u16::MAX)) as u16));
+        }
+    }
+
+    /// Closes the notice that `window` showed as it was asked to, of the chat it was in then. What waits below
+    /// it was not read and is shown next, and what came since stays. Whether there was one.
+    fn close_notice(&mut self, window: WindowId) -> bool {
+        let Some(state) = self.windows.get(&window) else { return false };
+        let picture = state.pressed(|drawn| Some(drawn));
+        let Some(shown) = picture.and_then(|drawn| drawn.places.get(&Place::Notices)) else {
+            return false;
+        };
+        let is_shown = |failure: HostError| status_binding::view(&failure) == *shown;
+        let chat = picture.and_then(|drawn| drawn.draft.clone());
+        if state.job_error.clone().is_some_and(is_shown) {
+            if let Some(state) = self.windows.get_mut(&window) {
+                state.job_error = None;
+            }
+        } else if let Some(chat) = chat
+            && self.conversation.unsent(&chat).and_then(Unsent::notice).is_some_and(is_shown)
+        {
+            self.conversation.unsent_read(&chat);
+        }
+        self.windows.redraw(window);
+        true
     }
 }
 
@@ -50,9 +85,8 @@ impl DesktopHost {
 
     /// Opens a window that is switched to `theme` for now, if to any.
     pub fn open_window_with(&self, surface: Surface, locale: Locale, theme: Option<ThemeChoice>) -> WindowShell {
-        // A new window composes in the workspace named on the command line or chosen last; without one
-        // it starts with no chat (a chat link can still open one in it) and a chat action says that no
-        // workspace is open. The data root is never a workspace.
+        // A new window composes in the workspace named on the command line; without one it begins in the
+        // default folder once it is polled (`begin_in_a_folder`). The data root is never a workspace.
         let folder = self.core.borrow().workspace.default_directory().cloned();
         self.add_window(surface, locale, theme, folder)
     }
@@ -60,7 +94,7 @@ impl DesktopHost {
     /// Opens a window that composes in `folder`, whatever the others are in.
     pub fn open_window_in(&self, folder: CanonicalDirectory) -> WindowShell {
         let locale = self.core.borrow().kernel.locale;
-        self.add_window(Surface::Models, locale, None, Some(folder))
+        self.add_window(FIRST_PAGE, locale, None, Some(folder))
     }
 
     fn add_window(
@@ -83,7 +117,9 @@ impl DesktopHost {
             .map(|(workspace, directory)| ChatSlot { workspace, directory, session: None });
         let mut state = WindowState::new(summary, chat);
         state.opening.extend(later.map(Opening::Folder));
+        arrange_columns(core.shell.layout(), &mut state.columns);
         core.windows.insert(window, state);
+        core.show_unsent(window);
         core.kernel.redraw();
         core.observe_memory(Some(window));
         let workspace =
@@ -101,7 +137,6 @@ impl DesktopHost {
     pub fn close_window(&self, window: WindowId) {
         let mut core = self.core.borrow_mut();
         core.windows.remove(window);
-        core.close_wallet(window);
         core.links.window_gone(window);
         core.kernel.window_gone(window);
         core.give_up_unconfirmed(window);
@@ -139,7 +174,7 @@ impl DesktopHost {
 
     /// What `window` showed in its last frame.
     pub fn presented(&self, window: WindowId) -> Option<Presented> {
-        self.core.borrow().windows.get(&window).and_then(|state| state.presented.clone())
+        self.core.borrow().windows.get(&window).and_then(|state| state.presented.as_deref().cloned())
     }
 
     /// Whether `window` has not yet shown the current state of the services, or of what is its own. Another
@@ -149,31 +184,30 @@ impl DesktopHost {
         let Some(state) = core.windows.get(&window) else { return false };
         let published = core.settings.shared_snapshot();
         let shown = state.presented.as_ref().map(|presented| &presented.settings);
-        state.is_changed || state.rendered_generation != core.kernel.generation || shown != Some(&published.ui)
+        let now = core.kernel.clock.now_utc();
+        let is_late = state.presented.as_ref().is_some_and(|presented| presented.sidebar.is_late(now));
+        let is_new = state.is_changed || state.rendered_generation != core.kernel.generation;
+        is_late || is_new || shown != Some(&published.ui)
     }
 
-    /// Takes a press on the frame of `window` itself: a mode, the avatar, the toggle of the rail or the edge
-    /// of a column.
+    /// Takes a press on the frame of `window` itself: a mode, the toggle of the rail or the edge of a column.
     pub(crate) fn frame_intent(&self, window: WindowId, intent: FrameIntent) {
         match intent {
-            FrameIntent::Pressed(ACCOUNT_KEY) => self.set_surface(window, Surface::Account),
             FrameIntent::Pressed(key) => match Surface::from_tab_key(key) {
-                Some(Surface::Workspace) => {
-                    self.show_column(window, Column::Rail, !self.shows(window, Surface::Workspace))
-                }
+                Some(Surface::Workspace) => self.toggle_column(window, Column::Rail),
                 Some(surface) => self.set_surface(window, surface),
                 None => {}
             },
-            FrameIntent::Resized(column, width) => {
-                let mut core = self.core.borrow_mut();
-                if let Some(state) = core.windows.get_mut(&window) {
-                    state.columns.resize(column, width);
-                    core.windows.redraw(window);
-                }
+            FrameIntent::Resized(column, width) => self.core.borrow_mut().resize_column(window, column, width),
+            FrameIntent::NoticeClosed => {
+                self.close_notice(window);
             }
-            FrameIntent::NoticeClosed => self.core.borrow_mut().close_notice(window),
-            FrameIntent::DialogLeft => {}
         }
+    }
+
+    /// Closes the notice `window` shows. Whether there was one.
+    pub(crate) fn close_notice(&self, window: WindowId) -> bool {
+        self.core.borrow_mut().close_notice(window)
     }
 
     /// Opens or closes `column` of `window`.
@@ -183,6 +217,21 @@ impl DesktopHost {
             let in_chat = state.is_in_chat();
             state.columns.show(column, shown, in_chat);
             core.windows.redraw(window);
+            if column == Column::Sidebar {
+                core.arrange(LayoutChange::CloseSidebar(!shown));
+            }
+        }
+    }
+
+    /// Closes `column` of `window` if it is shown, and opens it if not. The rail stands beside the chat
+    /// alone; on another page there is none to open or close.
+    fn toggle_column(&self, window: WindowId, column: Column) {
+        let shown = self.core.borrow().windows.get(&window).and_then(|state| {
+            let in_chat = state.is_in_chat();
+            (in_chat || column == Column::Sidebar).then(|| state.columns.shows(column, in_chat))
+        });
+        if let Some(shown) = shown {
+            self.show_column(window, column, !shown);
         }
     }
 
@@ -199,6 +248,8 @@ impl DesktopHost {
     pub fn run_command(&self, window: WindowId, command: Command) -> Result<(), HostError> {
         match command_route(command) {
             CommandRoute::Navigate(surface) => self.set_surface(window, surface),
+            CommandRoute::ToggleColumn(column) => self.toggle_column(window, column),
+            CommandRoute::Search => return self.core.borrow_mut().open_palette(window),
             CommandRoute::Conversation(action) => return self.conversation_action(window, action),
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),
@@ -235,9 +286,13 @@ impl DesktopHost {
             CommandRoute::NewWindow => {
                 let WindowSummary { locale, .. } = self.window(window).ok_or(HostError::UnknownWindow)?;
                 // It looks like what is saved; the switch of the window it was opened from is of that one only.
-                let opened = self.open_window_with(Surface::Models, locale, None).window();
+                let opened = self.open_window_with(FIRST_PAGE, locale, None).window();
                 self.core.borrow_mut().keep_unsaved_scheme(window, opened);
             }
+            CommandRoute::NewChat => return self.go_to_new_chat(window),
+            CommandRoute::Trail(step) => return self.go_along(window, step),
+            CommandRoute::Zoom(step) => self.core.borrow_mut().zoom(step),
+            CommandRoute::FullScreen => self.core.borrow_mut().windows.ask_system(window, SystemAsk::FullScreen),
         }
         Ok(())
     }

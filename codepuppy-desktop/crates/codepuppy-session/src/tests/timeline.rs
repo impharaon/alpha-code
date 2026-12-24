@@ -55,6 +55,7 @@ fn history(
         messages,
         execution,
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     }

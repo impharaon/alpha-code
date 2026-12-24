@@ -845,13 +845,18 @@ export const layer = (options?: Options) =>
           yield* transition(reauthenticate(name, entry).pipe(locks.withLock(name)))
       })
 
-      const connected = Effect.fnUntraced(function* (name: ServerName) {
+      const connected: (name: ServerName) => Effect.Effect<{ entry: ServerEntry; client: McpClient.Connection | undefined }, NotFoundError> = Effect.fnUntraced(function* (name) {
         yield* requireServer(name)
         const entry = yield* claim(name) // codepuppy(#2000 F9, item 21)
         if (!entry) return yield* new NotFoundError({ server: name })
         if (!waitsForFirstUse(entry) && (yield* bridgeChanged(entry))) yield* refreshBridge(name, entry) // codepuppy(DESIGN-connector-local-reach §4.4)
         yield* entry.startup.await
         yield* ensureReady(name, entry)
+        // codepuppy(U-30) ── a change of the server that is under way (the user restarted or changed it) holds its lock from the
+        // stop to the end of the new start. A step offered its tools, so a call of one waits for that start; nothing was sent yet.
+        if (!entry.connection.client && pending(entry)) yield* Effect.void.pipe(locks.withLock(name))
+        if (!entry.connection.client && entries.get(name) !== entry) return yield* connected(name)
+        // codepuppy ── end
         return { entry, client: entry.connection.client }
       })
 
@@ -1802,11 +1807,15 @@ export const layer = (options?: Options) =>
       const replaceServer = Effect.fnUntraced(function* (name: ServerName, serverConfig: Mcp.ServerConfig) {
         const previous = entries.get(name)
         const previousWaited = previous !== undefined && waitsForFirstUse(previous) // codepuppy(#2000 F9)
-        if (previous) yield* disposeServer(name, previous)
         const entry = makeEntry(name, serverConfig, yield* Clock.currentTimeMillis)
+        // codepuppy(U-30): the replacement speaks for the server from here on, while the process before it is still being
+        // stopped. A step that begins meanwhile is offered what the replacement is known to serve, or waits for its first
+        // start (`awaitStartup`); it never finds the server without tools. Its start waits for the stop: both hold the lock.
+        if (serverConfig.disabled) advance(entry, { _tag: "Disabled" }) // codepuppy(U-30): nothing of it is to come, so no step waits
         entries.set(name, entry)
         let forked = false
         yield* Effect.gen(function* () {
+          if (previous) yield* disposeServer(name, previous)
           yield* register(name, entry)
           yield* load(name, entry)
           if (serverConfig.disabled) {
@@ -1832,9 +1841,9 @@ export const layer = (options?: Options) =>
 
       const removeServer = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
         const waited = waitsForFirstUse(entry) // codepuppy(#2000 F9)
-        yield* disposeServer(name, entry)
         // Credentials are keyed by name + URL and intentionally survive removal for a later re-add.
-        entries.delete(name)
+        entries.delete(name) // codepuppy(U-30): before its process stops, so no step that begins meanwhile is offered its tools
+        yield* disposeServer(name, entry)
         yield* bus.publish(McpEvent.StatusChanged, { server: name })
         if (waited) yield* announceLists(name) // codepuppy(#2000 F9)
       })

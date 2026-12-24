@@ -21,7 +21,7 @@ import path from "node:path"
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-mcp-first-use-"))
 const STATE = path.join(ROOT, "engine-state")
 
-const { Effect, Layer, Stream } = await import("effect")
+const { Effect, Fiber, Layer, Stream } = await import("effect")
 const { Document, Info } = await import("@opencode/schema/config")
 const { ConfigMCP } = await import("@opencode/schema/config/mcp")
 const { Config } = await import("@opencode/core/config")
@@ -46,6 +46,16 @@ const { mcpRuntimes } = await import("@opencode/util/codepuppy-mcp-runtime")
 const { Flock } = await import("@opencode/util/flock")
 const { AppNodeBuilder } = await import("@opencode/core/effect/app-node-builder")
 const { McpEvent } = await import("@opencode/schema/mcp-event")
+const { LayerNode } = await import("@opencode/util/effect/layer-node")
+const { Image } = await import("@opencode/core/image")
+const { Permission } = await import("@opencode/core/permission")
+const { Session } = await import("@opencode/core/session")
+const { Tool } = await import("@opencode/core/tool")
+const { McpTool } = await import("@opencode/core/tool/mcp")
+const { tempGlobalLayer } = await import("./fixture/global")
+const { imagePassthrough } = await import("./lib/image")
+const { permissionLayer } = await import("./lib/permission")
+const { toolIdentity } = await import("./lib/tool")
 
 const FIXTURE = path.join(import.meta.dir, "fixture/codepuppy-mcp-startup-stdio.ts")
 const file = (name: string) => path.join(ROOT, `${name}-${crypto.randomUUID()}`)
@@ -200,6 +210,98 @@ describe("#2000 item 21: a call during a learned server's stop waits for it and 
       yield* until(Effect.sync(() => (fs.existsSync(lingering) ? true : undefined)), "the learned server was not stopped")
       expect(yield* call("learner")).toBe("read_docx")
       expect([...fs.readFileSync(starts, "utf8")].filter((mark) => mark === "+")).toHaveLength(2)
+    }),
+  )
+})
+
+// U-30 (native 0.4.0): what a step offers while the process of a connector is being stopped to make place for another. The
+// real registry and Code Mode run over the real MCP service, so the answers are the ones a model gets. The server holds its
+// stop open, so the step always falls into it. Red before: for the length of the stop nobody spoke for the connector, and a
+// step that began then told the model `Unknown tool 'files.read_docx'` although the user had just been shown it as installed.
+describe("a step that begins while a connector's process is stopped for its replacement", () => {
+  const files = (label: string, extra: Record<string, string> = {}) => {
+    const lingering = file("linger")
+    return {
+      lingering,
+      config: new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, label], environment: { CODEPUPPY_MCP_TOOLS_FILE: toolsFile, CODEPUPPY_MCP_LINGER_FILE: lingering, CODEPUPPY_MCP_LINGER_MS: "400", ...extra } } as never),
+    }
+  }
+  const stepLayer = (servers: Record<string, unknown>) =>
+    AppNodeBuilder.build(LayerNode.group([Tool.node, McpTool.node, Mcp.node]), [
+      Location.node.replace(Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(ROOT) } as never)))),
+      Mcp.node.replace(mcpLayer(servers, path.join(ROOT, `engine-state-${crypto.randomUUID()}`)) as never),
+      Permission.node.replace(permissionLayer({ assert: () => Effect.void })),
+      Bus.node.replace(silentBus),
+      Image.node.replace(imagePassthrough),
+      Global.node.replace(tempGlobalLayer),
+    ])
+  /** The tools one step of a conversation is given, exactly as `session/context.ts` takes them. */
+  const step = Effect.gen(function* () {
+    yield* (yield* McpTool.Service).flush
+    return yield* (yield* Tool.Service).snapshot()
+  })
+  /** What the model reads when its program calls the connector. */
+  const run = (tools: import("effect").Effect.Success<typeof step>) =>
+    tools
+      .execute({ sessionID: Session.ID.make("ses_step"), ...toolIdentity, call: { type: "tool-call", id: "call_step", name: "execute", input: { code: "return await tools.files.read_docx({})" } } })
+      .pipe(Effect.map((result: any) => String(result.output?.output ?? JSON.stringify(result))), Effect.catch((error) => Effect.succeed(String(error.message))))
+  const stopping = (lingering: string) => until(Effect.sync(() => (fs.existsSync(lingering) ? true : undefined)), "the server was not stopped")
+  /** Added and used once: it stopped after it had listed its tools, and runs now because a step called it. */
+  const used = Effect.fnUntraced(function* (server: ReturnType<typeof files>) {
+    yield* (yield* Mcp.Service).add("files", server.config as never)
+    yield* stopping(server.lingering)
+    yield* until(toolNames.pipe(Effect.map((names) => (names.includes("files/read_docx") ? true : undefined))), "files offered")
+    const tools = yield* step
+    expect(yield* run(tools)).toBe("read_docx")
+    fs.rmSync(server.lingering)
+    return tools
+  })
+
+  const learned = files("--learned")
+  testEffect(stepLayer({ files: learned.config })).live("just added, and stopped again because its tools are known now: the step offers them and the call answers", () =>
+    Effect.gen(function* () {
+      yield* stopping(learned.lingering)
+      expect(yield* run(yield* step)).toBe("read_docx")
+    }),
+  )
+
+  const before = files("--before")
+  const after = files("--after")
+  testEffect(stepLayer({})).live("changed by the user: the step waits for the changed one and the call answers from it", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      yield* used(before)
+      const changing = yield* Effect.forkChild(mcp.add("files", after.config as never))
+      yield* stopping(before.lingering)
+      expect(yield* run(yield* step)).toBe("read_docx")
+      yield* Fiber.join(changing)
+    }),
+  )
+
+  const restarted = files("--restarted")
+  testEffect(stepLayer({})).live("restarted by the user: the step goes on offering its tools and the call waits for the new start", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      yield* used(restarted)
+      const restarting = yield* Effect.forkChild(mcp.connect("files"))
+      yield* stopping(restarted.lingering)
+      expect(yield* run(yield* step)).toBe("read_docx")
+      yield* Fiber.join(restarting)
+    }),
+  )
+
+  const removed = files("--removed")
+  testEffect(stepLayer({})).live("removed by the user: the next step offers nothing of it, and a step that offered it is told that it is gone", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      const offered = yield* used(removed)
+      const removing = yield* Effect.forkChild(mcp.remove("files"))
+      yield* stopping(removed.lingering)
+      expect(yield* toolNames).toEqual([])
+      const answer = yield* run(offered)
+      expect(answer).toContain('MCP server "files" is not available')
+      expect(answer).not.toContain("Unknown tool")
+      yield* Fiber.join(removing)
     }),
   )
 })

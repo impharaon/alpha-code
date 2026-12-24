@@ -24,7 +24,7 @@ import { PluginHooks } from "../../core/src/plugin/hooks.ts"
 import { Location } from "../../core/src/location.ts"
 import { Session as Sessions } from "../../core/src/session.ts"
 import { Tool } from "../../core/src/tool.ts"
-import { Message } from "../../ai/src/schema/messages.ts"
+import { MediaPart, Message, TextPart } from "../../ai/src/schema/messages.ts"
 import * as Media from "../../ai/src/media.ts"
 import {
   AGENT_MENTION_ID,
@@ -864,7 +864,7 @@ describe("③h context 钩子的消息咽喉:只换不加,换进去的每段字�
       yield* activate(visionModels)
       yield* activate(CodePuppyExt)
       const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
-      const messages = [Message.user([Message.text("看图"), Message.media(Media.base64(png, "image/png"), { filename: "a.png" })])]
+      const messages = [Message.user([TextPart.make("看图"), MediaPart.make(Media.base64(png, "image/png"), { filename: "a.png" })])]
       for (const hook of REQUEST_HOOKS) {
         const blind = yield* runContext(["base"], BLIND, [...messages], hook)
         const added = addedStrings(messages, blind.messages)

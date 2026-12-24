@@ -704,9 +704,10 @@ describe.if(ARM === "fresh")("fresh machine: no engine data directory, no ~/.ope
       return model.requests.slice(before)
     }
 
-    // the user asks for a plan file; the model reads where Plan mode lets it write from the reminder the engine sent
+    // the user asks for a plan file; the model reads where Plan mode lets it write from the plan agent's instructions, which
+    // OpenCode 2.6.7 sends as a system message
     const first = await send("Please write the plan to a plan file.")
-    const reminder = first.flatMap((request) => request.messages.filter((message) => message.role === "user").map((message) => textOf(message.content))).find((text) => text.includes("You are in Plan mode"))
+    const reminder = first.flatMap((request) => request.messages.filter((message) => message.role === "system").map((message) => textOf(message.content))).find((text) => text.includes("You are in Plan mode"))
     expect(reminder, JSON.stringify(first.map((request) => request.messages))).toBeDefined()
     const named = /write them only in:\n(.+)\n/.exec(reminder!)?.[1]
     expect(named).toBe(planDir)

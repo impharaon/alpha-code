@@ -272,7 +272,7 @@ export async function gateWithoutToolCall(
 /**
  * Pins the approved call (S1 option 2): `tool` and `input` become read-only on the shared event, and the input is
  * deep-frozen, so any callback registered after this one that rewrites either throws, which rejects the call
- * (`execute.before` failures reject; packages/plugin/src/promise/adapter.ts `toolHook`).
+ * (`execute.before` failures reject; packages/plugin/src/promise/adapter.ts `adaptToolHook`).
  */
 export function pin(event: { tool: string; input: unknown }) {
   const tool = event.tool

@@ -4,7 +4,8 @@
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import os from "node:os"
-import { Effect } from "effect"
+import { Effect, Layer } from "effect"
+import { ConfigFlag } from "@opencode/schema/config/flag"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Location } from "@opencode/core/location"
 import { PluginInternal } from "@opencode/core/plugin/internal"
@@ -22,7 +23,7 @@ import { testEffect } from "../../../core/test/lib/effect"
 import { PluginTestLayer } from "../../../core/test/plugin/fixture"
 import { define } from "@opencode/plugin/effect/plugin"
 import { AbsolutePath } from "@opencode/core/schema"
-import { ECOSYSTEM_COMPATIBILITY_PLUGIN, UPSTREAM_ONLY_PLUGINS } from "./codepuppy-config-injection"
+import { ECOSYSTEM_COMPATIBILITY_PLUGIN, ENGINE_EXPERIMENTAL_FLAGS, UPSTREAM_ONLY_PLUGINS } from "./codepuppy-config-injection"
 import { classifyUpstreamCapabilities, DEFAULT_TOOL_NAMESPACE, REHOMED_TOOL_NAMESPACES, UNCLASSIFIED_UPSTREAM_CAPABILITY, UPSTREAM_PERCEPTION_DISPOSITIONS, type UpstreamCapability } from "./upstream-perception-dispositions"
 
 const it = testEffect(PluginTestLayer)
@@ -35,9 +36,7 @@ const digest = (value: unknown) => `sha256:${createHash("sha256").update(canonic
 
 const PROBE_MODELS = ["ledger", "claude-ledger", "gpt-ledger", "kimi-ledger", "trinity-ledger", "muse-ledger"]
 
-// #1994 R1: every feature flag on (`OPENCODE_FLAGS=all`), so a plugin's conditional surface — schedules, artifacts, todo —
-// is hashed as it reads when that flag is on, not as the empty surface a release build shows. Red before R1: those rows
-// held the empty-surface digest, and a change to their prompts or tool schemas went unclassified.
+// Every internal plugin's surface, read under the flags of the engine it runs in (`engine` below).
 const extract = (extra: readonly { id: string; effect: (host: never) => Effect.Effect<void, never, never> }[] = []) => Effect.gen(function* () {
   const location = yield* Location.Service
   const internal = yield* PluginInternal.list()
@@ -111,17 +110,38 @@ const extract = (extra: readonly { id: string; effect: (host: never) => Effect.E
     capabilities.push({ kind: "tool-namespace", id: ns, surfaceDigest: digest(surface), surface })
   }
   return capabilities
-}).pipe(Effect.provideService(Flag.Overrides, "all"))
+})
 
-const engine = AppNodeBuilder.build(PluginInternal.requirements, [Location.node.replace(tempLocationLayer), offlineModels])
+const engine = (flags: string) =>
+  AppNodeBuilder.build(PluginInternal.requirements, [Location.node.replace(tempLocationLayer), offlineModels]).pipe(Layer.provide(Layer.succeed(Flag.Overrides, flags)))
+const flagged = (on: (key: string) => boolean) => Object.keys(ConfigFlag.registry).map((key) => (on(key) ? key : `-${key}`)).join(",")
+/**
+ * #1994 R1: read twice — with the flags Code Puppy ships, and with every flag on, so a surface behind a flag (artifacts,
+ * todo, full Code Mode) is pinned as it reads when that flag is on. A capability that reads the same both ways has one
+ * digest of that surface; one that differs has the digest of both. `subagent_join` hides the wait tool, so it stays off.
+ */
+const inventory = (extra: Parameters<typeof extract>[0] = []) => Effect.gen(function* () {
+  // `local`: each reading gets its own registries.
+  const read = (flags: string) => Effect.scoped(extract(extra)).pipe(Effect.provide(Layer.mergeAll(engine(flags), PluginTestLayer.pipe(Layer.provide(Layer.succeed(Flag.Overrides, flags)))), { local: true }))
+  const shipped = yield* read(flagged((key) => ENGINE_EXPERIMENTAL_FLAGS[key as keyof typeof ENGINE_EXPERIMENTAL_FLAGS]))
+  const all = yield* read(flagged((key) => key !== "subagent_join"))
+  const ids = new Set([...shipped, ...all].map((capability) => `${capability.kind}\0${capability.id}`))
+  return [...ids].map((id) => {
+    const of = (list: typeof all) => list.find((capability) => `${capability.kind}\0${capability.id}` === id)
+    const [off, on] = [of(shipped), of(all)]
+    if (off?.surfaceDigest === on?.surfaceDigest) return on!
+    const surface = { shipped: off?.surface ?? null, flagged: on?.surface ?? null }
+    return { ...(on ?? off)!, surface, surfaceDigest: digest(surface) }
+  })
+})
 const report = (result: ReturnType<typeof classifyUpstreamCapabilities>) => result.ok ? [] : result.deltas.map((delta) => `${delta.reason} ${delta.capability.kind} ${delta.capability.id} ${delta.capability.surfaceDigest}`)
 
 it.live("the engine's upstream capabilities equal the closed ledger, each with its surface digest", () =>
   Effect.gen(function* () {
-    const actual = yield* extract()
+    const actual = yield* inventory()
     // On failure the delta names each row to decide (and the digest the ledger needs once it is decided).
     expect(report(classifyUpstreamCapabilities(actual))).toEqual([])
-  }).pipe(Effect.provide(engine)),
+  }),
 )
 
 it.live("a new skill, and a changed system part under an unchanged plugin ID, are unclassified", () =>
@@ -130,7 +150,7 @@ it.live("a new skill, and a changed system part under an unchanged plugin ID, ar
       id: "ledger.new-skill",
       effect: (ctx) => ctx.skill.transform((editor) => editor.add(Skill.Info.make({ id: Skill.ID.make("new"), name: Skill.Name.make("New"), description: "new", path: AbsolutePath.make("skill://new/SKILL.md"), content: "new" }))),
     })
-    const actual = yield* extract([newSkill as never])
+    const actual = yield* inventory([newSkill as never])
     const result = classifyUpstreamCapabilities(actual)
     expect(result.ok).toBe(false)
     if (result.ok) return
@@ -138,13 +158,13 @@ it.live("a new skill, and a changed system part under an unchanged plugin ID, ar
     expect(result.deltas.map((delta) => `${delta.reason} ${delta.capability.kind} ${delta.capability.id}`)).toEqual(["new plugin ledger.new-skill", "new skill skill://new/SKILL.md"])
     // The worktree hint opencode.tools adds, rewritten: same plugin ID, new text.
     const tools = actual.find((capability) => capability.kind === "plugin" && capability.id === "opencode.tools")!
-    const changed = JSON.parse(JSON.stringify(tools.surface).replaceAll("tools.opencode.session_move", "tools.opencode.session_relocate"))
+    const changed = JSON.parse(JSON.stringify(tools.surface).replaceAll("opencode_session_move", "opencode_session_relocate"))
     expect(changed).not.toEqual(tools.surface)
     const swapped = actual.filter((capability) => !capability.id.startsWith("ledger.") && capability.id !== "skill://new/SKILL.md").map((capability) => capability === tools ? { ...tools, surfaceDigest: digest(changed) } : capability)
     expect(report(classifyUpstreamCapabilities(swapped))).toEqual([`changed plugin opencode.tools ${digest(changed)}`])
     // A row the engine no longer registers is unclassified too.
     expect(report(classifyUpstreamCapabilities(swapped.filter((capability) => capability !== tools && capability.id !== "opencode.tools")))).toEqual([`missing plugin opencode.tools ${tools.surfaceDigest}`])
-  }).pipe(Effect.provide(engine)),
+  }),
 )
 
 test("the ledger is one closed set: unique rows, no wildcard, retirements agree with what the engine config removes", () => {
@@ -155,7 +175,8 @@ test("the ledger is one closed set: unique rows, no wildcard, retirements agree 
     expect(row.capability.surfaceDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
   }
   const retired = UPSTREAM_PERCEPTION_DISPOSITIONS.filter((row) => row.capability.kind === "plugin" && row.disposition.kind === "retire-upstream-only").map((row) => row.capability.id).toSorted()
-  // Every plugin the injected config removes is retired here, and only those plus Console (excluded before generations).
-  expect(retired).toEqual([...UPSTREAM_ONLY_PLUGINS, ECOSYSTEM_COMPATIBILITY_PLUGIN, "opencode.provider.opencode"].toSorted())
-  expect(REHOMED_TOOL_NAMESPACES).toEqual(["opencode"])
+  // Every plugin the injected config removes is retired here, and only those plus the two the hosted engine excludes before
+  // it builds a generation: Console and the plugin that offers every skill an MCP server lists (#1885).
+  expect(retired).toEqual([...UPSTREAM_ONLY_PLUGINS, ECOSYSTEM_COMPATIBILITY_PLUGIN, "opencode.provider.opencode", "opencode.mcp.skill"].toSorted())
+  expect(REHOMED_TOOL_NAMESPACES.toSorted()).toEqual(["opencode", "opencode.session"])
 })

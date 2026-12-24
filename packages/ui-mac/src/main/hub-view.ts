@@ -39,6 +39,7 @@ import { pluginInstructionDefinition, entrySecretNeeds, type DeclaredToolV2 } fr
 import { realpathSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
 import { engineClient, type EngineClient } from "./engine-client"
+import { pluginsLoaded } from "../shared/engine-plugins-loaded"
 import type { EngineConnection } from "./engine-authorization"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { installableCatalogEntries, installableCatalogPackages } from "../renderer/extensions/catalog-installable-view"
@@ -343,9 +344,11 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
   function engineReads(directory: string) {
     let client: Promise<EngineClient> | undefined
     const getClient = () =>
-      (client ??= withTimeout(deps.awaitServer(), timeoutMs, "timed out waiting for the engine").then((server) =>
-        engineClient(server, fetchImpl),
-      ))
+      (client ??= withTimeout(deps.awaitServer(), timeoutMs, "timed out waiting for the engine").then(async (server) => {
+        const connected = engineClient(server, fetchImpl)
+        await pluginsLoaded(() => connected.plugin.list({ location })) // 2.6.7: a cold folder's lists answer empty
+        return connected
+      }))
     const location = { directory }
     const list = (label: string, call: (c: EngineClient) => Promise<{ data: readonly unknown[] }>) => {
       let memo: Promise<Read> | undefined

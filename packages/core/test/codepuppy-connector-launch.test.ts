@@ -51,6 +51,8 @@ import {
   prepareConnectorLaunch,
 } from "@opencode/core/mcp/codepuppy-connector-launch"
 import { hostEnvironmentLayer, recordingEnvironmentLayer, transformEnvironmentFiles } from "./fixture/environment"
+import { mcpTarget } from "./fixture/codepuppy-mcp-services"
+import { KeyedMutex } from "@opencode/core/effect/keyed-mutex"
 import { observeConnectorLaunch } from "@opencode/core/mcp/codepuppy-connector-diagnostic"
 import { McpClient } from "@opencode/core/mcp/client"
 import { McpConnection } from "@opencode/core/mcp/connection"
@@ -81,12 +83,12 @@ test("prepared MCP launch directly executes the entry with current argv cwd and 
     server: "prepared",
     directory: tmpdir(),
     prepared,
-    config: new ConfigMCP.Local({
+    target: mcpTarget(new ConfigMCP.Local({
       type: "local",
       protocol: "legacy",
       command: ["must-not-run-npx"],
       environment: { CODEPUPPY_MCP_EXIT_STDERR: "wrong environment" },
-    }),
+    })),
   }
   await Effect.runPromise(
     Effect.scoped(
@@ -506,11 +508,11 @@ test("connector diagnostics retain the full crash and mask the bytes production 
         const failure = yield* McpClient.connect({
           server: input.identity.server,
           directory: input.cwd,
-          config: new ConfigMCP.Local({
+          target: mcpTarget(new ConfigMCP.Local({
             type: "local",
             command: [process.execPath, new URL("./fixture/codepuppy-mcp-startup-stdio.ts", import.meta.url).pathname],
             environment: { CODEPUPPY_MCP_EXIT_STDERR: stderr },
-          }),
+          })),
         }).pipe(Effect.provideService(Environment.Service, stdioEnvironment), Effect.exit)
         expect(failure._tag).toBe("Failure")
         return yield* observed.diagnostic
@@ -532,7 +534,8 @@ test("connector diagnostics retain the full crash and mask the bytes production 
     stage: "handshake",
     exitCode: 3,
     signal: null,
-    stderr: stderr.replace("known-secret", "[redacted]") + "\n",
+    // OpenCode 2.6.7 launches a server that exits on its version probe once more for a legacy `initialize`: one crash per launch.
+    stderr: (stderr.replace("known-secret", "[redacted]") + "\n").repeat(2),
   })
   expect(result.stderr.length).toBeGreaterThan(1000)
   expect(chunks.join("")).toBe(result.stderr)
@@ -605,12 +608,12 @@ test("connector diagnostics continue observing a real MCP process after connecti
         const connection = yield* McpClient.connect({
           server: input.identity.server,
           directory: input.cwd,
-          config: new ConfigMCP.Local({
+          target: mcpTarget(new ConfigMCP.Local({
             type: "local",
             protocol: "legacy",
             command: [process.execPath, new URL("./fixture/codepuppy-mcp-startup-stdio.ts", import.meta.url).pathname],
             environment: { CODEPUPPY_MCP_PID_FILE: pidFile },
-          }),
+          })),
         }).pipe(Effect.provideService(Environment.Service, observed.environment))
         expect((yield* connection.tools()).map((tool) => tool.name)).toEqual(["echo"])
         observed.stage("running")
@@ -693,18 +696,21 @@ function launchConnection(input: {
       prepareFiles: unused,
     }
     const connection = McpConnection.make({
-      name: "attempt-service",
-      directory: input.root,
-      config: new ConfigMCP.Local({
-        type: "local",
-        protocol: "legacy",
-        command: input.command ?? [
-          process.execPath,
-          new URL("./fixture/codepuppy-mcp-startup-stdio.ts", import.meta.url).pathname,
-        ],
-        environment: input.environment,
-        cwd: input.cwd,
-      }),
+      spec: {
+        name: "attempt-service",
+        directory: input.root,
+        target: mcpTarget(new ConfigMCP.Local({
+          type: "local",
+          protocol: "legacy",
+          command: input.command ?? [
+            process.execPath,
+            new URL("./fixture/codepuppy-mcp-startup-stdio.ts", import.meta.url).pathname,
+          ],
+          environment: input.environment,
+          cwd: input.cwd,
+        })),
+      },
+      endpointLoads: KeyedMutex.makeUnsafe<string>(),
       authProvider: Effect.succeed(undefined),
       elicitation: { create: () => Effect.die("unused elicitation"), complete: () => Effect.void },
       environment: {
@@ -1843,7 +1849,7 @@ test("bound package entries use current argv cwd environment and real npm script
   expect(bound.environment.CONNECTOR_CURRENT_KEY).toBe("current-business-value")
   expect(bound.environment.PATH!.split(path.delimiter)[0]).toBe(path.join(input.prefix, "node_modules/.bin"))
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const client = yield* McpClient.connect({ server: "current-input", config: new ConfigMCP.Local({ type: "local", protocol: "legacy", command: ["must-not-run-npx"] }), directory: other, prepared: bound })
+    const client = yield* McpClient.connect({ server: "current-input", target: mcpTarget(new ConfigMCP.Local({ type: "local", protocol: "legacy", command: ["must-not-run-npx"] })), directory: other, prepared: bound })
     expect((yield* client.tools()).map(tool => tool.name)).toEqual(["echo"])
   })).pipe(Effect.provide(hostEnvironmentLayer)))
   const observed = JSON.parse(readFileSync(file, "utf8"))

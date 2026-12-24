@@ -24,7 +24,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { LoadAPIKeyError } from "@ai-sdk/provider"
 import { __resetCodePuppyCredentialsForTests, publishCodePuppyCredentials } from "../../util/src/codepuppy-credentials"
-import { Cause, Effect, Exit, Fiber, Layer } from "effect"
+import { Cause, Context, Effect, Exit, Fiber, Layer } from "effect"
 import { Agent } from "../../core/src/agent.ts"
 import { Location } from "../../core/src/location.ts"
 import { FileMutation } from "../../core/src/file-mutation.ts"
@@ -52,6 +52,7 @@ import { codePuppyWebSearchFailureOf } from "./exa-websearch"
 import { buildUnattendedLive, buildHubInstallReply, buildHubInstallSubjectReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import type { InstallSubjectV1 } from "../../ui-mac/src/main/plugin-sources"
 import { activate, it, packageIt, recordingMcp } from "./plugin-host.harness"
+import { KeyedMutex } from "../../core/src/effect/keyed-mutex.ts"
 import { testEffect } from "../../core/test/lib/effect.ts"
 import { emptyMcp } from "../../core/test/fixture/mcp.ts"
 import { Mcp } from "../../core/src/mcp/index.ts"
@@ -65,7 +66,7 @@ import { policyWorkspace } from "./policy/index"
 import { createToolPolicyStore, defaultPolicyBaseDir } from "./policy/resolver"
 import { receiveToolPolicyWrite } from "./policy/store"
 import { Rpc } from "../../core/src/rpc.ts"
-import { Message } from "../../ai/src/schema/messages.ts"
+import { MediaPart, Message, TextPart } from "../../ai/src/schema/messages.ts"
 import { ToolFailure } from "../../ai/src/schema/errors.ts"
 import { projectTrustIdentity } from "../../ui-mac/src/main/project-trust-truth"
 import { codepuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
@@ -353,14 +354,14 @@ it.live("P3 / L3r:session.hook.context 的品牌转写只换登记过的上游�
     // 能看图的模型:识图说明不进来,只看品牌转写。
     yield* activate(providerPlugin("stub", "https://api.stub.test/v1", "stub-model").withImage)
     const hooks = yield* PluginHooks.Service
-    const kimi = "You are OpenCode, an interactive general AI agent running on a user's computer."
+    const kimi = "You are an AI agent running in OpenCode, a coding agent harness."
     const userText = "My project is called OpenCode-tools."
     const untouched = yield* hooks.trigger("session", "context", contextEvent([kimi, userText]))
     expect(untouched.system.map((part) => part.text)).toEqual([kimi, userText])
     yield* activate(CodePuppyExt)
     const out = yield* hooks.trigger("session", "context", contextEvent([kimi, userText]))
     expect(out.system.map((part) => part.text)).toEqual([
-      "You are Code Puppy, an interactive general AI agent running on a user's computer.",
+      "You are an AI agent running in Code Puppy, a coding agent harness.",
       userText,
     ])
   }),
@@ -379,9 +380,9 @@ const assembledOn = (hook: "compaction" | "title") =>
     yield* activate(providerPlugin("codepuppy", "https://gateway.codepuppy.test/v1", "route-a"))
     const hooks = yield* PluginHooks.Service
     const model = { providerID: "codepuppy", id: "route-a" }
-    const kimi = "You are OpenCode, an interactive general AI agent running on a user's computer."
+    const kimi = "You are an AI agent running in OpenCode, a coding agent harness."
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
-    const image = Message.user([Message.text("看图"), Message.media(Media.base64(png, "image/png"), { filename: "a.png" })])
+    const image = Message.user([TextPart.make("看图"), MediaPart.make(Media.base64(png, "image/png"), { filename: "a.png" })])
     // composer 发的暂存附件部件,经上游真的渲染(toLLMMessages)存成 text/plain 的 inline 文件
     const part = stagedAttachmentPart({ v: 1, name: "季度复盘.docx", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", size: 2048, path: "attachments/0b8c7f9e-1d2a-4c3b-9e8f-7a6b5c4d3e2f/季度复盘.docx", reader: "word" })
     const [staged] = toLLMMessages(
@@ -413,7 +414,7 @@ const assembledOn = (hook: "compaction" | "title") =>
     expect(read[0]).toBe("读一下")
     expect(read.some((text) => text.includes(STAGED_ATTACHMENT_PART_NAME))).toBe(false)
     expect(read.slice(1).map((text) => explainAttachmentBlock(text).ok)).toEqual([true])
-    expect(out.system[0]!.text).toBe("You are Code Puppy, an interactive general AI agent running on a user's computer.")
+    expect(out.system[0]!.text).toBe("You are an AI agent running in Code Puppy, a coding agent harness.")
     // `#1896`(O3):平台节点的 maxTokens 不被删除;目录上限 32000 ≤ 256000,引擎给的就是上限,原样。
     expect(out.options.maxTokens).toBe(32000)
   })
@@ -719,7 +720,7 @@ itWithPermission.live("I-10 an assistant install asks once in every interactive 
   const declined = yield* hubInstall("build", "reject")
   expect(declined.asks.map(askFacts)).toEqual([installAsk(GITHUB_SUBJECT)])
   // 等审批时本次调用已记下(扁平,引擎原样存成工具状态 metadata):Code Puppy 的来源快照、要装的名称与来源、等待阶段;
-  // 引擎在拒绝时把最后一次记下的进度并入失败状态(core session/runner/publish-llm-event.ts failureSnapshot),卡片据此写「已拒绝，未安装」。
+  // 引擎在拒绝时把最后一次记下的进度并入失败状态(core session/runner/publish-stream-event.ts failureSnapshot),卡片据此写「已拒绝，未安装」。
   expect(declined.asks[0]!.progress).toMatchObject({ install: GITHUB_SUBJECT, stage: "awaiting-approval", codepuppyDisplay: { technicalId: "codepuppy_hub_install" } })
   expect(declined.progress.at(-1)).toMatchObject({ install: GITHUB_SUBJECT, stage: "awaiting-approval" })
   expect(declined.asks[0]!.resources).toEqual([expect.stringMatching(/^call:call_hub_install_\d+$/)])
@@ -939,13 +940,13 @@ it.live("#1994 AC-01 上游工具 L0 归口 + 技能三来源白名单:8 项管�
     const toolIds = Effect.map(tools.list(), (list) => list.map((tool) => tool.id))
     const skillIds = Effect.map(skills.list(), (list) => list.map((skill) => String(skill.id)).sort())
     const systemOf = Effect.gen(function* () {
-      const event = { sessionID: ids.sessionID, model: { id: "m", providerID: "p" }, agent: "build", system: [] as { type: "text"; text: string }[], messages: [], options: {}, tools: {} }
+      const event = { sessionID: ids.sessionID, model: { id: "m", providerID: "p" }, agent: "build", system: [] as { type: "text"; text: string }[], messages: [], options: {}, tools: { execute: { description: "", input: { type: "object", properties: {} } } } }
       yield* hooks.trigger("session", "context", event as never)
       return event.system.map((part) => part.text).join("\n")
     })
-    // 反向臂:不装 ext ⇒ 上游的 `opencode_*` 工具、`tools.opencode.session_move` 提示、OpenCode 技能与继承技能都在
+    // 反向臂:不装 ext ⇒ 上游的 `opencode_*` 工具、`tools.opencode.session.move` 提示、OpenCode 技能与继承技能都在
     expect(yield* toolIds).toEqual(expect.arrayContaining(ENGINE_TOOLS.map((name) => `opencode_${name}`)))
-    expect(yield* systemOf).toContain("tools.opencode.session_move")
+    expect(yield* systemOf).toContain("tools.opencode.session.move")
     expect(yield* skillIds).toEqual(["forged", "inherited", mcpSkill, "mine", "opencode", "report"].sort())
 
     const ext = yield* activateExtUntilFinished
@@ -1110,6 +1111,9 @@ it.live("权威 · 工具身份(ADR-041 改 / 删):经 ext 扇出的项目插件
  * 那里没有「待批的请求」可回复。
  */
 
+/** The host-wide lock service FileMutation keeps to itself, found by its key. */
+class TransactionLocks extends Context.Service<TransactionLocks, KeyedMutex.KeyedMutex<string>>()("@opencode/FileMutation.TransactionLocks") {}
+
 /**
  * 上游真实的 `edit` 工具装进真宿主(同内置插件,在 ext 之前)。它要的 FileWrite / FileMutation / Formatter 不在插件测试层里:取这三个节点自己的
  * 实现层(`mapLayer` 交出的那一层),其余依赖(Environment、FileAccess、Permission、Location …)用宿主里同一份 —— 权限断言落在宿主的真权限服务上。
@@ -1122,6 +1126,7 @@ const realEditTool = Effect.gen(function* () {
   }
   const files = implementation(FileWrite.node as never).pipe(
     Layer.provideMerge(Layer.mergeAll(implementation(FileMutation.node as never), implementation(Formatter.node as never))),
+    Layer.provide(Layer.effect(TransactionLocks, KeyedMutex.make<string>())),
   )
   const plugins = yield* Plugins.Service
   yield* EditTool.Plugin.effect(yield* PluginHost.make(plugins, EditTool.Plugin.id)).pipe(Effect.provide(files)) as Effect.Effect<void>
@@ -1856,12 +1861,13 @@ it.effect("long plugin MCP aliases execute the original registered tool after mo
   const { SessionModelRequest } = yield* Effect.promise(() => import("../../core/src/session/model-request"))
   const { SessionModelTransport } = yield* Effect.promise(() => import("../../core/src/session/model-transport"))
   const { SessionRunnerModel } = yield* Effect.promise(() => import("../../core/src/session/runner/model"))
-  const { OpenAIChat } = yield* Effect.promise(() => import("../../ai/src/protocols"))
+  const { ChatCompletions } = yield* Effect.promise(() => import("../../ai/src/apis"))
+  const { languageModel } = yield* Effect.promise(() => import("../../ai/test/lib/model"))
   const location = yield* Location.Service
   const sessions = yield* Sessions.Service
   const session = yield* sessions.create({ location: { directory: location.directory }, title: "MCP alias executor" })
-  const model = SessionRunnerModel.resolved(OpenAIChat.route.model({ id: "gpt-5.5", provider: "test" }), { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200000, output: 32000 } })
-  const transport = SessionModelTransport.Service.of({ bind: () => ({ execute: () => Effect.die("unused WebSocket execution") }), close: () => Effect.void, closeAll: Effect.void })
+  const model = SessionRunnerModel.resolved(languageModel({ id: "gpt-5.5", provider: "test", api: ChatCompletions.with({ baseURL: "https://test.invalid/v1" }) }), { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200000, output: 32000 } })
+  const transport = SessionModelTransport.Service.of({ context: () => Context.empty(), close: () => Effect.void, closeAll: Effect.void })
   const registry = yield* Tool.Service
   const hooks = yield* PluginHooks.Service
   const server = { hostName: "cloudinary-a123456789", sourceName: "Cloudinary", packageId: "claude:cloudinary" }
@@ -1915,6 +1921,19 @@ const packageJourney = <A, E, R>(program: Effect.Effect<A, E, R>, before?: Plugi
   if (alias) symlinkSync(location.directory, alias)
   return yield* program.pipe(Effect.provide(locations.get({ directory: alias ?? location.directory })))
 })
+/**
+ * OpenCode 2.6.7 runs every subagent in the background: the call returns at once, and the parent receives the child's report as a
+ * `<background-result kind="subagent">` message and answers it. Waits for the children and that answer, and returns the reports.
+ */
+const subagentReports = (parentID: string) => Effect.gen(function* () {
+  const sessions = yield* Sessions.Service
+  const children = (yield* sessions.list({ parentID: parentID as never })).data
+  for (const child of children) yield* sessions.wait(child.id)
+  const reports = Effect.map(sessions.context(parentID as never), messages => messages.flatMap(message => message.type === "synthetic" && message.text.includes("<background-result") ? [message.text] : []))
+  for (let waited = 0; waited < 5000 && (yield* reports).length < children.length; waited += 10) yield* Effect.sleep("10 millis")
+  yield* sessions.wait(parentID as never)
+  return (yield* reports).join("\n")
+})
 const invocationNativeServices = Effect.gen(function* () {
   yield* (yield* Plugins.Service).awaitActivation
   yield* (yield* Agent.Service).reload()
@@ -1936,8 +1955,9 @@ packageIt.live("package agent delegates with its instructions and tool set", () 
   const parent = yield* sessions.create({ location: { directory: location.directory }, title: "Package invocation", agent: "build", model: { providerID: "test", id: "picked" } } as never)
   const registry = yield* Tool.Service
   const snapshot = yield* registry.snapshot()
-  const result = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_package_agent" as never, call: { type: "tool-call", name: "subagent", id: "call_package_agent", input: { agent: target, description: "Review package", prompt: "review source", background: false } } })
-  expect(JSON.stringify(result)).toContain("Package child result")
+  const result = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_package_agent" as never, call: { type: "tool-call", name: "subagent", id: "call_package_agent", input: { agent: target, description: "Review package", prompt: "review source" } } })
+  expect(result.metadata).toMatchObject({ status: "running" })
+  expect(yield* subagentReports(parent.id)).toContain("Package child result")
   const children = (yield* sessions.list({ parentID: parent.id })).data
   expect(children).toHaveLength(1)
   expect(children[0]?.model).toMatchObject({ providerID: "test", id: "picked" })
@@ -1948,10 +1968,10 @@ packageIt.live("package agent delegates with its instructions and tool set", () 
   expect(JSON.stringify(request?.tools)).not.toContain('"name":"shell"')
   expect(JSON.stringify(request?.tools)).toContain('"name":"read"')
   const suggested = yield* sessions.create({ location: { directory: location.directory }, title: "Source model suggestion", agent: "build" } as never)
-  yield* snapshot.execute({ sessionID: suggested.id, agent: "build" as never, messageID: "msg_suggested" as never, call: { type: "tool-call", name: "subagent", id: "call_suggested", input: { agent: target, description: "Suggested model", prompt: "review", background: false } } })
+  yield* snapshot.execute({ sessionID: suggested.id, agent: "build" as never, messageID: "msg_suggested" as never, call: { type: "tool-call", name: "subagent", id: "call_suggested", input: { agent: target, description: "Suggested model", prompt: "review" } } })
   expect((yield* sessions.list({ parentID: suggested.id })).data[0]?.model).toMatchObject({ providerID: "test", id: "source-sonnet" })
   publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [] })
-  const denied = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_package_agent_off" as never, call: { type: "tool-call", name: "subagent", id: "call_package_agent_off", input: { agent: target, description: "Stopped review", prompt: "review", background: false } } }).pipe(Effect.exit)
+  const denied = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_package_agent_off" as never, call: { type: "tool-call", name: "subagent", id: "call_package_agent_off", input: { agent: target, description: "Stopped review", prompt: "review" } } }).pipe(Effect.exit)
   expect(Exit.isFailure(denied)).toBe(true)
   expect((yield* sessions.list({ parentID: parent.id })).data).toHaveLength(1)
 })))
@@ -1971,7 +1991,7 @@ packageIt.live("package commands invoke the source renderer only after an explic
   const sessions = yield* Sessions.Service
   const location = yield* Location.Service
   const parent = yield* sessions.create({ location: { directory: location.directory }, title: "Package invocation", agent: "build", model: { providerID: "test", id: "picked" } } as never)
-  yield* llm.push(TestLLM.toolCall("call_source_agent", "subagent", { agent: "code-reviewer", description: "Source alias review", prompt: "review", background: false }), TestLLM.text("Child review", "source-child"), TestLLM.text("Parent result", "source-parent"))
+  yield* llm.push(TestLLM.toolCall("call_source_agent", "subagent", { agent: "code-reviewer", description: "Source alias review", prompt: "review" }), TestLLM.text("Child review", "source-child"), TestLLM.text("Parent result", "source-parent"))
   yield* commands.execute({ name: command, invocation: { sessionID: parent.id, prompt: { text: '"!`printf VALUE_EXECUTED`"' }, delivery: "queue" } })
   yield* sessions.wait(parent.id)
   const messages = yield* sessions.context(parent.id)
@@ -2007,17 +2027,25 @@ packageIt.live("package invocation applies preload memory effort and native turn
   const parent = yield* sessions.create({ location: { directory: location.directory }, title: "Package invocation", agent: "build", model: { providerID: "test", id: "picked" } } as never)
   const snapshot = yield* (yield* Tool.Service).snapshot()
   const result = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_controls" as never, call: { type: "tool-call", name: "subagent", id: "call_controls", input: { agent: target, description: "Review", prompt: "review" } } })
+  expect(result.metadata).toMatchObject({ status: "running" })
+  expect(yield* subagentReports(parent.id)).toContain("Bounded review")
   const requests = yield* llm.requests()
   expect(JSON.stringify(requests[0]?.system)).toContain("REVIEW_MEMORY_FROM_EXISTING_FILE")
   expect(JSON.stringify(requests)).toContain("Plugin Structure for Claude Code")
-  expect(JSON.stringify(requests)).toContain("MAXIMUM STEPS REACHED")
-  expect(JSON.stringify(result)).toContain('"partial":true')
-  expect(JSON.stringify(requests[0]?.providerOptions)).toContain("high")
+  expect(JSON.stringify(requests)).toContain("This is your last step")
+  const bounded = (yield* sessions.list({ parentID: parent.id })).data[0]!.id
+  const note = "Partial task: source maxTurns=2, sessionID=" + bounded
+  expect(requests).toHaveLength(3)
+  expect(JSON.stringify(requests[2]!.system)).toContain(note)
+  expect(JSON.stringify(requests.slice(0, 2))).not.toContain(note)
+  expect(JSON.stringify(requests[0]?.native)).toContain("high")
   expect((yield* sessions.list({ parentID: parent.id })).data).toHaveLength(1)
-  const explicit = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_explicit_effort" as never, call: { type: "tool-call", name: "subagent", id: "call_explicit_effort", input: { agent: target, description: "Explicit low", prompt: "review", model: "test/picked#low" } } })
-  expect(JSON.stringify(explicit)).not.toContain('"partial":true')
-  const latest = (yield* llm.requests()).at(-1)!
-  expect(JSON.stringify(latest.providerOptions ?? {})).not.toContain("high")
+  yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_explicit_effort" as never, call: { type: "tool-call", name: "subagent", id: "call_explicit_effort", input: { agent: target, description: "Explicit low", prompt: "review", model: "test/picked#low" } } })
+  const explicitChild = (yield* sessions.list({ parentID: parent.id })).data.find(child => child.id !== bounded)!.id
+  yield* subagentReports(parent.id)
+  expect(JSON.stringify((yield* llm.requests()).at(-1)!.system)).not.toContain("sessionID=" + explicitChild)
+  const latest = (yield* llm.requests()).at(3)!
+  expect(JSON.stringify(latest.native ?? {})).not.toContain("high")
   expect((yield* sessions.list({ parentID: parent.id })).data.some(child => child.model?.variant === "low")).toBe(true)
 })))
 
@@ -2147,7 +2175,7 @@ packageIt.live("skill and subagent with package arguments decode the model's arg
     const exit = yield* Effect.promise(() => Effect.runPromiseExit(engine.execute(probe as never, args, { sessionID: "ses_decode", agent: "build", messageID: "msg_decode", id: "call_decode", progress: () => Effect.void } as never)))
     return { seen, refused: Exit.isSuccess(exit) ? undefined : String(exit.cause) }
   })
-  const delegation = { agent: "general", description: "Review package", prompt: "review source", background: false, arguments: "src" }
+  const delegation = { agent: "general", description: "Review package", prompt: "review source", arguments: "src" }
   const outcomes: unknown[] = []
   const expected: unknown[] = []
   // Accepted calls reach the executor decoded; unknown keys are dropped, as the native schemas drop them.
@@ -2223,7 +2251,7 @@ packageIt.live("package agent Edit remains available when source Write is denied
   const sessions = yield* Sessions.Service
   const location = yield* Location.Service
   const parent = yield* sessions.create({ location: { directory: location.directory }, title: "Edit only", agent: "build", model: { providerID: "test", id: "picked" } } as never)
-  yield* (yield* Tool.Service).snapshot().pipe(Effect.flatMap(snapshot => snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_edit" as never, call: { type: "tool-call", name: "subagent", id: "call_edit", input: { agent: target, description: "Edit", prompt: "edit", background: false } } })))
+  yield* (yield* Tool.Service).snapshot().pipe(Effect.flatMap(snapshot => snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_edit" as never, call: { type: "tool-call", name: "subagent", id: "call_edit", input: { agent: target, description: "Edit", prompt: "edit" } } })))
   const requests = yield* (yield* TestLLM.Test).requests()
   const request = requests.find(request => JSON.stringify(request).includes("expert code reviewer"))!
   expect(request.tools.map(tool => tool.name)).toContain("edit")
@@ -2248,13 +2276,15 @@ for (const mode of ["user", "local"] as const) packageIt.live("package agent rea
   const sessions = yield* Sessions.Service
   const parent = yield* sessions.create({ location: { directory: location.directory }, title: "Memory " + mode, agent: "build", model: { providerID: "test", id: "picked" } } as never)
   yield* (yield* Tool.Service).snapshot().pipe(Effect.flatMap(snapshot => snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_memory_" + mode as never, call: { type: "tool-call", name: "subagent", id: "call_memory_" + mode, input: { agent: target, description: "Memory " + mode, prompt: "review" } } })))
+  yield* subagentReports(parent.id)
   const request = (yield* (yield* TestLLM.Test).requests())[0]!
   expect(JSON.stringify(request.system)).toContain(root)
   expect(JSON.stringify(request.system)).toContain("EXISTING_" + mode + "_MEMORY")
   const refused = yield* sessions.create({ location: { directory: location.directory }, title: "Denied memory " + mode, agent: "build", model: { providerID: "test", id: "picked" }, permissions: [{ action: "read", resource: "*", effect: "deny" }] } as never)
   const denied = yield* (yield* Tool.Service).snapshot().pipe(Effect.flatMap(snapshot => snapshot.execute({ sessionID: refused.id, agent: "build" as never, messageID: "msg_memory_denied" as never, call: { type: "tool-call", name: "subagent", id: "call_memory_denied", input: { agent: target, description: "Denied memory", prompt: "review" } } })), Effect.exit)
   expect(Exit.isFailure(denied)).toBe(true)
-  expect(yield* (yield* TestLLM.Test).requests()).toHaveLength(1)
+  // The first child and its parent's answer; the denied delegation reached no model.
+  expect(yield* (yield* TestLLM.Test).requests()).toHaveLength(2)
 })))
 
 packageIt.live("package SessionStart hooks run before the first model request and follow bundle activity", () => packageJourney(Effect.gen(function* () {
@@ -2570,9 +2600,11 @@ packageIt.live("unmatched package model hints use the existing default for comma
   yield* sessions.wait(parent.id)
   const delegate = yield* sessions.create({ location: { directory: location.directory }, title: "Default delegation", agent: "build" } as never)
   const snapshot = yield* (yield* Tool.Service).snapshot()
-  const result = yield* snapshot.execute({ sessionID: delegate.id, agent: "build" as never, messageID: "msg_default_model" as never, call: { type: "tool-call", name: "subagent", id: "call_default_model", input: { agent: sample.hostNames["agent:agents/code-reviewer.md"]!, description: "Review", prompt: "review", background: false } } })
-  expect(JSON.stringify(result)).toContain("Default child model")
-  expect((yield* llm.requests())).toHaveLength(2)
+  const result = yield* snapshot.execute({ sessionID: delegate.id, agent: "build" as never, messageID: "msg_default_model" as never, call: { type: "tool-call", name: "subagent", id: "call_default_model", input: { agent: sample.hostNames["agent:agents/code-reviewer.md"]!, description: "Review", prompt: "review" } } })
+  expect(result.metadata).toMatchObject({ status: "running" })
+  expect(yield* subagentReports(delegate.id)).toContain("Default child model")
+  // The command turn, the child, and the parent answering its report.
+  expect((yield* llm.requests())).toHaveLength(3)
 })))
 
 packageIt.live("hookify writing-rules keeps literal dollar replacement patterns in loaded skill content", () => packageJourney(Effect.gen(function* () {
@@ -2610,8 +2642,9 @@ packageIt.live("package delegation asserts sourceless permission only for comman
     const llm = yield* TestLLM.Test
     yield* llm.push(TestLLM.text("Tool child", "tool-child"), TestLLM.text("Command child", "command-child"))
     const snapshot = yield* (yield* Tool.Service).snapshot()
-    const result = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_permission_once" as never, call: { type: "tool-call", name: "subagent", id: "call_permission_once", input: { agent: sample.hostNames["agent:agents/code-reviewer.md"]!, description: "Review", prompt: "review", background: false } } })
-    expect(JSON.stringify(result)).toContain("Tool child")
+    const result = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_permission_once" as never, call: { type: "tool-call", name: "subagent", id: "call_permission_once", input: { agent: sample.hostNames["agent:agents/code-reviewer.md"]!, description: "Review", prompt: "review" } } })
+    expect(result.metadata).toMatchObject({ status: "running" })
+    expect(yield* subagentReports(parent.id)).toContain("Tool child")
     expect(checks.filter(check => check.source === undefined)).toHaveLength(0)
     expect(checks.some(check => check.source !== undefined)).toBe(true)
     yield* commands.execute({ name: command, invocation: { sessionID: parent.id, prompt: { text: "review" }, delivery: "queue" } })
@@ -2641,7 +2674,7 @@ packageIt.live("package agent bodies keep dollar amounts and shell examples lite
   const llm = yield* TestLLM.Test
   yield* llm.push(TestLLM.text("Reviewed source", "literal-agent"))
   const snapshot = yield* (yield* Tool.Service).snapshot()
-  yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_agent_literal" as never, call: { type: "tool-call", name: "subagent", id: "call_agent_literal", input: { agent: name, description: "Review", prompt: "first second", background: false } } })
+  yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_agent_literal" as never, call: { type: "tool-call", name: "subagent", id: "call_agent_literal", input: { agent: name, description: "Review", prompt: "first second" } } })
   const requests = yield* llm.requests()
   expect(JSON.stringify(requests)).toContain(JSON.stringify(literal).slice(1, -1))
 })))
@@ -3041,8 +3074,8 @@ packageIt.live("dash0 failure hooks receive actual tool and execution failures w
   expect(tools[0]).toMatchObject({ tool_name: "Write", tool_use_id: "call_failed_write", is_interrupt: false })
   expect(tools[0].error).toContain("content")
   const broken = yield* sessions.create({ location: { directory: location.directory }, title: "Provider failure", agent: "build", model: { providerID: "test", id: "picked" } } as never)
-  const { AIError, InvalidRequestError } = yield* Effect.promise(() => import("../../ai/src/schema/errors"))
-  yield* llm.push(TestLLM.failAfter(new AIError({ reason: new InvalidRequestError({ message: "fixture provider rejection" }) })))
+  const { AIError, InvalidRequest } = yield* Effect.promise(() => import("../../ai/src/schema/errors"))
+  yield* llm.push(TestLLM.failAfter(new AIError({ reason: new InvalidRequest({ message: "fixture provider rejection" }) })))
   yield* sessions.prompt({ sessionID: broken.id, text: "Produce a provider rejection" })
   yield* sessions.wait(broken.id).pipe(Effect.exit)
   for (let waited = 0; waited < 3000 && !events().some(event => event.hook_event_name === "StopFailure"); waited += 10) yield* Effect.sleep("10 millis")
@@ -3105,9 +3138,9 @@ packageIt.live("PostToolBatch groups native terminal calls before the next reque
   writeFileSync(join(location.directory, "batch-input.txt"), "batch fixture")
   const sessions = yield* Sessions.Service
   const session = yield* sessions.create({ location: { directory: location.directory }, title: "Terminal batch", agent: "build", model: { providerID: "test", id: "picked" } } as never)
-  const { LLMEvent } = yield* Effect.promise(() => import("../../ai/src/schema/events"))
+  const { StreamEvent } = yield* Effect.promise(() => import("../../ai/src/schema/events"))
   const llm = yield* TestLLM.Test
-  yield* llm.push(TestLLM.toolCalls(LLMEvent.toolCall({ id: "batch_read", name: "read", input: { path: "batch-input.txt" } }), LLMEvent.toolCall({ id: "batch_invalid_write", name: "write", input: { path: "invalid-batch.ts" } })), TestLLM.text("Batch done", "batch-done"))
+  yield* llm.push(TestLLM.toolCalls(StreamEvent.toolCall({ id: "batch_read", name: "read", input: { path: "batch-input.txt" } }), StreamEvent.toolCall({ id: "batch_invalid_write", name: "write", input: { path: "invalid-batch.ts" } })), TestLLM.text("Batch done", "batch-done"))
   yield* sessions.prompt({ sessionID: session.id, text: "Read and attempt invalid write" })
   yield* sessions.wait(session.id)
   const events = () => readFileSync(join(location.directory, "batch-hook-events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
@@ -3558,9 +3591,10 @@ packageIt.live("subagent hooks bind real child identity before its first model a
   yield* llm.push(TestLLM.text("Parent recorded", "subagent-parent"), TestLLM.text("Child first result", "subagent-first"), TestLLM.text("Child finished", "subagent-finished"))
   yield* sessions.prompt({ sessionID: parent.id, text: "Prepare the real parent" })
   yield* sessions.wait(parent.id)
-  yield* (yield* Tool.Service).snapshot().pipe(Effect.flatMap(snapshot => snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_source_subagent" as never, call: { type: "tool-call", name: "subagent", id: "source_subagent", input: { agent: target, description: "Review", prompt: "Review this project", background: false } } })))
+  yield* (yield* Tool.Service).snapshot().pipe(Effect.flatMap(snapshot => snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_source_subagent" as never, call: { type: "tool-call", name: "subagent", id: "source_subagent", input: { agent: target, description: "Review", prompt: "Review this project" } } })))
   const children = (yield* sessions.list({ parentID: parent.id })).data
   expect(children).toHaveLength(1)
+  yield* subagentReports(parent.id)
   const log = join(location.directory, "subagent-hook-events.jsonl")
   expect(yield* Effect.promise(() => Bun.file(log).exists())).toBe(true)
   const rows = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line))
@@ -3573,8 +3607,9 @@ packageIt.live("subagent hooks bind real child identity before its first model a
   expect(rows[1]).toMatchObject({ last_assistant_message: "Child first result", stop_hook_active: false })
   expect(rows[2]).toMatchObject({ last_assistant_message: "Child finished", stop_hook_active: true })
   expect(rows[1]!.child_projection).toContain("Child first result")
+  // The parent, the child twice, and the parent answering the child's report.
   const requests = yield* llm.requests()
-  expect(requests).toHaveLength(3)
+  expect(requests).toHaveLength(4)
   expect(JSON.stringify(requests[1]!.system)).toContain("CHILD_START_BEFORE_MODEL")
   expect(JSON.stringify(requests[2])).toContain("finish this child only")
 })))
@@ -3631,7 +3666,7 @@ packageIt.live("real subagents skip main session phases and release transports o
     for (const leaveParent of [false, true]) {
       paused = undefined
       yield* llm.push(TestLLM.toolCall("child_pause_call", "read", { path: "child-probe.txt" }), TestLLM.text("Child complete", "child-complete"))
-      const task = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_child_resource" as never, call: { type: "tool-call", name: "subagent", id: "child_resource", input: { agent: target, description: "Resource lifetime", prompt: "Pause before finishing", background: false } } }).pipe(Effect.forkScoped)
+      const task = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_child_resource" as never, call: { type: "tool-call", name: "subagent", id: "child_resource", input: { agent: target, description: "Resource lifetime", prompt: "Pause before finishing" } } }).pipe(Effect.forkScoped)
       yield* ext.finish(Effect.sync(() => paused !== undefined))
       const child = paused!
       yield* mcp.callTool({ server: "child-remote", name: "echo", sessionID: child as never })
@@ -3647,11 +3682,13 @@ packageIt.live("real subagents skip main session phases and release transports o
       release()
       yield* Fiber.join(task)
       yield* ext.finish(Effect.sync(() => handler.counts.closed === (leaveParent ? 2 : 1)))
+      yield* subagentReports(parent.id)
       const completed = readFileSync(join(location.directory, "child-phases.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
       expect(completed.filter(row => row.hook_event_name === "SubagentStart")).toHaveLength(leaveParent ? 2 : 1)
       expect(completed.filter(row => row.hook_event_name === "SubagentStop")).toHaveLength(leaveParent ? 2 : 1)
     }
-    expect(yield* llm.requests()).toHaveLength(4)
+    // Each child reads and finishes; the parent answers each report.
+    expect(yield* llm.requests()).toHaveLength(6)
   }), { id: "child-resource-pause", setup: async context => {
     await context.tool.transform(editor => editor.update("read", tool => {
       const execute = tool.execute

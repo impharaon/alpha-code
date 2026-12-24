@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { Effect } from "effect"
 import { TestLLM } from "../../../ai/src/testing"
-import { LLMEvent } from "../../../ai/src/schema/events"
+import { StreamEvent } from "../../../ai/src/schema/events"
 import { SdkPlugins } from "../../../core/src/plugin/sdk"
 import { PluginPromise } from "../../../core/src/plugin/promise"
 import { LocationServiceMap } from "../../../core/src/location-service-map"
@@ -260,8 +260,8 @@ packageIt.live(
         const llm = yield* TestLLM.Test
         yield* llm.push(
           TestLLM.toolCalls(
-            LLMEvent.toolCall({ id: "first", name: "read", input: {} }),
-            LLMEvent.toolCall({ id: "same-step", name: "read", input: {} }),
+            StreamEvent.toolCall({ id: "first", name: "read", input: {} }),
+            StreamEvent.toolCall({ id: "same-step", name: "read", input: {} }),
           ),
           TestLLM.toolCall("next-step", "read", {}),
           TestLLM.text("done", "done"),

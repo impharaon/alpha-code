@@ -721,7 +721,7 @@ export const CONTEXT_INJECTIONS: readonly ContextInjection[] = Object.freeze([
   defineWrapper({ id: PACKAGE_LANGUAGE_RESULT_ID, sink: "tool-output", template: "Language server {label}\n{body}", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: PACKAGE_LANGUAGE_CONTEXT_ID, sink: "system", template: "Language server diagnostics from a file opened in the app: {label}\n{body}", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: PACKAGE_MEMORY_ID, sink: "system", template: "Agent memory file: {label}\nUse the existing file tools and permissions to read and update durable notes there.\n{body}", maxBytes: CAP_DESCRIPTION }),
-  defineTemplate({ id: PACKAGE_PARTIAL_ID, sink: "tool-output", template: "Partial task: {name}. Continue the child session for remaining work.", maxBytes: CAP_DESCRIPTION }),
+  defineTemplate({ id: PACKAGE_PARTIAL_ID, sink: "system", template: "Partial task: {name}. Continue the child session for remaining work.", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: USER_MEMORY_CONTEXT_ID, sink: "system", template: USER_MEMORY_CONTEXT_TEMPLATE, maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: PACKAGE_OUTPUT_STYLE_ID, sink: "command-description", template: "Set this conversation's output style: {label}{body}, or default", maxBytes: CAP_DESCRIPTION }),
   // ── codepuppy-prompts.ts:config hook set-if-absent 接管 ─────────────────────────
@@ -939,6 +939,9 @@ export const HOOK_CONTEXT_CLASS = Object.freeze({
   "session.compaction": "context",
   "session.generate": "context",
   "session.title": "context",
+  "session.fork": "no-context", // 只告知哪个会话是分叉出来的
+  "session.experimental.model.resolve": "no-context", // 只能换成同一家供应方的另一个模型
+  "session.experimental.step": "context", // 可以在一步之前写进用户消息
   "session.model.request": "no-context", // 端点与请求头
   "session.http.request": "context", // 可以换掉请求体
   "session.http.response": "no-context",

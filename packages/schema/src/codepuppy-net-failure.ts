@@ -90,6 +90,8 @@ export function classifyNetFailure(error: unknown, path: NetFailurePath): NetFai
 }
 
 type ErrorNode = {
+  _tag?: unknown
+  scope?: unknown
   name?: unknown
   message?: unknown
   code?: unknown
@@ -125,9 +127,10 @@ function classifyNode(node: ErrorNode, path: NetFailurePath): NetFailure | undef
   if (node.name === "TimeoutError") return { layer: "timeout", code: "TimeoutError" }
   if (MCP_TIMEOUT.test(message) || (node.name === "Error" && message === "Request timed out"))
     return { layer: "timeout", code: "timeout" }
-  // OpenCode 2 模型请求自己的头部 / 分块计时器到点(@opencode/ai route/transport/http.ts):`code: "Timeout"`、不带 cause。
-  // 带 cause 的同码错误交给 cause 链判(#1666 Unit B,v1 把 AbortSignal 超时记作 timeout)。
-  if (code === "Timeout" && node.cause === undefined) return { layer: "timeout", code }
+  // OpenCode 2.6.7 模型请求自己的头部 / 分块 / 总时长计时器到点(@opencode/ai route/executor.ts `timeoutError`):`Timeout`
+  // 类带 `scope`、不带 cause;任务的 `poll` 截止不是联网失败。传输自己超时(无 `scope`)带 cause,交给 cause 链判
+  // (#1666 Unit B,v1 把 AbortSignal 超时记作 timeout)。
+  if (node._tag === "Timeout" && node.scope !== "poll" && node.cause === undefined) return { layer: "timeout", code: "Timeout" }
   return undefined
 }
 

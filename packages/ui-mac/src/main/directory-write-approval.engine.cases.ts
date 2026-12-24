@@ -320,7 +320,7 @@ test("a background command asks nothing while it runs; its result asks when it r
   const approved = await approveFolder(sessionID, card!)
   expect(approved.approval).toEqual({ outcome: "granted" })
   let read: string | undefined
-  for (let i = 0; i < 600 && !read; i++) { read = model.requests.flatMap((request) => request.messages).map((message) => textOf(message.content)).find((text) => text.startsWith("<shell id=") && text.includes(WRITE_APPROVED_RETRY_NOTE)); if (!read) await Bun.sleep(50) }
+  for (let i = 0; i < 600 && !read; i++) { read = model.requests.flatMap((request) => request.messages).map((message) => textOf(message.content)).find((text) => text.startsWith(`<background-result kind="shell"`) && text.includes(WRITE_APPROVED_RETRY_NOTE)); if (!read) await Bun.sleep(50) }
   expect(read).toContain("Operation not permitted")
   await api("POST", `/api/experimental/session/${sessionID}/wait`)
 }, 120_000)

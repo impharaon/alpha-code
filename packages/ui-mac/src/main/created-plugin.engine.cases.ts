@@ -86,7 +86,7 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
     const builtins = await until(() => listSkills(), (skills) => skills.some((skill) => skill.name === "plugin-helper"))
     const helper = builtins.find((skill) => skill.name === "plugin-helper")!
     expect(helper.path).toBe(join(factory, "SKILL.md"))
-    expect((await rpc("use", { id: helper.id, sessionID: session.id })).output.name).toBe("plugin-helper")
+    expect((await rpc("use", { id: helper.id, sessionID: session.id })).metadata.name).toBe("plugin-helper")
     expect(existsSync(join(root, "installs.json"))).toBe(false)
     const sources = createPluginSources({ catalog: async () => [], fetch: fixtureFetch })
     const search = await sources.searchSources("frontend-design")
@@ -105,7 +105,7 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
     expect(reloaded).toEqual([])
     const report = skills.find((skill) => skill.name === REPORT)!
     const result = await rpc("run", { id: report.id, sessionID: session.id, file: input })
-    expect(result.output.exit).toBe(0)
+    expect(result.metadata.exit).toBe(0)
     expect(JSON.stringify(result)).toContain("柚子=7|苹果=3")
     const state = readPackageLedgerStateV1(root)
     expect(state.ok && state.packageGraphs).toHaveLength(1)

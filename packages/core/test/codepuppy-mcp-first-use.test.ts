@@ -32,14 +32,12 @@ const { Form } = await import("@opencode/core/form")
 const { Integration } = await import("@opencode/core/integration")
 const { Location } = await import("@opencode/core/location")
 const { Mcp } = await import("@opencode/core/mcp/index")
-const { McpPool } = await import("@opencode/core/mcp/pool")
 const { Global } = await import("@opencode/util/global")
 const { __resetCodePuppyBootstrapForTests, parseCodePuppyBootstrap, publishCodePuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
 const { AbsolutePath } = await import("@opencode/core/schema")
 const { State } = await import("@opencode/core/state")
-const { CrossSpawnSpawner } = await import("@opencode/util/cross-spawn-spawner")
-const { LayerNode } = await import("@opencode/util/effect/layer-node")
 const { hostEnvironmentLayer } = await import("./fixture/environment")
+const { mcpServices } = await import("./fixture/codepuppy-mcp-services")
 const { location } = await import("./fixture/location")
 const { registerIntegrationPolicy } = await import("./fixture/policy")
 const { testEffect } = await import("./lib/effect")
@@ -107,13 +105,13 @@ const mcpLayer = <E = never>(servers: Record<string, unknown>, state = STATE, bu
     Layer.provideMerge(Form.layer),
     Layer.provide(
       Layer.mergeAll(
-        McpPool.layer.pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+        mcpServices,
         Config.testLayer([new Document({ type: "document", info: new Info({ policies: [], mcp: new ConfigMCP.Info({ servers: servers as never }) }) })]),
         Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(ROOT) } as never))),
         Layer.mock(Integration.Service, {
           revision: () => 0,
           transform: () => Effect.succeed({ dispose: Effect.void }),
-          connection: { active: unused, resolve: unused, key: unused, external: unused, activate: unused, update: unused, remove: unused, status: unused },
+          connection: { active: unused, resolve: unused, key: unused, external: unused, activate: unused, remove: unused, status: unused },
           oauth: { connect: unused, status: unused, complete: unused, cancel: unused },
           command: { connect: unused, status: unused, cancel: unused },
         } as never),

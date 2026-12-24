@@ -278,8 +278,9 @@ function isFirstPartyDocumentTool(facts: ToolFacts): boolean {
 function producedNothing(event: GroundingEvent, facts: ToolFacts): boolean {
   if (event.status === "error") return failureProducesNothing(facts)
   if (facts.identity.source !== "builtin" || facts.identity.name !== "shell") return false
-  const output = event.result.output as { status?: unknown; exit?: number; signal?: string; timeout?: boolean } | undefined
-  return output !== undefined && output.status !== "running" && ShellResult.notice(output) !== undefined
+  const run = event.result.metadata as { status?: unknown; exit?: number; signal?: string; timeout?: boolean; killed?: boolean } | undefined
+  if (run === undefined || run.status === "running") return false
+  return run.killed === true || ShellResult.notice({ exit: run.exit, signal: run.signal, timeout: run.timeout }) !== undefined
 }
 
 /** The failed calls that leave nothing behind: builtin shell / subagent / write / edit / patch, first-party document tools. */
@@ -363,7 +364,7 @@ export function attachNetFailure(
 /**
  * `execute.after` body (I-05 contract B, design upgrade-fewer-takeovers §4): a successful directory read carries the
  * directory card's data in 0.1.26's shape and key names (`metadata.display`, read by the frozen card's `dirDisplayOf`),
- * built from the read tool's structured listing (`ListPage`); the model text and `output` are not touched. Any other call,
+ * built from the read tool's structured listing (`DirectoryContent`); the model text and `output` are not touched. Any other call,
  * or a result that already has a `display`, is left as it is.
  */
 export function attachDirectoryDisplay(event: {
@@ -373,13 +374,13 @@ export function attachDirectoryDisplay(event: {
   result?: { output?: unknown; metadata?: Record<string, unknown> } & Record<string, unknown>
 }) {
   if (event.tool !== "read" || event.status !== "completed" || !event.result) return
-  const listing = event.result.output as { type?: unknown; entries?: unknown; truncated?: unknown } | undefined
-  if (listing?.type !== "list-page" || !Array.isArray(listing.entries) || event.result.metadata?.display !== undefined) return
-  const entries = listing.entries.map((entry) => (entry as { path?: unknown } | null)?.path)
+  const listing = event.result.output as { type?: unknown; entries?: unknown; next?: unknown } | undefined
+  if (listing?.type !== "directory" || !Array.isArray(listing.entries) || event.result.metadata?.display !== undefined) return
+  const entries: unknown[] = listing.entries
   if (!entries.every((entry): entry is string => typeof entry === "string")) return
   const input = (event.input ?? {}) as { path?: unknown; offset?: unknown }
   const offset = typeof input.offset === "number" && Number.isInteger(input.offset) && input.offset > 0 ? input.offset : 1
-  const truncated = listing.truncated === true
+  const truncated = listing.next !== undefined
   const display = {
     type: "directory" as const,
     path: input.path,

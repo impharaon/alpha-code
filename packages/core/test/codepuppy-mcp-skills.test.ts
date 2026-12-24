@@ -3,6 +3,7 @@
 // AC-02 SHA-256 consent that is revoked the moment a changed digest is observed.
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
+import os from "node:os"
 import { CLIENT_CAPABILITIES_META_KEY } from "@modelcontextprotocol/client"
 import { createMcpHandler, Server } from "@modelcontextprotocol/server"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
@@ -16,33 +17,35 @@ import {
   type SkillConsentCommand,
   type SkillConsentReply,
 } from "@opencode/util/codepuppy-skill-consent"
-import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { __resetCodePuppyBootstrapForTests, publishCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import { hostedConfigDocument } from "./fixture/codepuppy-bootstrap"
 import { isRecord } from "@opencode/util/record"
 import { Effect, Exit, Layer, Schedule, Stream } from "effect"
-import { ChildProcessSpawner } from "effect/process/ChildProcessSpawner"
 import z from "zod"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { ConfigMcpPlugin } from "@opencode/core/config/plugin/mcp"
 import { Credential } from "@opencode/core/credential"
-import { Environment } from "@opencode/core/environment/index"
 import { Form } from "@opencode/core/form"
 import { Integration } from "@opencode/core/integration"
 import { Location } from "@opencode/core/location"
 import { Mcp } from "@opencode/core/mcp/index"
-import { McpPool } from "@opencode/core/mcp/pool"
+import { Model } from "@opencode/core/model"
+import { Provider } from "@opencode/core/provider"
 import { McpSkills } from "@opencode/core/mcp/skills"
-import { Permission } from "@opencode/core/permission"
+import { PermissionPolicy } from "@opencode/core/permission/policy"
 import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Skill } from "@opencode/core/skill"
 import { SkillInstructions } from "@opencode/core/skill/instructions"
 import { State } from "@opencode/core/state"
 import { registerIntegrationPolicy } from "./fixture/policy"
+import { mcpServices } from "./fixture/codepuppy-mcp-services"
+import { hostEnvironmentLayer } from "./fixture/environment"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
-import { LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { languageModel } from "../../ai/test/lib/model"
 import { Agent } from "@opencode/core/agent"
 import { Database } from "@opencode/core/database/database"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
@@ -224,14 +227,6 @@ const inScope =
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.flatMap(Layer.build(layer), (context) => Effect.provide(effect, context))
 
-const hostEnvironmentLayer = Layer.effect(
-  Environment.Service,
-  Effect.gen(function* () {
-    const driver = Environment.makeLocalDriver(yield* ChildProcessSpawner)
-    return Environment.Service.of({ files: Environment.makeFiles(driver), spawner: driver.spawner })
-  }),
-).pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)))
-
 function mcpLayer(url: string, bound: { remote?: Skill.Remote }) {
   const unused = () => Effect.die("unused integration service")
   const config = new ConfigMCP.Remote({ type: "remote", url, oauth: false, protocol: "2026-07-28" })
@@ -251,7 +246,7 @@ function mcpLayer(url: string, bound: { remote?: Skill.Remote }) {
     Layer.provideMerge(Form.layer),
     Layer.provide(
       Layer.mergeAll(
-        McpPool.layer.pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+        mcpServices,
         Config.testLayer([
           new Document({ type: "document", info: new Info({ policies: [], mcp: new ConfigMCP.Info({ servers: { skills: config } }) }) }),
         ]),
@@ -274,7 +269,7 @@ function mcpLayer(url: string, bound: { remote?: Skill.Remote }) {
         Layer.mock(Integration.Service, {
           revision: () => 0,
           transform: () => Effect.succeed({ dispose: Effect.void }),
-          connection: { active: unused, resolve: unused, key: unused, external: unused, activate: unused, update: unused, remove: unused, status: unused },
+          connection: { active: unused, resolve: unused, key: unused, external: unused, activate: unused, remove: unused, status: unused },
           oauth: { connect: unused, status: unused, complete: unused, cancel: unused },
           command: { connect: unused, status: unused, cancel: unused },
         }),
@@ -305,6 +300,10 @@ const run = (body: (input: { server: Effect.Success<ReturnType<typeof skillsServ
     Effect.scoped(
       Effect.gen(function* () {
         store.clear()
+        // A hosted engine lists skills itself; an ordinary 2.6.7 one also lists them on connect, for its own offer.
+        __resetCodePuppyBootstrapForTests()
+        publishCodePuppyBootstrap(hostedConfigDocument(os.tmpdir()))
+        yield* Effect.addFinalizer(() => Effect.sync(__resetCodePuppyBootstrapForTests))
         const server = yield* skillsServer()
         const bound: { remote?: Skill.Remote } = {}
         const mcp = yield* Mcp.Service.pipe(inScope(mcpLayer(server.url, bound)))
@@ -415,7 +414,7 @@ describe("Skills over MCP (AC-01 / AC-02)", () => {
         server.state.served.set("skill://deploy/SKILL.md", original.replace("checklist", "rollback"))
         invalidated.length = 0
         const failed = yield* remote.load(id).pipe(Effect.flip)
-        expect(failed).toBeInstanceOf(Skill.LoadError)
+        expect(failed).toBeInstanceOf(Skill.RemoteLoadError)
         // §4.8: the contradiction revokes the consent at once, so the skill leaves the index.
         expect(invalidated).toEqual(["content-mismatch"])
         expect(yield* remote.descriptors()).toEqual([])
@@ -476,7 +475,7 @@ const instructionsLayer = (list: () => Skill.Descriptor[]) =>
   AppNodeBuilder.build(SkillInstructions.node, [
     Skill.node.replace(Layer.mock(Skill.Service, { descriptors: () => Effect.succeed(list()) })),
   ])
-const permissions: Permission.Ruleset = []
+const permissions = PermissionPolicy.fromRules([])
 
 describe("SkillInstructions index budget (AC-01)", () => {
   test("a budget omission never becomes a removal tombstone, and the discovery hint appears exactly once", async () => {
@@ -534,9 +533,10 @@ describe("SkillInstructions index budget (AC-01)", () => {
 describe("SessionContext skill index budget (#1894)", () => {
   const sessionID = SessionSchema.ID.make("ses_zero_window_index")
   const zeroWindow = Layer.mock(SessionRunnerModel.Service)({
+    select: () => Effect.succeed({ info: { ...Model.Info.default(Provider.ID.make("test"), Model.ID.make("no-window")), limit: { context: 0, output: 0 } }, variant: undefined }),
     resolve: () =>
       Effect.succeed(
-        SessionRunnerModel.resolved(LanguageModel.make({ id: "no-window", provider: "test", route: OpenAIChat.route }), {
+        SessionRunnerModel.resolved(languageModel({ id: "no-window", provider: "test", api: ChatCompletions }), {
           capabilities: { tools: true, input: ["text"], output: ["text"] },
           cost: [],
           limit: { context: 0, output: 0 },
@@ -551,7 +551,7 @@ describe("SessionContext skill index budget (#1894)", () => {
         Skill.node.replace(Layer.mock(Skill.Service, { descriptors: () => Effect.succeed(["alpha", "bravo"].map((id) => descriptor(id))) })),
         InstructionBuiltIns.node.replace(Layer.mock(InstructionBuiltIns.Service, { load: () => Effect.succeed(Instructions.empty) })),
         InstructionDiscovery.node.replace(
-          Layer.mock(InstructionDiscovery.Service, { project: true, global: true, load: () => Effect.succeed(Instructions.empty) }),
+          Layer.mock(InstructionDiscovery.Service, { project: true, global: true, claude: false, load: () => Effect.succeed(Instructions.empty) }),
         ),
         ReferenceInstructions.node.replace(Layer.mock(ReferenceInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })),
         McpInstructions.node.replace(Layer.mock(McpInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })),

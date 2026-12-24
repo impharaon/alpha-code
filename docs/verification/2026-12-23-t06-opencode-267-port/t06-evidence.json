@@ -1,0 +1,1002 @@
+{
+  "id": "VERIFY-2026-12-23-t06-opencode-267-port",
+  "refs": "impharaon/alpha-work#366",
+  "branch": "spike/t06-opencode-267-port",
+  "base": "6901d04a065630197b3fbd5612fdaffb2a9570f6",
+  "testedCommit": "f60b4717fda80fdc93e68a44a6a543e8039c1fae",
+  "upstream": {
+    "version": "2.6.7",
+    "commit": "adc701182843aa571988547015c31c3117d3b82f",
+    "mergeBase": "33f94fce967367888bd3108682b22d557c119102",
+    "mergeBaseEngine": "2.2.5",
+    "ancestryRecorded": false
+  },
+  "builtEngine": {
+    "path": "packages/ui-mac/dist-engine/engine.mjs",
+    "sha256": "b52b065a844f2f9605316a74758076c6604f6aa19896c758055cfe045a0b551f",
+    "bytes": 19596451
+  },
+  "verdict": "PARTIAL",
+  "productionSwitched": false,
+  "probe": {
+    "command": "bun docs/verification/2026-12-23-t06-opencode-267-port/probe/run.ts <out.json>",
+    "exitCode": 1,
+    "runtimes": [
+      {
+        "runtime": "node22",
+        "versions": {
+          "node": "22.22.3",
+          "v8": "12.4.254.21-node.56",
+          "modules": "127",
+          "sqlite": "3.51.3",
+          "openssl": "3.5.6",
+          "undici": "6.24.1"
+        },
+        "engine": "2.6.7",
+        "startMs": 2117,
+        "passed": 24,
+        "total": 26,
+        "failed": [
+          "a model turn through the AI SDK adapter streams its reply",
+          "MCP: tools/list answered, and a call through Code Mode asks and then reaches the server"
+        ],
+        "checks": [
+          {
+            "name": "a model turn through the AI SDK adapter streams its reply",
+            "ok": false,
+            "detail": {
+              "node": "22.22.3",
+              "promiseTry": "undefined",
+              "ok": false,
+              "error": "Cause([Fail(AI.Error: Promise.try is not a function (cause: AI.Error.Provider: Promise.try is not a function (cause: TypeError: Promise.try is not a function)))])"
+            }
+          },
+          {
+            "name": "startEngine() listens; onDispatch ran inside start()",
+            "ok": true,
+            "detail": {
+              "startMs": 2117
+            }
+          },
+          {
+            "name": "config injection",
+            "ok": true,
+            "detail": "ok"
+          },
+          {
+            "name": "Basic auth: 401 without and with a wrong password, 200 with it",
+            "ok": true,
+            "detail": [
+              401,
+              401,
+              200
+            ]
+          },
+          {
+            "name": "the built engine carries 2.6.7 and /api/info reports it",
+            "ok": true,
+            "detail": {
+              "compiled": "2.6.7",
+              "version": "2.6.7"
+            }
+          },
+          {
+            "name": "codepuppy.ext is active and so is every other plugin",
+            "ok": true,
+            "detail": {
+              "count": 59,
+              "notActive": []
+            }
+          },
+          {
+            "name": "plugins Code Puppy leaves out are absent",
+            "ok": true,
+            "detail": [
+              "opencode.tool.cross-session",
+              "opencode.tool.automation",
+              "opencode.tool.env-secret",
+              "opencode.models.dev"
+            ]
+          },
+          {
+            "name": "allowed project: its .codepuppy connector starts and connects",
+            "ok": true,
+            "detail": "connected"
+          },
+          {
+            "name": "project not allowed: the same connector is neither listed nor started",
+            "ok": true,
+            "detail": []
+          },
+          {
+            "name": "a project opencode.json is not read, allowed or not",
+            "ok": true,
+            "detail": [
+              "build",
+              "general",
+              "explore",
+              "compaction",
+              "title",
+              "summary",
+              "plan",
+              "docs",
+              "codepuppy-ask",
+              "t06-reference",
+              "codepuppy-readonly",
+              "codepuppy-unsandboxed"
+            ]
+          },
+          {
+            "name": "a credential named outside its listed position reads as empty in the built engine (I-20)",
+            "ok": true,
+            "detail": "REFERENCE[]"
+          },
+          {
+            "name": "session created on codepuppy-ask",
+            "ok": true,
+            "detail": {
+              "agent": "codepuppy-ask"
+            }
+          },
+          {
+            "name": "write + allow once: asked, then the file is written",
+            "ok": true,
+            "detail": {
+              "asked": [
+                "edit"
+              ],
+              "status": "completed"
+            }
+          },
+          {
+            "name": "write + reject: asked, nothing is written, the call ends in error",
+            "ok": true,
+            "detail": {
+              "modelRequests": 3,
+              "asked": [
+                "edit"
+              ],
+              "status": "error",
+              "error": {
+                "type": "tool.execution",
+                "message": "\n\nThis call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated."
+              }
+            }
+          },
+          {
+            "name": "shell + allow once: runs under the fence, cannot write outside the workspace",
+            "ok": true,
+            "detail": {
+              "asked": [
+                "shell"
+              ],
+              "status": "completed",
+              "metadata": {
+                "status": "completed",
+                "truncated": false,
+                "exit": 0,
+                "codepuppyDisplay": {
+                  "identity": {
+                    "source": "builtin",
+                    "origin": "",
+                    "name": "shell"
+                  },
+                  "technicalId": "shell",
+                  "authority": {
+                    "kind": "not-asserted"
+                  },
+                  "location": {
+                    "kind": "local"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "name": "PTY opens a real terminal, under the same fence",
+            "ok": true,
+            "detail": {
+              "status": 200
+            }
+          },
+          {
+            "name": "upstream automations are off (ADR-022)",
+            "ok": true,
+            "detail": {
+              "status": 403,
+              "json": {
+                "_tag": "ForbiddenError",
+                "message": "Automations are disabled. Set automations to true in config to enable them."
+              }
+            }
+          },
+          {
+            "name": "model request offers Code Mode and Code Puppy's own tools",
+            "ok": true,
+            "detail": {
+              "tools": [
+                "cloud_account_status",
+                "cloud_cancel",
+                "cloud_decide",
+                "cloud_dispatch",
+                "cloud_image_generate",
+                "cloud_status",
+                "cloud_video_understand",
+                "cloud_vision",
+                "cloud_web_fetch",
+                "cloud_web_search",
+                "codepuppy_access",
+                "codepuppy_diagnostics",
+                "codepuppy_document",
+                "codepuppy_echo",
+                "codepuppy_hub_create",
+                "codepuppy_hub_install",
+                "codepuppy_hub_search",
+                "codepuppy_hub_status",
+                "codepuppy_ping",
+                "codepuppy_reload",
+                "edit",
+                "glob",
+                "grep",
+                "question",
+                "read",
+                "shell",
+                "skill",
+                "subagent",
+                "todowrite",
+                "webfetch",
+                "websearch",
+                "write",
+                "execute"
+              ]
+            }
+          },
+          {
+            "name": "no upstream cross-session or automation tool reaches the model",
+            "ok": true,
+            "detail": null
+          },
+          {
+            "name": "MCP: tools/list answered, and a call through Code Mode asks and then reaches the server",
+            "ok": false,
+            "detail": {
+              "listed": "+-",
+              "called": "",
+              "asked": [],
+              "status": "error",
+              "error": {
+                "type": "unknown",
+                "message": "Cannot read properties of undefined (reading 'BYTES_PER_ELEMENT')"
+              }
+            }
+          },
+          {
+            "name": "SSE /api/event delivers session, permission and tool events",
+            "ok": true,
+            "detail": [
+              "agent.updated",
+              "command.updated",
+              "experimental.job.updated",
+              "integration.updated",
+              "mcp.resources.changed",
+              "mcp.status.changed",
+              "model.updated",
+              "permission.asked",
+              "permission.replied",
+              "plugin.updated",
+              "project.updated",
+              "provider.updated",
+              "pty.created",
+              "pty.exited",
+              "reference.updated",
+              "server.connected",
+              "session.created",
+              "session.execution.started",
+              "session.execution.succeeded",
+              "session.inbox.delivered",
+              "session.inbox.enqueued",
+              "session.instructions.updated",
+              "session.metadata.updated",
+              "session.step.ended",
+              "session.step.first-token",
+              "session.step.started",
+              "session.step.streamed",
+              "session.text.delta",
+              "session.text.ended",
+              "session.text.started",
+              "session.tool.called",
+              "session.tool.failed",
+              "session.tool.input.ended",
+              "session.tool.input.started",
+              "session.tool.progress",
+              "session.tool.success",
+              "session.usage.updated",
+              "shell.created",
+              "shell.exited",
+              "skill.updated",
+              "vcs.branch.updated",
+              "websearch.updated",
+              "worktree.resolved"
+            ]
+          },
+          {
+            "name": "close() with an approval still open: exit 0, port refused, no process left behind",
+            "ok": true,
+            "detail": {
+              "openApprovals": 1,
+              "exitCode": 0,
+              "signal": null,
+              "exitMs": 2042,
+              "close": {
+                "ok": true,
+                "ms": 2026
+              },
+              "children": [
+                "<home>/.hermes/node/bin/node --no-warnings <repo>/packages/ui-mac/node_modules/.cache/t06-probe-88R5f9/driver/execu",
+                "<home>/.bun-versions/1.4.4/bin/bun <repo>/packages/core/test/fixture/codepuppy-mcp-startup-stdio.ts",
+                "<home>/.bun-versions/1.4.4/bin/bun -e setInterval(() => {}, 1 << 30)"
+              ],
+              "orphans": [],
+              "portRefused": true
+            }
+          },
+          {
+            "name": "reopened session keeps its messages",
+            "ok": true,
+            "detail": {
+              "before": 22,
+              "after": 22,
+              "agent": "codepuppy-ask"
+            }
+          },
+          {
+            "name": "the interrupted call does not run by itself after the restart (ADR-022, N1)",
+            "ok": true,
+            "detail": {
+              "openApprovals": 0,
+              "fileWritten": false,
+              "modelRequests": 0,
+              "lastTool": "error"
+            }
+          },
+          {
+            "name": "continued turn sends the earlier history and gets a reply",
+            "ok": true,
+            "detail": {
+              "messagesSent": 25
+            }
+          },
+          {
+            "name": "second close(): exit 0, port refused, no process left behind",
+            "ok": true,
+            "detail": {
+              "exitCode": 0,
+              "signal": null,
+              "exitMs": 21,
+              "close": {
+                "ok": true,
+                "ms": 11
+              },
+              "children": [
+                "<home>/.hermes/node/bin/node --no-warnings <repo>/packages/ui-mac/node_modules/.cache/t06-probe-88R5f9/driver/execu"
+              ],
+              "orphans": [],
+              "portRefused": true
+            }
+          }
+        ]
+      },
+      {
+        "runtime": "electron24",
+        "versions": {
+          "node": "24.15.0",
+          "electron": "42.3.3",
+          "v8": "14.8.178.28-electron.0",
+          "modules": "146",
+          "sqlite": "3.51.3",
+          "openssl": "0.0.0",
+          "undici": "7.24.4"
+        },
+        "engine": "2.6.7",
+        "startMs": 978,
+        "passed": 26,
+        "total": 26,
+        "failed": [],
+        "checks": [
+          {
+            "name": "a model turn through the AI SDK adapter streams its reply",
+            "ok": true,
+            "detail": {
+              "node": "24.15.0",
+              "electron": "42.3.3",
+              "promiseTry": "function",
+              "ok": true,
+              "events": [
+                "text-start",
+                "text-delta",
+                "text-end",
+                "finish"
+              ]
+            }
+          },
+          {
+            "name": "startEngine() listens; onDispatch ran inside start()",
+            "ok": true,
+            "detail": {
+              "startMs": 978
+            }
+          },
+          {
+            "name": "config injection",
+            "ok": true,
+            "detail": "ok"
+          },
+          {
+            "name": "Basic auth: 401 without and with a wrong password, 200 with it",
+            "ok": true,
+            "detail": [
+              401,
+              401,
+              200
+            ]
+          },
+          {
+            "name": "the built engine carries 2.6.7 and /api/info reports it",
+            "ok": true,
+            "detail": {
+              "compiled": "2.6.7",
+              "version": "2.6.7"
+            }
+          },
+          {
+            "name": "codepuppy.ext is active and so is every other plugin",
+            "ok": true,
+            "detail": {
+              "count": 59,
+              "notActive": []
+            }
+          },
+          {
+            "name": "plugins Code Puppy leaves out are absent",
+            "ok": true,
+            "detail": [
+              "opencode.tool.cross-session",
+              "opencode.tool.automation",
+              "opencode.tool.env-secret",
+              "opencode.models.dev"
+            ]
+          },
+          {
+            "name": "allowed project: its .codepuppy connector starts and connects",
+            "ok": true,
+            "detail": "connected"
+          },
+          {
+            "name": "project not allowed: the same connector is neither listed nor started",
+            "ok": true,
+            "detail": []
+          },
+          {
+            "name": "a project opencode.json is not read, allowed or not",
+            "ok": true,
+            "detail": [
+              "build",
+              "general",
+              "explore",
+              "compaction",
+              "title",
+              "summary",
+              "plan",
+              "docs",
+              "codepuppy-ask",
+              "t06-reference",
+              "codepuppy-readonly",
+              "codepuppy-unsandboxed"
+            ]
+          },
+          {
+            "name": "a credential named outside its listed position reads as empty in the built engine (I-20)",
+            "ok": true,
+            "detail": "REFERENCE[]"
+          },
+          {
+            "name": "session created on codepuppy-ask",
+            "ok": true,
+            "detail": {
+              "agent": "codepuppy-ask"
+            }
+          },
+          {
+            "name": "write + allow once: asked, then the file is written",
+            "ok": true,
+            "detail": {
+              "asked": [
+                "edit"
+              ],
+              "status": "completed"
+            }
+          },
+          {
+            "name": "write + reject: asked, nothing is written, the call ends in error",
+            "ok": true,
+            "detail": {
+              "modelRequests": 3,
+              "asked": [
+                "edit"
+              ],
+              "status": "error",
+              "error": {
+                "type": "tool.execution",
+                "message": "\n\nThis call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated."
+              }
+            }
+          },
+          {
+            "name": "shell + allow once: runs under the fence, cannot write outside the workspace",
+            "ok": true,
+            "detail": {
+              "asked": [
+                "shell"
+              ],
+              "status": "completed",
+              "metadata": {
+                "status": "completed",
+                "truncated": false,
+                "exit": 0,
+                "codepuppyDisplay": {
+                  "identity": {
+                    "source": "builtin",
+                    "origin": "",
+                    "name": "shell"
+                  },
+                  "technicalId": "shell",
+                  "authority": {
+                    "kind": "not-asserted"
+                  },
+                  "location": {
+                    "kind": "local"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "name": "PTY opens a real terminal, under the same fence",
+            "ok": true,
+            "detail": {
+              "status": 200
+            }
+          },
+          {
+            "name": "upstream automations are off (ADR-022)",
+            "ok": true,
+            "detail": {
+              "status": 403,
+              "json": {
+                "_tag": "ForbiddenError",
+                "message": "Automations are disabled. Set automations to true in config to enable them."
+              }
+            }
+          },
+          {
+            "name": "model request offers Code Mode and Code Puppy's own tools",
+            "ok": true,
+            "detail": {
+              "tools": [
+                "cloud_account_status",
+                "cloud_cancel",
+                "cloud_decide",
+                "cloud_dispatch",
+                "cloud_image_generate",
+                "cloud_status",
+                "cloud_video_understand",
+                "cloud_vision",
+                "cloud_web_fetch",
+                "cloud_web_search",
+                "codepuppy_access",
+                "codepuppy_diagnostics",
+                "codepuppy_document",
+                "codepuppy_echo",
+                "codepuppy_hub_create",
+                "codepuppy_hub_install",
+                "codepuppy_hub_search",
+                "codepuppy_hub_status",
+                "codepuppy_ping",
+                "codepuppy_reload",
+                "edit",
+                "glob",
+                "grep",
+                "question",
+                "read",
+                "shell",
+                "skill",
+                "subagent",
+                "todowrite",
+                "webfetch",
+                "websearch",
+                "write",
+                "execute"
+              ]
+            }
+          },
+          {
+            "name": "no upstream cross-session or automation tool reaches the model",
+            "ok": true,
+            "detail": null
+          },
+          {
+            "name": "MCP: tools/list answered, and a call through Code Mode asks and then reaches the server",
+            "ok": true,
+            "detail": {
+              "listed": "+-+-",
+              "called": "echo\n",
+              "asked": [
+                "mcp:proj:echo"
+              ],
+              "status": "completed"
+            }
+          },
+          {
+            "name": "SSE /api/event delivers session, permission and tool events",
+            "ok": true,
+            "detail": [
+              "agent.updated",
+              "command.updated",
+              "experimental.job.updated",
+              "integration.updated",
+              "mcp.resources.changed",
+              "mcp.status.changed",
+              "model.updated",
+              "permission.asked",
+              "permission.replied",
+              "plugin.updated",
+              "project.updated",
+              "provider.updated",
+              "pty.created",
+              "pty.exited",
+              "reference.updated",
+              "server.connected",
+              "session.created",
+              "session.execution.started",
+              "session.execution.succeeded",
+              "session.inbox.delivered",
+              "session.inbox.enqueued",
+              "session.instructions.updated",
+              "session.metadata.updated",
+              "session.step.ended",
+              "session.step.first-token",
+              "session.step.started",
+              "session.step.streamed",
+              "session.text.delta",
+              "session.text.ended",
+              "session.text.started",
+              "session.tool.called",
+              "session.tool.failed",
+              "session.tool.input.ended",
+              "session.tool.input.started",
+              "session.tool.progress",
+              "session.tool.success",
+              "session.usage.updated",
+              "shell.created",
+              "shell.exited",
+              "skill.updated",
+              "vcs.branch.updated",
+              "websearch.updated",
+              "worktree.resolved"
+            ]
+          },
+          {
+            "name": "close() with an approval still open: exit 0, port refused, no process left behind",
+            "ok": true,
+            "detail": {
+              "openApprovals": 1,
+              "exitCode": 0,
+              "signal": null,
+              "exitMs": 2029,
+              "close": {
+                "ok": true,
+                "ms": 2018
+              },
+              "children": [
+                "<repo>/node_modules/.bun/electron@42.3.3+2b91fc17bf64bdfd/node_modules/electron/dist/Electron.app/Contents/MacOS/Electro",
+                "<home>/.bun-versions/1.4.4/bin/bun <repo>/packages/core/test/fixture/codepuppy-mcp-startup-stdio.ts",
+                "<home>/.bun-versions/1.4.4/bin/bun -e setInterval(() => {}, 1 << 30)"
+              ],
+              "orphans": [],
+              "portRefused": true
+            }
+          },
+          {
+            "name": "reopened session keeps its messages",
+            "ok": true,
+            "detail": {
+              "before": 22,
+              "after": 22,
+              "agent": "codepuppy-ask"
+            }
+          },
+          {
+            "name": "the interrupted call does not run by itself after the restart (ADR-022, N1)",
+            "ok": true,
+            "detail": {
+              "openApprovals": 0,
+              "fileWritten": false,
+              "modelRequests": 0,
+              "lastTool": "error"
+            }
+          },
+          {
+            "name": "continued turn sends the earlier history and gets a reply",
+            "ok": true,
+            "detail": {
+              "messagesSent": 25
+            }
+          },
+          {
+            "name": "second close(): exit 0, port refused, no process left behind",
+            "ok": true,
+            "detail": {
+              "exitCode": 0,
+              "signal": null,
+              "exitMs": 18,
+              "close": {
+                "ok": true,
+                "ms": 9
+              },
+              "children": [
+                "<repo>/node_modules/.bun/electron@42.3.3+2b91fc17bf64bdfd/node_modules/electron/dist/Electron.app/Contents/MacOS/Electro"
+              ],
+              "orphans": [],
+              "portRefused": true
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "node22Findings": [
+    {
+      "effect": "every Code Mode program fails",
+      "error": "Cannot read properties of undefined (reading 'BYTES_PER_ELEMENT')",
+      "cause": "psychoscript 0.20.0 requires Node >=24 and uses Float16Array",
+      "at": [
+        "packages/codemode/package.json:32",
+        "packages/ui-mac/dist-engine/engine.mjs:104171"
+      ]
+    },
+    {
+      "effect": "every model turn through the AI SDK adapter fails",
+      "error": "Promise.try is not a function",
+      "at": [
+        "packages/core/src/aisdk.ts:290",
+        "packages/core/src/aisdk.ts:291"
+      ],
+      "alsoUsedAt": [
+        "packages/core/src/mcp/socket-client.ts:64"
+      ]
+    }
+  ],
+  "rustHandshake": {
+    "cwd": "codepuppy-desktop",
+    "command": "CODEPUPPY_TEST_FULL_ENGINE=1 cargo test --offline --locked -p codepuppy-engine the_engine_of_this_repository -- --nocapture",
+    "exitCode": 0,
+    "passed": 1,
+    "failed": 0,
+    "filteredOut": 170,
+    "engine": "this tree's engine, started from source on Bun; not the packaged engine.mjs",
+    "filesChangedUnderCodepuppyDesktop": 0
+  },
+  "takeovers": {
+    "command": "bash docs/verification/2026-12-23-t06-opencode-267-port/probe/takeover-diff.sh",
+    "exitCode": 1,
+    "registered": 62,
+    "changed": 62,
+    "codepuppyOwned": 117,
+    "unregistered": 14,
+    "unregisteredFiles": [
+      "packages/core/test/fixture/npm-launch/LICENSE",
+      "packages/core/test/fixture/npm-launch/cmd-list.js",
+      "packages/core/test/fixture/npm-launch/get-bin-from-manifest.js",
+      "packages/core/test/fixture/npm-launch/installed-package-lock.json",
+      "packages/core/test/fixture/npm-launch/installed-package.json",
+      "packages/core/test/fixture/npm-launch/libnpmexec-LICENSE",
+      "packages/core/test/fixture/npm-launch/libnpmexec-package.json",
+      "packages/core/test/fixture/npm-launch/npm-cli.js",
+      "packages/core/test/fixture/npm-launch/npm-config-source.json.gz",
+      "packages/core/test/fixture/npm-launch/npm-package.json",
+      "packages/core/test/fixture/npm-launch/npm-source-helpers.json.gz",
+      "packages/core/test/fixture/npm-launch/npx-cli.js",
+      "packages/core/test/fixture/uv-requirements.json",
+      "packages/core/test/fixture/uv-tool-settings.ts"
+    ],
+    "note": "All 14 are added test fixtures already on origin/alpha; no upstream file is changed or deleted outside the register."
+  },
+  "checks": {
+    "command": "bin/check --static",
+    "runAtCommit": "123fa68432 plus the then-uncommitted authority-registry wording fix",
+    "exitCode": 1,
+    "seconds": 637.4,
+    "note": "Run once, as declared. [3/14] never finished on its own: the lane stopped the scan after 535 s.",
+    "steps": [
+      {
+        "step": "[1/14] north-star guard",
+        "ok": false,
+        "cause": "no audited merge commit: the guard compares with origin/alpha and reports the whole 2.6.7 import",
+        "equivalent": "probe/takeover-diff.sh: 62 takeovers changed, 0 upstream files changed or deleted outside the register, 14 added fixtures that are already on origin/alpha"
+      },
+      {
+        "step": "[native] architecture G1-G4",
+        "ok": true
+      },
+      {
+        "step": "[3/14] no literal NUL bytes",
+        "ok": false,
+        "cause": "same: upstream parent is still taken as 33f94fce96, so OpenCode's own binaries are scanned",
+        "equivalent": "python3 scripts/assert-no-nul-bytes.py --skip-identical-to adc701182843aa571988547015c31c3117d3b82f: exit 0, 4751 files, 0.6 s"
+      },
+      {
+        "step": "[4/14] typecheck",
+        "ok": true
+      },
+      {
+        "step": "[5/14] contract vendor lock",
+        "ok": true
+      },
+      {
+        "step": "[6/14] frontend design-system gate",
+        "ok": true
+      },
+      {
+        "step": "[7/14] seed assets",
+        "ok": true
+      },
+      {
+        "step": "[G11] effective architecture decisions",
+        "ok": true
+      },
+      {
+        "step": "[8/14] docs links",
+        "ok": false,
+        "cause": "same: 70 broken links, all in OpenCode's own Markdown (services/site, services, packages/desktop/vendor, packages/codemode, .opencode)",
+        "equivalent": "check-doc-links.py over the Markdown that differs from 2.6.7: exit 0"
+      },
+      {
+        "step": "[12/14] context-injection inventory",
+        "ok": true
+      },
+      {
+        "step": "[14/14] module size ratchet",
+        "ok": true
+      },
+      {
+        "step": "[static] cross-package census tests",
+        "ok": false,
+        "cause": "real: 56 unregistered direct file sites and 16 stale rows in scripts/execution-file-sites.tsv",
+        "equivalent": "fixed in f60b4717fd; the same three files and the authority registry rerun: 51 pass 0 fail, 5 pass 0 fail"
+      }
+    ],
+    "adr": {
+      "command": "python3 scripts/adr.py --check",
+      "exitCode": 0,
+      "output": "G11: 60 ADRs, 51 active clauses"
+    },
+    "nativeArchitecture": {
+      "command": "bun scripts/native-architecture/check.ts",
+      "exitCode": 0
+    },
+    "northStarGuard": {
+      "command": "bash scripts/north-star-guard.sh",
+      "exitCode": 1
+    },
+    "affectedTests": {
+      "command": "affected-tests --list",
+      "result": "all tests: packages/codemode/test/preload.ts changed (gate or declared global input)",
+      "fallback": "directly related files chosen by dependency search and named one by one"
+    }
+  },
+  "tests": [
+    {
+      "package": "packages/core",
+      "suites": "codepuppy-mcp-client, -runtime, -first-use, -oauth, codepuppy-connector-launch, codepuppy-local-launch",
+      "pass": 195,
+      "fail": 0
+    },
+    {
+      "package": "packages/core",
+      "suites": "config/reload, config/skill, skill, skill-discovery",
+      "pass": 51,
+      "fail": 0
+    },
+    {
+      "package": "packages/core",
+      "suites": "13 config suites",
+      "pass": null,
+      "fail": 10,
+      "note": "red by design: I-13 L3 remote config (5), #1560 command model priority (5); an 11th red was a real defect, fixed and rerun"
+    },
+    {
+      "package": "packages/core",
+      "suites": "environment, environments, permission, session-permission-decline, session-remove-permission, shell-cleanup, skill, skill-discovery",
+      "pass": null,
+      "fail": 60,
+      "note": "red by design: I-05 and I-13 saved approvals and session-row grants; the permission.test.ts reds are pinned by name"
+    },
+    {
+      "package": "packages/core",
+      "suites": "codepuppy-project-gate, codepuppy-config-sovereignty (AC3), gate-upgrade, discovery",
+      "pass": null,
+      "fail": 0,
+      "note": "earlier in the round"
+    },
+    {
+      "package": "packages/ext",
+      "suites": "policy/register-policy (AC3)",
+      "pass": 179,
+      "fail": 0
+    },
+    {
+      "package": "packages/ext",
+      "suites": "pinned upstream reds (5 scenario files), session-grant",
+      "pass": 11,
+      "fail": 0
+    },
+    {
+      "package": "packages/ext",
+      "suites": "policy/authority-registry",
+      "pass": 5,
+      "fail": 0,
+      "note": "every registered decision is held"
+    },
+    {
+      "package": "packages/ext",
+      "suites": "plugin-host",
+      "pass": 144,
+      "fail": 0,
+      "note": "earlier in the round"
+    },
+    {
+      "package": "packages/ai",
+      "suites": "codepuppy-auth-fail-closed",
+      "pass": 2,
+      "fail": 0,
+      "note": "131 of 138 entries driven, 0 offenders; earlier in the round"
+    },
+    {
+      "package": "packages/ui-mac",
+      "suites": "engine-cases (25 hosts, real engine)",
+      "pass": 25,
+      "fail": 0,
+      "note": "21 on the first run, 4 after fixes"
+    },
+    {
+      "package": "packages/ui-mac",
+      "suites": "20 engine scenario files",
+      "pass": null,
+      "fail": 0,
+      "note": "runner-mcp-startup and package-effect after fixes"
+    },
+    {
+      "package": "packages/ui-mac",
+      "suites": "client waits and their callers (6 files)",
+      "pass": 80,
+      "fail": 0
+    },
+    {
+      "package": "packages/ui-mac",
+      "suites": "engine-sync, engine-connection, PermissionDialog",
+      "pass": 152,
+      "fail": 0
+    },
+    {
+      "package": "packages/ui-mac",
+      "suites": "composer and workspace component suites, autocomplete, focus, i18n, ratchet",
+      "pass": 144,
+      "fail": 0
+    }
+  ],
+  "blockedOn": [
+    "ADR-037#switch: owner decision, own Issue, own PR, own ADR",
+    "ADR-022#schedule: owner confirmation that engine automations stay off",
+    "ADR-048#sovereignty: owner decision per held 2.6.7 capability"
+  ]
+}

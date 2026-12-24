@@ -8,7 +8,7 @@ import path from "node:path"
 import { buildInventory } from "./rpc"
 import { toolFacts, type IdentityInput } from "./identity"
 import type { ToolPolicySnapshot } from "./resolver"
-import { E, isolate, it, Location, mcpToolMark, Plugin, promisePlugin, publishPolicyAccount, ROOT, Rpc, Tool } from "./policy-host.cases"
+import { E, isolate, it, Location, mcpToolMark, PermissionPolicy, Plugin, promisePlugin, publishPolicyAccount, ROOT, Rpc, Tool } from "./policy-host.cases"
 import { policyWorkspace, registerPolicy } from "./index"
 import { createToolPolicyStore, defaultPolicyBaseDir } from "./resolver"
 
@@ -82,7 +82,7 @@ describe("Settings inventory", () => {
       const listed: any = yield* (yield* Rpc.Service).call("codepuppy.tool-policy", "inventory", {})
       const row = listed.services.flatMap((service: any) => service.tools).find((tool: any) => tool.canonical === "builtin::probe_write")
       expect(row.effective.state).toBe("disabled")
-      const executed = yield* (yield* (yield* Tool.Service).snapshot([{ action: "*", resource: "*", effect: "allow" }]))
+      const executed = yield* (yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([{ action: "*", resource: "*", effect: "allow" }])))
         .execute({ sessionID: "ses_inv", agent: "build", messageID: "msg_inv", call: { type: "tool-call", id: "call_inv", name: "probe_write", input: {} } })
         .pipe(Effect.exit)
       expect(Exit.isFailure(executed) && String((Cause.squash(executed.cause) as Error).message)).toContain("builtin::probe_write")

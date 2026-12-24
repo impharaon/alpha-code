@@ -114,18 +114,18 @@ export const RETIRED_PROVIDER_IDS: Readonly<Record<string, string>> = {
 }
 
 /**
- * `"<providerID>/<modelID>"`(+ 条目的 `variant`)→ 2.x `Model.Ref`,照上游 `modelSelection`(`core/src/v1/config/migrate.ts`,抄本;与上游归一化的对比在
- * engine-transforms.test.ts):model 不是这个形状(含 `#`)⇒ undefined,variant 随之不用;退役的 provider id 按引擎的规则改名;
- * variant 空串或含 `#` ⇒ 不带。
+ * `"<providerID>/<modelID>[#<variant>]"`(+ 条目的 `variant`)→ 2.x `Model.Ref`,照上游 `modelSelection`(`core/src/v1/config/migrate.ts`,抄本;与上游
+ * 归一化的对比在 engine-transforms.test.ts):model 不是这个形状 ⇒ undefined,variant 随之不用;退役的 provider id 按引擎的规则改名;
+ * model 自带的 `#<variant>`(OpenCode 2.6.7 起)优先于条目的 `variant`;variant 空串或含 `#` ⇒ 不带。
  */
 function modelRef(value: unknown, variant: unknown) {
-  if (typeof value !== "string" || !/^[^/#]+\/[^#]+$/.test(value)) return undefined
-  const slash = value.indexOf("/")
-  const providerID = value.slice(0, slash)
+  const [, providerID, id, embedded] = (typeof value === "string" && /^([^/#]+)\/([^#]+)(?:#([^#]+))?$/.exec(value)) || []
+  if (providerID === undefined || id === undefined) return undefined
+  const selected = embedded ?? variant
   return {
     providerID: RETIRED_PROVIDER_IDS[providerID] ?? providerID,
-    id: value.slice(slash + 1),
-    ...(typeof variant === "string" && variant.length > 0 && !variant.includes("#") ? { variant } : {}),
+    id,
+    ...(typeof selected === "string" && selected.length > 0 && !selected.includes("#") ? { variant: selected } : {}),
   }
 }
 

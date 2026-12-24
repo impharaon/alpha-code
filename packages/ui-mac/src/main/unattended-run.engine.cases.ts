@@ -126,7 +126,7 @@ beforeAll(async () => {
     languageStatusChanged: () => {},
     log: () => {},
   })
-  // SDK 与协议用法来自 core/test/mcp.test.ts:220-254,服务脚本只写进测试沙箱。
+  // SDK 与协议用法来自 OpenCode 2.2.5 的 core/test/mcp.test.ts:220-254,服务脚本只写进测试沙箱。
   const service = join(sandbox.root, "elicitor.ts")
   const core = join(import.meta.dir, "../../../core")
   writeFileSync(

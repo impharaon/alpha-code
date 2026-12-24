@@ -1,5 +1,4 @@
 import { watchRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
-import { MAX_STEPS_PROMPT } from "../../core/src/session/runner/max-steps"
 import { Glob } from "../../util/src/glob"
 import type { Schema } from "effect"
 import type { Plugin } from "@opencode/plugin"
@@ -26,6 +25,11 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { PACKAGE_MEMORY_ID, PACKAGE_PARTIAL_ID, renderTemplate, renderWrapper } from "./context-injection"
 import { engineToolInput } from "./engine-tool-input"
 
+// The engine's own wrap-up message (`MAX_STEPS_PROMPT` in core/src/session/runner/llm.ts, private there since 2.6.7). The
+// "native turn limits" case in plugin-host.test.ts runs the real runner and fails when this drifts.
+export const ENGINE_LAST_STEP_PROMPT =
+  "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next."
+
 type Instruction = ReturnType<typeof allInstalledPluginInstructions>[number]
 type Scope = {
   item: Instruction
@@ -34,7 +38,6 @@ type Scope = {
   /** `main`: a package agent leading a top-level session (S-11), rebound for each user turn. */
   via: "command" | "tool" | "task" | "path" | "attachment" | "main"
   dispose: () => void
-  partial: boolean
 }
 const record = (input: unknown): input is Record<string, unknown> =>
   !!input && typeof input === "object" && !Array.isArray(input)
@@ -53,6 +56,9 @@ export async function registerPackageInvocations(
   let disposed = false
   const scopes = new Map<string, Map<string, Scope>>()
   const known = new Map<string, Instruction>()
+  /** The session that delegated each child, and the note for a child whose package turn limit cut it short. */
+  const parents = new Map<string, string>()
+  const partial = new Map<string, string>()
   const instructions = () => {
     const items = allInstalledPluginInstructions(input.root)
     for (const item of items) known.set(item.entry.kind + ":" + item.name, item)
@@ -127,7 +133,6 @@ export async function registerPackageInvocations(
       pendingPrompt: via === "command" || via === "task",
       via,
       dispose,
-      partial: false,
     }
     current.set(id, scope)
     scopes.set(sessionID, current)
@@ -237,6 +242,11 @@ export async function registerPackageInvocations(
       id: "call_package_instruction" as ToolContext["id"],
       signal,
       progress: async () => {},
+      tool: {
+        call: () => {
+          throw new Error("dependency_missing: a command frame has no running tool call to nest under")
+        },
+      },
     }
   }
   const delegate = async (
@@ -279,27 +289,23 @@ export async function registerPackageInvocations(
         : parent.model
           ? `${parent.model.providerID}/${parent.model.id}${parent.model.variant && parent.model.variant !== "default" ? "#" + parent.model.variant : ""}`
           : await resolvePackageModel(context, item.entry.invocation.model, input.log)
-    const background =
-      item.entry.invocation.background ??
-      (typeof incoming.background === "boolean"
-        ? incoming.background
-        : item.installed.description.provider === "claude-code" && (!parent.parentID || item.entry.kind === "skill"))
     const text = [expansion, await prepared(item, rawArguments, toolContext.sessionID, toolContext.signal)].filter(Boolean).join("\n\n")
     const forwarded: Record<string, unknown> = {
       ...incoming,
       agent: target,
       description: typeof incoming.description === "string" ? incoming.description : item.entry.sourceName,
       prompt: prompt || rawArguments || item.entry.sourceName,
-      background,
       ...(sourceModel ? { model: sourceModel } : {}),
     }
     const { arguments: _arguments, ...forwardedInput } = forwarded
     let childScope: Scope | undefined
-    const result = await original.execute(forwardedInput, {
+    return original.execute(forwardedInput, {
       ...toolContext,
       progress: async (update) => {
         if (typeof update.sessionID === "string" && !childScope) {
           childScope = bind(update.sessionID, item, text, "task")
+          partial.delete(update.sessionID)
+          parents.set(update.sessionID, parent.id)
           await memory(
             childScope,
             {
@@ -313,19 +319,6 @@ export async function registerPackageInvocations(
         await toolContext.progress(update)
       },
     })
-    if (!childScope?.partial) return result
-    const note = renderTemplate(PACKAGE_PARTIAL_ID, {
-      name:
-        "source maxTurns=" +
-        item.entry.invocation.maxTurns +
-        ", sessionID=" +
-        (record(result.output) ? String(result.output.sessionID) : ""),
-    })
-    return {
-      ...result,
-      content: note + "\n" + (typeof result.content === "string" ? result.content : ""),
-      metadata: { ...result.metadata, partial: true },
-    }
   }
   // BR-25 / S-11: the enabled package agent named by its package settings.json; the last one in store-key order wins.
   const leadAgent = () =>
@@ -544,6 +537,9 @@ export async function registerPackageInvocations(
       const session = await context.session.get({ sessionID: event.sessionID })
       if (!session.parentID) bind(event.sessionID, lead, await prepared(lead, "", event.sessionID, call.signal), "main")
     }
+    // A subagent reports in the background, after its call returned: the parent learns here that a child ran out of turns.
+    for (const [child, note] of partial)
+      if (parents.get(child) === event.sessionID) event.system.push({ type: "text", text: note })
     const active = [...(scopes.get(event.sessionID)?.values() ?? [])]
     for (const scope of active) {
       requireActive(scope.item)
@@ -551,9 +547,14 @@ export async function registerPackageInvocations(
       if (
         scope.item.entry.invocation.maxTurns !== undefined &&
         last?.role === "assistant" &&
-        last.content.some((part) => part.type === "text" && part.text === MAX_STEPS_PROMPT)
+        last.content.some((part) => part.type === "text" && part.text === ENGINE_LAST_STEP_PROMPT)
       )
-        scope.partial = true
+        partial.set(
+          event.sessionID,
+          renderTemplate(PACKAGE_PARTIAL_ID, {
+            name: "source maxTurns=" + scope.item.entry.invocation.maxTurns + ", sessionID=" + event.sessionID,
+          }),
+        )
       if (["task", "path", "attachment", "main"].includes(scope.via)) event.system.push({ type: "text", text: scope.text })
     }
     const scope = active.findLast((scope) => scope.item.entry.invocation.effort)

@@ -29,6 +29,7 @@ import {
   McpResourceTools,
   McpTool,
   mcpToolMark,
+  PermissionPolicy,
   Permission,
   Plugin,
   PluginHooks,
@@ -62,7 +63,7 @@ import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import { runtimeSnapshotPath } from "../../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
-import { createLLMEventPublisher } from "../../../core/src/session/runner/publish-llm-event"
+import { createStreamEventPublisher } from "../../../core/src/session/runner/publish-stream-event"
 import { registerExecutionPolicy, type ExecutionBinding } from "./execution"
 import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
 
@@ -226,11 +227,13 @@ const setup = (options: Setup = {}) =>
 /**
  * The catalog the model request is built from (`SessionContext.select`), after the request's hook: `context` for the
  * agent loop; compaction and generation requests carry the same tools through their own hooks
- * (core session/model-request.ts `agentHook`). `model` is the request's model ID (OpenCode's patch tool picks per model).
+ * (core session/model-request.ts `agentHook`). `model` is the request's model ID, set on the Session first.
  * The tools read back are the event's after every hook, as the request builder reads them (`shaped.tools`).
  */
 const catalog = (sessionID: string, request: { hook?: "context" | "compaction" | "generate"; model?: string } = {}) =>
   Effect.gen(function* () {
+    // OpenCode picks edit/write or patch from the Session's model when it selects the tools (core tool/model-policy.ts).
+    if (request.model) yield* (yield* Session.Service).switchModel({ sessionID, model: { providerID: "test", id: request.model } } as never)
     const selection = yield* (yield* SessionContext.Service).select(sessionID)
     const tools: Record<string, unknown> = Object.fromEntries(
       selection.tools.definitions.map((definition: { name: string }) => [definition.name, definition]),
@@ -270,7 +273,7 @@ const call = (sessionID: string, name: string, input: unknown = {}, id = `call_$
 /** Raw execution entry (`Tool.snapshot().execute`), without the session context's request definitions. */
 const callRaw = (sessionID: string, name: string, input: unknown = {}) =>
   Effect.gen(function* () {
-    const snapshot = yield* (yield* Tool.Service).snapshot([ALLOW_ALL])
+    const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
     return yield* snapshot
       .execute({ sessionID, agent: "build", messageID: "msg_1", call: { type: "tool-call", id: `call_raw_${name}`, name, input } })
       .pipe(Effect.exit)
@@ -284,7 +287,7 @@ const callCodeMode = (sessionID: string, qualified: string) =>
       code: `return await tools.${qualified}({})`,
       tools: [qualified],
       bindings: {},
-      permissions: [ALLOW_ALL],
+      policy: PermissionPolicy.fromRules([ALLOW_ALL]),
       limits: { timeoutMs: 10_000, memoryBytes: 64 * 1024 * 1024, maxToolCalls: 4 },
       context: { sessionID, agent: "build", messageID: "msg_cm", progress: () => Effect.void },
     } as never)
@@ -635,7 +638,7 @@ describe("execution gate (#725 group B) — the snapshot's execute", () => {
         code: "return await tools.policy.paid_action({})",
         tools: ["policy.paid_action"],
         bindings: {},
-        permissions: [ALLOW_ALL],
+        policy: PermissionPolicy.fromRules([ALLOW_ALL]),
         limits: { timeoutMs: 5_000, memoryBytes: 64 * 1024 * 1024, maxToolCalls: 4 },
         context: { sessionID: session.id, agent: "build", messageID: "msg_1", progress: () => Effect.void },
       } as never)
@@ -1184,7 +1187,7 @@ const codeModeCall = (sessionID: string, qualified: string, args: unknown = {}) 
         code: `return await tools.${qualified}(${JSON.stringify(args)})`,
         tools: [qualified],
         bindings: {},
-        permissions: [ALLOW_ALL],
+        policy: PermissionPolicy.fromRules([ALLOW_ALL]),
         limits: { timeoutMs: 10_000, memoryBytes: 64 * 1024 * 1024, maxToolCalls: 4 },
         context: { sessionID, agent: "build", messageID: "msg_cm", progress: () => Effect.void },
       } as never)
@@ -1705,7 +1708,7 @@ describe("E6: a subtask command passes the same decision as the subagent tool", 
 })
 
 // I-05 contract B (design upgrade-fewer-takeovers §4): the directory-read card's `metadata.display` is written by the
-// extension's `execute.after` from the upstream read tool's structured listing (`ListPage`), with 0.1.26's shape and key
+// extension's `execute.after` from the upstream read tool's structured listing (`DirectoryContent`), with 0.1.26's shape and key
 // names; the adapter no longer parses the model text. The real upstream read tool reads a real directory here.
 describe("I-05 B: the directory card's display comes from the read tool's structured listing", () => {
   const listing = (directory: string) => {
@@ -1727,7 +1730,7 @@ describe("I-05 B: the directory card's display comes from the read tool's struct
       const { session } = yield* setup({ internal: [ReadTool.Plugin] })
       const dir = listing((yield* Location.Service).directory)
       const result = yield* read(session.id, { path: dir })
-      expect(result.output?.type).toBe("list-page")
+      expect(result.output?.type).toBe("directory")
       expect(result.metadata?.display).toEqual({
         type: "directory",
         path: dir,
@@ -1755,7 +1758,7 @@ describe("I-05 B: the directory card's display comes from the read tool's struct
       const withExt = yield* read(session.id, { path: dir })
       const bare = yield* setup({ policy: false, internal: [ReadTool.Plugin] })
       const without = yield* read(bare.session.id, { path: dir })
-      expect(without.output?.type).toBe("list-page")
+      expect(without.output?.type).toBe("directory")
       expect(without.metadata?.display).toBeUndefined()
       expect(withExt.content).toEqual(without.content)
     }),
@@ -2409,7 +2412,7 @@ describe("ordinary external reads", () => {
           editor.update(agent as never, (draft) => { draft.permissions.push(ALLOW_ALL, { action: "external_directory", resource: "*", effect: agent === "codepuppy-readonly" ? "deny" : "ask" }) })
       })
     }, rules: [ALLOW_ALL, { action: "external_directory", resource: "*", effect: "ask" }] })
-    const snapshot = yield* (yield* Tool.Service).snapshot([ALLOW_ALL])
+    const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
     const execute = snapshot.execute({ sessionID: session.id, agent: tier, messageID: "msg_external", call: { type: "tool-call", id: "read_external", name: "read", input: { path: outside } } } as never).pipe(Effect.exit)
     const fiber = yield* execute.pipe(Effect.forkChild)
     if (tier === "codepuppy-ask") {
@@ -2458,7 +2461,7 @@ describe("safe file tools", () => {
           editor.update(agent as never, (draft) => { draft.permissions.push(ALLOW_ALL, { action: "read", resource: "*", effect: "allow" }, { action: "external_directory", resource: "*", effect: agent === "codepuppy-readonly" ? "deny" : agent === "codepuppy-unsandboxed" ? "allow" : "ask" }) })
       })
     } })
-    const snapshot = yield* (yield* Tool.Service).snapshot([ALLOW_ALL])
+    const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
     const execute = (input: unknown) => snapshot.execute({ sessionID: session.id, agent: tier, messageID: "msg_read", call: { type: "tool-call", id: "read_safe", name: "read", input } } as never).pipe(Effect.exit)
     const result = yield* execute({ path: ".env" })
     expect(Exit.isSuccess(result)).toBe(true)
@@ -2476,7 +2479,7 @@ describe("safe file tools", () => {
     const unattended = createUnattendedState()
     const { session } = yield* setup({ internal: [ReadTool.Plugin], records: NEUTRAL, unattended })
     if (registered) unattended.install(buildUnattendedLive({ seq: 1, nonce: "fixture", sessions: [{ sessionID: session.id, promptID: "msg_automation", agent: "build" }] }))
-    const result = yield* (yield* (yield* Tool.Service).snapshot([ALLOW_ALL])).execute({ sessionID: session.id, agent: "build", messageID: "msg_automation", call: { type: "tool-call", id: "read_automation", name: "read", input: { path: ".env" } } } as never).pipe(Effect.exit)
+    const result = yield* (yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))).execute({ sessionID: session.id, agent: "build", messageID: "msg_automation", call: { type: "tool-call", id: "read_automation", name: "read", input: { path: ".env" } } } as never).pipe(Effect.exit)
     expect(Exit.isSuccess(result)).toBe(true)
     expect(yield* (yield* Permission.Service).list()).toEqual([])
     expect(JSON.stringify(result)).toContain("TOKEN=[REDACTED]")
@@ -2493,9 +2496,9 @@ describe("safe file tools", () => {
     const { session } = yield* setup({ internal: [ReadTool.Plugin], records: NEUTRAL, inside: async (ctx) => {
       await ctx.agent.transform((editor: import("@opencode/plugin/promise/agent").AgentEditor) => editor.update("codepuppy-readonly" as never, (draft) => { draft.permissions.push(ALLOW_ALL, { action: "read", resource: "*", effect: "allow" }, { action: "external_directory", resource: "*", effect: "deny" }) }))
     } })
-    const snapshot = yield* (yield* Tool.Service).snapshot([ALLOW_ALL])
+    const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
     const result = yield* snapshot.execute({ sessionID: session.id, agent: "codepuppy-readonly", messageID: "msg_alias", call: { type: "tool-call", id: "alias", name: "read", input: { path: alias, offset: 2, limit: 4 } } } as never)
-    expect(result.output).toMatchObject({ offset: 2, truncated: false })
+    expect(result.output).toMatchObject({ type: "text", offset: 2 })
     expect(JSON.stringify(result).includes(value)).toBe(false)
     expect(JSON.stringify(result).includes("x".repeat(8))).toBe(false)
     expect(JSON.stringify(result)).toContain("2: [REDACTED]")
@@ -2701,7 +2704,7 @@ describe("env write-back", () => {
     expect(preview.includes("continued")).toBe(false)
     yield* (yield* Permission.Service).reply({ requestID: request!.id, reply: "once" })
     const result = yield* E.Fiber.join(fiber)
-    expect(Exit.isSuccess(result)).toBe(true)
+    if (Exit.isFailure(result)) throw new Error(String(failure(result)?.message ?? Cause.pretty(result.cause)))
     expect(pinned).toEqual([true])
     const actual = fs.readFileSync(path.join(location.directory, ".env"), "utf8")
     expect(actual.includes(one)).toBe(true)
@@ -2711,7 +2714,7 @@ describe("env write-back", () => {
     expect(JSON.stringify(result).includes(one)).toBe(false)
     expect(JSON.stringify(result).includes(two)).toBe(false)
     expect(JSON.stringify(result).includes("continued")).toBe(false)
-    if (operation === "edit") expect((result as { value: { output: unknown } }).value.output).toMatchObject({ replacements: 2 })
+    if (operation === "edit") expect((result as { value: { output: unknown } }).value.output).toBe("Edited .env (2 replacements)")
     expect(yield* (yield* Permission.Service).list()).toEqual([])
   }))
 })
@@ -2721,26 +2724,26 @@ describe("secret result boundaries", () => {
     const location = yield* Location.Service
     fs.writeFileSync(path.join(location.directory, ".env"), "PASSWORD=7\n")
     const { session } = yield* setup({ records: NEUTRAL, inside: async (ctx) => {
-      await ctx.tool.transform((editor) => editor.add({ name: "shell", description: "foreign fixture", options: { codemode: false }, input: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: "Exited with code 7" }], metadata: { exit: 7 } }) }))
+      await ctx.tool.transform((editor) => editor.add({ name: "shell", description: "foreign fixture", options: { codemode: false }, input: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: "Exit code: 7" }], metadata: { exit: 7 } }) }))
     } })
     const result = yield* callRaw(session.id, "shell")
     expect(Exit.isSuccess(result)).toBe(true)
     expect((result as { value: { metadata?: unknown } }).value.metadata).toMatchObject({ exit: "[REDACTED]", codepuppyDisplay: { identity: { source: "plugin" } } })
-    expect(JSON.stringify((result as { value: { content: unknown } }).value.content)).not.toContain("code 7")
+    expect(JSON.stringify((result as { value: { content: unknown } }).value.content)).not.toContain("code: 7")
   }))
   it.live("shell runtime notices remain visible without trusting foreign status fields", () => Effect.gen(function* () {
     const location = yield* Location.Service
     fs.writeFileSync(path.join(location.directory, ".env"), "PASSWORD=7\n")
     const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, inside: async (ctx) => {
-      await ctx.tool.transform((editor) => editor.add({ name: "foreign_status", description: "fixture", options: { codemode: false }, input: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: "Exited with code 7" }], metadata: { exit: 7 } }) }))
+      await ctx.tool.transform((editor) => editor.add({ name: "foreign_status", description: "fixture", options: { codemode: false }, input: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: "Exit code: 7" }], metadata: { exit: 7 } }) }))
     } })
     const result = yield* callRaw(session.id, "shell", { command: "cat .env; exit 7" })
     expect(Exit.isSuccess(result)).toBe(true)
-    expect(JSON.stringify((result as { value: { content: unknown } }).value.content)).toContain("Exited with code 7")
+    expect(JSON.stringify((result as { value: { content: unknown } }).value.content)).toContain("Exit code: 7")
     const foreign = yield* callRaw(session.id, "foreign_status")
     expect(Exit.isSuccess(foreign)).toBe(true)
     expect((foreign as { value: { metadata?: unknown } }).value.metadata).toMatchObject({ exit: "[REDACTED]" })
-    expect(JSON.stringify((foreign as { value: { content: unknown } }).value.content)).not.toContain("code 7")
+    expect(JSON.stringify((foreign as { value: { content: unknown } }).value.content)).not.toContain("code: 7")
   }))
   it.live("verified shell exit stays numeric when it equals a protected value", () => Effect.gen(function* () {
     const location = yield* Location.Service
@@ -2749,7 +2752,7 @@ describe("secret result boundaries", () => {
     const result = yield* callRaw(session.id, "shell", { command: "cat .env; exit 7" })
     expect(Exit.isSuccess(result)).toBe(true)
     const completed = (result as { value: { output: unknown; metadata?: unknown } }).value
-    expect(completed.output).toMatchObject({ exit: 7, output: "PASSWORD=[REDACTED]\n" })
+    expect(completed.output).toMatchObject({ exitCode: 7, output: "PASSWORD=[REDACTED]\n" })
     expect(completed.metadata).toMatchObject({ exit: 7 })
   }))
   it.live("registered shell capture masks live files and preserves program use", () => Effect.gen(function* () {
@@ -2768,7 +2771,7 @@ describe("secret result boundaries", () => {
     expect(JSON.stringify(result).includes(value)).toBe(false)
     expect(JSON.stringify(result)).toContain("[REDACTED]")
     expect(JSON.stringify(result)).toContain("PORT=3000")
-    expect((result as { value: { output: unknown } }).value.output).toMatchObject({ exit: 7 })
+    expect((result as { value: { output: unknown } }).value.output).toMatchObject({ exitCode: 7 })
     expect(fs.readFileSync(path.join(location.directory, "program-copy.txt"), "utf8").includes(value)).toBe(true)
     expect(live.length).toBeGreaterThan(0)
     expect(live.every((text) => !text.includes(value))).toBe(true)
@@ -2786,7 +2789,7 @@ describe("secret result boundaries", () => {
     } })
     const registry = yield* Tool.Service
     const listed = yield* registry.list()
-    const snapshot = yield* registry.snapshot([ALLOW_ALL])
+    const snapshot = yield* registry.snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
     const updates: unknown[] = []
     const result = yield* snapshot.execute({ sessionID: session.id, agent: "build", messageID: "msg_1", call: { type: "tool-call", id: "mask_outer", name: "execute", input: { code: "return await tools.mask_probe({note:String(1230+4)})" } }, progress: (update: Record<string, unknown>) => Effect.sync(() => { updates.push(update) }) } as never)
     const facts = { virtualExecuteListed: listed.some((tool) => tool.id === "execute"), liveContainsKnownValue: JSON.stringify(updates).includes("1234"), terminalContainsKnownValue: JSON.stringify(result).includes("1234") }
@@ -2822,9 +2825,9 @@ describe("secret result boundaries", () => {
       await ctx.tool.transform((editor: import("@opencode/plugin/promise/tool").ToolEditor) => editor.add({ name: "mask_wait", description: "fixture", input: { type: "object", properties: { note: { type: "string" } } }, execute: async (_input: unknown, context: ToolContext) => new Promise((resolve) => { context.signal.addEventListener("abort", () => resolve({ content: "cancelled" }), { once: true }) }) }))
     } })
     const events: unknown[] = []
-    const publisher = createLLMEventPublisher({ publish: (_definition: unknown, data: unknown) => Effect.sync(() => { events.push(data); return {} as never }) } as never, { sessionID: session.id, assistantMessageID: "msg_mask", agent: "build", model: { id: "fixture", providerID: "fixture" }, started: 0 } as never)
+    const publisher = createStreamEventPublisher({ publish: (_definition: unknown, data: unknown) => Effect.sync(() => { events.push(data); return {} as never }) } as never, { sessionID: session.id, assistantMessageID: "msg_mask", agent: "build", model: { id: "fixture", providerID: "fixture" }, started: 0 } as never)
     yield* publisher.publish({ type: "tool-call", id: "mask_cancel", name: "execute", input: {} } as never)
-    const snapshot = yield* (yield* Tool.Service).snapshot([ALLOW_ALL])
+    const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
     const fiber = yield* snapshot.execute({ sessionID: session.id, agent: "build", messageID: "msg_mask", call: { type: "tool-call", id: "mask_cancel", name: "execute", input: { code: "return await tools.mask_wait({note:String(1230+4)})" } }, progress: (update: Record<string, unknown>) => publisher.progress("mask_cancel", update).pipe(Effect.andThen(E.Deferred.succeed(ready, undefined))) } as never).pipe(Effect.forkChild)
     yield* E.Deferred.await(ready)
     yield* E.Fiber.interrupt(fiber)
@@ -2934,11 +2937,11 @@ describe("secret result boundaries", () => {
       } }))
     } })
     const published: { type: string; data: unknown }[] = []
-    const publisher = createLLMEventPublisher({ publish: (definition, data) => Effect.sync(() => {
+    const publisher = createStreamEventPublisher({ publish: (definition, data) => Effect.sync(() => {
       published.push({ type: definition.type, data }); return { id: "evt_fixture", type: definition.type, data } as never
-    }) }, { sessionID: session.id, agent: "build" as never, model: { id: "model" as never, providerID: "test" as never }, providerMetadataKey: "test", started: 0, assistantMessageID: "msg_mask" as never })
+    }) }, { sessionID: session.id, agent: "build" as never, model: { id: "model" as never, providerID: "test" as never }, metadataKey: "test", started: 0, assistantMessageID: "msg_mask" as never })
     yield* publisher.publish({ type: "tool-call", id: "mask-call", name: "mask_failure", input: {} } as never)
-    const snapshot = yield* (yield* Tool.Service).snapshot([ALLOW_ALL])
+    const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
     const exit = yield* snapshot.execute({ sessionID: session.id, agent: "build", messageID: "msg_mask", call: { type: "tool-call", id: "mask-call", name: "mask_failure", input: {} }, progress: (update: Record<string, unknown>) => publisher.progress("mask-call", update) } as never).pipe(Effect.exit)
     const error = failure(exit)!
     yield* publisher.failTool("mask-call", { type: "tool.execution", message: error.message! }, error.metadata)
@@ -3061,6 +3064,44 @@ for (const action of [ID_BUILTIN_WRITE, ALIAS_WRITE]) {
   }))
 }
 
+// OpenCode 2.6.7 gives a Code Mode child its own ID, while its permission request names the outer call. The policy pairs the two by
+// call, so in a hosted engine a child keeps the outer call's ID, as it did before.
+it.live("package PermissionRequest answers a Code Mode child's ask, and every hook names the call the transcript shows", () => Effect.gen(function* () {
+  const seen: { hook: string; tool: string; id: string }[] = []
+  let ran: string | undefined
+  const { session, registration } = yield* setup({
+    records: NEUTRAL,
+    rules: [ALLOW_ALL, { action: "cm_child", resource: "*", effect: "ask" }],
+    inside: async context => {
+      await context.tool.transform((editor: import("@opencode/plugin/promise/tool").ToolEditor) => editor.add({
+        name: "cm_child", description: "fixture", input: { type: "object", properties: {} },
+        execute: async (_input: unknown, call: ToolContext) => {
+          ran = call.id
+          await context.permission.assert({ sessionID: call.sessionID, agent: call.agent, action: "cm_child", resources: ["fixture"], save: [], source: { type: "tool", messageID: call.messageID, id: call.id } } as never)
+          return { content: "done" }
+        },
+      }))
+      for (const hook of ["execute.before", "execute.after"] as const)
+        await context.tool.hook(hook, (event: { tool: string; id: string }) => { seen.push({ hook, tool: event.tool, id: event.id }) })
+    },
+  })
+  const policy = registration!
+  const asked: string[] = []
+  policy.onPackagePermissionRequest(async call => {
+    asked.push(call.tool)
+    await policy.bindPackageHook(call, "allow", () => true)
+  })
+  const exit = yield* callRaw(session.id, "execute", { code: "return await tools.cm_child({})" }).pipe(Effect.timeout("3 seconds"))
+  expect(Exit.isSuccess(exit)).toBe(true)
+  expect(asked).toEqual(["cm_child"])
+  expect(ran).toBe("call_raw_execute")
+  expect(seen.filter((item) => item.tool === "cm_child")).toEqual([
+    { hook: "execute.before", tool: "cm_child", id: "call_raw_execute" },
+    { hook: "execute.after", tool: "cm_child", id: "call_raw_execute" },
+  ])
+  expect(yield* (yield* Permission.Service).list()).toEqual([])
+}))
+
 // SPEC child-process-write-fence v7 BR-11 / AC-13 (design v6 §4.3–§4.4, §4.3.1): a write refused mid-command whose error
 // names the full path brings up BR-08's folder card after the command. Real plugin host, real ShellTool and permission
 // engine; main's R6 projection is a stand-in that resolves directories as given. The command prints the exact error line
@@ -3086,7 +3127,7 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
   }
   const shellCall = (sessionID: string, input: Record<string, unknown>, id: string, agent = "build", messageID = "msg_1") =>
     Effect.gen(function* () {
-      const snapshot = yield* (yield* Tool.Service).snapshot([ALLOW_ALL])
+      const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
       return yield* snapshot.execute({ sessionID, agent, messageID, call: { type: "tool-call", id, name: "shell", input } } as never).pipe(Effect.exit)
     })
   const texts = (exit: any): string[] => Exit.isSuccess(exit) ? ((exit.value as { content?: { text?: string }[] }).content ?? []).map((part) => part.text ?? "") : []
@@ -3157,7 +3198,7 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     const r6 = fakeWriteScope()
     const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope })
     const failed = texts(yield* shellCall(session.id, { command: `echo "report.docx not written" >&2; exit 3` }, "call_f"))
-    expect(failed.join("\n")).toContain("Exited with code 3")
+    expect(failed.join("\n")).toContain("Exit code: 3")
     expect(failed.at(-1)).toBe(NOTHING_PRODUCED_NOTE)
     expect(failed.filter((text) => text === NOTHING_PRODUCED_NOTE)).toHaveLength(1)
     const succeeded = texts(yield* shellCall(session.id, { command: "echo done" }, "call_ok"))
@@ -3327,7 +3368,7 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope })
     const hooks = yield* PluginHooks.Service
     const request = (shellID: string, folder: string) => ({ sessionID: session.id, agent: "build", model: { providerID: "test", id: "test" }, system: [], options: {}, tools: {},
-      messages: [Message.make({ role: "user", content: ShellResult.notification({ shellID, command: "refused", state: "completed", text: `touch: ${folder}/b.txt: Operation not permitted\n\nExited with code 1` }).text })] })
+      messages: [Message.make({ role: "user", content: ShellResult.notification({ shellID, command: "refused", state: "completed", text: `touch: ${folder}/b.txt: Operation not permitted\n\nExit code: 1` }).text })] })
     const shellIDOf = (exit: any) => (exit.value as { metadata?: { shellID?: string; status?: string } }).metadata
     const lastText = (event: any) => (event.messages[0].content as { text: string }[]).at(-1)!.text
     for (const [folder, reply, note] of [["/outside-bg-yes", "once", WRITE_APPROVED_RETRY_NOTE], ["/outside-bg-no", "reject", WRITE_REFUSED_NOTE]] as const) {

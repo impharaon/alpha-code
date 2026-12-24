@@ -1074,7 +1074,7 @@ describe("#934(#879 R1 Minor-3)— AC5 确定标记补齐:副行字段脱敏失�
 describe("#1214 AC2 — 审批超时分类:真引擎 UnansweredError 驱动,降级卡出确定结局", () => {
   test("真引擎 UnansweredError 的 message → mcp 降级卡 askTimedOut=true,错误原文零字符进投影", async () => {
     const { Permission } = await import("../../../../../../core/src/permission")
-    const engineError = Permission.unansweredError({ action: "mcp:codepuppy:web_search", resources: ["*"], timeoutMs: 300_000 })
+    const engineError = await Permission.unansweredError({ action: "mcp:codepuppy:web_search", resources: ["*"], timeoutMs: 300_000 })
     const part = toolPart({
       tool: "codepuppy_web_search",
       display: mcp("codepuppy", "web_search"),
@@ -1111,7 +1111,7 @@ describe("#1214 AC2 — 审批超时分类:真引擎 UnansweredError 驱动,降�
 
   test("分类对所有来源一致:builtin 错误卡同样打 askTimedOut(其错误体本就可见,分类不改变它)", async () => {
     const { Permission } = await import("../../../../../../core/src/permission")
-    const engineError = Permission.unansweredError({ action: "shell", resources: ["rm -rf /tmp/x"], timeoutMs: 60_000 })
+    const engineError = await Permission.unansweredError({ action: "shell", resources: ["rm -rf /tmp/x"], timeoutMs: 60_000 })
     const part = toolPart({
       tool: "bash",
       display: builtin("bash"),

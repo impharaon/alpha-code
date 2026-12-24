@@ -193,7 +193,9 @@ describe("项目 agent 的其余字段(#1700)= 引擎读同一条 v1 agent 写�
     variantWithHash: { model: "openai/gpt-5", variant: "a#b" },
     emptyVariant: { model: "openai/gpt-5", variant: "" },
     variantWithoutModel: { variant: "high" },
-    modelWithHash: { model: "openai/gpt#5", variant: "high" },
+    modelWithVariant: { model: "openai/gpt#5", variant: "high" },
+    modelWithEmptyVariant: { model: "openai/gpt#", variant: "high" },
+    modelWithTwoVariants: { model: "openai/gpt#5#6", variant: "high" },
     sampling: { temperature: 0.2, top_p: 0.9 },
   }
   test("AC-04 / AC-07 / AC-08 · disable ⇒ 移除;steps(旧名 maxSteps,steps 优先)、hidden、color(主题色名 ⇒ #aaaaaa)、variant(只随合法 model)、temperature / top_p 的 request.body 与上游逐字段相同", () => {

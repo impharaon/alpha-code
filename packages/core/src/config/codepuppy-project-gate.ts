@@ -44,7 +44,6 @@ import {
   type NativeSourceSync,
 } from "@opencode/schema/codepuppy-project-config"
 import { ConfigIntegration } from "./integration.js"
-import { ConfigManaged } from "./managed.js"
 import { ConfigNormalize } from "./normalize.js"
 import { ConfigMarkdown } from "./markdown.js"
 import { PluginSourceDirectory } from "../plugin/source-directory.js"
@@ -89,7 +88,7 @@ const COMMAND_DECODED_CONTENT = ["template", "description"] as const
 const DEFERRED_KEYS: Record<string, WithheldItem["kind"]> = {
   mcp: "mcp", plugin: "plugin", plugins: "plugin", formatter: "formatter", shell: "shell", provider: "provider", providers: "provider",
   model: "setting", default_agent: "setting", update: "setting", share: "setting", enterprise: "setting", permissions: "setting", policies: "setting",
-  snapshots: "setting", lsp: "setting", references: "setting", reference: "setting", websearch: "setting", worktree: "setting", warming: "setting", experimental: "setting",
+  snapshots: "setting", lsp: "setting", references: "setting", reference: "setting", websearch: "setting", worktree: "setting", warming: "setting", experimental: "setting", automations: "setting", identities: "setting",
   snapshot: "setting", autoupdate: "setting", autoshare: "setting", small_model: "setting", tools: "setting", enabled_providers: "setting", disabled_providers: "setting", permission: "setting",
 }
 /** 升级判据读取实际分类的副本,删键不会改动运行期名单。 */
@@ -399,6 +398,10 @@ export interface Filter {
   /** 校验后:上游解码出的一份文档。 */
   readonly decoded: (info: Info, filepath: string) => Info
 }
+export interface Sources {
+  readonly owned: readonly Entry[]
+  readonly managed: readonly Entry[]
+}
 export interface Generation {
   /** 向上遍历找到的 `opencode.json(c)`;用户全局的那几份交回 undefined。 */
   readonly document: (filepath: string) => Filter | undefined
@@ -408,10 +411,11 @@ export interface Generation {
   readonly documents: () => Document[]
   /**
    * 装载结束:标记项目条目、记下视图、记日志。`owned` 是 Code Puppy 自己交给引擎的文档(显式层、内联注入)与系统 / MDM 托管层
-   * (含其目录条目),不当原生来源(design §4.6:288 维持今天的行为)。
+   * (含其目录条目),不当原生来源(design §4.6:288 维持今天的行为)。`managed` 是装载方从系统目录 / MDM / 注册表造出的托管策略文档,
+   * 按对象身份认,不按类型认(2.6.7 起托管文档就是普通 `Document`);闸门自己的拒绝文档紧跟在它们之后。
    * 装了 R-m 的钩子时交回原生来源视图(关闭项按入口过滤),否则交回同一份条目。
    */
-  readonly finish: (entries: Entry[], owned?: readonly Entry[]) => Effect.Effect<Entry[]>
+  readonly finish: (entries: Entry[], sources?: Sources) => Effect.Effect<Entry[]>
 }
 
 const passThrough: Generation = {
@@ -517,9 +521,9 @@ export const begin = Effect.fnUntraced(function* (input: { readonly directory: s
    * 换回状态;关闭 / 已移除的 MCP 在原处改成 disabled(同名后来的原生定义照常覆盖),内联 agent / command 按条目拿掉,插件在装载前
    * 经 plugin.use 拒绝(与未允许项目的闸门文档同一机制,排在托管策略之后)。文件级来源由各读取点按同一份状态过滤。
    */
-  const nativeView = Effect.fnUntraced(function* (entries: Entry[], owned: readonly Entry[]) {
+  const nativeView = Effect.fnUntraced(function* (entries: Entry[], { owned, managed }: Sources) {
     const native = (entry: Entry): entry is Document & { path: string } =>
-      entry.type === "document" && entry.path !== undefined && !(entry instanceof ConfigManaged.Document) &&
+      entry.type === "document" && entry.path !== undefined && !managed.includes(entry) &&
       !(entry instanceof ConfigIntegration.Document) && !owned.includes(entry)
     const sources: NativeFileSource[] = []
     for (const entry of entries) {
@@ -583,7 +587,7 @@ export const begin = Effect.fnUntraced(function* (input: { readonly directory: s
       return replaced
     })
     if (!denied.length) return view
-    const at = view.findIndex((entry) => !(entry instanceof ConfigManaged.Document))
+    const at = view.findIndex((entry) => !managed.includes(entry))
     const deny = new Document({ type: "document", info: new Info({ policies: denied.map((resource) => ({ action: "plugin.use" as const, resource, effect: "deny" as const })) }) })
     return at < 0 ? [...view, deny] : [...view.slice(0, at), deny, ...view.slice(at)]
   })
@@ -607,7 +611,7 @@ export const begin = Effect.fnUntraced(function* (input: { readonly directory: s
       })
       return [gateDocument]
     },
-    finish: Effect.fnUntraced(function* (entries: Entry[], owned: readonly Entry[] = []) {
+    finish: Effect.fnUntraced(function* (entries: Entry[], sources: Sources = { owned: [], managed: [] }) {
       if (!trusted) {
         for (const root of roots) {
           for (const target of yield* PluginSourceDirectory.discover(fs, root)) {
@@ -631,7 +635,7 @@ export const begin = Effect.fnUntraced(function* (input: { readonly directory: s
         yield* Effect.logWarning("project removal directives for built-in plugins are ignored", { directory, count: removedDirectives })
       if (!trusted && withheld.length)
         yield* Effect.logWarning("project config withheld until the project is allowed", { directory, kinds: countKinds(withheld) })
-      const view = hook.nativeSources ? yield* nativeView(entries, owned) : entries
+      const view = hook.nativeSources ? yield* nativeView(entries, sources) : entries
       const plugins = runtimePluginTargets({ directory, trusted })
       return plugins.length ? [...view, new Document({ type: "document", info: new Info({ plugins }) })] : view
     }),

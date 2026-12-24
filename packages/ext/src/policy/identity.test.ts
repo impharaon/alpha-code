@@ -529,7 +529,10 @@ describe("#1994 rehomed engine tools", () => {
     await registerUpstreamRehome({ tool } as never)
     return registry
   }
-  const upstream = (name: string): RegisteredTool => ({ id: `opencode_${name}`, name, options: { namespace: "opencode" } })
+  // 2.6.7 registers the session tools one namespace deeper: `opencode.session` + `rename`, same ID.
+  const upstream = (name: string): RegisteredTool => name.startsWith("session_")
+    ? { id: `opencode_${name}`, name: name.slice("session_".length), options: { namespace: "opencode.session" } }
+    : { id: `opencode_${name}`, name, options: { namespace: "opencode" } }
   const early = new Set(["shell", "opencode_session_rename", "opencode_list_mcp_resources"])
 
   test("a tool the extension moved, whose upstream ID was early, is host::<name> with the application binding", async () => {

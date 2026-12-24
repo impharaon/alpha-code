@@ -1,6 +1,7 @@
 import { join, resolve } from "node:path"
 import { mkdirSync, readFileSync, unlinkSync } from "node:fs"
 import Module, { createRequire } from "node:module"
+import { withEngineFiles } from "./engine-fenced-files"
 
 let floorPty = false
 
@@ -22,7 +23,7 @@ function installEngineFloorPty() {
     name: "engine-floor-pty",
     setup(build) {
       build.onLoad({ filter: /\/packages\/core\/src\/pty\.ts$/ }, async (args) => {
-        const code = await Bun.file(args.path).text()
+        const code = withEngineFiles(await Bun.file(args.path).text())
         const parts = code.split('import("#pty")')
         if (parts.length !== 2) throw new Error(`engine-floor-pty: expected one import("#pty") in ${args.path}, found ${parts.length - 1}`)
         return { contents: parts.join(`import(${JSON.stringify(adapter)})`), loader: "ts" }

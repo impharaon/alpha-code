@@ -111,7 +111,7 @@ vision.video-frame-offline                                       text      syste
 agent-mention.delegate                                           template  agent-mention            100    1024   10%
 attachment.unavailable.failed                                    template  attachment-block         227    1024   22%
 attachment.unavailable.missing                                   template  attachment-block         289    1024   28%
-package.partial-task                                             template  tool-output               68    1024    7%
+package.partial-task                                             template  system                    68    1024    7%
 tool-failure.policy-deny.binding-changed                         template  tool-failure              54    1024    5%
 tool-failure.policy-deny.binding-changed-during-approval         template  tool-failure             136    1024   13%
 tool-failure.policy-deny.cap-entitlement                         template  tool-failure              54    1024    5%
@@ -162,13 +162,12 @@ vision.transcript                                                wrapper   visio
 vision.video-ocr                                                 wrapper   vision-block              88    1024    9%
 rebrand.identity-default                                         rebrand   system                    66     512   13%
 rebrand.identity-gpt                                             rebrand   system                    66     512   13%
+rebrand.identity-gpt-6.2                                         rebrand   system                    66     512   13%
 rebrand.identity-gpt-astra                                       rebrand   system                    66     512   13%
-rebrand.identity-kimi                                            rebrand   system                    81     512   16%
-rebrand.identity-meta                                            rebrand   system                    84     512   16%
+rebrand.identity-gpt-astra-6.3                                   rebrand   system                    66     512   13%
 rebrand.identity-trinity                                         rebrand   system                    97     512   19%
-rebrand.tool-use-meta                                            rebrand   system                    33     512    6%
 rebrand.worktree-hint                                            rebrand   system                   245     512   48%
-fragments: 168; injected bytes: 46063; declared limits total: 220160
+fragments: 167; injected bytes: 45997; declared limits total: 219648
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               MCP server 定义(type / url / oauth / headers):项目 MCP 经 ext 的 mcp.transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字。#1897:桌面不再注入云 MCP
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)
@@ -176,6 +175,6 @@ references (paths / verbs / definitions supplied by others — carry no Code Pup
   ref.enabled_providers  /enabled_providers provider 白名单 id(codepuppy-models.ts,含用户 opencode.jsonc 里的 id);不进模型上下文
   ref.model              /model             默认模型 <providerID>/<modelID>(codepuppy-models.ts);引擎把选中模型的 id 原样写进 environment 段(session/system.ts:74),那是 catalog / 上游厂商的 id,不是 alpha 的字
   ref.provider           /provider          模型菜单:npm / 展示名 / baseURL / {file:} 密钥引用 / 档位 options(codepuppy-models.ts;模型与展示数据在已应用目录,BYOK 的 baseURL 在 byok-adapters.ts);展示名只进 picker,不进模型上下文
-context-bearing plugin hooks and transforms (OpenCode 2, from packages/plugin/src/promise): tool.execute.before, tool.execute.progress, tool.execute.after, session.prompt, session.context, session.compaction, session.generate, session.title, session.http.request, session.experimental.ws.send, session.experimental.idle, shell.capture, aisdk.language, agent.transform, command.transform, mcp.transform, skill.transform, tool.transform, reference.transform, websearch.transform, artifact.transform
+context-bearing plugin hooks and transforms (OpenCode 2, from packages/plugin/src/promise): tool.execute.before, tool.execute.progress, tool.execute.after, session.prompt, session.context, session.compaction, session.generate, session.title, session.experimental.step, session.http.request, session.experimental.ws.send, session.experimental.idle, shell.capture, aisdk.language, agent.transform, command.transform, mcp.transform, skill.transform, tool.transform, reference.transform, websearch.transform, artifact.transform
 instruction files (ui-mac main writes them into cfg.instructions; engine session/instruction.ts reads them into the system segment; identity has one row per reachable capability shape): instruction.codepuppy-behavior, instruction.codepuppy-identity, instruction.codepuppy-identity+cloudReady, instruction.codepuppy-identity+cloudReady+computerUse, instruction.codepuppy-identity+computerUse, instruction.codepuppy-identity+websearch, instruction.codepuppy-identity+websearch+cloudReady, instruction.codepuppy-identity+websearch+cloudReady+computerUse, instruction.codepuppy-identity+websearch+computerUse
 ui-mac agents (main writes cfg.agent.<name>.{prompt,description}; prompt replaces the base system prompt at llm/request.ts:64 — an agent without a prompt keeps the base prompt; description enters the subagent list): agent.codepuppy-readonly.prompt, agent.codepuppy-readonly.description, agent.codepuppy-unsandboxed.description, agent.codepuppy-ask.description

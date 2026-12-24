@@ -36,7 +36,7 @@ const HOSTS: Host[] = [
   { title: "续期热应用:令牌 A ⇒ A、热应用 B ⇒ B、删文件 ⇒ 具名失败零请求、令牌不进日志与响应;不装 ext ⇒ 占位值被拒(token-hot-apply.engine.cases.ts,2 条)", cases: "src/main/token-hot-apply.engine.cases.ts", pass: 2, args: ["--timeout", "150000"], timeout: 300_000 },
   { title: "无人值守运行的真实入口证据(unattended-run.engine.cases.ts)", cases: "src/main/unattended-run.engine.cases.ts", pass: 20, args: ["--timeout", "90000"], timeout: 300_000 },
   { title: "账户态工具表:代付与登出两条都在(原生云工具调用时才判登录)、kill-switch 两条都不在;去掉注入的 deny 即回来(websearch-account-tool-table.engine.cases.ts,4 条)", cases: "src/main/websearch-account-tool-table.engine.cases.ts", pass: 4, args: ["--timeout", "90000"], timeout: 400_000 },
-  { title: "Exa 结局诚实:出错 ⇒ 具名失败、D ⇒ 原文、零命中 ⇒ 没搜到、429 ⇒ 具名失败,两两不同;不装 ext ⇒ 塌成没搜到(websearch-honest.engine.cases.ts,7 条)", cases: "src/main/websearch-honest.engine.cases.ts", pass: 7, args: ["--timeout", "90000"], timeout: 300_000 },
+  { title: "Exa 结局诚实:出错 ⇒ 具名失败、D ⇒ 原文、零命中 ⇒ 没搜到、429 ⇒ 具名失败,两两不同;不装 ext ⇒ D 塌成没搜到(websearch-honest.engine.cases.ts,7 条)", cases: "src/main/websearch-honest.engine.cases.ts", pass: 7, args: ["--timeout", "90000"], timeout: 300_000 },
   { title: "spawnLocalServer really archives an oversized engine log before it forks the sidecar", cases: "test-component/req053-spawn-rotation.cases.ts", pass: 3, timeout: 120_000 },
   { title: "spawnLocalServer refuses fork when dangling sweep has not been credited", cases: "test-component/req053-spawn-throat-latch.cases.ts", pass: 2, timeout: 120_000 },
 ]

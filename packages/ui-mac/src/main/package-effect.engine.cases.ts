@@ -130,7 +130,8 @@ export default {id:"test.package-effect",setup:async(ctx)=>{
   const client = engineClient(connection)
   const session = await client.session.create({ permissions: [{ action: "*", resource: "*", effect: "allow" }] })
   await client.session.create({ location: { directory: other } })
-  for (const directory of [slot.projectDirectory, other]) await until(() => client.plugin.list({ location: { directory } }), (result) => ["codepuppy.ext", "opencode.config.policy", "test.package-effect"].every((id) => result.data.some((plugin) => plugin.id === id && plugin.state.status === "active")))
+  const loaded = (directory: string) => until(() => client.plugin.list({ location: { directory } }), (result) => ["codepuppy.ext", "opencode.config.policy", "test.package-effect"].every((id) => result.data.some((plugin) => plugin.id === id && plugin.state.status === "active")))
+  for (const directory of [slot.projectDirectory, other]) await loaded(directory)
   const rpc = async <M extends keyof FixtureRpc>(method: M, directory = slot.projectDirectory, input?: JsonValue): Promise<FixtureRpc[M]> => (await client.rpc.call({ rpcID: "package-effect", method, input, location: { directory } })).output
   let refreshes = 0
   const watch = () => watchExplicitSources({ file: join(slot.configDirectory, "opencode.jsonc"), userFile: file, normalize: normalizeEngineConfigDocument, userConfig: user, root, layer, skills: () => { refreshes++; return skillGenerationLiveDirs(root) }, log: (line) => { throw Error(line) } })
@@ -151,7 +152,7 @@ export default {id:"test.package-effect",setup:async(ctx)=>{
     })
   }
   const skillName = installedPackages().find(pkg => pkg.manifest.id === installed.packageId)!.entries.find(item => item.entry.kind === "skill")!.hostName
-  return { skillName, move, userData, root, other, slot, planner, installed, apply, converge, rpc, session, file, snapshots, sources, install, awaitServer, client, pauseWatcher, resumeWatcher, refreshes: () => refreshes, close: async () => { stop(); await engine.close(); await ledger.close(); process.chdir(previous) } }
+  return { loaded, skillName, move, userData, root, other, slot, planner, installed, apply, converge, rpc, session, file, snapshots, sources, install, awaitServer, client, pauseWatcher, resumeWatcher, refreshes: () => refreshes, close: async () => { stop(); await engine.close(); await ledger.close(); process.chdir(previous) } }
 }
 
 // The observer plugin's RPC results (server.js in harness()); the engine's RPC output is untyped.
@@ -249,6 +250,8 @@ test("project MCP activates only in matching Locations and scope narrowing revok
     expect(parse(readFileSync(join(h.slot.projectDirectory, ".codepuppy", "codepuppy.jsonc"), "utf8")).mcp.servers[mcpName]).toEqual(NEUTRALIZED_MCP_SERVER)
     await h.client.location.reload()
     await h.apply("claude:playwright")
+    // OpenCode 2.6.7 answers a plugin's RPC before the rebuilt folder has loaded its plugins; the caller waits (root AGENTS.md).
+    for (const directory of [h.slot.projectDirectory, h.other]) await h.loaded(directory)
     await until(() => h.rpc("tools"), (items) => items.includes("browser_close"))
     expect(await h.rpc("tools", h.other)).not.toContain("browser_close")
     const later = join(h.root, "later-project")

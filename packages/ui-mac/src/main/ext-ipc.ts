@@ -16,6 +16,7 @@ import { videoCacheRoot } from "./codepuppy-video-environment"
 import { checkConnectorRuntimeDependencies, hostProgramEnvironment } from "./connector-runtime-dependencies"
 import { connectorPackageRunner } from "@opencode/util/codepuppy-command-head"
 import { engineClient } from "./engine-client"
+import { pluginsLoaded } from "../shared/engine-plugins-loaded"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
 import { projectExecutableRows, projectNativeRows, projectTrustDialogCopy } from "./codepuppy-ext-trust"
@@ -345,6 +346,7 @@ const nativeSources = createNativeSources({
     descriptions: async (directory) => {
       const client = engineClient(await awaitServer())
       const location = { directory }
+      await pluginsLoaded(() => client.plugin.list({ location })) // 2.6.7: a cold folder's lists answer empty
       const [skills, agents, commands] = await Promise.all([client.skill.list({ location }), client.agent.list({ location }), client.command.list({ location })])
       const records = (value: { data: readonly unknown[] }) => value.data.filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
       return { skills: records(skills), agents: records(agents), commands: records(commands) }

@@ -7,6 +7,7 @@ import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
 import { FSUtil } from "@opencode/util/fs-util"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import {
+  EXECUTION_FILE_METHODS,
   fenceDecider,
   publishExecutionHost,
   type ExecutionFiles,
@@ -14,8 +15,7 @@ import {
   type ExecutionOrigin,
   type FenceDecision,
 } from "@opencode/util/codepuppy-execution"
-import { makeFiles } from "@opencode/core/environment/exec-defaults"
-import { makeLocalDriver } from "@opencode/core/environment/local"
+import { localFiles } from "../../engine/execution-local-files.js"
 import { refreshPackageManagerEnvironment } from "../shared/package-manager-environment"
 import { projectPackageManagerCommand } from "../../engine/package-manager-spawner"
 import { createExecutionFileClient } from "./execution-file-client"
@@ -36,7 +36,6 @@ export async function installExecutionHost(input: {
   const runtime = ManagedRuntime.make(LayerNode.compile(LayerNode.group([FSUtil.node, CrossSpawnSpawner.node])))
   const original = await runtime.runPromise(FSUtil.Service)
   const spawner = await runtime.runPromise(ChildProcessSpawner)
-  const local = makeFiles(makeLocalDriver(spawner))
   const worker = await createExecutionFileClient(input.profile, floor.spawnFileWorker, launch.workerFile)
   const remote = worker.fsUtil(original)
   let generation: number | undefined
@@ -86,12 +85,12 @@ export async function installExecutionHost(input: {
     })
   const files: ExecutionLifecycleHost["files"] = (origin) =>
     Object.fromEntries(
-      Object.keys(local).map((key) => [
+      EXECUTION_FILE_METHODS.map((key) => [
         key,
         (...args: unknown[]) =>
           decide(origin).pipe(
             Effect.flatMap((decision) => {
-              const selected = decision.fenced ? worker.files : local
+              const selected = decision.fenced ? worker.files : localFiles
               const method = selected[key as keyof ExecutionFiles] as (
                 ...args: unknown[]
               ) => Effect.Effect<unknown, unknown>

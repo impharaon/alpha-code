@@ -9,6 +9,7 @@ import { createContext, useContext, type JSX } from "solid-js"
 import { createStore, produce, reconcile, type SetStoreFunction } from "solid-js/store"
 import type { EngineEvent, FileDiff, FormRequest, McpElicitationRequest, McpStatus, Message, Part, Path, PermissionRequest, Project, QuestionRequest, Session, SessionStatus, Todo, VcsInfo } from "../../shared/engine-types"
 import type { EngineClient } from "../services/engine-client"
+import { pluginsLoaded } from "../../shared/engine-plugins-loaded"
 import { streamEngineEvents } from "../services/engine-events"
 import { notifySseReconnected } from "../runtime-recovery"
 import { createApprovalEngine, createReceiptLedger, toPermissionRequest, toQuestion } from "../services/engine-approvals"
@@ -472,8 +473,12 @@ export function createEngineSync(input: {
     if (!directory) return
     const target = children.get(directory)
     if (target?.stale) void bootstrap(directory)
+    const tell = () => api.rpc.call({ rpcID: LOCATION_VIEW_RPC.id, method: LOCATION_VIEW_RPC.methods.viewing, location: { directory } })
+    // A folder still loading its plugins refuses the first call, and the next renewal is minutes away.
     const renew = () =>
-      void api.rpc.call({ rpcID: LOCATION_VIEW_RPC.id, method: LOCATION_VIEW_RPC.methods.viewing, location: { directory } }).catch(() => {})
+      void tell()
+        .catch(() => pluginsLoaded(() => api.plugin.list({ location: { directory } })).then(tell))
+        .catch(() => {})
     renew()
     stopRenewing = every(LOCATION_VIEW_RENEW_MS, renew)
   }

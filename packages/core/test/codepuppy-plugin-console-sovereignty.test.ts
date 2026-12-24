@@ -26,7 +26,10 @@ it.effect("desktop excludes Console before generation construction while ordinar
       expect(ids(hosted)).toContain("opencode.config.policy")
       expect(PluginInternal.guarded.has("opencode.config.policy")).toBe(true)
       expect(PluginInternal.guarded.has("opencode.provider.opencode")).toBe(true)
-      expect(ids(hosted)).toEqual(ids(ordinary).filter(id => id !== "opencode.provider.opencode"))
+      // The other plugin a hosted engine leaves out registers every connected server's skills with their full text; Code Puppy
+      // lists and loads them itself, on demand and behind its own consent (ADR-054).
+      expect(ids(ordinary)).toContain("opencode.mcp.skill")
+      expect(ids(hosted)).toEqual(ids(ordinary).filter(id => !["opencode.provider.opencode", "opencode.mcp.skill"].includes(id)))
     } finally {
       __resetCodePuppyBootstrapForTests()
     }

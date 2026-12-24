@@ -50,13 +50,18 @@ describe("传给 start() 的选项对象:v1 的每个 OPENCODE_* 落到哪一格
     expect(read() as unknown).toEqual(expected)
   })
 
-  test("渠道恒为发布渠道:不随 Code Puppy 自己的 dev 构建变成 dev / local(否则五个实验开关默认打开)", () => {
+  test("渠道恒为发布渠道:不随 Code Puppy 自己的 dev 构建变成 dev / local(否则引擎的实验开关默认打开)", () => {
     expect(options.app.channel).toBe(ENGINE_RELEASE_CHANNEL)
     expect(["local", "dev"]).not.toContain(options.app.channel)
   })
 
   test("renderer 的源放进 cors(oc://renderer)", () => {
     expect(options.cors).toEqual(["oc://renderer"])
+  })
+
+  // 2.6.7 起引擎默认把 CLAUDE.md 也读进会话指令;此前的引擎不读,用户没有选择过要它。
+  test("CLAUDE.md 不进会话指令(instructions.claude 显式 false)", () => {
+    expect(options.instructions.claude).toBe(false)
   })
 
   test("没有 lifecycle 这一格(lifecycle 是 start() 的第二个参数,engine-embed.ts 恒传 undefined;裁决书 N1)", () => {

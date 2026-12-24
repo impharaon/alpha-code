@@ -2,7 +2,7 @@ import { spawn } from "node:child_process"
 import { ByteSize, Effect, PlatformError, Stream, Sink } from "effect"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Failed } from "@opencode/core/environment/files"
-import type { ExecutionFiles } from "@opencode/util/codepuppy-execution"
+import { EXECUTION_FILE_METHODS, type ExecutionFiles } from "@opencode/util/codepuppy-execution"
 import type { FenceRevisionCommand } from "../shared/execution-wire"
 import {
   decodeFileError,
@@ -130,7 +130,7 @@ export async function createExecutionFileClient(
     )
   const byteCount = (value: unknown) =>
     typeof value === "string" ? ByteSize.toNumberUnsafe(ByteSize.fromStringUnsafe(value)) : Number(value ?? 0)
-  const fileMethods = ["read", "write", "stat", "list", "remove", "move", "mkdir"] as const
+  const fileMethods = EXECUTION_FILE_METHODS
   const files = Object.fromEntries(
     fileMethods.map((method) => [method, (...args: unknown[]) => request("files", method, args)]),
   ) as unknown as ExecutionFiles

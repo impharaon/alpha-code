@@ -85,7 +85,7 @@ export function mcpToolAnnotations(value: unknown): Readonly<Record<string, unkn
 export interface RegisteredTool {
   readonly id: string
   readonly name: string
-  readonly options?: { readonly namespace?: string; readonly permission?: string; readonly codemode?: boolean }
+  readonly options?: { readonly namespace?: string; readonly permission?: string; readonly codemode?: boolean | object }
   /** I-02: the MCP layer copies the server's tool annotations onto its own registrations (packages/core/src/tool/mcp.ts). */
   readonly annotations?: unknown
   /** The server's display title for an MCP tool, copied by the same layer. */

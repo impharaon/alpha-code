@@ -1,9 +1,9 @@
 import { pluginMcpFetch } from "@opencode/util/codepuppy-plugin-mcp" // codepuppy(#1776): private per-instance proxy capability
 export * as McpConnection from "./connection.js"
 
-import type { OAuthClientProvider } from "@modelcontextprotocol/client"
-import type { Mcp } from "@opencode/schema/mcp"
-import { Cause, Effect, Exit, Scope } from "effect"
+import type { AuthProvider } from "@modelcontextprotocol/client"
+import { Mcp } from "@opencode/schema/mcp"
+import { absurd, Cause, Effect, Exit, Scope } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { Environment } from "../environment/index.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
@@ -21,34 +21,43 @@ import {
   type PreparedLaunch,
   type RuntimeDependencyFacts,
 } from "@opencode/util/codepuppy-connector-launch"
-import { McpStdio } from "./stdio.js"
-import { startPermits, type StartFailure } from "./codepuppy-startup.js" // codepuppy(#1563)
+import { startPermits, namedStartFailure, type StartFailure } from "./codepuppy-startup.js" // codepuppy(#1563)
+import { McpError } from "./errors.js"
+import type { McpTarget } from "./target.js"
 
 export type Failure = Extract<Mcp.Status, { readonly status: "failed" | "needs_auth" }>
 
-/** A catalog the server can change: its tools, prompts or resources. */
-export type Kind = "tools" | "prompts" | "resources"
-
-// Unshared connections to one remote endpoint, from any number of Locations, take turns at their
-// handshake so the endpoint does not receive a startup burst.
-const endpointLoads = KeyedMutex.makeUnsafe<string>()
+/** The catalogs a server can change, in the order a teardown announces them. */
+export const KINDS = ["tools", "resources", "prompts", "skills"] as const
+export type Kind = (typeof KINDS)[number]
 
 /**
  * What a connection reports to its owner. Each runs inline, in order, so the owner can keep its own
  * state and publish in step with the connection.
  */
+export interface Snapshot {
+  readonly tools: ReadonlyArray<McpClient.Tool> | undefined
+  readonly instructions: string | undefined
+  readonly skills: ReadonlyArray<McpClient.Skill> | undefined
+}
+
 export interface Events {
   /** An attempt is about to connect. */
   readonly connecting: Effect.Effect<void>
   /** The attempt connected and listed its tools. */
   readonly connected: Effect.Effect<void>
-  /** `answered` is true when the server was reached but refused or broke the handshake. */
+  /** `refusal` says why connecting the same way again would fail the same way (`McpError.ConnectError`). */
   // codepuppy(#1563): `cause` names why (codepuppy-startup.ts) and whether a background reconnect may help.
-  readonly failed: (failure: Failure, answered: boolean, cause?: StartFailure) => Effect.Effect<void>
+  readonly failed: (failure: Failure, refusal?: "answered" | "missing", cause?: StartFailure) => Effect.Effect<void>
   /** The attempt ended, however it ended. */
   readonly settled: Effect.Effect<void>
-  /** The live connection closed on its own. Runs under the lock; the owner decides how to stop. */
-  readonly closed: (reason: string) => Effect.Effect<void>
+  /**
+   * The live connection ended on its own: it closed, or the server refused its credential. Runs under the lock; the
+   * owner decides how to stop.
+   */
+  readonly closed: (failure: Failure, snapshot?: Snapshot) => Effect.Effect<void>
+  /** A request found the session expired, before the connection stops and reconnects. */
+  readonly expired?: Effect.Effect<void>
   /** A catalog changed: the server said so, or the connection was torn down and every catalog emptied. */
   readonly changed: (kind: Kind) => Effect.Effect<void>
   /**
@@ -58,18 +67,27 @@ export interface Events {
   readonly legacy?: (version: string | undefined) => Effect.Effect<void>
 }
 
-export interface Input {
+/** Everything about the server to connect to and what capabilities to negotiate with it. */
+export interface Spec {
   readonly name: string
-  readonly config: Mcp.ServerConfig
+  readonly target: McpTarget.Target
   readonly directory: string
+  readonly clientInfo?: { readonly name: string; readonly version: string }
+  /** Lists the server's MCP Skills when it offers them. */
+  readonly skills?: boolean
+  /** Declares MCP Apps, so the server attaches its views to its tools. */
+  readonly apps?: boolean
+}
+
+export interface Input {
+  readonly spec: Spec
   /**
    * Serves several Locations: it answers no `roots/list`, since no one directory owns it, and skips the
    * per-endpoint handshake turn, since it is already the only connection for its key.
    */
   readonly shared?: boolean
-  readonly clientInfo?: { readonly name: string; readonly version: string }
   /** Read on every attempt, so a credential change applies to the next one. */
-  readonly authProvider: Effect.Effect<OAuthClientProvider | undefined>
+  readonly authProvider: Effect.Effect<AuthProvider | undefined>
   readonly elicitation: McpClient.ElicitationHandler
   /** A stdio server is spawned on this execution plane. */
   readonly environment: Environment.Interface
@@ -79,6 +97,11 @@ export interface Input {
   readonly scope: Scope.Scope
   /** Serializes lifecycle work. Callbacks and recovery take it; `start` and `stop` expect the caller to hold it. */
   readonly lock: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>
+  /**
+   * Unshared connections to one remote endpoint, from any number of Locations on the same host, take turns at
+   * their handshake so the endpoint does not receive a startup burst.
+   */
+  readonly endpointLoads: KeyedMutex.KeyedMutex<string>
   /** Runs callbacks from the live connection. */
   readonly callbacks: (effect: Effect.Effect<void>) => unknown
   /** Runs recovery that a background request triggered. */
@@ -104,18 +127,30 @@ export interface Catalog {
   readonly templates: ReadonlyArray<McpClient.ResourceTemplate>
 }
 
+export const readCatalog = (client: McpClient.Connection): Effect.Effect<Catalog, Error> =>
+  Effect.all(
+    {
+      resources: client.resources(),
+      // Some servers declare resources without implementing template listing.
+      templates: client.resourceTemplates().pipe(Effect.orElseSucceed(() => [])),
+    },
+    { concurrency: "unbounded" },
+  )
+
 /** One server connection, reconnected in place, with the catalogs it listed. */
 export interface Connection {
   readonly client: McpClient.Connection | undefined
   /** The server's tool list as listed. Each refresh replaces the array. */
   readonly tools: ReadonlyArray<McpClient.Tool> | undefined
   readonly prompts: ReadonlyArray<McpClient.Prompt> | undefined
+  /** The server's skill entries as listed, when it offers MCP Skills. Each refresh replaces the array. */
+  readonly skills: ReadonlyArray<McpClient.Skill> | undefined
   /** Connects and lists tools; a failure is reported through `failed`. */
   readonly start: Effect.Effect<void>
   readonly stop: Effect.Effect<void>
   /**
-   * Runs a request against `client` and, if that request observed a session expiry, reconnects and
-   * runs it once more against the replacement. Any other failure passes through.
+   * Runs a request against `client` and, if that request observed a session expiry or was cut off by the
+   * reconnect after one, reconnects and runs it once more against the replacement. Any other failure passes through.
    */
   readonly recovering: <A, E extends Error>(
     client: McpClient.Connection,
@@ -124,14 +159,165 @@ export interface Connection {
   readonly catalog: (client: McpClient.Connection) => Effect.Effect<Catalog, Error>
 }
 
+interface Connected {
+  readonly _tag: "Connected"
+  readonly scope: Scope.Closeable
+  readonly client: McpClient.Connection
+  readonly tools: ReadonlyArray<McpClient.Tool>
+  readonly prompts: ReadonlyArray<McpClient.Prompt>
+  readonly skills: ReadonlyArray<McpClient.Skill> | undefined
+}
+
+// A connection exists only once it is connected: until then an attempt owns its scope, so no exit leaves it open.
+type State = { readonly _tag: "Idle" } | Connected
+
+// What a handshake produced. A shared connection to a server older than 2026-07-28 stops before listing tools.
+type Opened =
+  | { readonly _tag: "Legacy"; readonly client: McpClient.Connection }
+  | { readonly _tag: "Listed"; readonly client: McpClient.Connection; readonly tools: ReadonlyArray<McpClient.Tool> }
+
+/** A server whose config could not be parsed: every attempt fails with the reason, and nothing ever connects. */
+export const invalid = (events: Events, error: McpError.InvalidConfigError): Connection => ({
+  client: undefined,
+  tools: undefined,
+  prompts: undefined,
+  skills: undefined,
+  start: events.connecting.pipe(
+    Effect.andThen(events.failed({ status: "failed", error: error.message })),
+    Effect.ensuring(events.settled),
+  ),
+  stop: Effect.void,
+  recovering: (client, run) => run(client),
+  catalog: readCatalog,
+})
+
+type LaunchAttempt = Effect.Success<ReturnType<typeof createConnectorLaunchAttempt>>
+
+/**
+ * codepuppy(#1760): what a trusted local launch adds to one attempt before it spawns: its container channel, or its
+ * checked prerequisites, prepared package and reach grant. Everything acquired here is released with the attempt's scope.
+ */
+const prepareLocal = Effect.fnUntraced(function* (input: Input, attempt: LaunchAttempt | undefined) {
+  const { target, directory } = input.spec
+  const launch = input.localLaunch
+  if (target.type !== "local" || !launch || !attempt) return {}
+  const config = target.config
+  // codepuppy(DESIGN-connector-local-reach §4.4): an installed container entry is run by main; its channel is the transport.
+  // It needs no docker program, no package preparation and no local reach grant. Released with the attempt.
+  const container = launch.host.container
+    ? yield* Effect.acquireRelease(
+        Effect.tryPromise({
+          try: () => launch.host.container!(attempt.identity, { command: config.command, environment: config.environment ?? {} }),
+          catch: (error): ConnectorLaunchFailure =>
+            isConnectorLaunchFailure(error) ? error : { kind: "unknown", detail: String(error) },
+        }),
+        (started) => Effect.sync(() => started?.release()),
+      )
+    : undefined
+  if (container) attempt.preparing("packages", { unit: "activity", detail: "Preparing container" })
+  const runtimeDep = container
+    ? undefined
+    : yield* Effect.tryPromise({
+        try: () => launch.host.runtimeDependencies(attempt.identity),
+        catch: (error): ConnectorLaunchFailure => ({ kind: "unknown", detail: String(error) }),
+      })
+  if (runtimeDep?.missing[0]) return yield* Effect.fail({ kind: "dependency", program: runtimeDep.missing[0] } as const)
+  if (!container) {
+    const { McpStdio } = yield* Effect.promise(() => import("./stdio.js")) // the module loads the MCP SDK
+    const cwd = yield* Environment.typeFollowing(
+      input.environment.files,
+      McpStdio.resolveCwd(directory, config.cwd),
+    ).pipe(Effect.catchTag("Environment.NotFound", () => Effect.succeed(undefined)))
+    if (cwd !== "directory") return yield* Effect.fail({ kind: "workspace", reason: "missing" } as const)
+  }
+  const firstParty = launch.firstParty
+  if (firstParty && config.command[0] === firstParty.launchers.node) {
+    attempt.preparing("launcher", { unit: "activity", detail: "Verifying bundled Node" })
+    const assets = yield* Effect.tryPromise({
+      try: () => launch.host.resolveAssets(),
+      catch: (error): ConnectorLaunchFailure => ({ kind: "unknown", detail: String(error) }),
+    })
+    if (assets.node !== firstParty.launchers.node)
+      return yield* Effect.fail({
+        kind: "unknown",
+        detail: "Bundled Node changed during connector preparation",
+      } as const)
+  }
+  const preparation = container ? undefined : launch.packagePreparation
+  if (preparation) attempt.preparing("packages", { unit: "activity", detail: "Preparing connector packages" })
+  const packaged = preparation
+    ? yield* preparation({
+        identity: attempt.identity,
+        runtimeDep: runtimeDep!,
+        preparing: attempt.preparing,
+      }).pipe(Effect.provideService(ConnectorPreparationProgress, attempt.preparing))
+    : undefined
+  // codepuppy(DESIGN-connector-local-reach §4.4): the one place a local launch's reach grant is issued — for the exact argv
+  // about to be spawned (a package runner's prepared command or a native command as configured), ended with the attempt.
+  const grant: LocalReachGrant | undefined =
+    !container && launch.host.reach
+      ? yield* Effect.acquireRelease(
+          Effect.tryPromise({
+            try: () => {
+              const argv = packaged?.command ?? config.command
+              return launch.host.reach!(
+                attempt.identity,
+                { command: config.command, environment: config.environment ?? {} },
+                [argv[0]!, ...argv.slice(1)],
+              )
+            },
+            catch: (error): ConnectorLaunchFailure => ({ kind: "unknown", detail: String(error) }),
+          }),
+          (issued) => Effect.sync(() => issued?.revoke()),
+        )
+      : undefined
+  const prepared: PreparedLaunch | undefined =
+    container?.launch ??
+    (packaged && grant ? { ...packaged, environment: { ...packaged.environment, ...grant.environment } } : packaged)
+  return {
+    prepared,
+    ...(grant && !packaged ? { grantEnvironment: grant.environment } : {}),
+    ...(firstParty
+      ? {
+          managedFirstParty: {
+            declaration: firstParty.declaration,
+            binding: {
+              identity: attempt.identity,
+              sidecarGeneration: launch.sidecarGeneration,
+              entry: {
+                type: "local" as const,
+                command: config.command,
+                environment: config.environment,
+                cwd: config.cwd,
+              },
+              declarationSha256: firstParty.declaration.declarationSha256,
+              recipeSha256: firstParty.declaration.recipeSha256,
+            },
+          },
+        }
+      : {}),
+  }
+})
+
 export function make(input: Input): Connection {
-  const state: {
-    scope?: Scope.Closeable
-    client?: McpClient.Connection
-    tools?: ReadonlyArray<McpClient.Tool>
-    prompts?: ReadonlyArray<McpClient.Prompt>
-    attempt?: Effect.Success<ReturnType<typeof createConnectorLaunchAttempt>>
-  } = {}
+  let state: State = { _tag: "Idle" }
+  // codepuppy(#1760): the launch row of the last attempt, which the live connection keeps reporting to.
+  let launched: LaunchAttempt | undefined
+  const current = (): Connected | undefined => {
+    switch (state._tag) {
+      case "Connected":
+        return state
+      case "Idle":
+        return undefined
+      default:
+        return absurd(state)
+    }
+  }
+  // Replaces a catalog listed by `client`, unless another connection has replaced it since.
+  const update = (client: McpClient.Connection, catalogs: Partial<Pick<Connected, "tools" | "prompts" | "skills">>) => {
+    const live = current()
+    if (live?.client === client) state = { ...live, ...catalogs }
+  }
 
   // Runs a connection callback under the lock, dropping it if the connection is no longer the live
   // client, so late SDK callbacks cannot commit obsolete state.
@@ -139,53 +325,79 @@ export function make(input: Input): Connection {
     (client: McpClient.Connection) =>
     <E>(effect: Effect.Effect<void, E>) =>
       input.callbacks(
-        Effect.suspend(() => (state.client === client ? effect : Effect.void)).pipe(input.lock, Effect.ignore),
+        Effect.suspend(() => (current()?.client === client ? effect : Effect.void)).pipe(input.lock, Effect.ignore),
       )
 
   const refreshTools = (client: McpClient.Connection) =>
-    client.tools().pipe(
-      Effect.map((tools) => {
-        state.tools = tools
-      }),
-    )
+    client.tools().pipe(Effect.map((tools) => update(client, { tools })))
 
   const refreshPrompts = (client: McpClient.Connection) =>
     client.prompts().pipe(
-      Effect.orElseSucceed(() => []),
-      Effect.map((prompts) => {
-        state.prompts = prompts
-      }),
+      Effect.map((prompts) => update(client, { prompts })),
       Effect.andThen(input.events.changed("prompts")),
     )
+
+  const refreshSkills = (client: McpClient.Connection) =>
+    client.skills
+      ? client.skills.list().pipe(
+          Effect.map((skills) => update(client, { skills })),
+          Effect.andThen(input.events.changed("skills")),
+          // A failed refresh keeps the last list, or none yet.
+          Effect.catch((error) =>
+            Effect.logWarning("mcp skills list failed", { server: input.spec.name, error: error.message }),
+          ),
+        )
+      : Effect.void
 
   // Re-establishes a connection whose HTTP session the server dropped, unless another path already
   // replaced it while this one waited for the lock.
   const recover = (client: McpClient.Connection) =>
     Effect.gen(function* () {
-      if (state.client !== client) return
-      yield* Effect.logInfo("mcp session expired, reconnecting", { server: input.name })
+      if (current()?.client !== client) return
+      yield* Effect.logInfo("mcp session expired, reconnecting", { server: input.spec.name })
+      if (input.events.expired) yield* input.events.expired
       yield* stop
       yield* start
     }).pipe(input.lock)
 
+  // A request the server refused for authorization ends the connection in needs_auth, as a refused connect does, so the
+  // status says so and later calls stop refreshing a token the server will not take.
+  const refused = (client: McpClient.Connection, message: string) =>
+    Effect.suspend(() =>
+      current()?.client === client ? input.events.closed({ status: "needs_auth", error: message }) : Effect.void,
+    ).pipe(input.lock)
+
   const recovering = <A, E extends Error>(
     client: McpClient.Connection,
     run: (client: McpClient.Connection) => Effect.Effect<A, E>,
-  ) =>
-    run(client).pipe(
+  ) => {
+    // A retry after reconnecting runs on the new client, so a refusal there must end that one.
+    const attempt = (target: McpClient.Connection) =>
+      run(target).pipe(
+        Effect.tapError((error) =>
+          error instanceof McpError.NeedsAuthError ? refused(target, error.message) : Effect.void,
+        ),
+      )
+    return attempt(client).pipe(
       Effect.catchIf(
-        // The client module is loaded lazily, so match the tagged error by tag rather than class.
-        (error) => "_tag" in error && error._tag === "MCP.SessionExpiredError",
-        (error) => recover(client).pipe(Effect.flatMap(() => (state.client ? run(state.client) : Effect.fail(error)))),
+        (error) => error instanceof McpError.SessionExpiredError || error instanceof McpError.RequestInterruptedError,
+        (error) =>
+          recover(client).pipe(
+            Effect.flatMap(() => {
+              const replacement = current()?.client
+              return replacement ? attempt(replacement) : Effect.fail(error)
+            }),
+          ),
       ),
     )
+  }
 
   const watch = (client: McpClient.Connection) => {
     const live = whenLive(client)
     client.onClose((reason) =>
       live(
-        (state.attempt?.failed({ kind: "unknown", detail: reason }) ?? Effect.void).pipe(
-          Effect.andThen(input.events.closed(reason)),
+        (launched?.failed({ kind: "unknown", detail: reason }) ?? Effect.void).pipe(
+          Effect.andThen(input.events.closed({ status: "failed", error: reason })),
         ),
       ),
     )
@@ -194,247 +406,183 @@ export function make(input: Input): Connection {
     client.onSessionExpired(() => input.fork(recover(client)))
     client.onToolsChanged(() => live(refreshTools(client).pipe(Effect.andThen(input.events.changed("tools")))))
     client.onPromptsChanged(() => live(refreshPrompts(client)))
-    client.onResourcesChanged(() => live(input.events.changed("resources")))
+    // MCP Skills announces a changed skill list as a resource list change.
+    client.onResourcesChanged(() => live(input.events.changed("resources").pipe(Effect.andThen(refreshSkills(client)))))
   }
 
   const start: Effect.Effect<void> = Effect.suspend(() =>
     Effect.gen(function* () {
       yield* input.events.connecting
-      // Checked before the OAuth provider is built, which parses the URL too.
-      if (input.config.type === "remote" && !URL.canParse(input.config.url))
-        return yield* input.events.failed(
-          { status: "failed", error: `Invalid MCP server URL: ${input.config.url}` },
-          false,
-        )
-      const scope = yield* Scope.fork(input.scope)
-      state.scope = scope
-      const launch = input.config.type === "local" ? input.localLaunch : undefined
+      const target = input.spec.target
+      const { name, directory } = input.spec
+      // codepuppy(#1760): the trusted launch row of a local server follows this attempt from spawn to close.
+      const launch = target.type === "local" ? input.localLaunch : undefined
+      const { McpStdio } = yield* Effect.promise(() => import("./stdio.js"))
       const attempt = launch
         ? yield* createConnectorLaunchAttempt({
-            identity: { directory: input.directory, server: input.name, attempt: crypto.randomUUID() },
+            identity: { directory, server: name, attempt: crypto.randomUUID() },
             sidecarGeneration: launch.sidecarGeneration,
-            requestedCommand: input.config.type === "local" ? input.config.command : [],
-            cwd:
-              input.config.type === "local" ? McpStdio.resolveCwd(input.directory, input.config.cwd) : input.directory,
+            requestedCommand: target.type === "local" ? target.config.command : [],
+            cwd: target.type === "local" ? McpStdio.resolveCwd(directory, target.config.cwd) : directory,
             runtimeRoot: launch.runtimeRoot,
             secrets: launch.secrets,
             changed: launch.host.changed,
           }).pipe(Effect.provideService(Environment.Service, input.environment))
         : undefined
-      state.attempt = attempt
-      const fetch = input.config.type === "remote" ? pluginMcpFetch(input.name, input.config.url, input.fetch, input.config.transport ?? "http") : input.fetch
-      const authProvider = yield* input.authProvider.pipe(Effect.provideService(FetchHttpClient.Fetch, fetch))
-      const { McpClient } = yield* Effect.promise(() => import("./client.js"))
-      // List tools as part of connect so a failure here marks the server failed rather than
-      // leaving it connected with a silently empty tool list and no path to recover. A shared connection
-      // decides first: it can only be shared on 2026-07-28, so an older server is never asked to list.
-      const config = input.config
-      const result = yield* Effect.gen(function* () {
-        // codepuppy(DESIGN-connector-local-reach §4.4): an installed container entry is run by main; its channel is the transport.
-        // It needs no docker program, no package preparation and no local reach grant. Released with the attempt.
-        const container =
-          launch?.host.container && attempt && config.type === "local"
-            ? yield* Effect.acquireRelease(
-                Effect.tryPromise({
-                  try: () => launch.host.container!(attempt.identity, { command: config.command, environment: config.environment ?? {} }),
-                  catch: (error): ConnectorLaunchFailure => (isConnectorLaunchFailure(error) ? error : { kind: "unknown", detail: String(error) }),
-                }),
-                (started) => Effect.sync(() => started?.release()),
-              )
-            : undefined
-        if (container) attempt!.preparing("packages", { unit: "activity", detail: "Preparing container" })
-        const runtimeDep =
-          !container && launch && attempt
-            ? yield* Effect.tryPromise({
-                try: () => launch.host.runtimeDependencies(attempt.identity),
-                catch: (error): ConnectorLaunchFailure => ({ kind: "unknown", detail: String(error) }),
-              })
-            : undefined
-        if (runtimeDep?.missing[0])
-          return yield* Effect.fail({ kind: "dependency", program: runtimeDep.missing[0] } as const)
-        if (!container && launch && config.type === "local") {
-          const cwd = yield* Environment.typeFollowing(
-            input.environment.files,
-            McpStdio.resolveCwd(input.directory, config.cwd),
-          ).pipe(Effect.catchTag("Environment.NotFound", () => Effect.succeed(undefined)))
-          if (cwd !== "directory") return yield* Effect.fail({ kind: "workspace", reason: "missing" } as const)
-        }
-        const firstParty = launch?.firstParty
-        if (firstParty && config.type === "local" && config.command[0] === firstParty.launchers.node) {
-          attempt!.preparing("launcher", { unit: "activity", detail: "Verifying bundled Node" })
-          const assets = yield* Effect.tryPromise({
-            try: () => launch!.host.resolveAssets(),
-            catch: (error): ConnectorLaunchFailure => ({ kind: "unknown", detail: String(error) }),
-          })
-          if (assets.node !== firstParty.launchers.node)
-            return yield* Effect.fail({
-              kind: "unknown",
-              detail: "Bundled Node changed during connector preparation",
-            } as const)
-        }
-        if (!container && launch?.packagePreparation)
-          attempt!.preparing("packages", { unit: "activity", detail: "Preparing connector packages" })
-        const packaged = !container && launch?.packagePreparation
-          ? yield* launch.packagePreparation({
-              identity: attempt!.identity,
-              runtimeDep: runtimeDep!,
-              preparing: attempt!.preparing,
-            }).pipe(Effect.provideService(ConnectorPreparationProgress, attempt!.preparing))
-          : undefined
-        // codepuppy(DESIGN-connector-local-reach §4.4): the one place a local launch's reach grant is issued — for the exact argv
-        // about to be spawned (a package runner's prepared command or a native command as configured), ended with the attempt.
-        const grant: LocalReachGrant | undefined =
-          !container && launch?.host.reach && attempt && config.type === "local"
-            ? yield* Effect.acquireRelease(
-                Effect.tryPromise({
-                  try: () => {
-                    const argv = packaged?.command ?? config.command
-                    return launch.host.reach!(attempt.identity, { command: config.command, environment: config.environment ?? {} }, [argv[0]!, ...argv.slice(1)])
-                  },
-                  catch: (error): ConnectorLaunchFailure => ({ kind: "unknown", detail: String(error) }),
-                }),
-                (issued) => Effect.sync(() => issued?.revoke()),
-              )
-            : undefined
-        const prepared: PreparedLaunch | undefined = container?.launch ?? (packaged && grant ? { ...packaged, environment: { ...packaged.environment, ...grant.environment } } : packaged || undefined)
-        yield* attempt?.connecting ?? Effect.void
-        return yield* McpClient.connect({
-          server: input.name,
-          config,
-          directory: input.directory,
-          authProvider,
-          elicitation: input.elicitation,
-          clientInfo: input.clientInfo,
-          roots: !input.shared,
-          prepared,
-          ...(grant && !packaged ? { grantEnvironment: grant.environment } : {}),
-          managedFirstParty:
-            firstParty && attempt && config.type === "local"
-              ? {
-                  declaration: firstParty.declaration,
-                  binding: {
-                    identity: attempt.identity,
-                    sidecarGeneration: launch!.sidecarGeneration,
-                    entry: { type: "local", command: config.command, environment: config.environment, cwd: config.cwd },
-                    declarationSha256: firstParty.declaration.declarationSha256,
-                    recipeSha256: firstParty.declaration.recipeSha256,
-                  },
+      launched = attempt
+      const fetch =
+        target.type === "remote"
+          ? pluginMcpFetch(name, target.config.url, input.fetch, Mcp.transportOf(target.config))
+          : input.fetch
+      // The attempt owns its scope until a connection takes it over, and closes it on any other exit, interruption
+      // included, before the outcome is reported.
+      const result = yield* Effect.acquireUseRelease(
+        Scope.fork(input.scope),
+        (scope) =>
+          Effect.gen(function* () {
+            const authProvider = yield* input.authProvider.pipe(Effect.provideService(FetchHttpClient.Fetch, fetch))
+            const { McpClient } = yield* Effect.promise(() => import("./client.js"))
+            const local = yield* prepareLocal(input, attempt)
+            yield* attempt?.connecting ?? Effect.void
+            // List tools as part of connect so a failure here marks the server failed rather than
+            // leaving it connected with a silently empty tool list and no path to recover. A shared connection
+            // decides first: it can only be shared on 2026-07-28, so an older server is never asked to list.
+            const opened = yield* McpClient.connect({
+              ...input.spec,
+              server: name,
+              authProvider,
+              elicitation: input.elicitation,
+              roots: !input.shared,
+              events: true,
+              ...local,
+            }).pipe(
+              Effect.flatMap(
+                (client): Effect.Effect<Opened, Error> =>
+                  input.shared && !client.modern
+                    ? Effect.succeed({ _tag: "Legacy", client })
+                    : client.tools().pipe(Effect.map((tools) => ({ _tag: "Listed", client, tools }) as const)),
+              ),
+              // codepuppy(#1563 AC5): at most four starts (spawn or connect, handshake, tools/list) at once, process-wide.
+              startPermits.withPermit,
+              (effect) =>
+                target.type === "remote" && !input.shared
+                  ? input.endpointLoads.withLock(target.config.url)(effect)
+                  : effect,
+            )
+            switch (opened._tag) {
+              case "Legacy":
+                return opened
+              case "Listed":
+                state = {
+                  _tag: "Connected",
+                  scope,
+                  client: opened.client,
+                  tools: opened.tools,
+                  prompts: [],
+                  // Not listed yet when the server offers MCP Skills.
+                  skills: opened.client.skills ? undefined : [],
                 }
-              : undefined,
-        }).pipe(
-          Effect.flatMap(
-            (client): Effect.Effect<{ client: McpClient.Connection; tools?: ReadonlyArray<McpClient.Tool> }, Error> =>
-              input.shared && !client.modern
-                ? Effect.succeed({ client })
-                : client.tools().pipe(Effect.map((tools) => ({ client, tools }))),
+                // In the same step as the state, so no interruption can leave a live client unwatched.
+                watch(opened.client)
+                return opened
+              default:
+                return absurd<Opened>(opened)
+            }
+          }).pipe(
+            Effect.provideService(Environment.Service, attempt?.environment ?? input.environment),
+            Effect.provideService(FetchHttpClient.Fetch, fetch),
+            Scope.provide(scope),
           ),
-          // codepuppy(#1563 AC5): at most four starts (spawn or connect, handshake, tools/list) at once, process-wide.
-          startPermits.withPermit,
-          (effect) => (config.type === "remote" && !input.shared ? endpointLoads.withLock(config.url)(effect) : effect),
-        )
-      }).pipe(
-        Effect.provideService(Environment.Service, attempt?.environment ?? input.environment),
-        Effect.provideService(FetchHttpClient.Fetch, fetch),
-        Scope.provide(scope),
+        (scope) => (current()?.scope === scope ? Effect.void : Scope.close(scope, Exit.void)),
+      ).pipe(
         Effect.onInterrupt(() => attempt?.disabled ?? Effect.void),
         Effect.exit,
       )
-      if (Exit.isSuccess(result) && !result.value.tools) {
-        yield* Scope.close(scope, Exit.void)
-        state.scope = undefined
-        return yield* input.events.legacy?.(result.value.client.protocolVersion) ?? Effect.void
+      if (Exit.isFailure(result)) {
+        const error = Cause.squash(result.cause)
+        const { McpClient } = yield* Effect.promise(() => import("./client.js"))
+        // Preserve the facts named at the actual spawn/transport boundary. Public status
+        // keeps its existing short code; the attempt's row consumes this same detailed cause.
+        const cause: StartFailure = isConnectorLaunchFailure(error)
+          ? {
+              code:
+                error.kind === "dependency"
+                  ? "dependency_missing"
+                  : error.kind === "workspace" && error.reason === "missing"
+                    ? "workspace_missing"
+                    : error.kind === "workspace" && error.reason === "not-git" // codepuppy(#2000): a distinct reason, not a spawn failure
+                      ? "workspace_not_git"
+                      : "spawn_failed",
+              reconnect: false,
+              failure: error,
+            }
+          : error instanceof McpError.NeedsAuthError
+            ? { code: "auth", reconnect: false, failure: { kind: "auth", service: name } }
+            : // codepuppy(#1563): connect failures arrive named by the client; a tools/list failure is named here.
+              (namedStartFailure(error) ?? McpClient.startFailure(error, target.config))
+        const failure = isConnectorLaunchFailure(error)
+          ? error
+          : (cause.failure ?? { kind: "unknown" as const, detail: McpClient.safeDescription(error) })
+        yield* attempt?.failed(failure) ?? Effect.void
+        return yield* input.events.failed(
+          error instanceof McpError.NeedsAuthError
+            ? { status: "needs_auth", error: error.message }
+            : {
+                status: "failed",
+                error: isConnectorLaunchFailure(error) ? error.kind : McpClient.safeDescription(error),
+              }, // codepuppy(#1645): no remote body
+          error instanceof McpError.ConnectError ? error.refusal : undefined,
+          cause,
+        )
       }
-      if (Exit.isSuccess(result)) {
-        state.client = result.value.client
-        state.tools = result.value.tools
-        state.prompts = []
-        watch(result.value.client)
-        yield* attempt?.connected ?? Effect.void
-        yield* input.events.connected
-        whenLive(result.value.client)(refreshPrompts(result.value.client))
-        return
+      const opened = result.value
+      switch (opened._tag) {
+        case "Legacy":
+          return yield* input.events.legacy?.(opened.client.protocolVersion) ?? Effect.void
+        case "Listed":
+          yield* attempt?.connected ?? Effect.void
+          yield* input.events.connected
+          whenLive(opened.client)(refreshPrompts(opened.client))
+          whenLive(opened.client)(refreshSkills(opened.client))
+          return
+        default:
+          return absurd<void>(opened)
       }
-      yield* Scope.close(scope, Exit.void)
-      state.scope = undefined
-      const error = Cause.squash(result.cause)
-      // Preserve the facts named at the actual spawn/transport boundary. Public status
-      // keeps its existing short code; the attempt's row consumes this same detailed cause.
-      const cause: StartFailure = isConnectorLaunchFailure(error)
-        ? {
-            code:
-              error.kind === "dependency"
-                ? "dependency_missing"
-                : error.kind === "workspace" && error.reason === "missing"
-                  ? "workspace_missing"
-                  : error.kind === "workspace" && error.reason === "not-git" // codepuppy(#2000): a distinct reason, not a spawn failure
-                    ? "workspace_not_git"
-                    : "spawn_failed",
-            reconnect: false,
-            failure: error,
-          }
-        : error instanceof McpClient.NeedsAuthError
-          ? { code: "auth", reconnect: false, failure: { kind: "auth", service: input.name } }
-          : error instanceof McpClient.ConnectError && error.code !== undefined
-            ? { code: error.code, reconnect: error.reconnect === true, failure: error.failure }
-            : McpClient.startFailure(error, config)
-      const failure = isConnectorLaunchFailure(error)
-        ? error
-        : (cause.failure ?? { kind: "unknown" as const, detail: McpClient.safeDescription(error) })
-      yield* attempt?.failed(failure) ?? Effect.void
-      yield* input.events.failed(
-        error instanceof McpClient.NeedsAuthError
-          ? { status: "needs_auth", error: error.message }
-          : {
-              status: "failed",
-              error: isConnectorLaunchFailure(error) ? error.kind : McpClient.safeDescription(error),
-            }, // codepuppy(#1645): no remote body
-        error instanceof McpClient.ConnectError && error.answered === true,
-        // codepuppy(#1563): connect failures arrive named by the client; a tools/list failure is named here.
-        cause,
-      )
     }).pipe(
       Effect.ensuring(input.events.settled),
-      Effect.annotateLogs({ server: input.name, directory: input.directory, connectionID: crypto.randomUUID() }),
+      Effect.annotateLogs({
+        server: input.spec.name,
+        directory: input.spec.directory,
+        connectionID: crypto.randomUUID(),
+      }),
     ),
   )
 
   const stop = Effect.gen(function* () {
-    const scope = state.scope
+    const scope = current()?.scope
     if (!scope) return
-    state.scope = undefined
-    yield* state.attempt?.disabled ?? Effect.void
-    state.client = undefined
-    state.tools = undefined
-    state.prompts = undefined
+    state = { _tag: "Idle" }
+    yield* launched?.disabled ?? Effect.void
     yield* Scope.close(scope, Exit.void)
-    yield* input.events.changed("tools")
-    yield* input.events.changed("resources")
-    yield* input.events.changed("prompts")
+    for (const kind of KINDS) yield* input.events.changed(kind)
   })
 
   return {
     get client() {
-      return state.client
+      return current()?.client
     },
     get tools() {
-      return state.tools
+      return current()?.tools
     },
     get prompts() {
-      return state.prompts
+      return current()?.prompts
+    },
+    get skills() {
+      return current()?.skills
     },
     start,
     stop,
     recovering,
-    catalog: (client) =>
-      recovering(client, (client) =>
-        Effect.all(
-          {
-            resources: client.resources(),
-            // Some servers declare resources without implementing template listing.
-            templates: client.resourceTemplates().pipe(Effect.orElseSucceed(() => [])),
-          },
-          { concurrency: "unbounded" },
-        ),
-      ),
+    catalog: (client) => recovering(client, readCatalog),
   }
 }

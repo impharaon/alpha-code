@@ -2,7 +2,7 @@ export * as SkillInstructions from "./instructions.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Schema } from "effect"
-import { Permission } from "../permission.js"
+import { PermissionPolicy } from "../permission/policy.js"
 import { Skill } from "../skill.js"
 import { Instructions } from "../instructions/index.js"
 import { Token } from "../util/token.js"
@@ -71,8 +71,8 @@ export function index(skills: ReadonlyArray<Summary>, budget: Budget | undefined
 }
 
 export interface Interface {
-  /** Indexes skills the given ruleset does not deny within `budget`; callers pass the merged agent and Session permissions. */
-  readonly load: (permissions: Permission.Ruleset, budget?: Budget) => Effect.Effect<Instructions.List>
+  /** Indexes skills the given policy does not deny within `budget`; callers pass the session's effective permission policy. */
+  readonly load: (policy: PermissionPolicy.Policy, budget?: Budget) => Effect.Effect<Instructions.List>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SkillInstructions") {}
@@ -83,11 +83,11 @@ const layer = Layer.effect(
     const skills = yield* Skill.Service
 
     return Service.of({
-      load: Effect.fn("SkillInstructions.load")(function* (permissions, budget) {
+      load: Effect.fn("SkillInstructions.load")(function* (policy, budget) {
         const available = (yield* skills.descriptors()).flatMap((skill) =>
           skill.description === undefined ||
           skill.autoinvoke === false ||
-          Permission.evaluate("skill", skill.id, permissions).effect === "deny"
+          PermissionPolicy.evaluate(policy, "skill", skill.id).effect === "deny"
             ? []
             : [{ id: Skill.ID.make(skill.id), name: skill.name, description: skill.description }],
         )

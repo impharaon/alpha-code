@@ -36,15 +36,14 @@ const { Integration } = await import("@opencode/core/integration")
 const { Location } = await import("@opencode/core/location")
 const { Mcp } = await import("@opencode/core/mcp/index")
 const { McpConnection } = await import("@opencode/core/mcp/connection")
-const { McpPool } = await import("@opencode/core/mcp/pool")
 const { Environment } = await import("@opencode/core/environment/index")
 const { Global } = await import("@opencode/util/global")
 const { __resetCodePuppyBootstrapForTests, parseCodePuppyBootstrap, publishCodePuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
 const { AbsolutePath } = await import("@opencode/core/schema")
 const { State } = await import("@opencode/core/state")
-const { CrossSpawnSpawner } = await import("@opencode/util/cross-spawn-spawner")
-const { LayerNode } = await import("@opencode/util/effect/layer-node")
+const { KeyedMutex } = await import("@opencode/core/effect/keyed-mutex")
 const { hostEnvironmentLayer } = await import("./fixture/environment")
+const { mcpServices, mcpTarget } = await import("./fixture/codepuppy-mcp-services")
 const { location } = await import("./fixture/location")
 const { registerIntegrationPolicy } = await import("./fixture/policy")
 const { testEffect } = await import("./lib/effect")
@@ -114,13 +113,13 @@ const mcpLayer = (servers: Record<string, unknown>) =>
     Layer.provideMerge(Form.layer),
     Layer.provide(
       Layer.mergeAll(
-        McpPool.layer.pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+        mcpServices,
         Config.testLayer([new Document({ type: "document", info: new Info({ policies: [], mcp: new ConfigMCP.Info({ servers: servers as never }) }) })]),
         Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(ROOT) } as never))),
         Layer.mock(Integration.Service, {
           revision: () => 0,
           transform: () => Effect.succeed({ dispose: Effect.void }),
-          connection: { active: noIntegration, resolve: noIntegration, key: noIntegration, external: noIntegration, activate: noIntegration, update: noIntegration, remove: noIntegration, status: noIntegration },
+          connection: { active: noIntegration, resolve: noIntegration, key: noIntegration, external: noIntegration, activate: noIntegration, remove: noIntegration, status: noIntegration },
           oauth: { connect: noIntegration, status: noIntegration, complete: noIntegration, cancel: noIntegration },
           command: { connect: noIntegration, status: noIntegration, cancel: noIntegration },
         } as never),
@@ -165,7 +164,7 @@ const startOnce = (host: ConnectorLaunchHost, config: InstanceType<typeof Config
     const scope = yield* Effect.scope
     const failures: unknown[] = []
     const connection = McpConnection.make({
-      name: "reach", config, directory: ROOT, environment, scope, fetch: globalThis.fetch,
+      spec: { name: "reach", target: mcpTarget(config), directory: ROOT }, endpointLoads: KeyedMutex.makeUnsafe<string>(), environment, scope, fetch: globalThis.fetch,
       authProvider: Effect.succeed(undefined), elicitation: { create: () => Effect.die("unused"), complete: () => Effect.void },
       lock: (effect) => effect, callbacks: (effect) => Effect.runFork(effect), fork: (effect) => Effect.runFork(effect),
       localLaunch: { sidecarGeneration: "7", runtimeRoot: launchers.runtimeRoot, secrets: [], host, ...(packagePreparation ? { packagePreparation } : {}) },

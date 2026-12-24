@@ -11,6 +11,7 @@ pub mod app_update;
 pub mod command_line;
 pub mod files;
 pub mod logs;
+mod new_file;
 pub mod notifications;
 pub mod scheduled_wake;
 

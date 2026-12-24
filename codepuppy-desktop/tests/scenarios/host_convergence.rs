@@ -20,7 +20,7 @@ use std::sync::Arc;
 use codepuppy_account::Edition;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, SessionId, ToolOrigin,
+    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration, SessionId, ToolOrigin,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -930,6 +930,57 @@ fn a_prompt_answered_after_an_account_switch_is_checked_by_its_id_and_not_sent_a
     assert_eq!((transport.submitted().len(), transport.probe_count()), (1, 1));
     assert_eq!(host.chat(window).unwrap().session, sent[0].session_id);
     assert_eq!(host.draft(window), "");
+}
+
+/// The engine is another one, the window shows another folder or is closed by the time a prompt is
+/// answered: the engine that took it says so for its id, whoever runs now, and what the window went on to
+/// stays as it is.
+#[test]
+fn a_prompt_is_admitted_by_its_id_whatever_became_of_its_engine_its_folder_and_its_window() {
+    for gone in ["engine", "folder", "window"] {
+        let root = TempRoot::new("c1-moved-on", BuildChannel::Dev);
+        let composition = root.compose();
+        write_engine_models(&composition, &[(PLATFORM, "fable")]);
+        let other = root.path.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let transport = ScriptedTransport::new(Vec::new(), Vec::new());
+        let host = file_host(&composition, Some(transport.clone()), config(Locale::ZhCn));
+        let (window, stays) = (host.open_window(Surface::Models).window(), host.open_window(Surface::Models).window());
+        host.conversation_action(window, ConversationAction::EditDraft(String::from("on its way"))).unwrap();
+        host.conversation_action(stays, ConversationAction::EditDraft(String::from("not sent"))).unwrap();
+        let gate = transport.hold();
+        host.conversation_action(window, ConversationAction::Send).unwrap();
+        gate.wait_entered(1);
+        match gone {
+            "engine" => host.session_stream_reconnected(EngineGeneration::new(GENERATION.get() + 1)),
+            "folder" => {
+                let path = other.to_string_lossy().into_owned();
+                host.workspace_action(window, WorkspaceAction::OpenDirectory { path }).unwrap();
+                wait_until("the other folder", || {
+                    host.poll_background();
+                    host.chat(window).is_some_and(|chat| chat.directory.as_str().ends_with("other"))
+                });
+                let typed = ConversationAction::EditDraft(String::from("in the other folder"));
+                host.conversation_action(window, typed).unwrap();
+            }
+            _ => host.close_window(window),
+        }
+        gate.open();
+        host.flush_background();
+
+        let (sent, session) = (transport.submitted(), host.session_snapshot());
+        assert_eq!((sent.len(), transport.probe_count()), (1, 0), "{gone}");
+        assert_eq!(session.unsettled().count(), 0, "{gone}");
+        assert_eq!(session.admitted[sent[0].session_id.as_ref().unwrap()], [sent[0].message_id.clone()], "{gone}");
+        assert_eq!((host.draft(stays).as_str(), host.chat(stays).unwrap().session), ("not sent", None), "{gone}");
+        let shown = host.chat(window).map(|chat| (chat.session, host.draft(window)));
+        let expected = match gone {
+            "engine" => Some((sent[0].session_id.clone(), String::new())),
+            "folder" => Some((None, String::from("in the other folder"))),
+            _ => None,
+        };
+        assert_eq!(shown, expected, "{gone}");
+    }
 }
 
 /// Three prompts leave a new chat before any is answered. Each settles by its own id: the refusal of

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::McpAppViewId;
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_platform::pty::interactive_shell;
+use codepuppy_platform::pty::{PtySessionSpec, interactive_shell};
 use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces, ViewContainer};
 use codepuppy_platform::{
     NativeWebViewBackend, PreviewDocumentSource, PtyError, PtyOutputChunk, PtySessionHandle, PtySize, WebSurfaceError,
@@ -2066,7 +2066,7 @@ mod tests {
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
-    use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk, PtySessionSpec};
+    use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk};
     use codepuppy_ui::Message;
     use codepuppy_ui::host::{Mods, Runtime};
     use codepuppy_workspace::{FileFailure, FileReplacePort, FolderFilesPort, GitError, TreeRow};
@@ -2127,9 +2127,16 @@ mod tests {
         (composition.desktop_host(config, environment), terminals)
     }
 
+    /// The page of `window` has room for a terminal, which nothing here draws.
+    pub(super) fn has_room(host: &DesktopHost, window: WindowId) {
+        let act = codepuppy_ui::TerminalAct::Fits { columns: 80, rows: 24 };
+        host.terminal_act(window, UiIntent::Terminal { terminal: feature_workspace::TERMINAL_SCREEN_KEY, act });
+    }
+
     /// A window with one new terminal.
     fn terminal(host: &DesktopHost) -> (WindowId, ResourceLease) {
         let window = host.open_window(Surface::Workspace).window();
+        has_room(host, window);
         host.workspace_action(window, WorkspaceAction::NewTerminal).unwrap();
         (window, host.window_leases(window).remove(0))
     }
@@ -3694,6 +3701,7 @@ mod tests {
         });
         let open = || {
             let window = host.open_window(Surface::Workspace).window();
+            has_room(&host, window);
             host.workspace_intent(window, UiIntent::Command(feature_workspace::NEW_TERMINAL_COMMAND)).unwrap();
             host.flush_background();
             assert_eq!(props(&host, window).terminals.len(), 1, "a window sees no terminal of another");

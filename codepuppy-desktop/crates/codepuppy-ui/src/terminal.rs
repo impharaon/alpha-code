@@ -226,12 +226,16 @@ fn drawn_rows(view: &TerminalView, style: TextStyle) -> Vec<Rc<GridRow>> {
     })
 }
 
-/// Width and height of one cell in `style`.
-pub(crate) fn cell_size(style: TextStyle) -> [f32; 2] {
+/// How high a line is for the size of its letters: the released client makes it 33 pixels for 28.
+const LINE: f32 = 33.0 / 28.0;
+
+/// `style` with the height of its lines, and the width and height of one cell in it.
+fn cell_of(style: TextStyle) -> (TextStyle, [f32; 2]) {
     const SAMPLE: &str = "MMMMMMMMMMMMMMMM";
     let width = rune::text::advance(SAMPLE, style) / SAMPLE.len() as f32;
-    let (_, height) = rune::text::measure("Mg", &[], style, None);
-    [width.max(1.0), height.round().max(1.0)]
+    // Whole pixels where a point has two of them.
+    let height = ((style.size * LINE * 2.0).round() / 2.0).max(1.0);
+    (style.lh(height), [width.max(1.0), height])
 }
 
 /// The place of the pointer at `x` and `y` of the cells.
@@ -298,8 +302,7 @@ where
     S: 'static,
     F: Fn(&mut S, UiIntent) + 'static,
 {
-    let style = theme.typography.terminal(theme.typography.body);
-    let cell = cell_size(style);
+    let (style, cell) = cell_of(theme.typography.terminal(theme.typography.body));
     let act = {
         let dispatch = Rc::clone(dispatch);
         move |state: &mut S, act: TerminalAct| dispatch(state, UiIntent::Terminal { terminal: key, act })
@@ -372,7 +375,8 @@ where
             }
         });
     }
-    let room = el().w_full().grow(1.0).clip_rounded(0.0).child(cells).on_layout(
+    // Beside the layout: how much room there is must not follow from how many rows there are now.
+    let room = el().w_full().grow(1.0).clip_rounded(0.0).child(cells.absolute(0.0, 0.0)).on_layout(
         move |state: &mut S, [_, _, room_width, room_height]: [f32; 4]| {
             let count = |room: f32, size: f32| (room / size).floor().clamp(1.0, 1000.0) as u16;
             act(state, TerminalAct::Fits { columns: count(room_width, width), rows: count(room_height, height) });

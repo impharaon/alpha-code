@@ -3,7 +3,7 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs"
 import { dirname } from "node:path"
 
-/** What the owner approved on 2026-12-24 for the three routes together (alpha-work#366). A run may lower it and not raise it. */
+/** What the owner approved on 2026-12-24 for the three routes together. A run may lower it and not raise it. */
 export const TOTAL = 100
 
 export interface Entry { run: string; route: string; build: string; model: string }

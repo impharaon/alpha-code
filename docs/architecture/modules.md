@@ -36,7 +36,7 @@ review_after: 2027-06-22
 | 模块 | 职责 | 当前同仓依赖 | 不许依赖 | 共享概念的权威文件 |
 | --- | --- | --- | --- | --- |
 | `codepuppy-desktop/` | Rust + Rune 原生桌面候选工作区（1 个宿主入口 `apps/desktop`、7 个 `features/*` 功能包、15 个 `crates/codepuppy-*` 核心领域/UI/适配/契约包；生产尚未替换 Electron 客户端） | 内部严格按六层单向 DAG（`ADR-060`、`ADR-061`），通过独立进程连接受管 OpenCode 引擎 | `opencode-ai`（引擎专用）、`opencode-kit`（UI/Feature 禁用）、Electron/WebView 直连、跨领域互引 | [工作区](../../codepuppy-desktop/Cargo.toml)、[门禁](../../scripts/native-architecture/check.ts) |
-| `packages/app/` | 上游应用界面和上下文 | `client`, `core`, `schema`, `session-ui`, `ui` | 见架构约束 | [入口](../../packages/app/package.json) |
+| `packages/app/` | 上游应用界面和上下文 | `client`, `core`, `schema`, `session-ui`, `ui` | 见架构约束 | `git show 51a1d4930370e373177e32b86cf51d0ceb415c15:packages/app/package.json` |
 | `packages/cli/` | 新引擎命令行入口 | `core`, `server`, `tui` | 见架构约束 | [入口](../../packages/cli/package.json) |
 | `packages/client/` | 新引擎客户端和生成的协议接线 | `protocol`, `schema` | Core、Server 的运行时代码 | [入口](../../packages/client/package.json) |
 | `packages/codemode/` | 工具编排的代码执行模块 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/codemode/package.json) |
@@ -46,13 +46,13 @@ review_after: 2027-06-22
 | `packages/console/` | 上游控制台 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 5de6a1399db0a236190d2febdb3457b9660c9754:packages/console` |
 | `packages/containers/` | 上游容器资料 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 44fc9d2a651e72f8c9649d9a33555687d19c1a30:packages/containers` |
 | `packages/core/` | 新引擎核心会话逻辑 | `effect-drizzle-sqlite`, `effect-sqlite-node`, `llm`, `plugin`, `schema` | Server | [入口](../../packages/core/package.json) |
-| `packages/desktop/` | 上游桌面宿主 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/desktop/package.json) |
+| `packages/desktop/` | 上游桌面宿主 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 51a1d4930370e373177e32b86cf51d0ceb415c15:packages/desktop/package.json` |
 | `packages/docs/` | 上游文档站 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 7d8f1bdab3b80e35358718924ad381d9674c523e:packages/docs` |
 | `packages/effect-drizzle-sqlite/` | Effect 的 Drizzle SQLite 接线 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 57b636df00d8ff81973f9406df655afea3cc91ab:packages/effect-drizzle-sqlite/package.json` |
 | `packages/effect-sqlite-node/` | Effect 的 Node SQLite 接线 | 无已核实的同仓清单依赖 | 见架构约束 | `git show bd2f37bc904108fb0b4836c0473be02bfa48bb9c:packages/effect-sqlite-node/package.json` |
 | `packages/enterprise/` | 上游企业应用 | `core`, `session-ui`, `ui` | 见架构约束 | `git show 6488d3da31b7767b880a01accad13b5cc5fb8f35:packages/enterprise/package.json` |
 | `packages/ext/` | Code Puppy 宿主扩展及自有工具 | `codepuppy-kernel`, `codepuppy-contracts-consumer`, `plugin` | Electron main 私有模块 | [入口](../../packages/ext/package.json)；[秘密来源采集](../../packages/ext/src/secret-files.ts)、[静态凭据值解析](../../packages/ext/src/secret-values.ts)、[工具结果遮盖与 shell 事务](../../packages/ext/src/secret-mask.ts)、[遮盖失败诊断形状](../../packages/ext/src/secret-diagnostics.ts)、[增量安全文本流](../../packages/ext/src/secret-stream.ts)、[认证密文暂存](../../packages/ext/src/secret-spool.ts)、[原页安全读视图](../../packages/ext/src/secret-read.ts)、[当前 env RHS 恢复](../../packages/ext/src/secret-mutations.ts)、[env diff 投影](../../packages/ext/src/secret-diff.ts)、[目录读例外](../../packages/ext/src/external-directory-rule.ts)、[共享名单风险标注](../../packages/ext/src/policy/risk.ts) |
-| `packages/function/` | 上游后台函数 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/function/package.json) |
+| `packages/function/` | 上游后台函数 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 51a1d4930370e373177e32b86cf51d0ceb415c15:packages/function/package.json` |
 | `packages/http-recorder/` | HTTP 录制和回放 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/http-recorder/package.json) |
 | `packages/httpapi-codegen/` | HTTP API 代码生成 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/httpapi-codegen/package.json) |
 | `packages/identity/` | 上游身份模块 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/identity/) |
@@ -65,17 +65,17 @@ review_after: 2027-06-22
 | `packages/sdk-next/` | 新引擎 SDK 组合 | `client`, `core`, `server` | 见架构约束 | `git show 97ccafce3bc294cc6b8f43e628acfc4e9c62f273:packages/sdk-next/package.json` |
 | `packages/sdk/` | 上游兼容 SDK | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/sdk/) |
 | `packages/server/` | 新引擎服务入口 | `core`, `protocol` | 见架构约束 | [入口](../../packages/server/package.json) |
-| `packages/session-ui/` | 上游会话组件 | `client`, `core`, `ui` | 见架构约束 | [入口](../../packages/session-ui/package.json) |
+| `packages/session-ui/` | 上游会话组件 | `client`, `core`, `ui` | 见架构约束 | `git show 51a1d4930370e373177e32b86cf51d0ceb415c15:packages/session-ui/package.json` |
 | `packages/slack/` | 上游 Slack 集成 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 97ccafce3bc294cc6b8f43e628acfc4e9c62f273:packages/slack/package.json` |
 | `packages/stats/` | 上游统计工具 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/stats/) |
 | `packages/storybook/` | 上游 UI 展示 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 767de0de2eecf33b2b76ac18a03e22a52395d9d1:packages/storybook/package.json` |
 | `packages/tui/` | 上游终端界面 | `core`, `plugin`, `ui` | 见架构约束 | [入口](../../packages/tui/package.json) |
 | `packages/ui-mac/` | Code Puppy Electron 宿主、桌面 IPC 和产品界面；`resources/video-mcp/` 为独立 Node 本机媒体服务，组件与身份消费启动器 authority；`scripts/build-video-runtime.ts` / `build-video-components.ts` 拥有随包两平台 native/helper 与 codec/source 产物，`pinned-files.json` 是运行期固定文件数据；`src/main/codepuppy-video-cloud.ts` 拥有平台视频在途恢复、范围拆分及结果缓存，二进制上传复用 `codepuppy-upload.ts` 的同意状态；`src/shared/project-artifact-path.ts` 拥有产物路径/命名，`project-directory-identity.ts` 拥有 ext 与媒体服务复用的只读项目身份；桌面操控：`src/shared/computer-use-service.ts` 是工具分类、宿主协议与模型可见提示的唯一声明，`scripts/build-cua-runtime.ts` 拥有随包 `cua-driver` 的钉住获取、打包核对与签名封口（`native/cua-driver/build/`），`resources/cua-mcp/` 为引擎拉起的桥接服务（只答静态清单、调用转给 main），`src/main/cua-daemon-host.ts` 在 main 托管驱动进程与启动令牌 | `codepuppy-contracts-consumer`；本机服务仅消费共享路径与准备后的组件，不能依赖 main | 渲染进程不得直接依赖 main 私有模块 | [入口](../../packages/ui-mac/package.json) |
 | `packages/ui/` | 上游共用 UI 组件 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/ui/package.json) |
-| `packages/web/` | 上游 Web 应用 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/web/package.json) |
+| `packages/web/` | 上游 Web 应用 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 51a1d4930370e373177e32b86cf51d0ceb415c15:packages/web/package.json` |
 | `bin` | 本地辅助入口 | 见入口 | 见架构约束 | [入口](../../bin/) |
 | `github` | 上游 GitHub 集成 | 见入口 | 见架构约束 | `git show 450e7b92412c780a7b5a75226bb8d49aaca24e22:github` |
-| `infra` | 上游基础设施定义 | 见入口 | 见架构约束 | [入口](../../infra/) |
+| `infra` | 上游基础设施定义 | 见入口 | 见架构约束 | `git show 51a1d4930370e373177e32b86cf51d0ceb415c15:infra/` |
 | `install` | 上游安装入口 | 见入口 | 见架构约束 | [入口](../../install) |
 | `nix` | Nix 构建定义 | 见入口 | 见架构约束 | [入口](../../nix/) |
 | `perf` | 性能测量 | 见入口 | 见架构约束 | `git show 77264eb66ea85bc34cd0dae1f916b59cd0a5bb44:perf` |

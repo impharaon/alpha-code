@@ -84,7 +84,7 @@ pub(super) fn terminals(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(super) mod tests {
     use std::io::Read;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -136,7 +136,7 @@ mod tests {
 
     /// Runs one line of `sh` and returns what it printed. Only adapters touch files, so the system's
     /// own tools do it here.
-    fn sh(line: &str, at: &Path) -> String {
+    pub(in crate::composition) fn sh(line: &str, at: &Path) -> String {
         let spec = ProcessSpec::new("/bin/sh", "/").arg("-c").arg(line).arg("sh").arg(at);
         let mut child = ManagedChild::spawn(&spec.inherit_env(&["PATH"])).unwrap();
         let mut printed = String::new();

@@ -990,10 +990,12 @@ mod tests {
             (folder, Self { settings: store.join("config"), kept: store.join("kept") })
         }
 
+        /// Opened for both, a pipe waits for nobody. Git reads its end as this closes it, and from then on the
+        /// real settings.
         fn answers(self) {
-            let pipe = std::fs::OpenOptions::new().read(true).write(true).open(&self.settings).unwrap();
-            std::fs::rename(&self.kept, &self.settings).unwrap();
-            drop(pipe);
+            let give = r#"exec 3<>"$1" && mv "$2" "$1""#;
+            let [settings, kept] = [&self.settings, &self.kept].map(|file| file.to_str().unwrap());
+            run_tool("/bin/sh", &["-c", give, "sh", settings, kept], &std::env::temp_dir());
         }
     }
 
@@ -1056,8 +1058,7 @@ mod tests {
             host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
             host.flush_background();
         };
-        let mark = Path::new(folder.as_str()).join(".hg");
-        let away = mark.with_file_name("away");
+        let rename = |from, to| run_tool("/bin/mv", &[from, to], Path::new(folder.as_str()));
         let (host, window) = start();
         let (project_id, workspace, directory) = host.core.borrow().chat_project(window).unwrap();
         let scope = ApprovalScope::Project { project_id, workspace_key: workspace.as_str().to_owned() };
@@ -1073,20 +1074,20 @@ mod tests {
         // The page lists the rule, then the project cannot be told for a moment.
         show(&host, window);
         assert_eq!(listed(&host, window), ["cargo test", "ls"]);
-        std::fs::rename(&mark, &away).unwrap();
+        rename(".hg", "away");
         revoke(&host, window, 0);
-        std::fs::rename(&away, &mark).unwrap();
+        rename("away", ".hg");
         assert_eq!(host.job_error(window), None);
         assert_eq!((left(&names[0]), left(&names[1])), (vec!["ls".to_owned()], vec!["ls".to_owned()]));
 
         // It cannot be told as the page is opened either, by a later start.
         drop(host);
-        std::fs::rename(&mark, &away).unwrap();
+        rename(".hg", "away");
         let (host, window) = start();
         show(&host, window);
         assert_eq!(listed(&host, window), ["ls"]);
         revoke(&host, window, 0);
-        std::fs::rename(&away, &mark).unwrap();
+        rename("away", ".hg");
         assert_eq!((listed(&host, window), host.job_error(window)), (Vec::new(), None));
         assert_eq!((left(&names[0]), left(&names[1])), (Vec::new(), Vec::new()));
     }

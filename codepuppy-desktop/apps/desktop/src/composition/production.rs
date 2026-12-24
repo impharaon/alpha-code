@@ -726,6 +726,7 @@ impl CompositionError {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::composition::terminals::tests::sh;
 
     fn account(channel: BuildChannel, root: &Path) -> String {
         let root = codepuppy_contracts::layout::DataRoot::new(root).unwrap();
@@ -739,21 +740,16 @@ mod tests {
             let default = codepuppy_platform::default_data_root(channel).unwrap();
             assert_eq!(account(channel, default.root.as_path()), name);
         }
-        let base = std::env::temp_dir().join(format!("cp-key-label-{}", std::process::id()));
+        let make = "cd \"$(mktemp -d \"$1/cp-key-label.XXXXXX\")\" && mkdir one other && ln -s one link && pwd -P";
+        let made = sh(make, &std::env::temp_dir());
+        let base = Path::new(made.trim_end());
         let (one, other) = (base.join("one"), base.join("other"));
-        for root in [&one, &other] {
-            std::fs::create_dir_all(root).unwrap();
-        }
         let labels = [&one, &other].map(|root| account(BuildChannel::Prod, root));
         assert_ne!(labels[0], labels[1]);
         assert!(labels.iter().all(|label| label.starts_with("prod.")), "{labels:?}");
         // The same directory by another name is the same root, and another channel in it has another key.
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&one, base.join("link")).unwrap();
-            assert_eq!(account(BuildChannel::Prod, &base.join("link")), labels[0]);
-        }
+        assert_eq!(account(BuildChannel::Prod, &base.join("link")), labels[0]);
         assert_ne!(account(BuildChannel::Beta, &one), labels[0]);
-        std::fs::remove_dir_all(&base).unwrap();
+        sh("rm -r \"$1\"", base);
     }
 }

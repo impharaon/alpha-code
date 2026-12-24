@@ -2031,40 +2031,42 @@
     {
       "id": "sidebar.toggle",
       "legacyIds": ["sidebar.toggle", "rail.toggle"],
-      "nativeCommands": [],
+      "nativeCommands": ["SidebarToggle", "RailToggle"],
       "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-ui/src/columns.rs",
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
         "codepuppy-desktop/apps/desktop/src/application/window.rs"
       ],
-      "requiredSymbols": ["Columns", "show_column"],
+      "requiredSymbols": ["Columns", "toggle_column", "SidebarToggle", "RailToggle"],
       "verificationTests": [
-        "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_columns_and_the_modes_have_the_shortcuts_of_the_released_client",
         "codepuppy-desktop/crates/codepuppy-ui/src/columns.rs::the_sidebar_opened_by_hand_folds_the_rail_and_closing_it_brings_that_back",
         "codepuppy-desktop/tests/scenarios/shell.rs::a_narrow_window_gives_one_column_up_for_the_other"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_columns_and_the_modes_have_the_shortcuts_of_the_released_client",
       "evidenceLevel": "④",
-      "status": "partial-with-gap",
-      "gap": "右栏能用标题栏的按钮开合，宽窄放不下时两栏按现行规则让位。左栏还不能由用户收起，两栏都没有对应命令。"
+      "status": "verified"
     },
     {
       "id": "command.palette",
       "legacyIds": ["command.palette"],
-      "nativeCommands": [],
+      "nativeCommands": ["ChatSearch"],
       "nativeOwnerCrate": "feature-conversation",
       "nativeSourceFiles": [
         "codepuppy-desktop/features/conversation/src/lib.rs",
-        "codepuppy-desktop/apps/desktop/src/application/conversation.rs"
+        "codepuppy-desktop/apps/desktop/src/application/conversation.rs",
+        "codepuppy-desktop/apps/desktop/src/application/window.rs"
       ],
-      "requiredSymbols": ["CHAT_SEARCH", "past_chats"],
+      "requiredSymbols": ["CHAT_SEARCH", "past_chats", "search_chats"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_search_shortcut_leads_to_the_past_chats",
         "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone"
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "没有命令面板和 `mod+k`。对话页能搜索当前文件夹的对话。"
+      "gap": "没有命令面板。`mod+k` 打开对话页上当前文件夹的对话搜索。"
     },
     {
       "id": "session.stop",
@@ -2119,8 +2121,7 @@
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/commands.rs::every_surface_has_exactly_one_navigation_command",
       "evidenceLevel": "②",
-      "status": "partial-with-gap",
-      "gap": "命令相同，默认快捷键从 `mod+2` 变成 `mod+3`：原生的 `mod+2` 是模型页。"
+      "status": "verified"
     },
     {
       "id": "mode.automations",
@@ -2138,8 +2139,7 @@
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/commands.rs::every_surface_has_exactly_one_navigation_command",
       "evidenceLevel": "②",
-      "status": "partial-with-gap",
-      "gap": "命令相同，默认快捷键从 `mod+3` 变成 `mod+4`。"
+      "status": "verified"
     },
     {
       "id": "app.checkForUpdates",
@@ -2294,7 +2294,7 @@
     {
       "id": "native.pages",
       "legacyIds": [],
-      "nativeCommands": ["SurfaceModels", "SurfaceWorkspace", "SurfaceAccount"],
+      "nativeCommands": ["SurfaceModels", "SurfaceAccount"],
       "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
@@ -2302,10 +2302,8 @@
       ],
       "requiredSymbols": [
         "mode.models",
-        "mode.workspace",
         "account.open",
         "SurfaceModels",
-        "SurfaceWorkspace",
         "SurfaceAccount"
       ],
       "verificationTests": [

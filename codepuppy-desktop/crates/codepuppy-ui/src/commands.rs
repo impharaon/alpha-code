@@ -27,7 +27,9 @@ pub enum Command {
     AccountSignIn,
     SurfaceCustomization,
     SurfaceAutomations,
-    SurfaceWorkspace,
+    ChatSearch,
+    SidebarToggle,
+    RailToggle,
     SurfaceAccount,
     ConversationStop,
     ApprovalAllowOnce,
@@ -44,7 +46,7 @@ pub enum Command {
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 27] = [
+    pub const ALL: [Command; 29] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -59,7 +61,9 @@ impl Command {
         Command::AccountSignIn,
         Command::SurfaceCustomization,
         Command::SurfaceAutomations,
-        Command::SurfaceWorkspace,
+        Command::ChatSearch,
+        Command::SidebarToggle,
+        Command::RailToggle,
         Command::SurfaceAccount,
         Command::ConversationStop,
         Command::ApprovalAllowOnce,
@@ -91,7 +95,9 @@ impl Command {
             Self::AccountSignIn => "account.sign-in",
             Self::SurfaceCustomization => "mode.extensions",
             Self::SurfaceAutomations => "mode.automations",
-            Self::SurfaceWorkspace => "mode.workspace",
+            Self::ChatSearch => "command.palette",
+            Self::SidebarToggle => "sidebar.toggle",
+            Self::RailToggle => "rail.toggle",
             Self::SurfaceAccount => "account.open",
             Self::ConversationStop => "conversation.stop",
             Self::ApprovalAllowOnce => "approval.allow-once",
@@ -124,7 +130,6 @@ impl Command {
     pub const fn default_keybind(self) -> &'static str {
         match self {
             Self::SurfaceConversation => "mod+1",
-            Self::SurfaceModels => "mod+2",
             Self::SurfaceSettings => "mod+comma",
             Self::ModelPickerToggle => "mod+shift+m",
             Self::ConversationSend => "mod+enter",
@@ -134,13 +139,17 @@ impl Command {
             Self::ThemeToggle => "mod+shift+l",
             Self::SettingsRepair => "",
             Self::WorkspaceChoose => "mod+o",
-            Self::SurfaceCustomization => "mod+3",
-            Self::SurfaceAutomations => "mod+4",
-            Self::SurfaceWorkspace => "mod+5",
+            Self::SurfaceCustomization => "mod+2",
+            Self::SurfaceAutomations => "mod+3",
+            Self::ChatSearch => "mod+k",
+            Self::SidebarToggle => "mod+b",
+            Self::RailToggle => "mod+shift+b",
             Self::WindowNew => "mod+shift+n",
             // The first is the one of the released client; the other is what a user tries first.
             Self::SessionNew => "mod+shift+s, mod+n",
-            Self::AccountSignIn
+            // The modes have the numbers; the models are a page of the settings.
+            Self::SurfaceModels
+            | Self::AccountSignIn
             | Self::SurfaceAccount
             | Self::ConversationStop
             | Self::ApprovalAllowOnce
@@ -171,7 +180,9 @@ impl Command {
             Self::AccountSignIn => Message::AccountSignIn,
             Self::SurfaceCustomization => Message::NavCustomization,
             Self::SurfaceAutomations => Message::NavAutomations,
-            Self::SurfaceWorkspace => Message::NavWorkspace,
+            Self::ChatSearch => Message::ConversationSessionsSearch,
+            Self::SidebarToggle => Message::CommandSidebarToggle,
+            Self::RailToggle => Message::CommandRailToggle,
             Self::SurfaceAccount => Message::NavAccount,
             Self::ConversationStop => Message::ConversationStop,
             Self::ApprovalAllowOnce => Message::ApprovalAllowOnce,
@@ -374,19 +385,21 @@ impl DesktopMenu {
             (Self::View, KeyPlatform::Mac) => &[
                 Command::SurfaceConversation,
                 Command::SurfaceModels,
-                Command::SurfaceWorkspace,
                 Command::SurfaceCustomization,
                 Command::SurfaceAutomations,
                 Command::SurfaceAccount,
+                Command::SidebarToggle,
+                Command::RailToggle,
                 Command::ThemeToggle,
             ],
             (Self::View, KeyPlatform::Windows | KeyPlatform::Linux) => &[
                 Command::SurfaceConversation,
                 Command::SurfaceModels,
-                Command::SurfaceWorkspace,
                 Command::SurfaceCustomization,
                 Command::SurfaceAutomations,
                 Command::SurfaceAccount,
+                Command::SidebarToggle,
+                Command::RailToggle,
                 Command::SurfaceSettings,
                 Command::ThemeToggle,
             ],
@@ -516,7 +529,7 @@ mod tests {
         for command in Command::ALL {
             assert!(ids.insert(command.id_str()), "{command:?} reuses an id");
         }
-        assert_eq!(ids.len(), 27);
+        assert_eq!(ids.len(), 29);
         for (id, command) in [
             ("mode.extensions", Command::SurfaceCustomization),
             ("account.open", Command::SurfaceAccount),
@@ -543,10 +556,13 @@ mod tests {
             }
         }
         // The surface chords are real chords that the registry runs.
-        let three = press(Key::Command('3'), Mods::CMD);
-        assert_eq!(CommandRegistry::default().lookup(&three, KeyPlatform::Mac), Some(Command::SurfaceCustomization));
-        let five = press(Key::Command('5'), Mods::CMD);
-        assert_eq!(CommandRegistry::default().lookup(&five, KeyPlatform::Linux), Some(Command::SurfaceWorkspace));
+        let runs = |key, mods| CommandRegistry::default().lookup(&press(Key::Command(key), mods), KeyPlatform::Mac);
+        assert_eq!(runs('2', Mods::CMD), Some(Command::SurfaceCustomization));
+        assert_eq!(runs('3', Mods::CMD), Some(Command::SurfaceAutomations));
+        assert_eq!(runs('k', Mods::CMD), Some(Command::ChatSearch));
+        assert_eq!(runs('b', Mods::CMD), Some(Command::SidebarToggle));
+        assert_eq!(runs('b', Mods::CMD.union(Mods::SHIFT)), Some(Command::RailToggle));
+        assert_eq!(['4', '5'].map(|number| runs(number, Mods::CMD)), [None, None], "there are three modes");
         // Answers and sign-out stay buttons.
         for command in [Command::ApprovalAllowAlways, Command::ConversationStop, Command::AccountSignOut] {
             assert_eq!(command.default_keybind(), "", "{command:?}");
@@ -591,8 +607,8 @@ mod tests {
         // Bare `cmd` is the platform's primary modifier on every build host.
         let mac_settings = press(Key::Command(','), Mods::CMD);
         assert_eq!(registry.lookup(&mac_settings, KeyPlatform::Mac), Some(Command::SurfaceSettings));
-        let win_models = press(Key::Command('2'), Mods::CMD);
-        assert_eq!(registry.lookup(&win_models, KeyPlatform::Windows), Some(Command::SurfaceModels));
+        let win_extensions = press(Key::Command('2'), Mods::CMD);
+        assert_eq!(registry.lookup(&win_extensions, KeyPlatform::Windows), Some(Command::SurfaceCustomization));
         let send = press(Key::Enter, Mods::CMD);
         assert_eq!(registry.lookup(&send, KeyPlatform::Linux), Some(Command::ConversationSend));
         let plain_enter = press(Key::Enter, Mods::NONE);
@@ -618,7 +634,7 @@ mod tests {
             (String::from("settings.repair"), String::from("mod+shift+r")),
             (String::from("theme.toggle"), String::from("none")),
             (String::from("mode.chat"), String::from("mod+shift+")),
-            (String::from("mode.models"), String::from("   ")),
+            (String::from("mode.extensions"), String::from("   ")),
             (String::from("session.new"), String::from("mod+shift+s")),
         ]);
         let registry = CommandRegistry::from_overrides(&keybinds);
@@ -626,7 +642,7 @@ mod tests {
         assert_eq!(registry.lookup(&repair, KeyPlatform::Mac), Some(Command::SettingsRepair));
         let theme = press(Key::Command('l'), Mods::CMD.union(Mods::SHIFT));
         assert_eq!(registry.lookup(&theme, KeyPlatform::Mac), None);
-        assert_eq!(registry.spec(Command::SurfaceModels, KeyPlatform::Mac), "mod+2");
+        assert_eq!(registry.spec(Command::SurfaceCustomization, KeyPlatform::Mac), "mod+2");
         assert_eq!(registry.spec(Command::SurfaceConversation, KeyPlatform::Mac), "mod+1");
         assert_eq!(
             registry.invalid(),

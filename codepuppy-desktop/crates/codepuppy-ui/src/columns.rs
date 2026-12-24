@@ -70,18 +70,21 @@ impl Columns {
 
     /// The width `column` has while it is shown.
     pub fn width(&self, column: Column, in_chat: bool) -> f32 {
-        let beside = match column {
-            Column::Sidebar => 0.0,
-            Column::Rail if self.shows(Column::Sidebar, in_chat) => self.sidebar_in(self.room()),
-            Column::Rail => 0.0,
+        let wanted = match column {
+            Column::Sidebar => self.sidebar_width,
+            Column::Rail => self.rail_width,
         };
-        match column {
-            Column::Sidebar => self.sidebar_in(self.room()),
-            Column::Rail => {
-                let most = (self.room() - MODE_BAR_WIDTH - beside - PAGE_MIN_WIDTH).max(RAIL_MIN_WIDTH);
-                self.rail_width.min(most)
-            }
-        }
+        wanted.min(self.most(column, in_chat))
+    }
+
+    /// The most the window has room for as the width of `column`.
+    pub fn most(&self, column: Column, in_chat: bool) -> f32 {
+        let (least, beside) = match column {
+            Column::Sidebar => (SIDEBAR_MIN_WIDTH, 0.0),
+            Column::Rail if self.shows(Column::Sidebar, in_chat) => (RAIL_MIN_WIDTH, self.sidebar_in(self.room())),
+            Column::Rail => (RAIL_MIN_WIDTH, 0.0),
+        };
+        (self.room() - MODE_BAR_WIDTH - beside - PAGE_MIN_WIDTH).max(least)
     }
 
     /// Opens or closes `column` by hand. The other one gives way while both do not fit, and comes back once
@@ -118,15 +121,23 @@ impl Columns {
     /// The sidebar is as the user left it the last time: closed or not, and `width` wide if they sized it.
     pub fn arrange_sidebar(&mut self, is_closed: bool, width: Option<f32>) {
         self.is_sidebar_closed = is_closed;
-        self.resize(Column::Sidebar, width.unwrap_or(SIDEBAR_DEFAULT_WIDTH));
+        self.sidebar_width = width.unwrap_or(SIDEBAR_DEFAULT_WIDTH).max(SIDEBAR_MIN_WIDTH);
     }
 
-    /// The user drags `column` to `width`. A narrow window shows it narrower and does not change that.
-    pub fn resize(&mut self, column: Column, width: f32) {
-        match column {
-            Column::Sidebar => self.sidebar_width = width.round().max(SIDEBAR_MIN_WIDTH),
-            Column::Rail => self.rail_width = width.round().max(RAIL_MIN_WIDTH),
+    /// The user drags `column` to `width`, and gets as much of it as the window has room for. A window made
+    /// narrower later shows it narrower and does not change that. Whether the user has it another way now.
+    pub fn resize(&mut self, column: Column, width: f32) -> bool {
+        // The rail stands beside the chat alone, and what the sidebar can have is the same everywhere.
+        let width = width.round().min(self.most(column, true));
+        if width == self.width(column, true) {
+            // It is that wide, or would be wider than a window this narrow shows.
+            return false;
         }
+        match column {
+            Column::Sidebar => self.sidebar_width = width.max(SIDEBAR_MIN_WIDTH),
+            Column::Rail => self.rail_width = width.max(RAIL_MIN_WIDTH),
+        }
+        true
     }
 
     /// The window is `width` wide now. A column folds when its room is just gone: one the user opened in a
@@ -287,7 +298,28 @@ mod tests {
         assert_eq!(window.width(Column::Rail, true), RAIL_MIN_WIDTH);
         window.fit(900.0);
         assert_eq!(window.width(Column::Sidebar, true), 372.0);
+        window.resize(Column::Sidebar, 380.0);
         window.fit(1600.0);
-        assert_eq!(window.width(Column::Sidebar, true), 500.0);
+        assert_eq!(window.width(Column::Sidebar, true), 500.0, "it was at its most, which is no new width");
+
+        let mut next = columns(900.0);
+        next.arrange_sidebar(false, Some(500.0));
+        assert_eq!(next.width(Column::Sidebar, true), 372.0);
+        next.fit(1600.0);
+        assert_eq!(next.width(Column::Sidebar, true), 500.0, "as the user left it the last time");
+    }
+
+    #[test]
+    fn a_column_is_dragged_no_wider_than_there_is_room_for() {
+        let mut window = columns(850.0);
+        window.resize(Column::Sidebar, 450.0);
+        assert_eq!((window.width(Column::Sidebar, true), window.most(Column::Sidebar, true)), (322.0, 322.0));
+        window.fit(1280.0);
+        assert_eq!(window.width(Column::Sidebar, true), 322.0, "no more was kept out of sight");
+
+        window.show(Column::Rail, true, true);
+        window.resize(Column::Rail, 900.0);
+        window.fit(1600.0);
+        assert_eq!(window.width(Column::Rail, true), 430.0, "1280 without the modes, the sidebar and the page");
     }
 }

@@ -7,6 +7,7 @@ use codepuppy_workspace::LayoutChange;
 use super::shell::arrange_columns;
 use super::*;
 use crate::navigation::FIRST_PAGE;
+use crate::shell::SystemAsk;
 
 impl HostCore {
     /// Switches `window` to `surface`; a native preview view follows its mode. The workspace opens beside
@@ -35,25 +36,37 @@ impl HostCore {
 }
 
 impl HostCore {
-    /// The user dragged the edge of `column`: it is `width` wide now.
+    /// The user dragged the edge of `column` to `width`.
     fn resize_column(&mut self, window: WindowId, column: Column, width: f32) {
         let Some(state) = self.windows.get_mut(&window) else { return };
-        state.columns.resize(column, width);
+        if !state.columns.resize(column, width) {
+            return;
+        }
+        let width = state.columns.width(column, true);
         self.windows.redraw(window);
         if column == Column::Sidebar {
             // Wider than the type holds is none a screen has.
-            self.arrange(LayoutChange::ResizeSidebar(width.round().clamp(0.0, f32::from(u16::MAX)) as u16));
+            self.arrange(LayoutChange::ResizeSidebar(width.clamp(0.0, f32::from(u16::MAX)) as u16));
         }
     }
 
-    /// `window` does not say any more why something failed, or what became of it.
-    fn close_notice(&mut self, window: WindowId) {
-        self.unsent_read(window);
-        self.notice_read(window);
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.job_error = None;
-            self.windows.redraw(window);
+    /// Closes the notice `window` shows; what waits below it was not read and is shown next. Whether there
+    /// was one.
+    fn close_notice(&mut self, window: WindowId) -> bool {
+        let Some(state) = self.windows.get_mut(&window) else { return false };
+        let shown = state.presented.as_mut().and_then(|presented| presented.places.remove(&Place::Notices));
+        if shown.is_none() {
+            return false;
         }
+        if state.job_error.as_ref().map(status_binding::view) == shown {
+            state.job_error = None;
+        } else if state.parts.shell().notice().map(status_binding::done) == shown {
+            self.notice_read(window);
+        } else {
+            self.unsent_read(window);
+        }
+        self.windows.redraw(window);
+        true
     }
 }
 
@@ -175,16 +188,21 @@ impl DesktopHost {
         match intent {
             FrameIntent::Pressed(ACCOUNT_KEY) => self.set_surface(window, Surface::Account),
             FrameIntent::Pressed(key) => match Surface::from_tab_key(key) {
-                Some(Surface::Workspace) => {
-                    self.show_column(window, Column::Rail, !self.shows(window, Surface::Workspace))
-                }
+                Some(Surface::Workspace) => self.toggle_column(window, Column::Rail),
                 Some(surface) => self.set_surface(window, surface),
                 None => {}
             },
             FrameIntent::Resized(column, width) => self.core.borrow_mut().resize_column(window, column, width),
-            FrameIntent::NoticeClosed => self.core.borrow_mut().close_notice(window),
+            FrameIntent::NoticeClosed => {
+                self.close_notice(window);
+            }
             FrameIntent::DialogLeft => drop(self.core.borrow_mut().leave_dialog(window)),
         }
+    }
+
+    /// Closes the notice `window` shows. Whether there was one.
+    pub(crate) fn close_notice(&self, window: WindowId) -> bool {
+        self.core.borrow_mut().close_notice(window)
     }
 
     /// Opens or closes `column` of `window`.
@@ -200,6 +218,29 @@ impl DesktopHost {
         }
     }
 
+    /// Closes `column` of `window` if it is shown, and opens it if not. The rail stands beside the chat
+    /// alone; on another page there is none to open or close.
+    fn toggle_column(&self, window: WindowId, column: Column) {
+        let shown = self.core.borrow().windows.get(&window).and_then(|state| {
+            let in_chat = state.is_in_chat();
+            (in_chat || column == Column::Sidebar).then(|| state.columns.shows(column, in_chat))
+        });
+        if let Some(shown) = shown {
+            self.show_column(window, column, !shown);
+        }
+    }
+
+    /// Goes to the chat of `window` and there to the search of the past ones.
+    fn search_chats(&self, window: WindowId) -> Result<(), HostError> {
+        self.set_surface(window, Surface::Conversation);
+        let is_open = {
+            let mut core = self.core.borrow_mut();
+            core.windows.ask_system(window, SystemAsk::Focus(feature_conversation::CHAT_SEARCH));
+            core.windows.get(&window).is_some_and(|state| state.parts.conversation().chat_search().is_some())
+        };
+        if is_open { Ok(()) } else { self.conversation_action(window, ConversationAction::ToggleChats) }
+    }
+
     /// Whether `window` shows the page `surface` now.
     pub fn shows(&self, window: WindowId, surface: Surface) -> bool {
         self.core.borrow().windows.get(&window).is_some_and(|state| state.shows(surface))
@@ -213,6 +254,8 @@ impl DesktopHost {
     pub fn run_command(&self, window: WindowId, command: Command) -> Result<(), HostError> {
         match command_route(command) {
             CommandRoute::Navigate(surface) => self.set_surface(window, surface),
+            CommandRoute::ToggleColumn(column) => self.toggle_column(window, column),
+            CommandRoute::SearchChats => return self.search_chats(window),
             CommandRoute::Conversation(action) => return self.conversation_action(window, action),
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),

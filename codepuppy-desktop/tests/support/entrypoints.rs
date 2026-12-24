@@ -1471,7 +1471,8 @@ pub fn ready_to_chat(world: &World, rt: &mut Runtime<WindowShell>, subject: &str
     press(rt, "models/picker");
     until(rt, "the platform's models", |rt| offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some());
     choose(rt, "models/picker-option-platform", "DeepSeek V4 Flash");
-    assert_eq!(host_of(rt).window_models(id_of(rt)).send_block, None);
+    // The platform's catalog lists it. Whether it runs, the engine says, which the open picker has just started.
+    until(rt, "the models of the engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
     go(rt, Surface::Conversation);
 }
 

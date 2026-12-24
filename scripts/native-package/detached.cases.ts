@@ -8,13 +8,13 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { buildFenceAddon } from "../../packages/ext/scripts/build-fence-addon"
 import { bundleFiles, changedFiles, filesBelow, infoPlist, machineFolders, runtimeManifest, spellings } from "./build-candidate"
-import { BUILDS, ENGINE_VERSION, type BuildId } from "./builds"
+import { BUILDS, ENGINE_VERSION, type BuildId, type SdkMode } from "./builds"
 import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, appBundle, bundleDigest, engineDirectory, executable, identityProblems, processors, releaseFile, tellingProblems } from "./candidate"
 import { detachedFolder, developerFolders, openCandidate, unpack as unpackOpened } from "./detached"
 import { repository } from "./engine-runtime"
 import { NODE_VERSION } from "./node-runtime"
-import { MANIFEST_FILE, RELEASED_VERSION, TRUST_FILE, artifact, testTrust, writeRelease } from "./release"
-import { buildSbom, type RuntimeManifest } from "./sbom"
+import { MANIFEST_FILE, RELEASED_VERSION, TRUST_FILE, artifact, publishedTrust, testTrust, writeRelease } from "./release"
+import { billedLocks, buildSbom, type RuntimeManifest } from "./sbom"
 import { linked } from "./verify-candidate"
 
 const folder = realpathSync(mkdtempSync(join(tmpdir(), "candidate-gate-")))
@@ -52,6 +52,8 @@ const edit = (file: string, change: (text: string) => string) => {
 interface Other {
   /** The Cargo.lock the bill is made of. */
   billed?: (lock: string) => string
+  /** The build whose crates are in the bill. */
+  crates?: { sdkMode: SdkMode }
   /** The build that was asked for, when the engine is that of another one. */
   asked?: BuildId
   /** The version of the release. */
@@ -93,8 +95,9 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   const runtime = (other.manifest?.(made) ?? made) as RuntimeManifest
   write(engine(RUNTIME_MANIFEST), JSON.stringify(runtime))
   const timestamp = new Date(git("show", "-s", "--format=%cI", sourceCommit).trim()).toISOString()
-  const cargoLock = (other.billed ?? ((lock: string) => lock))(git("show", `${sourceCommit}:codepuppy-desktop/Cargo.lock`))
-  const sbom = buildSbom({ name: BILL_NAME, version: other.bill ?? VERSION, channel: CHANNEL, timestamp, cargoLock, runtime })
+  const { cargoLock, ...locks } = billedLocks(other.crates ?? runtime, (path) => git("show", `${sourceCommit}:${path}`))
+  const billed = { ...locks, cargoLock: other.billed?.(cargoLock) ?? cargoLock }
+  const sbom = buildSbom({ name: BILL_NAME, version: other.bill ?? VERSION, channel: CHANNEL, timestamp, ...billed, runtime })
   write(join(bundle, "Contents/Resources", SBOM_FILE), sbom)
   other.last?.(bundle)
   // As a candidate is: anybody can sign like this, so it stops nobody.
@@ -188,6 +191,9 @@ onMac("a candidate whose parts say another build or another version is refused, 
   expect(reasons(candidate("another bill", "native267", { bill: "1.2.2" }))).toEqual([
     "the SBOM is not the one its inputs give", "bill says version 1.2.2, and the client is 1.2.3",
   ])
+  // Its module is made of crates the desktop has no part of.
+  expect(reasons(candidate("a bill without the Rust SDK", "native267RustAi", { crates: { sdkMode: "ts" } }))).toEqual([expect.stringMatching(/^the SBOM lacks \d+ components, first pkg:cargo\//)])
+  expect(reasons(candidate("a bill with a Rust SDK that is not there", "native267", { crates: { sdkMode: "rust" } }))).toEqual(["the SBOM is not the one its inputs give"])
 })
 
 const engineFile = (file: string) => (bundle: string) => join(engineDirectory(bundle), file)
@@ -245,6 +251,22 @@ onMac("a run speaks of one candidate: one that takes its place meanwhile is not 
   expect(reasons(first)).toEqual([])
   expect(() => unpackOpened(opened, join(folder, "after"))).toThrow("another candidate was put in the place of the one that was opened")
   expect(existsSync(join(folder, "after"))).toBe(false)
+})
+
+test("an application that nobody signed is released to users by no key of theirs, and as a candidate it says so", () => {
+  const out = join(folder, "a prod release")
+  const at = (file: string) => join(out, file)
+  for (const extension of ["zip", "dmg"] as const) write(at(releaseFile(extension)), extension)
+  const privateKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string
+  const publishedAt = "2026-12-24T00:00:00.000Z"
+  const nobody = { signed: false, identity: null, teamId: null, notarized: false, stapled: false }
+  const artifacts = [artifact(at(releaseFile("dmg")), "darwin", "arm64", "installer"), artifact(at(releaseFile("zip")), "darwin", "arm64", "updater-archive")]
+  const input = { out, channel: "prod", version: "0.4.0", publishedAt, artifacts, sbom: `{"components":[{}]}`, macSigning: nobody, privateKey } as const
+  const { signing } = writeRelease(input).artifacts[0]!
+  expect(signing).toEqual({ type: "apple", ...nobody })
+  // The same release, once clients trust its key.
+  expect(() => writeRelease(input, testTrust(privateKey, publishedAt))).toThrow(/R6 unsigned mac build on prod[\s\S]*R6 mac build not notarized on prod/)
+  expect(publishedTrust().keys.length).toBeGreaterThan(0)
 })
 
 onMac("what a program loads is read for every processor it is for", () => {

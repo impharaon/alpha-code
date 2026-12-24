@@ -931,10 +931,14 @@ fn family_one_sidecar_messages_decode_and_fatal_errors_are_scrubbed() {
 #[test]
 fn notices_carry_egress_and_stop_bodies() {
     let mut mux = mux();
-    let egress = EgressProxyEnv::new("http://127.0.0.1:7777", vec!["localhost".into()]).unwrap();
+    let proxy = |url: &str| EgressProxyEnv::new(Redacted::new(url.to_owned()), vec!["localhost".into()]);
+    let egress = proxy("http://me:secret@127.0.0.1:7777").unwrap();
+    assert!(!format!("{egress:?}").contains("secret"));
     let sent = body(&HostNotice::EgressProxy(egress).encode(&mut mux).unwrap());
-    assert_eq!(sent["proxyUrl"], "http://127.0.0.1:7777");
-    assert!(EgressProxyEnv::new("socks5://x", Vec::new()).is_err());
+    assert_eq!(sent["proxyUrl"], "http://me:secret@127.0.0.1:7777");
+    let none = body(&HostNotice::EgressProxy(EgressProxyEnv::default()).encode(&mut mux).unwrap());
+    assert_eq!((none.get("proxyUrl"), &none["bypass"]), (None, &json!([])));
+    assert!(proxy("").is_err() && proxy("http://127.0.0.1:7777 x").is_err());
     // `SidecarStopCommand` is exactly `{ type: "stop" }`; the host keeps its own deadline.
     let stop = HostNotice::Stop.encode(&mut mux).unwrap();
     assert_eq!(body(&stop)["kind"], "stop");

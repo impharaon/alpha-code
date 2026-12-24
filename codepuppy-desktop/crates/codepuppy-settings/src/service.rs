@@ -16,12 +16,12 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use codepuppy_contracts::primitives::RevisionToken;
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken};
 use codepuppy_contracts::settings::{
     CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError, SettingsWriteRejection,
     SettingsWriteResult, SettingsWriteSuccess, UpdaterPersistentStateV1, WslServerConfigV1,
 };
-use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 use crate::document::{
     RawUiJson, Sections, SettingsDocument, UiPayload, decode_settings_document, encode_settings_document, ui_revision,
@@ -121,22 +121,39 @@ fn reject(
     authoritative: Option<SettingsAuthority>,
     revision: Option<RevisionToken>,
 ) -> SettingsWriteResult {
-    Err(SettingsWriteRejection { code, authoritative, revision })
+    Err(SettingsWriteRejection { code, authoritative, revision, failure: None })
+}
+
+/// `read-failed`: the disk did not give the document.
+fn unread(failure: StorageFailure) -> SettingsWriteResult {
+    let (code, failure) = (SettingsWriteError::ReadFailed, Some(MutationFailure::definite(failure)));
+    Err(SettingsWriteRejection { code, authoritative: None, revision: None, failure })
+}
+
+/// `write-failed`: the unusable document at `revision` could not be put aside, so it is not replaced.
+fn not_kept(revision: RevisionToken, failure: StorageFailure) -> SettingsWriteResult {
+    let (code, failure) = (SettingsWriteError::WriteFailed, Some(MutationFailure::definite(failure)));
+    Err(SettingsWriteRejection { code, authoritative: None, revision: Some(revision), failure })
 }
 
 fn success(authority: SettingsAuthority, changed: bool) -> SettingsWriteResult {
     Ok(SettingsWriteSuccess { authority, changed })
 }
 
+/// A commit that is not known to be on the disk.
+struct NotCommitted {
+    /// What is stored now, when it could be read.
+    persisted: Option<SettingsDocument>,
+    /// What the disk said; `None` when it said nothing and holds something else.
+    failure: Option<MutationFailure<StorageFailure>>,
+}
+
 /// `write-failed` with whatever the persisted document now says.
-fn write_failed(persisted: Option<&SettingsDocument>) -> SettingsWriteResult {
-    match persisted {
-        Some(document) => match document.authority() {
-            Some(authority) => reject(SettingsWriteError::WriteFailed, Some(authority), None),
-            None => reject(SettingsWriteError::WriteFailed, None, Some(document.revision())),
-        },
-        None => reject(SettingsWriteError::WriteFailed, None, None),
-    }
+fn write_failed(NotCommitted { persisted, failure }: NotCommitted) -> SettingsWriteResult {
+    let authoritative = persisted.as_ref().and_then(SettingsDocument::authority);
+    let unusable = persisted.filter(|_| authoritative.is_none());
+    let revision = unusable.map(|document| document.revision());
+    Err(SettingsWriteRejection { code: SettingsWriteError::WriteFailed, authoritative, revision, failure })
 }
 
 /// Serial coordinator of one channel's settings document.
@@ -183,8 +200,8 @@ impl<P: Ports> SettingsService<P> {
         *self.published.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
     }
 
-    fn load(&self, inner: &mut Inner) -> Result<Loaded, SettingsWriteError> {
-        let raw = self.ports.read_document().map_err(|_| SettingsWriteError::ReadFailed)?;
+    fn load(&self, inner: &mut Inner) -> Result<Loaded, StorageFailure> {
+        let raw = self.ports.read_document()?;
         let document = decode_settings_document(&raw);
         self.publish(inner.observe(&document));
         Ok(Loaded { raw, document })
@@ -197,14 +214,22 @@ impl<P: Ports> SettingsService<P> {
         inner: &mut Inner,
         ui: UiPayload<'_>,
         sections: &Sections,
-    ) -> Result<SettingsDocument, Option<SettingsDocument>> {
-        let bytes = encode_settings_document(ui, sections).map_err(|_| None)?;
-        let committed = self.ports.commit_document(&bytes);
-        let persisted = self.load(inner).map_err(|_| None)?;
-        if committed.is_ok() && persisted.raw == RawReadOutcome::Bytes(bytes) {
+    ) -> Result<SettingsDocument, NotCommitted> {
+        let bytes =
+            encode_settings_document(ui, sections).map_err(|_| NotCommitted { persisted: None, failure: None })?;
+        let refused = self.ports.commit_document(&bytes).err();
+        let Ok(persisted) = self.load(inner) else {
+            // It was written, and nobody can look whether it is there.
+            let unseen = || MutationFailure::Ambiguous {
+                correlation_id: String::from("settings"),
+                cause: AmbiguousCause::DurabilityUnconfirmed,
+            };
+            return Err(NotCommitted { persisted: None, failure: Some(refused.unwrap_or_else(unseen)) });
+        };
+        if refused.is_none() && persisted.raw == RawReadOutcome::Bytes(bytes) {
             Ok(persisted.document)
         } else {
-            Err(Some(persisted.document))
+            Err(NotCommitted { persisted: Some(persisted.document), failure: refused })
         }
     }
 
@@ -212,16 +237,16 @@ impl<P: Ports> SettingsService<P> {
         match self.commit(inner, UiPayload::Typed(ui), sections) {
             Ok(document) => match document.authority() {
                 Some(authority) => success(authority, true),
-                None => write_failed(Some(&document)),
+                None => write_failed(NotCommitted { persisted: Some(document), failure: None }),
             },
-            Err(persisted) => write_failed(persisted.as_ref()),
+            Err(not_committed) => write_failed(not_committed),
         }
     }
 
     /// Re-reads the document and publishes it.
     pub fn reload(&self) -> Result<Snapshot, DomainError> {
         let mut inner = self.lock();
-        self.load(&mut inner).map(|_| self.snapshot()).map_err(DomainError::Write)
+        self.load(&mut inner).map(|_| self.snapshot()).map_err(DomainError::Unread)
     }
 
     /// The current UI preferences. Never writes, renames or repairs.
@@ -248,7 +273,7 @@ impl<P: Ports> SettingsService<P> {
         let mut inner = self.lock();
         let current = match self.load(&mut inner) {
             Ok(loaded) => loaded.document,
-            Err(code) => return reject(code, None, None),
+            Err(failure) => return unread(failure),
         };
         let (ui, revision, sections) = match Parent::from(current) {
             Parent::Typed { ui, revision, sections } => (*ui, revision, sections),
@@ -282,14 +307,22 @@ impl<P: Ports> SettingsService<P> {
     }
 
     /// Edits the preferences a window shows and submits them against the revision it shows. `edit`
-    /// returns whether it could make the change; one it could not make is refused as input, and without
-    /// a value that was read there is nothing to edit.
+    /// returns whether it could make the change; one it could not make is refused as input. Without a value
+    /// that was read there is nothing to edit, and the refusal says why there is none.
     pub fn edit_ui(
         &self,
         base: Option<&SettingsAuthority>,
         edit: impl FnOnce(&mut CodePuppySettings) -> bool,
     ) -> SettingsWriteResult {
-        let Some(base) = base else { return reject(SettingsWriteError::ReadFailed, None, None) };
+        let Some(base) = base else {
+            return match self.load(&mut self.lock()) {
+                Ok(Loaded { document, .. }) => {
+                    let unusable = document.authority().is_none().then(|| document.revision());
+                    reject(SettingsWriteError::ReadFailed, None, unusable)
+                }
+                Err(failure) => unread(failure),
+            };
+        };
         let mut candidate = base.value.clone();
         if !edit(&mut candidate) {
             return reject(SettingsWriteError::InvalidInput, None, None);
@@ -301,7 +334,7 @@ impl<P: Ports> SettingsService<P> {
     /// carried over, an invalid `ui` byte-exact.
     fn patch_sections(&self, edit: impl FnOnce(&mut Sections)) -> Result<Snapshot, DomainError> {
         let mut inner = self.lock();
-        let current = self.load(&mut inner).map_err(DomainError::Write)?;
+        let current = self.load(&mut inner).map_err(DomainError::Unread)?;
         let (owned_ui, mut sections) = match Parent::from(current.document) {
             Parent::Typed { ui, sections, .. } => (Ok(*ui), sections),
             Parent::Raw { raw_ui, sections, .. } => (Err(raw_ui), sections),
@@ -318,7 +351,8 @@ impl<P: Ports> SettingsService<P> {
         };
         match self.commit(&mut inner, payload, &sections) {
             Ok(_) => Ok(self.snapshot()),
-            Err(_) => Err(DomainError::Write(SettingsWriteError::WriteFailed)),
+            Err(NotCommitted { failure: Some(failure), .. }) => Err(DomainError::Unwritten(failure)),
+            Err(NotCommitted { failure: None, .. }) => Err(DomainError::Write(SettingsWriteError::WriteFailed)),
         }
     }
 
@@ -379,7 +413,7 @@ impl<P: Ports> SettingsService<P> {
         let mut inner = self.lock();
         let Loaded { raw, document } = match self.load(&mut inner) {
             Ok(loaded) => loaded,
-            Err(code) => return reject(code, None, None),
+            Err(failure) => return unread(failure),
         };
         let (ui, sections) = match Parent::from(document) {
             Parent::Typed { ui, revision, sections } => match replacement {
@@ -390,14 +424,14 @@ impl<P: Ports> SettingsService<P> {
                 let RawReadOutcome::Bytes(bytes) = &raw else {
                     return reject(SettingsWriteError::ReadFailed, None, Some(revision));
                 };
-                if self.ports.quarantine_corrupt(bytes).is_err() {
-                    return reject(SettingsWriteError::WriteFailed, None, Some(revision));
+                if let Err(failure) = self.ports.quarantine_corrupt(bytes) {
+                    return not_kept(revision, failure);
                 }
                 (replacement.unwrap_or_default(), sections)
             }
             Parent::Corrupt { raw_bytes } => {
-                if self.ports.quarantine_corrupt(&raw_bytes).is_err() {
-                    return reject(SettingsWriteError::WriteFailed, None, Some(revision_of(&raw_bytes)));
+                if let Err(failure) = self.ports.quarantine_corrupt(&raw_bytes) {
+                    return not_kept(revision_of(&raw_bytes), failure);
                 }
                 (replacement.unwrap_or_default(), Sections::default())
             }
@@ -412,9 +446,7 @@ impl<P: Ports> SettingsService<P> {
             Command::SubmitUi { expected, value } => {
                 // The revision names the value the window edited; it is the rebase base.
                 let base = self.lock().seen_value(&expected);
-                self.submit_ui(base.as_ref(), &expected, *value)
-                    .map(|_| self.snapshot())
-                    .map_err(|rejection| DomainError::Write(rejection.code))
+                self.submit_ui(base.as_ref(), &expected, *value).map(|_| self.snapshot()).map_err(DomainError::from)
             }
             Command::PatchDesktop(patch) => self.patch_sections(|sections| {
                 // Each present field replaces its requester's field; absent fields are kept.

@@ -55,6 +55,7 @@ impl HostCore {
     pub(super) const fn lane(&mut self, name: LaneName) -> &mut HostLane {
         match name {
             LaneName::Host => &mut self.kernel.lanes.host,
+            LaneName::Request(at) => &mut self.kernel.lanes.request[at as usize],
             LaneName::Decision => &mut self.kernel.lanes.decision,
             LaneName::Automation => &mut self.kernel.lanes.automation,
             LaneName::Prompt => &mut self.kernel.lanes.prompt,
@@ -79,6 +80,13 @@ impl HostCore {
     pub(super) fn is_fetching(&self) -> bool {
         let lanes = &self.kernel.lanes;
         [&lanes.account, &lanes.cloud, &lanes.host].into_iter().any(|lane| lane.pending() > 0)
+    }
+
+    /// Whether a lane has work that may write something. A look-up does not, however long it takes, nor does
+    /// what draws the screens of the terminals.
+    pub(super) fn has_writes(&mut self) -> bool {
+        let writes = |lane: &LaneName| !matches!(lane, LaneName::Request(_) | LaneName::Terminal);
+        LaneName::ALL.into_iter().filter(writes).any(|lane| self.lane(lane).pending() > 0)
     }
 
     /// Waits for every prompt on its way, then for every other queued job and for what the start
@@ -161,6 +169,7 @@ impl DesktopHost {
     /// finished. A window's poll calls it every frame.
     pub fn poll_background(&self) -> bool {
         let mut core = self.core.borrow_mut();
+        core.windows.values_mut().for_each(WindowState::frame_begins);
         // What nobody asks for just now waits while a clear removes what is stored: it may write there.
         if !core.data_clear.is_running() {
             core.restore_after_frame();
@@ -178,6 +187,7 @@ impl DesktopHost {
             let ended = core.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
         }
+        core.begin_look_ups();
         core.poll_workspaces();
         changed |= !core.data_clear.is_running() && core.sweep_connectors();
         changed |= core.show_answered();
@@ -248,9 +258,10 @@ impl DesktopHost {
             &core.kernel.lanes.connector_sign_in,
             &core.kernel.lanes.extension_io,
         ];
-        let queued: usize = kept.into_iter().chain(engine).chain(outside).map(SerialLane::pending).sum();
+        let looks = &core.kernel.lanes.request;
+        let queued: usize = kept.into_iter().chain(engine).chain(outside).chain(looks).map(SerialLane::pending).sum();
         let starting = core.conversation.waiting() + usize::from(core.start.is_warming_up());
-        queued + starting + core.server.waiting()
+        queued + core.kernel.look_ups.waiting() + starting + core.server.waiting()
     }
 
     /// What `window` has the system do now.

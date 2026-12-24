@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::primitives::RevisionToken;
+use crate::primitives::{MutationFailure, RevisionToken};
 use crate::session::PromptDelivery;
+use crate::storage::StorageFailure;
 
 const fn yes() -> bool {
     true
@@ -306,6 +307,10 @@ pub struct SettingsWriteRejection {
     pub authoritative: Option<SettingsAuthority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<RevisionToken>,
+    /// What the disk said, when it was the disk. It stays in this process: a submission from anywhere else
+    /// hears one of the closed codes.
+    #[serde(skip)]
+    pub failure: Option<MutationFailure<StorageFailure>>,
 }
 
 /// Outcome of a settings submission.

@@ -19,7 +19,9 @@ impl PolicyJsonStores {
     pub fn rules(&self) -> Result<CapabilityRulesDocument, StorageFailure> {
         match self.read(PolicyDocument::CapabilityRules)? {
             RawReadOutcome::Missing => Ok(CapabilityRulesDocument::default()),
-            RawReadOutcome::Bytes(bytes) => CapabilityRulesDocument::decode(&bytes).map_err(|_| StorageFailure::Other),
+            RawReadOutcome::Bytes(bytes) => {
+                CapabilityRulesDocument::decode(&bytes).map_err(|_| StorageFailure::Unreadable)
+            }
         }
     }
 
@@ -187,12 +189,15 @@ mod tests {
             workspace_key: String::from("wsp"),
         };
         let account = AccountId::new("user-7").unwrap();
-        let (one, two) = (scope("prj_1"), scope("prj_2"));
+        // The first two are worktrees of one repository, which has one name with the engine.
+        let (one, two, apart) = (scope("prj_1"), scope("prj_2"), scope("prj_3"));
         let kept = |scope: &ApprovalScope, account| {
-            partitions_of(scope, account, Some(ProjectId::new("its-own-name").unwrap()))
+            let name = if *scope == apart { "another-name" } else { "its-own-name" };
+            partitions_of(scope, account, Some(ProjectId::new(name).unwrap()))
         };
         policy.save_rules(&kept(&one, Some(&account)), &[opened("/work/a"), rule("ls"), rule("/work/b/*")]).unwrap();
         policy.save_rules(&kept(&two, Some(&account)), &[opened("/work/a"), opened("/work/c")]).unwrap();
+        policy.save_rules(&kept(&apart, Some(&account)), &[opened("/work/a")]).unwrap();
         policy.save_rules(&kept(&one, None), &[opened("/work/d")]).unwrap();
         let folders = |account| policy.folders_of(&account_partition(account));
         assert_eq!(folders(Some(&account)), [folder("/work/a"), folder("/work/c")]);
@@ -201,8 +206,29 @@ mod tests {
         let take_back = |scope: &ApprovalScope| {
             policy.take_back_rule(&kept(scope, Some(&account)), EXTERNAL_DIRECTORY_ACTION, "/work/a/*").unwrap()
         };
-        assert_eq!(take_back(&one).folders_of(&account_partition(Some(&account))).len(), 2, "the other project's");
-        take_back(&two);
-        assert_eq!(folders(Some(&account)), [folder("/work/c")]);
+        let left = take_back(&one);
+        assert_eq!(left.grants_in(&kept(&two, Some(&account))).len(), 3, "it stays with the other worktree");
+        assert_eq!(folders(Some(&account)), [folder("/work/c"), folder("/work/a")], "what another project has open");
+        take_back(&apart);
+        assert_eq!((folders(Some(&account)), folders(None)), (vec![folder("/work/c")], vec![folder("/work/d")]));
+    }
+
+    /// The folder of a project was moved: this desktop has a new name for it, and its engine the old one.
+    #[test]
+    fn a_folder_taken_back_where_the_project_is_now_is_open_nowhere() {
+        let (_root, layout, hardening) = root("policy-moved");
+        let policy = PolicyJsonStores::new(&layout, hardening);
+        let account = AccountId::new("user-7").unwrap();
+        let [before, now] = ["prj_1", "prj_2"].map(|project| {
+            let project_id = ProjectId::new(project).unwrap();
+            let scope = ApprovalScope::Project { project_id, workspace_key: String::from("wsp") };
+            partitions_of(&scope, Some(&account), Some(ProjectId::new("its-own-name").unwrap()))
+        });
+        let folder = CanonicalDirectory::new("/work/a").unwrap();
+        policy.save_rules(&before, &[folder_rule(&folder, SavedAt::parse("2026-12-24").unwrap())]).unwrap();
+        assert_eq!(policy.rules().unwrap().grants_in(&now).len(), 1, "the page lists it");
+        policy.take_back_rule(&now, EXTERNAL_DIRECTORY_ACTION, "/work/a/*").unwrap();
+        assert_eq!(policy.folders_of(&account_partition(Some(&account))), [], "the next engine has it open again");
+        assert_eq!(policy.rules().unwrap(), CapabilityRulesDocument::default());
     }
 }

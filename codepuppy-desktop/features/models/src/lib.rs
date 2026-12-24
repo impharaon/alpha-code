@@ -56,6 +56,9 @@ pub enum SendNotice {
     EngineOffline,
     /// One that ran before may still run, and none starts beside it; nothing was sent.
     EngineStuck,
+    /// Nobody could confirm that the one that ran before has gone; nothing was sent, and the next send looks
+    /// again.
+    EngineUnconfirmed,
     /// The application lacks the Node that runs its engine, which only another installation brings back.
     NodeMissing,
     /// The application lacks its engine or a part of it, which only another installation brings back.
@@ -126,6 +129,9 @@ fn notice_node(notice: SendNotice) -> Node {
         }
         SendNotice::EngineStuck => {
             Node::Alert { key: "models/send-blocked", message: Message::ConversationEngineStuck.key() }
+        }
+        SendNotice::EngineUnconfirmed => {
+            Node::Alert { key: "models/send-blocked", message: Message::ConversationEngineUnconfirmed.key() }
         }
         SendNotice::NodeMissing => {
             Node::Alert { key: "models/send-blocked", message: Message::ConversationNodeMissing.key() }

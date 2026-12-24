@@ -32,7 +32,7 @@ use codepuppy_contracts::entities::WebSurfaceProfile;
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_preview::{OfficeFormat, PageZoom};
 
-use super::page::{Answer, Order, Page, store_id};
+use super::page::{Answer, Order, Page, StoreId, store_family, store_id};
 use super::{
     BackendFailure, CapturedImage, HTML_PREVIEW_CSP, MCP_APP_SCHEME, NativeWebViewBackend, NavigationScope,
     NetworkAccess, OFFICE_LAYOUT_CSP, OffscreenCaptureSpec, PageEvents, PartitionSpec, SessionCookie, SurfacePlacement,
@@ -153,8 +153,6 @@ struct Open {
     surfaces: BTreeMap<WebSurfaceHandle, WebSurfaceState>,
     /// The partitions being removed from the disk now: no surface may open one.
     wiping: BTreeSet<String>,
-    /// When the last view on a persistent partition closed.
-    closed: BTreeMap<String, Instant>,
     /// Where the pixels of the last document of a capture arrive, and until when. They are taken once.
     captures: BTreeMap<WebSurfaceHandle, (Instant, mpsc::Receiver<CapturedImage>)>,
 }
@@ -325,6 +323,11 @@ impl PlatformWebSurfaceBackend {
         source.document(digest)
     }
 
+    /// What the web view knows the storage of the partition `name` by.
+    fn store_of(&self, name: &str) -> StoreId {
+        store_id(&self.partitions, name)
+    }
+
     /// The directory of the partition `name`. A name is one plain path segment, so no name leaves
     /// `Partitions/`.
     fn storage_of(&self, name: &str) -> io::Result<PathBuf> {
@@ -362,6 +365,13 @@ impl PlatformWebSurfaceBackend {
         }
         sync_directory(&self.partitions)
     }
+}
+
+/// The storages the system's web view has on the disk for the partitions in the folder `partitions`, whether
+/// their directories are still there or not.
+pub(super) fn stores(partitions: &Path) -> io::Result<Vec<(StoreId, PathBuf)>> {
+    let family = store_family(partitions);
+    Ok(native::stores()?.into_iter().filter(|(store, _)| store.starts_with(&family)).collect())
 }
 
 /// What is at `path`, without following a link there.
@@ -542,7 +552,8 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             return Err(BackendFailure);
         }
         let events = self.events.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        native::give(Order::Create { handle, policy: Box::new(policy.clone()), events });
+        let store = persistent.then(|| self.store_of(name));
+        native::give(Order::Create { handle, policy: Box::new(policy.clone()), store, events });
         Ok(())
     }
 
@@ -615,11 +626,8 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
     fn destroy(&self, handle: WebSurfaceHandle) -> Result<(), BackendFailure> {
         let mut open = self.open();
         open.captures.remove(&handle);
-        let partition = open.surfaces.remove(&handle).ok_or(BackendFailure)?.policy.partition;
+        open.surfaces.remove(&handle).ok_or(BackendFailure)?;
         native::give(Order::Destroy { handle });
-        if partition.persistent {
-            open.closed.insert(partition.name, Instant::now());
-        }
         Ok(())
     }
 
@@ -627,26 +635,31 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
         if !partition.persistent {
             return Ok(());
         }
-        let closed = {
+        {
             let mut open = self.open();
             // Storage a surface still writes to would be back after the wipe.
             let used = open.surfaces.values().any(|state| state.policy.partition.name == partition.name);
             if used || !open.wiping.insert(partition.name.clone()) {
                 return Err(BackendFailure);
             }
-            open.closed.get(&partition.name).copied()
-        };
+        }
         // The disk may take its time: no other surface waits for it. The directory goes last: as long as
         // it is there, the next wipe knows that the web view may still have storage of the partition.
-        let released = native::remove_store(store_id(&partition.name), closed);
+        let released = native::remove_store(self.store_of(&partition.name));
         let removed = released && self.remove_storage(&partition.name).is_ok();
-        let mut open = self.open();
-        open.wiping.remove(&partition.name);
-        if !removed {
-            return Err(BackendFailure);
-        }
-        open.closed.remove(&partition.name);
-        Ok(())
+        self.open().wiping.remove(&partition.name);
+        removed.then_some(()).ok_or(BackendFailure)
+    }
+
+    fn wipe_unnamed(&self) -> Result<(), BackendFailure> {
+        self.note_disk();
+        // The storages first: a partition has its directory before the web view has anything of it.
+        let stored = stores(&self.partitions).map_err(|_| BackendFailure)?;
+        let named: BTreeSet<_> = self.stored_partitions()?.iter().map(|found| self.store_of(&found.name)).collect();
+        let unnamed = stored.into_iter().filter(|(store, _)| !named.contains(store));
+        // Each is tried, whatever became of the one before.
+        let left = unnamed.filter(|(store, _)| !native::remove_store(*store)).count();
+        if left == 0 { Ok(()) } else { Err(BackendFailure) }
     }
 
     fn store_cookie(&self, handle: WebSurfaceHandle, cookie: &SessionCookie) -> Result<(), BackendFailure> {

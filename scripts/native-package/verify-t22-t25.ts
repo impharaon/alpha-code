@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-// Walks one user through a built candidate, away from the repository, and keeps the ids each action has at every layer:
+// Walks one user through a built candidate, away from the repository, keeps the ids each action has at every layer, and plays the two
+// first scenes (T05) over the same engine:
 //
 //   bun scripts/native-package/verify-t22-t25.ts --bundle "<…/Code Puppy.app>" [--benchmarks <t25-benchmarks.json>] [--evidence <folder>]
 //
@@ -14,12 +15,16 @@ import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { carriedProblems, subjectOf, type Report } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
-import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, openCandidate, place, productTrees, sourceProblems, unpack } from "./detached"
+import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, madeFrom, openCandidate, place, sourceProblems, unpack } from "./detached"
 import { expect, foreign, problems, watch } from "./verify-candidate"
 
 const JOURNEY = "candidate_core_journey"
+/** What is saved in the settings, and a prompt whose answer never arrived. Each is a test of its own. */
+const SCENES = "first_scenes_c5"
 const TRACE = "T22-TRACE "
-const EVIDENCE_FILE = "t22-evidence.json"
+/** The one walk through the program that STEPS describes; its other test looks at the connectors alone. */
+const WALK = "one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one"
+export const EVIDENCE_FILE = "t22-evidence.json"
 
 /** What the first start of the application goes through, in order, and what the next one does. */
 const FIRST_START = [
@@ -93,36 +98,43 @@ async function main() {
   if (!values.bundle) throw new Error("--bundle names the application to check")
   const opened = openCandidate(values.bundle)
   const { candidate, runtime } = opened
-  const subject = subjectOf(candidate, runtime, productTrees(candidate.sourceCommit))
+  const subject = subjectOf(candidate, runtime, madeFrom(candidate))
   // Numbers of another package are none of this one, whatever its journey shows.
   const foreignNumbers = values.benchmarks ? carriedProblems(JSON.parse(readFileSync(resolve(values.benchmarks), "utf8")) as Report, subject) : []
   if (foreignNumbers.length > 0) throw new Error(foreignNumbers.join("\n"))
   const foreignSource = sourceProblems(candidate)
   if (foreignSource.length > 0) throw new Error(foreignSource.join("\n"))
-  const built = await buildReleaseTest(JOURNEY, candidate.channel, candidate.buildId)
+  const [journey, scenes] = [await buildReleaseTest(JOURNEY, candidate.channel, candidate.buildId), await buildReleaseTest(SCENES, candidate.channel, candidate.buildId)]
 
   const folder = detachedFolder("native-journey")
   try {
     const app = unpack(opened, join(folder, "Applications"))
-    const program = place(built, join(folder, "runner", JOURNEY))
     const work = join(folder, "elsewhere")
     mkdirSync(work)
     const environment = { ...detachedEnvironment(folder), CODEPUPPY_CANDIDATE_APP: app }
-    const watched = watch(folder)
-    const began = performance.now()
-    const child = Bun.spawn([program.path, "--nocapture"], { cwd: work, env: environment, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
-    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
-    const seconds = Math.round((performance.now() - began) / 100) / 10
-    const seen = foreign("the journey", await watched.end(), folder, developerFolders())
-    expect(code === 0 && /test result: ok\. 1 passed; 0 failed/.test(out), `the journey ended with ${code}:\n${out.slice(-2_000)}${err.slice(-4_000)}`)
+    /** Runs the test program `built` in that folder, all of it or `only` what is named. That has to pass, which are `tests`. */
+    const play = async (what: string, name: string, built: string, tests: number, ...only: string[]) => {
+      const program = place(built, join(folder, "runner", name))
+      const watched = watch(folder)
+      const began = performance.now()
+      const child = Bun.spawn([program.path, ...only, "--nocapture"], { cwd: work, env: environment, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+      const [out, err, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+      const seconds = Math.round((performance.now() - began) / 100) / 10
+      const seen = foreign(what, await watched.end(), folder, developerFolders())
+      // All it said: a run that went wrong is told by the order of what happened in it, and not tried again.
+      expect(exit === 0 && out.includes(`test result: ok. ${tests} passed; 0 failed`), `${what} ended with ${exit}:\n${out}${err}`)
+      return { out, pid: child.pid, facts: { test: `codepuppy-desktop/tests/scenarios/${name}.rs`, testProgramSha256: program.sha256, exit, seconds, environment: Object.keys(environment).sort(), ...seen } }
+    }
+    const { out, pid, facts: played } = await play("the journey", JOURNEY, journey, 1, WALK, "--exact")
     const trace = out.split("\n").flatMap((line) => (line.includes(TRACE) ? [JSON.parse(line.slice(line.indexOf(TRACE) + TRACE.length)) as Step] : []))
     const started = followed(trace)
     const twice = started.desktopHosts === 2 && started.desktopProcesses === 2 && started.engineProcesses >= 2
-    expect(twice && trace.every((one) => one.ids.desktopPid !== child.pid), `the journey started ${JSON.stringify(started)}`)
+    expect(twice && trace.every((one) => one.ids.desktopPid !== pid), `the journey started ${JSON.stringify(started)}`)
     const engine = trace[0]?.ids
     const inside = typeof engine?.entry === "string" && existsSync(engine.entry) && realpathSync(engine.entry).startsWith(`${realpathSync(app)}/`)
     expect(engine?.source === "candidate" && inside, `the engine is ${JSON.stringify(engine)}, and not the unpacked candidate's`)
     if (engine) engine.entry = String(engine.entry).replace(`${folder}/`, "")
+    const firstScenes = await play("the first scenes", SCENES, scenes, 2)
 
     const facts = {
       schemaVersion: 1,
@@ -130,14 +142,10 @@ async function main() {
       checkedAt: new Date().toISOString(),
       machine: machineFacts(),
       candidate: subject,
-      journey: {
-        test: `codepuppy-desktop/tests/scenarios/${JOURNEY}.rs`,
-        testProgramSha256: program.sha256,
-        exit: code,
-        seconds,
-        environment: Object.keys(environment).sort(),
-        ...seen,
-      },
+      /** What became of the case that is the journey, by its name: no other test of that file walked it. */
+      cases: { [`${played.test}::${WALK}`]: played.exit === 0 ? "ok" : "FAILED" },
+      journey: played,
+      firstScenes: firstScenes.facts,
       /** What "the next start" of the journey is, and what it is not. */
       reopen: {
         ...started,
@@ -155,7 +163,7 @@ async function main() {
       ],
     }
     console.log(JSON.stringify(facts, null, 2))
-    if (problems.length > 0) throw new Error(`the journey does not hold:\n${problems.join("\n")}`)
+    if (problems.length > 0) throw new Error(`the candidate does not hold:\n${problems.join("\n")}`)
     if (values.evidence) {
       mkdirSync(resolve(values.evidence), { recursive: true })
       writeFileSync(join(resolve(values.evidence), EVIDENCE_FILE), `${JSON.stringify(facts, null, 2)}\n`)

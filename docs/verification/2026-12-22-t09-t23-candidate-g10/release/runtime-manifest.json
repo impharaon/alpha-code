@@ -1,8 +1,11 @@
 {
-  "schemaVersion": 1,
-  "sourceCommit": "a0cf8108e1d1896d9e807f34909636d17e817032",
-  "node": "22.22.3",
-  "engine": "2.2.5",
+  "schemaVersion": 2,
+  "version": "0.4.0",
+  "buildId": "native267",
+  "sdkMode": "ts",
+  "sourceCommit": "821279b55533d52a64907972f0fa37097672556f",
+  "node": "24.24.0",
+  "engine": "2.6.7",
   "files": [
     {
       "path": "assets/@ff-labs/fff-bin-darwin-arm64/libfff_c.dylib",
@@ -96,8 +99,8 @@
     },
     {
       "path": "assets/@opentui/core-darwin-arm64/libopentui.dylib",
-      "bytes": 6591344,
-      "sha256": "410cf0cdde8090abeb48d3a99b822ccf10d47a5e8d7653446ee03550a9742dc7"
+      "bytes": 6912640,
+      "sha256": "ed4605399ab3202535e8a78b53bd48111248657bf07052691fa1396655cf39ef"
     },
     {
       "path": "assets/@opentui/core/assets/javascript/highlights.scm",
@@ -166,8 +169,8 @@
     },
     {
       "path": "assets/@opentui/core/parser.worker.js",
-      "bytes": 172869,
-      "sha256": "4fb9e5b49cfe515d3a862a59798011bb66982f72a04aeeba67e4545d8a74d9c3"
+      "bytes": 175949,
+      "sha256": "4b39f42ae5bb6fa85cad1392d6a64d9bf0f15f9c20c5f3567d17e4977853b09b"
     },
     {
       "path": "assets/@parcel/watcher-darwin-arm64/watcher.node",
@@ -186,8 +189,13 @@
     },
     {
       "path": "assets/opencode-pty/opencode-pty",
-      "bytes": 2563856,
-      "sha256": "a274eedcbaed5e38da8f9ed5c2db4a67ee361f03dc54841e18579e57437b114d"
+      "bytes": 2714368,
+      "sha256": "b1d093db7b4673a33c2e4e1c4887ea6559c86111033522ffec53620a2452ee09"
+    },
+    {
+      "path": "assets/ripgrep/rg",
+      "bytes": 3833536,
+      "sha256": "de3a7aa933fb5f2ddfcbf6043b4276fe59d0df08bc91d9003e64050e834e4b24"
     },
     {
       "path": "assets/web-tree-sitter/tree-sitter.wasm",
@@ -197,7 +205,7 @@
     {
       "path": "codepuppy-ext/bundled-tools.json",
       "bytes": 1631,
-      "sha256": "d26a9c4353b6d88fb2b0241b4cf8ac4d1d59510d6d36d879efb969478fe92296"
+      "sha256": "aeae56d09a0a85c0e23d69dc5131aa59b6b81064826cedaaa1b00fba37678a11"
     },
     {
       "path": "codepuppy-ext/photon_rs_bg-bq08arze.wasm",
@@ -206,33 +214,33 @@
     },
     {
       "path": "codepuppy-ext/server.js",
-      "bytes": 3657194,
-      "sha256": "ed51b90ab7d63fa0d1b2dcf287280c5117054d59229e7aa2f82deade8a96340a"
+      "bytes": 12206282,
+      "sha256": "73eb7de7329c602142f5d6eab5391c982d3086a02fe42b252a5f7b4a1100f344"
     },
     {
       "path": "codepuppy-fence/codepuppy_fence.node",
       "bytes": 175232,
-      "sha256": "ec8a84e7fa42c06acadf001537ba2d94f4fc59fdca38b34aa29fc4e2e254e275"
+      "sha256": "571fc5cc62331719d522740cce265981435a7556ed0e7622d70af07402cc01b5"
     },
     {
       "path": "engine.mjs",
-      "bytes": 15827361,
-      "sha256": "bf2ec0b65985f095b4b49a5ad0aaf1694970ed7bd9d5bdf81b0379d41883c9aa"
+      "bytes": 19614052,
+      "sha256": "3970241d1e9480bf8c462bcf794e01a20dfd302cf89d5545298ace91aa3f55e0"
     },
     {
       "path": "execution-file-worker.js",
-      "bytes": 844464,
-      "sha256": "58a9ba77ed129f46b64d22849fff31f38dc39ad8169b8825c5f74ca469cc07f3"
+      "bytes": 745656,
+      "sha256": "edafaeb163f8652c0d67eb8d00a6216a0e6162056fdef7817408021660269067"
     },
     {
       "path": "node/LICENSE",
-      "bytes": 145485,
-      "sha256": "c738ae413cf561f174e34f6961f8ca458aae2369a73640dda6234c629b98bcc4"
+      "bytes": 157609,
+      "sha256": "0d3371e921ea91519c5fb046f169eb2fb3ac3a9cee53d06a7e87604425dc491b"
     },
     {
       "path": "node/bin/node",
-      "bytes": 112915776,
-      "sha256": "5d9d3872911e2340a43b707962e68143de8a4e8d54628845c0c4f2de1fb7cd5c"
+      "bytes": 122846176,
+      "sha256": "83f766c7d54f39f0f8f99bf6ae4364c1db505399c2fb270155d3d975d2789c37"
     },
     {
       "path": "office-mcp/tools.json",
@@ -241,8 +249,8 @@
     },
     {
       "path": "sidecar.js",
-      "bytes": 3028023,
-      "sha256": "e440cf78dff9321bffc042d8b9435ada971cdc064991b1273eddd735e3b7fe74"
+      "bytes": 1678827,
+      "sha256": "cbf81596dbda1e89ee9e633447dafa9f89d340fe28773c2b7fd08cf180ef22e4"
     }
   ]
 }

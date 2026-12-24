@@ -25,8 +25,10 @@ export interface Subject extends Engine {
   /** Which application it is: its name, and so where its engine lies, is that of its channel. */
   channel?: Channel
   sourceCommit: string
-  /** The trees of the product at that commit, by folder. A squashed commit is gone, its trees are not. */
+  /** The ids of all it was made from at that commit, by path (`INPUTS`). A squashed commit is gone, they are not. */
   productTrees?: Record<string, string>
+  /** What of it lay there otherwise when this package was tried: the programs that try it can be newer. */
+  changedInputs?: string[]
   bundleSha256: string
 }
 /** What one run was given, taken from its own copies before it began. */
@@ -44,8 +46,8 @@ export const otherPackage = (one: Named | undefined, other: Named | undefined) =
 
 const engineOf = ({ engine, buildId, sdkMode }: Engine): Engine => ({ engine, buildId, sdkMode })
 /** The package at hand: its digests as `candidate` notes them, and its engine as `runtime`, the manifest inside of it, says. */
-export const subjectOf = <T extends Omit<Subject, keyof Engine>>(candidate: T, runtime: Engine, productTrees: Record<string, string>) =>
-  ({ ...candidate, ...engineOf(runtime), productTrees })
+export const subjectOf = <T extends Omit<Subject, keyof Engine>>(candidate: T, runtime: Engine, made: Pick<Subject, "productTrees" | "changedInputs">) =>
+  ({ ...candidate, ...engineOf(runtime), ...made })
 /** What a run is given: `files`, the copy of the application it starts, and the program that drives it. */
 export function ranOf(files: readonly BundleFile[], testProgramSha256: string): Ran {
   const runtime = files.find((file) => file.path === `${ENGINE_DIRECTORY}/${RUNTIME_MANIFEST}`)
@@ -85,8 +87,8 @@ export interface Measured {
 const PERMISSION_CACHE = ["hit", "miss", "bypass"] as const
 type PermissionCache = (typeof PERMISSION_CACHE)[number]
 /**
- * What the engine says of itself (native upgrade design §4.3 ⑥), apart from the durations the desktop takes: `permissionContext` is the
- * desktop's own lookup, and neither stands for the other.
+ * What the engine says of itself (native upgrade design §4.3 ⑥), apart from the durations the desktop takes: `permissionContext` would be
+ * a lookup of the desktop's own, and neither stands for the other.
  */
 export const ENGINE_SPANS = {
   enginePermission: {
@@ -115,19 +117,22 @@ type Duration = keyof typeof contract.durationsMs
  * milestones. The others begin or end inside the engine, which tells the desktop nothing of it, so the servers and the command of the
  * test say when they saw it: `loopbackObservedMs` holds those under names of their own, and each is longer than what it stands for.
  */
-export const SPANS: Record<Duration, { source: "contractMilestones" | "loopbackObserved"; as?: string[]; includes: string }> = {
+export const SPANS: Record<Duration, { source: "contractMilestones" | "loopbackObserved" | "notOccurred"; as?: string[]; includes: string }> = {
   coldFrame: { source: "contractMilestones", includes: "loading the program, the stand-ins of the test, and a frame without a window; ProcessEntry is when the runner started the process" },
   warmFrame: { source: "contractMilestones", includes: "the same as coldFrame" },
   interactive: { source: "contractMilestones", includes: "the same as coldFrame, the first press and the frame that answers it" },
   admission: { source: "contractMilestones", includes: "the desktop's request to its engine and the engine's durable answer, as in the product" },
-  permissionContext: { source: "contractMilestones", includes: "nothing else" },
+  permissionContext: { source: "notOccurred", includes: "the desktop looks nothing up before a send; what the engine takes for it is enginePermission" },
   localBeforeModel: { source: "loopbackObserved", as: ["sendToModelServerObservedMs"], includes: "BeforeModelDispatch is seen when the model server on this computer has read the request: with the engine's turn and the loopback transport" },
   firstToolAcquire: { source: "loopbackObserved", as: ["firstModelRequestToToolProcessObservedMs"], includes: "ToolRequested is seen when the model server has read the request it answers with the call, LeaseAcquired by the first instruction of the command itself: with the answer's transport, the engine's turn and the start of the process" },
   firstTool: { source: "loopbackObserved", as: ["firstModelRequestToToolProcessObservedMs", "firstToolProcessToNextModelObservedMs"], includes: "ToolCompleted is seen when the model server has read the next request: both spans together, with the engine's turn after the tool" },
   repeatToolAcquire: { source: "loopbackObserved", as: ["repeatModelRequestToToolProcessObservedMs"], includes: "the same as firstToolAcquire, for the second call" },
   repeatTool: { source: "loopbackObserved", as: ["repeatModelRequestToToolProcessObservedMs", "repeatToolProcessToNextModelObservedMs"], includes: "the same as firstTool, for the second call" },
 }
-const INTERNAL = (Object.keys(SPANS) as Duration[]).filter((name) => SPANS[name].source === "contractMilestones")
+/** A report of version 2 is of a desktop that still looked its packages up before each send. */
+const spansOf = (schemaVersion: number): typeof SPANS =>
+  schemaVersion === 2 ? { ...SPANS, permissionContext: { source: "contractMilestones", includes: "nothing else" } } : SPANS
+const DESKTOP = (Object.keys(SPANS) as Duration[]).filter((name) => SPANS[name].source !== "loopbackObserved")
 const OBSERVED = [...new Set(Object.values(SPANS).flatMap((span) => span.as ?? []))]
 
 /** The nearest rank: a value that was measured, never one in between. */
@@ -165,10 +170,11 @@ const keysOf = (runs: readonly Measured[], part: (run: Measured) => object) => [
 export function cell(population: Population, start: Start, runs: readonly Run[]) {
   const measured = runs.flatMap((run) => run.measured ?? [])
   const frame = (wanted: Start) => (start === wanted ? over(measured, (run) => run.durationsMs.frame) : NOT_APPLICABLE)
-  const durations = INTERNAL.map((name) => {
+  const durations = DESKTOP.map((name) => {
     if (name === "coldFrame") return [name, frame("cold")]
     if (name === "warmFrame") return [name, frame("warm")]
-    return [name, over(measured, (run) => run.durationsMs[name])]
+    const taken = over(measured, (run) => run.durationsMs[name])
+    return [name, taken === NOT_APPLICABLE && SPANS[name].source === "notOccurred" ? "notOccurred" : taken]
   })
   const others = keysOf(measured, (run) => run.durationsMs).filter((name) => name !== "frame" && !(name in contract.durationsMs))
   const phases = keysOf(measured, (run) => run.resources)
@@ -198,7 +204,7 @@ export function cell(population: Population, start: Start, runs: readonly Run[])
 export type Cell = ReturnType<typeof cell>
 
 export interface Report {
-  /** Since 2 every run says what it ran. The report of 2026-12-23 is a 1: its numbers are read as they are and carried nowhere. */
+  /** Since 2 every run says what it ran; since 3 the desktop looks nothing up before a send. */
   schemaVersion: number
   machine: { platform: string }
   timingGate: string
@@ -215,9 +221,8 @@ export interface Report {
 const total = (parts: object) => Object.values(parts).reduce((sum: number, part) => sum + (typeof part === "number" ? part : NaN), 0)
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value ?? null)) as unknown
 
-/** Where the engine of the package of `report` lies. The report of 2026-12-23 was measured before a candidate took the name of the released client. */
-const packagedEntry = ({ schemaVersion, candidate }: Report) =>
-  `/${schemaVersion === 1 ? "CodePuppyNative.app" : candidate?.channel && appBundle(candidate.channel)}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`
+/** Where the engine of the package of `report` lies. */
+const packagedEntry = ({ candidate }: Report) => `/${candidate?.channel && appBundle(candidate.channel)}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`
 const SHA256 = /^[0-9a-f]{64}$/
 const short = (digest: unknown) => (typeof digest === "string" && SHA256.test(digest) ? `${digest.slice(0, 8)}…` : String(digest))
 
@@ -226,12 +231,11 @@ function ranProblems({ schemaVersion, machine, candidate, raw = [] }: Report) {
   const problems: string[] = []
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   const { bundleSha256, testProgramSha256, engine, buildId, sdkMode } = candidate ?? {}
-  expect(schemaVersion === 1 || schemaVersion === 2, `the report has the version ${schemaVersion}`)
+  expect(schemaVersion === 2 || schemaVersion === 3, `the report has the version ${schemaVersion}`)
   expect(candidate?.platform && machine?.platform === candidate.platform, `a package for ${candidate?.platform} was measured on ${machine?.platform}`)
   expect(candidate?.build === "release", `it was measured on a ${candidate?.build} build`)
   for (const [what, digest] of Object.entries({ package: bundleSha256, "test program": testProgramSha256 })) expect(SHA256.test(digest ?? ""), `the digest of the ${what} is ${digest}`)
   expect(engine, "the report does not say which engine is in its package")
-  if (schemaVersion === 1) return problems
   expect(CHANNELS.some((channel) => channel === candidate?.channel), `the report is of the channel ${candidate?.channel}`)
   for (const [what, name, wanted] of [
     ["the package", "bundleSha256", bundleSha256],
@@ -260,12 +264,11 @@ export function standing(report: Report, candidate: Subject): Standing {
   const code = measured.bundleSha256 === candidate.bundleSha256 ? "of this package" : equal ? "reused: the product trees are equal" : "none: the product trees differ"
   const problems = otherPackage(measured, candidate).map(({ name, is, not }) => `was measured on ${name} ${is}, and this is ${not}`)
   if (!equal) problems.push(`was measured on the trees ${JSON.stringify(trees[0])}, and these are ${JSON.stringify(trees[1])}`)
-  if (report.schemaVersion === 1) problems.push("does not say of its runs which package they ran, so its numbers cannot be carried to one")
   return { problems, code }
 }
 
 /** Why one run is no proof of its cell. Everything here is read from what the run itself saw, not from what it was summed up to. */
-function runProblems(population: Population, { failure, timedOut, measured }: Run, entry: string, engineSpans: boolean) {
+function runProblems(population: Population, { failure, timedOut, measured }: Run, entry: string, spans: typeof SPANS, engineSpans: boolean) {
   const problems: string[] = []
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   if (failure || timedOut || !measured) return [`it failed: ${failure ?? "nothing was measured"}`]
@@ -288,8 +291,9 @@ function runProblems(population: Population, { failure, timedOut, measured }: Ru
     const [count, parts] = [zeroPerRun?.[name], zeroPerRunParts?.[name] ?? {}]
     expect(count === 0 && Object.keys(parts).length > 0 && total(parts) === 0, `${name} is ${JSON.stringify(count)}, of ${JSON.stringify(parts)}`)
   }
-  for (const [what, names, times] of [["durationsMs", ["frame", ...INTERNAL.filter((name) => !name.endsWith("Frame"))], measured.durationsMs], ["loopbackObservedMs", OBSERVED, measured.loopbackObservedMs]] as const)
+  for (const [what, names, times] of [["durationsMs", ["frame", ...DESKTOP.filter((name) => !name.endsWith("Frame") && spans[name].source === "contractMilestones")], measured.durationsMs], ["loopbackObservedMs", OBSERVED, measured.loopbackObservedMs]] as const)
     for (const name of names) expect(Number.isFinite(times?.[name]) && times[name]! >= 0, `${what}.${name} is ${times?.[name]}`)
+  for (const name of DESKTOP) if (spans[name].source === "notOccurred") expect(!(name in measured.durationsMs), `durationsMs.${name} is ${measured.durationsMs[name]}, and nothing took that time`)
   const said = measured.enginePermission
   expect(!said === !engineSpans, `the engine ${said ? "measured its steps, and the report does not say so" : "told of no model step"}`)
   if (said) {
@@ -313,7 +317,7 @@ export function reportProblems(report: Report) {
   const problems = ranProblems(report)
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   expect(report.timingGate === contract.timingGate, `the timing gate is ${report.timingGate}, and nothing calibrated it`)
-  expect(isDeepStrictEqual(plain(report.spans), plain(SPANS)), "the report does not say where its durations were measured")
+  expect(isDeepStrictEqual(plain(report.spans), plain(spansOf(report.schemaVersion))), "the report does not say where its durations were measured")
   expect(!report.engineSpans || isDeepStrictEqual(plain(report.engineSpans), plain(ENGINE_SPANS)), "the report does not say what its engine measured")
   const cells = report.cells ?? []
   const raw = report.raw ?? []
@@ -332,7 +336,7 @@ export function reportProblems(report: Report) {
       const numbers = new Set(runs.map((run) => run.run))
       expect(runs.length >= contract.minimumRuns && numbers.size === runs.length, `${name}: ${numbers.size} runs, and it takes ${contract.minimumRuns}`)
       expect(runs.length === report.runsPerCell, `${name}: ${runs.length} runs, and the report says ${report.runsPerCell}`)
-      for (const run of runs) problems.push(...runProblems(population, run, packagedEntry(report), report.engineSpans !== undefined).map((problem) => `${name}, run ${run.run}: ${problem}`))
+      for (const run of runs) problems.push(...runProblems(population, run, packagedEntry(report), spansOf(report.schemaVersion), report.engineSpans !== undefined).map((problem) => `${name}, run ${run.run}: ${problem}`))
       expect(isDeepStrictEqual(plain(cell(population, start, runs)), plain(one)), `${name}: the cell is not what its raw runs come to`)
     }
   expect(cells.length === POPULATIONS.length * contract.startup.length, `${cells.length} cells`)

@@ -70,7 +70,7 @@ pub use commands::{
     name_menus,
 };
 pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_part_key};
-pub use frame::{FrameIntent, ModeButton, PageSlot, RailToggle, WindowFrame, window_frame};
+pub use frame::{ColumnSlot, FrameIntent, ModeButton, NoticeSlot, PageSlot, RailToggle, WindowFrame, window_frame};
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
 pub use icons::{BrandName, IconName, ProviderMark};
 pub use native_slot::{NativeSlot, NativeSlots};

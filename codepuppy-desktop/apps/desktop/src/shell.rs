@@ -9,26 +9,26 @@
 //! window the host has is put on it, whichever way it was opened.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{AccountEpoch, SessionId, SurfaceMode, WindowId};
+use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{DIALOG_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent,
     KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
 use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
 use codepuppy_ui::{
-    ApprovalEscapeOutcome, Column, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message, ModeButton,
-    NativeSlots, Node, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts, dress_app, name_menus,
-    press_scope, render_node, render_node_in, window_frame,
+    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message,
+    ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts,
+    dress_app, name_menus, press_scope, render_node, render_node_in, window_frame,
 };
 use feature_settings::SettingsTextField;
 
@@ -197,6 +197,8 @@ pub(crate) struct TextEditing {
     /// The text as the last edit left it.
     text: String,
     selected: bool,
+    /// The key of the field that was written in last, whatever has the focus since.
+    written: Option<String>,
     /// The text before each step, oldest first.
     steps: Vec<String>,
     last: Option<LastEdit>,
@@ -226,7 +228,7 @@ impl TextEditing {
         let (field, text) = now.map(|(key, field, text)| ((key, field), text)).unzip();
         let text = text.unwrap_or_default();
         if self.field != field || self.text != text {
-            *self = Self { field, text, ..Self::default() };
+            *self = Self { field, text, written: self.written.take(), ..Self::default() };
         }
     }
 
@@ -268,13 +270,14 @@ impl TextEditing {
     /// next space, and so are characters erased. Several characters an input method writes at once
     /// start a step, and what was pasted is a step of its own, a single character too.
     pub(crate) fn edited(&mut self, now: Option<FocusedText>, origin: EditOrigin) {
-        let text = match now {
-            Some((key, field, text)) if self.field == Some((key.clone(), field.clone())) => text,
+        let (key, text) = match now {
+            Some((key, field, text)) if self.field == Some((key.clone(), field.clone())) => (key, text),
             other => return self.follow(other),
         };
         if text == self.text {
             return;
         }
+        self.written = Some(key);
         let edit = match text.strip_prefix(self.text.as_str()) {
             Some(added) => {
                 let mut typed = added.chars();
@@ -305,8 +308,8 @@ pub(crate) struct DropTarget {
     /// The draft of its chat; `None` while it had no folder open.
     pub(crate) draft: Option<DraftKey>,
     pub(crate) account_epoch: AccountEpoch,
-    /// The sessions that had taken a message by then. One that has since may be what a new chat became.
-    pub(crate) sessions: BTreeSet<SessionId>,
+    /// How many new chats had become sessions by then. One that has since may be the one of `draft`.
+    pub(crate) started: usize,
 }
 
 /// The folders and the files among dropped paths, each in the order they were dropped.
@@ -449,6 +452,13 @@ impl WindowShell {
                 }
             })
             .args(Vec::new())
+    }
+
+    /// The field the next letter belongs in once what has the focus is gone with `place`: the one that was
+    /// written in last, and in a chat the message.
+    fn writes_beside(&self, place: Place, places: &BTreeMap<Place, Node>) -> Option<&str> {
+        let is_beside = |key: &&str| places.iter().any(|(other, node)| *other != place && node.find(key).is_some());
+        self.editing.written.as_deref().into_iter().chain([feature_conversation::COMPOSER]).find(is_beside)
     }
 
     /// The menu entries of this window, in its language and with the user's shortcuts.
@@ -672,7 +682,21 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 label: catalog.text(if rail_open { Message::FrameRailHide } else { Message::FrameRailShow }),
                 is_open: rail_open,
             };
-            let sidebar = drawn.remove(&Place::Sidebar).filter(|_| columns.shows(Column::Sidebar, in_chat));
+            let mut beside = |place, column, label, edge_label| {
+                let body = drawn.remove(&place).filter(|_| columns.shows(column, in_chat))?;
+                let (label, edge_label) = (catalog.text(label), catalog.text(edge_label));
+                let (width, most) = (columns.width(column, in_chat), columns.most(column, in_chat));
+                Some(ColumnSlot {
+                    body,
+                    width,
+                    most,
+                    label,
+                    edge_label,
+                    focus_return: shell.writes_beside(place, &places),
+                })
+            };
+            let sidebar = beside(Place::Sidebar, Column::Sidebar, Message::FrameSidebar, Message::FrameSidebarResize);
+            let rail = beside(Place::Rail, Column::Rail, Message::FrameRail, Message::FrameRailResize);
             let frame = WindowFrame {
                 modes_label: catalog.text(Message::NavLabel),
                 modes: &shell.modes(surface, &catalog),
@@ -681,20 +705,24 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 title: &title,
                 tools: drawn.remove(&Place::Tools),
                 rail_toggle: in_chat.then_some(toggle),
-                sidebar: sidebar.map(|sidebar| (sidebar, columns.width(Column::Sidebar, in_chat))),
+                sidebar,
                 page: PageSlot {
                     key: surface.tab_key(),
                     body: page,
                     is_subtle: surface.mode() == SurfaceMode::Settings,
                 },
-                rail: drawn.remove(&Place::Rail).map(|rail| (rail, columns.width(Column::Rail, in_chat))),
-                notice: drawn.remove(&Place::Notices).map(|notice| (notice, catalog.text(Message::FrameNoticeClose))),
+                rail,
+                notice: drawn.remove(&Place::Notices).map(|body| NoticeSlot {
+                    body,
+                    close_label: catalog.text(Message::FrameNoticeClose),
+                    focus_return: shell.writes_beside(Place::Notices, &places),
+                }),
                 dialog: drawn.remove(&Place::Dialog),
             };
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
                 shell.host.frame_intent(shell.window, intent);
             })
-            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| window_key(shell, event, tx))
+            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| shell.handle_key(event, tx))
             .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
                 if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
                     return;
@@ -716,6 +744,28 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 }
 
 impl WindowShell {
+    /// Hands a key to what has the focus: a terminal, the composer or another text. It hears the key first:
+    /// Rune makes a press of the space bar and Return on what has the focus.
+    fn handle_key(&mut self, event: &KeyEvent, tx: &Tx) -> bool {
+        let focused = tx.focused();
+        // A terminal hears every key that is not the window's own, Escape too.
+        if self.host.key_in_terminal(self.window, event, focused) {
+            return true;
+        }
+        // The list over the composer is on top of everything else a key could be for.
+        if self.host.composer_key(self.window, event, focused) {
+            self.host.edit_done(self.window, focused, EditOrigin::Typed, &mut self.editing);
+            return true;
+        }
+        if self.host.edit_before_key(self.window, event, focused, &mut self.editing) {
+            return true;
+        }
+        let taken = self.host.handle_key(self.window, event, focused);
+        let origin = if event.key == Key::Backspace { EditOrigin::Erased } else { EditOrigin::Typed };
+        self.host.edit_done(self.window, focused, origin, &mut self.editing);
+        taken
+    }
+
     /// Has the system do `ask` for the window. While a dialog is open another one is not asked for: the
     /// first press is what it answers.
     fn have_done(&mut self, ask: SystemAsk, tx: &mut Tx) {
@@ -737,7 +787,8 @@ impl WindowShell {
             }
             // An address the system may not be given is none.
             SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
-            SystemAsk::Focus(key) => tx.focus_when_shown(key, false),
+            // A terminal says by its cursor that it has the keyboard.
+            SystemAsk::Focus(key) => tx.focus_when_shown(key, key != feature_workspace::TERMINAL_SCREEN_KEY),
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } if self.has_dialog => {}
             SystemAsk::ChooseFolder { start } => {
@@ -801,6 +852,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
         shell.take_launch(launch);
     }
     shell.host.follow_terminal_focus(shell.window, tx.focused());
+    shell.host.settle_composition(shell.window);
     shell.host.run_due_work();
     for ask in shell.host.take_asks(shell.window) {
         shell.have_done(ask, tx);
@@ -828,18 +880,10 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     taken
 }
 
-/// Keys no focused control handled, or every key while nothing has focus.
+/// What a key does that no focused control and no text took, or any key while nothing has the focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
-    // A terminal hears every key that is not the window's own, Escape too.
-    if shell.host.key_in_terminal(shell.window, event, tx.focused()) {
-        return true;
-    }
-    // The list over the composer is on top of everything else a key could be for.
-    if shell.host.composer_key(shell.window, event, tx.focused()) {
-        shell.host.edit_done(shell.window, tx.focused(), EditOrigin::Typed, &mut shell.editing);
-        return true;
-    }
-    // Escape never answers a waiting request: it returns to the composer, and there collapses the card.
+    // Escape never answers a waiting request: it returns to the composer, and there collapses the card. Then
+    // it closes the notice.
     if event.key == Key::Escape && event.mods == Mods::NONE {
         match shell.host.approval_escape(shell.window, tx.focused()) {
             Some(ApprovalEscapeOutcome::ReturnFocusToComposer) => {
@@ -851,16 +895,16 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
                 shell.host.record_intent_result(shell.window, taken);
                 return true;
             }
+            None if shell.host.close_notice(shell.window) => return true,
             None => {}
         }
     }
-    let focused = tx.focused();
-    if shell.host.edit_before_key(shell.window, event, focused, &mut shell.editing) {
+    // A dialog keeps its keys from the page behind it, where a text would have heard them.
+    if tx.focus_within(DIALOG_KEY) && shell.handle_key(event, tx) {
         return true;
     }
-    let taken = shell.host.handle_key(shell.window, event, focused);
-    let origin = if event.key == Key::Backspace { EditOrigin::Erased } else { EditOrigin::Typed };
-    shell.host.edit_done(shell.window, focused, origin, &mut shell.editing);
+    let taken = shell.host.run_key(shell.window, event);
+    shell.host.edit_done(shell.window, tx.focused(), EditOrigin::Typed, &mut shell.editing);
     shell.show_new_windows();
     taken
 }

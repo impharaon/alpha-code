@@ -2093,40 +2093,42 @@
     {
       "id": "sidebar.toggle",
       "legacyIds": ["sidebar.toggle", "rail.toggle"],
-      "nativeCommands": [],
+      "nativeCommands": ["SidebarToggle", "RailToggle"],
       "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-ui/src/columns.rs",
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
         "codepuppy-desktop/apps/desktop/src/application/window.rs"
       ],
-      "requiredSymbols": ["Columns", "show_column"],
+      "requiredSymbols": ["Columns", "toggle_column", "SidebarToggle", "RailToggle"],
       "verificationTests": [
-        "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_columns_and_the_modes_have_the_shortcuts_of_the_released_client",
         "codepuppy-desktop/crates/codepuppy-ui/src/columns.rs::the_sidebar_opened_by_hand_folds_the_rail_and_closing_it_brings_that_back",
         "codepuppy-desktop/tests/scenarios/shell.rs::a_narrow_window_gives_one_column_up_for_the_other"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_columns_and_the_modes_have_the_shortcuts_of_the_released_client",
       "evidenceLevel": "④",
-      "status": "partial-with-gap",
-      "gap": "右栏能用标题栏的按钮开合，宽窄放不下时两栏按现行规则让位。左栏还不能由用户收起，两栏都没有对应命令。"
+      "status": "verified"
     },
     {
       "id": "command.palette",
       "legacyIds": ["command.palette"],
-      "nativeCommands": [],
+      "nativeCommands": ["ChatSearch"],
       "nativeOwnerCrate": "feature-conversation",
       "nativeSourceFiles": [
         "codepuppy-desktop/features/conversation/src/lib.rs",
-        "codepuppy-desktop/apps/desktop/src/application/conversation.rs"
+        "codepuppy-desktop/apps/desktop/src/application/conversation.rs",
+        "codepuppy-desktop/apps/desktop/src/application/window.rs"
       ],
-      "requiredSymbols": ["CHAT_SEARCH", "past_chats"],
+      "requiredSymbols": ["CHAT_SEARCH", "past_chats", "search_chats"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_search_shortcut_leads_to_the_past_chats",
         "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone"
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "没有命令面板和 `mod+k`。对话页能搜索当前文件夹的对话。"
+      "gap": "没有命令面板。`mod+k` 打开对话页上当前文件夹的对话搜索。"
     },
     {
       "id": "session.stop",
@@ -2181,8 +2183,7 @@
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/commands.rs::every_surface_has_exactly_one_navigation_command",
       "evidenceLevel": "②",
-      "status": "partial-with-gap",
-      "gap": "命令相同，默认快捷键从 `mod+2` 变成 `mod+3`：原生的 `mod+2` 是模型页。"
+      "status": "verified"
     },
     {
       "id": "mode.automations",
@@ -2200,8 +2201,7 @@
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/commands.rs::every_surface_has_exactly_one_navigation_command",
       "evidenceLevel": "②",
-      "status": "partial-with-gap",
-      "gap": "命令相同，默认快捷键从 `mod+3` 变成 `mod+4`。"
+      "status": "verified"
     },
     {
       "id": "app.checkForUpdates",
@@ -2356,7 +2356,7 @@
     {
       "id": "native.pages",
       "legacyIds": [],
-      "nativeCommands": ["SurfaceModels", "SurfaceWorkspace", "SurfaceAccount"],
+      "nativeCommands": ["SurfaceModels", "SurfaceAccount"],
       "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
@@ -2364,10 +2364,8 @@
       ],
       "requiredSymbols": [
         "mode.models",
-        "mode.workspace",
         "account.open",
         "SurfaceModels",
-        "SurfaceWorkspace",
         "SurfaceAccount"
       ],
       "verificationTests": [
@@ -2785,31 +2783,26 @@
         { "file": "packages/ext/engine/engine-embed.ts", "contains": ["@opencode/server/process", "start"] }
       ],
       "probes": [
-        { "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/README.md", "contains": ["2.6.7"] }
+        { "file": "docs/verification/2026-12-23-t06-opencode-267-port/README.md", "contains": ["2.6.7"] }
       ],
       "facts": [
         {
-          "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
-          "pointer": "/t06/trialMerge/conflictedPaths",
-          "equals": 43
+          "file": "docs/verification/2026-12-23-t06-opencode-267-port/t06-evidence.json",
+          "pointer": "/upstream/ancestryRecorded",
+          "equals": true
         },
         {
-          "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
-          "pointer": "/t06/trialMerge/takeoverPathsConflicting",
-          "equals": 37
-        },
-        {
-          "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
-          "pointer": "/t06/runtimeProbe/notCovered/5",
-          "equals": "the 2.6.7 tree itself"
+          "file": "docs/verification/2026-12-23-t06-opencode-267-port/t06-evidence.json",
+          "pointer": "/takeovers/unregistered",
+          "equals": 0
         },
         {
           "file": "docs/verification/2026-12-22-c6-t24-t25-t26-readiness/readiness-report.json",
           "pointer": "/candidate/engine",
-          "equals": "2.2.5"
+          "equals": "2.6.7"
         }
       ],
-      "hold": "回合编排仍由 `packages/core` 承担，随引擎运行在受管 sidecar 里，桌面不重写。升级到 2.6.7 被拦住：试合并有 43 个冲突路径，其中 37 个是接管路径。",
+      "hold": "回合编排仍由 `packages/core` 承担，随引擎运行在受管 sidecar 里，桌面不重写。2.6.7 已按官方提交并入，候选包里的引擎就是它。",
       "nativeOwnerCrate": "codepuppy-session",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-session/src/engine_control.rs",
@@ -2825,8 +2818,7 @@
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
-      "status": "partial-with-gap",
-      "gap": "候选包里的引擎是 2.2.5。2.6.7 的移植在隔离分支上起跑过，没有合入，也没有在候选包上跑过。"
+      "status": "verified"
     },
     {
       "id": "model-protocol-streaming",
@@ -2851,10 +2843,10 @@
         {
           "file": "docs/verification/2026-12-22-c6-t24-t25-t26-readiness/readiness-report.json",
           "pointer": "/candidate/engine",
-          "equals": "2.2.5"
+          "equals": "2.6.7"
         }
       ],
-      "hold": "生产在 2.2.5 引擎里使用 TypeScript AI SDK。Rust AI SDK 在 2.6.7 受管引擎里对本机端点验过三条路由，没有进入生产。",
+      "hold": "候选包在 2.6.7 引擎里使用 TypeScript AI SDK。Rust AI SDK 在同一引擎里对本机端点验过三条路由，没有进入生产。",
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-engine/src/sse/projector.rs",
@@ -3159,7 +3151,7 @@
         { "file": "packages/server/src/event-feed.ts", "contains": ["EventFeed"] }
       ],
       "probes": [
-        { "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/README.md", "contains": ["2.6.7"] },
+        { "file": "docs/verification/2026-12-23-t06-opencode-267-port/README.md", "contains": ["2.6.7"] },
         { "file": "scripts/native-package/engine-runtime.ts", "contains": ["host/main/sidecar.ts"] },
         {
           "file": "scripts/native-architecture/upstream-rust-inventory.json",
@@ -3172,37 +3164,22 @@
       ],
       "facts": [
         {
-          "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
-          "pointer": "/inputs/runtimes/electronNode",
-          "equals": "24.15.0"
-        },
-        {
           "file": "docs/verification/2026-12-22-c6-t24-t25-t26-readiness/readiness-report.json",
           "pointer": "/candidate/node",
-          "equals": "22.22.3"
+          "equals": "24.24.0"
         },
         {
-          "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
-          "pointer": "/t06/trialMerge/conflictedPaths",
-          "equals": 43
+          "file": "docs/verification/2026-12-23-t06-opencode-267-port/t06-evidence.json",
+          "pointer": "/upstream/ancestryRecorded",
+          "equals": true
         },
         {
-          "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
-          "pointer": "/t06/trialMerge/takeoverPathsConflicting",
-          "equals": 37
-        },
-        {
-          "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
-          "pointer": "/t06/takeoverSurvival/count",
-          "equals": 64
-        },
-        {
-          "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
-          "pointer": "/t06/runtimeProbe/notCovered/5",
-          "equals": "the 2.6.7 tree itself"
+          "file": "docs/verification/2026-12-23-t06-opencode-267-port/t06-evidence.json",
+          "pointer": "/takeovers/unregistered",
+          "equals": 0
         }
       ],
-      "hold": "引擎经 `sidecar.ts` 运行，桌面用 HTTP、SSE 和私有控制管道与它通信。隔离的 T06 回执记下了 2.6.7 的接管差异：37 个接管路径冲突。那次起跑用的是 2.2.5 和 Electron 的 Node 24.15.0，候选包带的是 Node 22.22.3。上游的 `opencode-kit`、`opencode-runtime` 和 `opencode-servers` 会让桌面再有一个引擎客户端，所以不链接。",
+      "hold": "引擎经 `sidecar.ts` 运行，桌面用 HTTP、SSE 和私有控制管道与它通信。候选包带着自己的 Node 24.24.0 和引擎 2.6.7，断开事件流后自动重连并补齐。上游的 `opencode-kit`、`opencode-runtime` 和 `opencode-servers` 会让桌面再有一个引擎客户端，所以不链接。",
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-engine/src/client.rs",
@@ -3227,8 +3204,7 @@
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
-      "status": "partial-with-gap",
-      "gap": "候选包上断开事件流后自动重连并补齐。2.6.7 的移植在隔离分支上起跑过，没有合入，也没有在候选包上跑过。"
+      "status": "verified"
     },
     {
       "id": "rust-ai-sdk-candidate",

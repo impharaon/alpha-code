@@ -139,6 +139,15 @@ impl WindowPart for WorkspacePart {
         let (region, room, review) = (self.region, self.room, self.review.emptied());
         std::mem::replace(self, Self { region, room, review, ..Self::default() })
     }
+
+    /// All of it is of the folder it was opened and typed in.
+    fn take_back(&mut self, left: Self, stayed: bool) {
+        if stayed && self.view == WorkspaceWindow::default() {
+            self.view = left.view;
+            put_back(&mut self.typed, left.typed);
+            self.review.take_back(left.review);
+        }
+    }
 }
 
 impl WorkspacePart {
@@ -269,6 +278,23 @@ pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateComma
 }
 
 impl WorkspaceScope {
+    /// The data root was emptied, and which folder the windows went to last goes with it.
+    pub(super) fn forget_last_folder(&self) {
+        self.service.take_unstored_folder();
+    }
+
+    /// Nothing was removed: `window` finds `page`, which a clear took from it, in the folder it left meanwhile.
+    pub(super) fn park_again(&self, window: WindowId, folder: &WorkspaceId, page: &WorkspacePart) {
+        self.service.with_work(window, |work| {
+            let Some(parked) = work.parked.get_mut(folder) else { return };
+            let previewed = parked.previewed.take();
+            if *parked == ParkedPage::default() {
+                *parked = park_page(page.view.clone(), None, page.typed.clone());
+            }
+            parked.previewed = previewed;
+        });
+    }
+
     pub(super) fn start(parts: WorkspaceStart, fence: &EpochFence) -> Self {
         let WorkspaceStart {
             folders,
@@ -738,8 +764,11 @@ impl HostCore {
     }
 
     /// Hands the last folder to the folder lane, which stores it for the next start. A lane that is full
-    /// is asked again on the next poll.
+    /// is asked again on the next poll, and so it is once a clear is over: until then it may remove what is stored.
     fn store_last_folder(&mut self) {
+        if self.data_clear.is_running() {
+            return;
+        }
         let Some(folder) = self.workspace.service.take_unstored_folder() else { return };
         let (store, stored) = (self.workspace.app_state.clone(), folder.clone());
         let write = move || -> Settle<WorkspaceScope> {
@@ -1110,8 +1139,7 @@ impl HostCore {
             // Without a first frame there is no drawn page: the call itself is about the live one.
             return Ok(Some((self.workspace_page_props(window, state), true)));
         }
-        let presented = || state.presented.as_ref().and_then(|presented| presented.workspace.as_ref());
-        let Some(drawn) = state.workspace_on_screen.as_ref().or_else(presented) else { return Ok(None) };
+        let Some(drawn) = state.pressed(|drawn| drawn.workspace.as_ref()) else { return Ok(None) };
         let stays = drawn.workspace.as_ref() == state.chat.as_ref().map(|chat| &chat.workspace);
         // Typed text is the window's alone, up to the last key.
         let typed = state.parts.workspace().typed.clone();
@@ -1519,15 +1547,12 @@ impl HostCore {
     /// Has what the terminals wrote since drawn and looks at the folder of every window that shows the
     /// workspace page for the first time.
     pub(super) fn poll_workspaces(&mut self) {
-        for state in self.windows.values_mut() {
-            state.workspace_on_screen = state.presented.as_ref().and_then(|presented| presented.workspace.clone());
-        }
         // While a clear removes what is stored this waits: nobody asked for it.
         if !self.data_clear.is_running() {
             self.read_recent_folders();
             self.restore_last_folder();
-            self.store_last_folder();
         }
+        self.store_last_folder();
         for window in self.windows.ids() {
             self.own::<WorkspaceScope>().follow_preview(window);
             self.follow_region(window);
@@ -1700,10 +1725,8 @@ fn attach_path(
     window: WindowId,
 ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
     let command = WorkspaceCommand::Attach { owner: ServerOwner::Managed, endpoint: None, directory, window };
-    let outcome = service.handle(command)?;
-    let attached = outcome.attached.ok_or(HostError::NoWorkspace)?;
-    let open = outcome.snapshot.open.into_iter().find(|open| open.id == attached.workspace);
-    open.map(|open| (open.id, open.directory)).ok_or(HostError::NoWorkspace)
+    let attached = service.handle(command)?.attached.ok_or(HostError::NoWorkspace)?;
+    Ok((attached.workspace, attached.directory))
 }
 
 impl Opening {

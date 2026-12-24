@@ -109,8 +109,15 @@ impl EngineConnector {
 }
 
 fn listed(name: &str, folder: Option<&str>, answer: &Value) -> Result<Option<EngineConnector>, EngineReadError> {
-    let servers = answer.get("data").and_then(Value::as_array).ok_or(EngineReadError::Malformed)?;
-    let Some(server) = servers.iter().find(|server| text(server, "name") == Some(name)) else { return Ok(None) };
+    let found = servers(answer)?.iter().find(|server| text(server, "name") == Some(name));
+    found.map(|server| connector_of(name, folder, server)).transpose()
+}
+
+fn servers(answer: &Value) -> Result<&Vec<Value>, EngineReadError> {
+    answer.get("data").and_then(Value::as_array).ok_or(EngineReadError::Malformed)
+}
+
+fn connector_of(name: &str, folder: Option<&str>, server: &Value) -> Result<EngineConnector, EngineReadError> {
     let state = match server.get("status").and_then(|status| text(status, "status")) {
         Some("connected") => ConnectorState::Connected,
         Some("pending") => ConnectorState::Pending,
@@ -120,7 +127,7 @@ fn listed(name: &str, folder: Option<&str>, answer: &Value) -> Result<Option<Eng
         _ => return Err(EngineReadError::Malformed),
     };
     let integration = text(server, "integrationID").map(str::to_owned);
-    Ok(Some(EngineConnector { state, name: name.to_owned(), folder: folder.map(str::to_owned), integration }))
+    Ok(EngineConnector { state, name: name.to_owned(), folder: folder.map(str::to_owned), integration })
 }
 
 impl EngineConnectionHandle {
@@ -166,6 +173,17 @@ impl EngineConnectionHandle {
             }
         }
         placeholder
+    }
+
+    /// The connectors the engine lists in `directory` now, by name. One it is still opening may not list them yet.
+    pub fn connectors(
+        &self,
+        directory: &CanonicalDirectory,
+    ) -> Result<BTreeMap<String, EngineConnector>, EngineReadError> {
+        let folder = self.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
+        let answer = read(self, &at(EngineRequest::get(&["api", "mcp"]), Some(&folder)))?;
+        let named = servers(&answer)?.iter().filter_map(|server| Some((text(server, "name")?, server)));
+        named.map(|(name, server)| Ok((name.to_owned(), connector_of(name, Some(&folder), server)?))).collect()
     }
 
     /// Has the engine take the remote connector `name` at `url` as it runs, and connect it. It lasts

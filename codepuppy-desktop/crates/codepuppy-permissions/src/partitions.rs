@@ -7,7 +7,8 @@
 //!
 //! The engine's name can change with the repository, and nobody can tell it while the folder is not there.
 //! The document therefore keeps every name a rule of the project was saved under, and a rule is taken back
-//! under all of them.
+//! under all of them. Two projects of this desktop can have one name with the engine: worktrees of one
+//! repository, or a folder that was moved. What is taken back in one of them is taken back in all.
 
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, ProjectId};
 use codepuppy_contracts::primitives::Sha256Digest;
@@ -20,6 +21,9 @@ use crate::rules::{
 
 /// The action of an entry that says what else a project is called. No engine asks for it.
 const NAMED: &str = "project";
+
+/// Before the name of a project, the workspace that keeps what else that is called.
+const NAMES_OF: &str = "names-of:";
 
 /// Whose rules those of the signed-in `account` are: the name the host saves them under, and the one an
 /// engine is told as it starts and looks them up by. The id itself is personal and stays with the host.
@@ -70,7 +74,7 @@ pub fn partitions_of(
 /// engine looks anything up in.
 fn names_of(own: &PolicyPartition) -> Option<PolicyPartition> {
     let WorkspacePartition::Project { project_id } = &own.workspace else { return None };
-    let project_id = ProjectId::new(format!("names-of:{project_id}")).ok()?;
+    let project_id = ProjectId::new(format!("{NAMES_OF}{project_id}")).ok()?;
     Some(PolicyPartition { account: own.account.clone(), workspace: WorkspacePartition::Project { project_id } })
 }
 
@@ -120,6 +124,37 @@ impl CapabilityRulesDocument {
         every
     }
 
+    /// The projects of which a rule was saved under the name `name`.
+    fn projects_named(&self, name: &PolicyPartition) -> Vec<PolicyPartition> {
+        let own = |workspace: &WorkspacePartition| match workspace {
+            WorkspacePartition::Project { project_id } => {
+                ProjectId::new(project_id.as_str().strip_prefix(NAMES_OF)?).ok()
+            }
+            _ => None,
+        };
+        let projects = self.workspaces_of(&name.account).filter_map(own);
+        let projects = projects.map(|project_id| PolicyPartition {
+            account: name.account.clone(),
+            workspace: WorkspacePartition::Project { project_id },
+        });
+        projects.filter(|project| self.named(project).contains(name)).collect()
+    }
+
+    /// `partitions` with every project that shares a name with theirs, under all the names of each.
+    fn sharing_a_name(&self, partitions: &[PolicyPartition]) -> Vec<PolicyPartition> {
+        let mut every = partitions.to_vec();
+        let mut looked_at = 0;
+        while let Some(partition) = every.get(looked_at).cloned() {
+            looked_at += 1;
+            for other in self.named(&partition).into_iter().chain(self.projects_named(&partition)) {
+                if !every.contains(&other) {
+                    every.push(other);
+                }
+            }
+        }
+        every
+    }
+
     /// Whether the user allowed the call `facts` state for good in the project kept in `partitions`: under
     /// every name of it, or it was taken back under one of them.
     pub fn remembers_in(&self, partitions: &[PolicyPartition], facts: &ApprovalFacts) -> bool {
@@ -139,15 +174,16 @@ impl CapabilityRulesDocument {
     }
 
     /// Takes the grant of `action` for `resource` out of every one of `partitions`, whatever else their
-    /// projects were called as it was saved. Returns whether it was in any.
+    /// projects were called as it was saved, and out of every project that shares one of those names: left
+    /// there it would count for nobody, and its folder would stay open. Returns whether it was in any.
     pub fn take_back(&mut self, partitions: &[PolicyPartition], action: &str, resource: &str) -> bool {
-        let every = self.under_every_name(partitions);
+        let every = self.sharing_a_name(partitions);
         let mut removed = false;
         for partition in &every {
             removed |= self.take_out(partition, |grant| (&*grant.action, &*grant.resource) == (action, resource));
         }
         // The names go with the last rule that is saved under any of them.
-        for own in partitions {
+        for own in &every {
             let named = self.named(own);
             if [own].into_iter().chain(&named).all(|name| self.grants_for(name).is_empty())
                 && let Some(names) = names_of(own)
@@ -275,6 +311,34 @@ mod tests {
         assert_eq!(commands(&document, &unknown), ["ls"], "the rest stays, with its names");
         assert!(document.take_back(&unknown, "shell", "ls"));
         assert!(document.take_back(&[copy], "shell", "cargo test"));
+        assert_eq!(document, CapabilityRulesDocument::default());
+    }
+
+    /// A rule counts only while it is under both names. Gone under one, it is not left under the other for a
+    /// project nobody looks at.
+    #[test]
+    fn a_rule_is_taken_back_from_every_project_that_shares_a_name_with_the_engine() {
+        let called = |project_id: &str, name: &str| partitions_of(&project(project_id), None, named(name));
+        let shared = [("prj_1", "engine-1"), ("prj_1", "engine-2"), ("prj_2", "engine-2"), ("prj_2", "engine-3")];
+        let shared = shared.into_iter().chain([("prj_3", "engine-3")]).map(|(project, name)| called(project, name));
+        let (shared, apart): (Vec<_>, _) = (shared.collect(), called("prj_4", "engine-4"));
+        let ((_, test), (_, list)) = (command("cargo test"), command("ls"));
+        let mut document = CapabilityRulesDocument::default();
+        for project in shared.iter().chain([&apart]) {
+            document.save(project, std::slice::from_ref(&test)).unwrap();
+        }
+        document.save(&shared[4], &[list]).unwrap();
+        assert!(document.take_back(&shared[0], "shell", "cargo test"));
+        let commands = |at: &PolicyPartition| -> Vec<&str> {
+            document.grants_for(at).iter().map(|grant| grant.resource.as_str()).collect()
+        };
+        for name in shared[..4].iter().flatten().filter(|name| !shared[4].contains(name)) {
+            assert_eq!(commands(name), [""; 0], "{name:?}");
+        }
+        assert!(shared[4].iter().all(|name| commands(name) == ["ls"]) && document.named(&shared[4][0]).len() == 1);
+        assert!(document.named(&shared[0][0]).is_empty(), "the names go with the last rule under any of them");
+        assert!(apart.iter().all(|name| commands(name) == ["cargo test"]), "another project's stays");
+        assert!(document.take_back(&shared[4], "shell", "ls") && document.take_back(&apart, "shell", "cargo test"));
         assert_eq!(document, CapabilityRulesDocument::default());
     }
 

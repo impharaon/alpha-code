@@ -31,7 +31,7 @@ pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, deco
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::settings::{
     CodePuppySettings, DesktopSettingsSection, EndpointOverridesV1, SettingsAuthority, SettingsWriteError,
-    UpdaterPersistentStateV1, WslServerConfigV1,
+    SettingsWriteRejection, UpdaterPersistentStateV1, WslServerConfigV1,
 };
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
@@ -100,14 +100,22 @@ pub enum DomainError {
     Write(SettingsWriteError),
     #[error("the settings document is corrupt and needs explicit repair")]
     DocumentCorrupt,
+    #[error("the settings document could not be read: {0}")]
+    Unread(StorageFailure),
+    #[error("the settings document could not be written: {0:?}")]
+    Unwritten(MutationFailure<StorageFailure>),
 }
 
-impl DomainError {
-    /// The closed code a page explains the refusal with: a document that is corrupt cannot be read.
-    pub const fn code(&self) -> SettingsWriteError {
-        match self {
-            Self::Write(code) => *code,
-            Self::DocumentCorrupt => SettingsWriteError::ReadFailed,
+impl From<SettingsWriteRejection> for DomainError {
+    /// The kind behind the closed code of a refused submission.
+    fn from(rejection: SettingsWriteRejection) -> Self {
+        let SettingsWriteRejection { code, revision, failure, .. } = rejection;
+        match (code, failure) {
+            (SettingsWriteError::ReadFailed, Some(MutationFailure::Definite { error })) => Self::Unread(error),
+            (_, Some(failure)) => Self::Unwritten(failure),
+            // Something is stored, and it is no settings.
+            (SettingsWriteError::ReadFailed, None) if revision.is_some() => Self::DocumentCorrupt,
+            (code, None) => Self::Write(code),
         }
     }
 }
@@ -138,10 +146,30 @@ mod tests {
     }
 
     #[test]
-    fn errors_carry_the_closed_write_code() {
+    fn a_refused_submission_keeps_the_kind_behind_its_code() {
+        use codepuppy_contracts::primitives::AmbiguousCause;
         let error = DomainError::Write(SettingsWriteError::RevisionConflict);
         assert_eq!(error.to_string(), "settings submission refused: the expected revision is stale");
-        assert_eq!(error.code(), SettingsWriteError::RevisionConflict);
-        assert_eq!(DomainError::DocumentCorrupt.code(), SettingsWriteError::ReadFailed);
+
+        let unconfirmed = MutationFailure::Ambiguous {
+            correlation_id: String::from("settings"),
+            cause: AmbiguousCause::DurabilityUnconfirmed,
+        };
+        let full = MutationFailure::definite(StorageFailure::StorageFull);
+        let closed = MutationFailure::definite(StorageFailure::PermissionDenied);
+        let stored = Some(RevisionToken::of_bytes(b"0"));
+        let (read, write) = (SettingsWriteError::ReadFailed, SettingsWriteError::WriteFailed);
+        for (code, revision, failure, kind) in [
+            (read, None, Some(closed), DomainError::Unread(StorageFailure::PermissionDenied)),
+            (read, stored.clone(), None, DomainError::DocumentCorrupt),
+            (read, None, None, DomainError::Write(read)),
+            (write, None, Some(full.clone()), DomainError::Unwritten(full)),
+            (write, stored.clone(), Some(unconfirmed.clone()), DomainError::Unwritten(unconfirmed)),
+            (write, stored.clone(), None, DomainError::Write(write)),
+            (SettingsWriteError::RevisionConflict, stored, None, error),
+        ] {
+            let rejection = SettingsWriteRejection { code, authoritative: None, revision, failure };
+            assert_eq!(DomainError::from(rejection), kind);
+        }
     }
 }

@@ -184,7 +184,7 @@ impl ApprovalDecisionJournalStore {
         let mut decisions = self.decode().map_err(|error| {
             MutationFailure::definite(match error {
                 DecisionJournalError::Storage(failure) => failure,
-                DecisionJournalError::Unreadable => StorageFailure::Other,
+                DecisionJournalError::Unreadable => StorageFailure::Unreadable,
             })
         })?;
         if !change(&mut decisions) {
@@ -365,9 +365,9 @@ mod tests {
             assert_eq!(journal.load(), Err(DecisionJournalError::Unreadable));
             assert_eq!(
                 journal.record(&request, &record("dec-2", PersistedDecisionKind::Reject)),
-                Err(MutationFailure::definite(StorageFailure::Other))
+                Err(MutationFailure::definite(StorageFailure::Unreadable))
             );
-            assert_eq!(journal.clear(&request), Err(MutationFailure::definite(StorageFailure::Other)));
+            assert_eq!(journal.clear(&request), Err(MutationFailure::definite(StorageFailure::Unreadable)));
             assert_eq!(std::fs::read(journal.path()).unwrap(), unreadable, "the unreadable journal is kept as is");
         }
     }

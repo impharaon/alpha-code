@@ -15,7 +15,7 @@ use std::sync::{Mutex, PoisonError};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, ProjectId};
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::{MutationFailure, RevisionToken, UtcTimestamp};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken, UtcTimestamp};
 use codepuppy_contracts::settings::MemorySettings;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
@@ -227,8 +227,8 @@ fn projection_of(scope: &MemoryScope, document: &MemoryDocument, revision: Revis
 pub enum MemoryError {
     #[error("the memory edit is invalid or too large")]
     InvalidInput,
-    #[error("the memory file could not be read")]
-    ReadFailed,
+    #[error("the memory file could not be read: {0}")]
+    ReadFailed(StorageFailure),
     #[error("the memory file is not UTF-8 and needs repair")]
     Unreadable { revision: RevisionToken },
     #[error("the memory file changed since it was read")]
@@ -237,8 +237,9 @@ pub enum MemoryError {
     NotFound,
     #[error("the memory is not waiting for confirmation")]
     NotACandidate,
-    #[error("the memory file could not be written")]
-    WriteFailed,
+    /// With what the disk said; `None` when it said nothing and holds something else.
+    #[error("the memory file could not be written: {0:?}")]
+    WriteFailed(Option<MutationFailure<StorageFailure>>),
 }
 
 /// Parses the editable projection into entry texts, in order.
@@ -519,7 +520,7 @@ impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
     }
 
     fn load(&self, scope: &MemoryScope) -> Result<Current, MemoryError> {
-        let raw = self.ports.read_memory(scope).map_err(|_| MemoryError::ReadFailed)?;
+        let raw = self.ports.read_memory(scope).map_err(MemoryError::ReadFailed)?;
         match decode_memory(&raw) {
             DecodedMemory::Usable { document, revision } => Ok(Current { document, revision }),
             DecodedMemory::Unreadable { revision } => Err(MemoryError::Unreadable { revision }),
@@ -550,19 +551,34 @@ impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
             });
         }
         let bytes = encode_memory(&next);
-        let committed = self.ports.commit_memory(scope, Some(&current.revision), &bytes);
-        if let Err(MutationFailure::Definite { error: MemoryCommitError::RevisionConflict }) = committed {
-            // The file changed after it was read; what is there now is what the caller sees.
-            let now = self.load(scope)?;
-            let projection = projection_of(scope, &now.document, now.revision);
-            return Err(MemoryError::RevisionConflict { current: Box::new(projection) });
-        }
-        let stored = self.ports.read_memory(scope).map_err(|_| MemoryError::WriteFailed)?;
-        if committed.is_err() || stored != RawReadOutcome::Bytes(bytes) {
-            return Err(MemoryError::WriteFailed);
+        let refused = match self.ports.commit_memory(scope, Some(&current.revision), &bytes) {
+            Ok(()) => None,
+            Err(MutationFailure::Definite { error: MemoryCommitError::RevisionConflict }) => {
+                // The file changed after it was read; what is there now is what the caller sees.
+                let now = self.load(scope)?;
+                let projection = projection_of(scope, &now.document, now.revision);
+                return Err(MemoryError::RevisionConflict { current: Box::new(projection) });
+            }
+            Err(MutationFailure::Definite { error: MemoryCommitError::Storage(failure) }) => {
+                Some(MutationFailure::definite(failure))
+            }
+            Err(MutationFailure::Ambiguous { correlation_id, cause }) => {
+                Some(MutationFailure::Ambiguous { correlation_id, cause })
+            }
+        };
+        let Ok(stored) = self.ports.read_memory(scope) else {
+            // It was written, and nobody can look whether it is there.
+            let unseen = || MutationFailure::Ambiguous {
+                correlation_id: String::from("memory"),
+                cause: AmbiguousCause::DurabilityUnconfirmed,
+            };
+            return Err(MemoryError::WriteFailed(Some(refused.unwrap_or_else(unseen))));
+        };
+        if refused.is_some() || stored != RawReadOutcome::Bytes(bytes) {
+            return Err(MemoryError::WriteFailed(refused));
         }
         let DecodedMemory::Usable { document, revision } = decode_memory(&stored) else {
-            return Err(MemoryError::WriteFailed);
+            return Err(MemoryError::WriteFailed(None));
         };
         Ok(MemoryEditOutcome { projection: projection_of(scope, &document, revision), changed: true })
     }
@@ -591,7 +607,7 @@ impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
     /// The revision the scope is stored at now, readable or not, without decoding it: whoever keeps a
     /// copy of the memory compares it with the one the copy was made of.
     pub fn stored_revision(&self, scope: &MemoryScope) -> Result<RevisionToken, MemoryError> {
-        self.ports.read_memory(scope).map(|raw| memory_revision(&raw)).map_err(|_| MemoryError::ReadFailed)
+        self.ports.read_memory(scope).map(|raw| memory_revision(&raw)).map_err(MemoryError::ReadFailed)
     }
 
     /// Applies the user's edited projection text against the revision it was read at.

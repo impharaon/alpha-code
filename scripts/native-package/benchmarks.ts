@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import contract from "../native-architecture/baseline/runtime-benchmarks.json"
-import { CHANNELS, ENGINE_DIRECTORY, ENGINE_FILES, RUNTIME_MANIFEST, appBundle, bundleDigest, type BundleFile } from "./candidate"
+import { CHANNELS, ENGINE_DIRECTORY, ENGINE_FILES, RUNTIME_MANIFEST, appBundle, bundleDigest, type BundleFile, type Channel } from "./candidate"
 
 export { contract }
 
@@ -22,6 +22,8 @@ export interface Engine {
 /** What is measured: one package. Another one is another subject, however equal the source of both is. */
 export interface Subject extends Engine {
   platform?: string
+  /** Which application it is: its name, and so where its engine lies, is that of its channel. */
+  channel?: Channel
   sourceCommit: string
   /** The trees of the product at that commit, by folder. A squashed commit is gone, its trees are not. */
   productTrees?: Record<string, string>
@@ -188,8 +190,9 @@ export interface Report {
 const total = (parts: object) => Object.values(parts).reduce((sum: number, part) => sum + (typeof part === "number" ? part : NaN), 0)
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value ?? null)) as unknown
 
-/** Where the engine of a package lies. The report of 2026-12-23 was measured before a candidate took the name of the released client. */
-const PACKAGED_ENTRIES = [...CHANNELS.map(appBundle), "CodePuppyNative.app"].map((bundle) => `/${bundle}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`)
+/** Where the engine of the package of `report` lies. The report of 2026-12-23 was measured before a candidate took the name of the released client. */
+const packagedEntry = ({ schemaVersion, candidate }: Report) =>
+  `/${schemaVersion === 1 ? "CodePuppyNative.app" : candidate?.channel && appBundle(candidate.channel)}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`
 const SHA256 = /^[0-9a-f]{64}$/
 const short = (digest: unknown) => (typeof digest === "string" && SHA256.test(digest) ? `${digest.slice(0, 8)}…` : String(digest))
 
@@ -204,6 +207,7 @@ function ranProblems({ schemaVersion, machine, candidate, raw = [] }: Report) {
   for (const [what, digest] of Object.entries({ package: bundleSha256, "test program": testProgramSha256 })) expect(SHA256.test(digest ?? ""), `the digest of the ${what} is ${digest}`)
   expect(engine, "the report does not say which engine is in its package")
   if (schemaVersion === 1) return problems
+  expect(CHANNELS.some((channel) => channel === candidate?.channel), `the report is of the channel ${candidate?.channel}`)
   for (const [what, name, wanted] of [
     ["the package", "bundleSha256", bundleSha256],
     ["the engine", "engine", engine],
@@ -236,12 +240,12 @@ export function standing(report: Report, candidate: Subject): Standing {
 }
 
 /** Why one run is no proof of its cell. Everything here is read from what the run itself saw, not from what it was summed up to. */
-function runProblems(population: Population, { failure, timedOut, measured }: Run) {
+function runProblems(population: Population, { failure, timedOut, measured }: Run, entry: string) {
   const problems: string[] = []
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   if (failure || timedOut || !measured) return [`it failed: ${failure ?? "nothing was measured"}`]
   const { engine: started, found, connections, counters, zeroPerRun, zeroPerRunParts } = measured
-  expect(started?.source === "candidate" && PACKAGED_ENTRIES.some((entry) => started.entry?.endsWith(entry)), `the engine that answered is ${JSON.stringify(started)}, and not a candidate's`)
+  expect(started?.source === "candidate" && started.entry?.endsWith(entry), `the engine that answered is ${JSON.stringify(started)}, and not a candidate's`)
   expect(isDeepStrictEqual(measured.population, population), `it was told to have ${JSON.stringify(measured.population)}`)
   expect(isDeepStrictEqual(found?.installed, population), `it had ${JSON.stringify(found?.installed)}`)
   expect(found?.connectorsKnownToTheEngine === population.connectors, `the engine knew ${found?.connectorsKnownToTheEngine} connectors of ${population.connectors}`)
@@ -294,7 +298,7 @@ export function reportProblems(report: Report) {
       const numbers = new Set(runs.map((run) => run.run))
       expect(runs.length >= contract.minimumRuns && numbers.size === runs.length, `${name}: ${numbers.size} runs, and it takes ${contract.minimumRuns}`)
       expect(runs.length === report.runsPerCell, `${name}: ${runs.length} runs, and the report says ${report.runsPerCell}`)
-      for (const run of runs) problems.push(...runProblems(population, run).map((problem) => `${name}, run ${run.run}: ${problem}`))
+      for (const run of runs) problems.push(...runProblems(population, run, packagedEntry(report)).map((problem) => `${name}, run ${run.run}: ${problem}`))
       expect(isDeepStrictEqual(plain(cell(population, start, runs)), plain(one)), `${name}: the cell is not what its raw runs come to`)
     }
   expect(cells.length === POPULATIONS.length * contract.startup.length, `${cells.length} cells`)

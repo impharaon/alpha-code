@@ -920,10 +920,22 @@ impl LazyEngine {
         }
     }
 
-    /// The user took a folder back that was open for good. The engine that runs keeps its fence and what it
-    /// works on; the next request that finds it idle replaces it.
+    /// The user took a folder back that was open for good. An engine that has work keeps its fence and goes on;
+    /// the next request that finds it idle replaces it. One that nothing needs ends now, with the processes it
+    /// runs inside that fence.
     pub fn folder_taken_back(&self) {
         self.activator.folder_taken_back();
+        let running: Vec<_> = {
+            let instances = self.generations.instances();
+            let known = instances.values().map(|instance| (instance.key.clone(), instance.generation, instance.engine));
+            known.collect()
+        };
+        for (key, generation, engine) in running {
+            if engine.is_some_and(|engine| self.activator.has_a_folder_taken_back(engine)) {
+                // Whether anything holds it is decided as it is stopped.
+                self.registry.expire_idle(&key, generation).ok();
+            }
+        }
     }
 
     /// Whether the engine that runs for `purpose` still has a folder open the user took back. Work nobody
@@ -931,6 +943,12 @@ impl LazyEngine {
     pub(crate) fn has_a_folder_taken_back(&self, purpose: EnginePurpose) -> bool {
         let running = self.key(purpose).ok().and_then(|key| self.generations.of_key(&key));
         running.is_some_and(|(.., instance)| self.activator.has_a_folder_taken_back(instance))
+    }
+
+    /// The same of the engine of `generation`.
+    pub(crate) fn has_a_folder_taken_back_in(&self, generation: EngineGeneration) -> bool {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.is_some_and(|engine| self.activator.has_a_folder_taken_back(engine))
     }
 
     /// Stops the engine of `key` if it would call models the way the account did before, or write where the
@@ -1113,6 +1131,23 @@ impl LazyEngine {
     /// when no engine can be asked.
     pub fn on_connection<T>(&self, demand: EngineDemand, call: impl FnOnce(&EngineConnectionHandle) -> T) -> Option<T> {
         self.with_engine_at_work(demand, |engine| engine.live.connection().map(call)).ok().flatten()
+    }
+
+    /// The same for what is to work inside the fence of the engine: one that still has a folder open the user
+    /// took back is waited for until it has done its work, for as long as one start may take.
+    pub fn on_connection_inside_the_fence<T>(
+        &self,
+        demand: EngineDemand,
+        call: impl FnOnce(&EngineConnectionHandle) -> T,
+    ) -> Option<T> {
+        if !self.has_a_folder_taken_back(demand.purpose) {
+            return self.on_connection(demand, call);
+        }
+        let held = match self.request(LeaseOwner::Application, demand).ok()? {
+            EngineAnswer::Ready(held) => held,
+            EngineAnswer::Starting(starting) => self.wait(&starting).ok()?,
+        };
+        self.try_using(held, |engine| engine.live.connection().map(call)).ok().flatten()
     }
 
     /// Runs `call` on the connection to the engine of `generation`. `None` once that engine is gone:

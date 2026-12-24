@@ -2137,12 +2137,22 @@ mod tests {
     /// The chat goes on with what it began with. The run does not begin beside it, and its page says why.
     #[test]
     fn a_run_waits_for_the_engine_without_a_folder_that_was_taken_back_and_its_page_says_so() {
-        let world = World::new("taken-back").with_hourly();
+        for by_hand in [false, true] {
+            waits_for_the_engine_without_a_folder_that_was_taken_back(by_hand);
+        }
+    }
+
+    fn waits_for_the_engine_without_a_folder_that_was_taken_back(by_hand: bool) {
+        let world = World::new(if by_hand { "taken-back-by-hand" } else { "taken-back" }).with_hourly();
         let host = world.start();
         let (window, mut rt) = open(&host);
         let (engine, generation) = chat_turn(&host, "ses_chat");
         world.engines.folder_taken_back();
-        world.clock.advance_millis(HOUR);
+        if by_hand {
+            host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        } else {
+            world.clock.advance_millis(HOUR);
+        }
         drive(&host, "the run on record", |host| !runs(host).is_empty());
         for _ in 0..3 {
             world.pass(FOLLOW_EVERY);

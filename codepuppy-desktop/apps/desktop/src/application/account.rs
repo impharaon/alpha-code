@@ -172,6 +172,11 @@ impl AccountScope {
         self.egress.as_ref()
     }
 
+    /// What must forget an earlier account beside this host.
+    pub(super) const fn web_surfaces(&self) -> Option<&Arc<dyn AccountEpochSink>> {
+        self.web_surfaces.as_ref()
+    }
+
     /// What shows the wallet of the account in a window.
     pub(super) const fn wallet_page(&self) -> Option<&Arc<dyn WalletPagePort>> {
         self.wallet_page.as_ref()

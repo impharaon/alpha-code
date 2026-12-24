@@ -76,9 +76,8 @@ impl HostCore {
                         self.release_terminals();
                         alone = !self.is_writing();
                     }
-                    let account = self.account.service().cloned();
                     let (ticket, root, writes) = (step.ticket, self.cleared_root(), Arc::clone(&self.kernel.writes));
-                    self.queue_clear(ticket, move || step.run(account, &root, &writes));
+                    self.queue_clear(ticket, move || step.run(&root, &writes));
                     self.data_clear.clear.wipe_queued(ticket, alone.then_some(self.kernel.submitted));
                 }
                 ClearEffect::WipeHere { leave, running } => {
@@ -86,7 +85,7 @@ impl HostCore {
                         // Whoever is still signed in goes with the files, and what other lanes did for them
                         // is not shown any more once it arrives.
                         if let Some(account) = self.account.service() {
-                            account.forget_all_credentials();
+                            forget_account(account, leave.level());
                         }
                         self.clear_here(leave, false).ok();
                     } else {
@@ -214,6 +213,8 @@ impl HostCore {
             fence: self.fence(),
             journal: self.approvals.journal().clone(),
             egress: self.account.egress().cloned(),
+            account: self.account.service().cloned(),
+            web_surfaces: self.account.web_surfaces().cloned(),
             extensions: Arc::clone(self.extensions.shared()),
             packages: self.extensions.source().clone(),
             runtime_snapshot: self.extensions.runtime_snapshot().clone(),

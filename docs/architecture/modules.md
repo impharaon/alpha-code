@@ -40,6 +40,7 @@ review_after: 2027-06-22
 | `packages/cli/` | 新引擎命令行入口 | `core`, `server`, `tui` | 见架构约束 | [入口](../../packages/cli/package.json) |
 | `packages/client/` | 新引擎客户端和生成的协议接线 | `protocol`, `schema` | Core、Server 的运行时代码 | [入口](../../packages/client/package.json) |
 | `packages/codemode/` | 工具编排的代码执行模块 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/codemode/package.json) |
+| `packages/codepuppy-engine-native/` | 受管引擎构建时可换上的 Rust AI SDK：`src/` 是链接固定上游 `opencode-ai` 的 Node-API 模块，`engine/` 是适配层与引擎构建插件。凭据、钩子、发送与重试仍由引擎负责 | `ai`、`ai-rs` 的 `opencode-ai` | 桌面 crate、运行时开关、回退到 TypeScript | [构建插件](../../packages/codepuppy-engine-native/engine/vite.ts)、[适配层](../../packages/codepuppy-engine-native/engine/text-operations.ts)、[T12 记录](../verification/2026-12-24-t12-rust-ai-sdk-engine/README.md) |
 | `packages/codepuppy-kernel/` | 纯 TS 插件包 V2 文法、生态适配器、目录解码、规范 JSON 与同步 SHA-256；跨进程和官网目录发布链共用 | 无运行时依赖 | Node、Electron、`@opencode/*` | [IR 与修订号](../../packages/codepuppy-kernel/src/plugin-package.ts)、[严格解码](../../packages/codepuppy-kernel/src/decoder.ts)、[目录](../../packages/codepuppy-kernel/src/plugin-catalog.ts)、[适配器](../../packages/codepuppy-kernel/src/plugin-conversion.ts)、[自包含 tarball](../../scripts/build-kernel-tarball.ts) |
 | `packages/codepuppy-contracts-consumer/` | Code Puppy 消费跨仓固定契约的接线和测试 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/codepuppy-contracts-consumer/package.json) |
 | `packages/console/` | 上游控制台 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 5de6a1399db0a236190d2febdb3457b9660c9754:packages/console` |
@@ -79,7 +80,7 @@ review_after: 2027-06-22
 | `nix` | Nix 构建定义 | 见入口 | 见架构约束 | [入口](../../nix/) |
 | `perf` | 性能测量 | 见入口 | 见架构约束 | `git show 77264eb66ea85bc34cd0dae1f916b59cd0a5bb44:perf` |
 | `script` | 上游工作区脚本 | 见入口 | 见架构约束 | [入口](../../script/) |
-| `scripts` | Code Puppy 检查、构建和发布辅助（含 `native-architecture/` `G1–G11` 门禁与影响查询、`native-sdk-probe/` `T12` 隔离三路线探针、`native-package/` 原生候选包构建、脱离源码树校验与 `T25` 基准运行器） | 见入口 | 见架构约束 | [入口](../../scripts/)、[原生架构检查](../../scripts/native-architecture/README.md) |
+| `scripts` | Code Puppy 检查、构建和发布辅助（含 `native-architecture/` `G1–G11` 门禁与影响查询、`native-sdk-probe/` `T12` 受管引擎三路线验证与真实供应商逐轮命令、`native-package/` 原生候选包构建、脱离源码树校验与 `T25` 基准运行器） | 见入口 | 见架构约束 | [入口](../../scripts/)、[原生架构检查](../../scripts/native-architecture/README.md) |
 | `sdks` | SDK 源与分发辅助 | 见入口 | 见架构约束 | [入口](../../sdks/) |
 
 ## 依赖方向

@@ -2648,7 +2648,7 @@
       ],
       "facts": [
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/ac03Status",
           "equals": "isolated-verified-pending-adr037-production-switch"
         },
@@ -2658,7 +2658,7 @@
           "equals": "2.2.5"
         }
       ],
-      "hold": "生产在 2.2.5 引擎里使用 TypeScript AI SDK。Rust AI SDK 只在隔离的 T07、T12 探针里验过三条路由，没有进入生产。",
+      "hold": "生产在 2.2.5 引擎里使用 TypeScript AI SDK。Rust AI SDK 在 2.6.7 受管引擎里对本机端点验过三条路由，没有进入生产。",
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-engine/src/sse/projector.rs",
@@ -3124,7 +3124,7 @@
           "contains": ["switchAxes"]
         },
         {
-          "file": "scripts/native-sdk-probe/t12-client.rs",
+          "file": "packages/codepuppy-engine-native/src/call.rs",
           "contains": ["opencode_ai"]
         }
       ],
@@ -3136,42 +3136,42 @@
       ],
       "facts": [
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/capabilityInventory/rule",
           "equals": "ADR-037#switch"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/capabilityInventory/switchAllowed",
           "equals": false
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/credentials/isolatedProof",
           "equals": "passed"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/toolRuntime/isolatedProof",
           "equals": "passed"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/pluginHooks/isolatedProof",
           "equals": "passed"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/events/isolatedProof",
           "equals": "passed"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/persistence/isolatedProof",
           "equals": "passed"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/approvals/isolatedProof",
           "equals": "passed"
         },
@@ -3183,10 +3183,10 @@
         {
           "file": "scripts/native-architecture/baseline/rust-workspaces.json",
           "pointer": "/classes/engineNative/registered",
-          "equals": false
+          "equals": true
         }
       ],
-      "hold": "T07 和 T12 在隔离环境里走通了平台、自带密钥和自定义端点三条路由，六个切换轴的隔离证明都通过。2.6.7 没有从 TypeScript 引擎调用它的官方接口，要另写构建期适配。生产切换由 `ADR-037#switch` 拦住，需要单独的议题、决策、PR 和行为门禁。桌面不链接 `opencode-ai`。",
+      "hold": "2.6.7 受管引擎可以在构建时换成 Rust AI SDK，平台、自带密钥和自定义端点三条路由在本机端点上与 TypeScript 版逐回合一致，六个切换轴的隔离证明都通过。生产切换由 `ADR-037#switch` 拦住，需要单独的议题、决策、PR 和行为门禁。桌面不链接 `opencode-ai`。",
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": ["codepuppy-desktop/crates/codepuppy-engine/src/model_stream.rs"],
       "requiredSymbols": ["LocalModelStream", "RouteCredentials"],
@@ -3196,7 +3196,7 @@
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "没有进入生产。真实网关和供应商还没有接受过它发出的凭据。"
+      "gap": "没有进入生产。真实网关和供应商还没有接受过它发出的请求。"
     }
   ],
   "authorities": [

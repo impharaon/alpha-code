@@ -1,0 +1,3266 @@
+{
+  "schema": 2,
+  "task": "T12",
+  "criteria": [
+    "AC-03",
+    "AC-12",
+    "AC-17"
+  ],
+  "ac03Status": "isolated-verified-pending-adr037-production-switch",
+  "codepuppyRevision": "5bb114b4cbdeee5870848034ce2f23e89161fedf",
+  "upstream": {
+    "source": "anomalyco/opencode",
+    "revision": "adc701182843aa571988547015c31c3117d3b82f",
+    "crate": "opencode-ai",
+    "version": "0.1.1",
+    "packagesOutsideUpstreamLock": 0
+  },
+  "host": "darwin arm64",
+  "transport": {
+    "kind": "loopback-tcp",
+    "sendsToOtherHosts": 0
+  },
+  "inputs": {
+    "packages/codepuppy-engine-native/.gitignore": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+    "packages/codepuppy-engine-native/Cargo.lock": "11a9083df860e2ecacb4d1a6dedf3e6147379de5c9efc0d5f796e1a129c59658",
+    "packages/codepuppy-engine-native/Cargo.toml": "d2844855d4ce5230f5267fd81a493c053ff44c99b712e2b4eb4bb3d34bb97e85",
+    "packages/codepuppy-engine-native/build.rs": "1ce5dfea5d4a7fe7aa998b1a703ddc3aacb894407f659b20a8e783c29640bd21",
+    "packages/codepuppy-engine-native/bunfig.toml": "026dd0f83b5ac229e504939e8bf10a4c02e1d6bd993526f353c9ffa9d1638368",
+    "packages/codepuppy-engine-native/engine/ask.ts": "41ecdab35ad6220cdd04ed4f0e5d667abff7e39c506e61cdd2e69985ef29aad6",
+    "packages/codepuppy-engine-native/engine/native.ts": "84f53f612c88a9f958b4010fd3f29e25df19ddd301cb2fca097d424a83bdaeac",
+    "packages/codepuppy-engine-native/engine/text-operations.ts": "91646858d33bbace355550ff98c9bbcc3e1798db79c21d17b6bfac71592bf895",
+    "packages/codepuppy-engine-native/engine/vite.ts": "9ab124d69ea9295a4fd61cbc2183f6b7ea7b210f61a6a3ef7714b58889777a1a",
+    "packages/codepuppy-engine-native/rust-toolchain.toml": "fccebba5d62a01e2b6b1b623176a73abb187b4af952a2853b1b63de1bafd3d8e",
+    "packages/codepuppy-engine-native/rustfmt.toml": "f2ee50f81e4dd3403e0fe59f628c03b93148861af76d88dac21e3e25054092de",
+    "packages/codepuppy-engine-native/src/ask.rs": "e825a0ee74b86beeb8a780c0ce72382330cad5cf90fef9f66d06b2d3479980bb",
+    "packages/codepuppy-engine-native/src/call.rs": "b714d22130bbaaf52b751261b7f9f9d594a33795747565bb2d111d5cdac345e3",
+    "packages/codepuppy-engine-native/src/failure.rs": "ef53820ab7587625e2215974e687c925e568990a9e66560353c463958088a551",
+    "packages/codepuppy-engine-native/src/lib.rs": "5d04bad664e338124d86ff76722638fff2c60373cd7611be77486b084c3bee03",
+    "packages/codepuppy-engine-native/src/node_api.rs": "7a3f9511abc39466c6f90a4e24887eebbba2ff43d3d64fbabb90e67ef33f11be",
+    "packages/codepuppy-engine-native/tsconfig.json": "974757ffeb07cf1ac74cb1baba7836197cb62883fd708717f93fa5010d14ec26",
+    "scripts/native-sdk-probe/capability-inventory.ts": "7cc672c9628f15f32bb24e1ab637dbd893c209b66cd2c2d5e529302bf3f561f0",
+    "scripts/native-sdk-probe/driver.ts": "8306cd8ea21649441c0975fb4a1723dac857d4f142eed3c4941c3ba2524291d7",
+    "scripts/native-sdk-probe/isolation.ts": "7a645dc60fa977ca54c5d516849b39e4693f857d6b6f8bed0c89f9e5e905e675",
+    "scripts/native-sdk-probe/managed-engine.ts": "a6915379880ced15c08662b6cf4d9cfe776575e9196d226e0aae41112788a6a8",
+    "scripts/native-sdk-probe/model-endpoint.ts": "a089906ec5befe2a5d80aa3cd05412281ce6183c79802c672efd3aa2f7b907d3",
+    "scripts/native-sdk-probe/parity-cases.ts": "e78685cb97591f2492cb1407f85b1ed188902ca20bfeece4598fd2ec07aa78d3",
+    "scripts/native-sdk-probe/parity.ts": "78b3c4e959fac2c6b7d51b8667158e5840c319436dd0ac6b90d2bac8aafc1b3a",
+    "scripts/native-sdk-probe/reversed-engine.ts": "753019fa9c556d658055907949cbc319fc98f25cae7c54ea7905889cd6988529",
+    "scripts/native-sdk-probe/rust-engine.ts": "50fef234e1ff2c189d6301ff3f77ee4d645a3211a3347b44914c5f72631d6c2d",
+    "scripts/native-sdk-probe/switch-axes.ts": "d22e06a9ed66bb8a651e3699c64cefd4ba96aa8f0804be96c284f4c8549618e3",
+    "scripts/native-sdk-probe/turns.ts": "2951141a2d2eebbf1f7385c03cc24dc7aab8fda2ca6edffdb4e7264ec9edbde0",
+    "scripts/native-sdk-probe/verify-t12.ts": "ff14358997a2572b3a2ab422370ff5655a294cb1e40bc8b918c332bee3b58664"
+  },
+  "builds": {
+    "native267": {
+      "sdkMode": "ts",
+      "runtime": {
+        "engineVersion": "2.6.7",
+        "node": "24.24.0",
+        "modules": "137",
+        "electron": null
+      },
+      "module": null,
+      "stepsAsked": null,
+      "stepsNotClosed": null,
+      "requests": 102,
+      "requestsElsewhere": 0,
+      "withoutKey": {
+        "requests": 0,
+        "error": "provider.no-route"
+      }
+    },
+    "native267RustAi": {
+      "sdkMode": "rust",
+      "runtime": {
+        "engineVersion": "2.6.7",
+        "node": "24.24.0",
+        "modules": "137",
+        "electron": null
+      },
+      "module": "assets/codepuppy-engine-native.node",
+      "stepsAsked": 105,
+      "stepsNotClosed": 0,
+      "requests": 102,
+      "requestsElsewhere": 0,
+      "withoutKey": {
+        "requests": 0,
+        "error": "provider.no-route"
+      }
+    }
+  },
+  "turns": {
+    "platform: 400": {
+      "native267": {
+        "answeredWith": [
+          400
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          400
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: 401": {
+      "native267": {
+        "answeredWith": [
+          401
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.auth",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          401
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.auth",
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: text": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: tool and next step": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: tool and next step, once more": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: a tool with a long result": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: a tool that fails": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: a tool that has to be approved": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: a tool that is refused": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            243,
+            14
+          ],
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: 400, too long": {
+      "native267": {
+        "answeredWith": [
+          400,
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false,
+          false
+        ],
+        "hooks": 6,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          400,
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false,
+          false
+        ],
+        "hooks": 6,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: 429, then the answer": {
+      "native267": {
+        "answeredWith": [
+          429,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          429,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: 503, then the answer": {
+      "native267": {
+        "answeredWith": [
+          503,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          503,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: an error in the answer": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: the answer stops early": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: the connection breaks": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: a frame that is no JSON": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-output",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-output",
+        "tokens": []
+      },
+      "same": true,
+      "differences": [
+        "words-for-a-broken-frame"
+      ]
+    },
+    "platform: cancelled in the answer": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: cancelled before the answer": {
+      "native267": {
+        "answeredWith": [
+          null
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 1,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          null
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 1,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: a session without a name": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: a hook answers by itself": {
+      "native267": {
+        "answeredWith": [],
+        "keyed": true,
+        "hungUp": [],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [],
+        "keyed": true,
+        "hungUp": [],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: a hook changes the request": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "platform: a hook changes the answer": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: 400": {
+      "native267": {
+        "answeredWith": [
+          400
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          400
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: 401": {
+      "native267": {
+        "answeredWith": [
+          401
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.auth",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          401
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.auth",
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: text": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: tool and next step": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: tool and next step, once more": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: a tool with a long result": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: a tool that fails": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: a tool that has to be approved": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: a tool that is refused": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            428,
+            75
+          ],
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: 400, too long": {
+      "native267": {
+        "answeredWith": [
+          400,
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false,
+          false
+        ],
+        "hooks": 6,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          400,
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false,
+          false
+        ],
+        "hooks": 6,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: 429, then the answer": {
+      "native267": {
+        "answeredWith": [
+          429,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          429,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: 503, then the answer": {
+      "native267": {
+        "answeredWith": [
+          503,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          503,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: an error in the answer": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: the answer stops early": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: the connection breaks": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: a frame that is no JSON": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-output",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-output",
+        "tokens": []
+      },
+      "same": true,
+      "differences": [
+        "words-for-a-broken-frame"
+      ]
+    },
+    "byok: cancelled in the answer": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: cancelled before the answer": {
+      "native267": {
+        "answeredWith": [
+          null
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 1,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          null
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 1,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: a session without a name": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: a hook answers by itself": {
+      "native267": {
+        "answeredWith": [],
+        "keyed": true,
+        "hungUp": [],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [],
+        "keyed": true,
+        "hungUp": [],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            276,
+            5
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: a hook changes the request": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "byok: a hook changes the answer": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            304,
+            40
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: 400": {
+      "native267": {
+        "answeredWith": [
+          400
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          400
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: 401": {
+      "native267": {
+        "answeredWith": [
+          401
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.auth",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          401
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.auth",
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: text": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: tool and next step": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: tool and next step, once more": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: a tool with a long result": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: a tool that fails": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: a tool that has to be approved": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: a tool that is refused": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [
+          "shell"
+        ],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            439,
+            62
+          ],
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: 400, too long": {
+      "native267": {
+        "answeredWith": [
+          400,
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false,
+          false
+        ],
+        "hooks": 6,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          400,
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false,
+          false
+        ],
+        "hooks": 6,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: 429, then the answer": {
+      "native267": {
+        "answeredWith": [
+          429,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          429,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: 503, then the answer": {
+      "native267": {
+        "answeredWith": [
+          503,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          503,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: an error in the answer": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-request",
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: the answer stops early": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: the connection breaks": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: a frame that is no JSON": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-output",
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "failed",
+        "error": "provider.invalid-output",
+        "tokens": []
+      },
+      "same": true,
+      "differences": [
+        "words-for-a-broken-frame"
+      ]
+    },
+    "custom: cancelled in the answer": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: cancelled before the answer": {
+      "native267": {
+        "answeredWith": [
+          null
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 1,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          null
+        ],
+        "keyed": true,
+        "hungUp": [
+          true
+        ],
+        "hooks": 1,
+        "asked": [],
+        "outcome": "interrupted",
+        "error": null,
+        "tokens": []
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: a session without a name": {
+      "native267": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200,
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false,
+          false
+        ],
+        "hooks": 4,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: a hook answers by itself": {
+      "native267": {
+        "answeredWith": [],
+        "keyed": true,
+        "hungUp": [],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [],
+        "keyed": true,
+        "hungUp": [],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: a hook changes the request": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    },
+    "custom: a hook changes the answer": {
+      "native267": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "native267RustAi": {
+        "answeredWith": [
+          200
+        ],
+        "keyed": true,
+        "hungUp": [
+          false
+        ],
+        "hooks": 2,
+        "asked": [],
+        "outcome": "succeeded",
+        "error": null,
+        "tokens": [
+          [
+            611,
+            28
+          ]
+        ]
+      },
+      "same": true,
+      "differences": []
+    }
+  },
+  "differences": [
+    {
+      "id": "words-for-a-broken-frame",
+      "what": "The same error (`provider.invalid-output`) with other words when a frame of the answer is no JSON.",
+      "turns": 3
+    }
+  ],
+  "switchAxes": {
+    "credentials": {
+      "isolatedProof": "passed",
+      "reversal": {
+        "what": "The key comes from the environment of the engine and not from its credentials.",
+        "fails": [
+          "byok: a hook changes the request: each request has the key of its route and no other",
+          "byok: tool and next step: each request has the key of its route and no other",
+          "byok: a tool that has to be approved: each request has the key of its route and no other",
+          "custom: tool and next step: each request has the key of its route and no other",
+          "custom: a tool that has to be approved: each request has the key of its route and no other",
+          "custom: a hook changes the request: each request has the key of its route and no other"
+        ],
+        "failsToo": []
+      }
+    },
+    "toolRuntime": {
+      "isolatedProof": "passed",
+      "reversal": {
+        "what": "The arguments of a tool are lost on the way to the engine.",
+        "fails": [
+          "platform: the tool of the engine read the file",
+          "platform: the next step got its result",
+          "byok: the tool of the engine read the file",
+          "byok: the next step got its result",
+          "custom: the tool of the engine read the file",
+          "custom: the next step got its result"
+        ],
+        "failsToo": [
+          "approvals"
+        ]
+      }
+    },
+    "pluginHooks": {
+      "isolatedProof": "passed",
+      "reversal": {
+        "what": "The request is sent without the hooks that came with it.",
+        "fails": [
+          "platform: a hook changes the request: both hooks ran once for each request",
+          "platform: tool and next step: both hooks ran once for each request",
+          "platform: a tool that has to be approved: both hooks ran once for each request",
+          "platform: the provider gets the request a hook changed",
+          "byok: a hook changes the request: both hooks ran once for each request",
+          "byok: tool and next step: both hooks ran once for each request",
+          "byok: a tool that has to be approved: both hooks ran once for each request",
+          "byok: the provider gets the request a hook changed",
+          "custom: tool and next step: both hooks ran once for each request",
+          "custom: a tool that has to be approved: both hooks ran once for each request",
+          "custom: a hook changes the request: both hooks ran once for each request",
+          "custom: the provider gets the request a hook changed"
+        ],
+        "failsToo": [
+          "credentials"
+        ]
+      }
+    },
+    "events": {
+      "isolatedProof": "passed",
+      "reversal": {
+        "what": "The usage of a step is not handed on.",
+        "fails": [
+          "platform: the usage of both steps is what the provider said",
+          "byok: the usage of both steps is what the provider said",
+          "custom: the usage of both steps is what the provider said"
+        ],
+        "failsToo": []
+      }
+    },
+    "persistence": {
+      "isolatedProof": "passed",
+      "reversal": {
+        "what": "What a provider wants back with its thinking is dropped.",
+        "fails": [
+          "byok: the next step gives back what came with the thinking",
+          "custom: the next step gives back what came with the thinking"
+        ],
+        "failsToo": []
+      }
+    },
+    "approvals": {
+      "isolatedProof": "passed",
+      "reversal": {
+        "what": "The SDK says that it ran the tool itself.",
+        "fails": [
+          "platform: the engine asks once and then runs the tool",
+          "byok: the engine asks once and then runs the tool",
+          "custom: the engine asks once and then runs the tool"
+        ],
+        "failsToo": [
+          "toolRuntime",
+          "events",
+          "persistence"
+        ]
+      }
+    }
+  },
+  "crossing": {
+    "native267": {
+      "sameNextRequest": [
+        "platform",
+        "byok",
+        "custom"
+      ]
+    },
+    "native267RustAi": {
+      "sameNextRequest": [
+        "platform",
+        "byok",
+        "custom"
+      ]
+    }
+  },
+  "withoutTheModule": {
+    "noModule": {
+      "started": false,
+      "requests": 0,
+      "says": "Cannot find module './assets/codepuppy-engine-native.node'"
+    },
+    "noCargo": {
+      "built": false,
+      "says": "an engine with the Rust AI SDK needs its module, and cargo did not build it"
+    }
+  },
+  "sideBySide": {
+    "stepsAskedThroughTheModule": 520,
+    "stepsNotClosed": 0,
+    "comparisons": 519,
+    "equal": 428,
+    "differences": [
+      {
+        "id": "partial-tool-input",
+        "what": "The official SDK adds to each piece of the arguments of a tool what it has parsed so far (`input`). The Rust SDK gives the piece only. The engine reads the piece.",
+        "comparisons": 70,
+        "example": "answer deepinfra-chat/deepinfra-llama-3-3-70b-tool-call#0"
+      },
+      {
+        "id": "end-of-text-before-tool",
+        "what": "Text and thinking end before the call of a tool that follows them, and not after it.",
+        "comparisons": 19,
+        "example": "answer alibaba-chat/qwen-3-8-max-replays-reasoning-through-a-tool-loop-and-follow-up#0"
+      },
+      {
+        "id": "done-frame",
+        "what": "Asked for every frame, the Rust SDK leaves out the last one of a chat, `[DONE]`. The engine does not ask for frames.",
+        "comparisons": 5,
+        "example": "request platform: every frame as it came"
+      },
+      {
+        "id": "message-of-a-broken-frame",
+        "what": "The same error with other words for a frame that is no JSON.",
+        "comparisons": 3,
+        "example": "error platform: a frame that is no JSON"
+      },
+      {
+        "id": "chat-frame-of-another-shape",
+        "what": "A chat frame that is JSON and has another shape ends the answer at once in the official SDK (`InvalidOutput`, not sent again). The Rust SDK passes over it, and the answer fails only if it has no end (`incomplete-stream`, which the engine may send again).",
+        "comparisons": 3,
+        "example": "error platform: a frame of another shape"
+      },
+      {
+        "id": "words-for-a-local-file",
+        "what": "The same refusal with other words for a picture given as a file of this machine.",
+        "comparisons": 6,
+        "example": "request platform: a file of this machine"
+      },
+      {
+        "id": "base-url-with-a-query",
+        "what": "With a query in the base URL the official SDK writes the path into the query. The Rust SDK writes it into the path.",
+        "comparisons": 1,
+        "example": "request platform: a base URL with a query"
+      },
+      {
+        "id": "other-apis",
+        "what": "APIs that no model of the product uses are not in the module. Such a step fails before anything is sent.",
+        "comparisons": 1,
+        "example": "unsupported: an API the module does not speak"
+      }
+    ]
+  },
+  "capabilityInventory": {
+    "rule": "ADR-037#switch",
+    "switchAllowed": false,
+    "axes": {
+      "credentials": {
+        "question": "Does each provider get its own credential, and only that one?",
+        "today": [
+          "packages/ext/src/platform-credential-header.ts:48",
+          "packages/ai/src/route/send.ts:29"
+        ],
+        "target": [
+          "packages/ext/src/platform-credential-header.ts:48",
+          "packages/codepuppy-engine-native/engine/text-operations.ts:99"
+        ],
+        "answer": "The official code signs outside of the module, which never sees a key. The platform's key is still written by the extension in http.request.",
+        "open": "No real gateway or provider has taken a request of this engine."
+      },
+      "toolRuntime": {
+        "question": "Do tools still run in the one tool runtime of the engine?",
+        "today": [
+          "packages/core/src/session/runner/step.ts:132"
+        ],
+        "target": [
+          "packages/core/src/session/runner/step.ts:132"
+        ],
+        "answer": "Same code. The module hands over a tool call as an event and cannot run one: the functions it exports know no tool.",
+        "open": "MCP tools and subagents ran in neither engine here."
+      },
+      "pluginHooks": {
+        "question": "Do the hooks for request and response run once for every request?",
+        "today": [
+          "packages/core/src/session/model-request.ts:668"
+        ],
+        "target": [
+          "packages/core/src/session/model-request.ts:668",
+          "packages/codepuppy-engine-native/engine/text-operations.ts:103"
+        ],
+        "answer": "The request goes through the executor of the engine with the hooks that came with the step. A hook sees, changes or replaces both bodies.",
+        "open": "Plugins of real users were not among them."
+      },
+      "events": {
+        "question": "Does the engine read the events of the SDK?",
+        "today": [
+          "packages/core/src/session/runner/publish-stream-event.ts:113"
+        ],
+        "target": [
+          "packages/core/src/session/runner/publish-stream-event.ts:113",
+          "packages/codepuppy-engine-native/engine/text-operations.ts:148"
+        ],
+        "answer": "The two SDKs have the same events, usage and classes of errors. What differs is listed in the receipt.",
+        "open": "Only the chat and messages APIs of the three routes are spoken. A model with another API is refused before anything is sent."
+      },
+      "persistence": {
+        "question": "Does one writer keep the messages, and can the next request replay them?",
+        "today": [
+          "packages/core/src/session/projector.ts:282",
+          "packages/core/src/session/runner/to-llm-message.ts:189"
+        ],
+        "target": [
+          "packages/core/src/session/projector.ts:282",
+          "packages/core/src/session/runner/to-llm-message.ts:189"
+        ],
+        "answer": "Same code, and the module keeps nothing. A conversation goes on after a restart with the same request, in the engine that began it and in the other one.",
+        "open": "No conversation of a real provider was continued."
+      },
+      "approvals": {
+        "question": "Is a tool still approved before it runs?",
+        "today": [
+          "packages/core/src/session/model-request.ts:619"
+        ],
+        "target": [
+          "packages/core/src/session/model-request.ts:619"
+        ],
+        "answer": "Same code. The engine asks, and a refused tool does not run.",
+        "open": "The approval card of the desktop was not in front of this engine."
+      }
+    },
+    "prerequisites": [
+      {
+        "rule": "ADR-037#switch",
+        "needs": "An Issue, a decision and a change of its own, with a gate at the user's entry that turns red when the switch is undone."
+      },
+      {
+        "rule": "ADR-048#sovereignty",
+        "needs": "The proofs of these authorities pass in the engine that ships.",
+        "authorities": [
+          "l1r-platform-credential-header",
+          "l1r-output-caps",
+          "provider-allowlist"
+        ]
+      }
+    ]
+  },
+  "notVerified": [
+    "No provider and no gateway outside this machine has taken a request of the Rust AI SDK. `live/run.ts` is the command for that.",
+    "Windows, and the packaged candidate. Its builder takes the module in and proves what runs (T23, T25).",
+    "Production still asks its models through TypeScript (ADR-037#switch)."
+  ]
+}

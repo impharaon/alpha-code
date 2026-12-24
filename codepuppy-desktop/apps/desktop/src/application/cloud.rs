@@ -1134,13 +1134,14 @@ impl HostCore {
     /// list they let everything. A refused draft stays as it is, so it can be changed and sent.
     pub(super) fn draft_passes(&self, key: &DraftKey) -> Result<(), HostError> {
         let text = models_binding::draft_text(self.conversation.snapshot(), key);
-        let verdict = self.cloud.host.read().unwrap_or_default().moderate(self.account.epoch(), text, None);
-        match verdict {
-            ModerationVerdict::Clear => Ok(()),
-            ModerationVerdict::BlockedByModeration { .. } => {
-                Err(HostError::OperationRefused(codepuppy_ui::Message::AutomationRunBlocked))
-            }
-        }
+        let refused = HostError::OperationRefused(codepuppy_ui::Message::AutomationRunBlocked);
+        if self.text_passes(text) { Ok(()) } else { Err(refused) }
+    }
+
+    /// Whether the keywords read for the current account let `text` go to a model.
+    pub(super) fn text_passes(&self, text: &str) -> bool {
+        let jobs = self.cloud.host.read().unwrap_or_default();
+        jobs.moderate(self.account.epoch(), text, None) == ModerationVerdict::Clear
     }
 
     /// Keeps the model of every prompt that is on its way: once the engine has it, nothing else here

@@ -35,7 +35,7 @@ use std::thread;
 
 use codepuppy_account::PlatformPurposeScope;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec};
-use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
+use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool, ModerationVerdict};
 use codepuppy_contracts::entities::{
     AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId, PreviewResourceRef,
 };
@@ -962,6 +962,50 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     choose(&mut rt, "automation/task", "brief");
     assert_eq!(last_run(&rt), succeeded);
     world.nothing_left_this_computer();
+}
+
+/// REQ-024: a model reads a sentence no phrase fits, when the user asks for it. What the keywords of the account
+/// stop goes to none, and the question is no conversation: its session is gone with the answer.
+#[test]
+fn the_automation_entry_has_a_model_read_what_no_phrase_fits() {
+    let world = World::new("g8-automation-model");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_m");
+    let sentence = feature_automation::TextInput::Sentence.key();
+    let reads = |rt: &Runtime<WindowShell>, words: &str| {
+        rt.elements().iter().any(|element| element.text.as_deref().is_some_and(|text| text.contains(words)))
+    };
+    until(&mut rt, "the keywords", |rt| host_of(rt).moderate_text("合成词", None) != ModerationVerdict::Clear);
+    go(&mut rt, Surface::Automations);
+    fill(&mut rt, sentence, "饭点前把合成词发出去");
+    press(&mut rt, "automation/ask-model");
+    let blocked = said(&rt, Message::AutomationModelBlocked);
+    until(&mut rt, "the refusal", |rt| reads(rt, &blocked));
+    assert!(world.engine.state().prompts.is_empty(), "it went to a model");
+    assert_eq!(world.engine.start_count(), 0, "nor did an engine start for it");
+
+    empty(&mut rt, sentence);
+    fill(&mut rt, sentence, "饭点前检查部署");
+    assert!(!reads(&rt, &blocked), "that was the sentence before");
+    press(&mut rt, "automation/ask-model");
+    until(&mut rt, "the question", |_| !world.engine.state().prompts.is_empty());
+    let (session, _, asked) = world.engine.state().prompts[0].clone();
+    assert!(asked.ends_with("饭点前检查部署"), "{asked}");
+    let answer = r#"{"name":"检查部署","schedule":{"kind":"cron","expr":"30 11 * * 1-5"},"prompt":"检查部署是否正常"}"#;
+    world.engine.say(&session, answer);
+    world.engine.end_turn(&session);
+    until(&mut rt, "the answer", |rt| {
+        world.clock.advance_millis(100);
+        reads(rt, "11:30")
+    });
+    until(&mut rt, "the end of its session", |_| !world.engine.state().chats.contains_key(&session));
+    press(&mut rt, "automation/new-create");
+    until(&mut rt, "the automation", |_| !host.automation_snapshot().unwrap().tasks.is_empty());
+    let made = host.automation_snapshot().unwrap().tasks.remove(0);
+    assert_eq!((made.name.as_str(), made.prompt.as_str()), ("检查部署", "检查部署是否正常"));
+    assert_eq!(made.schedule, ScheduleSpec::cron("30 11 * * 1-5").unwrap());
+    assert_eq!((world.engine.state().prompts.len(), runs_of(&host).len()), (1, 0));
 }
 
 // ── 7. settings, and what every page owes its user ──────────────────────────────────────────

@@ -9,7 +9,7 @@ use codepuppy_automation::{
     AutomationTask, CatchUpPolicy, OverlapPolicy, Plan, SaidTime, ScheduleSpec, TaskEdit, TaskOptions, limits,
     read_schedule,
 };
-use codepuppy_contracts::entities::AutomationId;
+use codepuppy_contracts::entities::{AutomationId, StagedPromptRef};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_ui::ChoiceLabel;
 use feature_automation::{DetailTab, PlanPart, Row, Setting, TaskFilter, TextInput};
@@ -166,6 +166,8 @@ pub(crate) struct NewTask {
     heard: Option<(ScheduleSpec, Option<String>)>,
     /// What a model made of a sentence, as long as that is still the one.
     pub(super) model: Option<(String, ModelSaid)>,
+    /// The sentence a model reads now.
+    pub(super) question: Option<Asked>,
     pub(crate) plan: Plan,
     pub(crate) in_cloud: bool,
     /// `None` is the folder of the window's chat.
@@ -174,12 +176,24 @@ pub(crate) struct NewTask {
     pub(crate) failure: Option<ChoiceLabel>,
 }
 
+/// A sentence that a model reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Asked {
+    pub(super) staged: StagedPromptRef,
+    /// When it was last looked up, and when anybody last said that it goes on.
+    pub(super) looked: MonotonicInstant,
+    pub(super) heard: MonotonicInstant,
+    /// It is being looked up.
+    pub(super) is_looked_up: bool,
+}
+
 impl Default for NewTask {
     fn default() -> Self {
         Self {
             sentence: String::new(),
             heard: None,
             model: None,
+            question: None,
             plan: Plan::default(),
             in_cloud: false,
             project: None,
@@ -193,6 +207,8 @@ impl NewTask {
     /// The sentence is `sentence` now. A time that does not exist is left open: nobody chooses one for the
     /// user.
     pub(super) fn hear(&mut self, sentence: String) {
+        // What a model makes of another sentence helps nobody.
+        self.question.take_if(|_| sentence != self.sentence);
         let said = read_schedule(&sentence);
         let impossible = match said.time {
             SaidTime::Impossible(words) => Some(words),
@@ -304,6 +320,11 @@ impl AutomationWindow {
     /// The new automation, as far as it is written.
     pub(super) fn new_task(&mut self) -> &mut NewTask {
         self.new.get_or_insert_default()
+    }
+
+    /// Whether a model reads the sentence of the new automation, or is being asked to.
+    pub(crate) fn asks_model(&self) -> bool {
+        self.waits_for(&Press::Ask) || self.new.as_ref().is_some_and(|new| new.question.is_some())
     }
 
     pub(crate) fn waits_for(&self, press: &Press) -> bool {

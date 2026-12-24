@@ -179,6 +179,17 @@ impl EngineConnectionHandle {
         directory: Option<&str>,
         run: Option<&str>,
     ) -> Result<Value, SessionRefusal> {
+        self.create_session_with(session, directory, run, &[])
+    }
+
+    /// [`Self::create_session`] with `more` members of what the engine takes for one.
+    fn create_session_with(
+        &self,
+        session: &SessionId,
+        directory: Option<&str>,
+        run: Option<&str>,
+        more: &[(&str, Value)],
+    ) -> Result<Value, SessionRefusal> {
         let mut body = json!({ "id": session.as_str() });
         if let Some(directory) = directory {
             body["location"] = json!({ "directory": directory });
@@ -186,6 +197,9 @@ impl EngineConnectionHandle {
         if let Some(run) = run {
             body["metadata"] = json!({ RUN_METADATA_KEY: run });
             body["agent"] = json!(AUTOMATIC_AGENT);
+        }
+        for (member, value) in more {
+            body[*member] = value.clone();
         }
         match self.effect(&EngineRequest::post(&["api", "session"], &body)) {
             Effect::Done(answer) => {

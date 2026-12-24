@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use codepuppy_automation::{DomainError as LedgerError, LinkedCloudJob, RunFailureReason};
 use codepuppy_cloud::JobStatus;
-use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId, EnginePurpose};
+use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId, EnginePurpose, StagedPromptRef};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_session::timeline::PartPayload;
@@ -33,7 +33,7 @@ const ENGINE_TURN: Duration = Duration::from_millis(100);
 
 /// What a run asks the engine for.
 #[derive(Clone, Copy)]
-enum EngineAsk {
+pub(super) enum EngineAsk {
     /// A run starts: the engine has to call models the way the account does now.
     Start(ActivationPolicy, ActivationReason),
     /// A run it already has is looked up or stopped: the engine that runs will do.
@@ -170,6 +170,8 @@ pub(super) struct AutomationScope {
     notices: Option<Notices>,
     /// What starts it when the user logs in; `None` for a program that is not installed.
     pub(super) login: Option<LoginSwitch>,
+    /// Questions to a model that are being ended.
+    pub(super) ending: Vec<StagedPromptRef>,
     ids: Arc<dyn IdMintPort>,
     pub(super) clock: Arc<dyn ClockPort>,
 }
@@ -200,6 +202,7 @@ impl AutomationScope {
             wakes: None,
             notices: None,
             login: None,
+            ending: Vec::new(),
             ids,
             clock,
         }
@@ -448,7 +451,7 @@ impl HostCore {
 
     /// [`Self::automation_job`] for a change that needs the engine. One that has to start is waited
     /// for first; when it does not, the change is never made and nothing is recorded.
-    fn automation_engine_job(&mut self, job: AutomationJob, ask: EngineAsk) -> Result<(), HostError> {
+    pub(super) fn automation_engine_job(&mut self, job: AutomationJob, ask: EngineAsk) -> Result<(), HostError> {
         let asked = self.server.engine().cloned().and_then(|engine| ask.demand(&engine).map(|demand| (engine, demand)));
         match asked {
             Some((engine, demand)) => {
@@ -528,6 +531,7 @@ impl HostCore {
                 | self.follow_awaited_jobs()
                 | self.follow_cloud_schedules()
                 | self.follow_start_at_login()
+                | self.follow_questions()
                 | self.tell_when_to_wake()
                 | self.tell_of_ended_runs())
     }
@@ -879,7 +883,7 @@ mod tests {
 
     use codepuppy_automation::{
         AutomationEnginePort, AutomationStoragePort, AutomationTask, CatchUpPolicy, CloudJobState, CloudJobSteps,
-        EndedRun, EngineRefusal, LocalZone, OverlapPolicy, RunPhase, RunRecord, ScheduleSpec, StageRequest,
+        EndedRun, EngineRefusal, LocalZone, OverlapPolicy, Question, RunPhase, RunRecord, ScheduleSpec, StageRequest,
         StagedProbe, TaskEdit, TurnOutcome,
     };
     use codepuppy_cloud::{
@@ -887,8 +891,7 @@ mod tests {
         DirectCloudHttpRequest, FirstPartyCloudTool, ReconcileFinding,
     };
     use codepuppy_contracts::entities::{
-        ApprovalRequestId, AutomationId, MessageId, PreviewResourceRef, ServerOwner, StagedPromptRef, TurnId,
-        WorkspaceId,
+        ApprovalRequestId, AutomationId, MessageId, PreviewResourceRef, ServerOwner, TurnId, WorkspaceId,
     };
     use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::models::EngineModelFacts;
@@ -947,6 +950,8 @@ mod tests {
         StageReceipt,
         /// The turn starts; the answer is lost.
         SteerReceipt,
+        /// The question is taken in; the answer is lost.
+        Asked,
         /// The engine ends once it has confirmed which runs nobody attends.
         EngineOnceTold,
         /// The engine ends before the turn starts.
@@ -1016,6 +1021,11 @@ mod tests {
         stages: AtomicUsize,
         steers: AtomicUsize,
         probes: AtomicUsize,
+        /// What the desktop itself asked, and what of that was stopped.
+        asked: Mutex<Vec<StagedPromptRef>>,
+        cancelled: Mutex<Vec<StagedPromptRef>>,
+        /// The sessions that were taken away.
+        removed: Mutex<Vec<StagedPromptRef>>,
         /// Turns that started.
         executions: AtomicUsize,
         /// What the engine says by itself, and the requests it waits for an answer to.
@@ -1135,8 +1145,28 @@ mod tests {
             if self.lost(Loss::SteerReceipt) { Err(unanswered()) } else { Ok(()) }
         }
 
+        fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
+            if !self.extension.knows(&question.staged) {
+                self.unannounced.fetch_add(1, Ordering::SeqCst);
+            }
+            self.prompts.lock().unwrap().push(question.text.clone());
+            self.projects.lock().unwrap().push(question.workspace_directory.clone());
+            self.asked.lock().unwrap().push(question.staged.clone());
+            self.items.lock().unwrap().insert(question.staged.message_id.clone(), Item::Running);
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            if self.lost(Loss::Asked) { Err(unanswered()) } else { Ok(()) }
+        }
+
+        fn remove(&self, staged: &StagedPromptRef) -> bool {
+            assert!(self.extension.knows(staged), "it was taken for a chat before it was gone");
+            self.items.lock().unwrap().remove(&staged.message_id);
+            self.removed.lock().unwrap().push(staged.clone());
+            true
+        }
+
         fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
             self.items.lock().unwrap().insert(staged.message_id.clone(), Item::Finished(TurnOutcome::Cancelled));
+            self.cancelled.lock().unwrap().push(staged.clone());
             Ok(())
         }
 
@@ -1187,6 +1217,14 @@ mod tests {
 
         fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
             self.inbox(Some(Loss::EngineAtSteer))?.steer(staged)
+        }
+
+        fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
+            AutomationEnginePort::ask(self.inbox(None)?, question)
+        }
+
+        fn remove(&self, staged: &StagedPromptRef) -> bool {
+            self.inbox(None).is_ok_and(|inbox| inbox.remove(staged))
         }
 
         fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
@@ -2431,6 +2469,183 @@ mod tests {
             press(&mut rt, "automation/pause-all");
             rest(&host);
             assert!(!has(&mut rt, "automation/remark"));
+            host.shutdown(PATIENCE);
+        }
+    }
+
+    const ASK: &str = "automation/ask-model";
+    const UNCLEAR: &str = "饭点前检查一下部署";
+
+    /// A window with a sentence that no phrase known here gives a time.
+    fn unclear(host: &DesktopHost) -> (WindowId, Runtime<crate::WindowShell>) {
+        let (window, mut rt) = open(host);
+        rest(host);
+        if !has(&mut rt, SENTENCE) {
+            press(&mut rt, "automation/new");
+        }
+        type_into(&mut rt, SENTENCE, UNCLEAR);
+        (window, rt)
+    }
+
+    /// Whether the page says `message` anywhere.
+    fn reads(rt: &mut Runtime<crate::WindowShell>, words: &str) -> bool {
+        redraw(rt);
+        rt.elements().iter().any(|element| element.text.as_deref() == Some(words))
+    }
+
+    fn asked(world: &World) -> Vec<StagedPromptRef> {
+        world.engines.inbox.asked.lock().unwrap().clone()
+    }
+
+    /// The model ends its turn on the question asked last.
+    fn answers(world: &World, host: &DesktopHost, outcome: TurnOutcome) {
+        let question = asked(world).last().unwrap().clone();
+        world.engines.inbox.items.lock().unwrap().insert(question.message_id, Item::Finished(outcome));
+        world.clock.advance_millis(1_100);
+        rest(host);
+    }
+
+    fn done() -> TurnOutcome {
+        let part = |id: &str| codepuppy_contracts::entities::PartId::new(id).unwrap();
+        let message_id = MessageId::new("msg_answer").unwrap();
+        TurnOutcome::Completed { report: PreviewResourceRef::RichBlock { message_id, part_id: part("text") } }
+    }
+
+    /// Nothing is left of what was asked: no session, no entry in the list of the engine, no run on record.
+    fn nothing_is_left(world: &World, host: &DesktopHost) {
+        let inbox = &world.engines.inbox;
+        assert_eq!(*inbox.removed.lock().unwrap(), asked(world));
+        assert_eq!(inbox.extension.known(), []);
+        assert_eq!(inbox.unannounced.load(Ordering::SeqCst), 0, "asked before the engine knew that nobody attends it");
+        assert_eq!(runs(host), []);
+    }
+
+    #[test]
+    fn a_model_reads_a_sentence_no_phrase_here_fits_when_the_user_asks_for_it() {
+        let world = World::new("model");
+        let host = world.start();
+        let (_, mut rt) = unclear(&host);
+        rest(&host);
+        assert!(reads(&mut rt, &said(Message::AutomationNoTimeSaid)));
+        assert_eq!((asked(&world).len(), world.engines.starts().len()), (0, 0), "nobody asked for it");
+
+        press(&mut rt, ASK);
+        // Pressed again, it is the same question.
+        press(&mut rt, ASK);
+        rest(&host);
+        assert!(reads(&mut rt, &said(Message::AutomationAskingModel)));
+        assert_eq!(asked(&world).len(), 1);
+        let prompt = world.engines.inbox.prompts.lock().unwrap()[0].clone();
+        assert!(prompt.contains("你是一个定时任务解析器") && prompt.ends_with(UNCLEAR), "{prompt}");
+        world.clock.advance_millis(60_000);
+        rest(&host);
+        assert!(reads(&mut rt, &said(Message::AutomationAskingModel)), "a model takes its time");
+
+        world.engines.inbox.say(
+            "```json\n{\"name\":\"检查部署\",\"schedule\":{\"kind\":\"cron\",\"expr\":\"30 11 * * *\"},\"prompt\":\"检查部署是否正常\"}\n```",
+        );
+        answers(&world, &host, done());
+        assert!(!has(&mut rt, ASK) && reads(&mut rt, "已识别为 每天 11:30"));
+        nothing_is_left(&world, &host);
+        press(&mut rt, "automation/new-create");
+        rest(&host);
+        let task = tasks(&host).remove(0);
+        assert_eq!((task.name.as_str(), task.prompt.as_str()), ("检查部署", "检查部署是否正常"));
+        assert_eq!(task.schedule, ScheduleSpec::cron("30 11 * * *").unwrap());
+    }
+
+    /// Whatever goes wrong is said where the user asked, and they can ask again or choose by hand.
+    #[test]
+    fn a_model_that_makes_nothing_of_it_is_said_and_can_be_asked_again() {
+        let silent = |world: &World| {
+            world.engines.inbox.unreachable.store(1, Ordering::SeqCst);
+            world.clock.advance_millis(31_000);
+        };
+        let ways: [(&str, TurnOutcome, Message, &dyn Fn(&World)); 7] = [
+            ("我不确定", done(), Message::AutomationModelSaysNothing, &|_| {}),
+            ("{\"error\":\"没有周期\"}", done(), Message::AutomationModelSaysNothing, &|_| {}),
+            (
+                "{\"name\":\"\",\"schedule\":{\"kind\":\"cron\",\"expr\":\"0 9 * * *\"},\"prompt\":\"检查\"}",
+                done(),
+                Message::AutomationModelSaysNothing,
+                &|_| {},
+            ),
+            (
+                "{\"name\":\"检查\",\"schedule\":{\"kind\":\"interval\",\"everyMinutes\":0},\"prompt\":\"检查\"}",
+                done(),
+                Message::AutomationModelSaysNothing,
+                &|_| {},
+            ),
+            ("", TurnOutcome::Failed, Message::AutomationModelUnavailable, &|_| {}),
+            ("", TurnOutcome::BlockedByModeration, Message::AutomationModelBlocked, &|_| {}),
+            ("", done(), Message::AutomationModelUnavailable, &silent),
+        ];
+        for (at, (answer, outcome, words, way)) in ways.into_iter().enumerate() {
+            let world = World::new(&format!("model-fails-{at}"));
+            let host = world.start();
+            let (_, mut rt) = unclear(&host);
+            press(&mut rt, ASK);
+            rest(&host);
+            world.engines.inbox.say(answer);
+            way(&world);
+            answers(&world, &host, outcome);
+            world.engines.inbox.unreachable.store(0, Ordering::SeqCst);
+            assert!(reads(&mut rt, &said(words)), "{at}: {answer}");
+            assert!(has(&mut rt, ASK), "{at}: it can be asked again");
+            nothing_is_left(&world, &host);
+            press(&mut rt, ASK);
+            rest(&host);
+            assert_eq!(asked(&world).len(), 2, "{at}");
+            host.shutdown(PATIENCE);
+        }
+    }
+
+    #[test]
+    fn no_engine_and_no_answer_are_said_and_a_lost_answer_is_looked_up() {
+        let world = World::new("model-offline");
+        let host = world.start();
+        world.engines.go_offline(true);
+        let (_, mut rt) = unclear(&host);
+        press(&mut rt, ASK);
+        rest(&host);
+        assert!(reads(&mut rt, &said(Message::AutomationModelUnavailable)));
+        assert!(has(&mut rt, ASK) && asked(&world).is_empty());
+        world.engines.go_offline(false);
+        world.engines.inbox.lose(Loss::Asked);
+        press(&mut rt, ASK);
+        rest(&host);
+        world.engines.inbox.unreachable.store(0, Ordering::SeqCst);
+        assert!(reads(&mut rt, &said(Message::AutomationAskingModel)));
+        world.engines.inbox.say(
+            "{\"name\":\"检查\",\"schedule\":{\"kind\":\"interval\",\"everyMinutes\":90},\"prompt\":\"检查部署\"}",
+        );
+        answers(&world, &host, done());
+        assert!(!has(&mut rt, ASK) && !reads(&mut rt, &said(Message::AutomationModelUnavailable)));
+        assert_eq!(asked(&world).len(), 1, "it is not asked twice");
+        nothing_is_left(&world, &host);
+    }
+
+    /// Nobody waits any more: the model is stopped, and what it says is not used.
+    #[test]
+    fn a_question_ends_with_the_page_or_the_sentence_it_was_asked_for() {
+        for way in ["leaves", "goes on writing", "closes"] {
+            let world = World::new(&format!("model-{}", way.replace(' ', "-")));
+            let host = world.start();
+            let (window, mut rt) = unclear(&host);
+            press(&mut rt, ASK);
+            rest(&host);
+            assert_eq!(asked(&world).len(), 1);
+            match way {
+                "leaves" => press(&mut rt, "automation/new-cancel"),
+                "goes on writing" => type_into(&mut rt, SENTENCE, "，每天 10 点"),
+                _ => host.close_window(window),
+            }
+            rest(&host);
+            assert_eq!(*world.engines.inbox.cancelled.lock().unwrap(), asked(&world), "{way}: it was not stopped");
+            nothing_is_left(&world, &host);
+            if way == "goes on writing" {
+                assert!(reads(&mut rt, "已识别为 每天 10:00"));
+            }
             host.shutdown(PATIENCE);
         }
     }

@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
-    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, RecoveredRun,
+    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, Question, RecoveredRun,
     RunFailureReason, RunPhase, RunRecord, Snapshot, StageRequest, StagedProbe, TaskEdit, TaskOptions, TurnOutcome,
     UnattendedRun, UnattendedRunsPort,
 };
@@ -115,9 +115,16 @@ struct UnattendedList<'a> {
     on_demand: Option<&'a Arc<LazyEngine>>,
     demand: EngineDemand,
     told: &'a ToldLast,
+    /// What the desktop itself asks a model, beside the runs of the ledger.
+    questions: &'a [UnattendedRun],
 }
 
 impl UnattendedList<'_> {
+    /// `runs` and the questions: nobody attends those either.
+    fn with_questions(&self, runs: &[UnattendedRun]) -> Vec<UnattendedRun> {
+        runs.iter().chain(self.questions).cloned().collect()
+    }
+
     /// From here on no window hears of `runs`, and of every other session as ever.
     fn keep_from_windows(&self, runs: &[UnattendedRun]) {
         if let Some(engine) = self.on_demand {
@@ -215,14 +222,16 @@ fn open_projects(ports: &EngineRuntimePorts, runs: &[UnattendedRun]) -> bool {
 
 impl UnattendedRunsPort for UnattendedList<'_> {
     fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>> {
-        self.keep_from_windows(runs);
+        let runs = self.with_questions(runs);
+        self.keep_from_windows(&runs);
         if let Some(on_demand) = self.on_demand {
-            self.on_confirmed(on_demand, runs, |_| ())?;
+            self.on_confirmed(on_demand, &runs, |_| ())?;
         }
-        Some(Box::new(ConfirmedEngine { list: self, runs: runs.to_vec() }))
+        Some(Box::new(ConfirmedEngine { list: self, runs }))
     }
 
     fn tell(&self, runs: &[UnattendedRun]) {
+        let runs = &self.with_questions(runs);
         self.keep_from_windows(runs);
         let Some(engine) = self.on_demand else { return };
         let purpose = self.demand.purpose;
@@ -256,6 +265,18 @@ impl AutomationEnginePort for ConfirmedEngine<'_> {
             staged
         });
         staged.unwrap_or_else(|| Err(unanswered()))
+    }
+
+    fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
+        let Some(engine) = self.list.on_demand else { return self.list.engine.ask(question) };
+        let asked = self.list.on_confirmed(engine, &self.runs, |ports| {
+            let asked = ports.automation.ask(question);
+            if !matches!(asked, Err(MutationFailure::Definite { .. })) {
+                engine.turn_started_in(&question.staged.session_id, ports.generation);
+            }
+            asked
+        });
+        asked.unwrap_or_else(|| Err(unanswered()))
     }
 
     fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
@@ -419,6 +440,8 @@ pub struct AutomationHost {
     /// The engine behind it when it starts on demand.
     on_demand: Option<Arc<LazyEngine>>,
     told: ToldLast,
+    /// What the desktop itself asks a model now.
+    questions: Vec<UnattendedRun>,
     recovered: Vec<RecoveredRun>,
     /// The clock on the wall, as it was read last.
     zone: LocalZone,
@@ -438,10 +461,24 @@ const BY_HAND: EngineDemand = EngineDemand::automation(ActivationPolicy::OnDeman
 #[derive(Clone, Debug)]
 pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
+    questions: Vec<StagedPromptRef>,
     recovered: Vec<RecoveredRun>,
     zone: LocalZone,
     wakes: Option<Arc<WakePlan>>,
     watch: Arc<ScheduleWatch>,
+}
+
+/// What became of a question to a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Said(String),
+    /// Its provider ended the turn because of what it is about.
+    Blocked,
+    Failed,
+    /// The model is at it.
+    Pending,
+    /// Nobody can tell.
+    Unheard,
 }
 
 impl AutomationHost {
@@ -471,6 +508,7 @@ impl AutomationHost {
             engine,
             on_demand,
             told: ToldLast::default(),
+            questions: Vec::new(),
             recovered: Vec::new(),
             zone: LocalZone::default(),
             wakes: None,
@@ -520,6 +558,7 @@ impl AutomationHost {
     pub fn view(&self) -> AutomationView {
         AutomationView {
             service: self.service.clone(),
+            questions: self.questions.iter().map(|question| question.staged.clone()).collect(),
             recovered: self.recovered.clone(),
             zone: self.zone.clone(),
             wakes: self.wakes.clone(),
@@ -564,7 +603,8 @@ impl AutomationHost {
             None => &NoEngine,
         };
         let on_demand = self.on_demand.as_ref();
-        let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told: &self.told };
+        let (told, questions) = (&self.told, self.questions.as_slice());
+        let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told, questions };
         let zone = LocalZone::read(clock);
         self.watch.watched().zone_read = Some(clock.monotonic());
         let storage = self.storage.as_ref();
@@ -633,17 +673,89 @@ impl AutomationHost {
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<BeginOutcome, AutomationError> {
-        let Some(on_demand) = self.on_demand.clone() else {
-            return self.with(true, ids, clock, |service, ctx| service.run_now(id, ctx));
-        };
-        let by_hand = on_demand.automation(BY_HAND.policy, BY_HAND.reason);
-        let told = Arc::clone(&self.told);
-        let unattended = UnattendedList { engine: &by_hand, on_demand: Some(&on_demand), demand: BY_HAND, told: &told };
-        let begun = self.with(true, ids, clock, |service, ctx| {
-            service.run_now(id, &AutomationContext { engine: &by_hand, unattended: &unattended, ..*ctx })
-        });
+        let begun = self.by_hand(ids, clock, |service, ctx| service.run_now(id, ctx));
         self.close_ended(ids, clock);
         begun
+    }
+
+    /// [`Self::with`] on the engine the user asks for something now.
+    fn by_hand<T>(
+        &mut self,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+        act: impl FnOnce(&mut AutomationService, &AutomationContext<'_>) -> Result<T, DomainError>,
+    ) -> Result<T, AutomationError> {
+        let Some(on_demand) = self.on_demand.clone() else { return self.with(true, ids, clock, act) };
+        let by_hand = on_demand.automation(BY_HAND.policy, BY_HAND.reason);
+        let (told, questions) = (Arc::clone(&self.told), self.questions.clone());
+        let unattended = UnattendedList {
+            engine: &by_hand,
+            on_demand: Some(&on_demand),
+            demand: BY_HAND,
+            told: &told,
+            questions: &questions,
+        };
+        self.with(true, ids, clock, |service, ctx| {
+            act(service, &AutomationContext { engine: &by_hand, unattended: &unattended, ..*ctx })
+        })
+    }
+
+    /// Asks a model `question`. An engine that starts on demand is held by the caller already. One it could
+    /// not be asked leaves nothing behind.
+    pub(crate) fn ask(
+        &mut self,
+        question: &Question,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        let Question { staged, workspace_directory, .. } = question.clone();
+        self.questions.push(UnattendedRun { staged, workspace_directory });
+        let asked = self.by_hand(ids, clock, |service, ctx| {
+            let engine = ctx.unattended.confirm(&service.unattended()).ok_or(DomainError::UnattendedUnconfirmed)?;
+            match engine.ask(question) {
+                Err(MutationFailure::Definite { .. }) => Err(DomainError::InvalidState),
+                // Without an answer it is looked up.
+                Ok(()) | Err(MutationFailure::Ambiguous { .. }) => Ok(()),
+            }
+        });
+        if asked.is_err() {
+            self.end_question(&question.staged, ids, clock);
+        }
+        asked
+    }
+
+    /// What became of the question `staged`.
+    pub(crate) fn answer(&self, staged: &StagedPromptRef) -> Answer {
+        let Some(engine) = &self.engine else { return Answer::Failed };
+        match engine.probe(staged) {
+            StagedProbe::Pending { .. } | StagedProbe::Running { .. } => Answer::Pending,
+            StagedProbe::Unreachable { .. } => Answer::Unheard,
+            StagedProbe::Finished { outcome: TurnOutcome::Completed { report }, .. } => {
+                engine.report_text(staged, &report).map_or(Answer::Failed, Answer::Said)
+            }
+            StagedProbe::Finished { outcome: TurnOutcome::BlockedByModeration, .. } => Answer::Blocked,
+            StagedProbe::Absent | StagedProbe::Finished { .. } => Answer::Failed,
+        }
+    }
+
+    /// Ends the question `staged`, answered or not, and takes its session away.
+    pub(crate) fn end_question(&mut self, staged: &StagedPromptRef, ids: &dyn IdMintPort, clock: &dyn ClockPort) {
+        if let Some(engine) = &self.engine {
+            if self.answer(staged) == Answer::Pending {
+                engine.cancel(staged).ok();
+            }
+            // One that stays is on no list either, and what is said in it reaches nobody.
+            let _gone = engine.remove(staged) || engine.remove(staged);
+        }
+        self.questions.retain(|question| question.staged != *staged);
+        if let Some(on_demand) = &self.on_demand {
+            on_demand.work_settled(&staged.session_id);
+        }
+        self.with(false, ids, clock, |service, ctx| {
+            ctx.unattended.tell(&service.unattended());
+            Ok(())
+        })
+        .ok();
     }
 
     /// Changes a task as the user asked. A run it already has goes on.
@@ -800,6 +912,11 @@ impl AutomationHost {
 }
 
 impl AutomationView {
+    /// What the desktop itself asks a model now.
+    pub(crate) fn questions(&self) -> &[StagedPromptRef] {
+        &self.questions
+    }
+
     /// Unfinished runs the start reconciled, with what each became.
     pub fn recovered(&self) -> &[RecoveredRun] {
         &self.recovered

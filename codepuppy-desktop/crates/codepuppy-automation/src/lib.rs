@@ -181,6 +181,15 @@ pub struct StageRequest {
     pub resume: bool,
 }
 
+/// Something the desktop itself asks a model, in a session of its own that is gone once it is answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub staged: StagedPromptRef,
+    /// The project it is about; `None` for the engine's own folder.
+    pub workspace_directory: Option<CanonicalDirectory>,
+    pub text: String,
+}
+
 /// What a read-only probe of a staged item found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StagedProbe {
@@ -206,6 +215,14 @@ pub trait AutomationEnginePort: Send + Sync {
     fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>>;
     /// Read-only state of the item.
     fn probe(&self, staged: &StagedPromptRef) -> StagedProbe;
+    /// Asks `question`, whose turn starts at once. What becomes of it is looked up as that of a run.
+    fn ask(&self, _question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
+        Err(MutationFailure::definite(EngineRefusal::InvalidRequest))
+    }
+    /// Removes the session of a question with everything in it. Whether it is gone.
+    fn remove(&self, _staged: &StagedPromptRef) -> bool {
+        false
+    }
     /// The text of the report a turn of the item ended with; `None` when it is no message or nobody can tell.
     fn report_text(&self, _staged: &StagedPromptRef, _report: &PreviewResourceRef) -> Option<String> {
         None

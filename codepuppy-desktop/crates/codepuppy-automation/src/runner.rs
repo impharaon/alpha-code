@@ -967,7 +967,7 @@ impl AutomationService {
     }
 
     /// The runs that have not ended, as the engine has to know them.
-    fn unattended(&self) -> Vec<UnattendedRun> {
+    pub fn unattended(&self) -> Vec<UnattendedRun> {
         let unfinished = self.document.runs.iter().filter(|run| !run.phase.is_terminal());
         let of_task = |run: &RunRecord| UnattendedRun {
             staged: run.staged.clone(),

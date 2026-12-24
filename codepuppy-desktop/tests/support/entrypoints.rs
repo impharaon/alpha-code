@@ -777,6 +777,10 @@ impl Engine {
                 }
                 data(info)
             }
+            ("DELETE", []) => {
+                state.chats.remove(id);
+                done()
+            }
             ("POST", ["model"]) => {
                 chat.model = asked.body["model"].clone();
                 done()

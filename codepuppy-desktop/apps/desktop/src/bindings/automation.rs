@@ -408,7 +408,7 @@ impl Shown<'_> {
             }),
             (_, Some(_), Some(plan)) => heard(plan),
             (SaidTime::Impossible(_), None, _) | (_, Some(_), None) => Reading::Nothing,
-            (_, None, _) => Reading::NoTime { is_asked: self.part.waits_for(&Press::Ask) },
+            (_, None, _) => Reading::NoTime { is_asked: self.part.asks_model() },
         }
     }
 

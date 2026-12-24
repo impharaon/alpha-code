@@ -15,6 +15,8 @@
 //! events wrote: the execution status, a dequeued or newly queued inbox item, a removed message or
 //! part, or a part's newer content. A snapshot of a newer generation replaces the timeline.
 
+mod rows;
+
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
@@ -25,6 +27,8 @@ use crate::dock::{InboxEvent, QueuedPrompt, SessionDock};
 use crate::media_prefetch::{AttachmentClass, classify_attachment};
 use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindingSet};
 use crate::{LastAgent, LastModel};
+
+pub use rows::TimelineRow;
 
 /// Most live events kept while a snapshot is awaited. Beyond it the snapshot cannot be completed
 /// and another one is needed.
@@ -283,7 +287,7 @@ pub enum ResolvedAnchor {
 pub struct SessionTimeline {
     session_id: SessionId,
     generation: Option<EngineGeneration>,
-    messages: Vec<TimelineMessage>,
+    messages: rows::Messages,
     status: ExecutionStatus,
     status_seq: Option<EventSeq>,
     /// The execution status the engine last reported (at `status_seq`), without the local
@@ -309,7 +313,7 @@ impl SessionTimeline {
         Self {
             session_id,
             generation: None,
-            messages: Vec::new(),
+            messages: rows::Messages::default(),
             status: ExecutionStatus::Idle,
             status_seq: None,
             reported_status: ExecutionStatus::Idle,
@@ -333,12 +337,13 @@ impl SessionTimeline {
         self.generation
     }
 
+    /// The whole history. A page asks for its rows instead ([`Self::rows`]).
     pub fn messages(&self) -> &[TimelineMessage] {
-        &self.messages
+        self.messages.all()
     }
 
     pub fn message(&self, id: &MessageId) -> Option<&TimelineMessage> {
-        self.messages.iter().find(|message| &message.id == id)
+        self.messages.get(id)
     }
 
     pub const fn status(&self) -> &ExecutionStatus {
@@ -376,8 +381,7 @@ impl SessionTimeline {
             ScrollAnchor::FollowTail => ResolvedAnchor::Tail,
             ScrollAnchor::PinnedMessage { message_id, offset_px } => self
                 .messages
-                .iter()
-                .position(|message| &message.id == message_id)
+                .place(message_id)
                 .map_or(ResolvedAnchor::Tail, |index| ResolvedAnchor::Message { index, offset_px: *offset_px }),
         }
     }
@@ -444,50 +448,43 @@ impl SessionTimeline {
             self.removed.clear();
             self.inbox_seq.clear();
         }
-        let previous = std::mem::take(&mut self.messages);
-        let mut merged: Vec<TimelineMessage> = Vec::new();
+        let previous = self.messages.take();
         for history in snapshot.messages {
             // Removed by a live event newer than the snapshot: not resurrected.
             if removed_after(&self.removed, &history.id, None, floor) {
                 continue;
             }
-            let message_id = history.id.clone();
-            let parts = history
-                .parts
-                .into_iter()
-                .filter(|part| !removed_after(&self.removed, &message_id, Some(&part.id), floor))
-                .map(|part| TimelinePart { id: part.id, seq: floor, content: part.payload.into_content(trusted) });
-            let index = match merged.iter().position(|message| message.id == history.id) {
-                Some(index) => index,
-                None => {
-                    merged.push(TimelineMessage {
-                        id: history.id,
-                        role: history.role,
-                        turn_id: history.turn_id,
-                        seq: floor,
-                        parts: Vec::new(),
-                    });
-                    merged.len() - 1
+            let mut parts = Vec::with_capacity(history.parts.len());
+            for part in history.parts {
+                if !removed_after(&self.removed, &history.id, Some(&part.id), floor) {
+                    let content = part.payload.into_content(trusted);
+                    upsert_part(&mut parts, TimelinePart { id: part.id, seq: floor, content });
                 }
-            };
-            if let Some(message) = merged.get_mut(index) {
-                for part in parts {
-                    upsert_part(&mut message.parts, part);
-                }
+            }
+            if let Some(place) = self.messages.place(&history.id) {
+                self.messages.edit(place, |message| {
+                    parts.into_iter().for_each(|part| upsert_part(&mut message.parts, part));
+                });
+            } else {
+                let HistoryMessage { id, role, turn_id, .. } = history;
+                self.messages.push(TimelineMessage { id, role, turn_id, seq: floor, parts });
             }
         }
         for local in previous {
-            match merged.iter_mut().find(|message| message.id == local.id) {
-                Some(message) => {
-                    for part in local.parts {
-                        keep_local_part(&mut message.parts, part, same_generation, floor);
-                    }
+            match self.messages.place(&local.id) {
+                Some(place) => {
+                    self.messages.edit(place, |message| {
+                        for part in local.parts {
+                            keep_local_part(&mut message.parts, part, same_generation, floor);
+                        }
+                    });
                 }
-                None if same_generation && local.seq > floor => merged.push(local),
+                None if same_generation && local.seq > floor => {
+                    self.messages.push(local);
+                }
                 None => {}
             }
         }
-        self.messages = merged;
         self.removed.retain(|_, seq| *seq > floor);
 
         // A status written by a live event newer than the snapshot stays; only the local
@@ -538,6 +535,7 @@ impl SessionTimeline {
         }
         report.user_messages = self
             .messages
+            .all()
             .iter()
             .filter(|message| message.role == MessageRole::User)
             .map(|message| message.id.clone())
@@ -611,15 +609,17 @@ impl SessionTimeline {
                 if self.removed_since(&message_id, None, seq) {
                     return LiveOutcome::DroppedOutOfOrder;
                 }
-                match self.messages.iter_mut().find(|message| message.id == message_id) {
-                    Some(message) => {
-                        message.role = role;
-                        if turn_id.is_some() {
-                            message.turn_id = turn_id;
-                        }
+                match self.messages.place(&message_id) {
+                    Some(place) => {
+                        self.messages.edit(place, |message| {
+                            message.role = role;
+                            if turn_id.is_some() {
+                                message.turn_id = turn_id;
+                            }
+                        });
                     }
                     None => {
-                        self.messages.push(TimelineMessage { id: message_id, role, turn_id, seq, parts: Vec::new() })
+                        self.messages.push(TimelineMessage { id: message_id, role, turn_id, seq, parts: Vec::new() });
                     }
                 }
                 LiveOutcome::Applied
@@ -628,19 +628,19 @@ impl SessionTimeline {
                 if self.removed_since(&message_id, Some(&part_id), seq) {
                     return LiveOutcome::DroppedOutOfOrder;
                 }
-                let message = self.message_for_part(message_id, seq);
-                if message.parts.iter().any(|existing| existing.id == part_id && existing.seq >= seq) {
-                    return LiveOutcome::DroppedOutOfOrder;
-                }
-                upsert_part(&mut message.parts, TimelinePart { id: part_id, seq, content: part.into_content(trusted) });
-                LiveOutcome::Applied
+                self.write_parts(message_id, seq, |parts| {
+                    if parts.iter().any(|existing| existing.id == part_id && existing.seq >= seq) {
+                        return LiveOutcome::DroppedOutOfOrder;
+                    }
+                    upsert_part(parts, TimelinePart { id: part_id, seq, content: part.into_content(trusted) });
+                    LiveOutcome::Applied
+                })
             }
             TimelineEvent::TextDelta { message_id, part_id, delta } => {
                 if self.removed_since(&message_id, Some(&part_id), seq) {
                     return LiveOutcome::DroppedOutOfOrder;
                 }
-                let message = self.message_for_part(message_id, seq);
-                match message.parts.iter_mut().find(|part| part.id == part_id) {
+                self.write_parts(message_id, seq, |parts| match parts.iter_mut().find(|part| part.id == part_id) {
                     Some(part) if part.seq >= seq => LiveOutcome::DroppedOutOfOrder,
                     Some(part) => match &mut part.content {
                         PartContent::Text(text) => {
@@ -657,27 +657,28 @@ impl SessionTimeline {
                         _ => LiveOutcome::DroppedOutOfOrder,
                     },
                     None => {
-                        message.parts.push(TimelinePart {
-                            id: part_id,
-                            seq,
-                            content: PartContent::Text(TextPart { text: delta }),
-                        });
+                        let content = PartContent::Text(TextPart { text: delta });
+                        parts.push(TimelinePart { id: part_id, seq, content });
                         LiveOutcome::Applied
                     }
-                }
+                })
             }
             TimelineEvent::PartRemoved { message_id, part_id } => {
-                if let Some(message) = self.messages.iter_mut().find(|message| message.id == message_id) {
-                    if message.parts.iter().any(|part| part.id == part_id && part.seq > seq) {
-                        return LiveOutcome::DroppedOutOfOrder;
-                    }
-                    message.parts.retain(|part| part.id != part_id);
+                let is_newer = self.messages.place(&message_id).and_then(|place| {
+                    self.messages.edit(place, |message| {
+                        let is_newer = message.parts.iter().any(|part| part.id == part_id && part.seq > seq);
+                        message.parts.retain(|part| is_newer || part.id != part_id);
+                        is_newer
+                    })
+                });
+                if is_newer == Some(true) {
+                    return LiveOutcome::DroppedOutOfOrder;
                 }
                 self.removed.insert((message_id, Some(part_id)), seq);
                 LiveOutcome::Applied
             }
             TimelineEvent::MessageRemoved { message_id } => {
-                self.messages.retain(|message| message.id != message_id);
+                self.messages.remove(&message_id);
                 self.removed.insert((message_id, None), seq);
                 LiveOutcome::Applied
             }
@@ -716,23 +717,26 @@ impl SessionTimeline {
         LiveOutcome::Applied
     }
 
-    /// The message a part event writes to; a part of an unreported message starts an assistant
-    /// message (only the engine's answer streams parts before its message is announced).
-    fn message_for_part(&mut self, message_id: MessageId, seq: EventSeq) -> &mut TimelineMessage {
-        let index = match self.messages.iter().position(|message| message.id == message_id) {
-            Some(index) => index,
-            None => {
-                self.messages.push(TimelineMessage {
-                    id: message_id,
-                    role: MessageRole::Assistant,
-                    turn_id: None,
-                    seq,
-                    parts: Vec::new(),
-                });
-                self.messages.len() - 1
-            }
+    /// Has `write` write to the parts of the message `message_id`; a part of an unreported message starts
+    /// an assistant message (only the engine's answer streams parts before its message is announced).
+    fn write_parts(
+        &mut self,
+        message_id: MessageId,
+        seq: EventSeq,
+        write: impl FnOnce(&mut Vec<TimelinePart>) -> LiveOutcome,
+    ) -> LiveOutcome {
+        let place = match self.messages.place(&message_id) {
+            Some(place) => place,
+            None => self.messages.push(TimelineMessage {
+                id: message_id,
+                role: MessageRole::Assistant,
+                turn_id: None,
+                seq,
+                parts: Vec::new(),
+            }),
         };
-        &mut self.messages[index]
+        // The message was found or put there just now.
+        self.messages.edit(place, |message| write(&mut message.parts)).unwrap_or(LiveOutcome::DroppedOutOfOrder)
     }
 }
 

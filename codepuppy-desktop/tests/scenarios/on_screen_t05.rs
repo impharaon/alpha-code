@@ -15,6 +15,8 @@ mod entrypoints;
 mod fixtures;
 #[path = "../support/packages.rs"]
 mod packages;
+#[path = "../support/picture.rs"]
+mod picture;
 #[path = "../support/production.rs"]
 mod production;
 #[path = "../support/screen.rs"]
@@ -26,6 +28,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -81,8 +84,12 @@ fn main() {
             return does(Path::new(&root));
         }
     }
+    let cases = [SLICE, COARSE, WAITING];
+    if !screen::is_unseen() {
+        supervised::skip_out_of_sight(&cases);
+    }
     let program = |case: &str, home: &Path| screen::program(home, case == COARSE);
-    let (case, home) = supervised::begin_each(&[SLICE, COARSE, WAITING], program);
+    let (case, home) = supervised::begin_each(&cases, program);
     match case {
         WAITING => the_waiting_window(&home.canonicalize().unwrap()),
         _ => the_slice(case, home.canonicalize().unwrap()),
@@ -120,30 +127,29 @@ fn the_slice(case: &'static str, home: std::path::PathBuf) {
     screen.is_alone(&home, &machine.world.root.path);
     let mut app = host.open_window_with(Surface::Conversation, Locale::ZhCn, None).app("Code Puppy (test)");
     let handle = screen::in_the_background(&mut app);
-    supervised::run_beside(vec![(
-        case,
-        Box::new(move || {
-            let window = Window { shown: screen.opened(&[]), screen, handle };
-            assert_eq!(case == COARSE, window.shown.scale == 1.0, "{:?}", window.shown);
-            let began = Instant::now();
-            let mut slice = Slice { machine, window, prefix: if case == COARSE { "1x" } else { "2x" }, wrong: vec![] };
-            slice.used();
-            assert!(began.elapsed() < ON_SCREEN, "the window was on the screen for {:?}", began.elapsed());
-            slice.window.screen.left_the_user_alone();
-            slice.machine.world.nothing_left_this_computer();
-            let (open, new): (Vec<_>, Vec<_>) =
-                slice.wrong.iter().partition(|problem| OPEN.iter().any(|known| problem.contains(known)));
-            assert_eq!(new, Vec::<&String>::new());
-            for known in OPEN {
-                assert!(
-                    open.iter().any(|problem| problem.contains(known)),
-                    "it is mended, take it off the list: {known}"
-                );
-            }
-            slice.window.ask(|shell, _| shell.host().shutdown(Duration::from_secs(20)));
-            assert_eq!(slice.machine.engine_processes(), Vec::<String>::new());
-        }),
-    )]);
+    let used = move || {
+        let window = Window { shown: screen.opened(&[]), screen, handle };
+        assert_eq!(case == COARSE, window.shown.scale == 1.0, "{:?}", window.shown);
+        let began = Instant::now();
+        let mut slice = Slice { machine, window, prefix: if case == COARSE { "1x" } else { "2x" }, wrong: vec![] };
+        slice.used();
+        assert!(began.elapsed() < ON_SCREEN, "the window was on the screen for {:?}", began.elapsed());
+        slice.window.screen.left_the_user_alone();
+        slice.machine.world.nothing_left_this_computer();
+        let (open, new): (Vec<_>, Vec<_>) =
+            slice.wrong.iter().partition(|problem| OPEN.iter().any(|known| problem.contains(known)));
+        assert_eq!(new, Vec::<&String>::new());
+        for known in OPEN {
+            assert!(open.iter().any(|problem| problem.contains(known)), "it is mended, take it off the list: {known}");
+        }
+        slice.window.ask(|shell, _| shell.host().shutdown(Duration::from_secs(20)));
+        assert_eq!(slice.machine.engine_processes(), Vec::<String>::new());
+    };
+    std::thread::spawn(move || {
+        let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(used)).is_ok();
+        println!("test {case} ... {}", if passed { screen::verdict() } else { "FAILED" });
+        std::process::exit(if passed { 0 } else { 101 });
+    });
     app.run();
 }
 
@@ -183,6 +189,26 @@ impl Slice {
         });
     }
 
+    /// The page of the window as `native_page` draws one, without a window.
+    fn drawn_without_it(&self) -> (u32, u32, Vec<u8>) {
+        let shown = &self.window.shown;
+        let (size, scale) = ((shown.size.0 as f32, shown.size.1 as f32), shown.scale as f32);
+        self.window.ask(move |shell, _| {
+            let own = shell.window();
+            let same = shell.host().open_windows().into_iter().find(|same| same.window() == own).unwrap();
+            let mut rt = same.headless(size, Env::new(false, scale));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            picture::pixels(&mut rt, size, scale)
+        })
+    }
+
+    /// Pages are compared by what is drawn without a window. That is what the window presents, to the pixel.
+    fn is_drawn_alike_without_it(&self) {
+        assert_eq!(self.window.picture().differs_from(&self.drawn_without_it()), BTreeMap::new());
+    }
+
     /// The draft of the chat in the window.
     fn draft(&self) -> String {
         self.window.ask(|shell, _| shell.host().draft(shell.window()))
@@ -212,6 +238,8 @@ impl Slice {
         self.window.focus(true);
         self.window.until("the chat", |drawn| has(drawn, COMPOSER));
         self.look("01-new-chat", Light);
+        self.is_drawn_alike_without_it();
+        let empty = self.window.picture();
 
         // Chinese is composed: what is typed shows in the field, and is no part of the draft before it is
         // chosen from the candidates.
@@ -227,6 +255,8 @@ impl Slice {
             self.wrong.push(format!("{}-02-composing: {CANDIDATES}", self.prefix));
         }
         self.look("02-composing", Light);
+        self.is_drawn_alike_without_it();
+        assert_ne!(empty.differs_from(&self.drawn_without_it()), BTreeMap::new(), "a change of the page shows");
         self.window.writes(ASKED);
         self.window.until("the draft", |drawn| says(drawn, ASKED));
         assert_eq!(self.draft(), ASKED);
@@ -260,6 +290,7 @@ impl Slice {
         self.window.until("the end of the turn", |drawn| !has(drawn, "conversation/stop"));
         assert_eq!(self.draft(), "");
         self.look("06-answered", Light);
+        self.is_drawn_alike_without_it();
 
         // A draft belongs to its chat.
         self.keyboard_to_the_composer();
@@ -287,6 +318,7 @@ impl Slice {
         self.go(Surface::Conversation);
         self.window.until("the chat", |drawn| says(drawn, STAYS));
         self.look("11-chat", Dark);
+        self.is_drawn_alike_without_it();
 
         self.a_second_window();
 
@@ -408,7 +440,7 @@ fn the_waiting_window(home: &Path) {
     first.tell("-CONT");
     drop(first.0.stdin.take());
     assert!(first.0.wait().unwrap().success(), "the first application goes on");
-    println!("test {WAITING} ... ok");
+    println!("test {WAITING} ... {}", screen::verdict());
     std::process::exit(0);
 }
 

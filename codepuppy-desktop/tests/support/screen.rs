@@ -25,8 +25,9 @@ use serde_json::{Value, json};
 
 const DRIVER: &str = include_str!("window-driver.m");
 const LIBRARY: &str = "window-driver.dylib";
-/// Set, the windows stay behind the others and are drawn there. That is enough to compare pages, and shows
-/// nothing about a window on a screen.
+/// Set, the windows stay behind the others and are drawn there, also while the screen is locked. That is
+/// enough to use them and to look at what they present. It shows nothing about a window on a screen, so no
+/// case passes that way ([`verdict`]).
 const UNSEEN: &str = "CODEPUPPY_WINDOW_UNSEEN";
 /// Where the driver listens.
 const SOCKET: &str = "CODEPUPPY_WINDOW_DRIVER";
@@ -112,6 +113,11 @@ pub fn is_unseen() -> bool {
     std::env::var_os(UNSEEN).is_some()
 }
 
+/// What a case that found no fault may say of itself.
+pub fn verdict() -> &'static str {
+    if is_unseen() { "ignored, used without a fault behind the other windows, but on no screen" } else { "ok" }
+}
+
 impl Screen {
     pub fn reach() -> Self {
         let socket = std::env::var_os(SOCKET).expect("the driver was loaded into this program");
@@ -154,10 +160,8 @@ impl Screen {
     pub fn left_the_user_alone(&self) {
         let facts = self.facts();
         assert_eq!((&facts["activations"], &facts["asked"]), (&json!(0), &json!([])), "{facts}");
-        // The windows were on the screen all along, or this run says that they were not.
-        if is_unseen() {
-            println!("the windows of this run were behind others: it shows nothing about a window on a screen");
-        } else {
+        // The windows were on the screen all along, or no case of this run passes.
+        if !is_unseen() {
             assert!(self.windows().iter().all(|window| window.in_view), "{:?}", self.windows());
         }
     }
@@ -443,6 +447,18 @@ impl Picture {
     fn pixel(&self, x: usize, y: usize) -> Rgb {
         let at = (y * self.width + x) * 4;
         [0, 1, 2].map(|channel| i32::from(self.rgba[at + channel]))
+    }
+
+    /// How many pixels of `rgba` are not those of the picture, by the most any channel is off.
+    pub fn differs_from(&self, (width, height, rgba): &(u32, u32, Vec<u8>)) -> BTreeMap<u8, usize> {
+        assert_eq!((self.width, self.height), (*width as usize, *height as usize));
+        let mut off = BTreeMap::new();
+        for (own, other) in self.rgba.as_chunks::<4>().0.iter().zip(rgba.as_chunks::<4>().0) {
+            let by = own.iter().zip(other).take(3).map(|(own, other)| own.abs_diff(*other)).max().unwrap();
+            *off.entry(by).or_default() += usize::from(by > 0);
+        }
+        off.remove(&0);
+        off
     }
 
     /// How often each colour is in the part of the picture under `rect`.

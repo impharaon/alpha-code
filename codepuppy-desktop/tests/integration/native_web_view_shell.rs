@@ -56,6 +56,8 @@ fn main() {
     if host_target() != HostTarget::MacOs {
         return;
     }
+    // The system draws a page only while its window can be seen.
+    supervised::skip_out_of_sight(&[PREVIEW, WALLET]);
     let (chosen, home) = supervised::begin(&[PREVIEW, WALLET]);
     let world = World::new("web-view-shell");
     world.platform.state().wallet_page = PAGE.to_owned();

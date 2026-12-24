@@ -35,6 +35,19 @@ pub fn begin_each(names: &[&'static str], program: impl Fn(&str, &Path) -> Comma
     exit(ended.into_iter().max().unwrap_or_default())
 }
 
+/// For cases that are about a window somebody can see: ends the run without having tried them while the
+/// screen is locked, and says so of each of `names` it was asked for. Nothing counts them as passed.
+pub fn skip_out_of_sight(names: &[&'static str]) {
+    let console = Command::new("/usr/sbin/ioreg").args(["-n", "Root", "-d1"]).output().unwrap().stdout;
+    if !String::from_utf8_lossy(&console).contains("\"IOConsoleLocked\" = Yes") {
+        return;
+    }
+    let (chosen, _) = chosen(names);
+    chosen.iter().for_each(|name| println!("test {name} ... ignored, the screen is locked and shows no window"));
+    println!("test result: 0 passed; {} ignored", chosen.len());
+    exit(0);
+}
+
 /// The cases of `names` the words of the command line ask for, and those words.
 fn chosen(names: &[&'static str]) -> (Vec<&'static str>, Vec<String>) {
     let words: Vec<String> = std::env::args().skip(1).collect();

@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
@@ -48,6 +49,8 @@ pub(super) enum Order {
     Create {
         handle: WebSurfaceHandle,
         policy: Box<SurfacePolicy>,
+        /// The storage of a persistent partition.
+        store: Option<StoreId>,
         events: Option<Arc<dyn PageEvents>>,
     },
     Load {
@@ -82,11 +85,19 @@ pub(super) enum Order {
 /// The name the system's web view knows the storage of a persistent partition by.
 pub(super) type StoreId = [u8; 16];
 
-/// The storage of the partition `name`: a UUID of its own (RFC 9562, version 8), the same in every run.
-pub(super) fn store_id(name: &str) -> StoreId {
+/// What the storages of all partitions in the folder `partitions` begin with, and no other's: the system
+/// keeps those of every data root of this application side by side.
+pub(super) fn store_family(partitions: &Path) -> [u8; 6] {
+    let digest = sha256(&[b"codepuppy web storages\n", partitions.as_os_str().as_encoded_bytes()].concat());
+    std::array::from_fn(|at| digest.as_bytes()[at])
+}
+
+/// The storage of the partition `name` in the folder `partitions`: a UUID of its own (RFC 9562, version 8),
+/// the same in every run.
+pub(super) fn store_id(partitions: &Path, name: &str) -> StoreId {
     let digest = sha256(format!("codepuppy web storage\n{name}").as_bytes());
-    let mut id = [0; 16];
-    id.iter_mut().zip(digest.as_bytes()).for_each(|(into, from)| *into = *from);
+    let mut id = std::array::from_fn(|at| digest.as_bytes()[at]);
+    id[..6].copy_from_slice(&store_family(partitions));
     id[6] = id[6] & 0x0f | 0x80;
     id[8] = id[8] & 0x3f | 0x80;
     id

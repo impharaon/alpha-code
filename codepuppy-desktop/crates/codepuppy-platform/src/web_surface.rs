@@ -18,7 +18,8 @@
 //! Each session has a partition name of its own, so the next one never waits for that.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -129,6 +130,13 @@ impl WebSurfaceCarrier for UnavailableWebSurfaces {
 /// web view of ours.
 pub fn web_view_storage() -> Option<PathBuf> {
     native::storage()
+}
+
+/// The folders in [`web_view_storage`] of the wallets of one data root, whose partitions are in the folder
+/// `partitions`. They are named without it: it may be gone already.
+/// [`ManagedWebSurfaceCarrier::wipe_ended_wallets`] removes them.
+pub fn web_view_stores(partitions: &Path) -> io::Result<Vec<PathBuf>> {
+    Ok(partitioned::stores(partitions)?.into_iter().map(|(_, folder)| folder).collect())
 }
 
 /// Tells the web views from the thread that draws, in every frame, that this is an application that runs its
@@ -687,6 +695,11 @@ pub trait NativeWebViewBackend: Send + Sync {
     fn stored_partitions(&self) -> Result<Vec<PartitionSpec>, BackendFailure> {
         Ok(Vec::new())
     }
+    /// Removes what is left of persistent partitions that do not exist any more: a run that crashed or a
+    /// cleared data root leaves it. A backend that keeps nothing else of a partition has none.
+    fn wipe_unnamed(&self) -> Result<(), BackendFailure> {
+        Ok(())
+    }
 }
 
 /// Outcome of an account epoch change: every surface of an earlier epoch is closed and every wallet
@@ -1055,6 +1068,9 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
             } else {
                 report.failures.push(BackendOperation::WipePartition);
             }
+        }
+        if self.backend.wipe_unnamed().is_err() {
+            report.failures.push(BackendOperation::WipePartition);
         }
         report
     }

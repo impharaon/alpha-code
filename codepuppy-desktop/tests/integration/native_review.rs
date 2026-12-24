@@ -18,6 +18,8 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::host::{Env, Runtime};
@@ -53,9 +55,13 @@ fn look(rt: &mut Runtime<WindowShell>) {
     rail::turn_to(rt, WorkspaceTab::Review);
 }
 
-/// The text of every row in view, by its place, but for that of the button of a whole file.
+/// The text of every row in view, by its place, but for that of the button of a whole file. The head of a
+/// file begins with whether it is open. What is only read out is left out.
 fn rows(rt: &Runtime<WindowShell>) -> Vec<(usize, String)> {
     let elements = rt.elements();
+    let read = rt.accessibility_tree().nodes;
+    let is_open: BTreeMap<_, _> =
+        read.iter().filter_map(|(_, node)| Some((node.author_id()?, node.is_expanded()?))).collect();
     let place = |key: &str| key.strip_prefix(TURN_KEY)?.strip_prefix('#')?.parse::<usize>().ok();
     let mut rows: Vec<(usize, String)> = elements
         .iter()
@@ -63,7 +69,9 @@ fn rows(rt: &Runtime<WindowShell>) -> Vec<(usize, String)> {
             let place = place(info.key.as_deref()?)?;
             let (below, whole) = (format!("{}/", info.path), format!(":{}", DiffPress::Whole.part()));
             let texts = elements.iter().filter(|inner| inner.path.starts_with(&below) && !inner.path.contains(&whole));
-            let words = texts.filter_map(|inner| inner.text.as_deref()).filter(|text| !text.trim().is_empty());
+            let texts = texts.filter(|inner| inner.label.is_none()).filter_map(|inner| inner.text.as_deref());
+            let open = is_open.get(part(place, DiffPress::Open).as_str()).map(|open| if *open { "▾" } else { "▸" });
+            let words = open.into_iter().chain(texts.filter(|text| !text.trim().is_empty()));
             Some((place, words.collect::<Vec<_>>().join(" ")))
         })
         .collect();
@@ -100,7 +108,7 @@ fn changed() -> Vec<Value> {
 }
 
 const FILES: [&str; 5] =
-    ["▸ src/ main.rs +3 −2", "▸ new.md Added +1", "▸ old.txt Deleted −1", "▸ logo.png Added +0", "▸ shared.rs +1 −1"];
+    ["▸ src/main.rs +3 −2", "▸ new.md Added +1", "▸ old.txt Deleted −1", "▸ logo.png Added +0", "▸ shared.rs +1 −1"];
 
 /// The turn changes files, and the page shows them as the user opens them.
 #[test]
@@ -135,8 +143,8 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
     // One file: its lines with their numbers, and what is the same folded.
     press(&mut rt, &part(0, DiffPress::Open));
     let opened = [
-        "▾ src/ main.rs +3 −2",
-        "Change 1 / 2 ↑ ↓",
+        "▾ src/main.rs +3 −2",
+        "Change 1 / 2",
         "Show 1 unchanged lines",
         "2 − two",
         "2 + zwei",
@@ -160,10 +168,13 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
     assert_eq!(out_of_view(&rt, &[&end]), Vec::<&str>::new());
     assert!(rows(&rt).contains(&(406, String::from("Show 100 unchanged lines"))));
     scroll_to_top(&mut rt);
-    assert_eq!(texts(&rt)[1], "Change 2 / 2 ↑ ↓");
-    assert!(element(&rt, &part(1, DiffPress::NextBlock)).unwrap().disabled);
+    assert_eq!(texts(&rt)[1], "Change 2 / 2");
+    // At the last one the button brings it into view again.
+    press(&mut rt, &part(1, DiffPress::NextBlock));
+    until(&mut rt, "the last block again", |rt| rows(rt).contains(&(407, String::from("503 − end"))));
+    scroll_to_top(&mut rt);
     press(&mut rt, &part(1, DiffPress::PreviousBlock));
-    assert_eq!(texts(&rt)[1], "Change 1 / 2 ↑ ↓");
+    assert_eq!(texts(&rt)[1], "Change 1 / 2");
 
     // Closed and opened again the file is as it was at first.
     press(&mut rt, &part(0, DiffPress::Open));

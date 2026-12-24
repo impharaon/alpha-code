@@ -219,7 +219,7 @@ pub(crate) fn intent_action(asked: &ElicitationView, intent: UiIntent) -> Option
             let field = asked.fields.iter().find(pressed).filter(|_| asked.is_open())?;
             Some(FeatureAction::OpenElicitationPage { field: field.index })
         }
-        UiIntent::Link { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
+        UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
         UiIntent::Choose { listbox, index } => {
             let pressed =
                 |field: &&ElicitationFieldView| KEYS.get(field.index).is_some_and(|keys| keys.options == listbox);

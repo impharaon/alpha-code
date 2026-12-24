@@ -147,7 +147,13 @@ export type SbomFact = {
   componentCount: number
 }
 
-export type ReleasePolicy = { appleTeamId: string; windowsPublisherAllowlist: readonly string[]; allowUnsignedWindowsManualDownload: boolean }
+export type ReleasePolicy = {
+  appleTeamId: string
+  windowsPublisherAllowlist: readonly string[]
+  allowUnsignedWindowsManualDownload: boolean
+  /** 只给没有任何客户端信任的密钥:候选包照实写明没有 Apple 签名(`release.ts` 的 `writeRelease`)。发布脚本不给。 */
+  unsignedMacCandidate?: boolean
+}
 
 export type BuildManifestInput = {
   channel: ReleaseChannel
@@ -408,7 +414,7 @@ export function buildReleaseManifest(input: BuildManifestInput): { ok: true; man
   // R6 darwin 签名/公证事实(beta/prod 硬门;dev 只要求如实在场)
   const macArtifacts = input.artifacts.filter((a) => a.platform === "darwin")
   if (macArtifacts.length > 0 && !input.macSigning) err("R6 darwin artifacts present but mac signing facts missing")
-  if (input.macSigning && (input.channel === "beta" || input.channel === "prod")) {
+  if (input.macSigning && !input.policy.unsignedMacCandidate && (input.channel === "beta" || input.channel === "prod")) {
     const m = input.macSigning
     if (!m.signed) err(`R6 unsigned mac build on ${input.channel}`)
     if (m.teamId !== input.policy.appleTeamId)

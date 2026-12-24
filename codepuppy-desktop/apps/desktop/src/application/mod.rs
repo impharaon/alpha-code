@@ -85,10 +85,10 @@ use crate::composition::{
 };
 use crate::navigation::{self, Surface};
 use crate::runtime::{
-    CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError, Waker,
+    DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError, Waker, WriteGate,
 };
 use crate::shell::WindowShell;
-use crate::windows::{ChatSlot, Opening, Presented, WindowManager, WindowState, WindowSummary};
+use crate::windows::{ChatSlot, Opening, Presented, PresentedPage, WindowManager, WindowState, WindowSummary};
 
 use self::account::{AccountEffect, AccountScope, AccountStart};
 use self::approval_desk::{
@@ -100,7 +100,7 @@ use self::automation::{AutomationEffect, AutomationScope, AutomationWindow};
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
 use self::background::ScheduleTicker;
 use self::cloud::{CloudEffect, CloudHost, CloudScope};
-use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow};
+use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow, LeftChats, Unsent};
 use self::customization::{ExtensionsEffect, ExtensionsScope};
 use self::data_clear::{ClearDone, ClearScope};
 use self::engine_events::{EngineEffect, ServerScope};
@@ -112,13 +112,13 @@ use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::shell::{ShellEffect, ShellScope, ShellWindow};
 use self::startup::StagedStart;
-use self::use_cases::{Own, WindowPart};
-use self::workspace::{WorkspaceEffect, WorkspacePart, WorkspaceScope, WorkspaceStart};
+use self::use_cases::{Own, WindowPart, put_back};
+use self::workspace::{WorkspaceEffect, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 mod account;
 pub mod approval_desk;
-mod approvals;
+pub(crate) mod approvals;
 mod automation;
 pub mod automation_host;
 pub(crate) mod background;
@@ -133,6 +133,7 @@ mod input;
 mod kernel;
 mod links;
 mod local_import;
+mod look_ups;
 pub(crate) mod memory_worker;
 mod models;
 pub(crate) mod pages;
@@ -155,8 +156,8 @@ pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume};
 pub(crate) use use_cases::WindowParts;
-pub(crate) use workspace::WorkspaceWindow;
 pub use workspace::{FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};
+pub(crate) use workspace::{WorkspacePart, WorkspaceWindow};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
 /// desktop baseline.
@@ -220,6 +221,8 @@ pub enum HostError {
     #[error("no memory is available")]
     MemoryUnavailable,
     #[error(transparent)]
+    Memory(#[from] codepuppy_workspace::MemoryError),
+    #[error(transparent)]
     Clear(#[from] ClearError),
     #[error("the window has no chat workspace")]
     NoWorkspace,
@@ -241,6 +244,8 @@ pub enum HostError {
     Cloud(#[from] codepuppy_cloud::DomainError),
     #[error("no cloud connection is available")]
     CloudOffline,
+    #[error("this build has no way to the cloud")]
+    CloudNotConnected,
     #[error(transparent)]
     Preview(#[from] codepuppy_preview::DomainError),
     #[error(transparent)]
@@ -249,6 +254,8 @@ pub enum HostError {
     Models(#[from] ModelsError),
     #[error(transparent)]
     Settings(#[from] SettingsError),
+    #[error(transparent)]
+    Capability(#[from] codepuppy_settings::CapabilityEditError),
     #[error(transparent)]
     Busy(#[from] TaskSubmitError),
     #[error("the engine refused a prompt whose draft was replaced since: {0:?}")]
@@ -389,7 +396,8 @@ impl DesktopHost {
         let fence = EpochFence { account_epoch: account.epoch(), engine_generation, workspace_id: None };
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
-        let settings = SettingsScope::start(settings, app_state.clone(), memory, &diagnostics);
+        let writes = Arc::<WriteGate>::default();
+        let settings = SettingsScope::start(settings, app_state.clone(), memory, &diagnostics, &writes);
         let models = ModelsScope::start(
             ModelsStart {
                 registration,
@@ -444,7 +452,7 @@ impl DesktopHost {
             views: preview_views,
         };
         let mut core = HostCore {
-            kernel: Kernel::start(diagnostics, clock, ids, locale, timeline),
+            kernel: Kernel::start(diagnostics, writes, clock, ids, locale, timeline),
             start: StagedStart::new(order, credential_files),
             links: DeepLinkQueue::default(),
             windows: WindowManager::default(),

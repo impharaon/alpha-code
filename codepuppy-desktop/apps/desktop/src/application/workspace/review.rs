@@ -47,6 +47,13 @@ impl ReviewPart {
         Self { width: self.width, ..Self::default() }
     }
 
+    /// As far as `left` was, unless the window opened something of a chat since; the layout is the one of now.
+    pub(super) fn take_back(&mut self, left: Self) {
+        if self.session.is_none() {
+            *self = Self { width: self.width, ..left };
+        }
+    }
+
     /// How the window reads `session`.
     fn view_of(&self, session: &SessionId) -> ReviewView {
         if self.session.as_ref() == Some(session) { self.view.clone() } else { ReviewView::default() }

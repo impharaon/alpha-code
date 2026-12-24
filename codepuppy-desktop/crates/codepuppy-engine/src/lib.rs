@@ -54,7 +54,7 @@ pub use perception::{
 };
 pub use permission_rules::{PermissionRule, PermissionRules, PermissionRulesError};
 pub use ports::LiveEngineRegistrationSource;
-pub use project::project_of;
+pub use project::{project_of, project_opened_by};
 pub use projection::{
     ConfigDiagnostic, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause, LastGoodState,
     ProjectionOutcome, ProjectionReport, UserConfigError, merge_runtime_overlay, project_user_engine_config,

@@ -1,11 +1,20 @@
 // G7 (ADR-059#runtime, design §4.9): the runtime lifecycle is the listed one and a deterministic test proves each part.
 // The four runtime inputs are compared with what the sources really answer: `step_runtime_state` is evaluated for every
-// state, event and flag (rust-flow.ts), and so are the names, scopes and axes of the resource registry, the capability
-// cache and the per-run invariants. The proof itself is tests/integration/runtime_lifecycle_g7.rs; this gate keeps it
-// registered, unskipped and complete, so dropping a transition, an axis, an invariant or a test fails here.
+// state, event and flag (rust-flow.ts), and so are the names and scopes of the resource registry and the per-run
+// invariants. The proof itself is tests/integration/runtime_lifecycle_g7.rs; this gate keeps it registered, unskipped
+// and complete, so dropping a transition, a change, an invariant or a test fails here.
+// What a send rests on is changed in the application or in the engine. That test makes the changes of the application and
+// looks at what the next send goes out on. The others are made here, and the engine's own list of tools is asked.
 // The races of the lifecycle have no list of inputs. RACES names them, and what a test has to do and to assert to settle
 // each one; two of them need a call no window makes, so their proof is a unit test of the registry.
 import assert from "node:assert/strict"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { type AgentEditor, type CatalogDeps, createCatalog } from "../../packages/ext/src/policy/catalog"
+import type { ToolFacts } from "../../packages/ext/src/policy/identity"
+import { createToolPolicyStore, type ToolPolicyStore } from "../../packages/ext/src/policy/resolver"
+import { canonicalToolIdentity } from "../../packages/schema/src/tool-identity"
 import type runtimeBenchmarks from "./baseline/runtime-benchmarks.json"
 import type runtimeComponents from "./baseline/runtime-components.json"
 import type runtimeResources from "./baseline/runtime-resources.json"
@@ -13,7 +22,6 @@ import type runtimeTransitions from "./baseline/runtime-transitions.json"
 import { loadCrates, rustIdent } from "./g5"
 import { type GateTest, readGateTests, readUnitTests } from "./gate-tests"
 import type { checkPolicy } from "./rules"
-import type { Expr, Pattern } from "./rust-expr"
 import { type Place, type Value, ValueFlow } from "./rust-flow"
 import { lineOf } from "./rust-items"
 
@@ -30,6 +38,7 @@ type Variant = { name: string; fields: Array<{ name: string; type: string }>; da
 const TARGET = "runtime_lifecycle_g7"
 const TEST_FILE = "tests/integration/runtime_lifecycle_g7.rs"
 const REGISTRY = "/src/runtime/resource_registry"
+const CATALOG = "packages/ext/src/policy/catalog.ts"
 
 /** A race of ADR-059#runtime: what its test calls or names itself, and the words each of its assertions has to hold.
  *  Neither the name of the test nor anything a helper does counts. */
@@ -76,11 +85,67 @@ const RACES: Race[] = [
     asserts: [["stopped", "disconnected"], ["owned_children_remaining"], ["releases"], ["disconnects"], ["alive"]],
   },
   {
-    subject: "warm-cache-invalidation-scan-bound", settles: "a change costs its own partition, and no send reads every manifest",
-    does: ["warm", "invalidate", "snapshot_for_send"],
-    asserts: [["ptr_eq", "held", "renewed"], ["manifest_scans"], ["partition_builds"], ["snapshot_hits"], ["full_scans_in_sends"]],
+    subject: "changed-send-scan-bound", settles: "a change is what the next send goes out on, and no send reads every manifest",
+    does: ["press_send", "make"],
+    asserts: [["submitted", "number"], ["manifest_scans", "scans"], ["since", "before", "changed"], ["send", "before"], ["send", "after"]],
   },
 ]
+
+/** One agent of the engine, the tools it has and what the user decided about them. */
+type Desk = { tools: ToolFacts[]; store: ToolPolicyStore }
+const notes = (origin: string): ToolFacts => ({
+  technicalId: origin + "_echo", permission: origin + "_echo", identity: { source: "mcp", origin, name: "echo" }, authority: { kind: "not-asserted" },
+})
+const disable = ({ store }: Desk, tool: ToolFacts) =>
+  store.setRecord({ selector: { level: "tool", canonical: canonicalToolIdentity(tool.identity) }, state: "disabled" })
+/** The user has always had one tool switched off, and each change of `invalidateOn` made in the engine is one after which
+ *  the agent has a tool that is off: the user switches it off, one it has turns out to be that one, or that one comes. */
+const OFF = notes("off")
+const IN_THE_ENGINE: Record<string, { makes: (desk: Desk) => unknown; off: ToolFacts }> = {
+  policyRevision: { makes: desk => disable(desk, notes("mine")), off: notes("mine") },
+  toolIdentity: { makes: desk => (desk.tools = [{ ...notes("mine"), identity: OFF.identity }]), off: OFF },
+  registration: { makes: desk => (desk.tools = [notes("mine"), OFF]), off: OFF },
+}
+
+/** Why the tools `create` puts together do not follow a change that is made in the engine. */
+export async function collectEngineChanges(create: (deps: CatalogDeps) => Pick<ReturnType<typeof createCatalog>, "prune"> = createCatalog) {
+  const violations: G7Violation[] = []
+  for (const [axis, { makes, off }] of Object.entries(IN_THE_ENGINE)) {
+    const folder = mkdtempSync(join(tmpdir(), "g7-"))
+    try {
+      const store = createToolPolicyStore({ baseDir: folder, account: () => "one", workspace: () => "here", managed: async () => ({ status: "ok", ruleset: [], sources: [] }) })
+      const desk: Desk = { tools: [notes("mine")], store }
+      await disable(desk, OFF)
+      const agent: ReturnType<AgentEditor["list"]>[number] = { id: "build", permissions: [] }
+      const editor: AgentEditor = { list: () => [agent], update: (_, change) => change(agent) }
+      let appends: (editor: AgentEditor) => void = () => {}
+      // The engine puts the rules of its agents together anew, and whoever appends to them is asked again.
+      const reload = async () => {
+        agent.permissions = []
+        appends(editor)
+      }
+      const { prune } = create({ tools: async () => desk.tools, snapshot: () => store.snapshot(), reload, log: () => {},
+        transform: callback => ((appends = callback), reload()) })
+      const step = async () => {
+        const cache = await prune({ tools: {} }, async () => false)
+        const isOff = agent.permissions.some(rule => rule.action === canonicalToolIdentity(off.identity) && rule.effect === "deny")
+        return cache + (isOff ? ", and it is off" : ", and it is on")
+      }
+      await step()
+      const steps = [await step()]
+      await makes(desk)
+      steps.push(await step(), await step())
+      const wanted = ["hit, and it is on", "miss, and it is off", "hit, and it is off"]
+      if (steps.join() !== wanted.join()) {
+        const message = "before, after and once more after a change of " + axis + " a step finds [" + steps.join("; ") + "], and not [" + wanted.join("; ") + "]"
+        violations.push({ rule: "invalidation-axis", subject: axis, location: CATALOG, message: "G7 " + CATALOG + ": " + message })
+      }
+    } finally {
+      rmSync(folder, { recursive: true, force: true })
+    }
+  }
+  return violations
+}
 
 /** The variants of the enum at `path` with the names and types of their fields. */
 function variantsOf(flow: ValueFlow, path: string): Variant[] {
@@ -121,28 +186,6 @@ function lastOf(value: Value | undefined) {
 }
 function camel(name: string) {
   return name[0]!.toLowerCase() + name.slice(1)
-}
-
-/** Every match arm below `expr` with its pattern. */
-function armsOf(expr: Expr): Array<{ pattern: Pattern; body: Expr }> {
-  const found: Array<{ pattern: Pattern; body: Expr }> = []
-  const queue: unknown[] = [expr]
-  for (const next of queue) {
-    if (Array.isArray(next)) queue.push(...next)
-    else if (next && typeof next === "object") {
-      const node = next as Record<string, unknown>
-      if (node.kind === "match") found.push(...(node.arms as Array<{ pattern: Pattern; body: Expr }>))
-      queue.push(...Object.values(node))
-    }
-  }
-  return found
-}
-function namesOf(pattern: Pattern): string[] {
-  if (pattern.kind === "or" || pattern.kind === "tuple") return pattern.items.flatMap(namesOf)
-  return pattern.kind === "path" || pattern.kind === "variant" || pattern.kind === "struct" ? [pattern.segments.at(-1)!] : []
-}
-function isEmpty(expr: Expr) {
-  return (expr.kind === "block" && !expr.statements.length && !expr.tail) || (expr.kind === "tuple" && !expr.items.length)
 }
 
 /** The `wants` that stay without one of the `offers` when every offer serves one want at most. */
@@ -227,7 +270,7 @@ export function collectG7Violations(
   for (const item of listed) if (!taken.has(item)) report("transition", item, stepAt, "the listed transition " + item + " is not taken by step_runtime_state")
   for (const item of taken) if (!listed.has(item)) report("transition", item, stepAt, "step_runtime_state takes " + item + ", which runtime-transitions.json does not list")
 
-  // ── resources, axes and invariants ──
+  // ── resources and invariants ──
   const flow = new ValueFlow(all, rustIdent(app.name))
   const own = rustIdent(app.name) + "::runtime"
   /** Compares the variants of an enum, by the name each one answers, with the listed names and with its `ALL`. */
@@ -265,15 +308,6 @@ export function collectG7Violations(
     }
   }
 
-  const reasonType = own + "::capability_cache::InvalidateReason"
-  const axes = named("invalidation-axis", reasonType, "axis", inputs.components.invalidateOn, "runtime-components.json invalidateOn")
-  complete("invalidation-axis", reasonType + "::AXES", inputs.components.invalidateOn, textOf, axes.at)
-  const handler = flow.source(own + "::capability_cache::CapabilityCache::invalidate")
-  const handled = new Set((handler ? armsOf(handler.body) : []).filter(arm => !isEmpty(arm.body)).flatMap(arm => namesOf(arm.pattern)))
-  for (const [name, variant] of axes.byName) {
-    if (!handled.has(variant.name)) report("invalidation-axis", name, axes.at, "CapabilityCache::invalidate has no arm that acts on " + name)
-  }
-
   const zeroType = own + "::diagnostics::ZeroPerRun"
   const zeros = named("zero-per-run", zeroType, "name", inputs.benchmarks.zeroPerRun, "runtime-benchmarks.json zeroPerRun")
   complete("zero-per-run", zeroType + "::ALL", [...zeros.byName.values()].map(variant => variant.name), lastOf, zeros.at)
@@ -290,10 +324,10 @@ export function collectG7Violations(
     "no test compares the transitions a run took with runtime-transitions.json")
   need("resource-kind", "runtime-resources.json", proven(one => reads(one, "runtime-resources.json") && one.paths.has("ResourceKind::ALL")),
     "no test takes every resource kind through its life against runtime-resources.json")
-  need("invalidation-axis", "runtime-components.json", proven(one => reads(one, "runtime-components.json") && one.words.has("invalidate")),
-    "no test invalidates the listed axes of runtime-components.json")
-  for (const [name, variant] of axes.byName) {
-    need("invalidation-axis", name, proven(one => one.words.has("invalidate") && one.words.has("snapshot_for_send") && one.paths.has("InvalidateReason::" + variant.name)),
+  // What the test names as made in the engine is none of its own: that is asked in `collectEngineChanges`.
+  for (const name of inputs.components.invalidateOn) {
+    if (name in IN_THE_ENGINE) continue
+    need("invalidation-axis", name, proven(one => reads(one, "runtime-components.json") && one.own.has("press_send") && one.strings.has(name)),
       "no test sends after a change of " + name)
   }
   need("zero-per-run", "runtime-benchmarks.json", proven(one => reads(one, "runtime-benchmarks.json") && one.words.has("verify")),
@@ -313,6 +347,12 @@ export function collectG7Violations(
     }
   }
   return { violations, tests: tests.length }
+}
+
+/** Throws with every change the engine does not follow. */
+export async function checkEngineChanges() {
+  const violations = await collectEngineChanges()
+  assert(violations.length === 0, violations.map(item => item.message).join("\n"))
 }
 
 /** Throws with every violation listed; returns what was checked otherwise. */

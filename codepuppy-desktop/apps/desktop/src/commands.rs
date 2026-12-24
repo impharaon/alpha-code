@@ -2,7 +2,7 @@
 //! page or domain it addresses. Adding a command adds one row here; nothing else dispatches it.
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_ui::Command;
+use codepuppy_ui::{Column, Command};
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{FeatureAction as ModelsAction, PickerAction};
@@ -16,6 +16,10 @@ use crate::navigation::Surface;
 pub enum CommandRoute {
     /// Switch the window to a page.
     Navigate(Surface),
+    /// Open a column beside the page, or close it.
+    ToggleColumn(Column),
+    /// Go to the search of the past chats.
+    SearchChats,
     Conversation(ConversationAction),
     Models(ModelsAction),
     Picker(PickerAction),
@@ -47,7 +51,9 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::SurfaceCustomization => CommandRoute::Navigate(Surface::Customization),
         Command::SurfaceAutomations => CommandRoute::Navigate(Surface::Automations),
         Command::SurfaceAccount => CommandRoute::Navigate(Surface::Account),
-        Command::SurfaceWorkspace => CommandRoute::Navigate(Surface::Workspace),
+        Command::ChatSearch => CommandRoute::SearchChats,
+        Command::SidebarToggle => CommandRoute::ToggleColumn(Column::Sidebar),
+        Command::RailToggle => CommandRoute::ToggleColumn(Column::Rail),
         Command::ConversationStop => CommandRoute::Conversation(ConversationAction::Stop),
         Command::ApprovalAllowOnce => {
             CommandRoute::Conversation(ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce))
@@ -86,6 +92,8 @@ mod tests {
             .into_iter()
             .filter_map(|command| match route(command) {
                 CommandRoute::Navigate(surface) => Some(surface),
+                // The workspace stands in the rail.
+                CommandRoute::ToggleColumn(Column::Rail) => Some(Surface::Workspace),
                 _ => None,
             })
             .collect();

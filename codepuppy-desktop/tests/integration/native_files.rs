@@ -28,9 +28,9 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, UserFiles, WindowShell};
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFiles, SystemFilesPort};
 use codepuppy_preview::{CancellationToken, PictureJob, PreviewRequestId};
-use codepuppy_ui::components::open_key;
+use codepuppy_ui::components::{Markdown, open_key};
 use codepuppy_ui::host::{CopyError, Env, FileDialogKind, Key, Mods, Runtime};
-use codepuppy_ui::{Message, Node, link_key, list_item_key};
+use codepuppy_ui::{Message, Node, list_item_key};
 use feature_workspace::WorkspaceTab;
 use serde_json::{Value, json};
 
@@ -353,8 +353,8 @@ fn a_copy_replaces_what_the_user_agreed_to_and_nothing_that_came_there_since() {
     fs::remove_dir_all(&place).unwrap();
 }
 
-/// The largest file the released client shows is checked and put together away from the window: none of its turns takes a good part of what
-/// that takes.
+/// The largest file the released client shows is checked and put together away from the window: none of its
+/// turns takes a good part of what that takes.
 #[test]
 fn a_large_file_is_checked_while_the_window_goes_on() {
     let desktop = Desktop::new("files-large");
@@ -381,8 +381,8 @@ fn a_large_file_is_checked_while_the_window_goes_on() {
     assert!(longest < takes / 10, "a turn of the window took {longest:?}, the check alone takes {takes:?}");
 }
 
-/// A link of an answer opens the browser, or the file of the folder in the preview. Anything else opens
-/// nothing, and the window says so.
+/// An answer is drawn as Markdown, with a cursor while the turn writes it. A link in it opens the browser,
+/// or the file of the folder in the preview. Anything else opens nothing, and the window says so.
 #[test]
 fn a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_else() {
     let desktop = Desktop::new("files-links");
@@ -393,16 +393,24 @@ fn a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_els
     let session = send(&desktop.world, &mut rt, "写报告");
     let whole = desktop.real("docs/none.md");
     let said = format!(
-        "见 [报告](docs/%E6%8A%A5%E5%91%8A%201.md#top)、[网站](https://example.com/a?b=1)、[别处](/etc/passwd)、\
+        "## 结论\n\n见 [报告](docs/%E6%8A%A5%E5%91%8A%201.md#top)、[网站](https://example.com/a?b=1)、[别处](/etc/passwd)、\
          [脚本](javascript:alert(1))、[上面](#top) 和 [没有]({})",
         whole.display()
     );
     desktop.world.engine.say(&session, &said);
     let shown = "见 报告、网站、别处、脚本、上面 和 没有";
     until(&mut rt, "the answer", |rt| shows(rt, shown));
-    let row = drawn(&rt).into_iter().find(|(_, text)| text == shown).unwrap().0;
+    let of = |rt: &Runtime<WindowShell>, words: &str| drawn(rt).into_iter().find(|(_, text)| text == words).unwrap().0;
+    let (heading, words) = (of(&rt, "结论"), of(&rt, shown));
+    let answer = heading.strip_suffix(":block0").unwrap();
+    assert_eq!(words, format!("{answer}:block1"), "two blocks of one answer");
+    let is_written =
+        |rt: &Runtime<WindowShell>| <&Markdown>::try_from(&node(rt, answer).unwrap()).unwrap().is_streaming;
+    assert!(is_written(&rt));
+    desktop.world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| !is_written(rt));
     let press_link = |rt: &mut Runtime<WindowShell>, index: usize| {
-        press(rt, &link_key(&row, index));
+        press(rt, &format!("{answer}:link{index}"));
         refresh(rt);
     };
 

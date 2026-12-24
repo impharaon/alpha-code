@@ -15,6 +15,7 @@
 //   a tools/call named `slow`     answers after `ms` milliseconds (list it through CODEPUPPY_MCP_TOOLS_FILE)
 //   a tools/call named `link`     answers with one `resource_link` content block carrying every optional field
 //   CODEPUPPY_MCP_LINGER_FILE     when stdin closes, write this file and keep running until killed (a stop then waits out its grace)
+//   CODEPUPPY_MCP_LINGER_MS       with CODEPUPPY_MCP_LINGER_FILE: exit by itself this long after stdin closed
 //   CODEPUPPY_MCP_SERVES_EXTRAS=1 also serve one prompt (`summarize`), one resource (`docs://guide`) and one resource
 //                                 template (`docs://{page}`), as a connector with skills/prompts beside its tools does
 import { spawn } from "node:child_process"
@@ -57,6 +58,7 @@ if (env.CODEPUPPY_MCP_LINGER_FILE) {
   const linger = env.CODEPUPPY_MCP_LINGER_FILE
   process.stdin.once("end", () => {
     writeFileSync(linger, String(process.pid))
+    if (env.CODEPUPPY_MCP_LINGER_MS) setTimeout(() => process.exit(0), Number(env.CODEPUPPY_MCP_LINGER_MS))
     setInterval(() => {}, 1 << 30)
   })
 }

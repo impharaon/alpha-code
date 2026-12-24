@@ -11,13 +11,13 @@ import { bundleFiles, machineFolders, ownFolders, runtimeManifest } from "./buil
 import { manifestProblems, type BuildId, type SdkMode } from "./builds"
 import { BILL_NAME, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
-import { MANIFEST_FILE, TRUST_FILE, releaseProblems } from "./release"
-import { checkSbom, type RuntimeManifest } from "./sbom"
+import { changedInputs, inputsAt } from "./inputs"
+import { MANIFEST_FILE, TRUST_FILE, publishedTrust, releaseProblems } from "./release"
+import { billedLocks, checkSbom, type RuntimeManifest } from "./sbom"
 
 const run = (command: string, args: string[], cwd = "/") => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 })
 
-const PUBLISHED_TRUST = join(repository, "docs/contracts/desktop-release-manifest.trust.json")
-/** What the product is made of. The test programs lie beside it and may be newer. */
+/** What the product is made of. The test programs lie beside it and may be newer, which the record of a run says (`changedInputs`). */
 const PRODUCT = ["codepuppy-desktop", ":(exclude)codepuppy-desktop/tests", "packages"]
 
 export interface Candidate {
@@ -52,7 +52,7 @@ export function openCandidate(path: string) {
   }
   // Nothing below may be believed before this: what the manifest says counts because it is signed.
   refuse(releaseProblems(published, read(join(published, TRUST_FILE))))
-  const byPublishedTrust = releaseProblems(published, read(PUBLISHED_TRUST))
+  const byPublishedTrust = releaseProblems(published, publishedTrust())
   refuse(byPublishedTrust.length > 0 ? [] : ["a test key is trusted like the published one"])
 
   const manifest = read(join(published, MANIFEST_FILE))
@@ -83,12 +83,13 @@ export function openCandidate(path: string) {
     bill: JSON.parse(readFileSync(join(published, SBOM_FILE), "utf8")).metadata.component.version as string,
     candidate: candidate.version,
   }
-  const cargoLock = run("git", ["show", `${runtime.sourceCommit}:codepuppy-desktop/Cargo.lock`], repository)
+  const locks = billedLocks(runtime, (path) => run("git", ["show", `${runtime.sourceCommit}:${path}`], repository))
+  const { cargoLock } = locks
   const archive = manifest.artifacts.find((file: { kind: string; platform: string; arch: string }) => file.kind === "updater-archive" && file.platform === "darwin" && file.arch === "arm64")
   refuse([
     ...(archive ? [] : ["the release has no archive for macOS arm64"]),
     ...(readFileSync(join(published, SBOM_FILE), "utf8") === sbom ? [] : ["the release and the application carry different bills"]),
-    ...checkSbom(readFileSync(join(published, SBOM_FILE), "utf8"), { name: BILL_NAME, version, channel: manifest.channel, timestamp: manifest.publishedAt, cargoLock, runtime }),
+    ...checkSbom(readFileSync(join(published, SBOM_FILE), "utf8"), { name: BILL_NAME, version, channel: manifest.channel, timestamp: manifest.publishedAt, ...locks, runtime }),
     ...(Bun.deepEquals(runtime, runtimeManifest(engineDirectory(bundle), runtime)) ? [] : ["the runtime manifest does not name the files that are there"]),
     ...(bundleDigest(files) === candidate.bundleSha256 ? [] : ["the bundle is not the one that was built"]),
     ...identityProblems(manifest.channel, bundle, said.plist),
@@ -117,17 +118,15 @@ export type Opened = ReturnType<typeof openCandidate>
  * candidate's library linked into that program, so another source would prove nothing about the candidate.
  */
 export function sourceProblems(candidate: Candidate) {
-  const git = (...args: string[]) => run("git", args, repository).split("\n").filter(Boolean)
-  const changed = [...git("diff", "--name-only", candidate.sourceCommit, "--", ...PRODUCT), ...git("ls-files", "--others", "--exclude-standard", "--", ...PRODUCT)]
   return [
     ...candidate.modified.map((file) => `the candidate was built with changes in no commit: ${file}`),
-    ...changed.map((file) => `${file} is not what the candidate was built from`),
+    ...changedInputs(repository, candidate.sourceCommit, PRODUCT).map((file) => `${file} is not what the candidate was built from`),
   ]
 }
 
-/** The trees of the product at `commit`, by folder. They stay what they are when the commit is squashed. */
-export const productTrees = (commit: string) =>
-  Object.fromEntries(PRODUCT.filter((path) => !path.startsWith(":")).map((path) => [path, run("git", ["rev-parse", `${commit}:${path}`], repository).trim()]))
+/** What the record of a run names beside the package: the content of all it was made from, and what of it was another when it ran. */
+export const madeFrom = ({ sourceCommit }: Pick<Candidate, "sourceCommit">) =>
+  ({ productTrees: inputsAt(repository, sourceCommit), changedInputs: changedInputs(repository, sourceCommit) })
 
 /** The folders of whoever built this, as the file system names them. */
 export const developerFolders = () =>

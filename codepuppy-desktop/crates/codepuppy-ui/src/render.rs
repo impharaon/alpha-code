@@ -12,11 +12,10 @@ use rune::{El, FocusGroupAxis, Pixels, StateAccess, col, el, row, text};
 use crate::commands::Command;
 use crate::components::{
     ApprovalDockCard, Button, Draw, Host, Ink, Item, Memory, Part, Switch, Tabs, Text, TextSize, Weight, Width,
-    listbox_option,
+    diff_rows, listbox_option,
 };
-use crate::diff::{DiffPress, diff_rows};
+use crate::diff::DiffPress;
 use crate::i18n::{I18nCatalog, Message};
-use crate::links::pressable;
 use crate::native_slot::NativeSlots;
 use crate::terminal::{FootWords, TerminalAct, TerminalParts, terminal_screen};
 use crate::theme::{DesktopTheme, Tone};
@@ -57,8 +56,6 @@ pub enum UiIntent {
     Command(&'static str),
     /// Pick the choice at `index` of the listbox keyed `listbox`.
     Choose { listbox: &'static str, index: usize },
-    /// Open the link at `index` of the text keyed `text`.
-    Link { text: &'static str, index: usize },
     /// What became of the terminal keyed `terminal`.
     Terminal { terminal: &'static str, act: TerminalAct },
     /// What was pressed on row `row` of the diff keyed `diff`.
@@ -73,11 +70,7 @@ impl UiIntent {
     pub fn command(&self) -> Option<Command> {
         match self {
             Self::Command(id) => Command::from_id_str(id),
-            Self::Choose { .. }
-            | Self::Link { .. }
-            | Self::Placed { .. }
-            | Self::Terminal { .. }
-            | Self::Diff { .. } => None,
+            Self::Choose { .. } | Self::Placed { .. } | Self::Terminal { .. } | Self::Diff { .. } => None,
         }
     }
 }
@@ -294,15 +287,6 @@ where
         Node::Text { key, text: content } => on_page(context, parts, dispatch, |draw| {
             draw.words(content.clone(), TextSize::Label, Weight::Regular, palette.text_primary).key(*key)
         }),
-        Node::LinkedText { key, text: content, links } => {
-            let shown = on_page(context, parts, dispatch, |draw| {
-                draw.words(content.clone(), TextSize::Label, Weight::Regular, palette.text_primary).key(*key)
-            });
-            let (key, dispatch) = (*key, Rc::clone(dispatch));
-            pressable(shown, key, links, theme, move |state: &mut S, index| {
-                dispatch(state, UiIntent::Link { text: key, index });
-            })
-        }
         Node::Code { key, face, text: content } => text(content.clone())
             .key(*key)
             .font(match face {
@@ -312,7 +296,7 @@ where
             .color(palette.text_primary.color())
             .wrap(),
         Node::Diff { key, label_message, rows } => {
-            diff_rows(key, say(label_message), rows, theme, context.catalog, dispatch)
+            on_page(context, parts, dispatch, |draw| diff_rows(draw, key, say(label_message), rows))
         }
         Node::RasterImage { key, alt, width, height, rgba, open } => {
             let picture = el()

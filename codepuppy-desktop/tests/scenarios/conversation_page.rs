@@ -192,12 +192,6 @@ fn damaged_and_cleared_texts_are_none() {
 
 // ── a message is edited ─────────────────────────────────────────────────────────────────────
 
-/// The texts of the chat a window shows, from the first to the last.
-fn rows(rt: &Runtime<WindowShell>) -> Vec<String> {
-    let rows = drawn(rt).into_iter();
-    rows.filter(|(key, _)| key.starts_with("conversation/item-") && key.ends_with(":body")).map(|row| row.1).collect()
-}
-
 /// The button that edits the message `text`.
 fn edit_button(rt: &Runtime<WindowShell>, text: &str) -> String {
     let row = drawn(rt).into_iter().find(|(key, said)| key.ends_with(":body") && said == text);

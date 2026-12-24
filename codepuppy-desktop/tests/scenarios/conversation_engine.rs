@@ -128,12 +128,6 @@ impl<'a> Run<'a> {
     }
 }
 
-/// The texts of the chat a window shows, from the first to the last.
-fn rows(rt: &Runtime<WindowShell>) -> Vec<String> {
-    let rows = drawn(rt).into_iter();
-    rows.filter(|(key, _)| key.starts_with("conversation/item-") && key.ends_with(":body")).map(|row| row.1).collect()
-}
-
 /// The button that edits the message `text`.
 fn edit_button(rt: &Runtime<WindowShell>, text: &str) -> String {
     let row = drawn(rt).into_iter().find(|(key, said)| key.ends_with(":body") && said == text);
@@ -141,10 +135,9 @@ fn edit_button(rt: &Runtime<WindowShell>, text: &str) -> String {
 }
 
 fn machine(name: &str) -> Machine {
-    let world = World::new(name);
-    write(&std::path::Path::new(world.directory().as_str()).join("notes.txt"), b"friday\n");
-    let clock = world.clock.clone();
-    Machine::over(world, clock, 0)
+    let machine = Machine::new(name);
+    write(&std::path::Path::new(machine.world.directory().as_str()).join("notes.txt"), b"friday\n");
+    machine
 }
 
 /// What is queued is told after the answer, what steers is told within its turn, a queued message can still

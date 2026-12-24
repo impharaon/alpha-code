@@ -12,14 +12,16 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
+use codepuppy_session::DraftKey;
 use codepuppy_session::composer::Offer;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
 use feature_models::CustomProviderField;
 
 use crate::application::approval_desk::PresentedApproval;
+use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
-use crate::application::{HostError, WindowParts};
+use crate::application::{HostError, WindowParts, WorkspacePart};
 use crate::bindings::dialog;
 use crate::bindings::sidebar::Sidebar;
 use crate::navigation::Surface;
@@ -48,6 +50,42 @@ pub struct PresentedWorkspace {
     pub props: feature_workspace::ViewProps,
 }
 
+/// What the page of a window was drawn from, where a press finds what it is about by a row or by what is
+/// shown in detail. It means the entry drawn there, whatever another window changed since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresentedPage {
+    Settings(Box<PresentedSettings>),
+    Models(Box<feature_models::ViewProps>),
+    Customization(Box<feature_customization::ViewProps>),
+    Automations(Box<feature_automation::ViewProps>),
+}
+
+impl PresentedPage {
+    pub(crate) fn settings(&self) -> Option<&PresentedSettings> {
+        if let Self::Settings(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn models(&self) -> Option<&feature_models::ViewProps> {
+        if let Self::Models(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn customization(&self) -> Option<&feature_customization::ViewProps> {
+        if let Self::Customization(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn automations(&self) -> Option<&feature_automation::ViewProps> {
+        if let Self::Automations(page) = self { Some(page) } else { None }
+    }
+}
+
+/// The settings page a window drew.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentedSettings {
+    /// The rules it listed, with where they are saved; `None` until they were read.
+    pub(crate) rules: Option<SavedRules>,
+    pub props: feature_settings::ViewProps,
+}
+
 /// What a window showed in its last frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Presented {
@@ -69,12 +107,16 @@ pub struct Presented {
     pub elicitation: Option<ElicitationRequestId>,
     /// The past chats the window listed: a press finds its chat by position.
     pub chats: Option<Vec<feature_conversation::ChatView>>,
+    /// The draft of the chat the window was in: a notice about a message that went nowhere was of that chat.
+    pub draft: Option<DraftKey>,
     /// Where the entries of the sidebar led.
     pub sidebar: Sidebar,
     /// The lines of the list the composer had open: a press finds its line by position.
     pub offers: Option<Vec<Offer>>,
     /// What the rail beside the chat was drawn from while it was open.
-    pub workspace: Option<Arc<PresentedWorkspace>>,
+    pub workspace: Option<PresentedWorkspace>,
+    /// What the page in the middle was drawn from; `None` for one whose presses do not go by it.
+    pub page: Option<PresentedPage>,
 }
 
 impl Presented {
@@ -168,11 +210,9 @@ pub(crate) struct WindowState {
     pub(crate) opening: VecDeque<Opening>,
     /// The folder of the first of them is being looked up; the others wait for it.
     pub(crate) looking_up: bool,
-    pub(crate) presented: Option<Presented>,
-    /// The workspace page on the screen when the window's frame began. What the frame's poll brings
-    /// is drawn, and so presented, before the frame hands on the press that waits: the press was
-    /// made on this page and finds its row by position.
-    pub(crate) workspace_on_screen: Option<Arc<PresentedWorkspace>>,
+    pub(crate) presented: Option<Arc<Presented>>,
+    /// What was on the screen when the window's frame began ([`Self::pressed`]).
+    on_screen: Option<Arc<Presented>>,
     /// The shared generation of the host its last frame showed.
     pub(crate) rendered_generation: u64,
     /// Something this window shows and not every window does changed since its last frame.
@@ -197,13 +237,25 @@ impl WindowState {
             opening: VecDeque::new(),
             looking_up: false,
             presented: None,
-            workspace_on_screen: None,
+            on_screen: None,
             rendered_generation: 0,
             is_changed: false,
             job_error: None,
             asks: Vec::new(),
             parts: WindowParts::default(),
         }
+    }
+
+    /// A frame of the window begins, or the host looks after itself between two of them.
+    pub(crate) fn frame_begins(&mut self) {
+        self.on_screen.clone_from(&self.presented);
+    }
+
+    /// The part `of` the picture a press was made on. What a frame's poll brings is drawn, and so presented,
+    /// before the frame hands on the press that waits: that one was made on what was there before, and a row
+    /// or a card in its place may be another one by now. `None` before that part was ever drawn.
+    pub(crate) fn pressed<T: ?Sized>(&self, of: impl Fn(&Presented) -> Option<&T>) -> Option<&T> {
+        self.on_screen.as_deref().and_then(&of).or_else(|| self.presented.as_deref().and_then(&of))
     }
 
     /// Whether the window shows the page `surface` now: in the middle, or beside the chat.
@@ -263,23 +315,24 @@ impl WindowState {
     /// Forgets everything the window typed, selected or was told as the data root is emptied; the page it
     /// shows and its theme stay, and its chat returns to the new-chat slot. Returns what it had.
     pub(crate) fn reset_for_data_clear(&mut self) -> LeftInWindow {
-        let left = LeftInWindow {
-            parts: self.parts.forget(),
-            session: self.chat.as_ref().and_then(|chat| chat.session.clone()),
-        };
+        let left = LeftInWindow { parts: self.parts.forget(), chat: self.chat.clone() };
         self.page_composing = None;
         self.presented = None;
-        self.workspace_on_screen = None;
+        self.on_screen = None;
         self.job_error = None;
         self.leave_session();
         left
     }
 
-    /// The data root was not emptied after all: the window has what [`Self::reset_for_data_clear`] took.
-    pub(crate) fn return_after_data_clear(&mut self, left: LeftInWindow) {
-        self.parts = left.parts;
-        if let Some(chat) = self.chat.as_mut().filter(|chat| chat.session.is_none()) {
-            chat.session = left.session;
+    /// The data root was not emptied after all: the window has what [`Self::reset_for_data_clear`] took, beside
+    /// what it did since. It is back in its chat unless it went to another folder or chat, or `writes` in a new
+    /// one.
+    pub(crate) fn return_after_data_clear(&mut self, left: LeftInWindow, writes: bool) {
+        let stayed = left.other_folder(self.chat.as_ref()).is_none();
+        let LeftInWindow { parts, chat: was } = left;
+        self.parts.take_back(parts, stayed);
+        if let Some(chat) = self.chat.as_mut().filter(|chat| stayed && !writes && chat.session.is_none()) {
+            chat.session = was.and_then(|chat| chat.session);
         }
     }
 
@@ -294,7 +347,15 @@ impl WindowState {
 /// What a window had of the data root as a clear began to empty it.
 pub(crate) struct LeftInWindow {
     parts: WindowParts,
-    session: Option<SessionId>,
+    chat: Option<ChatSlot>,
+}
+
+impl LeftInWindow {
+    /// The folder the window was in and what it had of its page, when `now` it is in another one.
+    pub(crate) fn other_folder(&self, now: Option<&ChatSlot>) -> Option<(&WorkspaceId, &WorkspacePart)> {
+        let was = &self.chat.as_ref()?.workspace;
+        now.is_none_or(|now| now.workspace != *was).then_some((was, self.parts.workspace()))
+    }
 }
 
 /// The open windows.
@@ -395,7 +456,7 @@ impl WindowManager {
     /// `window` shows the settings `shown`: its next edit is based on them.
     pub(crate) fn settings_shown(&mut self, window: WindowId, shown: &Option<SettingsAuthority>) {
         if let Some(presented) = self.windows.get_mut(&window).and_then(|state| state.presented.as_mut()) {
-            presented.settings.clone_from(shown);
+            Arc::make_mut(presented).settings.clone_from(shown);
         }
     }
 

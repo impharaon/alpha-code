@@ -44,20 +44,23 @@ codepuppy-storage = { path = "crates/codepuppy-storage" }
 
 # External crates. Every anomalyco/rune crate shares one git URL and rev (E5), and stands here because a
 # package takes it that the baseline lets. `rune-kit-core` does not: it carries an upstream look.
+# `rune-markdown` is the parser alone.
 # Rune features: real window surfaces (Metal, WGSL, CPU fallback), the desktop shell, text editing
-# and input methods, selection, the accessibility tree and platform accessibility, embedded fonts.
+# and input methods, selection, the accessibility tree and platform accessibility, embedded fonts,
+# PNG (the letters of the system's emoji font are PNG pictures: without it they stay blank), AAT (the
+# spacing Apple's fonts give their letters: without it the system font is set too tight or too wide).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 raw-window-handle = "0.6"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "cpu-boot", "desktop-shell", "a11y-tree", "accessibility", "embedded-fonts", "text-edit", "text-selection", "virtual-list", "native-file-dialog"] }
-rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "cpu-boot", "desktop-shell", "a11y-tree", "accessibility", "embedded-fonts", "text-edit", "text-selection", "virtual-list", "native-file-dialog", "png", "aat"] }
 rune-objc = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 # Without its feeds, its transport and its keys: what we offer and what we trust is in our own signed manifest.
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["in-app"] }
 rune-headless = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 
 # The screen a terminal draws on: cells, colours, cursor, second screen and the lines above.
 vt100 = "0.18.1"

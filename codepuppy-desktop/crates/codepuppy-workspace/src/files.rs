@@ -129,7 +129,10 @@ impl From<StorageFailure> for FileFailure {
             StorageFailure::NotAFile => Self::NotAFile,
             StorageFailure::OutsideDataRoot => Self::Outside,
             StorageFailure::StorageFull => Self::Full,
-            StorageFailure::Interrupted | StorageFailure::Other => Self::Device,
+            StorageFailure::Interrupted
+            | StorageFailure::Unreadable
+            | StorageFailure::KeyStoreUnavailable
+            | StorageFailure::Other => Self::Device,
         }
     }
 }

@@ -171,7 +171,8 @@ pub struct CountingEngine {
     access: AtomicUsize,
     /// What that count was as each engine was started.
     started_with: Mutex<BTreeMap<EngineInstanceId, usize>>,
-    /// The starts, stops and disconnects of the engine that was warmed up, which are not counted.
+    /// The starts, stops and disconnects that are not counted: of the engine that was warmed up and what was
+    /// before it.
     warm_up: Mutex<[usize; 3]>,
 }
 
@@ -248,6 +249,12 @@ impl CountingEngine {
 
     pub fn disconnect_count(&self) -> usize {
         self.disconnects.load(Ordering::SeqCst) - self.warm_up.lock().unwrap()[2]
+    }
+
+    /// Counts from here on, as the next run of the application does that has this engine, too.
+    pub fn count_from_here(&self) {
+        let [stops, disconnects] = [&self.stops, &self.disconnects].map(|count| count.load(Ordering::SeqCst));
+        *self.warm_up.lock().unwrap() = [self.starts.lock().unwrap().len(), stops, disconnects];
     }
 }
 
@@ -384,6 +391,8 @@ impl BrowserOpener for RecordingBrowser {
 pub struct CountingKeys {
     keys: InMemoryMasterKeyStore,
     pub asked: AtomicUsize,
+    /// The user locked the key store: it gives nobody a key until it is opened again.
+    pub locked: AtomicBool,
     /// It holds the same key in every process, as the key store of one computer does.
     lasting: bool,
     /// Where its one key is kept, so that the next process finds the key this one made.
@@ -420,11 +429,16 @@ impl CountingKeys {
     pub fn asked(&self) -> usize {
         self.asked.load(Ordering::SeqCst)
     }
+
+    fn answers(&self) -> Result<(), SealError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.locked.load(Ordering::SeqCst) { Err(SealError::Unavailable) } else { Ok(()) }
+    }
 }
 
 impl MasterKeyStore for CountingKeys {
     fn load_key(&self, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.answers()?;
         if self.lasting {
             return self.keys.load_or_create_key(label, &CountingSecrets::default()).map(Some);
         }
@@ -433,7 +447,7 @@ impl MasterKeyStore for CountingKeys {
     }
 
     fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.answers()?;
         if self.lasting {
             return self.keys.load_or_create_key(label, &CountingSecrets::default());
         }
@@ -570,8 +584,7 @@ pub fn after_the_warm_up(host: &DesktopHost, outside: &Outside) {
     }
     assert_eq!(states, [RuntimeState::Ready]);
     engine_idles_out(host, outside);
-    let gone = [engine.start_count(), engine.stop_count(), engine.disconnect_count()];
-    *engine.warm_up.lock().unwrap() = gone;
+    engine.count_from_here();
 }
 
 /// Waits until the engine of `host` is gone again, as nobody wants anything of it: just past its limit, so

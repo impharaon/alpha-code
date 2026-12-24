@@ -323,6 +323,12 @@ fn channel_layout(data_root: Option<&Path>) -> Result<DataRootLayout, Compositio
     })
 }
 
+/// The layout of the data root this process claimed. The path it was given is not followed a second time:
+/// that may lead to another folder by then.
+fn claimed_layout(ownership: &RootOwnership) -> Result<DataRootLayout, CompositionError> {
+    channel_layout(Some(ownership.directory()))
+}
+
 /// A variable of this process's environment. Only the switches of the operator are read from it.
 fn process_variable(name: &str) -> Option<String> {
     std::env::var(name).ok()
@@ -340,14 +346,10 @@ fn engine_activator(
 }
 
 /// Builds the desktop host of a real window: the Production profile on this computer's key store,
-/// browser and network, for `instance`, this process as the one of the data root. Nothing of them is used
+/// browser and network, on the data root `instance` is this process's place on. Nothing of them is used
 /// before the first frame.
-pub fn production_host(
-    data_root: Option<&Path>,
-    workspace: Option<&Path>,
-    instance: RunningInstance,
-) -> Result<DesktopHost, LaunchError> {
-    let layout = channel_layout(data_root)?;
+pub fn production_host(workspace: Option<&Path>, instance: RunningInstance) -> Result<DesktopHost, LaunchError> {
+    let layout = claimed_layout(instance.ownership())?;
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let engine = engine_activator(&layout, &roots, instance.ownership())?;
     let mut seams = HostSeams::system(&layout, engine, |_| None)?;
@@ -374,7 +376,7 @@ pub(crate) fn application(
     // this process has ended, not before.
     let ownership = instance.ownership().clone();
     std::mem::forget(ownership.clone());
-    let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;
+    let host = production_host(options.workspace.as_deref(), instance)?;
     // A refused link changes nothing; the window still opens.
     hand_over_links(&host, &options.deep_links);
     hand_over_links(&host, later);
@@ -442,8 +444,8 @@ fn hand_over_links(host: &DesktopHost, links: &[String]) -> usize {
 /// Runs one headless frame of this build at the options' data root, with the options' links.
 /// It writes there, so it runs only while no other process does.
 pub fn headless_smoke(options: &LaunchOptions) -> Result<HeadlessSummary, LaunchError> {
-    let _owned = own_data_root(options)?;
-    let composition = run_at(options.data_root.as_deref())?;
+    let ownership = own_data_root(options)?;
+    let composition = compose(&claimed_layout(&ownership)?, &EngineStorageRoots::IsolatedUnderDataRoot)?;
     let host = desktop_host(&composition, options.workspace.as_deref())?;
     let refused_links = hand_over_links(&host, &options.deep_links);
     let window = host.open_window(FIRST_PAGE);
@@ -498,7 +500,7 @@ impl std::fmt::Display for EngineSummary {
 /// started beside the one of another process.
 pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchError> {
     let ownership = own_data_root(options)?;
-    let layout = channel_layout(options.data_root.as_deref())?;
+    let layout = claimed_layout(&ownership)?;
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = ManagedEngineActivator::bundled(&layout, &roots, process_variable, &ownership)?;
     let start = EngineStart {

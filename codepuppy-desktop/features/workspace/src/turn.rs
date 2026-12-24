@@ -75,7 +75,7 @@ pub enum TurnAction {
         path: Arc<str>,
         segment: usize,
     },
-    /// Go to the next changed block of the file, or to the one before.
+    /// Go to the next changed block of the file, or to the one before. At an end that is the one it is at.
     GoOn {
         path: Arc<str>,
         onwards: bool,
@@ -157,12 +157,8 @@ pub(crate) fn intent_action(turn: &TurnState, intent: UiIntent) -> Option<Featur
                 (DiffRow::Fold { opens: true, .. }, DiffPress::Open) => {
                     TurnAction::Unfold { path, segment: (*segment)? }
                 }
-                (DiffRow::Blocks { at, .. }, DiffPress::PreviousBlock) if *at > 0 => {
-                    TurnAction::GoOn { path, onwards: false }
-                }
-                (DiffRow::Blocks { at, count }, DiffPress::NextBlock) if at + 1 < *count => {
-                    TurnAction::GoOn { path, onwards: true }
-                }
+                (DiffRow::Blocks { .. }, DiffPress::PreviousBlock) => TurnAction::GoOn { path, onwards: false },
+                (DiffRow::Blocks { .. }, DiffPress::NextBlock) => TurnAction::GoOn { path, onwards: true },
                 _ => return None,
             }
         }

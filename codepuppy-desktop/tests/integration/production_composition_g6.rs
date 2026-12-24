@@ -2164,7 +2164,7 @@ fn the_application_itself_starts_on_the_production_profile() {
     let root = TempRoot::new("g6-application", BuildChannel::Dev);
     // The real seams of this computer. Building the host reads no key and opens no connection, and
     // nothing is written before a window is drawn.
-    let host = production_host(Some(&root.path), None, root.claim()).unwrap();
+    let host = production_host(None, root.claim()).unwrap();
     assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L0);
     for kind in ResourceKind::ALL {
         assert_eq!(host.resource_states(kind), []);

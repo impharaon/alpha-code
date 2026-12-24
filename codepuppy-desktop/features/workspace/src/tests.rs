@@ -1169,9 +1169,9 @@ fn the_changes_of_a_turn_say_what_they_are_and_every_part_of_them_does_one_thing
     let props = turn(shown());
     let whole = press(&mut runtime(view(&props), Locale::ZhCn), &row(0, DiffPress::Whole)).unwrap();
     assert_eq!(intent_action(&props, whole), Some(FeatureAction::OpenFile { path: path.to_string() }));
-    let on = TurnAction::GoOn { path: Arc::clone(&path), onwards: true };
-    assert_eq!(asked(shown(), &row(1, DiffPress::NextBlock)), Some(on));
-    assert_eq!(asked(shown(), &row(1, DiffPress::PreviousBlock)), None, "it is at the first one");
+    let on = |onwards| Some(TurnAction::GoOn { path: Arc::clone(&path), onwards });
+    assert_eq!(asked(shown(), &row(1, DiffPress::NextBlock)), on(true));
+    assert_eq!(asked(shown(), &row(1, DiffPress::PreviousBlock)), on(false), "it brings the first one into view again");
     let unfold = TurnAction::Unfold { path, segment: 0 };
     assert_eq!(asked(shown(), &row(2, DiffPress::Open)), Some(unfold));
     assert_eq!(asked(shown(), &row(5, DiffPress::Open)), None, "nobody knows these lines");

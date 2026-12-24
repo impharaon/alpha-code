@@ -151,6 +151,56 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `CollapsibleGroup::new(key, title)` | Anything folded under one line: `.detail(..) .meta(..) .children(..) .open_at_first()`. |
 | `ApprovalDockCard::new(key, title)` | What the engine asks: `.risk(..) .children(nodes![ApprovalTarget::new(key, target)]) .deny(..) .allow_once(..) .allow_always(..) .pending(..) .provenance(nodes![ApprovalProvenance::new(..)])`. |
 
+### Answers
+
+`Markdown::new(key, text)` draws what a model wrote: paragraphs, headings, lists, quotes, tables, links, and code in colours with a button that copies it. A selection goes over all of it and is copied as text, with the marks of lists and tabs between cells.
+
+```rust
+use codepuppy_ui::components::{Markdown, markdown_link};
+use codepuppy_ui::{Node, UiIntent, nodes};
+
+const ANSWER: &str = "chat/answer";
+
+fn answer(text: &str, is_streaming: bool) -> Node {
+    Markdown::new(ANSWER, text).streaming(is_streaming).into()
+}
+
+/// The address of the link that was pressed.
+fn link(text: &str, intent: &UiIntent) -> Option<String> {
+    match intent {
+        UiIntent::Choose { listbox: ANSWER, index } => markdown_link(text, *index),
+        _ => None,
+    }
+}
+
+let text = "See [the theme](src/theme.rs) or https://example.com.";
+assert_eq!(answer(text, true).validate(), Ok(()));
+let pressed = UiIntent::Choose { listbox: ANSWER, index: 0 };
+assert_eq!(link(text, &pressed).as_deref(), Some("src/theme.rs"));
+```
+
+- While `.streaming(true)` the page hands over the longer text and only the last block is made again; the blocks before it keep their place. An answer that did not change is not made again, so a page may hand over all it shows on every run. It is still laid out with the page: a page of many long answers hands over those in sight.
+- The page decides where a link leads: an address of the web, a `mailto:`, a file of the project (`docs/plan.md`, `src/main.rs:12`) or a place in the answer (`#..`).
+- It is at most 760 points wide, brings its room above and below, and is cut at 60 000 letters.
+
+Other than in the released client, on purpose: links have the colour they have in documents and not the blue of the browser; code has colours and a button that copies it; the boxes of tasks (`[x]`) and what a footnote says are shown as they were written, where the released client loses them. Missing: see the end.
+
+### Files
+
+| Component | Use |
+| --- | --- |
+| `Tree::new(key, label, rows, chosen)` | What lies in a folder, a `TreeRow` for every line in sight: `TreeRow::new(name).depth(1).meta("12 KB")`, `.folder(is_open)`, `.change("M", Tone::Warning)`. A press sends the index of the row; a folder is opened by the page, which then gives the rows in it. `.list()` for files without folders. |
+| `CodeView::new(key, label, code)` | A file with the numbers of its lines and a button that copies it: `.language("rs")`. It makes only the lines in sight. |
+| `ChangesHead::new(key, files, additions, deletions)` | The head over what a turn changed: `.sides(list, is_split, has_room) .all(press, is_open)`. |
+| `Node::Diff { key, label_message, rows }` | The changed files with their lines, under each other or in pairs beside each other: `DiffRow` by `DiffRow`, as the page has unfolded them. It sends `UiIntent::Diff { diff, row, press }`, and `UiIntent::Placed` with its width, by which the page offers the pairs. |
+| `PreviewFrame::new(key, title)` | The place of a file: `.status(Status::Success, "已校验") .isolated() .note(..) .children(..)`. |
+| `PreviewPicture::new(key, words, picture)` | A picture as a whole, never larger than it is. `.open(..)` is sent by a double press. |
+| `PreviewLoading::new(key)`, `PreviewCard::new(key, title)` | A file is being read: `.read(..) .cancel(..)`. Why it is not shown and what can be done: `.tone(..) .detail(..) .fact(..) .actions(buttons)`. |
+| `file_menu(key, [(FileAction::ZoomIn, press), ..])` | What can be done with the file, behind 「⋯」 in the row of the tabs: before and after it, its size, copying, opening elsewhere. `None` for a press says that it is at its end. |
+| `RailEmpty::new(key, RailPage::Changes, title)` | A page of the rail that has nothing to show: `.description(..) .actions(..)`. It stands at 30 % of the height the page has. |
+
+The preview has no bar for its size, its pages or a search, as in the released client: a document is drawn without the bar of its viewer, and its size is in the menu of the file. A frame, a card and `RailEmpty` fill the height of their place, so the page gives them one.
+
 ### Keys of the parts
 
 | Key | Of |
@@ -164,6 +214,10 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `{key}:cancel`, `{key}:submit`, `{key}:error` | The parts of a `Form`. |
 | `{key}:loading`, `{key}:failed`, `{key}:retry` | The phases of `async_boundary`. |
 | `{key}#{row}`, `{key}:head{column}` | A row and a head of a `DataTable`. |
+| `{key}:block{n}`, `{key}:block{n}:copy`, `{key}:link{n}` | A block of a `Markdown`, the button that copies its code, and a link by its number. |
+| `tree_row_key(key, "src/lib.rs")` | A row of a `Tree`. |
+| `{key}#{row}`, `diff_part_key(key, row, press)` | A row of a `Node::Diff`, and what is pressed on it. |
+| `all_files_key(key)`, `cancel_key(key)`, `{key}:copy` | The button for all files of a `ChangesHead`, the one that gives up a `PreviewLoading`, the one that copies a `CodeView`. |
 
 ## Colours and sizes
 
@@ -180,7 +234,7 @@ A page says what a thing is: `Tone`, `Ink`, `Risk`, `TextSize`. Only the frame o
 
 What the application does once for each window:
 
-1. `dress_app(App::new(spec))` opens it: thin letters as in the released client, and Tab stops at every control.
+1. `dress_app(App::new(spec))` opens it: letters as thin and as wide as in the released client, and Tab stops at every control.
 2. The view calls `theme.dress(cx)` on every run: the ring of the keyboard, the pointer, tooltips.
 3. The page is drawn with `render_node_in(&page, context, WindowParts { selected, slots: Some(&slots) }, dispatch)`. The `NativeSlots` of the window remember what is open, folded and sorted.
 4. `components::overlay_layer()` is the last child of the root. Without it no menu, dialog or toast is seen.
@@ -195,18 +249,21 @@ cargo build -p codepuppy-ui --example gallery --features rune/tooling --locked -
 "$CARGO_TARGET_DIR/debug/examples/gallery" --snap out.png --scene settings --settle --size 760x1000 --scale 2 --theme dark
 ```
 
-No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `nodes`.
+No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `answer`, `edges`, `written`, `nodes`, `changes`, `split`, `tree`, `code`, `excerpt`, `cards`, `picture`, `empty`.
 
 ## Not here
 
 | In the design system | State |
 | --- | --- |
-| `CodeBlock`, `CodeView`, `CopyButton`, `DiffViewer`, `Prose`, `Callout` | Come with Markdown and code. |
+| `CodeBlock` with a head, `Prose`, `Callout` | Missing. The preview of a Markdown file uses them, a page for reading 720 points wide. |
+| Comments on the lines of a change | Missing in `Node::Diff`: the released client writes them beside a line and sends them with the next message. |
+| Of an answer: drawn formulas, diagrams, charts, tables of data, callouts, pictures, places in a recording | Missing. A formula and a block of `mermaid`, `chart`, `datatable` or `callout` is shown as it was written, a picture is a link to it. |
+| Of an answer: lines of a paragraph evened out (`text-wrap: pretty`) | Missing. Rune evens out all texts of a window or none. |
+| The letters of `codepuppy-ui/base.css`: digits of one width, straight sixes and nines, PingFang's slanted comma | Only in answers. The released client has them on all its older pages: chat, home, composer, extensions. |
 | `ToolCallCard`, `TerminalView`, `ProvenanceBadge`, `ComposerSurface`, `AttachmentChip`, `QueuedInputsBar`, `ComposerTray` | The timeline and the composer. |
 | `AppShell`, `Avatar`, `ContextualSidebar`, `ResizableRail`, `SplitPane`, `StartupScreen` | The frame of the window. |
-| `Tree` | Missing. The panel of files uses it. |
-| `MediaPlayer`, `Timestamp`, `DocumentPreviewFrame` | Missing. The preview of a file uses them. |
+| `MediaPlayer` | Missing. The preview of sound and film uses it. |
 | `Chart`, `Sparkline`, `DiagramFrame` | Missing. The account's usage page, the menu of the rail and rich blocks of the chat use them. |
 | `SchemaForm` | `Form` and the fields draw it. Reading a schema and checking what was typed belongs to the feature that asks. |
-| `Combobox`, `HoverCard`, `DropZone` | Missing. No page of the released client uses them. |
+| `Combobox`, `HoverCard`, `DropZone`, `DiffViewer`, `Timestamp` | Missing. No page of the released client uses them; what a turn changed is `Node::Diff`. |
 | `DataTable`: rows that unfold, a CSV file | Missing. No page unfolds rows. The account's usage page and tables of the chat save a CSV file. |

@@ -369,7 +369,7 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
         assert_eq!(host.job_error(w1), None);
     }
     let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
-    let full = LaneLoad { waiting: PLACES - 1, running: 1, unread: 0, capacity: PLACES };
+    let full = LaneLoad { waiting: PLACES - 1, running: 1, unread: 0, capacity: PLACES, is_held: false };
     assert_eq!(load("decision"), full, "the diagnostics say which lane is full");
     // The automations have a lane of their own: a run is started while the decisions still wait.
     let staging = inbox.hold();

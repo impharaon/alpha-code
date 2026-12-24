@@ -1471,8 +1471,20 @@ pub fn ready_to_chat(world: &World, rt: &mut Runtime<WindowShell>, subject: &str
     press(rt, "models/picker");
     until(rt, "the platform's models", |rt| offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some());
     choose(rt, "models/picker-option-platform", "DeepSeek V4 Flash");
-    assert_eq!(host_of(rt).window_models(id_of(rt)).send_block, None);
+    // The platform's catalog lists it. Whether it runs, the engine says, which the open picker has just started.
+    until(rt, "the models of the engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
     go(rt, Surface::Conversation);
+}
+
+/// Whether `key` is that of the words of a message. An answer is drawn block by block, and those of the tests
+/// are of one paragraph.
+pub fn is_said(key: &str) -> bool {
+    key.starts_with("conversation/item-") && key.trim_end_matches(":block0").ends_with(":body")
+}
+
+/// The texts of the chat a window shows, from the first to the last.
+pub fn rows(rt: &Runtime<WindowShell>) -> Vec<String> {
+    drawn(rt).into_iter().filter(|(key, _)| is_said(key)).map(|row| row.1).collect()
 }
 
 /// Whether a row of the timeline on screen reads `text`.

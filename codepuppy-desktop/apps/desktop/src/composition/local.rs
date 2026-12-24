@@ -31,16 +31,17 @@ use codepuppy_permissions::directory_fence::{
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::CapabilityRule;
-use codepuppy_platform::fence::real_path;
+use codepuppy_platform::fence::{is_there, real_path};
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
-    FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, restat_directory,
-    xdg_environment,
+    ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
+    restat_directory, xdg_environment,
 };
 use codepuppy_preview::{
     AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
 };
 use codepuppy_settings::SettingsService;
+use codepuppy_storage::io::classify;
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, write_durable};
 use codepuppy_workspace::{
     DirectoryRequest, DomainError as WorkspaceError, IdentityOptions, MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR,
@@ -161,18 +162,19 @@ impl EngineProjects {
         Self(engine)
     }
 
-    /// See [`codepuppy_engine::project_of`]. None is started to say it.
-    pub fn name(&self, directory: &CanonicalDirectory) -> Option<ProjectId> {
+    /// What the engine that has `directory` open calls its project, or the next one to open it will. None is
+    /// started to say it, and none is held while the folder itself is looked at, which may never answer.
+    pub fn name(self, directory: &CanonicalDirectory) -> Option<ProjectId> {
         let demand = EngineDemand {
             policy: ActivationPolicy::OnEvent,
             reason: ActivationReason::RequiredHook,
             ..EngineDemand::user("permissions.project")
         };
-        let running = self.0.as_ref().and_then(|engine| Some((engine, engine.running_generation()?)));
-        let told = running.and_then(|(engine, generation)| {
-            engine.on_connection_of(generation, demand, |engine| codepuppy_engine::project_of(directory, Some(engine)))
+        let told = self.0.and_then(|engine| {
+            let running = engine.running_generation()?;
+            engine.on_connection_of(running, demand, |engine| codepuppy_engine::project_opened_by(engine, directory))?
         });
-        told.unwrap_or_else(|| codepuppy_engine::project_of(directory, None))
+        told.unwrap_or_else(|| codepuppy_engine::project_of(directory))
     }
 }
 
@@ -199,7 +201,9 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoo
     let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
     let credentials = CREDENTIAL_STORES.map(relative_path);
     let home = home.and_then(|home| Some(restat_directory(home.to_str()?).ok()?.canonical_dir));
-    let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), ProtectedRoots::with_home);
+    let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), |listed, home| {
+        listed.with_home(home).with_command(home, is_there)
+    });
     let pages = web_view_storage().and_then(|folder| CanonicalDirectory::new(folder.to_str()?).ok());
     pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(real_path)
 }
@@ -291,12 +295,12 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
 /// anew under that fence first, and gives up on that within five seconds itself.
 pub(crate) const FENCE_REVISION: Duration = Duration::from_secs(6);
 
-/// [`LocalDirectoryApprovals`] for a request of an engine that runs, which came from the folder
-/// `project`: the directories are opened in the fence of that engine too, and their rules are kept where
+/// [`LocalDirectoryApprovals`] for a request of an engine that runs, which calls the project it came from
+/// `engines`: the directories are opened in the fence of that engine too, and their rules are kept where
 /// its extension looks for them.
 pub struct ProjectDirectoryApprovals<'a> {
     pub local: LocalDirectoryApprovals<'a>,
-    pub project: Option<CanonicalDirectory>,
+    pub engines: Option<ProjectId>,
     /// `None` for a host without engines.
     pub engine: Option<Arc<LazyEngine>>,
 }
@@ -333,9 +337,7 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         scope: &ApprovalScope,
         rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        let projects = EngineProjects::new(self.engine.clone());
-        let engines = self.project.as_ref().and_then(|directory| projects.name(directory));
-        let partitions = partitions_of(scope, self.local.account.as_ref(), engines);
+        let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
         if partitions.is_empty() {
             return Err(MutationFailure::definite(StorageFailure::Other));
         }
@@ -554,17 +556,23 @@ impl MemoryContext {
     /// Whose memories were written here before, by this run or an earlier one: a project that is closed
     /// now may still have a chat that runs. `None` when nothing ever was.
     fn written_before(&self) -> Result<Option<Vec<MemoryContextKey>>, MutationFailure<StorageFailure>> {
-        let unlisted = || MutationFailure::definite(StorageFailure::Other);
+        let unlisted = |error: &io::Error| MutationFailure::definite(classify(error));
         let folder = match codepuppy_platform::directory_identity(&self.folder) {
             Ok(folder) => folder.canonical,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(unlisted()),
+            Err(error) => return Err(unlisted(&error)),
         };
-        let root = CanonicalDirectory::new(folder.to_string_lossy()).map_err(|_| unlisted())?;
+        let root = CanonicalDirectory::new(folder.to_string_lossy())
+            .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
         // Every one of them: a file that was passed over would go on telling what it holds.
         let all = BTreeMap::from([(String::new(), usize::MAX)]);
         let listed = codepuppy_platform::filesystem::list_tree_with_limits(&root, &BTreeSet::new(), &all, usize::MAX)
-            .map_err(|_| unlisted())?;
+            .map_err(|error| match error {
+            ContainmentError::Io(kind) => unlisted(&kind.into()),
+            ContainmentError::Missing | ContainmentError::Outside | ContainmentError::NotAFile => {
+                MutationFailure::definite(StorageFailure::Other)
+            }
+        })?;
         let key = |name: &str| match read_raw(&folder.join(name)) {
             Ok(RawReadOutcome::Bytes(bytes)) => MemoryContextKey::of_file(&String::from_utf8_lossy(&bytes)),
             _ => None,

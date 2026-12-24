@@ -635,7 +635,7 @@ impl DesktopHost {
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
             let mut props = core.settings_props(state, &settings, &core.window_models(window, &settings));
-            let drawn = state.pressed(|drawn| drawn.settings_page.as_ref());
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.settings());
             let drawn = drawn.filter(|drawn| drawn.props.section == props.section);
             let waiting = props.memory.candidates.clone();
             if let Some(drawn) = drawn {

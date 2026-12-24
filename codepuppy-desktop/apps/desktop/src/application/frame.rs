@@ -15,10 +15,20 @@ impl HostCore {
             workspace: state.chat.as_ref().map(|chat| chat.workspace.clone()),
             props: self.workspace_page_props(window, state),
         });
-        let settings_page = state.shows(Surface::Settings).then(|| PresentedSettings {
-            rules: state.parts.approvals().saved_rules().cloned(),
-            props: self.settings_props(state, &settings, &models),
-        });
+        let page = match state.summary.surface {
+            Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
+                rules: state.parts.approvals().saved_rules().cloned(),
+                props: self.settings_props(state, &settings, &models),
+            }))),
+            Surface::Models => {
+                Some(PresentedPage::Models(Box::new(self.models_props(window, state, &settings, &models))))
+            }
+            Surface::Customization => {
+                Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
+            }
+            Surface::Automations => Some(PresentedPage::Automations(Box::new(self.automation_props(state)))),
+            Surface::Conversation | Surface::Workspace | Surface::Account => None,
+        };
         let sidebar = self.sidebar(state);
         let drawing = Drawing {
             window,
@@ -26,7 +36,7 @@ impl HostCore {
             settings: &settings,
             models: &models,
             workspace: workspace.as_ref(),
-            settings_page: settings_page.as_ref().map(|page| &page.props),
+            page: page.as_ref(),
             sidebar: &sidebar,
         };
         let mut nodes: BTreeMap<Place, Node> =
@@ -34,7 +44,7 @@ impl HostCore {
         if let Some((field, preedit)) = &state.page_composing {
             nodes.values_mut().for_each(|node| show_composition(node, field, preedit));
         }
-        Some(Places { nodes, workspace, settings_page, sidebar })
+        Some(Places { nodes, workspace, page, sidebar })
     }
 
     /// What the avatar shows and is read as.
@@ -63,7 +73,7 @@ impl HostCore {
 struct Places {
     nodes: BTreeMap<Place, Node>,
     workspace: Option<PresentedWorkspace>,
-    settings_page: Option<PresentedSettings>,
+    page: Option<PresentedPage>,
     sidebar: Sidebar,
 }
 
@@ -183,7 +193,7 @@ impl DesktopHost {
             chats,
             sidebar: places.sidebar,
             workspace: places.workspace,
-            settings_page: places.settings_page,
+            page: places.page,
         }));
         state.rendered_generation = generation;
         state.is_changed = false;

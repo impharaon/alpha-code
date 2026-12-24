@@ -908,7 +908,13 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            feature_customization::intent_action(&core.customization_props(window, state), intent)
+            let mut props = core.customization_props(window, state);
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.customization());
+            if let Some(drawn) = drawn {
+                // What was typed counts as it is now.
+                props = feature_customization::ViewProps { import_path: props.import_path, ..drawn.clone() };
+            }
+            feature_customization::intent_action(&props, intent)
         };
         match action {
             Some(action) => self.customization_action(window, action),

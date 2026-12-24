@@ -46,8 +46,35 @@ pub struct PresentedWorkspace {
     pub props: feature_workspace::ViewProps,
 }
 
-/// The settings page a window drew. A press on a row of a list means the entry drawn there, whatever another
-/// window changed since.
+/// What the page of a window was drawn from, where a press finds what it is about by a row or by what is
+/// shown in detail. It means the entry drawn there, whatever another window changed since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresentedPage {
+    Settings(Box<PresentedSettings>),
+    Models(Box<feature_models::ViewProps>),
+    Customization(Box<feature_customization::ViewProps>),
+    Automations(Box<feature_automation::ViewProps>),
+}
+
+impl PresentedPage {
+    pub(crate) fn settings(&self) -> Option<&PresentedSettings> {
+        if let Self::Settings(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn models(&self) -> Option<&feature_models::ViewProps> {
+        if let Self::Models(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn customization(&self) -> Option<&feature_customization::ViewProps> {
+        if let Self::Customization(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn automations(&self) -> Option<&feature_automation::ViewProps> {
+        if let Self::Automations(page) = self { Some(page) } else { None }
+    }
+}
+
+/// The settings page a window drew.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresentedSettings {
     /// The rules it listed, with where they are saved; `None` until they were read.
@@ -80,8 +107,8 @@ pub struct Presented {
     pub sidebar: Sidebar,
     /// What the rail beside the chat was drawn from while it was open.
     pub workspace: Option<PresentedWorkspace>,
-    /// What the settings page was drawn from while the window showed it.
-    pub settings_page: Option<PresentedSettings>,
+    /// What the page in the middle was drawn from; `None` for one whose presses do not go by it.
+    pub page: Option<PresentedPage>,
 }
 
 impl Presented {

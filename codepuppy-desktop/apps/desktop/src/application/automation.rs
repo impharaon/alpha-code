@@ -754,7 +754,14 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            feature_automation::intent_action(&core.automation_props(state), intent)
+            let mut props = core.automation_props(state);
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.automations());
+            if let Some(drawn) = drawn {
+                // What was typed counts as it is now.
+                let (new_task, changed_task) = (props.new_task, props.changed_task);
+                props = feature_automation::ViewProps { new_task, changed_task, ..drawn.clone() };
+            }
+            feature_automation::intent_action(&props, intent)
         };
         match action {
             Some(action) => self.automation_action(window, action),
@@ -2132,6 +2139,36 @@ mod tests {
         world.pass(FOLLOW_EVERY);
         drive(&host, "the turn", runs_now);
         assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+    }
+
+    /// A window shows the first task when the one it had is gone. What was pressed before it drew that is
+    /// about the one that was there.
+    #[test]
+    fn a_task_another_window_deleted_does_not_take_the_next_one_with_it() {
+        let world = World::new("deleted-elsewhere").with_hourly();
+        let host = world.start();
+        let (first, mut rt) = open(&host);
+        let task = AutomationTask {
+            id: AutomationId::new("other").unwrap(),
+            ..host.automation_snapshot().unwrap().tasks[0].clone()
+        };
+        host.upsert_automation(task.clone()).unwrap();
+        let (second, mut other) = open(&host);
+        for window in [first, second] {
+            host.automation_action(window, AutomationAction::Select(task.id.clone())).unwrap();
+        }
+        redraw(&mut other);
+        let (x, y) = other.find("automation/delete").unwrap();
+
+        press(&mut rt, "automation/delete");
+        rest(&host);
+        other.pointer_down(x, y);
+        other.pointer_up(x, y);
+        redraw(&mut other);
+        rest(&host);
+        let left: Vec<_> = host.automation_snapshot().unwrap().tasks.into_iter().map(|task| task.id).collect();
+        assert_eq!((left, host.job_error(first)), (vec![hourly()], None));
+        assert!(host.job_error(second).is_some(), "it was gone");
     }
 
     /// The chat goes on with what it began with. The run does not begin beside it, and its page says why.

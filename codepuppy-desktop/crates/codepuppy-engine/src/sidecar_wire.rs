@@ -8,7 +8,7 @@
 //!
 //! - Family 1 (`SidecarControlMessage`, host ⇄ sidecar lifecycle). The start, stop and
 //!   credential commands carry the TypeScript `SidecarControlMessage` body verbatim, `type`
-//!   included, so `parseSidecarCommand` (`packages/ui-mac/src/main/sidecar-protocol.ts`) accepts
+//!   included, so `parseSidecarCommand` (`packages/ext/host/main/sidecar-protocol.ts`) accepts
 //!   it; the envelope kind stays the native routing name. The other family-1 messages still
 //!   carry native bodies. The envelope `requestId` is the correlation id of requests such as the
 //!   write probe.
@@ -31,6 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::PathBuf;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, EngineGeneration, HostCodeAttemptId, IdError, PackageId, ServerEndpoint,
@@ -714,6 +715,27 @@ impl HostNotice {
 pub struct SidecarReady {
     pub listen_url: ServerEndpoint,
     pub engine_version: String,
+    pub runtime: EngineRuntime,
+}
+
+/// What a running engine says it runs in and is, from the inside.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineRuntime {
+    /// The version of its Node.
+    pub node: String,
+    /// The program of its process.
+    pub program: PathBuf,
+    /// Which build of a packaged engine it is.
+    pub build: Option<EngineBuild>,
+}
+
+/// One build of the packaged engine, and through what it asks models.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineBuild {
+    pub build_id: String,
+    pub sdk_mode: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

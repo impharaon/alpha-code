@@ -35,7 +35,7 @@ import {
   type ProviderKeyState,
   type ProviderKeyStatus,
 } from "../../services/models"
-import { byokEngineId } from "../../../shared/codepuppy-model-types"
+import { byokEngineId } from "../../../../../ext/host/shared/codepuppy-model-types"
 import { settingsStore, type SettingsStore } from "../settings"
 import { keySourceText, multiplierText, windowText } from "./models-format"
 

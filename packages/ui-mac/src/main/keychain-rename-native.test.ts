@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { FENCE_ADDON_ARCHS, FENCE_ADDON_KEYCHAIN_SOURCE, buildFenceAddon } from "../../scripts/build-fence-addon"
+import { FENCE_ADDON_ARCHS, FENCE_ADDON_KEYCHAIN_SOURCE, buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 
 const SOURCE = readFileSync(FENCE_ADDON_KEYCHAIN_SOURCE, "utf8")
 

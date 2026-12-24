@@ -12,12 +12,12 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { engineAuthorization } from "./engine-authorization"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
+import { engineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { engineClient } from "./engine-client"
 import { createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
-import { engineProjectTrust } from "./engine-project-trust"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const PASSWORD = "cp-l5-mcp-oauth"
@@ -111,7 +111,7 @@ const previousCwd = process.cwd()
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const slot = engineSlot(sandbox, "mcp-oauth")
   // Location-scoped observation only: read the real MCP inventory and execute the positive control.
   const observer = join(sandbox.root, "oauth-observer")

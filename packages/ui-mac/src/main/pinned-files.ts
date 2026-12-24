@@ -5,10 +5,10 @@ import { chmod, lstat, mkdir, realpath, rename } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, sep } from "node:path"
 import type { EnsurePinnedFileResult, PinnedFileId, PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
 import type { DownloadFailureEvidence, PinnedFileDelivery } from "../../../util/src/codepuppy-connector-launch"
-import { CODEPUPPY_GITHUB_RELAY_HOST } from "../shared/codepuppy-config"
+import { CODEPUPPY_GITHUB_RELAY_HOST } from "../../../ext/host/shared/codepuppy-config"
 import { sanitizeTransportError, writeChunksChecked } from "./codepuppy-artifact-download"
 import { resourcesRoot } from "./runtime-resources"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 /** Same acceptance rules as domestic-cloud-connectivity §4.11.1's relay parser. */
 export function parsePinnedFiles(value: unknown): PinnedFiles {

@@ -1,6 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
-import { fenceRealpath, processFenceRulesCover, type ConfigFenceRule, type ProcessFenceWriteRule } from "./process-fence-profile"
+import { fenceRealpath, processFenceRulesCover, type ConfigFenceRule, type ProcessFenceWriteRule } from "../../../ext/host/main/process-fence-profile"
 
 type HomebrewNode = { path: string; realPath: string; dev: string; ino: string }
 export type HomebrewInstallation = {

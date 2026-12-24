@@ -1,16 +1,16 @@
-import { initialModelPrewarmRequest } from "../../src/main/sidecar-location-prewarm"
-import { installExecutionHost } from "../../src/main/execution-host"
+import { initialModelPrewarmRequest } from "../../../ext/host/main/sidecar-location-prewarm"
+import { installExecutionHost } from "../../../ext/host/main/execution-host"
 import { readFileSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { createRuntimePluginHost, bindRuntimePluginHost } from "@opencode/plugin/codepuppy-runtime-plugins"
-import { createHostCodeRequester } from "../../src/main/host-code-requester"
-import { installRuntimePluginResolveGuard } from "../../src/main/host-code-resolve-guard"
-import { buildEngineServerOptions } from "../../src/main/engine-server-options"
-import { HOST_CODE_TIMING, type EnginePurpose } from "../../src/shared/host-code"
-import type { ExtensionRuntimeSnapshotV1 } from "../../src/shared/extension-runtime-snapshot"
-import { engineAuthorization, withEngineAuthorization } from "../../src/main/engine-authorization"
-import { awaitPluginInventory, EXT_READY_DEADLINE_MS } from "../../src/main/sidecar-ext-ready"
+import { createHostCodeRequester } from "../../../ext/host/main/host-code-requester"
+import { installRuntimePluginResolveGuard } from "../../../ext/host/main/host-code-resolve-guard"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { HOST_CODE_TIMING, type EnginePurpose } from "../../../ext/host/shared/host-code"
+import type { ExtensionRuntimeSnapshotV1 } from "../../../ext/host/shared/extension-runtime-snapshot"
+import { engineAuthorization, withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { awaitPluginInventory, EXT_READY_DEADLINE_MS } from "../../../ext/host/main/sidecar-ext-ready"
 
 // Scenario driver: actual production engine entry and admission/checkpoint modules; Bun IPC replaces only parentPort.
 const input = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as {
@@ -54,7 +54,7 @@ const execution = await installExecutionHost({
   originalProxyEnvironment: {},
   post() {},
 })
-const { startEngine } = await import("../../engine/engine-embed")
+const { startEngine } = await import("../../../ext/engine/engine-embed")
 const engine = await startEngine(
   buildEngineServerOptions({
     hostname: "127.0.0.1",

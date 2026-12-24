@@ -30,7 +30,7 @@ import { readFileSync, existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
-import { BYOK_ADAPTERS } from "../src/main/byok-adapters"
+import { BYOK_ADAPTERS } from "../../ext/host/main/byok-adapters"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CATALOG = join(HERE, "..", "src", "main", "codepuppy-models.json")

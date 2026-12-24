@@ -3,7 +3,7 @@
 // `t24-parity-manifest.json` holds the claims. This file proves them on the files of this checkout: every
 // denominator (surfaces, IPC names, menus, shortcuts, operating-system callbacks, authorities) is read from
 // its live source, every native symbol from Rust code without its comments and tests, and a claim never
-// ranks above what its tests can show. `check.ts` runs it in the gate. A shallow clone has nothing to compare an
+// ranks above what the one test shows that it is proven by. `check.ts` runs it in the gate. A shallow clone has nothing to compare an
 // old commit with: there the manifest is held to the files alone. A full one that lacks such a commit fails.
 //
 //   bun scripts/native-architecture/verify-t24-parity.ts [--json]
@@ -11,56 +11,84 @@ import { execFileSync } from "node:child_process"
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { isDeepStrictEqual } from "node:util"
 import { SHORTCUTS } from "../../packages/ui-mac/src/renderer/features/settings/keybinds"
 import { codepuppyDesktopMenu } from "../../packages/ui-mac/src/shared/desktop-menu-policy"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
+import { type Engine, otherPackage, reportProblems, type Subject } from "../native-package/benchmarks"
+import { G10_BENCHMARKS, G10_EVIDENCE } from "./g10"
+import { isOfReplaced, receiptOf, RECORDS } from "./records"
+import {
+  AUTHORITIES,
+  type Binding,
+  CALLBACKS,
+  COMMANDS as COMMAND_BINDINGS,
+  COMPONENTS,
+  CORRECTIONS,
+  ENGINE_SIDE,
+  IPC,
+  type Proof as Shows,
+  type Reason,
+  SURFACES,
+  UPSTREAM,
+} from "./t24-bindings"
 import manifestJson from "./t24-parity-manifest.json"
+import { functionBody, registeredTests } from "./ts-tests"
 import { hasCommit as commitIn } from "./upstream-inventory"
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
 const NATIVE = "codepuppy-desktop"
 const REGISTRY = "docs/architecture/codepuppy-authority-registry.json"
 const BASELINE = "scripts/native-architecture/baseline/architecture.json"
-const READINESS_FOLDER = "docs/verification/2026-12-22-c6-t24-t25-t26-readiness"
-const READINESS = `${READINESS_FOLDER}/readiness-report.json`
+export const READINESS = receiptOf("readiness-report.json")
+const READINESS_FOLDER = dirname(READINESS)
+/** The manifest inside the candidate, as G10 keeps it beside its release: it says which engine that package has. */
+export const RUNTIME = `${G10_EVIDENCE}/release/runtime-manifest.json`
 /** The commit whose readiness report split the authorities and said what EP-14 corrects. Later reports replace it. */
 const REPORTED_AT = "939bd1ecc0d04e5f42c2b8a9c4b4ed92c54cbe9f"
 const COMMANDS = `${NATIVE}/crates/codepuppy-ui/src/commands.rs`
+/** What runs in the engine or in the sidecar that hosts it. The older client is a package of its own and no part of either. */
+const IN_THE_ENGINE = /^packages\/(ext\/(engine|host)|(?!ui-mac\/)[^/]+\/src)\//
 const LEVELS = ["②", "③", "④", "⑤", "⑥", "⑦"] as const
 const STATUSES = ["verified", "partial-with-gap", "justified-not-applicable"] as const
 /** What a test that drives an engine started from this checkout names (`tests/support/candidate.rs`). */
 const REPOSITORY_ENGINE = "Machine::new"
+/** One built package. Another platform, engine or build is another one, and what one showed or measured says nothing of the other. */
+type Package = { [name in keyof Subject]?: unknown }
 /**
  * What runs against a built candidate, by the very test (`file::name`): the level that shows (`evidenceLevels` of the report), and the
  * evidence it leaves. A claim of ⑥ or ⑦ has to cite one of them. Another test beside it runs on no candidate.
  */
 const CANDIDATE_RUNS: Record<
   string,
-  { level: Level; evidence: string; of: (facts: any) => { passed: boolean; commit: unknown } }
+  { level: Level; evidence: string; of: (facts: any) => { passed: boolean; on: Package | undefined } }
 > = {
   [`${NATIVE}/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one`]:
     {
       level: "⑥",
-      evidence: `${READINESS_FOLDER}/t22-evidence.json`,
-      of: (facts) => ({ passed: facts.status === "passed", commit: facts.candidate?.sourceCommit }),
+      evidence: receiptOf("t22-evidence.json"),
+      of: (facts) => ({ passed: facts.status === "passed", on: facts.candidate }),
     },
   // G10 judges every run of the report.
   [`${NATIVE}/tests/scenarios/candidate_runtime_benchmarks.rs::a_run_measures_every_duration_and_counts_every_invariant_as_zero`]:
     {
       level: "⑥",
-      evidence: `${READINESS_FOLDER}/t25-benchmarks.json`,
-      of: (facts) => ({ passed: facts.raw?.length > 0, commit: facts.candidate?.sourceCommit }),
+      evidence: G10_BENCHMARKS,
+      of: (facts) => ({ passed: facts.raw?.length > 0, on: facts.candidate }),
     },
-  // The program asks the detached candidate for this file and is one run as a whole.
+  // The program asks the detached candidate for this file and is one run as a whole (`PROGRAMS`).
   "scripts/native-package/verify-candidate.ts::codepuppy-identity.md": {
     level: "⑦",
-    evidence: "docs/verification/2026-12-22-t09-t23-candidate-g10/g10-evidence.json",
+    evidence: `${G10_EVIDENCE}/g10-evidence.json`,
     of: ({ platforms }) => ({
       passed: /^verified-/.test(platforms?.["macOS-arm64"]?.status ?? ""),
-      commit: platforms?.["macOS-arm64"]?.candidate?.sourceCommit,
+      on: platforms?.["macOS-arm64"]?.candidate,
     }),
   },
 }
+
+/** The programs of this repository that are cited like a test, and the function that is the run. */
+const PROGRAMS: Record<string, string> = { "scripts/native-package/verify-candidate.ts::codepuppy-identity.md": "main" }
 
 /** The capabilities S4-2 names, by family. Each needs an entry of its own, whatever IPC names it covers. */
 export const IPC_FAMILIES = {
@@ -129,6 +157,8 @@ type Proof = {
   nativeSourceFiles: string[]
   requiredSymbols: string[]
   verificationTests: string[]
+  /** The one of them that shows the level. The others say more about the entry and count for no level. */
+  provenBy?: string
   evidenceLevel: string
   status: string
   gap?: string
@@ -171,6 +201,7 @@ type Authority = {
   nativeSourceFiles?: string[]
   requiredSymbols?: string[]
   verificationTests?: string[]
+  provenBy?: string
 }
 type Correction = { id: string; corrects: Fact[]; correction: string; requires: Citation[]; authorities: string[] }
 
@@ -271,6 +302,7 @@ function withoutComments(source: string, language: "rust" | "ts", blankStrings =
 }
 
 /** The product code of a Rust file: no comments, and no item that only a test build has. */
+const scriptCode = once((file: string) => withoutComments(text(file), "ts"))
 const productCode = once((file: string) => {
   let code = withoutComments(text(file), "rust")
   const shape = withoutComments(text(file), "rust", true)
@@ -324,7 +356,15 @@ const crates = once(
 type TestProof = { ceiling: Level } | { error: string }
 
 /** `ofTrait`: a method somebody else calls, such as the host on a port or the compiler on a guard that is dropped. */
-type TestFn = { name: string; owner: string; ofTrait: boolean; module: string; code: string }
+type TestFn = {
+  name: string
+  owner: string
+  ofTrait: boolean
+  module: string
+  code: string
+  /** Its body with its literals, which name what a page shows, and without its own name, which is only a claim. */
+  says: string
+}
 
 /** What a `use` brings in, one name at a time: `a::{b, c::*}` is `a::b` and `a::c::*`. */
 function imported(tree: string): string[] {
@@ -351,6 +391,7 @@ function imported(tree: string): string[] {
 /** The functions of a Rust file that only tests run, each with its type and module, and what every module imports. */
 const testCode = once((file: string) => {
   const code = withoutComments(text(file), "rust", true)
+  const says = withoutComments(text(file), "rust")
   const product = isTestSource(file) ? "" : productCode(file)
   const items = [...code.matchAll(/\b(mod|impl|fn)\b([^;{}]*)\{/g)].map((found) => {
     let end = found.index + found[0].length
@@ -380,6 +421,7 @@ const testCode = once((file: string) => {
         ofTrait: / for /.test(owner?.head ?? ""),
         module: moduleAt(item.start),
         code: code.slice(item.start, item.end),
+        says: says.slice(code.indexOf("{", item.start), item.end),
       },
     ]
   })
@@ -401,7 +443,7 @@ const testCode = once((file: string) => {
  * calls there and in `tests/support`. Two helpers of one name are told apart by what the module of the caller imports, for `World` of
  * one support file starts the Production host and that of another does not. A name nobody finds is left out, which can only lower a level.
  */
-function reachedBy(file: string, name: string): string {
+function reachedBy(file: string, name: string): TestFn[] {
   const { support } = testCode(file)
   const seen = new Set<TestFn>()
   const types = new Map<string, { file: string; module: string }>()
@@ -456,7 +498,7 @@ function reachedBy(file: string, name: string): string {
     for (const [key, home] of [...types])
       visit(home, (fn) => fn.owner === key.split(" ")[2] && (fn.ofTrait || methods.has(fn.name)))
   }
-  return [...seen].map((fn) => fn.code).join("\n")
+  return [...seen]
 }
 
 /** The host as the application starts it. `compose` alone, or another profile, is a host over a test's own environment. */
@@ -466,27 +508,68 @@ const WINDOW = /\bWindowShell\b|\.open_window\(/
 const REAL_PART =
   /\bDesktopHost\b|\bcompose\w*\(|\bfs::|\b(?:Temp)?(?:Root|Dir)::|\bCommand::new\(|\bProcessSpec::|\bManagedChild::|\bthread::|\b(?:Tcp|Unix)(?:Listener|Stream)\b/
 
+/** The bodies of what `file::name` stands for in TypeScript: the tests registered under a title with that name, or a program's run. */
+const scriptBodies = once((test: string): string[] => {
+  const [file, name] = [test.slice(0, test.indexOf("::")), test.slice(test.indexOf("::") + 2)]
+  if (PROGRAMS[test]) return [functionBody(text(file), join(ROOT, file), PROGRAMS[test])].filter(Boolean)
+  return testsOf(file)
+    .filter((registered) => registered.name.includes(name))
+    .map((registered) => registered.body)
+})
+const testsOf = once((file: string) => registeredTests(text(file), join(ROOT, file)))
+
 /** The highest level a test can show, by where it stands and what it drives (`evidenceLevels` of the report). */
 const testProof = once((test: string): TestProof => {
   const split = test.indexOf("::")
   const [file, name] = split < 0 ? [test, ""] : [test.slice(0, split), test.slice(split + 2)]
   if (!name) return { error: `${test} names no test` }
   if (!isFile(file)) return { error: `test file ${file} does not exist` }
-  if (/\.tsx?$/.test(file)) {
-    return withoutComments(text(file), "ts").includes(name)
-      ? { ceiling: "②" }
-      : { error: `test ${name} is not in ${file}` }
-  }
+  if (/\.tsx?$/.test(file))
+    return scriptBodies(test).length ? { ceiling: "②" } : { error: `test ${name} is not in ${file}` }
   const code = withoutComments(text(file), "rust")
   const found = new RegExp(`((?:#\\[[^\\]]*\\]\\s*)+)(?:pub(?:\\([^)]*\\))?\\s+)?fn\\s+${name}\\s*\\(`).exec(code)
   if (!found || !/#\[test\]/.test(found[1]!)) return { error: `test ${name} is not in ${file}` }
   if (/#\[ignore/.test(found[1]!)) return { error: `test ${name} in ${file} is ignored` }
   if (file.startsWith(`${NATIVE}/tests/contracts/`) || file.startsWith(`${NATIVE}/features/`)) return { ceiling: "②" }
   const reached = reachedBy(file, name)
+    .map((fn) => fn.code)
+    .join("\n")
   if (PRODUCTION.test(reached) && WINDOW.test(reached))
     return { ceiling: reached.includes(REPOSITORY_ENGINE) ? "⑤" : "④" }
   return { ceiling: WINDOW.test(reached) || REAL_PART.test(reached) ? "③" : "②" }
 })
+
+/** What the test `file::name` says of what it drives, body by body: its own, or that of the step `inside` it runs. */
+const bodiesOf = once((test: string) =>
+  once((inside: string | undefined): string[] => {
+    const [file, name] = [test.slice(0, test.indexOf("::")), test.slice(test.indexOf("::") + 2)]
+    if (/\.tsx?$/.test(file)) return scriptBodies(test).map((body) => withoutComments(body, "ts"))
+    return reachedBy(file, name)
+      .filter((fn) => !inside || fn.name === inside)
+      .map((fn) => fn.says)
+  }),
+)
+
+/** Whether `test` says `word`. The rows and their mutations ask the same again and again. */
+export const says = (test: string, word: string) => wordsOf(test)(word)
+const wordsOf = once((test: string) => once((word: string) => names(bodiesOf(test)(undefined).join("\n"), word)))
+
+/** What of `proof` the body it is about does not do, in the order it is stated, or null. Lines are broken as the formatter likes. */
+function unshown(test: string, { in: step, says: wanted }: Shows): string | null {
+  const plain = (code: string) => code.replace(/\s+/g, " ")
+  const own = step ?? test.slice(test.indexOf("::") + 2)
+  const bodies = bodiesOf(test)(/\.tsx?::/.test(test) ? undefined : own).map(plain)
+  if (!bodies.length) return `a step ${own}`
+  const missing = bodies.map((body) => {
+    let from = 0
+    return wanted.find((said) => {
+      const at = body.indexOf(plain(said), from)
+      from = at + plain(said).length
+      return at < 0
+    })
+  })
+  return missing.includes(undefined) ? null : `\`${missing[0]}\`${step ? ` in ${step}` : ""}`
+}
 
 const rank = (level: string) => LEVELS.indexOf(level as Level)
 
@@ -506,6 +589,8 @@ const treeOf = once((object: string) => {
   }
 })
 const measured = once((_: "report"): any => json(READINESS).candidate)
+/** What is wrong with a measured report. The rows and their mutations read the same one again and again. */
+const measuredProblems = once((report: any): string[] => reportProblems(report))
 
 /**
  * The candidate the readiness report measured, and whether its product sources are still those of this commit. The ids of the two trees
@@ -513,25 +598,86 @@ const measured = once((_: "report"): any => json(READINESS).candidate)
  * product goes on after a candidate, which is no error: the claims stay those of that candidate, and whoever reads the summary sees
  * that it is not the product of today.
  */
-const candidate = once((_: "report") => ({
-  sourceCommit: String(measured("report")?.sourceCommit),
-  current: PRODUCT.every((path) => measured("report")?.productTrees?.[path] === treeOf(`HEAD:${path}`)),
-}))
+const candidate = once((_: "report") => {
+  const current = PRODUCT.every((path) => measured("report")?.productTrees?.[path] === treeOf(`HEAD:${path}`))
+  return {
+    sourceCommit: String(measured("report")?.sourceCommit),
+    bundleSha256: String(measured("report")?.bundleSha256),
+    current,
+    /** What the runs of the package say of the code of this checkout. Of a package built from it they say nothing. */
+    codeEvidence: current ? "reused: the product trees are equal" : "none: the product trees differ",
+  }
+})
 
 /** What is wrong with the candidate the report names. Where its commit is at hand, the trees are held to it. */
 function candidateErrors(said: any): string[] {
-  const { sourceCommit, productTrees } = said ?? {}
+  const { sourceCommit, productTrees, bundleSha256 } = said ?? {}
   const malformed = [
     ["sourceCommit", sourceCommit],
     ...PRODUCT.map((path) => [`productTrees["${path}"]`, productTrees?.[path]]),
   ].filter(([, id]) => typeof id !== "string" || !/^[0-9a-f]{40}$/.test(id))
-  if (malformed.length)
-    return malformed.map(([name, id]) => `candidate.${name} of ${READINESS} is ${id}, which is no git id`)
-  if (!hasCommit(sourceCommit)) return []
-  return PRODUCT.filter((path) => productTrees[path] !== treeOf(`${sourceCommit}:${path}`)).map(
-    (path) =>
-      `candidate.productTrees["${path}"] is ${productTrees[path]}, and that of ${sourceCommit} is ${treeOf(`${sourceCommit}:${path}`)}`,
-  )
+  const errors = malformed.map(([name, id]) => `candidate.${name} of ${READINESS} is ${id}, which is no git id`)
+  for (const name of ["platform", "engine"])
+    if (blank(said?.[name])) errors.push(`candidate.${name} of ${READINESS} is ${said?.[name]}, which names none`)
+  if (typeof bundleSha256 !== "string" || !/^[0-9a-f]{64}$/.test(bundleSha256))
+    errors.push(`candidate.bundleSha256 of ${READINESS} is ${bundleSha256}, which is no digest of a package`)
+  if (errors.length) return errors
+  return [
+    ...packageErrors(said),
+    ...(hasCommit(sourceCommit) ? PRODUCT : [])
+      .filter((path) => productTrees[path] !== treeOf(`${sourceCommit}:${path}`))
+      .map(
+        (path) =>
+          `candidate.productTrees["${path}"] is ${productTrees[path]}, and that of ${sourceCommit} is ${treeOf(`${sourceCommit}:${path}`)}`,
+      ),
+  ]
+}
+
+/**
+ * That everything run on a candidate was run on the package `said`, with the engine that is inside of it, and that the report repeats
+ * its numbers as they were measured. There is one measured report, the one G10 judges: whatever repeats a number takes it from there.
+ */
+export function packageErrors(said: Package, read: (file: string) => any = json): string[] {
+  const errors: string[] = []
+  const inside = ({ engine, buildId, sdkMode, sourceCommit }: Engine & Package) =>
+    ({ ...said, engine, buildId, sdkMode, sourceCommit }) as Package
+  for (const [evidence, on] of [
+    ...Object.values(CANDIDATE_RUNS).map(({ evidence, of }) => [evidence, of(read(evidence)).on] as const),
+    [RUNTIME, inside(read(RUNTIME))] as const,
+  ])
+    for (const { name, is, not } of otherPackage(on, said))
+      errors.push(`${evidence} is of the ${name} ${is}, and ${READINESS} speaks of ${not}`)
+
+  const { benchmarks } = read(READINESS)
+  if (`${READINESS_FOLDER}/${benchmarks.file}` !== G10_BENCHMARKS)
+    errors.push(`${READINESS} takes its numbers from ${benchmarks.file}, and the measured report is ${G10_BENCHMARKS}`)
+  const matrix = read(G10_BENCHMARKS)
+  for (const problem of measuredProblems(matrix)) errors.push(`${G10_BENCHMARKS} ${problem}`)
+  const p50 = (times: Record<string, any>) =>
+    Object.fromEntries(
+      Object.entries(times).map(([name, time]) => [
+        name,
+        typeof time === "string" ? time : Math.round(time.p50 * 10) / 10,
+      ]),
+    )
+  const repeated: unknown[] = matrix.cells.map((cell: any) => ({
+    population: cell.population,
+    start: cell.start,
+    runs: cell.runs,
+    failures: cell.failures,
+    timeouts: cell.timeouts,
+    p50Ms: p50(cell.durationsMs),
+    loopbackObservedP50Ms: p50(cell.loopbackObservedMs),
+    invariantsAllZero: Object.values(cell.zeroPerRun)
+      .flat()
+      .every((count) => count === 0),
+  }))
+  if (benchmarks.cells.length !== repeated.length || benchmarks.runs !== matrix.raw.length)
+    errors.push(`${READINESS} has other cells or runs than ${G10_BENCHMARKS}`)
+  for (const [at, cell] of repeated.entries())
+    if (!isDeepStrictEqual(cell, benchmarks.cells[at]))
+      errors.push(`benchmarks.cells/${at} of ${READINESS} is not what ${G10_BENCHMARKS} measured`)
+  return errors
 }
 
 type History = { shallow: boolean; has: (commit: string) => boolean; landed: (change: string) => boolean }
@@ -555,12 +701,12 @@ export function missingHistory(
   ]
 }
 
-/** The level `test` showed on the candidate built from `commit`, or null: it runs on none, it failed, or it ran on another one. */
-export function shownOnCandidate(test: string, commit: string, read: (file: string) => any = json): Level | null {
+/** The level `test` showed on the package `said`, or null: it runs on none, it failed, or it ran on another one. */
+export function shownOnCandidate(test: string, said: Package, read: (file: string) => any = json): Level | null {
   const run = CANDIDATE_RUNS[test]
   if (!run || !isFile(run.evidence)) return null
-  const ran = run.of(read(run.evidence))
-  return ran.passed && ran.commit === commit ? run.level : null
+  const { passed, on } = run.of(read(run.evidence))
+  return passed && on && otherPackage(on, said).length === 0 ? run.level : null
 }
 
 const jsonAt = once((object: string): any => JSON.parse(git("show", object)))
@@ -676,13 +822,32 @@ export const authorityClasses = once((_: "report") =>
       )
     : null,
 )
+/** The group of the authority `id`. One that was registered after that report was in none of its groups. */
+export const classOf = (id: string) => {
+  const classes = authorityClasses("report")
+  return classes && (classes.get(id) ?? "other")
+}
 
 // ── the checks ───────────────────────────────────────────────────────────────────────────────
 
 type Report = (message: string) => void
 
 const blank = (value: unknown) => typeof value !== "string" || value.trim().length === 0
-const list = (value: unknown): string[] => (Array.isArray(value) ? value : [])
+const list = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((member) => typeof member === "string") : []
+/** The lists whose members are a file and what is in it. Those of every other list are texts. */
+const SOURCES = ["consumers", "probes", "facts", "corrects", "requires"]
+/** The list `field` of a row that cannot do without one: it is there, something is in it, and nothing of that is blank. */
+function needed<Row extends object, Field extends keyof Row & string>(row: Row, field: Field, report: Report) {
+  const value = row[field] as unknown
+  const members = (Array.isArray(value) ? value : []) as Extract<NonNullable<Row[Field]>, unknown[]>
+  if (members.length === 0) report(`has no ${field}`)
+  const whole = members.filter((member) =>
+    SOURCES.includes(field) ? typeof member === "object" && member !== null : !blank(member),
+  )
+  if (whole.length < members.length) report(`has an empty member in its ${field}`)
+  return whole as typeof members
+}
 
 function pointer(document: any, path: string): unknown {
   return path
@@ -698,7 +863,9 @@ function pointer(document: any, path: string): unknown {
 }
 
 function checkFact(fact: Fact, report: Report): void {
-  if (!isFile(fact.file)) return report(`cites ${fact.file}, which does not exist`)
+  if (blank(fact.file) || !isFile(fact.file)) return report(`cites ${fact.file}, which does not exist`)
+  if (!fact.at && isOfReplaced(fact.file)) return report(`cites ${fact.file}, which another record replaced`)
+  if (typeof fact.pointer !== "string") return report(`cites ${fact.file} and does not say where in it`)
   if (fact.at && !hasCommit(fact.at)) {
     if (!isShallow("clone")) report(`cites ${fact.file} at ${fact.at}, and this repository has no such commit`)
     return
@@ -711,25 +878,30 @@ function checkFact(fact: Fact, report: Report): void {
   }
 }
 
-function checkCitation({ file, contains }: Citation, report: Report): void {
-  if (!isFile(file)) return report(`cites ${file}, which does not exist`)
-  if (list(contains).length === 0) return report(`cites ${file} without saying what it holds`)
-  const code = file.endsWith(".rs")
-    ? productCode(file)
-    : /\.tsx?$/.test(file)
-      ? withoutComments(text(file), "ts")
-      : text(file)
-  for (const symbol of contains) if (!names(code, symbol)) report(`does not find \`${symbol}\` in ${file}`)
+function checkCitation(citation: Citation, report: Report): void {
+  const { file } = citation
+  if (blank(file) || !isFile(file)) return report(`cites ${file}, which does not exist`)
+  if (isOfReplaced(file)) return report(`cites ${file}, which another record replaced`)
+  const code = file.endsWith(".rs") ? productCode(file) : /\.tsx?$/.test(file) ? scriptCode(file) : text(file)
+  for (const symbol of needed(citation, "contains", (message) => report(`cites ${file}, which ${message}`)))
+    if (!names(code, symbol)) report(`does not find \`${symbol}\` in ${file}`)
 }
 
-/** The native files, symbols and tests of a claim, and that its level is one the tests can show. */
-function checkNative(proof: Partial<Proof> & { evidenceLevel: string }, report: Report): void {
-  const files = list(proof.nativeSourceFiles)
-  const symbols = list(proof.requiredSymbols)
-  const tests = list(proof.verificationTests)
-  if (files.length === 0) report("names no native source file")
-  if (symbols.length === 0) report("names no native symbol")
-  if (tests.length === 0) report("names no test")
+/** That every source `wanted` is cited with what it has to hold there. */
+function checkCited(wanted: Citation[], cited: Citation[], report: Report): void {
+  for (const { file, contains } of wanted)
+    for (const name of contains)
+      if (!cited.some((citation) => citation.file === file && list(citation.contains).includes(name)))
+        report(`does not cite \`${name}\` of ${file}, which it rests on`)
+}
+
+type Claim = Partial<Proof> & { evidenceLevel: string; nativeCounterpart?: "none" }
+
+/** The native files, symbols and tests of a claim, and that the one test it is proven by shows `shows` and its level. */
+function checkNative(proof: Claim, shows: Shows | undefined, report: Report): void {
+  const files = needed(proof, "nativeSourceFiles", report)
+  const symbols = needed(proof, "requiredSymbols", report)
+  const tests = needed(proof, "verificationTests", report)
   const found = new Set<string>()
   for (const file of files) {
     if (!isFile(file)) report(`names native source file ${file}, which does not exist`)
@@ -743,23 +915,27 @@ function checkNative(proof: Partial<Proof> & { evidenceLevel: string }, report: 
   }
   for (const symbol of symbols)
     if (!found.has(symbol)) report(`does not find native symbol \`${symbol}\` in ${files.join(", ")}`)
-  let ceiling = -1
   for (const test of tests) {
     const result = testProof(test)
     if ("error" in result) report(`has a broken test reference: ${result.error}`)
-    else {
-      const shown = shownOnCandidate(test, candidate("report").sourceCommit)
-      ceiling = Math.max(ceiling, rank(result.ceiling), shown ? rank(shown) : -1)
-    }
   }
   if (rank(proof.evidenceLevel) < 0)
     return report(`has evidence level ${proof.evidenceLevel}, which is none of ${LEVELS.join("")}`)
-  if (ceiling >= 0 && rank(proof.evidenceLevel) > ceiling)
-    report(`claims ${proof.evidenceLevel}, and its tests show no more than ${LEVELS[ceiling]}`)
+  // Nothing native stands for it, so no test proves that anything does.
+  if (proof.nativeCounterpart === "none") return
+  const by = proof.provenBy
+  if (!by || !tests.includes(by)) return report(`is proven by ${by}, which is none of its tests`)
+  const result = testProof(by)
+  if ("error" in result) return
+  const missing = shows ? unshown(by, shows) : "what its binding does not state"
+  if (missing) report(`is proven by ${by}, which does not have ${missing}`)
+  const shown = shownOnCandidate(by, measured("report")) ?? result.ceiling
+  if (rank(proof.evidenceLevel) > rank(shown))
+    report(`claims ${proof.evidenceLevel}, and ${by} shows no more than ${shown}`)
 }
 
-function checkEntry(entry: Entry, report: Report): void {
-  checkNative(entry, report)
+function checkEntry(entry: Entry, shows: Shows | undefined, report: Report): void {
+  checkNative(entry, shows, report)
   const home = crates("all").get(entry.nativeOwnerCrate)
   if (!home) report(`names owner crate ${entry.nativeOwnerCrate}, which is no member of the native workspace`)
   else if (!list(entry.nativeSourceFiles).some((file) => file.startsWith(`${home}/`)))
@@ -768,15 +944,133 @@ function checkEntry(entry: Entry, report: Report): void {
   if (entry.status === "partial-with-gap" && blank(entry.gap)) report("is partial and does not say what is missing")
   if (entry.status === "justified-not-applicable" && blank(entry.justification))
     report("does not apply and does not say why")
+  const excused =
+    entry.status === "justified-not-applicable" || list((entry as Partial<IpcEntry>).inProcessChannels).length
+  if (!excused && !blank(entry.justification)) report("gives a justification for nothing it leaves out")
   if (entry.status === "verified" && !blank(entry.gap)) report("is verified and still states a gap")
   if (entry.nativeCounterpart === "none") {
     if (entry.status !== "partial-with-gap" || entry.evidenceLevel !== "②")
       report("has no native counterpart and claims more than a gap at ②")
+    if (entry.provenBy) report(`has no native counterpart and is proven by ${entry.provenBy}`)
     if (list(entry.absentInNative).length === 0) report("has no native counterpart and names nothing that is absent")
   }
   for (const symbol of list(entry.absentInNative)) {
     const file = nativeProductFiles("all").find((file) => has(file, symbol))
     if (file) report(`says the native desktop has no \`${symbol}\`, and ${file} has it`)
+  }
+}
+
+/** A word that stands where a reason will be. */
+const PLACEHOLDER =
+  /\b(?:tbd|tbc|todo|fixme|wip|xxx|n\/?a|placeholder|lorem)\b|待定|待补|待办|待填|待写|稍后补|后续补|同上/i
+
+/** That a row gives the reasons it owes, and that each is one and about the row: it says the word this row is about. */
+function checkReasons(row: Partial<Record<Reason, string>>, says: Binding["says"], report: Report): void {
+  for (const field of ["gap", "justification", "closure", "hold", "correction"] as const) {
+    const reason = row[field]
+    const word = says?.[field]
+    if (blank(reason)) {
+      if (word) report(`does not give its ${field}, which is about ${word}`)
+      continue
+    }
+    if (PLACEHOLDER.test(reason!)) report(`has \`${reason}\` as its ${field}, which is a placeholder and no reason`)
+    else if (!word) report(`gives a ${field}, and its binding does not say what that is about`)
+    else if (!reason!.includes(word)) report(`gives a ${field} that does not speak of ${word}: ${reason}`)
+  }
+}
+
+const ITEM = /\b(?:fn|struct|enum|trait|const(?!\s+fn\b)|static|type|mod)\s+(\w+)/g
+/** Where the product defines each name: an item, or a variant in its enum. */
+const definitions = once((_: "all") => {
+  const items = new Map<string, Set<string>>()
+  const variants = new Map<string, Set<string>>()
+  const add = (to: Map<string, Set<string>>, name: string, file: string) => {
+    if (!to.has(name)) to.set(name, new Set())
+    to.get(name)!.add(file)
+  }
+  for (const file of nativeProductFiles("all")) {
+    const code = productCode(file)
+    for (const [, name] of code.matchAll(ITEM)) add(items, name!, file)
+    const shape = withoutComments(code, "rust", true)
+    for (const found of shape.matchAll(/\benum\s+\w+[^;{}]*\{/g)) {
+      let depth = 0
+      let head = true
+      for (let at = found.index + found[0].length; at < shape.length && depth >= 0; at++) {
+        const char = shape[at]!
+        if (head && depth === 0 && /[A-Z]/.test(char)) {
+          add(variants, /^\w+/.exec(shape.slice(at))![0], file)
+          head = false
+        }
+        if ("([{".includes(char)) depth++
+        if (")]}".includes(char)) depth--
+        if (char === "," && depth === 0) head = true
+      }
+    }
+  }
+  return { items, variants }
+})
+/** The product files that define `name`: as an item or a variant, or by the literal that says a name of the wire or of a file. */
+const definers = once((name: string): string[] => {
+  const { items, variants } = definitions("all")
+  if (!IDENTIFIER.test(name)) return nativeProductFiles("all").filter((file) => productCode(file).includes(`"${name}"`))
+  return [...(items.get(name) ?? variants.get(name) ?? [])]
+})
+
+/** That a row stands for what its id says: its action, the crate that owns it, the tests that drive it and its reasons. */
+function checkBinding(
+  row: Partial<Entry>,
+  binding: Binding | undefined,
+  crate: string | undefined,
+  report: Report,
+): void {
+  if (!binding) return report("has no binding")
+  const { action, seen = [] } = binding
+  checkReasons(row, binding.says, report)
+  const absent = list(row.absentInNative)
+  for (const name of binding.absent ?? [])
+    if (!absent.includes(name)) report(`does not say that \`${name}\` is absent, which is what would close its gap`)
+  for (const name of absent)
+    if (!binding.absent?.includes(name)) report(`says that \`${name}\` is absent, which is nothing of its own`)
+  if (row.nativeCounterpart === "none") {
+    if (!absent.includes(action)) report(`does not say that \`${action}\` is absent, which is what would do it`)
+  } else {
+    if (!list(row.requiredSymbols).includes(action)) report(`does not name \`${action}\`, which is what does it`)
+    const home = crates("all").get(crate ?? "")
+    const defined = definers(action)
+    const own = list(row.nativeSourceFiles).filter((file) => home && file.startsWith(`${home}/`))
+    if (!own.some((file) => defined.includes(file)))
+      report(
+        `has \`${action}\` done by ${crate}, and no file it cites there defines it (${defined.join(", ") || "nothing"} does)`,
+      )
+  }
+  // What the test it is proven by has to show is stated in full. Any other one is about the row when it says one of its words.
+  for (const test of list(row.verificationTests)) {
+    if (test === row.provenBy || "error" in testProof(test)) continue
+    if (![action, ...seen].some((word) => says(test, word)))
+      report(`cites ${test}, which says none of ${[action, ...seen].join(", ")}`)
+  }
+}
+
+/** That a row claims the `live` names of its id, all of them and no other, and that no other row of the section may claim one. */
+function checkPublished(
+  id: string,
+  claimed: string[],
+  live: readonly string[],
+  bindings: Record<string, Binding>,
+  field: "published" | "native",
+  report: Report,
+): void {
+  const owns = (row: string, name: string) => {
+    const binding = bindings[row]!
+    return binding[field] ? binding[field].test(name) : name === row
+  }
+  if (!bindings[id]) return
+  for (const name of live)
+    if (owns(id, name) && !claimed.includes(name)) report(`does not claim ${name}, which is its own`)
+  for (const name of claimed) {
+    const owners = Object.keys(bindings).filter((row) => owns(row, name))
+    if (!owners.includes(id)) report(`claims ${name}, which belongs to ${owners.join(", ") || "no row"}`)
+    else if (owners.length > 1) report(`claims ${name}, and so may ${owners.filter((row) => row !== id).join(", ")}`)
   }
 }
 
@@ -794,6 +1088,7 @@ function checkCover(what: string, live: readonly string[], claimed: string[], er
 function checkEntries<T extends Entry>(
   section: string,
   entries: T[],
+  bindings: Record<string, Binding>,
   errors: string[],
   more?: (entry: T, report: Report) => void,
 ): void {
@@ -802,7 +1097,8 @@ function checkEntries<T extends Entry>(
     const report: Report = (message) => errors.push(`${section} ${entry.id} ${message}`)
     if (seen.has(entry.id)) report("is there twice")
     seen.add(entry.id)
-    checkEntry(entry, report)
+    checkEntry(entry, bindings[entry.id]?.proof, report)
+    checkBinding(entry, bindings[entry.id], entry.nativeOwnerCrate, report)
     more?.(entry, report)
   }
 }
@@ -820,15 +1116,68 @@ function checkUpstream(groups: UpstreamGroup[], errors: string[]): void {
     groups.flatMap((group) => list(group.planComponents)),
     errors,
   )
-  checkEntries("upstream group", groups, errors, (group, report) => {
+  checkEntries("upstream group", groups, UPSTREAM, errors, (group, report) => {
     if (blank(group.component)) report("does not name its upstream component")
     if (blank(group.hold)) report("does not say what holds or replaces it")
-    if (list(group.consumers).length === 0) report("cites no consumer")
-    if (list(group.probes).length + list(group.facts).length === 0) report("cites no probe or recorded fact")
-    for (const citation of [...group.consumers, ...group.probes]) checkCitation(citation, report)
-    for (const fact of group.facts) checkFact(fact, report)
+    const consumers = needed(group, "consumers", report)
+    const probes = needed(group, "probes", report)
+    const facts = needed(group, "facts", report)
+    for (const citation of [...consumers, ...probes]) checkCitation(citation, report)
+    for (const fact of facts) checkFact(fact, report)
+    checkEvidenceOf({ ...group, consumers, probes, facts }, report)
   })
 }
+
+/** What the group stands for, where it is used and what probed it are about its own components. */
+function checkEvidenceOf(group: UpstreamGroup, report: Report): void {
+  const own = UPSTREAM[group.id as keyof typeof UPSTREAM]
+  if (!own) return
+  if (!blank(group.component) && !group.component.includes(own.component))
+    report(`calls its component ${group.component}, and it is ${own.component}`)
+  checkCited(own.consumers, group.consumers, report)
+  for (const { file } of group.consumers)
+    if (!own.consumers.some((consumer) => consumer.file === file))
+      report(`cites ${file} as its consumer, which is about another component`)
+  for (const [what, place, files] of [
+    ["probe", own.probes, group.probes.map(({ file }) => file)],
+    ["recorded fact", own.facts, group.facts.map(({ file, pointer }) => `${file}#${pointer}`)],
+  ] as const)
+    for (const file of files)
+      if (!place.test(file)) report(`cites ${file} as its ${what}, which is about another component`)
+
+  // Each component is there by its own manifest or pin, and no manifest of another group's component is.
+  const shown = (file: string, name: string) =>
+    group.probes.some((probe) => probe.file === file && list(probe.contains).includes(name)) ||
+    group.facts.some((fact) => fact.file === file && fact.pointer === name)
+  for (const [component, { group: home, file, names: name }] of Object.entries(COMPONENTS)) {
+    const claimed = list(group.planComponents).includes(component)
+    if (claimed && home !== group.id) report(`holds ${component}, which belongs to ${home}`)
+    else if (!claimed && home === group.id) report(`does not hold ${component}, which is its own`)
+    else if (claimed && !shown(file, name)) report(`holds ${component} and does not cite ${name} of ${file}`)
+    else if (home !== group.id && shown(file, name))
+      report(`cites ${name}, the source of ${component}, which belongs to ${home}`)
+  }
+}
+
+/** Where the plan's components are upstream and what the policy makes of them, against which the bindings themselves are held. */
+const componentErrors = once((_: "live"): string[] => {
+  const policy = json(BASELINE)
+  return Object.entries(COMPONENTS)
+    .flatMap(([component, { file, names: path }]) => {
+      if (!file.endsWith("upstream-rust-inventory.json"))
+        return pointer(json(file), path) ? [] : [`${component} has no ${path} in ${file}`]
+      const found = json(file).manifests.find((manifest: any) => manifest.path === path)?.package
+      if (found !== component && found !== `opencode-${component}`)
+        return [`${component} is not the package of ${path} but ${found}`]
+      const engineOnly = path.startsWith("packages/ai-rs/")
+      return policy[engineOnly ? "engine_process_only" : "forbidden_ui_closure"].includes(found)
+        ? []
+        : [
+            `${component} is not kept out of the desktop by ${engineOnly ? "engine_process_only" : "forbidden_ui_closure"}`,
+          ]
+    })
+    .map((message) => `upstream component ${message}`)
+})
 
 /** Nothing of the upstream desktop is linked into the native one, and none of its names is on a page. */
 const upstreamLeaks = once((_: "live"): string[] => {
@@ -850,7 +1199,22 @@ const upstreamLeaks = once((_: "live"): string[] => {
   return found
 })
 
-function checkAuthorities(rows: Authority[], errors: string[]): void {
+/** Whether the pull request `change` added `name` to `file`: its definition, or the word where it is no name of an item. */
+const brings = once((change: string) =>
+  once((file: string) => {
+    const added = batch(change)?.get(file) ?? ""
+    return once((name: string) =>
+      definitions("all").items.has(name)
+        ? [...added.matchAll(ITEM)].some(([, item]) => item === name)
+        : names(added, name),
+    )
+  }),
+)
+/** The pull requests of batches 1 to 3B: what one of them brought has to be credited to it. A later change can be credited like them. */
+const BATCHES = ["#2058", "#2060", "#2062", "#2063"]
+
+/** `corrected` are the authorities an EP-14 correction is about. */
+function checkAuthorities(rows: Authority[], corrected: Set<string>, errors: string[]): void {
   const active = activeAuthorities("live")
   const ids = active.map((entry) => entry.id)
   checkCover(
@@ -859,33 +1223,44 @@ function checkAuthorities(rows: Authority[], errors: string[]): void {
     rows.map((row) => row.id),
     errors,
   )
+  const { writers } = json(BASELINE)
   const { codepuppyBindings, engineExtensionBindings } = json(BASELINE).authority
+  const roles = new Map<string, string>(
+    [codepuppyBindings, engineExtensionBindings].flatMap((bindings) =>
+      Object.entries<string[]>(bindings).flatMap(([role, ids]) => ids.map((id) => [id, role] as const)),
+    ),
+  )
   const bound = [codepuppyBindings, engineExtensionBindings].flatMap((bindings) =>
     Object.values(bindings).flat(),
   ) as string[]
   checkCover("authority binding", ids, bound, errors)
-  const classes = authorityClasses("report")
   for (const row of rows) {
     const report: Report = (message) => errors.push(`authority ${row.id} ${message}`)
     const entry = active.find((entry) => entry.id === row.id)
     if (!entry) continue
-    if (classes && classes.get(row.id) !== row.class)
-      report(`is classed ${row.class} and the readiness report makes it ${classes.get(row.id)}`)
+    const left = classOf(row.id)
+    if (left && left !== row.class) report(`is classed ${row.class} and the readiness report makes it ${left}`)
     // The proof the registry itself names, on the engine's side.
     if (!isFile(entry.mechanism.file)) report(`has its mechanism in ${entry.mechanism.file}, which does not exist`)
-    if (list(entry.tests).length === 0) report("has no registered test")
+    if (!entry.tests?.length) report("has no registered test")
     for (const test of entry.tests) {
       const result = testProof(`${test.file}::${test.name}`)
       if ("error" in result) report(`has a broken registered proof: ${result.error}`)
     }
-    if (row.proofSide === "native") checkNative(row, report)
-    else if (row.proofSide !== "engine-ts") report(`has proof side ${row.proofSide}`)
+    const binding = AUTHORITIES[row.id]
+    if (row.proofSide === "native") {
+      checkNative(row, binding?.proof, report)
+      checkBinding(row, binding, binding?.crate ?? writers[roles.get(row.id) ?? ""], report)
+    } else if (row.proofSide !== "engine-ts") report(`has proof side ${row.proofSide}`)
     else {
       if (row.evidenceLevel !== "②")
         report(`claims ${row.evidenceLevel} for the native desktop with TypeScript proofs only`)
       if (blank(row.gap)) report("has no native proof and does not say what is open")
-      if (row.nativeSourceFiles || row.requiredSymbols || row.verificationTests)
+      if (row.nativeSourceFiles || row.requiredSymbols || row.verificationTests || row.provenBy)
         report("cites native proofs and is not on the native side")
+      checkReasons(row, binding?.says ?? { gap: ENGINE_SIDE }, report)
+      if (row.gap?.includes(ENGINE_SIDE) && !IN_THE_ENGINE.test(entry.mechanism.file))
+        report(`says that ${entry.mechanism.file} runs in the engine, which is no source of a package`)
     }
     if (row.class === "previously-gapped") {
       if (blank(row.closure)) report("had a gap and does not say what became of it")
@@ -897,15 +1272,23 @@ function checkAuthorities(rows: Authority[], errors: string[]): void {
       ...list(row.nativeSourceFiles).map((file): [string, string[]] => [file, list(row.requiredSymbols)]),
       ...list(row.verificationTests).map((test): [string, string[]] => [test.split("::")[0]!, [test.split("::")[1]!]]),
     ]
+    if (list(row.closedBy).length && row.class !== "previously-gapped" && !corrected.has(row.id))
+      report(`credits ${row.closedBy!.join(", ")}, and had no gap to close`)
+    // What a batch brought is credited to it: a symbol or a test of the row that it added.
+    if ((row.class === "previously-gapped" || corrected.has(row.id)) && row.proofSide === "native")
+      for (const change of BATCHES) {
+        const brought = cited.flatMap(([file, wanted]) => wanted.filter(brings(change)(file)))
+        if (brought.length && !list(row.closedBy).includes(change))
+          report(`does not credit ${change}, which added ${brought[0]}`)
+      }
     for (const change of list(row.closedBy)) {
-      if (!/^#20(58|60|62|63)$/.test(change)) {
-        report(`credits ${change}, which is no batch of 1 to 3B`)
+      if (!/^#[1-9]\d*$/.test(change)) {
+        report(`credits ${change}, which is no pull request`)
         continue
       }
-      const added = batch(change)
-      if (!added) {
+      if (!batch(change)) {
         if (!isShallow("clone")) report(`credits ${change}, and this checkout has no such commit`)
-      } else if (!cited.some(([file, wanted]) => wanted.some((name) => names(added.get(file) ?? "", name))))
+      } else if (!cited.some(([file, wanted]) => wanted.some(brings(change)(file))))
         report(`credits ${change}, which added none of its symbols or tests`)
     }
   }
@@ -921,10 +1304,22 @@ function checkCorrections(corrections: Correction[], authorities: Authority[], e
   for (const correction of corrections) {
     const report: Report = (message) => errors.push(`EP-14 correction ${correction.id} ${message}`)
     if (blank(correction.correction)) report("does not say what is corrected")
-    if (list(correction.requires).length === 0) report("cites no source")
-    for (const fact of correction.corrects) checkFact(fact, report)
-    for (const citation of correction.requires) checkCitation(citation, report)
-    for (const id of correction.authorities) {
+    const corrects = needed(correction, "corrects", report)
+    const requires = needed(correction, "requires", report)
+    const about = needed(correction, "authorities", report)
+    const binding = CORRECTIONS[correction.id]
+    checkReasons(correction, { correction: binding?.says }, report)
+    for (const { pointer: at } of corrects) {
+      const id = /\[id=(.+?)\]/.exec(at)?.[1]
+      if (id && !about.includes(id)) report(`corrects what was said of ${id}, and is about ${about.join(", ")}`)
+      if (binding && !binding.corrects.includes(at)) report(`corrects ${at}, which is not what it is about`)
+    }
+    for (const at of binding?.corrects ?? [])
+      if (!corrects.some((fact) => fact.pointer === at)) report(`does not say what was said at ${at}`)
+    checkCited(binding?.requires ?? [], requires, report)
+    for (const fact of corrects) checkFact(fact, report)
+    for (const citation of requires) checkCitation(citation, report)
+    for (const id of about) {
       if (!authorities.some((row) => row.id === id && row.proofSide === "native"))
         report(`is about ${id}, which has no native proof`)
     }
@@ -952,7 +1347,7 @@ export function verifyT24Parity(manifestOverride?: T24Manifest, said: unknown = 
     manifest.surfaces.map((entry) => entry.id),
     errors,
   )
-  checkEntries("surface", manifest.surfaces, errors)
+  checkEntries("surface", manifest.surfaces, SURFACES, errors)
 
   const families = Object.entries(IPC_FAMILIES).flatMap(([family, names]) =>
     names.map((name) => [`ipc.${name}`, family] as const),
@@ -969,20 +1364,25 @@ export function verifyT24Parity(manifestOverride?: T24Manifest, said: unknown = 
     manifest.ipc.flatMap((entry) => list(entry.channels)),
     errors,
   )
-  checkEntries("IPC capability", manifest.ipc, errors, (entry, report) => {
+  const published = [...legacyChannels("live"), ...manifest.ipc.flatMap((entry) => list(entry.legacySourceFiles))]
+  checkEntries("IPC capability", manifest.ipc, IPC, errors, (entry, report) => {
+    const claimed = [...list(entry.channels), ...list(entry.legacySourceFiles)]
+    checkPublished(entry.id, claimed, published, IPC, "published", report)
     if (new Map<string, string>(families).get(entry.id) !== entry.family) report(`is in family ${entry.family}`)
     const unserved = list(entry.unservedChannels)
+    const open = IPC[entry.id]?.unserved ?? 0
+    if (unserved.length !== open) report(`leaves ${unserved.length} channels unserved, and its binding counts ${open}`)
     for (const channel of unserved)
-      if (!entry.channels.includes(channel)) report(`leaves ${channel} unserved, which is not among its channels`)
+      if (!list(entry.channels).includes(channel)) report(`leaves ${channel} unserved, which is not among its channels`)
     if (unserved.length && entry.status === "verified") report(`is verified and leaves ${unserved.join(", ")} unserved`)
     const inProcess = list(entry.inProcessChannels)
     for (const channel of inProcess) {
-      if (!entry.channels.includes(channel)) report(`has ${channel} in process, which is not among its channels`)
+      if (!list(entry.channels).includes(channel)) report(`has ${channel} in process, which is not among its channels`)
       if (unserved.includes(channel)) report(`has ${channel} both unserved and in process`)
     }
     if (inProcess.length && blank(entry.justification)) report(`needs no ${inProcess.join(", ")} and does not say why`)
     // Where no IPC name leads to a capability, the published file that carries it stands for it.
-    if (entry.channels.length === 0 && list(entry.legacySourceFiles).length === 0)
+    if (list(entry.channels).length === 0 && list(entry.legacySourceFiles).length === 0)
       report("names neither an IPC channel nor a published source")
     for (const file of list(entry.legacySourceFiles))
       if (!isFile(file)) report(`names published source ${file}, which does not exist`)
@@ -1002,10 +1402,19 @@ export function verifyT24Parity(manifestOverride?: T24Manifest, said: unknown = 
     manifest.commands.flatMap((entry) => list(entry.nativeCommands)),
     errors,
   )
-  checkEntries("command", manifest.commands, errors, (entry, report) => {
+  checkEntries("command", manifest.commands, COMMAND_BINDINGS, errors, (entry, report) => {
+    checkPublished(entry.id, list(entry.legacyIds), legacyCommands("live"), COMMAND_BINDINGS, "published", report)
+    checkPublished(
+      entry.id,
+      list(entry.nativeCommands).map((variant) => commands.get(variant)?.id ?? variant),
+      [...commands.values()].map((command) => command.id),
+      COMMAND_BINDINGS,
+      "native",
+      report,
+    )
     if (entry.status !== "verified") return
-    for (const id of entry.legacyIds.filter((id) => chords.has(id))) {
-      const native = entry.nativeCommands.map((variant) => commands.get(variant)?.chord)
+    for (const id of list(entry.legacyIds).filter((id) => chords.has(id))) {
+      const native = list(entry.nativeCommands).map((variant) => commands.get(variant)?.chord)
       if (!native.includes(chords.get(id)!))
         report(`is verified, and ${id} is on ${chords.get(id)} there and on ${native.join(", ") || "nothing"} here`)
     }
@@ -1025,11 +1434,17 @@ export function verifyT24Parity(manifestOverride?: T24Manifest, said: unknown = 
     manifest.systemCallbacks.flatMap((entry) => list(entry.legacyEvents)),
     errors,
   )
-  checkEntries("system callback", manifest.systemCallbacks, errors)
+  checkEntries("system callback", manifest.systemCallbacks, CALLBACKS, errors, (entry, report) =>
+    checkPublished(entry.id, list(entry.legacyEvents), legacyEvents("live"), CALLBACKS, "published", report),
+  )
 
   checkUpstream(manifest.upstreamGroups, errors)
-  errors.push(...upstreamLeaks("live"))
-  checkAuthorities(manifest.authorities, errors)
+  errors.push(...upstreamLeaks("live"), ...componentErrors("live"))
+  checkAuthorities(
+    manifest.authorities,
+    new Set(manifest.ep14Corrections.flatMap((one) => list(one.authorities))),
+    errors,
+  )
   checkCorrections(manifest.ep14Corrections, manifest.authorities, errors)
 
   const entryPoints = [...manifest.ipc, ...manifest.commands, ...manifest.systemCallbacks]
@@ -1079,9 +1494,53 @@ const without = <T extends { id: string }>(entries: T[], id: string) =>
     1,
   )
 const entryOf = <T extends { id: string }>(entries: T[], id: string) => entries.find((entry) => entry.id === id)!
+/** Hands the plan's component `name` from one group to another, with the file that shows it when `cited`. */
+const handOver = (manifest: T24Manifest, name: keyof typeof COMPONENTS, to: string, cited: boolean) => {
+  const { group, file, names: source } = COMPONENTS[name]
+  const [from, into] = [entryOf(manifest.upstreamGroups, group), entryOf(manifest.upstreamGroups, to)]
+  from.planComponents = from.planComponents.filter((component) => component !== name)
+  into.planComponents.push(name)
+  if (!cited) return
+  for (const probe of from.probes) probe.contains = probe.contains.filter((path) => path !== source)
+  into.probes.push({ file, contains: [source] })
+}
+
+const [JOURNEY] = Object.keys(CANDIDATE_RUNS) as [string]
+const LINK = `${NATIVE}/tests/scenarios/wave1_settings_memory_deeplink.rs::a_chat_link_opens_its_workspace_and_session_and_leaves_every_other_draft_alone`
+const HELPER = `${NATIVE}/tests/scenarios/candidate_runtime_benchmarks.rs::a_failed_look_at_the_sockets_is_an_error_and_not_zero`
+/** The lists an entry of each section cannot do without. */
+export const NEEDED = {
+  surfaces: ["nativeSourceFiles", "requiredSymbols", "verificationTests"],
+  ipc: ["nativeSourceFiles", "requiredSymbols", "verificationTests"],
+  commands: ["nativeSourceFiles", "requiredSymbols", "verificationTests"],
+  systemCallbacks: ["nativeSourceFiles", "requiredSymbols", "verificationTests"],
+  upstreamGroups: ["nativeSourceFiles", "requiredSymbols", "verificationTests", "consumers", "probes", "facts"],
+  authorities: ["nativeSourceFiles", "requiredSymbols", "verificationTests"],
+  ep14Corrections: ["corrects", "requires", "authorities"],
+} as const
+/** One entry of each section without each of its lists, with an empty one, and with nothing in it. */
+const emptied = Object.entries(NEEDED).flatMap(([section, fields]) =>
+  fields.flatMap((field) =>
+    ([undefined, [], [""]] as const).map((value) => {
+      const rows = (manifest: T24Manifest) =>
+        (manifest as unknown as Record<string, ({ id: string } & Record<string, unknown>)[]>)[section]!
+      const { id } = rows(T24_MANIFEST).findLast((row) => field in row)!
+      return {
+        name: `${field} of ${id} is ${value ? JSON.stringify(value) : "deleted"}`,
+        change: (manifest: T24Manifest) => {
+          const row = entryOf(rows(manifest), id)
+          if (value) row[field] = [...value]
+          else delete row[field]
+        },
+        expects: `${id} ${value?.length ? "has an empty member in its" : "has no"} ${field}`,
+      }
+    }),
+  ),
+)
 
 /** Each takes one thing away from a manifest that holds; the verifier must fail and name exactly that thing. */
 export const T24_MUTATIONS: Mutation[] = [
+  ...emptied,
   ...FRONTEND_SURFACE_MANIFEST.map(({ id }) => ({
     name: `surface ${id} is deleted`,
     change: (manifest: T24Manifest) => without(manifest.surfaces, id),
@@ -1154,18 +1613,80 @@ export const T24_MUTATIONS: Mutation[] = [
     expects: "system callback single-instance has a broken test reference: test no_such_test is not in",
   },
   {
-    name: "a level is claimed that no test shows",
+    name: "a level is claimed that its proof does not show",
     change: (manifest) => {
       entryOf(manifest.surfaces, "route.directory").evidenceLevel = "⑤"
     },
-    expects: "surface route.directory claims ⑤, and its tests show no more than ④",
+    expects: `surface route.directory claims ⑤, and ${LINK} shows no more than ③`,
   },
   {
     name: "a level of a candidate is claimed that no run on it shows",
     change: (manifest) => {
       entryOf(manifest.surfaces, "overlay.settings").evidenceLevel = "⑦"
     },
-    expects: "surface overlay.settings claims ⑦, and its tests show no more than",
+    expects: `surface overlay.settings claims ⑦, and ${JOURNEY} shows no more than ⑥`,
+  },
+  {
+    name: "a level is borrowed from another test the entry cites",
+    change: (manifest) => {
+      const entry = entryOf(manifest.surfaces, "route.directory")
+      entry.verificationTests.push(JOURNEY)
+      entry.evidenceLevel = "⑥"
+    },
+    expects: `surface route.directory claims ⑥, and ${LINK} shows no more than ③`,
+  },
+  {
+    name: "an entry is proven by a journey that does nothing of it",
+    change: (manifest) => {
+      const entry = entryOf(manifest.surfaces, "route.directory")
+      entry.verificationTests.push(JOURNEY)
+      Object.assign(entry, { evidenceLevel: "⑥", provenBy: JOURNEY })
+    },
+    expects: `surface route.directory is proven by ${JOURNEY}, which does not have`,
+  },
+  {
+    name: "the page after the start is taken from a journey that opens its pages itself",
+    change: (manifest) => {
+      const entry = entryOf(manifest.surfaces, "route.home")
+      entry.verificationTests.push(JOURNEY)
+      Object.assign(entry, { evidenceLevel: "⑥", provenBy: JOURNEY })
+    },
+    expects: "surface route.home has no native counterpart and claims more than a gap at ②",
+  },
+  {
+    name: "a chat without an id is proven by one that is opened by its id",
+    change: (manifest) => {
+      const entry = entryOf(manifest.surfaces, "route.session-admission")
+      entry.verificationTests = entry.verificationTests.filter((test) => test !== LINK)
+      Object.assign(entry, { evidenceLevel: "④", provenBy: entry.verificationTests[0] })
+    },
+    expects:
+      'c5_product_entrypoints_g8.rs::the_conversation_entry_settles_one_answer_and_never_sends_twice, which does not have `assert_eq!(host.ingest_deep_link("codepuppy://chat?prompt=Fresh%20start")',
+  },
+  {
+    name: "the test an entry is proven by is no longer cited",
+    change: (manifest) => {
+      const entry = entryOf(manifest.surfaces, "route.session-admission")
+      entry.verificationTests = entry.verificationTests.filter((test) => test !== LINK)
+    },
+    expects: `surface route.session-admission is proven by ${LINK}, which is none of its tests`,
+  },
+  {
+    name: "an entry does not say which test proves it",
+    change: (manifest) => {
+      delete entryOf(manifest.surfaces, "route.session-admission").provenBy
+    },
+    expects: "surface route.session-admission is proven by undefined, which is none of its tests",
+  },
+  {
+    name: "the table of the bindings is passed off as a test",
+    change: (manifest) => {
+      entryOf(manifest.commands, "logs.export").verificationTests = [
+        "scripts/native-architecture/t24-bindings.ts::logs.export",
+      ]
+    },
+    expects:
+      "command logs.export has a broken test reference: test logs.export is not in scripts/native-architecture/t24-bindings.ts",
   },
   // `commands.rs` holds a table of the desktop's own commands: it lives beside the host and starts none.
   {
@@ -1173,22 +1694,17 @@ export const T24_MUTATIONS: Mutation[] = [
     change: (manifest) => {
       const entry = entryOf(manifest.surfaces, "dev.surface-map")
       entry.evidenceLevel = "④"
-      entry.verificationTests = [
-        `${NATIVE}/apps/desktop/src/commands.rs::every_surface_has_exactly_one_navigation_command`,
-      ]
     },
-    expects: "surface dev.surface-map claims ④, and its tests show no more than ②",
+    expects: `surface dev.surface-map claims ④, and ${NATIVE}/apps/desktop/src/commands.rs::every_surface_has_exactly_one_navigation_command shows no more than ②`,
   },
   {
     name: "a helper's test beside a run on the candidate is claimed at its level",
     change: (manifest) => {
       const entry = entryOf(manifest.surfaces, "overlay.settings")
-      entry.evidenceLevel = "⑥"
-      entry.verificationTests = [
-        `${NATIVE}/tests/scenarios/candidate_runtime_benchmarks.rs::a_failed_look_at_the_sockets_is_an_error_and_not_zero`,
-      ]
+      entry.verificationTests = [HELPER]
+      entry.provenBy = HELPER
     },
-    expects: "surface overlay.settings claims ⑥, and its tests show no more than",
+    expects: `surface overlay.settings claims ⑥, and ${HELPER} shows no more than ③`,
   },
   {
     name: "a partial entry loses its gap",
@@ -1230,6 +1746,143 @@ export const T24_MUTATIONS: Mutation[] = [
     change: (manifest: T24Manifest) => without(manifest.upstreamGroups, id),
     expects: `upstream group ${id} has no mapping`,
   })),
+  ...[false, true].map((cited) => ({
+    name: `the owners of the pickers and of the AI SDK are exchanged${cited ? ", and what shows them too" : ""}`,
+    change: (manifest: T24Manifest) => {
+      handOver(manifest, "opencode-pickers", "rust-ai-sdk-candidate", cited)
+      handOver(manifest, "ai", "rune-ui-primitives", cited)
+    },
+    expects: "upstream group rust-ai-sdk-candidate holds opencode-pickers, which belongs to rune-ui-primitives",
+  })),
+  {
+    name: "a group of the user interface is proven by the probe of the AI SDK",
+    change: (manifest) => {
+      entryOf(manifest.upstreamGroups, "rune-ui-primitives").probes = entryOf(
+        manifest.upstreamGroups,
+        "rust-ai-sdk-candidate",
+      ).probes
+    },
+    expects:
+      "upstream group rune-ui-primitives cites scripts/native-sdk-probe/switch-axes.ts as its probe, which is about another component",
+  },
+  ...filesBelow(RECORDS, ".md")
+    .filter(isOfReplaced)
+    .slice(0, 1)
+    .map((file) => ({
+      name: "a component is probed by a record that another one replaced",
+      change: (manifest: T24Manifest) => {
+        entryOf(manifest.upstreamGroups, "rust-ai-sdk-candidate").probes!.push({ file, contains: ["evidence"] })
+      },
+      expects: `upstream group rust-ai-sdk-candidate cites ${file}, which another record replaced`,
+    })),
+  {
+    name: "a component is used by nothing that is named",
+    change: (manifest) => {
+      entryOf(manifest.upstreamGroups, "rune-ui-primitives").consumers = [
+        { file: `${NATIVE}/Cargo.toml`, contains: [""] },
+      ]
+    },
+    expects: `upstream group rune-ui-primitives cites ${NATIVE}/Cargo.toml, which has an empty member in its contains`,
+  },
+  {
+    name: "a component is there and nothing depends on it",
+    change: (manifest) => {
+      entryOf(manifest.upstreamGroups, "rune-ui-primitives").consumers.pop()
+    },
+    expects: `upstream group rune-ui-primitives does not cite \`rune = { workspace = true }\` of ${NATIVE}/crates/codepuppy-ui/Cargo.toml, which it rests on`,
+  },
+  {
+    name: "a component is there without its own manifest",
+    change: (manifest) => {
+      const { probes } = entryOf(manifest.upstreamGroups, "rune-ui-primitives")
+      probes[0]!.contains = probes[0]!.contains.filter((path) => !path.includes("session-view"))
+    },
+    expects:
+      "upstream group rune-ui-primitives holds session-view and does not cite packages/desktop/crates/session-view/Cargo.toml",
+  },
+  ...["TBD", "TODO: 稍后写", "待补", "N/A", "首页 TBD"].map((reason) => ({
+    name: `a gap says ${reason}`,
+    change: (manifest: T24Manifest) => {
+      entryOf(manifest.surfaces, "route.home").gap = reason
+    },
+    expects: `surface route.home has \`${reason}\` as its gap, which is a placeholder and no reason`,
+  })),
+  {
+    name: "what holds a component back is a placeholder",
+    change: (manifest) => {
+      entryOf(manifest.upstreamGroups, "generic-mcp-runtime").hold = "TBD"
+    },
+    expects: "upstream group generic-mcp-runtime has `TBD` as its hold, which is a placeholder and no reason",
+  },
+  {
+    name: "the closure of an authority is a placeholder",
+    change: (manifest) => {
+      entryOf(manifest.authorities, "composer-tier-matrix").closure = "tbd"
+    },
+    expects: "authority composer-tier-matrix has `tbd` as its closure, which is a placeholder and no reason",
+  },
+  {
+    name: "a justification says nothing of the entry",
+    change: (manifest) => {
+      entryOf(manifest.commands, "view.reload").justification = "已经和相关的人确认过，这一项没有问题。"
+    },
+    expects: "command view.reload gives a justification that does not speak of 重新加载网页",
+  },
+  {
+    name: "the ids of the home page and of a project's entry are exchanged",
+    change: (manifest) => {
+      const [home, directory] = [
+        entryOf(manifest.surfaces, "route.home"),
+        entryOf(manifest.surfaces, "route.directory"),
+      ]
+      home.id = "route.directory"
+      directory.id = "route.home"
+    },
+    expects: "surface route.directory does not say that `DeepLinkRoute` is absent, which is what would do it",
+  },
+  {
+    name: "a command is owned by a crate that does not do it",
+    change: (manifest) => {
+      entryOf(manifest.commands, "sidebar.toggle").nativeOwnerCrate = "codepuppy-desktop"
+    },
+    expects: "command sidebar.toggle has `Columns` done by codepuppy-desktop, and no file it cites there defines it",
+  },
+  // Each of these only takes the command and passes it on.
+  ...["session.stop", "settings.open", "mode.chat", "native.approval"].map((id) => ({
+    name: `the command ${id} is owned by the crate that calls it`,
+    change: (manifest: T24Manifest) => {
+      entryOf(manifest.commands, id).nativeOwnerCrate = "codepuppy-desktop"
+    },
+    expects: `command ${id} has \`${COMMAND_BINDINGS[id]!.action}\` done by codepuppy-desktop, and no file it cites there defines it (${COMMANDS} does)`,
+  })),
+  {
+    name: "a test of something else is cited",
+    change: (manifest) => {
+      entryOf(manifest.ipc, "ipc.memory").verificationTests.push(
+        `${NATIVE}/crates/codepuppy-platform/src/process/tests.rs::a_tree_ignoring_sigterm_is_killed_at_the_deadline_with_no_orphan`,
+      )
+    },
+    expects: `IPC capability ipc.memory cites ${NATIVE}/crates/codepuppy-platform/src/process/tests.rs::a_tree_ignoring_sigterm_is_killed_at_the_deadline_with_no_orphan, which says none of`,
+  },
+  {
+    name: "an IPC channel is mapped to another capability",
+    change: (manifest) => {
+      const [account, wallet] = [entryOf(manifest.ipc, "ipc.account"), entryOf(manifest.ipc, "ipc.wallet")]
+      account.channels = account.channels.filter((channel) => channel !== "auth-start")
+      wallet.channels.push("auth-start")
+    },
+    expects: "IPC capability ipc.wallet claims auth-start, which belongs to ipc.account",
+  },
+  {
+    name: "a check of this repository is said to run in the engine",
+    change: (manifest) => {
+      entryOf(manifest.authorities, "adr043-owned-file-predicate").gap = entryOf(
+        manifest.authorities,
+        "tool-renames",
+      ).gap
+    },
+    expects: "authority adr043-owned-file-predicate says that scripts/north-star-guard.sh runs in the engine",
+  },
   {
     name: "a recorded upstream fact is altered",
     change: (manifest) => {
@@ -1273,6 +1926,27 @@ export const T24_MUTATIONS: Mutation[] = [
     change: (manifest) => without(manifest.ep14Corrections, "execution-host-is-bundled"),
     expects: "EP-14 correction execution-host-is-bundled has no mapping",
   },
+  {
+    name: "an EP-14 correction corrects one fact of the two it is about",
+    change: (manifest) => {
+      entryOf(manifest.ep14Corrections, "execution-fence-scope").corrects.pop()
+    },
+    expects:
+      "EP-14 correction execution-fence-scope does not say what was said at /authorities/[id=execution-fence-scope]/gaps",
+  },
+  // A file of that name in the package says neither that the host is installed nor where the file comes from.
+  ...[
+    ["await installExecutionHost(", "packages/ext/host/main/sidecar.ts"],
+    ["export async function installExecutionHost", "packages/ext/host/main/execution-host.ts"],
+    ['"host/main/sidecar.ts"', "scripts/native-package/engine-runtime.ts"],
+  ].map(([source, file]) => ({
+    name: `the execution host is said to be bundled without ${source}`,
+    change: (manifest: T24Manifest) => {
+      const correction = entryOf(manifest.ep14Corrections, "execution-host-is-bundled")
+      correction.requires = correction.requires.filter(({ file }) => file.endsWith("/candidate.ts"))
+    },
+    expects: `EP-14 correction execution-host-is-bundled does not cite \`${source}\` of ${file}, which it rests on`,
+  })),
 ]
 
 /** The mutations the verifier let through or named wrongly. */

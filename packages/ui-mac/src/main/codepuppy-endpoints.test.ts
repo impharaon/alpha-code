@@ -1,4 +1,4 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 // Unit tests for the endpoint resolver's strip() guard (C26): a pinned/discovered/env endpoint
 // resolves into CODEPUPPY_BASE_URL — the bearer-carrying proxy target — so a tampered plain-http or
 // attacker host must be REJECTED (fall through to the hardcoded default), never exfil the JWT.
@@ -8,7 +8,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { ContractIncompatibleError, ENVIRONMENTS } from "@codepuppy/contracts-consumer"
-import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
+import { CODEPUPPY_ENDPOINTS } from "../../../ext/host/shared/codepuppy-config"
 import { initEndpoints, resolveEndpoints, setDiscoveredEndpoints } from "./codepuppy-endpoints"
 
 const ENV_KEYS = ["CODEPUPPY_WEB_URL", "CODEPUPPY_PLATFORM_URL", "CODEPUPPY_ACCOUNT_URL", "CODEPUPPY_CLOUD_URL", "CODEPUPPY_MCP_URL"]
@@ -170,6 +170,8 @@ describe("login discovery persistence", () => {
 // (抓注册表之外的新主机)。只看代码行,注释里的实拍记录不算。
 describe("#1895 E1: no cloud host literal in main-process production source", () => {
   const MAIN_DIR = import.meta.dir
+  // main 与引擎宿主共用、住在 ext 的那一半,路径按 MAIN_DIR 写。
+  const HOST = path.relative(MAIN_DIR, path.join(MAIN_DIR, "../../../ext/host/main"))
   const productionSources = (dir: string, prefix = ""): string[] =>
     fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name
@@ -206,7 +208,7 @@ describe("#1895 E1: no cloud host literal in main-process production source", ()
   })
 
   test("main-process production code names no registered cloud host and no cloud API URL", () => {
-    const files = productionSources(MAIN_DIR)
+    const files = [...productionSources(MAIN_DIR), ...productionSources(path.join(MAIN_DIR, HOST), HOST)]
     expect(files.length).toBeGreaterThan(100)
     const hits = files.flatMap((file) => {
       const lines = codeLines(fs.readFileSync(path.join(MAIN_DIR, file), "utf8"))

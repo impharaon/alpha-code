@@ -2,6 +2,7 @@
 id: VERIFY-2026-12-22-t09-t23-candidate-g10
 title: "T09 / T23 原生候选包与 G10"
 kind: verification
+scope: native
 status: active
 summary: "构建并脱离源码树运行自包含 macOS arm64 原生候选包，验证纯净渠道数据根、在线账本备份、新旧并跑隔离、签名发布清单与 SBOM 及 G10 双平台诚实校验。"
 owners: [owner]

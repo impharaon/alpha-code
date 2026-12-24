@@ -40,7 +40,7 @@ import {
   sameSessionIdentity,
   sessionLiveSnapshotOf,
 } from "./session-workspace-core"
-import type { StagedAttachmentMeta } from "../../../shared/attachment-path"
+import type { StagedAttachmentMeta } from "../../../../../ext/host/shared/attachment-path"
 import { stagedComposerAttachment } from "../composer-attachments-core"
 import { type CodePuppySessionLiveContext, SessionWorkspaceShell } from "./session-workspace-shell"
 import "./session-workspace.css"

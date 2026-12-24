@@ -1,5 +1,5 @@
 import { packagesStore } from "./packages-store/service"
-import { configureUserDataPath } from "./user-data-path"
+import { configureUserDataPath } from "../../../ext/host/main/user-data-path"
 
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"

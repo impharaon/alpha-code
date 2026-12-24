@@ -8,7 +8,7 @@ import {
   hostCodeReadiness,
   projectExtensionDisplay,
   type ExtensionReadiness,
-} from "./extension-status-projection"
+} from "../../../ext/host/shared/extension-status-projection"
 
 const ready = (over: Partial<ExtensionReadiness> = {}): ExtensionReadiness => ({ auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "loaded", ...over })
 const display = (readiness: ExtensionReadiness, enabled = true) => projectExtensionDisplay({ installed: true, enabled, readiness })

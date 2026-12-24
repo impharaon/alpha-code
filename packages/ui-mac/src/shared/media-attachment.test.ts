@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { MEDIA_METADATA_KEY, mediaAttachmentOf, mediaKindOf, mediaDurationText } from "./media-attachment"
+import { MEDIA_METADATA_KEY, mediaAttachmentOf, mediaKindOf, mediaDurationText } from "../../../ext/host/shared/media-attachment"
 
 test("media references preserve original absolute paths and an unknown duration", () => {
   for (const path of ["/Users/me/会议.mp4", "C:\\Media\\会议.mp4", "\\\\host\\share\\meeting.mp4"]) {

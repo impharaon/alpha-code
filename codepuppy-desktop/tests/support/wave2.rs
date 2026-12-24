@@ -24,6 +24,7 @@ use codepuppy_desktop::AccountGateway;
 use codepuppy_desktop::application::approval_desk::{
     ApprovalReplyPort, ControlFailure, EngineControl, EngineControlPort,
 };
+use codepuppy_desktop::application::extensions_host::CustomizationServices;
 use codepuppy_desktop::{Composition, DesktopHost, HostConfig};
 use codepuppy_permissions::DomainError as PermissionsError;
 use codepuppy_preview::{
@@ -32,7 +33,7 @@ use codepuppy_preview::{
 use codepuppy_storage::PolicyDocument;
 
 use crate::fixtures::{CountingSecrets, ScriptedGateway};
-use crate::support::{StepGate, environment};
+use crate::support::{StepGate, claim, environment};
 
 // ── engine session controls ─────────────────────────────────────────────────────────────────
 
@@ -456,6 +457,8 @@ pub struct World {
     pub previews: Option<Arc<TablePreviews>>,
     pub inbox: Option<Arc<ModelInbox>>,
     pub cloud: Option<Arc<ScriptedCloud>>,
+    pub reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
+    pub customization: Option<CustomizationServices>,
 }
 
 impl World {
@@ -469,6 +472,8 @@ impl World {
             previews: None,
             inbox: None,
             cloud: None,
+            reader: None,
+            customization: None,
         }
     }
 }
@@ -485,5 +490,9 @@ pub fn start_host(composition: &Composition, config: HostConfig, world: &World) 
     environment.preview_authority = world.previews.clone().map(|port| port as Arc<dyn codepuppy_preview::Ports>);
     environment.automation_engine = world.inbox.clone().map(|port| port as Arc<dyn AutomationEnginePort>);
     environment.cloud_transport = world.cloud.clone().map(|port| port as Arc<dyn CloudTransportPort>);
-    composition.desktop_host(config, environment)
+    environment.preview_reader = world.reader.clone();
+    environment.customization = world.customization.clone();
+    let host = composition.desktop_host(config, environment);
+    host.answer_launches(claim(composition.layout.root())).unwrap();
+    host
 }

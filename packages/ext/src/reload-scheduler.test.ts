@@ -3,7 +3,7 @@
 // 这里只替换 sidecar 发布的进程内 fetch(I1 的桩):断言请求头带 `x-opencode-directory`、不带 `authorization`,
 // 并钉调度规则本身:合并、幂等、force 的边界、连败停止、注销身份。真宿主里的接线见 plugin-process-singleton.test.ts。
 import { describe, expect, test } from "bun:test"
-import type { EngineFetch } from "../../ui-mac/src/main/in-process-engine"
+import type { EngineFetch } from "../host/main/in-process-engine"
 import { createReloadScheduler, inProcessEngineRequest, type ReloadReport } from "./reload-scheduler"
 
 type Active = Record<string, { type: "running" }> | "hang" | "throw" | 500

@@ -23,7 +23,7 @@ import { saveCloudRun, type CloudRunManifest, type SaveRunDeps } from "./codepup
 import { readArtifactManifest, type ArtifactRunOrigin } from "./artifact-manifest"
 import { recordRunOrigin, verifyArtifact } from "./artifact-service"
 import type { CloudArtifactList, CloudJobEvent, CloudJobPublicStatus, CloudJobStatus, CloudResult } from "../preload/types"
-import type { CloudRunReady } from "../shared/cloud-native-bridge"
+import type { CloudRunReady } from "../../../ext/host/shared/cloud-native-bridge"
 
 export type CloudRunOrigin = Omit<ArtifactRunOrigin, "recordedAt">
 

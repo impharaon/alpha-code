@@ -21,11 +21,11 @@ import { chmodSync, mkdirSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { keychainBackend } from "./codepuppy-keychain-backend"
 import { computeByokEnvMutations } from "./codepuppy-byok-env"
-import { customProviderSecretName } from "./codepuppy-secret-files"
-import { BYOK_ADAPTERS, byokAdapter } from "./byok-adapters"
+import { customProviderSecretName } from "../../../ext/host/main/codepuppy-secret-files"
+import { BYOK_ADAPTERS, byokAdapter } from "../../../ext/host/main/byok-adapters"
 import { getLogger } from "./logging"
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 
 
 export type ByokStoreResult = { ok: true } | { ok: false; reason: string }

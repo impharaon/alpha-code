@@ -16,7 +16,7 @@ import type { CloudArtifactMeta, CloudArtifactList, CloudJobEnvelope, CloudJobSt
 import type { ArtifactDownloadOutcome } from "./codepuppy-artifact-download"
 import { validateArtifactDescriptor, type ArtifactDescriptor } from "../shared/cloud-artifact-descriptor"
 import { parsePrefs, type ProjectPrefs } from "./codepuppy-cloud-consent"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 /** REQ-236(#1551):一次交付里没落成的那一段 —— 列表、某件下载、或某件登记。 */
 export type CloudRunSaveFailure = { scope: "list" | "download" | "register"; artifactId?: string; code: string; detail?: string }

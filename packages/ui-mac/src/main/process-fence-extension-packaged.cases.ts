@@ -2,9 +2,9 @@ import { expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statfsSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 import { mainBuildForBun, readMainBuildContext } from "../../scripts/main-build-contract"
-import { loadFenceAddon } from "./process-fence-apply"
+import { loadFenceAddon } from "../../../ext/host/main/process-fence-apply"
 import { runPackagedWindowProof } from "../../native/codepuppy-fence/test/packaged-window-build"
 
 const root = process.env.CODEPUPPY_G0_ROOT!

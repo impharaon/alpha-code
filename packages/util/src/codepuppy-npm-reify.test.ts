@@ -16,7 +16,7 @@ test("reify uses the staging realpath and preserves the recorded npm integrity",
   symlinkSync(stage, join(root, "alias"))
   writeFileSync(join(stage, "package.json"), '{"private":true}')
   writeFileSync(join(stage, ".npmrc"), "ignore-scripts=false\n")
-  const fixture = join(import.meta.dir, "../../ui-mac/test-fixtures/plugin-helper/opencode/npm")
+  const fixture = join(import.meta.dir, "../../ext/test-fixtures/plugin-helper/opencode/npm")
   await reifyRuntimeDependencies({ dir: join(root, "alias"), add: ["file:" + join(fixture, "package.tgz")] })
   const lock = JSON.parse(readFileSync(join(stage, "package-lock.json"), "utf8"))
   const metadata = JSON.parse(readFileSync(join(fixture, "metadata.json"), "utf8"))
@@ -50,7 +50,7 @@ test("reify ignores dependency postinstall even when npmrc explicitly enables sc
   const unpacked = Bun.spawnSync([
     "tar",
     "-xzf",
-    join(import.meta.dir, "../../ui-mac/test-fixtures/plugin-helper/opencode/npm/package.tgz"),
+    join(import.meta.dir, "../../ext/test-fixtures/plugin-helper/opencode/npm/package.tgz"),
     "--strip-components=1",
     "-C",
     source,
@@ -99,7 +99,7 @@ test("pre-reify rejects link: and out-of-staging file: dependencies but keeps a 
   symlinkSync(outside, join(linked, "inside"))
   await expect(reifyRuntimeDependencies({ dir: linked })).rejects.toBeInstanceOf(RuntimeDependencyEscape)
   // Positive control: the same fixture tarball, copied inside staging, still installs.
-  const fixture = join(import.meta.dir, "../../ui-mac/test-fixtures/plugin-helper/opencode/npm/package.tgz")
+  const fixture = join(import.meta.dir, "../../ext/test-fixtures/plugin-helper/opencode/npm/package.tgz")
   const ok = stage("ok", { "opencode-skills-hub": "file:./package.tgz" })
   writeFileSync(join(ok, "package.tgz"), readFileSync(fixture))
   await reifyRuntimeDependencies({ dir: ok })

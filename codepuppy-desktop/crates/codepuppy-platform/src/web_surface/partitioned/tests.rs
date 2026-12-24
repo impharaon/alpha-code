@@ -87,6 +87,8 @@ fn app(origin_id: &str) -> SurfaceSpec {
         proxy_token: Redacted::new("0123456789abcdef".repeat(4)),
         connect_origins: vec!["https://api.example.com".to_owned()],
         resource_origins: Vec::new(),
+        document: Arc::from(*b"<p>app"),
+        proxy: None,
     })
 }
 
@@ -182,6 +184,25 @@ fn a_restored_account_keeps_its_session_until_it_signs_out() {
     let report = third.wipe_ended_wallets();
     assert_eq!((report.wiped, report.failures), (vec![partition("wallet-epoch-2")], Vec::new()));
     assert_eq!(root.holds(), ["Partitions", "Partitions/other"]);
+}
+
+/// Clearing the data root takes the directory of a session nobody opened in this run. The web view's own
+/// storage of it lies elsewhere and goes with the sign-out that follows.
+#[test]
+fn a_session_whose_directory_was_cleared_is_still_wiped_when_its_account_goes() {
+    let root = DataRoot::new();
+    let epoch = AccountEpoch::new(2);
+    let first = root.run(1);
+    first.begin_account_epoch(epoch, WalletOwner::SignedIn(account("a")));
+    open_wallet(&first, 2);
+    drop(first);
+    let second = root.run(1);
+    second.begin_account_epoch(epoch, WalletOwner::Restored(account("a")));
+    assert_eq!(second.wipe_ended_wallets().wiped, []);
+    fs::remove_dir_all(root.partitions()).unwrap();
+    second.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
+    let report = second.wipe_ended_wallets();
+    assert_eq!((report.wiped, report.failures), (vec![partition("wallet-epoch-2")], Vec::new()));
 }
 
 /// Epochs start over with every run. Account A leaves a session under epoch 2 and never signs out; in

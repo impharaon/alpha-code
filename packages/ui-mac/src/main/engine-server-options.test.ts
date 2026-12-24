@@ -12,7 +12,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { Schema } from "effect"
 import { ServerOptions } from "@opencode/server/options"
-import { buildEngineServerOptions, engineDesktopToggles, ENGINE_RELEASE_CHANNEL } from "./engine-server-options"
+import { buildEngineServerOptions, engineDesktopToggles, ENGINE_RELEASE_CHANNEL } from "../../../ext/host/main/engine-server-options"
 import { engineDatabasePath, engineGlobalConfigDirectory } from "./engine-paths"
 import { resolveDbPath } from "./db-safety"
 

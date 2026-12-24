@@ -40,11 +40,11 @@ mock.module("./logging", () => ({
   rotateServerLogs: () => {},
 }))
 const { clearByokKeys, getByokKey, initByokKeys, injectByokKeysIntoEnv } = await import("./codepuppy-byok-keys")
-const { secretFilePath, secretFileRef, syncSecretFiles } = await import("./codepuppy-secret-files")
-const { pinAppliedCatalog, writeByokCatalogLkg } = await import("./codepuppy-live-allowlist")
-const { buildCodePuppyModelConfig, getModelCatalog } = await import("./codepuppy-models")
+const { secretFilePath, secretFileRef, syncSecretFiles } = await import("../../../ext/host/main/codepuppy-secret-files")
+const { pinAppliedCatalog, writeByokCatalogLkg } = await import("../../../ext/host/main/codepuppy-live-allowlist")
+const { buildCodePuppyModelConfig, getModelCatalog } = await import("../../../ext/host/main/codepuppy-models")
 const { buildModelPickerRows } = await import("../renderer/codepuppy-ui/model-picker-core")
-const bundled = (await import("./codepuppy-models.json")).default.byokCatalog
+const bundled = (await import("../../../ext/host/main/codepuppy-models.json")).default.byokCatalog
 
 // 刻意不像真密钥的测试值;它只出现在本进程起的本地桩上。
 const STORED_KEY = "test-stored-key-not-real-Zq81-1556"

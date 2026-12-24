@@ -1,0 +1,111 @@
+//! A test of real windows needs the main thread of a process, so it runs without the test harness and is
+//! its own supervisor: it starts itself once more with a home of its own, which is all the system's web
+//! view knows of the disk, ends that run if it hangs and removes the home afterwards.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, exit};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const HOME: &str = "CODEPUPPY_WEB_VIEW_TEST_HOME";
+/// Longer than any run that does not hang.
+const PATIENCE: Duration = Duration::from_secs(150);
+
+/// The cases among `names` this run was asked for, and its home. The supervisor never returns from here,
+/// nor does a run that was asked for none of them or only for their names.
+pub fn begin(names: &[&'static str]) -> (Vec<&'static str>, PathBuf) {
+    let (chosen, words) = chosen(names);
+    match std::env::var_os(HOME) {
+        Some(home) => (chosen, PathBuf::from(home)),
+        None => exit(supervise(&words, |_| Command::new(std::env::current_exe().unwrap()))),
+    }
+}
+
+/// The same for cases that each need a process of their own, one after the other. `program` says how a run
+/// of the case it is given starts, with the home of that run.
+pub fn begin_each(names: &[&'static str], program: impl Fn(&str, &Path) -> Command) -> (&'static str, PathBuf) {
+    let (chosen, _) = chosen(names);
+    if let Some(home) = std::env::var_os(HOME) {
+        return (chosen[0], PathBuf::from(home));
+    }
+    let ended: Vec<i32> =
+        chosen.iter().map(|name| supervise(&[(*name).to_owned()], |home| program(name, home))).collect();
+    exit(ended.into_iter().max().unwrap_or_default())
+}
+
+/// Whether the screen is locked: it shows no window then, and the system has none drawn.
+pub fn is_screen_locked() -> bool {
+    let console = Command::new("/usr/sbin/ioreg").args(["-n", "Root", "-d1"]).output().unwrap().stdout;
+    String::from_utf8_lossy(&console).contains("\"IOConsoleLocked\" = Yes")
+}
+
+/// For cases that are about a window somebody can see: ends the run without having tried them while the
+/// screen is locked, and says so of each of `names` it was asked for. Nothing counts them as passed.
+pub fn skip_out_of_sight(names: &[&'static str]) {
+    if !is_screen_locked() {
+        return;
+    }
+    let (chosen, _) = chosen(names);
+    chosen.iter().for_each(|name| println!("test {name} ... ignored, the screen is locked and shows no window"));
+    println!("test result: 0 passed; {} ignored", chosen.len());
+    exit(0);
+}
+
+/// The cases of `names` the words of the command line ask for, and those words.
+fn chosen(names: &[&'static str]) -> (Vec<&'static str>, Vec<String>) {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let filters: Vec<&String> = words.iter().filter(|word| !word.starts_with('-')).collect();
+    let is_chosen = |name: &str| filters.is_empty() || filters.iter().any(|filter| name.contains(filter.as_str()));
+    let chosen: Vec<&'static str> = names.iter().copied().filter(|name| is_chosen(name)).collect();
+    if words.iter().any(|word| word == "--list") {
+        chosen.iter().for_each(|name| println!("{name}: test"));
+        exit(0);
+    }
+    if chosen.is_empty() {
+        exit(0);
+    }
+    (chosen, words)
+}
+
+fn supervise(words: &[String], program: impl Fn(&Path) -> Command) -> i32 {
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let home = std::env::temp_dir().join(format!("codepuppy-web-views-{}-{run}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut run = program(&home);
+    let mut run = run.args(words).envs([(HOME, &home), ("CFFIXED_USER_HOME", &home)]).spawn().unwrap();
+    let until = Instant::now() + PATIENCE;
+    let ended = loop {
+        match run.try_wait().unwrap() {
+            Some(status) => break status.code().unwrap_or(101),
+            None if Instant::now() > until => {
+                eprintln!("the run did not end");
+                run.kill().ok();
+                run.wait().ok();
+                break 101;
+            }
+            None => thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    std::fs::remove_dir_all(&home).ok();
+    ended
+}
+
+pub type Work = Box<dyn FnOnce() + Send>;
+
+/// Runs each case beside the main thread, one after the other, and ends the process with how they went.
+pub fn run_beside(cases: Vec<(&'static str, Work)>) {
+    thread::spawn(move || {
+        for (name, case) in cases {
+            let started = Instant::now();
+            let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(case)).is_ok();
+            println!("test {name} ... {} ({} ms)", if passed { "ok" } else { "FAILED" }, started.elapsed().as_millis());
+            if !passed {
+                exit(101);
+            }
+        }
+        exit(0);
+    });
+}

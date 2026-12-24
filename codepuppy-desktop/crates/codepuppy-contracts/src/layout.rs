@@ -79,7 +79,7 @@ pub struct DataRootLayout {
 
 macro_rules! layout_keys {
     ($($variant:ident),+ $(,)?) => {
-        /// Every key of `LAYER_LAYOUT` (`packages/ui-mac/src/main/user-data-layout.ts`), in order.
+        /// Every key of `LAYER_LAYOUT` (`packages/ext/host/main/user-data-layout.ts`), in order.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(rename_all = "camelCase")]
         pub enum LayoutKey { $($variant),+ }

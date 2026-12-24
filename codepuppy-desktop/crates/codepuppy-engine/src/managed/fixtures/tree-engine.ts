@@ -1,5 +1,5 @@
 // The engine of this repository behind the desktop's bridge, for the live tests of the desktop. It
-// follows `packages/ui-mac/src/main/sidecar.ts` step by step with that file's own modules, on Bun and
+// follows `packages/ext/host/main/sidecar.ts` step by step with that file's own modules, on Bun and
 // from source: the bootstrap gate, the credential table, the configuration built from the data root
 // and `@codepuppy/ext`, without which it does not report ready either. Left out is what needs built
 // files or the desktop's own process: the fence, connector launchers, remote-skill consent and the
@@ -7,22 +7,22 @@
 import * as fs from "node:fs"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { injectCodePuppyConfig } from "../../../../../../packages/ui-mac/src/main/codepuppy-config-injection"
-import { withEngineAuthorization } from "../../../../../../packages/ui-mac/src/main/engine-authorization"
-import { engineProjectTrust } from "../../../../../../packages/ui-mac/src/main/engine-project-trust"
-import { buildEngineServerOptions } from "../../../../../../packages/ui-mac/src/main/engine-server-options"
-import { createHostCodeRequester } from "../../../../../../packages/ui-mac/src/main/host-code-requester"
-import { publishInProcessEngine, type EngineFetch } from "../../../../../../packages/ui-mac/src/main/in-process-engine"
-import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "../../../../../../packages/ui-mac/src/main/sidecar-bootstrap-gate"
-import { createCredentialRequester, publishAcknowledged } from "../../../../../../packages/ui-mac/src/main/sidecar-credentials"
-import { assertExtPluginActive } from "../../../../../../packages/ui-mac/src/main/sidecar-ext-ready"
-import { prewarmInitialLocation } from "../../../../../../packages/ui-mac/src/main/sidecar-location-prewarm"
-import { sidecarNativeSources } from "../../../../../../packages/ui-mac/src/main/sidecar-native-sources"
-import { parseSidecarCommand, type StartCommand } from "../../../../../../packages/ui-mac/src/main/sidecar-protocol"
-import { buildReadyMessage } from "../../../../../../packages/ui-mac/src/main/sidecar-ready-message"
-import { stopSidecarEngine, type StoppableEngine } from "../../../../../../packages/ui-mac/src/main/sidecar-stop"
-import { readRuntimeSnapshot } from "../../../../../../packages/ui-mac/src/shared/extension-runtime-snapshot-read"
-import { createPackageManagerEnvironmentRequester, installPackageManagerEnvironment } from "../../../../../../packages/ui-mac/src/shared/package-manager-environment"
+import { injectCodePuppyConfig } from "../../../../../../packages/ext/host/main/codepuppy-config-injection"
+import { withEngineAuthorization } from "../../../../../../packages/ext/host/main/engine-authorization"
+import { engineProjectTrust } from "../../../../../../packages/ext/host/main/engine-project-trust"
+import { buildEngineServerOptions } from "../../../../../../packages/ext/host/main/engine-server-options"
+import { createHostCodeRequester } from "../../../../../../packages/ext/host/main/host-code-requester"
+import { publishInProcessEngine, type EngineFetch } from "../../../../../../packages/ext/host/main/in-process-engine"
+import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "../../../../../../packages/ext/host/main/sidecar-bootstrap-gate"
+import { createCredentialRequester, publishAcknowledged } from "../../../../../../packages/ext/host/main/sidecar-credentials"
+import { assertExtPluginActive } from "../../../../../../packages/ext/host/main/sidecar-ext-ready"
+import { prewarmInitialLocation } from "../../../../../../packages/ext/host/main/sidecar-location-prewarm"
+import { sidecarNativeSources } from "../../../../../../packages/ext/host/main/sidecar-native-sources"
+import { parseSidecarCommand, type StartCommand } from "../../../../../../packages/ext/host/main/sidecar-protocol"
+import { buildReadyMessage } from "../../../../../../packages/ext/host/main/sidecar-ready-message"
+import { stopSidecarEngine, type StoppableEngine } from "../../../../../../packages/ext/host/main/sidecar-stop"
+import { readRuntimeSnapshot } from "../../../../../../packages/ext/host/shared/extension-runtime-snapshot-read"
+import { createPackageManagerEnvironmentRequester, installPackageManagerEnvironment } from "../../../../../../packages/ext/host/shared/package-manager-environment"
 import { bindRuntimePluginHost, createRuntimePluginHost, runtimePluginRefusals } from "../../../../../../packages/plugin/src/codepuppy-runtime-plugins"
 import {
   installCodePuppyCredentialSource,
@@ -62,7 +62,7 @@ async function start(command: StartCommand) {
       injectCodePuppyConfig(paths.userData, paths.extPlugin, bootstrap.registryChannel, paths.userConfig ?? null)
     const injection = configure()
     installCodePuppyInlineConfigSource(() => configure().config.content)
-    const module = await import("../../../../../../packages/ui-mac/engine/engine-embed")
+    const module = await import("../../../../../../packages/ext/engine/engine-embed")
     assertEngineReadsBootstrap(module)
     const ext = paths.extPlugin
       ? import(pathToFileURL(join(paths.extPlugin, "server.js")).href).then(() => undefined)

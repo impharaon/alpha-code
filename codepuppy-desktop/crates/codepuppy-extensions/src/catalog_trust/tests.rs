@@ -685,7 +685,7 @@ fn versions_order_numerically_per_segment() {
 
 macro_rules! vector_file {
     ($($name:expr),+) => {
-        concat!("../../../../../packages/ui-mac/src/main/testvectors/catalog-channels/", $($name),+)
+        concat!("../../../../tests/samples/catalog-channels/", $($name),+)
     };
 }
 
@@ -814,7 +814,7 @@ fn the_recorded_publication_vectors_reach_their_expected_outcomes() {
 /// `resources/catalog-v2/snapshot.json`: the set the desktop ships, signed by the production key.
 #[test]
 fn the_bundled_production_set_verifies_under_the_built_in_key() {
-    let bundle = include_str!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
+    let bundle = include_str!("../../../../tests/samples/catalog-v2/snapshot.json");
     let bundle: Value = serde_json::from_str(bundle).unwrap();
     let signed = |value: &Value| {
         SignedDocument::published(value["body"].as_str().unwrap().into(), value["sig"].as_str().unwrap()).unwrap()

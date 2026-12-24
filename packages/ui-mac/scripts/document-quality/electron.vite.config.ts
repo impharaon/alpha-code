@@ -7,9 +7,9 @@ export default defineConfig({
     context: createMainBuildContext(),
     entrypoints: {
       "document-quality-host": "scripts/document-quality/host.ts",
-      sidecar: "src/main/sidecar.ts",
+      sidecar: "../ext/host/main/sidecar.ts",
     },
-    nodeEntrypoints: { "execution-file-worker": "src/main/execution-file-worker.ts" },
+    nodeEntrypoints: { "execution-file-worker": "../ext/host/main/execution-file-worker.ts" },
     outDirectory: "out/document-quality",
     engine: { kind: "built-engine" },
   }),

@@ -6,12 +6,12 @@
 // #1994:同四条通道还承载能力规则(文件夹 / 命令 / 能力类的「始终允许」,DESIGN §4.5.1)—— preload 原样转发,按输入形状分流;
 // 规则文件由 main 独写,账户分区与 sidecar 启动文档同一个函数算。
 import { app, ipcMain } from "electron"
-import type { ToolPolicyApi } from "../shared/tool-policy-wire"
+import type { ToolPolicyApi } from "../../../ext/host/shared/tool-policy-wire"
 import { installationMachineId } from "./artifact-service"
-import { ANONYMOUS_POLICY_ACCOUNT, capabilityRulesFile, createCapabilityPolicyStore, declaredAddonRule, policyAccountPartition } from "./capability-policy-store"
-import { codepuppyGlobalRoot } from "./engine-config-truth"
-import { declaredAddonCommands } from "../shared/extension-runtime-snapshot"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { ANONYMOUS_POLICY_ACCOUNT, capabilityRulesFile, createCapabilityPolicyStore, declaredAddonRule, policyAccountPartition } from "../../../ext/host/main/capability-policy-store"
+import { codepuppyGlobalRoot } from "../../../ext/host/main/engine-config-truth"
+import { declaredAddonCommands } from "../../../ext/host/shared/extension-runtime-snapshot"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { getAuthIdentityTag } from "./codepuppy-auth"
 import { createToolPolicyClient, type ToolPolicyServerInfo } from "./tool-policy-client"
 

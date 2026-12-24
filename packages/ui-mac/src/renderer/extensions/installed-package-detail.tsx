@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js"
 import type { InstalledPackageV1 } from "../../preload/types"
 import type { EngineApi } from "../../shared/engine-types"
-import type { ExtensionComponentStatus, ConnectorAuthFailure, ConnectorAttemptV1 } from "../../shared/extension-status-projection"
+import type { ExtensionComponentStatus, ConnectorAuthFailure, ConnectorAttemptV1 } from "../../../../ext/host/shared/extension-status-projection"
 import {
   Badge,
   Button,

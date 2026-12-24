@@ -14,7 +14,7 @@ import {
   type ArtifactFact,
   type ReleaseChannel,
   type ReleaseManifestV1,
-} from "../src/main/release-manifest"
+} from "../../../scripts/native-package/release-manifest"
 import { MANIFEST_ASSET } from "../scripts/release-verify"
 
 export { MANIFEST_ASSET }

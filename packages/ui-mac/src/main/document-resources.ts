@@ -1,10 +1,10 @@
 import { join } from "node:path"
 import type { DocumentBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import type { PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
-import { documentAssetResources, documentRuntimeResources } from "../shared/document-resources"
-import { layoutPaths } from "./user-data-layout"
+import { documentAssetResources, documentRuntimeResources } from "../../../ext/host/shared/document-resources"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
-export { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR, officePythonPath, readDocumentAssets, documentResources, documentRuntimeResources, type DocumentAssets } from "../shared/document-resources"
+export { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR, officePythonPath, readDocumentAssets, documentResources, documentRuntimeResources, type DocumentAssets } from "../../../ext/host/shared/document-resources"
 
 /** #1761 §4.8 bootstrap projection: bundled paths and the trusted LibreOffice pins, resolved by the same authorities as the host. */
 export function documentBootstrap(input: { userData: string; resourcesRoot: string; packaged: boolean; platform: NodeJS.Platform; manifest: PinnedFiles }): DocumentBootstrap {

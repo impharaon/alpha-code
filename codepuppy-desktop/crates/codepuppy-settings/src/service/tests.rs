@@ -11,6 +11,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use serde_json::Value;
 
 use super::*;
+use crate::document::tests::example;
 
 const EXAMPLE: &str = include_str!("../../../../../scripts/native-architecture/baseline/settings.example.json");
 
@@ -142,7 +143,7 @@ fn the_first_commit_on_an_empty_root_writes_the_example_layout() {
     let seen = settings.read_ui().unwrap();
     let saved = settings.submit_ui(Some(&seen.value), &seen.revision, with_font(&seen.value, 16)).unwrap();
     assert!(saved.changed);
-    let mut expected: Value = serde_json::from_str(EXAMPLE).unwrap();
+    let mut expected: Value = serde_json::from_str(&example()).unwrap();
     expected["ui"]["appearance"]["fontSize"] = Value::from(16);
     assert_eq!(settings.ports.json(), expected);
     assert_eq!(saved.authority.revision, ui_revision(&with_font(&CodePuppySettings::default(), 16)));
@@ -339,7 +340,7 @@ fn background_patches_never_touch_the_ui_or_pinned_endpoints() {
 fn a_background_patch_on_an_empty_root_writes_defaults_plus_its_field() {
     let settings = service(Memory::default());
     settings.patch_desktop_window(Some(false)).unwrap();
-    let mut expected: Value = serde_json::from_str(EXAMPLE).unwrap();
+    let mut expected: Value = serde_json::from_str(&example()).unwrap();
     expected["desktop"]["pinchZoomEnabled"] = Value::Bool(false);
     assert_eq!(settings.ports.json(), expected);
 }
@@ -365,7 +366,7 @@ fn repair_replaces_a_corrupt_document_with_defaults_after_quarantine() {
     let repaired = settings.repair(None).unwrap();
     assert_eq!(repaired.authority.value, CodePuppySettings::default());
     assert_eq!(*settings.ports.quarantined.lock().unwrap(), [b"{not json".to_vec()]);
-    assert_eq!(settings.ports.text().as_deref(), Some(EXAMPLE));
+    assert_eq!(settings.ports.text(), Some(example()));
 }
 
 #[test]

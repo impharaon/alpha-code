@@ -1,4 +1,4 @@
-import { layoutPaths } from "../src/main/user-data-layout"
+import { layoutPaths } from "../../ext/host/main/user-data-layout"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // provider-ipc wiring (REQ-226 `#1343`, R1 audit finding 1 + R2 blocker) — run by src/main/subprocess-cases.test.ts
 // in a SUBPROCESS, because `mock.module("electron")` is process-global (same reason as app-version-ipc.wiring).

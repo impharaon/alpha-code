@@ -1,4 +1,4 @@
-import { createCapabilityPolicyStore, capabilityRulesFile } from "../../../ui-mac/src/main/capability-policy-store"
+import { createCapabilityPolicyStore, capabilityRulesFile } from "../../host/main/capability-policy-store"
 import { tryCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 // #1699:真实权限服务、Promise 适配器与执行链;逻辑时钟不前进,Asked 事件与结局竞争。
 import { canonicalJsonDigest } from "./store"
@@ -9,7 +9,7 @@ import {
   UNATTENDED_DENIAL_KEY,
   type UnattendedProfile,
 } from "../../../schema/src/codepuppy-unattended"
-import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildUnattendedLive } from "../../host/main/codepuppy-sidecar-messages"
 import { policyWorkspace, registerPolicy } from "./index"
 import { createUnattendedState } from "./unattended"
 import { createToolPolicyStore, defaultPolicyBaseDir, mcpBindingEvidence } from "./resolver"

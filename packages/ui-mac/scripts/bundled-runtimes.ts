@@ -137,7 +137,7 @@ export async function verifyBundledRuntimes(input: {
         const { checkLauncherBundle } = await import("../src/shared/connector-launchers-manifest")
         await checkLauncherBundle(root, launcherTarget)
       } else if (check === "document-assets") {
-        const { readDocumentAssets } = await import("../src/shared/document-resources")
+        const { readDocumentAssets } = await import("../../ext/host/shared/document-resources")
         readDocumentAssets(root)
       } else if (check === "office-runtime") {
         const { checkOfficeRuntime } = await import("./target-arch")
@@ -166,7 +166,7 @@ export async function verifyBundledRuntimes(input: {
         assertPackagedEngineAssets({ resourcesDir: input.resourcesDir!, packingArch: input.target.arch })
       } else if (check === "fence") {
         const { PACKAGE_MANAGER_HELPER } = await import("../src/main/package-manager-helper")
-        const { FENCE_ADDON_BASENAME } = await import("./build-fence-addon")
+        const { FENCE_ADDON_BASENAME } = await import("../../ext/scripts/build-fence-addon")
         for (const file of [FENCE_ADDON_BASENAME, PACKAGE_MANAGER_HELPER])
           if (!fs.existsSync(path.join(root, file))) throw new Error(`fence: ${file} missing at ${input.stage}`)
         if ((fs.statSync(path.join(root, PACKAGE_MANAGER_HELPER)).mode & 0o111) === 0)

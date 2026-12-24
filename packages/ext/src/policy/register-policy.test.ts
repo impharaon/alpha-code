@@ -1,11 +1,11 @@
 import { createUnattendedState } from "./unattended"
-import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildUnattendedLive } from "../../host/main/codepuppy-sidecar-messages"
 // #1662 L4 — lane seams I3 (`registerPolicy` / `seal`), I7, I9 and baseline S1 / S4 in a real OpenCode 2 plugin host
 // (policy-host.cases.ts: production plugin service, promise adapter, tool registry, permission engine, agents,
 // sessions, session context). The #725 discipline carries over: production entries only (`SessionContext.select` is
 // what the model request is built from; the snapshot's `execute` is what the session runner calls), expected
 // identities are hand-written literals, and side effects are real counters inside the tools.
-import { publishTestBootstrap } from "../../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap } from "../../test-fixtures/codepuppy-bootstrap"
 import { describe, expect, spyOn } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
@@ -57,15 +57,15 @@ import { registerUpstreamRehome } from "../upstream-rehome"
 import { createToolPolicyStore, defaultPolicyBaseDir } from "./resolver"
 import { canonicalJsonDigest, savePolicyDocument } from "./store"
 import { randomUUID } from "node:crypto"
-import { layoutPaths } from "../../../ui-mac/src/main/user-data-layout"
-import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, USER_GLOBAL_WORKSPACE } from "../../../ui-mac/src/shared/tool-policy-wire"
+import { layoutPaths } from "../../host/main/user-data-layout"
+import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, USER_GLOBAL_WORKSPACE } from "../../host/shared/tool-policy-wire"
 import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
-import { runtimeSnapshotPath } from "../../../ui-mac/src/shared/extension-runtime-snapshot-read"
+import { runtimeSnapshotPath } from "../../host/shared/extension-runtime-snapshot-read"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 import { createStreamEventPublisher } from "../../../core/src/session/runner/publish-stream-event"
 import { registerExecutionPolicy, type ExecutionBinding } from "./execution"
-import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
+import { UNSANDBOXED_AGENT } from "../../host/shared/permission-tier"
 
 const { Effect, Exit, Cause } = E
 isolate()
@@ -1782,16 +1782,16 @@ describe("I-05 B: the directory card's display comes from the read tool's struct
 // from what the tool says about itself. A tool registered under an MCP server's namespace by anyone other than that
 // server's MCP layer must not borrow the server's identity or authority. Held at both ends: the project-plugin fan-out
 // refuses the namespace (plugin-fanout.ts), and the identity of the bundled Office server's namespace is granted only
-// to the tools its attested manifest declares (identity.ts). The shipped manifest (packages/ui-mac/resources/office-mcp)
+// to the tools its attested manifest declares (identity.ts). The recorded manifest (test-fixtures/office-mcp)
 // is copied next to a temporary resource root, as main lays it out.
 describe("E: plugin tools cannot borrow an MCP identity", () => {
   const office = (() => {
-    const shipped = path.resolve(import.meta.dir, "../../../ui-mac/resources/office-mcp")
+    const shipped = path.resolve(import.meta.dir, "../../test-fixtures/office-mcp")
     const resources = fs.mkdtempSync(path.join(ROOT, "office-resources-"))
     fs.mkdirSync(path.join(resources, "office-mcp"))
     fs.copyFileSync(path.join(shipped, "server.py"), path.join(resources, "office-mcp", "server.py"))
     // #1882: the product tools.json is an ignored build output; the committed sample stands in for it.
-    fs.copyFileSync(path.resolve(import.meta.dir, "../../../ui-mac/src/main/fixtures/office-mcp/tools.json"), path.join(resources, "office-mcp", "tools.json"))
+    fs.copyFileSync(path.resolve(import.meta.dir, "../../test-fixtures/office-mcp/tools.json"), path.join(resources, "office-mcp", "tools.json"))
     const manifest = path.join(resources, "office-mcp", "tools.json")
     const template: string[] = JSON.parse(fs.readFileSync(manifest, "utf8")).formats.word.command
     return { manifest, server: { type: "local", command: template.map((token) => token.split("{codepuppyResources}").join(resources)) } }
@@ -1959,12 +1959,12 @@ describe("E2: only the MCP layer's own tools carry an MCP identity", () => {
   }
   const cloudMcp = { name: "codepuppy-cloud", definition: cloud }
   const office = (() => {
-    const shipped = path.resolve(import.meta.dir, "../../../ui-mac/resources/office-mcp")
+    const shipped = path.resolve(import.meta.dir, "../../test-fixtures/office-mcp")
     const resources = fs.mkdtempSync(path.join(ROOT, "office-resources-"))
     fs.mkdirSync(path.join(resources, "office-mcp"))
     fs.copyFileSync(path.join(shipped, "server.py"), path.join(resources, "office-mcp", "server.py"))
     // #1882: the product tools.json is an ignored build output; the committed sample stands in for it.
-    fs.copyFileSync(path.resolve(import.meta.dir, "../../../ui-mac/src/main/fixtures/office-mcp/tools.json"), path.join(resources, "office-mcp", "tools.json"))
+    fs.copyFileSync(path.resolve(import.meta.dir, "../../test-fixtures/office-mcp/tools.json"), path.join(resources, "office-mcp", "tools.json"))
     const manifest = path.join(resources, "office-mcp", "tools.json")
     const template: string[] = JSON.parse(fs.readFileSync(manifest, "utf8")).formats.word.command
     return { manifest, server: { type: "local", command: template.map((token) => token.split("{codepuppyResources}").join(resources)) } }
@@ -2138,12 +2138,12 @@ describe("#233 a request pass derives each tool's facts once", () => {
   const EDIT_FAMILY = [WriteTool.Plugin, EditTool.Plugin, PatchTool.Plugin]
   const cloud = { type: "remote" as const, url: "https://cloud.codepuppy.test/mcp", headers: { Authorization: "Bearer {file:/tmp/token}" }, oauth: false as const, codemode: false as const }
   const office = (() => {
-    const shipped = path.resolve(import.meta.dir, "../../../ui-mac/resources/office-mcp")
+    const shipped = path.resolve(import.meta.dir, "../../test-fixtures/office-mcp")
     const resources = fs.mkdtempSync(path.join(ROOT, "office-resources-"))
     fs.mkdirSync(path.join(resources, "office-mcp"))
     fs.copyFileSync(path.join(shipped, "server.py"), path.join(resources, "office-mcp", "server.py"))
     // #1882: the product tools.json is an ignored build output; the committed sample stands in for it.
-    const sample = fs.readFileSync(path.resolve(import.meta.dir, "../../../ui-mac/src/main/fixtures/office-mcp/tools.json"), "utf8")
+    const sample = fs.readFileSync(path.resolve(import.meta.dir, "../../test-fixtures/office-mcp/tools.json"), "utf8")
     const manifest = path.join(resources, "office-mcp", "tools.json")
     fs.writeFileSync(manifest, sample)
     const formats = JSON.parse(sample).formats as Record<string, { command: string[]; tools: { name: string }[] }>

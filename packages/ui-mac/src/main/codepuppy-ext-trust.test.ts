@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { AGENT_CONTROL_FIELDS, EXTENSIONS_CONSENT_VERSION, extensionsGranted, hasExtensionsDecision, listProjectExecutables } from "./codepuppy-ext-trust"
+import { AGENT_CONTROL_FIELDS, EXTENSIONS_CONSENT_VERSION, extensionsGranted, hasExtensionsDecision, listProjectExecutables } from "../../../ext/host/main/codepuppy-ext-trust"
 
 // `#1709`:决定语义作用在信任记录(project-trust-truth.ts)里这个项目的条目上;项目 prefs 不再是输入。
 describe("项目扩展信任的决策语义(REQ-060 信任门)", () => {
@@ -64,6 +64,6 @@ describe("listProjectExecutables — 可执行物清单派生", () => {
 })
 
 test("#1713 原生 agent 控制字段用中文叫法并去重,同类只占一行", async () => {
-  const { projectExecutableRows } = await import("./codepuppy-ext-trust")
+  const { projectExecutableRows } = await import("../../../ext/host/main/codepuppy-ext-trust")
   expect(projectExecutableRows({ mcp: ["one", "two"], plugins: [], agents: [{ name: "a", fields: ["permission", "tools", "model", "mode", "steps", "disabled"] }] }, [{ kind: "mcp", name: "one", file: "opencode.json" }])).toEqual(["· 连接器(MCP):one、two", "· Agent 的权限与模型设置:a(权限、模型、模式、步数、停用)"])
 })

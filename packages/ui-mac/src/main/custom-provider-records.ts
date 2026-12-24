@@ -1,4 +1,4 @@
-import { desktopUserDataPath } from "./user-data-path"
+import { desktopUserDataPath } from "../../../ext/host/main/user-data-path"
 // `#1392`(`#1383` 基线 §四 子票 2)—— 自定义节点真源的**生产读取绑定**:把 `#1391` 的严格读端(custom-provider-truth.ts,
 // fs 与日志都靠注入)接到真实的文件系统与「这个进程知道的环境根」上。注入面(codepuppy-models.ts)、fork 前的密钥物化与
 // 出网派生(server.ts)、添加 / 删除(provider-lifecycle.ts)都从这里取记录 —— 一处真源、一处解析,不留镜像。
@@ -22,8 +22,8 @@ import { desktopUserDataPath } from "./user-data-path"
 // (custom-provider-truth-write.test.ts 对着生产闭包工具实测)。
 
 import { readFileSync } from "node:fs"
-import { resolveCodePuppyStateBase, type AppEnvironment } from "./codepuppy-environment"
-import { customProviderTruthPath, readCustomProviderTruth, type CustomProviderRecord, type CustomProviderTruthRead } from "./custom-provider-truth"
+import { resolveCodePuppyStateBase, type AppEnvironment } from "../../../ext/host/main/codepuppy-environment"
+import { customProviderTruthPath, readCustomProviderTruth, type CustomProviderRecord, type CustomProviderTruthRead } from "../../../ext/host/main/custom-provider-truth"
 
 export type CustomProviderTruthLocation =
   | { ok: true; path: string; casBaseRoot: string; environment: AppEnvironment }

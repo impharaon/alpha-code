@@ -376,4 +376,4 @@ fn sha512(parts: &[&[u8]]) -> [u8; 64] {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests;
+pub(crate) mod tests;

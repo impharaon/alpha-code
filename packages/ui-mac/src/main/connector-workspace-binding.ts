@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { applyEdits, modify, parse, type ParseError } from "jsonc-parser"
 import type { LaunchIdentity } from "@opencode/util/codepuppy-connector-launch"
-import { projectDirectoryIdentity, withProjectDirectoryIdentity } from "../shared/project-directory-identity"
+import { projectDirectoryIdentity, withProjectDirectoryIdentity } from "../../../ext/host/shared/project-directory-identity"
 import { mcpPluginTargetPath, readMcpLeafStrict, writeConfigTextAtomic } from "./ext-config"
 import { safeResolveInCodePuppy } from "./codepuppy-workdir"
 import type { ReloadRequestInput } from "./reload-coordinator"

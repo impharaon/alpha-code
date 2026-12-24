@@ -1,4 +1,4 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 // Unit tests for alpha's encrypted key store (codepuppy-byok-keys.ts) — REQ-226 `#1343`.
 //
 // These drive the REAL module: only the one-function keychain seam (`./codepuppy-keychain-backend`, a fake

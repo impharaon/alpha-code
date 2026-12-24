@@ -1,11 +1,11 @@
-import { layoutPaths } from "./user-data-layout"
-import { desktopUserDataPath } from "./user-data-path"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { desktopUserDataPath } from "../../../ext/host/main/user-data-path"
 // Closed official recipes and the runtime boundary their plaintext crosses.
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { userInfo, tmpdir } from "node:os"
 import { isAbsolute, join, sep } from "node:path"
-import { environmentFromMutableRoot } from "./codepuppy-environment"
+import { environmentFromMutableRoot } from "../../../ext/host/main/codepuppy-environment"
 import { keychainBackend } from "./codepuppy-keychain-backend"
 
 // Source: DBHub v1.5.0 CLI migration template and https://dbhub.ai/config/toml .

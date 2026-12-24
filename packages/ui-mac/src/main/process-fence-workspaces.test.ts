@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // `#1394` —— 围栏工作区清单的真源:位置、严格读、原子写、播种(AC3 / AC4④)、检疫(伪造条目经 renderer 写回也进不了真源)。
 // 全平台、electron-free、真文件系统(临时目录)。期望值手写字面量;每条「不会写」的断言都先证明手段测得出「会写」。
 
@@ -18,8 +18,8 @@ import {
   workspacesFromRendererTabs,
   writeWorkspaceTruth,
 } from "./process-fence-workspaces"
-import { environmentMutableRoot } from "./codepuppy-environment"
-import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, processFenceRulesCover, processFenceWriteRules, renderProcessFenceProfile, resolvePackageManagerLocations } from "./process-fence-profile"
+import { environmentMutableRoot } from "../../../ext/host/main/codepuppy-environment"
+import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, processFenceRulesCover, processFenceWriteRules, renderProcessFenceProfile, resolvePackageManagerLocations } from "../../../ext/host/main/process-fence-profile"
 import { createDeepLinkQueue } from "./deep-link-queue"
 import { relativeImportClosure } from "./process-fence-write-sites"
 import { createTabsState, TABS_STORAGE } from "../renderer/stores/tabs"
@@ -91,7 +91,7 @@ describe("writable location truth", () => {
   })
 
   test("the identity writer and planner stay outside the sidecar import closure", () => {
-    const closure = relativeImportClosure(join(import.meta.dir, "sidecar.ts"))
+    const closure = relativeImportClosure(join(import.meta.dir, "../../../ext/host/main/sidecar.ts"))
     expect(closure).not.toContain(join(import.meta.dir, "process-fence-workspaces.ts"))
     expect(closure).not.toContain(join(import.meta.dir, "process-fence-plan.ts"))
   })

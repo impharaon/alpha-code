@@ -23,11 +23,11 @@ import type { LauncherEnvironment, LaunchIdentity } from "../../../util/src/code
 import { createAppBundles } from "../../src/main/app-bundles"
 import { createAppEndpoints, loadListeningProcesses } from "../../src/main/app-endpoints"
 import { createConnectorLaunchMainBridge } from "../../src/main/connector-launch-host"
-import { createConnectorLaunchSidecarHost } from "../../src/main/connector-launch-sidecar"
+import { createConnectorLaunchSidecarHost } from "../../../ext/host/main/connector-launch-sidecar"
 import { connectorRuntimeDependencyReader } from "../../src/main/connector-runtime-dependencies"
-import { installExecutionSpawnFloor } from "../../src/main/execution-spawn-floor"
-import { processFenceRulesReachBundle, processFenceWriteRules } from "../../src/main/process-fence-profile"
-import { readRuntimeSnapshot } from "../../src/shared/extension-runtime-snapshot-read"
+import { installExecutionSpawnFloor } from "../../../ext/host/main/execution-spawn-floor"
+import { processFenceRulesReachBundle, processFenceWriteRules } from "../../../ext/host/main/process-fence-profile"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 
 type Arm = { identity: LaunchIdentity; requested: { command: string[]; environment: Record<string, string> }; launchers: LauncherEnvironment }
 const input = JSON.parse(readFileSync(0, "utf8")) as { addon: string; profile: string; globalRoot: string; connector: string; stateDirectory: string; arms: Record<string, Arm> }

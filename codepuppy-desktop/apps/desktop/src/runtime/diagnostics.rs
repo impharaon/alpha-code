@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 
 use codepuppy_contracts::entities::{EngineGeneration, RequestId};
@@ -20,6 +20,7 @@ use codepuppy_engine::sidecar_wire::PermissionStep;
 use codepuppy_ui::{DiagnosticLabel, StartupTimeline};
 
 use super::resource_registry::{AcquireError, ResourceKind};
+use super::task_supervisor::{LaneGauge, LaneLoad};
 
 /// Reasons whose activations are counted on their own, apart from what the user's current action
 /// needed (`runtime-benchmarks.json` `separateReasons`, RX-01).
@@ -154,6 +155,7 @@ struct Entries {
     stops: BTreeMap<StopReason, u64>,
     milestones: BTreeMap<StartupMilestone, MonotonicInstant>,
     permission_contexts: VecDeque<u64>,
+    lanes: BTreeMap<&'static str, Arc<LaneGauge>>,
     engine_permissions: VecDeque<EnginePermission>,
 }
 
@@ -214,6 +216,16 @@ impl RuntimeDiagnostics {
     /// in `runtime-benchmarks.json`). What the engine took is in [`Self::engine_permissions`].
     pub fn permission_contexts(&self) -> Vec<u64> {
         self.lock().permission_contexts.iter().copied().collect()
+    }
+
+    /// Counts the background lane called `name` from now on.
+    pub fn watch_lane(&self, name: &'static str, gauge: Arc<LaneGauge>) {
+        self.lock().lanes.insert(name, gauge);
+    }
+
+    /// Where the work of every background lane is now, by the name of the lane.
+    pub fn lane_loads(&self) -> BTreeMap<&'static str, LaneLoad> {
+        self.lock().lanes.iter().map(|(name, gauge)| (*name, gauge.load())).collect()
     }
 
     /// The engine of `generation` told of a model step. The same said twice is one step; one step under two

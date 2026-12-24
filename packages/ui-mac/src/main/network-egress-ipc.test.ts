@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { IpcMain, IpcMainInvokeEvent, WebContents } from "electron"
 import { registerNetworkEgressIpcHandlers } from "./network-egress-ipc"
-import { createNetworkEgressActivity } from "./network-egress-activity"
+import { createNetworkEgressActivity } from "../../../ext/host/main/network-egress-activity"
 import { createNetworkEgressApproval } from "./network-egress-approval"
 
 test("批准 IPC 只接受产品窗口 main frame 和严格输入，档位不接受旧代或未知会话", async () => {

@@ -3,11 +3,11 @@ import { CONTEXT_INJECTIONS, networkEgressNote } from "./context-injection"
 
 const DENIED_NOTE = networkEgressNote("denied", "user-denied")
 const WAITING_NOTE = networkEgressNote("waiting")
-import { activitySession } from "../../ui-mac/src/shared/network-egress-wire"
+import { activitySession } from "../host/shared/network-egress-wire"
 import { expect, test } from "bun:test"
 import { createHubBridge, type HubPort } from "./hub-bridge"
-import { createNetworkEgressActivity } from "../../ui-mac/src/main/network-egress-activity"
-import type { NetworkOutbound } from "../../ui-mac/src/shared/network-egress-wire"
+import { createNetworkEgressActivity } from "../host/main/network-egress-activity"
+import type { NetworkOutbound } from "../host/shared/network-egress-wire"
 import { Cause, Effect } from "effect"
 import { Plugin as Plugins } from "../../core/src/plugin.ts"
 import { Tool as Tools } from "../../core/src/tool.ts"

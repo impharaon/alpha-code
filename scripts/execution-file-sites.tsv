@@ -192,9 +192,9 @@ packages/core/src/util/private-executable.ts	chmod	directory	engine-fixed	随包
 packages/core/src/util/private-executable.ts	lstat	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/core/src/util/private-executable.ts	readFile	file	engine-fixed	随包 PTY／rg 可执行程序装到 Global 下按版本与 SHA256 命名的私有目录并校验；路径不来自模型
 packages/core/src/util/private-executable.ts	chmod	file	engine-fixed	随包 PTY／rg 可执行程序装到 Global 下按版本与 SHA256 命名的私有目录并校验；路径不来自模型
-packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts	readFileSync	file	engine-fixed	启动文档给出的只读包运行期快照，主进程独占写入；读取前后 stat 校验同一版本
-packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts	statSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
-packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts	watch	dirname(file)	metadata	监听主进程快照目录的原子替换，不读取数据库
+packages/ext/host/shared/extension-runtime-snapshot-read.ts	readFileSync	file	engine-fixed	启动文档给出的只读包运行期快照，主进程独占写入；读取前后 stat 校验同一版本
+packages/ext/host/shared/extension-runtime-snapshot-read.ts	statSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/host/shared/extension-runtime-snapshot-read.ts	watch	dirname(file)	metadata	监听主进程快照目录的原子替换，不读取数据库
 packages/ext/src/plugin-fanout.ts	lstatSync	abs	metadata	S17 宿主代码准入前只读链接身份与 realpath 包含校验；内容求值仍由 RuntimePluginHost 授权
 packages/ext/src/plugin-fanout.ts	realpathSync	abs	metadata	S17 宿主代码准入前只读链接身份与 realpath 包含校验；内容求值仍由 RuntimePluginHost 授权
 packages/ext/src/plugin-fanout.ts	realpathSync	dir	metadata	S17 宿主代码准入前只读链接身份与 realpath 包含校验；内容求值仍由 RuntimePluginHost 授权

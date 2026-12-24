@@ -1,5 +1,5 @@
-import { buildPackageLanguageStatus, parsePackageLanguageOpen, parsePackageSessionMessage, parseRuntimeSnapshotChanged, type PackageLanguageOpenMessage, type PackageLanguageStatusMessage, type PackageSessionMessage } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
-import { parseVideoBridgeReply, type VideoBridgeRequest, type VideoBridgeReply } from "../../ui-mac/src/shared/video-understanding"
+import { buildPackageLanguageStatus, parsePackageLanguageOpen, parsePackageSessionMessage, parseRuntimeSnapshotChanged, type PackageLanguageOpenMessage, type PackageLanguageStatusMessage, type PackageSessionMessage } from "../host/main/codepuppy-sidecar-messages"
+import { parseVideoBridgeReply, type VideoBridgeRequest, type VideoBridgeReply } from "../host/shared/video-understanding"
 import {
   parseCloudOutbound,
   type CloudAccessMessage,
@@ -8,14 +8,13 @@ import {
   type CloudCallTool,
   type CloudRunAdmissionStatus,
   type CloudRunReady,
-} from "../../ui-mac/src/shared/cloud-native-bridge"
+} from "../host/shared/cloud-native-bridge"
 import { createNetworkEgress } from "./network-egress"
-import { notifyRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
-import type { ExtensionDiagnosticsReport } from "../../ui-mac/src/shared/extension-status-projection"
-import { parseNetworkOutbound } from "../../ui-mac/src/shared/network-egress-wire"
-import type { PackageAuthorizationResultV1 } from "../../ui-mac/src/shared/package-admission"
-import type { InstallSubjectV1, SourceSearchResultV1 } from "../../ui-mac/src/main/plugin-sources"
-import { PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS } from "../../ui-mac/src/shared/plugin-source-timing"
+import { notifyRuntimeSnapshot } from "../host/shared/extension-runtime-snapshot-read"
+import type { ExtensionDiagnosticsReport } from "../host/shared/extension-status-projection"
+import { parseNetworkOutbound } from "../host/shared/network-egress-wire"
+import type { InstallSubjectV1, PackageAuthorizationResultV1, SourceSearchResultV1 } from "../host/shared/plugin-source-wire"
+import { PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS } from "../host/shared/plugin-source-timing"
 // hub-bridge — REQ-234 `#1531`(基线 docs/design/2026-10-14-req234-hub-agent-install-baseline.md §2.2 / §2.6)。
 //
 // ext 这一侧的 parentPort 请求簿记:agent 的三个定制中心工具经它向 main 问「这个目录的三档视图」与「某次安装请求走到哪一步」,
@@ -78,7 +77,7 @@ import {
   type ReloadScope,
   parseDocumentRuntimeMessage,
   type DocumentRuntimeMessage,
-} from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+} from "../host/main/codepuppy-sidecar-messages"
 import type { NativeFileSource, NativeFileState } from "../../schema/src/codepuppy-project-config"
 
 /** Electron utilityProcess 的 `process.parentPort` 里本模块用到的那两样。 */

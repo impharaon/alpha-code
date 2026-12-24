@@ -9,7 +9,7 @@
 //   verify:  bun scripts/release-manifest.ts verify --manifest <json> --sig <sig> \
 //              --trust ../../docs/contracts/desktop-release-manifest.trust.json
 //
-// 裁决逻辑全部在 src/main/release-manifest.ts(typecheck + 负向测试覆盖);本脚本只做
+// 裁决逻辑全部在 scripts/native-package/release-manifest.ts(typecheck + 负向测试覆盖);本脚本只做
 // 真实字节的枚举/哈希、Apple 工具的执行与文件读写。任何一致性失败 = 打印全部错误 + exit 1。
 
 import { createHash, generateKeyPairSync } from "node:crypto"
@@ -34,7 +34,7 @@ import {
   type ArtifactFact,
   type ReleaseChannel,
   type UpdaterFeedFact,
-} from "../src/main/release-manifest"
+} from "../../../scripts/native-package/release-manifest"
 import { buildCycloneDxSbom, collectBundledPackages } from "../src/main/release-sbom"
 import { getConfig } from "../electron-builder.config"
 import { assertReleaseSource } from "./release-source"

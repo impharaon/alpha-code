@@ -37,7 +37,7 @@ import {
 // ---- 配额基线(REQ-093 §5)。单件/单 run 件数上限来自契约镜像(与平台同值);单 run 字节与
 // managed project 字节是 A 侧基线。单件上限由流式写入器执行,其余三项由本模块在 final rename 前执行。----
 import { ARTIFACT_MAX_BYTES, MAX_ARTIFACTS_PER_RUN } from "../shared/cloud-artifact-descriptor"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 export { ARTIFACT_MAX_BYTES, MAX_ARTIFACTS_PER_RUN }
 export const MAX_RUN_ARTIFACT_BYTES = 512 * 1024 * 1024
 export const MAX_PROJECT_ARTIFACT_BYTES = 5 * 1024 * 1024 * 1024

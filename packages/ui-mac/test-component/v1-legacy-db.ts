@@ -1,6 +1,6 @@
 // `#1667`(#1662 L5):在测试进程里让真 OpenCode 2 引擎把一份 v1 会话库转成 2.x —— 两件事的共用夹具。
 //
-//   · `registerV1MigrationTransform()`:用 `Bun.plugin` 把 engine/v1-migration-transform.ts(打进 sidecar 引擎包的同一份改写)
+//   · `registerV1MigrationTransform()`:用 `Bun.plugin` 把 packages/ext/engine/v1-migration-transform.ts(打进 sidecar 引擎包的同一份改写)
 //     套在上游转换器 `v1-migration.bun.ts` 上。bun 下 `#v1-migration` 直接解析到这份 bun 实现,不套就是上游原样
 //     (L4 裁决第 6 条的反向臂靠这一点)。`applied()` 报插件真的改写过几次 —— 改写没发生却判绿,是假绿。
 //     必须在 import 任何引擎模块**之前**调用。
@@ -9,7 +9,7 @@
 //     行的 JSON 形状取自 v1 引擎写法:消息 data = SessionV1.User/Assistant 去掉 id/sessionID,part data = SessionV1.Part 去掉
 //     id/sessionID/messageID;工具 part 的 `display` 在顶层(Code Puppy v1 的 session/processor.ts 写入)。
 // 一律用临时 HOME/XDG 沙箱里的库(engine-sandbox.ts),绝不碰 owner 的数据目录。
-import { transformV1MigrationSource } from "../engine/v1-migration-transform"
+import { transformV1MigrationSource } from "../../ext/engine/v1-migration-transform"
 
 const SQLITE = "/usr/bin/sqlite3"
 

@@ -40,7 +40,7 @@ export CODEPUPPY_TEST_FULL="$full"
 # PR 门只在本分支碰到其中之一时跑它(约 4~5 分钟);`--full`(夜间)总跑 —— registry、bun 版本这类环境漂移不随分支变,归夜间抓。
 # package.json / bun.lock 只改了自身 "version" 行(发版)不算:装出来的依赖图不变。改动集与 docs gate 同口径:相对 origin/alpha
 # 分叉点的提交与未提交改动 ∪ 未跟踪文件,`--no-renames`(rename 的源路径也算);量不出分叉点 ⇒ 当作碰到了,照跑。
-WORKTREE_BOOTSTRAP_INPUTS='^(scripts/(assert-worktree-bootstrap|worktree-bootstrap|worktree-probe-sweep|native-prepare)\.sh|(.+/)?(bunfig\.toml|\.npmrc|tsconfig[^/]*\.json)|patches/.+|\.husky/.+|packages/ui-mac/(native/codepuppy-fence/[^/]+\.c|scripts/build-fence-addon\.ts|src/main/(network-egress-fence\.test|process-fence-apply\.test|process-fence-wiring\.test|process-fence-apply|worktree-probe-sweep\.scenario\.test)\.ts))$'
+WORKTREE_BOOTSTRAP_INPUTS='^(scripts/(assert-worktree-bootstrap|worktree-bootstrap|worktree-probe-sweep|native-prepare)\.sh|(.+/)?(bunfig\.toml|\.npmrc|tsconfig[^/]*\.json)|patches/.+|\.husky/.+|packages/ext/(native/codepuppy-fence/[^/]+\.c|scripts/build-fence-addon\.ts|host/main/process-fence-apply\.ts)|packages/ui-mac/src/main/(network-egress-fence\.test|process-fence-apply\.test|process-fence-wiring\.test|worktree-probe-sweep\.scenario\.test)\.ts)$'
 WORKTREE_BOOTSTRAP_MANIFESTS='^(bun\.lock|(.+/)?package\.json)$'
 worktree_bootstrap_inputs_changed() {
   local base names manifests diff

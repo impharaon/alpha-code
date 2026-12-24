@@ -7,8 +7,8 @@
 // - 纯函数(buildPromptRequest / routeSlash / filterAgents)与 signals 分离,前者可直接单测。
 
 import { createSignal } from "solid-js"
-import { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT, PERM_AGENT, tierAgent, type PermMode } from "../../shared/permission-tier"
-export { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT, PERM_AGENT, tierAgent, type PermMode } from "../../shared/permission-tier"
+import { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT, PERM_AGENT, tierAgent, type PermMode } from "../../../../ext/host/shared/permission-tier"
+export { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT, PERM_AGENT, tierAgent, type PermMode } from "../../../../ext/host/shared/permission-tier"
 import type { ModelSelection as ModelRef } from "../../shared/engine-types"
 
 /* ── 类型 ─────────────────────────────────────────────────────────────────── */

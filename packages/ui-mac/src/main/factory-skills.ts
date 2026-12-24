@@ -9,7 +9,7 @@
 import * as fs from "node:fs"
 import { join, sep } from "node:path"
 import { opencodeHomeDir } from "./codepuppy-bridge"
-import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { codepuppyGlobalRoot } from "../../../ext/host/main/engine-config-truth"
 
 /** Ours: the target is the same-named skill directory under an app resources layout (tolerates the app moving). */
 export function isCodePuppyFactoryLink(linkTo: string, name: string): boolean {

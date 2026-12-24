@@ -1,22 +1,22 @@
 import { catalogFixture, catalogWithPackages, producerArchive } from "../../test-fixtures/catalog-v2/fixture"
 import { pluginHostName } from "./packages-store/names"
 import { seedInstalledPackage } from "../../test-component/package-store-fixture"
-import { validPackageInstallMetadata } from "../shared/package-install-metadata"
+import { validPackageInstallMetadata } from "../../../ext/host/shared/package-install-metadata"
 import { decodePluginPackageV2 } from "@codepuppy/kernel"
 import { readPackageLedgerStateV1 } from "./packages-store/queries"
 import { pluginSourceIdentity } from "./plugin-sources"
 import { initializePackagesStore, closePackagesStore } from "./packages-store/service"
-import { layoutPaths } from "./user-data-layout"
-import { packageMcpDefinition } from "../shared/plugin-mcp-config"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { packageMcpDefinition } from "../../../ext/host/shared/plugin-mcp-config"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { configureMainEngineStorage, publishTestBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import { pluginDataDirectory } from "../shared/installed-plugin-settings"
+import { pluginDataDirectory } from "../../../ext/host/shared/installed-plugin-settings"
 import { sha256Hex } from "./ext-manifest-v2"
 import { expect, spyOn, test } from "bun:test"
 import { linkSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, statSync, symlinkSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { basename, join } from "node:path"
-import { captureFixture, captureWholeFixture, captureStandardFixture, fixtureRoot } from "../../test-fixtures/plugin-helper/fixture"
+import { captureFixture, captureWholeFixture, captureStandardFixture, fixtureRoot } from "../../../ext/test-fixtures/plugin-helper/fixture"
 import { convertPluginTree } from "@codepuppy/kernel"
 import { setPackageStateV1 } from "./ext-install-planner"
 import { validateServer, readMcpLeafStrict } from "./ext-config"
@@ -27,10 +27,10 @@ import { packageEngineDocument } from "./packages-store/projections"
 import { createPluginSources } from "./plugin-sources"
 import { locateCommandSource } from "./plugin-command-source"
 import { locatedFiles } from "./plugin-command-fence"
-import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../../test-fixtures/source-fetch"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { parse } from "jsonc-parser"
-import { credentialsPublished } from "./sidecar-credentials"
+import { credentialsPublished } from "../../../ext/host/main/sidecar-credentials"
 
 function persistedMcp(root: string, name: string) {
   const pkg = readRuntimeSnapshot(root)?.packages.find(pkg => pkg.entries.some(item => item.hostName === name))
@@ -555,7 +555,7 @@ test("BC2a real local package captures install through the entry without replaci
 }))
 
 test("BC2a pinned marketplace prepares opaque choices and only the selected real subtree installs", () => installerHarness(async h => {
-  const { fixtureCommit } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { fixtureCommit } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const captured = await h.sources.captureGit("https://github.com/anthropics/claude-plugins-official", "refs/heads/main")
   expect(captured.source.commit).toBe(fixtureCommit)
   const prepared = await h.sources.prepareCapture(captured)
@@ -593,7 +593,7 @@ test("a Git source persists its address, requested ref and resolved commit in th
 
 test("BC2a captured local bytes remain usable after the original directory moves and source bytes stay unchanged", () => installerHarness(async h => {
   const { cpSync, renameSync } = await import("node:fs")
-  const { fixtureRoot } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { fixtureRoot } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const directory = join(h.temporary, "selected-source")
   cpSync(join(fixtureRoot, "plugins/frontend-design"), directory, { recursive: true })
   const captured = await h.sources.captureFolder(directory)
@@ -726,7 +726,7 @@ test("review C5 an existing user MCP keeps its name and bytes when a real same-n
 
 test("review AC11 local marketplace folder installs only the selected real plugin", () => installerHarness(async h => {
   const { mkdirSync } = await import("node:fs")
-  const provenance = await Bun.file(join(import.meta.dir, "../../test-fixtures/plugin-helper/provenance.json")).json()
+  const provenance = await Bun.file(join(import.meta.dir, "../../../ext/test-fixtures/plugin-helper/provenance.json")).json()
   const directory = join(h.temporary, "local-marketplace")
   for (const file of provenance.files as { path: string }[]) {
     const target = join(directory, file.path)
@@ -905,9 +905,9 @@ test("plugin service settings save typed values and keep sensitive values out of
 test("plugin MCP runtime binds saved options and DATA while content retains references", () => installerHarness(async h => {
   const { savePackageSecretsV1 } = await import("./package-admission")
   const { installedPluginDescription } = await import("./plugin-package-config")
-  const { bindPluginMcp } = await import("../shared/plugin-mcp-config")
-  const { readInstalledPluginSettings } = await import("../shared/installed-plugin-settings")
-  const { consumerSecretReference } = await import("../shared/plugin-mcp-config")
+  const { bindPluginMcp } = await import("../../../ext/host/shared/plugin-mcp-config")
+  const { readInstalledPluginSettings } = await import("../../../ext/host/shared/installed-plugin-settings")
+  const { consumerSecretReference } = await import("../../../ext/host/shared/plugin-mcp-config")
   const { connectorCredentials } = await import("./package-mcp-activation")
   const { resolveConnectorLeaf } = await import("@opencode/util/codepuppy-credentials")
   const capture = await captureStandardFixture("claude:grafana-mcp")
@@ -951,9 +951,9 @@ test("plugin MCP runtime binds saved options and DATA while content retains refe
 test("connector version selection preserves the source argv when pinned or cleared", () => installerHarness(async h => {
   const { readPackageAuthorizationV1, savePackageSecretsV1 } = await import("./package-admission")
   const { installedPluginDescription } = await import("./plugin-package-config")
-  const { bindPluginMcp } = await import("../shared/plugin-mcp-config")
-  const { readInstalledPluginSettings } = await import("../shared/installed-plugin-settings")
-  const { consumerSecretReference } = await import("../shared/plugin-mcp-config")
+  const { bindPluginMcp } = await import("../../../ext/host/shared/plugin-mcp-config")
+  const { readInstalledPluginSettings } = await import("../../../ext/host/shared/installed-plugin-settings")
+  const { consumerSecretReference } = await import("../../../ext/host/shared/plugin-mcp-config")
   const capture = await captureStandardFixture("codex:build-ios-apps")
   const converted = await convertPluginTree(capture, pluginSourceIdentity(capture.source))
   h.sources.convertCandidate = async () => ({ ok: true, ...converted, capture, runtimeIdentity: undefined })
@@ -977,8 +977,8 @@ test("connector version selection preserves the source argv when pinned or clear
 
 
 test("remote plugin declarations retain explicit transport in their installed MCP projection", async () => {
-  const { pluginMcpConfig } = await import("../shared/plugin-mcp-config")
-  const { validMcpConfigLeaf } = await import("../shared/plugin-install")
+  const { pluginMcpConfig } = await import("../../../ext/host/shared/plugin-mcp-config")
+  const { validMcpConfigLeaf } = await import("../../../ext/host/shared/plugin-install")
   const converted = await convertPluginTree(await captureStandardFixture("claude:cloudinary"), pluginSourceIdentity((await captureStandardFixture("claude:cloudinary")).source))
   for (const entry of converted.package.entries) {
     if (entry.kind !== "mcp" || entry.transport === "stdio") continue
@@ -1033,7 +1033,7 @@ test("connector version metadata never blocks authorization and is refreshed onc
 }))
 
 test("unset plugin MCP environment variables preserve the source and report a named dependency at binding", async () => {
-  const { bindPluginMcp, PluginMcpBindingError } = await import("../shared/plugin-mcp-config")
+  const { bindPluginMcp, PluginMcpBindingError } = await import("../../../ext/host/shared/plugin-mcp-config")
   const captured = await captureFixture("external_plugins/github")
   const source = new TextDecoder().decode(await captured.readFile(".mcp.json"))
   // Real GitHub connector, with a non-sensitive named URL variable instead of the recorded literal URL.
@@ -1118,7 +1118,7 @@ test("catalog cloud content requests no content reload of its own", () => instal
 async function commandSourceFence(h: { temporary: string }) {
   const { configureCommandSourceFence } = await import("./plugin-command-source")
   const { planCredentialStores } = await import("./process-fence-plan")
-  const { credentialLayout } = await import("./codepuppy-secret-files")
+  const { credentialLayout } = await import("../../../ext/host/main/codepuppy-secret-files")
   configureCommandSourceFence({ egressProxyPort: 47124, configFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: h.temporary }).fence, { realpath: path => realpathSync.native(path) }) })
 }
 
@@ -1366,7 +1366,7 @@ test("declarative OpenCode content installs; native code requires S17's prepared
 // Integration: production connector admission must collect deny-only single-file identities.
 test("connector credentials reject hardlinks to auth and environment without reading them", () => installerHarness(async h => {
   const { connectorCredentials } = await import("./package-mcp-activation")
-  const { layoutPaths } = await import("./user-data-layout")
+  const { layoutPaths } = await import("../../../ext/host/main/user-data-layout")
   const { resolveConnectorLeaf } = await import("@opencode/util/codepuppy-credentials")
   const paths = layoutPaths(h.temporary)
   mkdirSync(paths.credentials, { recursive: true })
@@ -1392,7 +1392,7 @@ async function declaredPortFixture(versions: readonly string[]) {
   const { spawnSync } = await import("node:child_process")
   const { createRequire } = await import("node:module")
   const { dirname, resolve } = await import("node:path")
-  const { renderProcessFenceProfile, resolveEngineRoots } = await import("./process-fence-profile")
+  const { renderProcessFenceProfile, resolveEngineRoots } = await import("../../../ext/host/main/process-fence-profile")
   const listen = () => new Promise<import("node:net").Server>((done) => { const server = net.createServer((socket) => socket.end()); server.listen(0, "127.0.0.1", () => done(server)) })
   const [declared, undeclared] = [await listen(), await listen()]
   const port = (server: import("node:net").Server) => (server.address() as import("node:net").AddressInfo).port
@@ -1443,7 +1443,7 @@ const SKETCHPAD_SETUP = { app: { name: "Sketchpad", bundle: "Sketchpad.app", bre
 // granted it and reaches it; the same launch cannot reach a port it did not declare, the assistant's shell cannot reach the
 // declared one, and a launch that differs from the installed entry's gets no grant.
 test.skipIf(process.platform !== "darwin")("#2000 a registry candidate and the user's own plugin declare a local port; only their installed launch reaches it", () => installerHarness(async h => {
-  const { createConnectorLaunchSidecarHost } = await import("./connector-launch-sidecar")
+  const { createConnectorLaunchSidecarHost } = await import("../../../ext/host/main/connector-launch-sidecar")
   const { createSourceInstaller } = await import("./install-from-source")
   const f = await declaredPortFixture(["1.0.0"])
   try {
@@ -1491,7 +1491,7 @@ test.skipIf(process.platform !== "darwin")("#2000 a registry candidate and the u
 // the hub installs it), the updated registry connector keeps the port and setup the assistant declared; its grant follows the
 // new version's own launch, and the old launch gets none. A rebuilt own plugin keeps its declaration the same way.
 test.skipIf(process.platform !== "darwin")("#2000 updating a connector keeps the port declared at install; the grant follows the new launch", () => installerHarness(async h => {
-  const { createConnectorLaunchSidecarHost } = await import("./connector-launch-sidecar")
+  const { createConnectorLaunchSidecarHost } = await import("../../../ext/host/main/connector-launch-sidecar")
   const { createSourceInstaller } = await import("./install-from-source")
   const { createPackageUpdateChecker } = await import("./package-updates")
   const { packageVersionFromRecordsV1 } = await import("./packages-store/queries")
@@ -1763,7 +1763,7 @@ test("#2000 an approved card without a subject grants no port", () => installerH
     expect(await install({ requestId: "subjectless_plain", source: plain, effect: { kind: "all-projects" }, via: "chat" })).toMatchObject({ ok: true })
     expect(readRuntimeSnapshot(h.root)!.packages.flatMap((pkg) => pkg.entries).find((item) => item.entry.sourceName === "sketchpad-mcp")!.entry.loopbackPorts).toBeUndefined()
     // A plan main refuses (ports stated for a plugin with two local servers) is refused as written, not sent back to ask again.
-    const { ONE_LOCAL_CONNECTOR_NEEDED } = await import("../shared/plugin-install")
+    const { ONE_LOCAL_CONNECTOR_NEEDED } = await import("../../../ext/host/shared/plugin-install")
     const servers = { "paint-bridge": { command: "uvx", args: ["paint-bridge==1.0.0"] }, "print-bridge": { command: "uvx", args: ["print-bridge==1.0.0"] } }
     const draft = { searchId: (await sources.searchSources("sketchpad")).searchId, name: "studio-bridges", description: "Two local servers", files: [{ path: ".mcp.json", text: JSON.stringify({ mcpServers: servers }) }] }
     const twin = await sources.resolveInstallSource({ kind: "created", draft }, undefined, { scope: "global", connector: { loopbackPorts: [f.declared] } })
@@ -1780,7 +1780,7 @@ test("#2000 an approved card without a subject grants no port", () => installerH
 // package digest never commits.
 test("DESIGN-connector-local-reach: a container candidate's approved install commits the pinned package its card showed", () => installerHarness(async h => {
   const { createSourceInstaller } = await import("./install-from-source")
-  const spotdb = JSON.parse(readFileSync(join(import.meta.dir, "../../test-fixtures/plugin-helper/registry/spotdb-registry-version.json"), "utf8")) as { server: { name: string } }
+  const spotdb = JSON.parse(readFileSync(join(import.meta.dir, "../../../ext/test-fixtures/plugin-helper/registry/spotdb-registry-version.json"), "utf8")) as { server: { name: string } }
   const registry = "https://registry.modelcontextprotocol.io/v0.1/servers"
   const fetch = async (url: string) =>
     url.startsWith(registry + "?") ? Response.json({ servers: [spotdb], metadata: { count: 1 } })

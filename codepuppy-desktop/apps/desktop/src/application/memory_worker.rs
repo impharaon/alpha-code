@@ -18,7 +18,7 @@ use codepuppy_workspace::{MemoryEntryId, MemoryError, MemoryProjection, MemorySc
 
 use super::background::TICK_EVERY;
 use crate::composition::local::{DesktopMemory, MemoryContext};
-use crate::runtime::{DrainOutcome, LaneOutcome, SerialLane};
+use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane};
 
 /// Memory jobs that can wait for the worker at once; a full queue refuses instead of blocking.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -148,8 +148,9 @@ impl MemoryWorker {
 
     /// Queues a refresh of what engines read when the settings or the open projects changed, and a look
     /// at the memory files themselves every [`TICK_EVERY`]. A lane that is full or busy has jobs before
-    /// it that refresh as well. Nothing is read or written here.
-    fn follow(&mut self) {
+    /// it that refresh as well. Nothing is read or written here. The host asks for it whenever it takes the
+    /// results, but not while a clear removes what this would write.
+    pub fn follow(&mut self) {
         let Some(context) = self.context.clone() else { return };
         let due = context.take_due();
         let rested = self.lane.pending() == 0 && self.looked.is_none_or(|looked| looked.elapsed() >= TICK_EVERY);
@@ -171,8 +172,8 @@ impl MemoryWorker {
         let (memory, context, seq) = (Arc::clone(&self.memory), self.context.clone(), self.seq);
         let refused = MemoryDone::refused(seq, job.clone());
         let run = move || Some(run_and_carry(&memory, context.as_deref(), seq, job));
-        if self.lane.submit(Some(refused.clone()), run).is_err() {
-            self.local.push(refused);
+        if let Err(refused) = self.lane.submit(Some(refused), run) {
+            self.local.extend(refused.meta);
         }
     }
 
@@ -180,7 +181,7 @@ impl MemoryWorker {
         let mut ready = std::mem::take(&mut self.local);
         ready.extend(ended.into_iter().filter_map(|outcome| match outcome {
             LaneOutcome::Completed { result, .. } => result,
-            LaneOutcome::Aborted { meta: refused } => refused,
+            LaneOutcome::Aborted { meta: refused } | LaneOutcome::NotBegun { meta: refused } => refused,
         }));
         ready.sort_by_key(|done| done.seq);
         ready
@@ -188,7 +189,6 @@ impl MemoryWorker {
 
     /// Results that are ready now, in submission order. Never waits.
     pub fn drain(&mut self) -> Vec<MemoryDone> {
-        self.follow();
         let ended = self.lane.drain();
         self.settled(ended)
     }
@@ -196,16 +196,21 @@ impl MemoryWorker {
     /// Waits for every queued job and returns all results. Off the frame path only: tests, the
     /// headless smoke run, a data clear and shutdown.
     pub fn finish(&mut self) -> Vec<MemoryDone> {
-        self.follow();
         let ended = self.lane.finish();
         self.settled(ended)
     }
 
-    /// [`Self::finish`] for as long as `deadline` allows; the jobs left are counted. For the end of
-    /// the application.
-    pub fn finish_until(&mut self, deadline: Instant) -> DrainOutcome<MemoryDone> {
-        let DrainOutcome { ended, unconfirmed } = self.lane.finish_until(deadline);
-        DrainOutcome { ended: self.settled(ended), unconfirmed }
+    /// [`Self::finish`] for as long as `deadline` allows. For the end of the application.
+    pub fn finish_until(&mut self, deadline: Instant) -> Vec<MemoryDone> {
+        let ended = self.lane.finish_until(deadline);
+        self.settled(ended)
+    }
+
+    /// How every job ended that is left once the worker was stopped, counted in `left`.
+    pub fn end(&mut self, left: &mut LeftWork) -> Vec<MemoryDone> {
+        let ended = self.lane.end();
+        left.count(&ended);
+        self.settled(ended)
     }
 
     /// Accepts nothing more; what was accepted still runs.
@@ -216,6 +221,11 @@ impl MemoryWorker {
     /// Waits until `deadline` for the worker to end and leaves it behind if it does not.
     pub fn stop_until(&mut self, deadline: Instant) -> bool {
         self.lane.stop_until(deadline)
+    }
+
+    /// Where the worker's jobs are, for the diagnostics.
+    pub fn gauge(&self) -> Arc<LaneGauge> {
+        self.lane.gauge()
     }
 
     /// Jobs queued and not yet drained.

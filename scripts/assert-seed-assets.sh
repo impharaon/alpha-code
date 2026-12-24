@@ -15,9 +15,9 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 res="$root/packages/ui-mac/resources"
 # `#1115`:频道图标是**生成物** —— scripts/copy-icons.ts 在 prebuild 里把
-# icons/<channel>/ 铺进 $res/icons,内容随 OPENCODE_CHANNEL 变,已移出版本控制。
+# codepuppy-desktop/apps/desktop/icons/<channel>/ 铺进 $res/icons,内容随 OPENCODE_CHANNEL 变,已移出版本控制。
 # CI 的 seed-assets job 跑的是裸 checkout(不构建)⇒ 本守卫只能断言它的**输入**。
-icons_src="$root/packages/ui-mac/icons"
+icons_src="$root/codepuppy-desktop/apps/desktop/icons"
 fail=0
 
 # GitHub Actions renders `::error::` as an annotation; harmless plain text locally.
@@ -61,7 +61,7 @@ if ! bun "$root/packages/ui-mac/scripts/print-seed-office-skill.ts" > "$office_s
   echo "::error::#1895: the package:office seed has no readable office-docs SKILL.md"
   fail=1
 fi
-advisories_ts="$root/packages/ui-mac/src/shared/office-advisories.ts"
+advisories_ts="$root/packages/ext/host/shared/office-advisories.ts"
 need_file "$seed_catalog"
 need_file "$advisories_ts"
 need_file "$res/office-mcp/server.py"     # REQ-133 bundled Code Puppy office stdio server

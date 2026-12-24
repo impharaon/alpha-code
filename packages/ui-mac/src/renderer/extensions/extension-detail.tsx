@@ -21,7 +21,7 @@ import { packageCopy } from "./package-copy"
 import { ExtGrantedCapRow } from "./ext-authz"
 import { inventoryRowFor, inventoryInstallRow, ownershipRows, trustRows, runtimeSurfaceLabelKey, supportTierLabelKey, type PresentRow } from "./ext-inventory-present"
 import { derivePackFacts, formatPackBytes } from "./ext-pack-facts"
-import { isCodePuppyOfficeCatalogId, officeAdvisoryFor, retiredCommunityOfficeFor, type OfficeAdvisory } from "../../shared/office-advisories"
+import { isCodePuppyOfficeCatalogId, officeAdvisoryFor, retiredCommunityOfficeFor, type OfficeAdvisory } from "../../../../ext/host/shared/office-advisories"
 import { receiptArtifactFacts } from "../../shared/receipt-artifact-facts"
 // #397 PR-B:策展呈现(签名摘要真源;curated 整段切换,uncurated 走旧真源,两真源不混排)。
 import { CAPABILITY_LABEL_KEYS, SHELF_CHIP_KEYS, curatedOf, foldDomains, isArchived, isExpired, isSessionGrant } from "./ext-curation-view"
@@ -37,7 +37,7 @@ import { extIpc } from "./ext-ipc"
 
 
 
-import type { NativeSourceRowV1 } from "../../shared/native-source-view"
+import type { NativeSourceRowV1 } from "../../../../ext/host/shared/native-source-view"
 import { PackageCapabilitiesSection } from "./package-capabilities"
 
 

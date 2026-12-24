@@ -1,7 +1,7 @@
 //! The door of a data root on systems without sockets in the file system: a port on the loopback
-//! interface, and a note in this user's temporary directory that says which one. Any program on this
-//! computer can reach the port, so the note also holds a secret a launch has to repeat. Nothing here
-//! belongs to one system, and its tests run on every one.
+//! interface, and a note in a folder of this user that says which one. Any program on this computer can
+//! reach the port, so the note also holds a secret a launch has to repeat. Nothing here belongs to one
+//! system, and its tests run on every one.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use super::Door;
 use crate::crypto::{OsSecretSource, mint_token};
+use crate::data_root::local_data_dir;
 use crate::hardening::{restrict_directory_to_owner, restrict_file_to_owner};
 
 pub(super) struct LoopbackDoor {
@@ -19,18 +20,24 @@ pub(super) struct LoopbackDoor {
 }
 
 impl LoopbackDoor {
-    /// The door called `name`. The temporary directory of a Windows user is their own.
-    #[cfg(not(unix))]
+    /// The door called `name`. Every process of this user looks for it in the one folder, whatever its shell
+    /// calls the temporary directory. Without such a folder that one is better than no door.
+    #[allow(clippy::unnecessary_wraps)]
     pub(super) fn of(_root: &Path, name: &str) -> io::Result<Self> {
-        Self::within(&std::env::temp_dir().join("codepuppy-instances"), name)
+        let folder = local_data_dir().unwrap_or_else(std::env::temp_dir);
+        Ok(Self::within(&folder.join("codepuppy-instances"), name))
     }
 
-    pub(super) fn within(folder: &Path, name: &str) -> io::Result<Self> {
-        if !folder.is_dir() {
-            std::fs::create_dir_all(folder)?;
-            restrict_directory_to_owner(folder)?;
+    pub(super) fn within(folder: &Path, name: &str) -> Self {
+        Self { folder: folder.to_owned(), name: name.to_owned() }
+    }
+
+    pub(super) fn ready(&self) -> io::Result<()> {
+        if !self.folder.is_dir() {
+            std::fs::create_dir_all(&self.folder)?;
+            restrict_directory_to_owner(&self.folder)?;
         }
-        Ok(Self { folder: folder.to_owned(), name: name.to_owned() })
+        Ok(())
     }
 
     /// The note: the port and the secret, with a space between them.
@@ -43,13 +50,17 @@ impl Door for LoopbackDoor {
     type Listener = TcpListener;
     type Stream = TcpStream;
 
-    fn lock_target(&self) -> io::Result<File> {
+    fn lock_target(&self) -> io::Result<Option<File>> {
         // Not every system can lock a directory.
         let path = self.folder.join(format!("{}.lock", self.name));
-        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+        let kept = self
+            .ready()
+            .and_then(|()| OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path));
+        Ok(kept.ok())
     }
 
     fn open(&self) -> io::Result<(TcpListener, Vec<u8>)> {
+        self.ready()?;
         self.remove();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let secret = mint_token(&OsSecretSource)?.into_secret();
@@ -78,7 +89,16 @@ impl Door for LoopbackDoor {
         stream.set_write_timeout(Some(within))
     }
 
+    fn never_wait(stream: &TcpStream) -> io::Result<()> {
+        stream.set_nonblocking(true)
+    }
+
     fn remove(&self) {
         std::fs::remove_file(self.note()).ok();
+    }
+
+    fn notes(&self) -> io::Result<PathBuf> {
+        self.ready()?;
+        Ok(self.folder.join(format!("{}.children", self.name)))
     }
 }

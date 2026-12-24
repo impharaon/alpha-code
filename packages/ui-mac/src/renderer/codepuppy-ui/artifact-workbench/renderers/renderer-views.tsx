@@ -35,7 +35,7 @@ import {
 } from "./office-structure"
 import type { OfficeViewerContent } from "./office-content"
 import { ArtifactHtmlPreview, canPreviewHtml } from "../../artifact-html-preview"
-import { PROJECT_HIDDEN_DIR } from "../../../../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../../../../ext/host/shared/project-hidden-dir"
 
 export type PreviewContext = {
   directory: string

@@ -1,26 +1,26 @@
 // The part of the T06 probe both checks share: one built engine + real ext, started in an isolated root on a chosen Node.
 //   run.ts       — the runtime scenarios and the trial of the held capabilities
 //   migration.ts — a 2.2.5 database opened by 2.6.7
-// Needs packages/ui-mac/dist-engine (scripts/build-engine.ts) and packages/ext/dist (scripts/build.ts) built first.
+// Needs packages/ui-mac/dist-engine (packages/ext/scripts/build-engine.ts --out) and packages/ext/dist (scripts/build.ts) built first.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { createRequire } from "node:module"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { packageManagerScannerCode } from "../../../../packages/ui-mac/scripts/package-manager-build"
-import { buildFenceAddon } from "../../../../packages/ui-mac/scripts/build-fence-addon"
+import { packageManagerScannerCode } from "../../../../packages/ext/scripts/package-manager-build"
+import { buildFenceAddon } from "../../../../packages/ext/scripts/build-fence-addon"
 import { trialCompileProfile } from "../../../../packages/ui-mac/src/main/process-fence-compile"
 import { planProcessFence } from "../../../../packages/ui-mac/src/main/process-fence-plan"
 import { writeEngineConfigForFork } from "../../../../packages/ui-mac/src/main/engine-explicit-config"
 import { resolveEngineStoragePaths } from "../../../../packages/ui-mac/src/main/engine-paths"
-import { layoutPaths } from "../../../../packages/ui-mac/src/main/user-data-layout"
-import { credentialLayout, readCredentialTable, secretFilePath, secretFileRef } from "../../../../packages/ui-mac/src/main/codepuppy-secret-files"
-import { engineAuthorization } from "../../../../packages/ui-mac/src/main/engine-authorization"
+import { layoutPaths } from "../../../../packages/ext/host/main/user-data-layout"
+import { credentialLayout, readCredentialTable, secretFilePath, secretFileRef } from "../../../../packages/ext/host/main/codepuppy-secret-files"
+import { engineAuthorization } from "../../../../packages/ext/host/main/engine-authorization"
 import { startEgressPolicyProxy } from "../../../../packages/ui-mac/src/main/network-egress-proxy"
-import { sidecarEgressProxyEnv } from "../../../../packages/ui-mac/src/main/sidecar-env"
-import { buildPackageManagerControlReply } from "../../../../packages/ui-mac/src/main/codepuppy-sidecar-messages"
-import { projectTrustIdentity } from "../../../../packages/ui-mac/src/main/project-trust-truth"
+import { sidecarEgressProxyEnv } from "../../../../packages/ext/host/main/sidecar-env"
+import { buildPackageManagerControlReply } from "../../../../packages/ext/host/main/codepuppy-sidecar-messages"
+import { projectTrustIdentity } from "../../../../packages/ext/host/main/project-trust-truth"
 import { packageStoreFixture } from "../../../../packages/ui-mac/test-component/package-store-fixture"
 import { testBootstrap } from "../../../../packages/ui-mac/test-component/codepuppy-bootstrap-fixture"
 import { MCP_FIXTURE, scriptedModel, writeScopeReplyWithoutFence } from "../../../../packages/ui-mac/test-component/codepuppy-engine"
@@ -66,7 +66,7 @@ async function bundle() {
   )
   cpSync(join(built, "assets"), join(iso, "assets"), { recursive: true })
   const result = await Bun.build({
-    entrypoints: [join(import.meta.dir, "driver.ts"), join(mac, "src/main/execution-file-worker.ts")],
+    entrypoints: [join(import.meta.dir, "driver.ts"), join(repo, "packages/ext/host/main/execution-file-worker.ts")],
     outdir: join(iso, "driver"),
     naming: "[name].js",
     target: "node",

@@ -1,10 +1,10 @@
-import { __resetCodePuppyEnvironmentForTests } from "./codepuppy-environment"
-import { explicitConfigPath } from "./engine-config-inputs"
+import { __resetCodePuppyEnvironmentForTests } from "../../../ext/host/main/codepuppy-environment"
+import { explicitConfigPath } from "../../../ext/host/main/engine-config-inputs"
 import { syncExplicitConfig } from "./engine-explicit-config"
-import { layoutPaths } from "./user-data-layout"
-import { skillProjectionLeaf } from "../shared/extension-runtime-snapshot-read"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { skillProjectionLeaf } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { pluginText } from "@codepuppy/kernel"
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { writeMigrationRecord } from "./sovereignty-migration"
 import { engineGlobalConfigDirectory } from "./engine-paths"
@@ -87,22 +87,22 @@ mock.module("./codepuppy-keychain-backend", () => ({
 const fencePlanner = { ...await import("./process-fence-plan") }
 mock.module("./process-fence-plan", () => ({ ...fencePlanner, planUserWritableLocations: (input: Parameters<typeof fencePlanner.planUserWritableLocations>[0]) => fencePlanner.planUserWritableLocations({ ...input, eligibility: { ...input.eligibility, configFenceRoots: () => [...input.eligibility.configFenceRoots(), "/opt/homebrew", "/usr/local"] } }) }))
 
-const { applyPlatformCredentialsHot, hasSecretFile, secretFilePath } = await import("./codepuppy-secret-files")
+const { applyPlatformCredentialsHot, hasSecretFile, secretFilePath } = await import("../../../ext/host/main/codepuppy-secret-files")
 const { clearByokKeys, initByokKeys, storeByokKey } = await import("./codepuppy-byok-keys")
 const { writeShellEnvCache } = await import("./shell-env-cache")
 const { forkedSecretNames, resolveShellProbeRoots, preferAppEnv, preplanConfigFenceRoots, pushCredentialsToSidecar, SIDECAR_ENDPOINT_KEYS, spawnLocalServer, startupShellProbeFence } = await import("./server")
-const { configFenceLocations, resolveEngineRoots } = await import("./process-fence-profile")
+const { configFenceLocations, resolveEngineRoots } = await import("../../../ext/host/main/process-fence-profile")
 const { bootFenceWorkspaceTruth, readWorkspaceTruthOrThrow, writeWorkspaceTruth } = await import("./process-fence-workspaces")
-const { GLOBAL_RENDERER_STORE, TABS_KEY } = await import("./process-fence-profile")
+const { GLOBAL_RENDERER_STORE, TABS_KEY } = await import("../../../ext/host/main/process-fence-profile")
 const { requestCatalogRefresh } = await import("./catalog-refresher")
-const { appliedCatalogPath, writeCatalogSnapshot } = await import("./codepuppy-live-allowlist")
+const { appliedCatalogPath, writeCatalogSnapshot } = await import("../../../ext/host/main/codepuppy-live-allowlist")
 // REQ-159 `#1321`:生产 spawnLocalServer 在 fork 前做围栏计划(真 store / 真 sandbox-exec / 真原生模块路径);
 // 本文件的假子进程不跑 sidecar.ts,注入一个替身计划 —— 围栏本身的判据在 process-fence-*.test.ts。
 const fakePlanFence = () => ({ profile: "(version 1)\n(allow default)\n(deny file-write*)\n", addonPath: "/nonexistent/codepuppy_fence.node" })
 const { creditDanglingSweepForSpawn, resetDanglingSweepLatchForTests } = await import("./dangling-sweep-latch")
 // `#1411`(REQ-1414 CODE-1):下面「模型工具表」那一组用的四个**生产**供数方。全部动态 import ——
 // 它们要么经 ui-mac 的 main 面(必须排在 electron mock 之后),要么是引擎/注入面的真模块。
-const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
+const { injectCodePuppyConfig } = await import("../../../ext/host/main/codepuppy-config-injection")
 // `#1443`:第三方 web-search MCP 的**唯一**闸就住在 ext 里(注入面的 permission deny 只点名
 // `websearch` 与 `cloud_web_search` 两个 id,够不着第三方)。下面那一组直接拿真判决函数判,
 // 不在 ui-mac 这边手写一份等价条件 —— 手写的那份正是本文件反复吃过亏的「夹具顶替供数方」。
@@ -1568,7 +1568,7 @@ describe("§4.8 随包 ripgrep 进引擎 PATH", () => {
 })
 
 test("external write scope uses the actual rendered rules for files and keeps protected denies", async () => {
-  const { renderProcessFenceProfile } = await import("./process-fence-profile")
+  const { renderProcessFenceProfile } = await import("../../../ext/host/main/process-fence-profile")
   // R3 fixed user-config file, as the planner's R7-verified userWritableLocations deliver it.
   const fixedWritable = [{ kind: "literal" as const, value: "/fence-home/.zshrc" }]
   const profile = renderProcessFenceProfile({ roots: { home: "/fence-home", configHome: "/fence-home/.config", dataHome: "/fence-home/.local/share", cacheHome: "/fence-home/.cache" }, workspaces: ["/opened"], userWritableLocations: fixedWritable, userDataPath: "/fence-data", stateHome: "/fence-state", codepuppyGlobalRoot: "/fence-global", egressProxyPort: 4443, configFence: [{ kind: "literal", path: "/opened/protected" }], homebrewFence: [], credentialStores: [{ kind: "subpath", path: "/vault/credentials" }] })
@@ -1590,7 +1590,7 @@ test("external write scope uses the actual rendered rules for files and keeps pr
 // v9 BR-12 (design v8 §6 evidence 2): with the document runtime's deny (RT2's entries, from the same call) in this generation,
 // a file in the prepared runtime, a version not prepared yet and a staging copy answer `protected`; the render jobs `writable`.
 test("external write scope resolves the real directory on disk and marks folders R4 cannot grant as ineligible", async () => {
-  const { renderProcessFenceProfile } = await import("./process-fence-profile")
+  const { renderProcessFenceProfile } = await import("../../../ext/host/main/process-fence-profile")
   const { documentRuntimeLocations } = await import("./document-runtime")
   const { statSync, symlinkSync } = await import("node:fs")
   const base = join(import.meta.dir, "../../node_modules/.cache")
@@ -1641,7 +1641,7 @@ test("external write scope resolves the real directory on disk and marks folders
 // same scope answer, and a container location in the fence-writable area counts as writable in either spelling. Bun collapses
 // spellings itself, so realpathSync.native answers as Electron does here (test-component/electron-realpath.ts).
 test.skipIf(process.platform !== "darwin")("a target spelled on the Data volume gets the same scope answer as its plain spelling (D21)", async () => {
-  const { fenceRealpath, renderProcessFenceProfile } = await import("./process-fence-profile")
+  const { fenceRealpath, renderProcessFenceProfile } = await import("../../../ext/host/main/process-fence-profile")
   const { containerFenceWritable } = await import("./server")
   const { statSync } = await import("node:fs")
   const { DATA_VOLUME, withElectronRealpath } = await import("../../test-component/electron-realpath")
@@ -1687,7 +1687,7 @@ test.skipIf(process.platform !== "darwin")("a target spelled on the Data volume 
 // rendered block, written as itself (not there yet, or the asked folder is the node), is a folder to approve — not protected.
 // The rules are the rendered profile's (renderProcessFenceProfile); `protectedTargets` is what the planner hands over beside it.
 test("external write scope asks for a folder frozen only as an ancestor node, and keeps protected places protected (D23)", async () => {
-  const { renderProcessFenceProfile } = await import("./process-fence-profile")
+  const { renderProcessFenceProfile } = await import("../../../ext/host/main/process-fence-profile")
   const { statSync } = await import("node:fs")
   const base = join(import.meta.dir, "../../node_modules/.cache")
   mkdirSync(base, { recursive: true })
@@ -1754,7 +1754,7 @@ test("external write scope asks for a folder frozen only as an ancestor node, an
 // one judgement readWriteScope made — the frozen node itself, never its parent and never a new path in HOME. Real generation (its
 // readWriteScope and grantWrite with the revised profile's compile check), real tracker, real approval manager.
 test("an approval of a frozen node shows and grants that node, not its parent and not a new path in HOME (D23)", async () => {
-  const { renderProcessFenceProfile } = await import("./process-fence-profile")
+  const { renderProcessFenceProfile } = await import("../../../ext/host/main/process-fence-profile")
   const { createDirectoryWriteApproval } = await import("./directory-write-approval")
   const { toPermissionRequest } = await import("../shared/engine-types")
   const { requestFingerprint } = await import("../shared/permission-fingerprint")
@@ -1807,16 +1807,16 @@ test("an approval of a frozen node shows and grants that node, not its parent an
 
 // Profile revisions become writable only after the replacement file worker's readiness acknowledgement.
 test.skipIf(process.platform !== "darwin")("an in-flight revision coalesces equivalent names and grants no scope until the worker acknowledges", async () => {
-  const { renderProcessFenceProfile, resolveEngineRoots } = await import("./process-fence-profile")
+  const { renderProcessFenceProfile, resolveEngineRoots } = await import("../../../ext/host/main/process-fence-profile")
   const base = join(import.meta.dir, "../../node_modules/.cache")
   mkdirSync(base, { recursive: true })
   const home = realpathSync.native(mkdtempSync(join(base, "in-flight-grant-")))
   const [nfc, nfd, upper, inner] = ["café.txt", "cafe\u0301.txt", "CAFÉ.TXT", "cafe\u0301.txt/inner"].map((name) => join(home, name)) as [string, string, string, string]
   const profile = (newPaths: readonly string[]) => renderProcessFenceProfile({ roots: resolveEngineRoots({}, homedir()), workspaces: [], newPaths, userDataPath, stateHome: userDataPath, codepuppyGlobalRoot: join(userDataPath, "global"), egressProxyPort: 4443, configFence: [], homebrewFence: [], credentialStores: [] })
-  const posted = Promise.withResolvers<import("../shared/execution-wire").FenceRevisionCommand>()
+  const posted = Promise.withResolvers<import("../../../ext/host/shared/execution-wire").FenceRevisionCommand>()
   const child = Object.assign(new FakeChild(), { pid: process.pid })
   const post = child.postMessage.bind(child)
-  child.postMessage = message => { if (message.type === "fence-revision") posted.resolve(message as import("../shared/execution-wire").FenceRevisionCommand); post(message) }
+  child.postMessage = message => { if (message.type === "fence-revision") posted.resolve(message as import("../../../ext/host/shared/execution-wire").FenceRevisionCommand); post(message) }
   creditDanglingSweepForSpawn()
   const result = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: () => ({ ...fakePlanFence(), profile: profile([]), revise: granted => ({ profile: profile([...granted.keys()]) }) }), fork: (() => child) as never })
   try {
@@ -1943,8 +1943,8 @@ test("automation spawn has its own bootstrap database and service and does not c
 
 // Integration: the automation owner uses the same spawn composition and fails without selecting interactive.
 test("primary interactive spawn publishes unattended registrations and accepts their acknowledgements", async () => {
-  const { unattendedRuns } = await import("./codepuppy-unattended")
-  const { parseUnattendedLive, buildUnattendedAck } = await import("./codepuppy-sidecar-messages")
+  const { unattendedRuns } = await import("../../../ext/host/main/codepuppy-unattended")
+  const { parseUnattendedLive, buildUnattendedAck } = await import("../../../ext/host/main/codepuppy-sidecar-messages")
   class PrimaryChild extends FakeChild {
     override postMessage(message: { type: string }) {
       super.postMessage(message)

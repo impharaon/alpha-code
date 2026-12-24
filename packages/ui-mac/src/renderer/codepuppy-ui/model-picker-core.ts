@@ -1,6 +1,6 @@
 import type { ModelInfo as ModelV2Info, ModelSelection as ModelRef } from "../../shared/engine-types"
-import type { EffectiveCatalog, PricingMultiplier, ProviderKeyStatus } from "../../shared/codepuppy-model-types"
-import { byokEngineId, byokModelMeta, isByokEngineId } from "../../shared/codepuppy-model-types"
+import type { EffectiveCatalog, PricingMultiplier, ProviderKeyStatus } from "../../../../ext/host/shared/codepuppy-model-types"
+import { byokEngineId, byokModelMeta, isByokEngineId } from "../../../../ext/host/shared/codepuppy-model-types"
 import type { ComposerModel } from "./composer-state"
 import { t } from "../i18n"
 

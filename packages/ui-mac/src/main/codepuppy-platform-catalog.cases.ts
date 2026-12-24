@@ -1,5 +1,5 @@
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // REQ-109 #595:effective catalog 的**失败域隔离**与 BYOK 主权(main 侧)。
 // REQ-127 #681:同一条链上再加硬切的行为闸 —— fetch 只解一代目录(`#1896` 起 V4)、LKG 只存已验证的 basis +
 // 逐行 pair + display + limits / imageInput、契约不兼容时旧 LKG 字节不变。
@@ -70,7 +70,7 @@ mock.module("./codepuppy-auth", () => ({ getAccessToken: () => undefined, getAut
 
 const { applyDownloadedModelCatalog } = await import("./models-ipc")
 const { fetchPlatformModels, getEffectiveCatalog, syncLiveAllowlist } = await import("./codepuppy-platform-models")
-const { buildCodePuppyModelConfig, engineModelConfig, getModelCatalog } = await import("./codepuppy-models")
+const { buildCodePuppyModelConfig, engineModelConfig, getModelCatalog } = await import("../../../ext/host/main/codepuppy-models")
 const {
   appliedCatalogPath,
   liveAllowlistPath,
@@ -79,14 +79,14 @@ const {
   readAppliedPlatformSnapshot,
   readCatalogSnapshot,
   writeCatalogSnapshot,
-} = await import("./codepuppy-live-allowlist")
-const { initCodePuppyEnvironment } = await import("./codepuppy-environment")
+} = await import("../../../ext/host/main/codepuppy-live-allowlist")
+const { initCodePuppyEnvironment } = await import("../../../ext/host/main/codepuppy-environment")
 const { getContractFailure } = await import("./codepuppy-contract-health")
 
 const realFetch = globalThis.fetch
 let userData = ""
 const localByokIds = getModelCatalog("/nonexistent-user-data").byokProviders.map((provider) => provider.id)
-const BUNDLED_BYOK_VERSION = (await import("./codepuppy-models.json")).default.byokCatalog.catalog_version
+const BUNDLED_BYOK_VERSION = (await import("../../../ext/host/main/codepuppy-models.json")).default.byokCatalog.catalog_version
 
 // #681:stub 的响应体是 producer fixture 的 `value`,**不是** fixture 文件的完整字节。
 // producer fixture 是 `{kind,contract,expect,value}` 包装对象;把整个文件当响应喂给生产 decoder
@@ -395,7 +395,7 @@ describe("`#1896` G3:0.3.0 的 V3 缓存判无效,不迁移、不半真读取", 
     writeLayerFile(liveAllowlistPath(userData), JSON.stringify(stale))
     writeLayerFile(
       appliedCatalogPath(userData),
-      JSON.stringify({ generation: 7, platform: stale, byok: (await import("./codepuppy-models.json")).default.byokCatalog, byokSource: "bundled" }),
+      JSON.stringify({ generation: 7, platform: stale, byok: (await import("../../../ext/host/main/codepuppy-models.json")).default.byokCatalog, byokSource: "bundled" }),
     )
 
     expect(readCatalogSnapshot(userData)).toBeNull()
@@ -526,8 +526,8 @@ describe("`#1556` AC9:平台清单只有内容变了才算「已下载 ≠ 已�
 // test-component/codepuppy-composer-model.cases.ts)。把 getEffectiveCatalog 的 downloaded.byokVersion 改回读已应用,本条转红。
 describe("`#1556` AC9:BYOK 目录的已下载 ≠ 已应用", () => {
   test("下载新版本后 picker 视图两字段不同;同一代热应用后相同", async () => {
-    const { writeByokCatalogLkg } = await import("./codepuppy-live-allowlist")
-    const bundled = (await import("./codepuppy-models.json")).default.byokCatalog
+    const { writeByokCatalogLkg } = await import("../../../ext/host/main/codepuppy-live-allowlist")
+    const bundled = (await import("../../../ext/host/main/codepuppy-models.json")).default.byokCatalog
     pinAppliedCatalog(userData, 1)
     const fresh = getEffectiveCatalog(userData)
     expect(fresh.applied.byokVersion).toBe(fresh.downloaded.byokVersion)
@@ -629,12 +629,12 @@ test("live engine Config reload adopts a cold downloaded catalog, updates limits
   const { PluginTestLayer } = await import("../../../core/test/plugin/fixture")
   const { publishTestBootstrap, unpublishTestBootstrap } = await import("../../test-component/codepuppy-bootstrap-fixture")
   const { handOverCredentials } = await import("../../test-component/credential-table")
-  const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
+  const { injectCodePuppyConfig } = await import("../../../ext/host/main/codepuppy-config-injection")
   const { providerAllowList } = await import("../../../ext/src/provider-allow")
   const { writeUserEngineConfig, explicitConfigPath, engineModelsPath, materializeGovernedModelsBase } = await import("./engine-explicit-config")
   const { installCodePuppyInlineConfigSource } = await import("@opencode/util/codepuppy-credentials")
   const { normalizeEngineConfigDocument } = await import("@opencode/core/config/codepuppy-document-check")
-  const { secretFilePath } = await import("./codepuppy-secret-files")
+  const { secretFilePath } = await import("../../../ext/host/main/codepuppy-secret-files")
   const root = join(userData, "project")
   mkdirSync(root, { recursive: true })
   // A native project config later than explicit attempts to replace the platform connection.

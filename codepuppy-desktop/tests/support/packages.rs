@@ -32,11 +32,9 @@ pub fn unprefixed(text: &Value) -> Sha256Digest {
 }
 
 /// The published preinstall seed's `package:dev-kit` definition (two skills and an agent), with
-/// the tree and digest the kernel captured (`packages/ui-mac/resources/catalog-v2/preinstall-seed.json`).
+/// the tree and digest the kernel captured (`tests/samples/catalog-v2/preinstall-seed.json`).
 pub fn dev_kit() -> Value {
-    let seed: Value =
-        serde_json::from_str(include_str!("../../../packages/ui-mac/resources/catalog-v2/preinstall-seed.json"))
-            .unwrap();
+    let seed: Value = serde_json::from_str(include_str!("../samples/catalog-v2/preinstall-seed.json")).unwrap();
     seed["packages"].as_array().unwrap().iter().find(|package| package["id"] == "package:dev-kit").unwrap()["manifest"]
         .clone()
 }

@@ -1,6 +1,6 @@
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"

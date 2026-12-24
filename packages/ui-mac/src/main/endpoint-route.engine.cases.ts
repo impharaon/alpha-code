@@ -1,6 +1,6 @@
 import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 import { expect, mock, test } from "bun:test"
@@ -15,9 +15,9 @@ import type { ConfigProvider } from "@opencode/schema/config/provider"
 import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import type { EgressLogRecord, EgressProxyHandle } from "./network-egress-proxy"
 import { mockElectron } from "../../test-component/electron-mock"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, textOf } from "../../test-component/codepuppy-engine"
-import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
+import { CODEPUPPY_ENDPOINTS } from "../../../ext/host/shared/codepuppy-config"
 
 // Every host invocation selects one case in a fresh process: global engine services, the fetch
 // implementation, keep-alive pools and the main proxy singleton cannot leak across cases.
@@ -57,12 +57,12 @@ mock.module("./network-egress-proxy", () => ({ startEgressPolicyProxy: async (de
   }) })
   return proxy
 } }))
-const { initCodePuppyEnvironment } = await import("./codepuppy-environment")
+const { initCodePuppyEnvironment } = await import("../../../ext/host/main/codepuppy-environment")
 const { initEndpoints, currentRoute, relayConfigured, noteRelayFailureSignal } = await import("./codepuppy-endpoints")
 const { setMainOutboundFetch } = await import("./main-outbound")
 const { spawnLocalServer } = await import("./server")
 const { creditDanglingSweepForSpawn } = await import("./dangling-sweep-latch")
-const { syncSecretFiles } = await import("./codepuppy-secret-files")
+const { syncSecretFiles } = await import("../../../ext/host/main/codepuppy-secret-files")
 const { initByokKeys, storeByokKey } = await import("./codepuppy-byok-keys")
 const { writeCustomProviderTruth } = await import("./custom-provider-truth-write")
 const { createEngineClient } = await import("../renderer/services/engine-client")

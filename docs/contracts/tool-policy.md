@@ -117,7 +117,7 @@ B9/B13 转绿,B2/B3/B4/B6/B10/B11 属 #1129)。
 桌面侧(`packages/ui-mac`):main `tool-policy-client.ts` 按上表直接 fetch(不经生成的 SDK,理由见接缝文档 §4),
 并对 inventory 再 decode 一次 `parseToolPolicyInventory`;经 `tool-policy-ipc.ts` 暴露为 preload
 `window.api.toolPolicy = { inventory, setRecord, removeRecord, reset }`(形状 SOT
-`packages/ui-mac/src/shared/tool-policy-wire.ts`)。renderer 只拿**闭集**结果码:读侧
+`packages/ext/host/shared/tool-policy-wire.ts`)。renderer 只拿**闭集**结果码:读侧
 `engine-unavailable | not-wired | invalid-shape | request-failed`,写侧再加
 `quarantined | invalid-record | write-failed`;不携带路径、栈或引擎原文。四种读失败都 fail-closed:
 Settings 不显示清单、不放宽任何工具。判据:`packages/ui-mac/src/main/tool-policy-client.test.ts`、

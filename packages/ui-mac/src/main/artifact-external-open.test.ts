@@ -6,10 +6,10 @@ import { tmpdir } from "node:os"
 import { TextReader, Uint8ArrayWriter, ZipWriter } from "@zip.js/zip.js"
 import { artifactIdFor, type ArtifactDescriptor } from "../shared/cloud-artifact-descriptor"
 import { NON_OOXML_OPEN_GATE_REGRESSION_FORMATS } from "../shared/ooxml-gate.test-support"
-import { OFFICE_OPEN_GATE_FORMATS, OOXML_SUBTYPES } from "../shared/ooxml"
+import { OFFICE_OPEN_GATE_FORMATS, OOXML_SUBTYPES } from "../../../ext/host/shared/ooxml"
 import { registerDownloadedArtifact } from "./artifact-service"
 import { isManagedRunArtifactPath, openRunArtifactExternal } from "./artifact-external-open"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 const RUN = "job_open_1"
 let projectDir: string

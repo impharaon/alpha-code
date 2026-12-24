@@ -1,7 +1,7 @@
 import { existsSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { writeChunksChecked } from "./codepuppy-artifact-download"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 import {
   finalizeArtifactWithQuota,
   initializeArtifactQuotaEnvironment,

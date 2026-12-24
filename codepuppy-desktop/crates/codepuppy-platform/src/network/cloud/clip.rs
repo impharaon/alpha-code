@@ -61,8 +61,7 @@ mod tests {
 
     /// `packages/gateway/test/fixtures/video-understanding/sample.mp4` of alpha-platform, which
     /// `ffprobe` says lasts 0.04 s (`platform-sample.provenance.json`).
-    const SAMPLE: &[u8] =
-        include_bytes!("../../../../../../packages/ui-mac/src/main/fixtures/video/platform-sample.mp4");
+    const SAMPLE: &[u8] = include_bytes!("../../../../../tests/samples/platform-sample.mp4");
 
     #[test]
     fn a_clip_lasts_as_long_as_its_movie_header_says() {

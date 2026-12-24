@@ -9,10 +9,10 @@
 //   - 引擎数据只接收 main 已解析的 Code Puppy 独立根 D。
 
 import * as path from "node:path"
-import { environmentFromMutableRoot } from "./codepuppy-environment"
+import { environmentFromMutableRoot } from "../../../ext/host/main/codepuppy-environment"
 import { engineGlobalConfigDirectory } from "./engine-paths"
 import { migrationMarker, type SovereigntyMigrationRecord } from "./sovereignty-migration"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 export type ClearLevel = "credentials" | "data"
 

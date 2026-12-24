@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // MCP connector secrets → {file:} channel (REQ-018 T5). Catalog connectors that need a token
 // (GITHUB_PERSONAL_ACCESS_TOKEN, APP_ID/APP_SECRET, YUQUE_TOKEN, …) must NOT land as plaintext in
 // opencode.jsonc. Instead each secret value is written to <userData>/codepuppy-mcp-secrets/<server>/<VAR>
@@ -15,8 +15,8 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { isExtensionName } from "../shared/extension-name"
-import { credentialStoreWritten } from "./sidecar-credentials"
-import { layoutPaths } from "./user-data-layout"
+import { credentialStoreWritten } from "../../../ext/host/main/sidecar-credentials"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const SAFE_VAR = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
 // #378(Codex 裁决 Q1):版本目录名与 server/VAR 名字空间互斥(extension name 无 "v-" 前缀约束,

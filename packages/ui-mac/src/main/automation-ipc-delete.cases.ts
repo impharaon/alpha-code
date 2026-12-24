@@ -1,4 +1,4 @@
-import { configureUserDataPath } from "./user-data-path"
+import { configureUserDataPath } from "../../../ext/host/main/user-data-path"
 // [#963] 自动化 IPC 的云端腿 —— 走**生产 handler** 的用户可观察判据。
 //
 // 链条:automations-delete / automations-save(automation-ipc.ts 里由 `ipcMain.handle` 真实注册的

@@ -15,8 +15,8 @@ import { Effect, ManagedRuntime, Stream } from "effect"
 import { ai as calls } from "../../../ai/src/effect.ts"
 import { Message } from "../../../ai/src/schema/index.ts"
 import { model as openAICompatibleModel } from "../../../ai/src/providers/openai-compatible.ts"
-import { keepAliveFetch, STREAM_DRAIN_BOUND_MS, type DrainBound, type OutboundFetch } from "./keepalive-fetch"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { keepAliveFetch, STREAM_DRAIN_BOUND_MS, type DrainBound, type OutboundFetch } from "../../../ext/host/main/keepalive-fetch"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 
 type Outcome = "eof" | "cancel" | "error"
 type Body = { settled: Promise<Outcome>; outcome: () => Outcome | "reading" }

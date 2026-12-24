@@ -20,6 +20,8 @@ CAS/GC adapter 合同。它不定义 Settings UI，也不改变 CAS GC 算法。
 Settings 真源仍是 Electron `userData/default.dat` 的 `settings.v3` 值；其字段形状与当前
 `packages/app/src/context/settings.tsx` 的 `Settings` 一致。语言、配色、shell、自动授权等由
 各自既有真源拥有，不由本 adapter 聚合或迁移。
+`appearance.colorScheme`（`system`、`light`、`dark`，缺省读作 `system`）供原生桌面保存明暗选择，
+本客户端的配色仍由上述真源拥有，不读写这一项。
 
 ```ts
 settings.read(): Promise<SettingsReadResult>

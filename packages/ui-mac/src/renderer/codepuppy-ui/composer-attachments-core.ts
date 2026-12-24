@@ -13,10 +13,10 @@ import {
   type AttachmentReader,
   type AttachmentStageResult,
   type StagedAttachmentMeta,
-} from "../../shared/attachment-path"
-import { CODEPUPPY_OFFICE_CONNECTORS } from "../../shared/office-advisories"
+} from "../../../../ext/host/shared/attachment-path"
+import { CODEPUPPY_OFFICE_CONNECTORS } from "../../../../ext/host/shared/office-advisories"
 
-import { MEDIA_METADATA_KEY, MEDIA_EXTENSIONS, mediaKindOf, type MediaAttachment, type MediaAttachmentResult } from "../../shared/media-attachment"
+import { MEDIA_METADATA_KEY, MEDIA_EXTENSIONS, mediaKindOf, type MediaAttachment, type MediaAttachmentResult } from "../../../../ext/host/shared/media-attachment"
 import type { MessageAttachment } from "../services/engine-shapes"
 
 export type AttachmentKind = "image" | "text" | "document" | "video" | "audio"

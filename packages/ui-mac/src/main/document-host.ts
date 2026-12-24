@@ -10,12 +10,12 @@ import {
   type DocumentUserFile,
 } from "../../../util/src/codepuppy-document"
 import { STAGED_ATTACHMENT_PART_NAME } from "../../../ext/src/staged-attachment-part"
-import { ATTACHMENT_METADATA_KEY, attachmentAbsolutePath, stagedAttachmentOf } from "../shared/attachment-path"
-import { engineAuthorization, type EngineConnection } from "./engine-authorization"
+import { ATTACHMENT_METADATA_KEY, attachmentAbsolutePath, stagedAttachmentOf } from "../../../ext/host/shared/attachment-path"
+import { engineAuthorization, type EngineConnection } from "../../../ext/host/main/engine-authorization"
 import type { createDocumentRuntime } from "./document-runtime"
-import { createDocumentChecks } from "./document-checks"
-import { readDocumentCheck } from "../shared/document-check-records"
-import { resolveDocumentArtifact } from "../shared/workspace-file"
+import { createDocumentChecks } from "../../../ext/host/main/document-checks"
+import { readDocumentCheck } from "../../../ext/host/shared/document-check-records"
+import { resolveDocumentArtifact } from "../../../ext/host/shared/workspace-file"
 import type { documentChromium, EngineWrites } from "./document-chromium"
 
 /**

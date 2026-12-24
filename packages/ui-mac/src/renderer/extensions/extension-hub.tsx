@@ -33,7 +33,7 @@ import { subscribeAuthState } from "../auth-recovery"
 import { PluginSourceResults, PluginSourceChoices } from "./plugin-source-results"
 import { PrerequisiteBadges } from "./package-capabilities"
 import type { PreparedPluginSourceV1, PreparePluginSourceInputV1 } from "../../main/plugin-sources"
-import type { PackageUpdateCheckV1 } from "../../shared/plugin-install"
+import type { PackageUpdateCheckV1 } from "../../../../ext/host/shared/plugin-install"
 import { BUILTIN_COMMANDS, BuiltinControlsPanel } from "./builtin-controls-panel"
 import { catalog, catalogSource, entryVersion, refreshCatalog } from "./catalog-source"
 import { installableCatalogEntries, installableCatalogPackages } from "./catalog-installable-view"
@@ -42,7 +42,7 @@ import { Button } from "../codepuppy-ui/Button"
 import { pushToast } from "../codepuppy-ui/Toast"
 import { Tooltip } from "../codepuppy-ui/Tooltip"
 import { NativeSourceDetail } from "./extension-detail"
-import type { NativeSourceRowV1 } from "../../shared/native-source-view"
+import type { NativeSourceRowV1 } from "../../../../ext/host/shared/native-source-view"
 import { Banner } from "../codepuppy-ui/Banner"
 import type { ServerInfo } from "../sidebar/use-projects"
 import {
@@ -60,7 +60,7 @@ import {
 } from "./use-extensions"
 import { ExtStandaloneAuthzDialog } from "./ext-authz"
 import { createInstallConfirm, InstallConfirmBody, InstallConfirmFooter } from "./install-confirm"
-import type { ProviderAddressRejection } from "../../shared/codepuppy-model-types"
+import type { ProviderAddressRejection } from "../../../../ext/host/shared/codepuppy-model-types"
 
 /** `#1381`:远程连接器地址被拒的类别 → 文案键(类别本身来自 main,与出网围栏同一个函数)。 */
 const MCP_ADDRESS_REJECTION_KEY = {
@@ -87,10 +87,10 @@ import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./packag
 import { ExternalImportSheet } from "./external-import-sheet"
 import { projectionFor } from "./extension-status-client"
 import { stageNextAction } from "./package-stage"
-import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
+import type { ExtensionStatusProjectionV1 } from "../../../../ext/host/shared/extension-status-projection"
 import { inventoryInstallRow, healthPresentation } from "./ext-inventory-present"
 import { ExtensionDetail, InstalledPackageDetail, type DetailTarget } from "./extension-detail"
-import { officeAdvisoryFor, retiredCommunityOfficeFor } from "../../shared/office-advisories"
+import { officeAdvisoryFor, retiredCommunityOfficeFor } from "../../../../ext/host/shared/office-advisories"
 // #397 PR-B:四级货架与策展呈现(纯派生层;解码真源 = shared/catalog-curation,fail-closed)。
 import { curatedOf, curationMapOf, curationOf, isArchived, isSessionGrant, splitBrowse } from "./ext-curation-view"
 // #408 PR-C:会话开关纯派生层(状态机 / 拒绝码路由;真源 = main grant 登记 + 本地连接结果)。
@@ -99,7 +99,7 @@ import { curationActivationFacts, type Curation, type CurationStatus } from "../
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
 import { packageSupportTierKey, packageComponentEntries, pluginInstallFailureKey, installedPackagePresentation, packageRetainedReasonKey, pluginSourceLabelKey } from "./ext-package-presentation"
 import { extIpc, extensionsIpc } from "./ext-ipc"
-import { cloudAccessOfAuth } from "../../shared/cloud-native-bridge"
+import { cloudAccessOfAuth } from "../../../../ext/host/shared/cloud-native-bridge"
 import "./extension-hub.css"
 
 

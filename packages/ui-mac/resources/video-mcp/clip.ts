@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { mkdir, rm } from "node:fs/promises"
 import { cachePath, digest, publish, readPublished, withMediaLock } from "./cache"
-import type { TimeRange } from "./contracts"
+import type { TimeRange } from "../../../ext/host/video-mcp/contracts"
 import { runComponent } from "./process"
 import { fail, type VideoRuntime } from "./runtime"
 import { mediaInfo, probeInfo, requireRange, sourceFile, verifySourceFile, type Source } from "./source"

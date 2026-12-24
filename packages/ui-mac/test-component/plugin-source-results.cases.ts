@@ -4,7 +4,7 @@ import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
 import { createPluginSources } from "../src/main/plugin-sources"
-import { fixtureFetch } from "../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../test-fixtures/source-fetch"
 import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
 const catalog = await rendererCatalogFixture()
 import type { SourceSearchResultV1 } from "../src/main/plugin-sources"
@@ -319,7 +319,7 @@ test("third-party entries without artwork use the customization center's visible
 
 // B5 / AC-11:官方目录的现场名字(`$.servers[3].server.name = "com.4xciv/explore"`,2026-12-17 公开查询)放进已录制的
 // "blender" 页面第 4 条,其余字节不动;真 main 解析后与同页邻居一起出现在列表里。
-const { fixtureRoot } = await import("../test-fixtures/plugin-helper/fixture")
+const { fixtureRoot } = await import("../../ext/test-fixtures/plugin-helper/fixture")
 const { join } = await import("node:path")
 const blenderPage = await Bun.file(join(fixtureRoot, "registry/blender-registry-search.json")).json()
 const registryPage = (name: string) => ({ ...blenderPage, servers: blenderPage.servers.map((entry: { server: Record<string, unknown> }, index: number) => index === 3 ? { ...entry, server: { ...entry.server, name } } : entry) })

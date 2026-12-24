@@ -19,7 +19,7 @@ import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
-import type { CatalogRefreshHealth } from "../src/shared/codepuppy-model-types"
+import type { CatalogRefreshHealth } from "../../ext/host/shared/codepuppy-model-types"
 import type { ContractFailure } from "../src/preload/types"
 
 GlobalRegistrator.register()

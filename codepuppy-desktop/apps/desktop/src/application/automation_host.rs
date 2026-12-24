@@ -33,7 +33,7 @@ use codepuppy_contracts::primitives::{AmbiguousCause, LeaseGeneration, LeaseOwne
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState};
 use codepuppy_engine::UnattendedDelivery;
 use codepuppy_engine::sidecar_wire::UnattendedSession;
-use codepuppy_platform::WakeDetector;
+use codepuppy_platform::{RootOwnership, WakeDetector};
 use feature_automation::TaskField;
 
 use crate::composition::engine::{DirectoryOpened, EngineDemand, EngineRuntimePorts, HeldEngine, LazyEngine};
@@ -618,13 +618,14 @@ impl AutomationHost {
     /// stands in the way, then starts every due slot. A cloud job in `abandoned` is not waited for.
     pub(crate) fn run_schedule(
         &mut self,
+        owner: &RootOwnership,
         abandoned: &BTreeSet<CloudJobId>,
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
         self.with(true, ids, clock, |service, ctx| Ok(service.follow(abandoned, ctx)))?;
         self.watch.watched().followed = Some(clock.monotonic());
-        self.tick(ids, clock).map(|_| ())
+        self.tick(owner, ids, clock).map(|_| ())
     }
 
     /// Records what the cloud reported about a job the run of `session` started.
@@ -680,8 +681,14 @@ impl AutomationHost {
         }
     }
 
-    /// Starts every due slot.
-    pub fn tick(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) -> Result<usize, AutomationError> {
+    /// Starts every due slot. Two processes that read one ledger would both find it due, so only the one
+    /// process of the data root does, which `_owner` proves.
+    pub fn tick(
+        &mut self,
+        _owner: &RootOwnership,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<usize, AutomationError> {
         let started = self.with(true, ids, clock, |service, ctx| service.tick(ctx).map(|report| report.started.len()));
         self.close_ended(ids, clock);
         started

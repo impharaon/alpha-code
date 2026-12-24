@@ -5,8 +5,8 @@ use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
 use codepuppy_contracts::models::{EngineModelFacts, ModelKey, ModelSource};
 use serde_json::{Map, Value, json};
 
-use super::{PLATFORM, catalog, engine_with_proxy, mid, pid, var};
-use crate::service::{AccountFacts, CatalogFacts, ModelsService};
+use super::{Chat, PLATFORM, catalog, engine_with_proxy, mid, pid, var};
+use crate::service::{AccountFacts, CatalogFacts};
 use crate::variants::{
     ReasoningScalar, ReasoningScalarKind, VARIANT_REASONING_OBJECTS, VARIANT_REASONING_SCALARS, VariantError,
     VariantRead, VariantTable, decode_variants, resolve_active_variant, sanitize_variant_options,
@@ -129,7 +129,7 @@ fn platform(model: &str) -> ModelKey {
 
 #[test]
 fn switching_to_a_model_without_the_variant_resets_it() {
-    let mut models = ModelsService::new(Box::new(Ready), AccountEpoch::new(1));
+    let mut models = Chat::new(Box::new(Ready), AccountEpoch::new(1));
     models.refresh().unwrap();
     models
         .apply(Command::CatalogChanged(CatalogFacts {
@@ -142,20 +142,20 @@ fn switching_to_a_model_without_the_variant_resets_it() {
     let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true };
     models.apply(Command::AccountFactsArrived(account)).unwrap();
 
-    let snapshot = models.apply(Command::Select(platform("claude-sonnet-5"))).unwrap();
+    let snapshot = models.pick(platform("claude-sonnet-5"));
     assert_eq!(snapshot.variant_choices, [var("低"), var("中"), var("高")]);
     assert_eq!(snapshot.variant, None, "no request: the model's default level");
-    assert_eq!(models.apply(Command::SelectVariant(Some(var("高")))).unwrap().variant, Some(var("高")));
+    assert_eq!(models.ask_variant("高").variant, Some(var("高")));
     // A variant the model does not list is not sent.
-    assert_eq!(models.apply(Command::SelectVariant(Some(var("最高")))).unwrap().variant, None);
-    models.apply(Command::SelectVariant(Some(var("高")))).unwrap();
+    assert_eq!(models.ask_variant("最高").variant, None);
+    models.ask_variant("高");
 
     // `claude-fable-5` lists 高 too: the variant is kept.
-    let snapshot = models.apply(Command::Select(platform("claude-fable-5"))).unwrap();
+    let snapshot = models.pick(platform("claude-fable-5"));
     assert_eq!((snapshot.variant_choices.clone(), snapshot.variant.clone()), (vec![var("高")], Some(var("高"))));
     // `deepseek-v4-flash` has no variants: reset to the default level.
-    let snapshot = models.apply(Command::Select(platform("deepseek-v4-flash"))).unwrap();
+    let snapshot = models.pick(platform("deepseek-v4-flash"));
     assert_eq!((snapshot.variant_choices.len(), snapshot.variant.clone()), (0, None));
     // Going back does not revive the dropped request.
-    assert_eq!(models.apply(Command::Select(platform("claude-sonnet-5"))).unwrap().variant, None);
+    assert_eq!(models.pick(platform("claude-sonnet-5")).variant, None);
 }

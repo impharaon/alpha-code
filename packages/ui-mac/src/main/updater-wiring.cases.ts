@@ -11,11 +11,13 @@
 
 import { afterAll, beforeEach, expect, mock, test } from "bun:test"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { ReleaseManifestV1 } from "./release-manifest"
+import { releaseFile } from "../../../../scripts/native-package/candidate"
+import { MANIFEST_FILE, artifact, feedName, writeRelease } from "../../../../scripts/native-package/release"
+import { APPLE_TEAM_ID, type ReleaseManifestV1 } from "../../../../scripts/native-package/release-manifest"
 
 const RELAY = "github-hk.codepuppy.cn"
 const feeds: { provider: string; owner: string; repo: string; host: string }[] = []
@@ -140,7 +142,7 @@ mock.module("./store", () => ({ getStore: () => ({ get: () => record, set(_key: 
 mock.module("../../../../docs/contracts/desktop-release-manifest.trust.json", () => ({ default: trust }))
 
 const appData = mkdtempSync(join(tmpdir(), "updater-wiring-"))
-const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
+const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("../../../ext/host/main/codepuppy-environment")
 initCodePuppyEnvironment({ userDataPath: appData + "/userData", isPackaged: true, channel: "prod", appDataDir: appData, env: {} })
 const { setupAutoUpdater } = await import("./updater")
 const legacyFile = () => join(userData, "opencode.updater")
@@ -248,6 +250,39 @@ test.each(["unsigned", "missing-signature", "tampered", "unknown-key", "beta", "
     expect(record).toBeUndefined()
   },
 )
+
+// 原地替换(机主 2026-12-24):已装的 0.3.10 由自己的更新器换成原生端 0.4.0。发行文件由原生出包脚本写,验它的是这个客户端自己的代码。
+test("原生端 0.4.0 的发行文件:已装的 0.3.10 验得过并下载;更新源里的文件差一个字节就拒绝", async () => {
+  const out = mkdtempSync(join(tmpdir(), "native-release-"))
+  try {
+    ;[currentVersion, version, updateAvailable] = ["0.3.10", "0.4.0", true]
+    const made = (name: string, kind: "installer" | "updater-archive") => {
+      writeFileSync(join(out, name), `the bytes of ${name}`)
+      return artifact(join(out, name), "darwin", "arm64", kind)
+    }
+    writeRelease({
+      out, channel: "prod", version, publishedAt: "2026-12-24T00:00:00.000Z",
+      artifacts: [made(releaseFile("dmg"), "installer"), made(releaseFile("zip"), "updater-archive")],
+      sbom: JSON.stringify({ components: [{}] }),
+      macSigning: { signed: true, identity: "Developer ID Application", teamId: APPLE_TEAM_ID, notarized: true, stapled: true },
+      privateKey: signer.privateKey.export({ type: "pkcs8", format: "pem" }) as string,
+    })
+    const read = (name: string) => readFileSync(join(out, name), "utf8")
+    ;[body, signature] = [read(MANIFEST_FILE), read(`${MANIFEST_FILE}.sig`)]
+    const feed = feedName("prod", "darwin")
+    expect(feed).toBe("latest-mac.yml")
+    const { parseUpdateInfo } = createRequire(import.meta.url)("electron-updater/out/providers/Provider")
+    feedFiles = parseUpdateInfo(read(feed), feed, new URL(`https://${RELAY}/${feed}`)).files
+    expect(feedFiles.map((file) => file.url)).toContain("codepuppy-mac-arm64.zip")
+    expect(await setupAutoUpdater(async () => {}).check()).toEqual({ status: "ready", version: "0.4.0" })
+    expect(downloads).toBe(1)
+    feedFiles[0].size++
+    expect((await setupAutoUpdater(async () => {}).check()).status).toBe("error")
+    expect(downloads).toBe(1)
+  } finally {
+    rmSync(out, { recursive: true, force: true })
+  }
+})
 
 test("下载改走直连后重验清单与 feed:相同版本的另一份摘要也拒绝", async () => {
   updateAvailable = true

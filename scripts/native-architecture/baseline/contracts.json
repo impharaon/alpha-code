@@ -1,7 +1,7 @@
 {
   "version": 1,
   "status": "draft",
-  "alphaCode": "76d57bd1b007f81b2d6df61b82d82f01826ce5ce",
+  "alphaCode": "db9055be81a1f551a73b0567679c0049a75b2f6f",
   "contracts": {
     "EnvironmentsV1": {
       "writer": "endpoint-routing", "tasks": ["T01", "T13"], "tier": "STRICT_CLOSED",
@@ -238,13 +238,13 @@
     },
     "DirectoryWriteApprovalResult": {
       "writer": "approval-receipt", "tasks": ["T16", "T17"],
-      "source": "packages/ui-mac/src/shared/directory-write-approval.ts",
+      "source": "packages/ext/host/shared/directory-write-approval.ts",
       "test": "packages/ui-mac/src/main/directory-write-approval.test.ts",
       "related": ["DirectoryWriteApproval"]
     },
     "CapabilityRulesDocument": {
       "writer": "tool-policy", "tasks": ["T04", "T16"],
-      "source": "packages/ui-mac/src/shared/tool-policy-wire.ts",
+      "source": "packages/ext/host/shared/tool-policy-wire.ts",
       "test": "packages/ui-mac/src/main/tool-policy-client.test.ts",
       "related": ["CapabilityRule", "ApprovalScope", "ToolPolicyReadFailureCode", "ToolPolicyWriteFailureCode", "ToolPolicyInventoryResult"]
     },
@@ -274,13 +274,13 @@
     },
     "CloudCallRequest": {
       "writer": "cloud-reconciliation", "tasks": ["T11", "T21"],
-      "source": "packages/ui-mac/src/shared/cloud-native-bridge.ts",
+      "source": "packages/ext/host/shared/cloud-native-bridge.ts",
       "test": "packages/ui-mac/src/main/cloud-native-tools.test.ts",
       "related": ["CloudCallTool", "CloudCallReply", "CloudAccessStateV1", "CloudRunReady", "CloudRunAdmissionStatus"]
     },
     "VideoBridgeRequest": {
       "writer": "video-cloud-recovery", "tasks": ["T11", "T15", "T21"],
-      "source": "packages/ui-mac/src/shared/video-understanding.ts",
+      "source": "packages/ext/host/shared/video-understanding.ts",
       "test": "packages/ui-mac/src/main/video-contracts.fast.test.ts",
       "related": ["VideoBridgeReply", "VideoCloudRequest", "VideoCloudResult", "VideoCloudState"]
     },
@@ -315,13 +315,13 @@
     },
     "ExtensionRuntimeSnapshotV1": {
       "writer": "packages-ledger", "tasks": ["T11", "T19"],
-      "source": "packages/ui-mac/src/shared/extension-runtime-snapshot.ts",
+      "source": "packages/ext/host/shared/extension-runtime-snapshot.ts",
       "test": "packages/ui-mac/src/main/packages-store/store.test.ts",
       "related": ["declaredAddonCommands", "addonCommandText"]
     },
     "SidecarControlMessage": {
       "writer": "engine-subscription", "tasks": ["T01", "T11"],
-      "source": "packages/ui-mac/src/main/sidecar-protocol.ts",
+      "source": "packages/ext/host/main/sidecar-protocol.ts",
       "test": "packages/ui-mac/src/main/sidecar-lifecycle.test.ts",
       "related": ["StartCommand", "SidecarMessage", "PluginMcpProxyUpdate", "parseSidecarCommand"]
     },
@@ -339,7 +339,7 @@
     },
     "CodePuppySidecarInbound": {
       "writer": "engine-subscription", "tasks": ["T11", "T19", "T21"],
-      "source": "packages/ui-mac/src/main/codepuppy-sidecar-messages.ts",
+      "source": "packages/ext/host/main/codepuppy-sidecar-messages.ts",
       "test": "packages/ui-mac/src/main/codepuppy-sidecar-messages.test.ts",
       "related": ["CodePuppySidecarOutbound", "NativeFileSync", "NativeFileSyncReply", "ReloadRequestMessage", "ToolPolicyWriteRequest", "WriteScopeRequest", "PackageManagerControlRequest"]
     },
@@ -357,13 +357,13 @@
     },
     "CuaHostCallRequestV1": {
       "writer": "computer-use-host", "tasks": ["T16", "T23"],
-      "source": "packages/ui-mac/src/shared/computer-use-service.ts",
+      "source": "packages/ext/host/shared/computer-use-service.ts",
       "test": "packages/ui-mac/src/shared/computer-use-service.test.ts",
       "related": ["CuaHostCallResponseV1", "CuaHostFailureCode", "ComputerUseToolClass"]
     },
     "CustomProviderRecord": {
       "writer": "custom-providers", "tasks": ["T14"],
-      "source": "packages/ui-mac/src/main/custom-provider-truth.ts",
+      "source": "packages/ext/host/main/custom-provider-truth.ts",
       "test": "packages/ui-mac/src/main/custom-provider-truth.test.ts",
       "related": ["CustomProviderCompat", "CustomProviderTruthRead", "readCustomProviderTruth"]
     },
@@ -405,7 +405,7 @@
     },
     "ReleaseManifestV1": {
       "writer": "release-distribution", "tasks": ["T23", "T25"],
-      "source": "packages/ui-mac/src/main/release-manifest.ts",
+      "source": "scripts/native-package/release-manifest.ts",
       "test": "packages/ui-mac/src/main/release-manifest.test.ts",
       "related": ["ReleaseTrustDoc", "WindowsSigningFactsDoc", "SbomFact", "UpdaterFeedFact", "buildReleaseManifest", "verifyReleaseManifestBytes"]
     },

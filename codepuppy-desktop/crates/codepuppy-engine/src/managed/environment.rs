@@ -11,7 +11,7 @@ use codepuppy_platform::{HostTarget, ProcessSpec, host_target};
 use super::{ManagedEngineSpec, ManagedNodeRuntime};
 
 /// What the engine, git, the package managers and the user's shell need of this process's own
-/// environment. The names are those of `packages/ui-mac/src/main/sidecar-env.ts`.
+/// environment. The names are those of `packages/ext/host/main/sidecar-env.ts`.
 const PASSED: &[&str] = &[
     "PATH",
     "USER",
@@ -88,7 +88,8 @@ pub(super) fn process(spec: &ManagedEngineSpec, bridge: &str) -> ProcessSpec {
     let (ManagedNodeRuntime::Node(program) | ManagedNodeRuntime::ElectronAsNode(program)) = &spec.runtime;
     let command = ProcessSpec::new(program, &spec.working_directory)
         .arg("--eval")
-        .arg(bridge)
+        // In front of the script, so that the engine finds nothing new among its arguments.
+        .arg(format!("// {}\n{bridge}", spec.root_mark))
         .arg("--")
         .arg(spec.entry.as_os_str());
     variables(spec, |name| std::env::var_os(name))

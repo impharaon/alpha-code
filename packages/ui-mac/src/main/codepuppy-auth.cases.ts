@@ -1,5 +1,5 @@
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test, vi } from "bun:test"
 import { fetchStub } from "../../test-component/fetch-stub"
 import { existsSync, readdirSync, statSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"

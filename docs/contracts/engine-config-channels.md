@@ -31,8 +31,8 @@ review_after: 2026-12-17
 
 ## alpha 的注入方案:单一真源、双投影
 
-sidecar fork 时(`packages/ui-mac/src/main/sidecar.ts` → `prepareSidecarEnv` 调用
-`packages/ui-mac/src/main/codepuppy-config-injection.ts` 的 `injectCodePuppyConfig`;#607 把注入
+sidecar fork 时(`packages/ext/host/main/sidecar.ts` → `prepareSidecarEnv` 调用
+`packages/ext/host/main/codepuppy-config-injection.ts` 的 `injectCodePuppyConfig`;#607 把注入
 组合体从 sidecar.ts 抽出成独立模块,**只为让它可被测试真实执行** —— sidecar.ts 的首个
 import 是 bun 未实现的 `node:module` registerHooks,顶层还有 `getParentPort()`),
 同一个 config 对象(平台 provider + BYOK 节点 + 权限 + MCP + disabled 覆盖,源自

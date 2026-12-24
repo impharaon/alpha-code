@@ -1,11 +1,11 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { resolveEngineStoragePaths } from "./engine-paths"
 // Electron Node's libc spelling is the input sample: Bun canonicalises firmlinks differently.
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, realpathSync } from "node:fs"
 import { join } from "node:path"
 import { bootFenceWorkspaceTruth, writeWorkspaceTruth } from "./process-fence-workspaces"
 import { planProcessFence } from "./process-fence-plan"
-import { credentialLayout } from "./codepuppy-secret-files"
+import { credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 
 const root = process.env.CODEPUPPY_IDENTITY_TEST_ROOT!
 const home = join(root, "home"), state = join(root, "state"), A = join(root, "A")

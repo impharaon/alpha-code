@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { readNativeModule } from "./engine-native"
 import { checkFoundation } from "./foundation"
 import { checkG6 } from "./g6"
 import { checkG7 } from "./g7"
@@ -9,9 +10,11 @@ import { checkG8 } from "./g8"
 import { checkG9, readG9Options } from "./g9"
 import { checkG10, readG10Inputs } from "./g10"
 import { checkG11Native, readDecisionRegistry, readG11Files } from "./g11"
+import { checkSamples } from "./samples"
 import { checkG5, checkManifests, checkPolicy, checkRepoManifestLocations, readWorkspaceSources } from "./rules"
 import { directory, verifySnapshot } from "./snapshot"
 import { readInventory, verifyUpstreamInventory } from "./upstream-inventory"
+import { checkT08 } from "./t08-consumers"
 import { T24_MUTATIONS, missedMutations, verifyT24Parity } from "./verify-t24-parity"
 import { checkWire, readWireInputs } from "./wire"
 
@@ -45,7 +48,7 @@ const repoManifests = manifests
   .split("\0")
   .filter(Boolean)
   .map(file => ({ file, raw: readFileSync(join(root, file), "utf8") }))
-checkRepoManifestLocations(repoManifests, policy.workspace, rules.layers, { inventory, rustWorkspaces })
+checkRepoManifestLocations(repoManifests, policy.workspace, rules.layers, { inventory, rustWorkspaces, native: readNativeModule(root, policy.workspace) })
 
 const files = readWorkspaceSources(workspace)
 if (files.size) {
@@ -54,6 +57,7 @@ if (files.size) {
   // Once the native tree exists, every registered crate must be present; a partial workspace fails closed.
   checkManifests(files, rules, { requireCompleteWorkspace: true })
 }
+const samples = files.size ? checkSamples(root) : undefined
 const wire = files.size ? checkWire(files, readWireInputs(root)) : undefined
 const g5 = files.size ? checkG5(files, rules, moduleStandards) : undefined
 const g6 = files.size ? checkG6(files, rules, capabilityWiring, moduleStandards) : undefined
@@ -61,7 +65,9 @@ const g7 = files.size ? checkG7(files, rules, runtime) : undefined
 const g8 = files.size ? checkG8(files, rules) : undefined
 const g9 = files.size ? checkG9(readG9Options(root)) : undefined
 const g10 = files.size ? checkG10(files, readG10Inputs(root)) : undefined
-const g11 = checkG11Native(readG11Files(root), readDecisionRegistry(root))
+const registry = readDecisionRegistry(root)
+const g11 = checkG11Native(readG11Files(root, registry), registry)
+const t08 = checkT08()
 const t24 = verifyT24Parity()
 assert(t24.ok, "T24/EP-14 parity failed:\n" + t24.errors.join("\n"))
 const missed = missedMutations()
@@ -71,6 +77,9 @@ console.log("G1–G4 policy", commit, files.size
   : "no native sources or manifests yet. Native acceptance is unverified.")
 console.log("G4 upstream", inventory.source + "@" + inventory.revision, inventory.manifests.length, "manifests,",
   upstream.crossVerified ? "re-derived from the pinned git tree" : "committed inventory (pinned commit not fetched)")
+if (samples) {
+  console.log("Native samples:", samples.samples, "files with their origin and digest,", samples.files, "native sources without a path into the released client")
+}
 if (wire) {
   console.log("G3 cross-language wire:", wire.contracts, "contracts by", wire.documents, "document vectors and", wire.behaviour,
     "behaviour vectors, Rust types derived again from TypeScript")
@@ -93,7 +102,10 @@ if (g10) {
     Object.entries(g10.platforms).map(([name, status]) => name + " " + status).join(", "))
 }
 console.log("G11 native decision citations in force:", g11.cited, "in", g11.files, "files")
+console.log("T08 shared packages: the kernel and the desktop on", t08.definitions, "definitions with", t08.differences, "named differences, the engine's snapshot reader on",
+  t08.reader.valid, "valid and", t08.reader.malformed, "malformed ones, of which it reads", t08.reader.loaded)
 const { surfaces, entrypoints, upstreamGroups, activeAuthorities, candidate } = t24.summary
 console.log("T24 parity:", surfaces, "surfaces,", entrypoints, "entry points,", upstreamGroups, "upstream groups and", activeAuthorities,
-  "authorities,", T24_MUTATIONS.length, "deletions caught. ⑥ and ⑦ are of candidate", candidate.sourceCommit.slice(0, 10) + ",",
-  candidate.current ? "built from these sources" : "built from other sources than these")
+  "authorities,", T24_MUTATIONS.length, "deletions, exchanges and placeholders caught. ⑥ and ⑦ are of candidate", candidate.sourceCommit.slice(0, 10) + ",",
+  "package", candidate.bundleSha256.slice(0, 10) + ",", candidate.current ? "built from these sources" : "built from other sources than these",
+  `(evidence of this code: ${candidate.codeEvidence})`)

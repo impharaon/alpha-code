@@ -15,10 +15,12 @@ use codepuppy_cloud::CloudRoute;
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::models::ProviderId;
-use codepuppy_contracts::primitives::Redacted;
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_contracts::storage::RawReadOutcome;
-use codepuppy_models::{StoredModels, byok_adapter};
+use codepuppy_models::{RegisteredFor, StoredModels, applied_platform_catalog, byok_adapter};
+use codepuppy_permissions::partitions::{account_partition, policy_account};
+use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_platform::{CatalogFetchError, CloudCredentialPort, EndpointSource, PlatformModelCatalog};
 use codepuppy_storage::{CredentialFileStore, CustomProvidersFileStore, read_raw};
 
@@ -82,6 +84,11 @@ impl AccountLink {
         current.account.filter(|_| current.epoch == epoch)
     }
 
+    /// Whose rules what works for the user now goes by.
+    pub fn policy_partition(&self) -> AccountPartition {
+        account_partition(self.0.get().and_then(|account| account.service.snapshot().account).as_ref())
+    }
+
     /// What an engine started for the account of `epoch` calls models with; `None` once another
     /// account is the current one. A host without an account domain has nothing to call them with.
     pub fn model_access(&self, epoch: AccountEpoch) -> Option<ModelAccess> {
@@ -132,6 +139,40 @@ impl AccountLink {
             configured_byok: self.0.get().map(|_| configured),
             ..StoredModels::of_catalogs(platform.as_deref(), byok.as_deref())
         }
+    }
+
+    /// What an engine that starts now registers its models for. An engine reads all of it as it starts
+    /// (`EngineConfigFiles` and the injection of its sidecar): the platform's address and catalog, the
+    /// providers there are keys of, the user's own endpoints and configuration, and what this version
+    /// comes with. Which keys they are changes no model, and none is taken in here. Reads files, so it
+    /// is never called from a frame. Until the stored credentials were restored nobody is signed in and
+    /// no provider has a key.
+    pub fn registers_for(&self, layout: &ResolvedDataLayout) -> RegisteredFor {
+        let account = self.0.get().and_then(|account| account.service.snapshot().account);
+        let account = account.and_then(|account| Some(policy_account(&account)?.key().to_owned()));
+        let bytes = |key| match read_raw(layout.path(key)) {
+            Ok(RawReadOutcome::Bytes(bytes)) => bytes,
+            Ok(RawReadOutcome::Missing) | Err(_) => Vec::new(),
+        };
+        // The same offer may be written differently each time it is fetched.
+        let platform = StoredModels::of_catalogs(Some(&bytes(LayoutKey::LiveModels)), None).platform;
+        let platform = platform.and_then(|catalog| serde_json::to_vec(&applied_platform_catalog(&catalog, "")).ok());
+        let address = self.route().map(|route| route.preferred.platform.to_string());
+        let mut parts = vec![
+            env!("CARGO_PKG_VERSION").as_bytes().to_vec(),
+            address.unwrap_or_default().into_bytes(),
+            platform.unwrap_or_default(),
+            bytes(LayoutKey::ByokCatalog),
+            bytes(LayoutKey::CustomProviders),
+            bytes(LayoutKey::Config),
+        ];
+        parts.extend(self.byok_status().configured.iter().map(|provider| provider.as_str().as_bytes().to_vec()));
+        let mut configuration = Sha256Hasher::new();
+        for part in parts {
+            // Of equal length each, so that no two configurations read the same.
+            configuration.update(Sha256Digest::hash_bytes(&part).as_bytes());
+        }
+        RegisteredFor { account, configuration: configuration.finalize() }
     }
 
     /// The addresses an engine of the current account is sent to: the platform's website, models and

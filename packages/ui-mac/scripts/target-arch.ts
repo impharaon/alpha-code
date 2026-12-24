@@ -16,7 +16,7 @@ import fs from "node:fs"
 import { createRequire } from "node:module"
 import path from "node:path"
 
-import { OFFICE_RUNTIME_BUILD_DIR, officePythonPath } from "../src/shared/document-build-paths.ts"
+import { OFFICE_RUNTIME_BUILD_DIR, officePythonPath } from "../../ext/host/shared/document-build-paths.ts"
 
 import { parseAsarHeader } from "../src/shared/asar-header.ts"
 import { ENGINE_ASSETS_DIR, RIPGREP_BUILD_DIR, VIDEO_RUNTIME_BUILD_DIR } from "./bundled-runtimes.manifest.ts"
@@ -197,7 +197,7 @@ export { ENGINE_ASSETS_DIR }
 /**
  * 引擎前导代码交给各原生加载点的文件(键 = 资源目录下的相对路径):node-pty 的 pty.node 与它直接执行的 spawn-helper、
  * parcel watcher、FFI 的 .node、FFF 动态库、opencode-pty。键由上游 `packages/cli/src/node/target.ts` 的 nodeTarget 定
- * (scripts/build-engine.ts 按它铺 assets/);这里不在打包时 import 上游 —— 发布门要能从本包构建文件的裸拷贝跑
+ * (packages/ext/scripts/build-engine.ts 按它铺 assets/);这里不在打包时 import 上游 —— 发布门要能从本包构建文件的裸拷贝跑
  * (release-source.test.ts)。与上游的一致由 mac-target-arch.test.ts 的漂移用例判。
  */
 export function engineNativeAssets(arch: TargetArch): { key: string; executable: boolean }[] {

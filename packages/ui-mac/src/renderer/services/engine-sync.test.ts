@@ -15,7 +15,7 @@ import { subscribeSseReconnected } from "../runtime-recovery"
 import { requestFingerprint } from "../../shared/permission-fingerprint"
 import { toPermissionRequest } from "../../shared/engine-types"
 import { turnDiffsOf } from "../codepuppy-ui/session-rail/review/review-turn-diffs"
-import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
+import { SESSION_DEFAULT_AGENT_KEY } from "../../../../ext/host/shared/permission-tier"
 import { createInboxQueue, inboxEventOf } from "../features/session-dock/inbox-queue"
 import { remindsFor } from "../shell/notifications"
 

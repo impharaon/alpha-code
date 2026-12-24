@@ -245,7 +245,7 @@ fn in_the_folder(machine: &Machine, rt: &mut Runtime<WindowShell>) {
 fn choose_the_model(rt: &mut Runtime<WindowShell>) {
     choose(rt, "models/picker-option-platform", FLASH);
     until_within(rt, ENGINE_PATIENCE, "a model a prompt can run on", |rt| {
-        host_of(rt).models_snapshot().send_block.is_none()
+        host_of(rt).window_models(id_of(rt)).send_block.is_none()
     });
 }
 
@@ -596,7 +596,7 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     // Nothing asks the model any more.
     let gateway = machine.gateway.traffic();
     counted.add(ZeroPerRun::UnusedConnections, "to the gateway, for no request and no tunnel", gateway.unexplained());
-    let kept = account(&host) == signed_in && host.models_snapshot().send_block.is_none();
+    let kept = account(&host) == signed_in && host.window_models(id_of(&rt)).send_block.is_none();
     counted.add(ZeroPerRun::IdleAuthorizationLoss, "sign-ins lost", u64::from(!kept));
     let keys_again = count(machine.world.keys.asked() - asked_keys);
     counted.add(ZeroPerRun::IdleAuthorizationLoss, "keys asked for again", keys_again);

@@ -3,9 +3,9 @@
 //   bun codepuppy-desktop/crates/codepuppy-extensions/testdata/generate-local-processes.ts
 // The connectors are those of local-imports.json, a recorded configuration among them; the others are written here for what no
 // imported file can say.
-import { join } from "node:path"
-import { bindPluginMcp } from "../../../../packages/ui-mac/src/shared/plugin-mcp-config"
-import { launchedByPackageRunner, RUNNER_FIRST_FETCH_STARTUP_MS } from "../../../../packages/ui-mac/src/main/engine-explicit-config"
+import { basename, join } from "node:path"
+import { bindPluginMcp } from "../../../../packages/ext/host/shared/plugin-mcp-config"
+import { LIMITS } from "../../../../packages/codepuppy-contracts-consumer/src/index"
 import { projectServerConfig } from "../../../../packages/ext/src/engine-transforms"
 
 type Case = {
@@ -21,6 +21,12 @@ type Case = {
 }
 const PACKAGE = { id: "local:0123", root: "/packages/one", dataHome: "/data", project: "/work/site" }
 const cases: Record<string, unknown> = {}
+// What the host adds to a server a package runner starts: its first start downloads the package
+// (`withRunnerStartup` in packages/ui-mac/src/main/engine-explicit-config.ts at cd1f46d9b6).
+const RUNNERS = ["bunx", "pnpx"]
+const FIRST_START_MS = LIMITS.timeouts.runner_first_fetch_startup_ms
+const launchedByRunner = (config: Record<string, unknown>) =>
+  config.type === "local" && Array.isArray(config.command) && RUNNERS.includes(basename(String(config.command[0])))
 
 function record(name: string, given: Case) {
   const { entry, provider = "claude-code", executables, optionDefs, options = {}, secrets = [], version, credentials = {}, variables = {} } = given
@@ -34,7 +40,7 @@ function record(name: string, given: Case) {
       resolveEnvironment: name => variables[name], resolveOptionSecret: reference => credentials[reference.slice(6, -1)], resolveSecret: id => credentials[id],
     })
     const config = projectServerConfig(bound) as Record<string, unknown>
-    told = { config: { ...config, ...(launchedByPackageRunner(config) && !config.timeout ? { timeout: { startup: RUNNER_FIRST_FETCH_STARTUP_MS } } : {}) } }
+    told = { config: { ...config, ...(launchedByRunner(config) && !config.timeout ? { timeout: { startup: FIRST_START_MS } } : {}) } }
   } catch (error) { told = { refused: (error as Error).message } }
   cases[name] = { ...given, ...told }
 }

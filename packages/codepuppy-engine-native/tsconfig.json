@@ -1,0 +1,13 @@
+{
+  "extends": "../ai/tsconfig.json",
+  "compilerOptions": {
+    "allowImportingTsExtensions": true,
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "noEmit": true,
+    "declaration": false,
+    "rootDir": "..",
+    "paths": { "effect": ["../ai/node_modules/effect/dist/index.d.ts"], "effect/*": ["../ai/node_modules/effect/dist/*/index.d.ts", "../ai/node_modules/effect/dist/*.d.ts"], "@opencode/schema": ["../schema/src/index.ts"], "@opencode/schema/*": ["../schema/src/*"] }
+  },
+  "include": ["engine"]
+}

@@ -8,9 +8,10 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
-use codepuppy_session::{HistorySnapshot, LastAgent, ListedChat};
+use codepuppy_session::{HistorySnapshot, LastAgent, LastModel, ListedChat};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
@@ -176,6 +177,18 @@ fn read_info(connection: &EngineConnectionHandle, session: &SessionId) -> Result
     answer.get_mut("data").map(Value::take).ok_or(EngineReadError::Malformed)
 }
 
+/// The model the session `info` describes works with, as of its last prompt `message_id`. A session nobody
+/// chose one for says none.
+fn model_of(message_id: &MessageId, info: &Value) -> Option<LastModel> {
+    let model = info.get("model")?;
+    let reference = EngineModelRef {
+        provider_id: ProviderId::new(text(model, "providerID")?).ok()?,
+        model_id: ModelId::new(text(model, "id")?).ok()?,
+    };
+    let variant = text(model, "variant").and_then(|variant| ReasoningVariantId::new(variant).ok());
+    Some(LastModel { message_id: message_id.clone(), model: reference, variant })
+}
+
 /// The conversations of `directory`, the latest first: no subagent's session, none the user archived, none
 /// an automation ran in, and none in which nothing was ever said.
 pub(super) fn list(
@@ -227,10 +240,13 @@ pub(super) fn fetch(
     let running = read_active(connection, session)?;
     let inbox = read_inbox(connection, session)?;
     let stored = read_all_messages(connection, session)?;
-    let last_agent = last_prompt(&stored, &inbox).and_then(|(message_id, agent)| {
-        // What the messages do not say the session does. Unread, it is unknown, and the history stays good.
+    let last = last_prompt(&stored, &inbox);
+    // What the messages do not say the session does. Unread, it is unknown, and the history stays good.
+    let info = last.as_ref().and_then(|_| read_info(connection, session).ok());
+    let last_model = last.as_ref().zip(info.as_ref()).and_then(|((message_id, _), info)| model_of(message_id, info));
+    let last_agent = last.and_then(|(message_id, agent)| {
         let agent = match agent {
-            None => text(&read_info(connection, session).ok()?, "agent").map(str::to_owned),
+            None => text(info.as_ref()?, "agent").map(str::to_owned),
             named => named,
         };
         Some(LastAgent { message_id, agent })
@@ -248,7 +264,7 @@ pub(super) fn fetch(
         .filter(|item| !delivered(item.id.as_str()))
         .collect();
     let execution = if running { HistoryExecution::Running { turn_id } } else { HistoryExecution::Idle };
-    Ok(HistorySnapshot { generation: connection.generation(), seq, messages, execution, inbox, last_agent })
+    Ok(HistorySnapshot { generation: connection.generation(), seq, messages, execution, inbox, last_agent, last_model })
 }
 
 /// The questions that wait for an answer in `directory`, those of its sessions and those of none.

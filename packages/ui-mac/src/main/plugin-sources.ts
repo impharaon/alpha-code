@@ -6,41 +6,18 @@ import { gunzip } from "node:zlib"
 import { readMarketplace, convertPluginTree, convertMcpServerDefinition, PLUGIN_NPM_REGISTRY } from "@codepuppy/kernel"
 import type { Capture, CommandPluginSource, ConnectorSetup, ConvertedPlugin, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackageV2, Text } from "@codepuppy/kernel"
 import { canonicalJson, parseImageReference, pinContainerImages, pluginRelativePath, type ConnectorApp, type Sha256 } from "@codepuppy/kernel"
-import type { DockerStateV1 } from "./container-connectors"
+import type { CandidateV1, DockerStateV1, InstallSubjectContentsV1, InstallSubjectNeedV1, InstallSubjectPublisherV1, InstallSubjectV1, PluginSourceIdV1, SourceSearchResultV1, SourceStatusV1 } from "../../../ext/host/shared/plugin-source-wire"
 import { catalogPackageDigest } from "./catalog-package-digest"
-import type { CommandSourceBinding } from "../shared/installed-plugin-package"
-import { ONE_LOCAL_CONNECTOR_NEEDED, PLUGIN_SOURCE_ORDER, allPluginSourcesSucceeded, sourceCommandFailure, type ConnectorDeclarationV1, type CreatedPluginDraftV1, type InstallConnectsV1, type InstallSourceRefV1 } from "../shared/plugin-install"
+import type { CommandSourceBinding } from "../../../ext/host/shared/installed-plugin-package"
+import { ONE_LOCAL_CONNECTOR_NEEDED, PLUGIN_SOURCE_ORDER, allPluginSourcesSucceeded, sourceCommandFailure, type ConnectorDeclarationV1, type CreatedPluginDraftV1, type InstallConnectsV1, type InstallSourceRefV1 } from "../../../ext/host/shared/plugin-install"
 import type { PackageScope } from "./packages-store/packages"
 
-import type { PackageGraphAnnotationsV1 } from "../shared/plugin-install"
+import type { PackageGraphAnnotationsV1 } from "../../../ext/host/shared/plugin-install"
 
-import { PLUGIN_SOURCE_REQUEST_TIMEOUT_MS, PLUGIN_SOURCE_DEADLINE_MS } from "../shared/plugin-source-timing"
-import { CODEPUPPY_GITHUB_RELAY_HOST } from "../shared/codepuppy-config"
+import { PLUGIN_SOURCE_REQUEST_TIMEOUT_MS, PLUGIN_SOURCE_DEADLINE_MS } from "../../../ext/host/shared/plugin-source-timing"
+import { CODEPUPPY_GITHUB_RELAY_HOST } from "../../../ext/host/shared/codepuppy-config"
 import { pluginMcpLoopback } from "@opencode/util/codepuppy-plugin-mcp"
 
-export type PluginSourceIdV1 = "catalog" | "claude-marketplace" | "codex-marketplace" | "opencode-npm" | "mcp-registry"
-export type SourceStatusV1 =
-  | { source: PluginSourceIdV1; status: "ok"; matched: number; skipped: number }
-  | { source: PluginSourceIdV1; status: "failed"; reason: "network" | "http" | "format"; detail: string }
-export type CandidateV1 = {
-  id: string; source: PluginSourceIdV1; name: string; displayName: string; description: string; kind: "plugin" | "mcp" | "skill" | "agent"
-  sameAs?: string
-  installed?: { packageId: string; enabled: boolean }
-  publisher?: { kind: "github"; account: string } | { kind: "domain"; domain: string }
-  /** #2000: where it runs — on this Mac (`local`) or as a hosted service (`cloud`); absent when the source does not say. */
-  runs?: "local" | "cloud"
-  /** #2000: the user must sign in or enter a key or setting before it works. */
-  needsLogin?: boolean
-  /** #2000: the app, add-on and last user step a local connector in it needs, as its catalog entry declares (kernel revision 6). */
-  setup?: ConnectorSetup
-  /** #2000: the loopback ports on this Mac its local connector reaches (an app add-on's server), as the package declares. */
-  loopbackPorts?: number[]
-  /** Revision 7: the app (by bundle ID) whose own open endpoints its local connector reaches while it runs. */
-  appEndpoints?: ConnectorApp
-  /** Revision 7: its local connector is this container image (not pinned yet when searched). */
-  container?: { image: string }
-  upstream: { repository?: string; commit?: string; path?: string; serverName?: string; version?: string; npm?: string }
-}
 /**
  * #2000: `runs` / `needsLogin` read from the package install would produce, and the `setup` and `loopbackPorts` its local
  * connector declares; a package with no entries says none of them.
@@ -75,9 +52,7 @@ function loopbackPort(entry: PluginPackageV2["entries"][number]): number | undef
   const url = URL.canParse(text) ? new URL(text) : undefined
   return url && pluginMcpLoopback(url) ? Number(url.port) || (url.protocol === "https:" ? 443 : 80) : undefined
 }
-export type { DockerStateV1 }
-/** `docker` (DESIGN-connector-local-reach C-1/C-2): given only when a candidate runs in a container — main's Docker state now. */
-export type SourceSearchResultV1 = { searchId: string; query: string; sources: SourceStatusV1[]; candidates: CandidateV1[]; docker?: DockerStateV1 }
+export type { CandidateV1, DockerStateV1, InstallSubjectContentsV1, InstallSubjectNeedV1, InstallSubjectPublisherV1, InstallSubjectV1, PluginSourceIdV1, SourceSearchResultV1, SourceStatusV1 }
 export { PLUGIN_SOURCE_ORDER, allPluginSourcesSucceeded }
 
 const MARKETPLACES = [
@@ -130,23 +105,6 @@ export function pluginSourceIdentity(source: Source, publisher?: CandidateV1["pu
 
 type ConvertedCandidate = Awaited<ReturnType<typeof convertPluginTree>> & { ok: true; capture: Capture; runtimeIdentity: string | undefined; publisher?: CandidateV1["publisher"]; commandSource?: Omit<CommandSourceBinding, "identity"> }
 type CatalogContents = PluginPackageV2
-/**
- * #2000(冻结稿 #hub-in-chat):助手发起安装时审批卡上的主题 —— 名称与来源,外加卡上「安装 <名称> 连接器？」的种类和
- * 「内容 / 需要」两行。种类来自候选,内容与需要来自已验目录包;referenceDigest 同时绑住那份包的内容(审计 R2 #1)。
- */
-export type InstallSubjectV1 = {
-  name: string
-  source: PluginSourceIdV1 | "created"
-  kind?: CandidateV1["kind"]
-  contents?: InstallSubjectContentsV1
-  needs?: InstallSubjectNeedV1[]
-  /** 目录包写明的出品方(`ownership.authored`:Code Puppy / 官方上游 / 第三方社区);没写或认不出 ⇒ 不写,卡上「来源」仍是定制中心。 */
-  publisher?: InstallSubjectPublisherV1
-  /** #2000:安装计划里每个会被放行连这台 Mac 上端口的本机连接器,卡上各一行(连哪个应用或连接器、哪些端口)。 */
-  connects?: InstallConnectsV1[]
-  /** #2000:这个候选或自制插件会按定制中心里同一个条目安装,端口只按该条目自己声明的给。 */
-  listed?: true
-}
 export type { InstallConnectsV1 }
 /** #2000: what an install call names — a main-issued, catalog or coordinate ID, or the user's own plugin draft. */
 export type InstallRefV1 = string | { kind: "created"; draft: CreatedPluginDraftV1 }
@@ -246,10 +204,7 @@ async function pinnedImages<T extends PlannedPackage>(reads: InstallPlanReads<T>
   const pins = new Map(await Promise.all(unpinned.map(async (image) => [image, await pin(image)] as const)))
   return { ...converted, package: pinContainerImages(converted.package, pins) }
 }
-export type InstallSubjectPublisherV1 = "codepuppy" | "official" | "community"
 const INSTALL_SUBJECT_PUBLISHERS: readonly InstallSubjectPublisherV1[] = ["codepuppy", "official", "community"]
-export type InstallSubjectContentsV1 = { connectors?: number; skills?: number; agents?: number; commands?: number; tools?: number }
-export type InstallSubjectNeedV1 = "sign-in" | "key"
 /** 安装计划里那份包(目录包,或任一来源转换来的包)会装上的连接器 / 技能 / 助手 / 命令与它列出的工具数,装完要登录还是要填密钥,以及出品方;读不到包 ⇒ 不写。 */
 function packageInstallFacts(pkg: CatalogContents | undefined): Pick<InstallSubjectV1, "contents" | "needs" | "publisher"> {
   if (!pkg) return {}
@@ -1064,7 +1019,7 @@ export function installedPackageIdentity(graph: PackageGraphAnnotationsV1 & { ro
 }
 
 /** Installed sanitized declarations use the same identity implementation as captured definitions. */
-export function packageDeclarationRuntimeIdentity(name: string, declarations: readonly import("../shared/plugin-install").PackageDeclarationV1[]): string | undefined {
+export function packageDeclarationRuntimeIdentity(name: string, declarations: readonly import("../../../ext/host/shared/plugin-install").PackageDeclarationV1[]): string | undefined {
   return identity(name, declarations.flatMap((entry): McpIdentity[] => {
     if (!entry.mcp) return []
     const endpoint = entry.mcp.type === "local" ? stdioIdentity(entry.mcp.command.map((token) => [token])) : entry.mcp.url

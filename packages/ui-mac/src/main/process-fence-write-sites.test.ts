@@ -31,11 +31,11 @@ const MAIN_ONLY_SITES = [
   "packages/ext/src/policy/store.ts\trenameSync\tfile",
   "packages/ext/src/policy/store.ts\trenameSync\ttmp",
   "packages/ext/src/policy/store.ts\twriteFileSync\ttmp",
-  "packages/ui-mac/src/main/codepuppy-secret-files.ts\tchmodSync\tdir",
-  "packages/ui-mac/src/main/codepuppy-secret-files.ts\tmkdirSync\tdir",
-  "packages/ui-mac/src/main/codepuppy-secret-files.ts\topenSync\tfile",
-  "packages/ui-mac/src/main/codepuppy-secret-files.ts\trmSync\tfile",
-  "packages/ui-mac/src/main/codepuppy-secret-files.ts\trmSync\tpath.join(dir, leftover)",
+  "packages/ext/host/main/codepuppy-secret-files.ts\tchmodSync\tdir",
+  "packages/ext/host/main/codepuppy-secret-files.ts\tmkdirSync\tdir",
+  "packages/ext/host/main/codepuppy-secret-files.ts\topenSync\tfile",
+  "packages/ext/host/main/codepuppy-secret-files.ts\trmSync\tfile",
+  "packages/ext/host/main/codepuppy-secret-files.ts\trmSync\tpath.join(dir, leftover)",
 ]
 
 /** 一个源文件从某个模块拿到的值绑定(静态 import 与 `await import()` 的解构;整块拿 = "*";type-only 不算)。 */
@@ -77,7 +77,7 @@ describe("I2:main-only 写者在 sidecar 闭包里没有调用方", () => {
     }
     expect(offenders).toEqual([])
     // 手段是活的:模型投影确实从那里拿凭据路径函数(拿到的只有路径与在场判断)
-    expect(importers).toContain("packages/ui-mac/src/main/codepuppy-models.ts")
+    expect(importers).toContain("packages/ext/host/main/codepuppy-models.ts")
   })
 
   test("闭包里除 engine-explicit-config.ts 自己,没有文件拿到 writeFactoryConfig / writeUserEngineConfig / watchExplicitSources / syncExplicitConfig / writeEngineConfigFiles / writeEngineConfigForFork / materializeGovernedModelsBase(也不整块 import 那个模块)", () => {
@@ -94,7 +94,7 @@ describe("I2:main-only 写者在 sidecar 闭包里没有调用方", () => {
     // Projection writers are outside the child import graph; injection imports only pure inputs.
     expect(importers).toEqual([])
     expect(closure).not.toContain("packages/ui-mac/src/main/engine-explicit-config.ts")
-    expect(valueImports("packages/ui-mac/src/main/codepuppy-config-injection.ts", /(^|\/)engine-config-inputs(\.ts)?$/).names.sort()).toEqual(["engineModelsPath", "explicitConfigPath"])
+    expect(valueImports("packages/ext/host/main/codepuppy-config-injection.ts", /(^|\/)engine-config-inputs(\.ts)?$/).names.sort()).toEqual(["engineModelsPath", "explicitConfigPath"])
   })
 
   // 片 ③(DESIGN §4.5、§4.7;措辞经编排器接受):§4.5 冻结的缺省写者(CLI 与单测用)就在 resolver.ts 里直接调这两个写者,而 resolver.ts 在闭包里 ——
@@ -139,7 +139,7 @@ describe("I2:main-only 写者在 sidecar 闭包里没有调用方", () => {
     expect(offenders).toEqual([])
     // #1776 AC-13/14(cab63d0820):注入模块按账本把插件包的 MCP 定义中和成模板,直到 main 收敛时才绑定;同样只读、sideEffectFree。
     expect(calls).toEqual([])
-    expect(valueImports("packages/ui-mac/src/main/codepuppy-config-injection.ts", /(^|\/)extension-runtime-snapshot-read(\.ts)?$/).names).toEqual(["readRuntimeSnapshot"])
+    expect(valueImports("packages/ext/host/main/codepuppy-config-injection.ts", /(^|\/)extension-runtime-snapshot-read(\.ts)?$/).names).toEqual(["readRuntimeSnapshot"])
   })
   test("sidecar closure never imports the package database owner or its main service", () => {
     const owners = closure.flatMap(rel => valueImports(rel, /(?:^|\/)packages-store(?:\/(?:index|service))?(?:\.ts)?$/).names.map(name => `${rel}: ${name}`))
@@ -182,9 +182,9 @@ describe("AC3 登记簿 == 扫描(生产源码)", () => {
 
   test("集合自证:闭包含 sidecar 真 import 的模块与 ext 全部源码;不含 main 进程入口与测试文件", () => {
     const files = sidecarSourceFiles(repoRoot)
-    expect(files).toContain("packages/ui-mac/src/main/sidecar.ts")
-    expect(files).toContain("packages/ui-mac/src/main/codepuppy-config-injection.ts")
-    expect(files).toContain("packages/ui-mac/src/main/process-fence-apply.ts")
+    expect(files).toContain("packages/ext/host/main/sidecar.ts")
+    expect(files).toContain("packages/ext/host/main/codepuppy-config-injection.ts")
+    expect(files).toContain("packages/ext/host/main/process-fence-apply.ts")
     expect(files).toContain("packages/ext/src/plugin.ts")
     expect(files).not.toContain("packages/ui-mac/src/main/index.ts")
     expect(files).not.toContain("packages/ui-mac/src/main/server.ts")

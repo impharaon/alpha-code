@@ -1,4 +1,4 @@
-import { configureUserDataPath } from "./user-data-path"
+import { configureUserDataPath } from "../../../ext/host/main/user-data-path"
 // REQ-160 AC2(`#1353`)—— 自动化那两个发送入口的判据。
 //
 // 已批稿 `docs/design/2026-09-19-req160-send-blocked-notice/design.md` §3「自动化」一行:
@@ -218,8 +218,8 @@ setRecheckRetryForTests([3_600_000])
 /** 「停止本次」按此刻在跑的那一次的 runId 停(界面拿到的是同一个)。 */
 const stopActive = (id: string) => stopAutomationRun(id, automationActiveRun(id)?.runId ?? "none")
 const { initAutomationLlm, llmParseAutomation } = await import("./automation-llm")
-const { unattendedRuns } = await import("./codepuppy-unattended")
-const { buildUnattendedAck } = await import("./codepuppy-sidecar-messages")
+const { unattendedRuns } = await import("../../../ext/host/main/codepuppy-unattended")
+const { buildUnattendedAck } = await import("../../../ext/host/main/codepuppy-sidecar-messages")
 unattendedRuns.attach((message) => unattendedRuns.acknowledge(buildUnattendedAck(message.seq, message.nonce)))
 
 const readyServer = async () => ({ url: "http://127.0.0.1:1/", username: null, password: null })

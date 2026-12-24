@@ -89,21 +89,13 @@ fn installed(db: &PackagesDb, id: &str, scope: &LedgerScope) -> PreparedTx {
     prepared
 }
 
-/// The `PACKAGES_SCHEMA` text of the published store, read from its source.
-fn published_schema() -> String {
-    let source = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ui-mac/src/main/packages-store/schema.ts"),
-    )
-    .unwrap();
-    let start = source.find("export const PACKAGES_SCHEMA = `\n").unwrap() + "export const PACKAGES_SCHEMA = `\n".len();
-    let end = start + source[start..].find('`').unwrap();
-    source[start..end].to_owned()
-}
+/// The `PACKAGES_SCHEMA` text of the published store.
+const PUBLISHED_SCHEMA: &str = include_str!("../../../../tests/samples/packages-schema.v1.sql");
 
 #[test]
 fn the_schema_is_the_published_store_schema_verbatim() {
-    assert_eq!(schema::PACKAGES_SCHEMA.trim_start_matches('\n'), published_schema());
-    let names: BTreeSet<String> = published_schema()
+    assert_eq!(schema::PACKAGES_SCHEMA.trim_start_matches('\n'), PUBLISHED_SCHEMA);
+    let names: BTreeSet<String> = PUBLISHED_SCHEMA
         .lines()
         .filter_map(|line| line.strip_prefix("CREATE TABLE "))
         .map(|rest| rest.split_whitespace().next().unwrap().to_owned())

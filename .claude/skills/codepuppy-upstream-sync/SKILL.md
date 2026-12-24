@@ -24,7 +24,7 @@ only where they changed:
 
 ## 3. Re-validate prompt/agent overrides — the silent-drift check (ADR-015)
 Code Puppy layers behavior on top of opencode's base prompt via *new* files (`codepuppy-behavior.md`,
-`codepuppy-identity.ts`, the agent prompts in `packages/ui-mac/src/main/codepuppy-agents.ts`). Drift here produces NO git conflict, so the file-diff
+`codepuppy-identity.ts`, the agent prompts in `packages/ext/host/main/codepuppy-agents.ts`). Drift here produces NO git conflict, so the file-diff
 guard is blind to it. Run:
 - `git diff <old-dev>..<new-dev> -- packages/core/src/session/system-prompt.ts packages/core/src/session/prompt.ts packages/core/src/agent.ts`
 

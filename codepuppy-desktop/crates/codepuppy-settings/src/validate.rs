@@ -7,8 +7,8 @@ use std::ops::RangeInclusive;
 
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{
-    AppearanceSettings, CodePuppySettings, GeneralSettings, MemorySettings, ModelSettings, NotificationSettings,
-    PermissionSettings, SoundSettings, TitlebarPosition,
+    AppearanceSettings, CodePuppySettings, ColorScheme, GeneralSettings, MemorySettings, ModelSettings,
+    NotificationSettings, PermissionSettings, SoundSettings, TitlebarPosition,
 };
 use serde_json::{Map, Value};
 
@@ -280,12 +280,20 @@ fn decode_general(fields: &Fields<'_>, defaults: &GeneralSettings) -> Result<Gen
 }
 
 fn decode_appearance(fields: &Fields<'_>, defaults: &AppearanceSettings) -> Result<AppearanceSettings, InvalidSetting> {
-    fields.allow_only(&["fontSize", "mono", "sans", "terminal"])?;
+    fields.allow_only(&["fontSize", "mono", "sans", "terminal", "colorScheme"])?;
+    let color_scheme = match fields.get("colorScheme") {
+        None => defaults.color_scheme,
+        Some(Value::String(text)) if text == "system" => ColorScheme::System,
+        Some(Value::String(text)) if text == "light" => ColorScheme::Light,
+        Some(Value::String(text)) if text == "dark" => ColorScheme::Dark,
+        Some(_) => return Err(invalid("appearance.colorScheme")),
+    };
     Ok(AppearanceSettings {
         font_size: fields.integer("fontSize", defaults.font_size, "appearance.fontSize")?,
         mono: fields.string("mono", &defaults.mono, "appearance.mono")?,
         sans: fields.string("sans", &defaults.sans, "appearance.sans")?,
         terminal: fields.string("terminal", &defaults.terminal, "appearance.terminal")?,
+        color_scheme,
     })
 }
 
@@ -523,6 +531,10 @@ mod tests {
             (json!({ "appearance": { "fontSize": 99 } }), "appearance.fontSize"),
             (json!({ "appearance": { "fontSize": 14.5 } }), "appearance.fontSize"),
             (json!({ "appearance": { "fontSize": -3 } }), "appearance.fontSize"),
+            (json!({ "appearance": { "colorScheme": "sepia" } }), "appearance.colorScheme"),
+            (json!({ "appearance": { "colorScheme": "Dark" } }), "appearance.colorScheme"),
+            (json!({ "appearance": { "colorScheme": null } }), "appearance.colorScheme"),
+            (json!({ "appearance": { "theme": "dark" } }), "appearance"),
             (json!({ "memory": { "inject": true, "maxItems": 41 } }), "memory.maxItems"),
             (json!({ "memory": { "maxItems": null } }), "memory.maxItems"),
             (json!({ "models": { "newChat": "claude" } }), "models.newChat"),

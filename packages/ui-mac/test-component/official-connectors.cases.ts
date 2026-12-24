@@ -1,8 +1,8 @@
-import { layoutPaths } from "../src/main/user-data-layout"
+import { layoutPaths } from "../../ext/host/main/user-data-layout"
 import { configureMainEngineStorage, testBootstrap, testLaunchers } from "./codepuppy-bootstrap-fixture"
-import { __resetForkBootstrapsForTests, recordForkBootstrap } from "../src/main/fork-bootstrap"
+import { __resetForkBootstrapsForTests, recordForkBootstrap } from "../../ext/host/main/fork-bootstrap"
 import { __resetCodePuppyBootstrapForTests } from "@opencode/util/codepuppy-bootstrap"
-import { writeLayerFile } from "../src/main/layer-file"
+import { writeLayerFile } from "../../ext/host/main/layer-file"
 import { testEgressDial } from "./egress-upstream-fixture"
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { fetchStub } from "./fetch-stub"
@@ -24,7 +24,7 @@ import {
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { Database } from "bun:sqlite"
-import { engineSandbox, assertEngineSandboxed, engineSlot } from "./engine-sandbox"
+import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../ext/test-fixtures/engine-sandbox"
 import { createRequire } from "node:module"
 // codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
 const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }
@@ -59,7 +59,7 @@ mock.module("../src/main/codepuppy-keychain-backend", () => ({
   }),
 }))
 const { initCodePuppyEnvironment, getCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import(
-  "../src/main/codepuppy-environment"
+  "../../ext/host/main/codepuppy-environment"
 )
 const { DBHUB_READONLY_TOML } = await import("../src/main/official-connector-recipes")
 // Production projects a local connector only after an engine generation was planned; its Node check runs under that profile.
@@ -83,10 +83,10 @@ const { prepareCatalogPackage } = await import("../src/main/packages-store/catal
 const { installedPackages, findRecordV2 } = await import("../src/main/packages-store/queries")
 let ledger: ReturnType<typeof packageStoreFixture>
 const { evaluatePackageForHost } = await import("../src/main/package-installability")
-const { createSidecarEnv } = await import("../src/main/sidecar-env")
+const { createSidecarEnv } = await import("../../ext/host/main/sidecar-env")
 import { decodePluginPackageV2 } from "@codepuppy/kernel"
 import { catalogFixture, catalogWithPackages, packageArchive, withDbhubRecipeV2 } from "../test-fixtures/catalog-v2/fixture"
-import { credentialsPublished } from "../src/main/sidecar-credentials"
+import { credentialsPublished } from "../../ext/host/main/sidecar-credentials"
 let iso = "",
   root = "",
   home = ""
@@ -304,7 +304,7 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
     if ((await acquire(true)) !== 0) expect(await acquire(false)).toBe(0)
     const fence = join(iso, "readonly.sb")
     if (process.platform === "darwin") {
-      const { renderProcessFenceProfile, resolveEngineRoots } = await import("../src/main/process-fence-profile")
+      const { renderProcessFenceProfile, resolveEngineRoots } = await import("../../ext/host/main/process-fence-profile")
       writeFileSync(
         fence,
         renderProcessFenceProfile({
@@ -711,9 +711,9 @@ test("review official recipe installs, changes token and toggles through runtime
   }
   const sandbox = engineSandbox()
   await assertEngineSandboxed(sandbox)
-  const { buildEngineServerOptions } = await import("../src/main/engine-server-options")
+  const { buildEngineServerOptions } = await import("../../ext/host/main/engine-server-options")
   const { engineClient } = await import("../src/main/engine-client")
-  const { startEngine } = await import("../engine/engine-embed")
+  const { startEngine } = await import("../../ext/engine/engine-embed")
   const { echoMcpHandler } = await import("../../core/test/fixture/mcp-echo")
   const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
   const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
@@ -1117,7 +1117,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
   await ready.ledgerReady
   let busy = true
   const { createReloadScheduler } = await import("../../ext/src/reload-scheduler")
-  const { parseReloadRequest } = await import("../src/main/codepuppy-sidecar-messages")
+  const { parseReloadRequest } = await import("../../ext/host/main/codepuppy-sidecar-messages")
   // `#1662`(#1665):2.x 的调度器问进程内引擎的 `GET /api/session/active`(进程级忙闲),重载打 `POST /api/location/reload`;
   // 登记只认目录。v1 那种按实例的 `session.status` / `instance.dispose` 客户端已不存在。
   const scheduler = createReloadScheduler({
@@ -1187,7 +1187,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
       busy = true
       // secrets design v3.6 §4.3.2: materialising the runtime plaintext pushes the whole table to the generation (acknowledged
       // here at once); writing the disabled empty file pushes nothing.
-      const { attachCredentialPublication } = await import("../src/main/sidecar-credentials")
+      const { attachCredentialPublication } = await import("../../ext/host/main/sidecar-credentials")
       const { buildCredentialTable } = await import("../src/main/codepuppy-credential-table")
       const pushed: Array<{ revision: number; credentials: Record<string, { value: string }> }> = []
       const publication = attachCredentialPublication({

@@ -4,8 +4,8 @@
 import type { SessionInfo, SessionInboxInfo, SessionMessageAssistant, SessionMessageInfo, SessionStructuredError } from "@opencode/client/promise"
 import { isNetFailureLayer, parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { MEDIA_ATTACHMENT_PART_NAME, mediaAttachmentPart, STAGED_ATTACHMENT_PART_NAME, stagedAttachmentPart } from "../../../../ext/src/staged-attachment-part"
-import { MEDIA_METADATA_KEY, mediaAttachmentOf, type MediaAttachment } from "../../shared/media-attachment"
-import { ATTACHMENT_METADATA_KEY, type StagedAttachmentMeta } from "../../shared/attachment-path"
+import { MEDIA_METADATA_KEY, mediaAttachmentOf, type MediaAttachment } from "../../../../ext/host/shared/media-attachment"
+import { ATTACHMENT_METADATA_KEY, type StagedAttachmentMeta } from "../../../../ext/host/shared/attachment-path"
 import type { AssistantMessage, FilePart, Message, MessageError, MessageWithParts, Part, Session, Todo, ToolPart, UserMessage } from "../../shared/engine-types"
 
 type ModelSelection = { id: string; providerID: string; variant?: string }

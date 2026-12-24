@@ -7,7 +7,7 @@ import os from "node:os"
 import { createMainVideoService } from "./codepuppy-video-cloud"
 import { createMainUploadService } from "./codepuppy-upload"
 import { fileDigest, publish, writeJson } from "../../resources/video-mcp/cache"
-import type { VideoCall, VideoCloudRequest, VideoCloudState } from "../shared/video-understanding"
+import type { VideoCall, VideoCloudRequest, VideoCloudState } from "../../../ext/host/shared/video-understanding"
 import type { CloudJobStatus } from "../preload/types"
 import { decodeContract } from "@codepuppy/contracts-consumer"
 const vendor = path.resolve(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor")

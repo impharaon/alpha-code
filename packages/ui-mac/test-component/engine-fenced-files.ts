@@ -1,6 +1,6 @@
 import { resolve } from "node:path"
 
-const adapter = JSON.stringify(resolve(import.meta.dir, "../engine/fenced-fs-util.ts"))
+const adapter = JSON.stringify(resolve(import.meta.dir, "../../ext/engine/fenced-fs-util.ts"))
 const KEY = Symbol.for("codepuppy.test.engine-fenced-files")
 
 /** An engine source as the production bundle sees it: its file service is the L1 fenced one (scripts/build-engine.ts aliases it). */

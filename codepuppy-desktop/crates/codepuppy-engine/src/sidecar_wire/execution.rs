@@ -1,6 +1,6 @@
 //! What an engine and its host tell each other while it runs about its fence, about the credentials it
-//! may use and about the calls that leave the fence (`packages/ui-mac/src/shared/execution-wire.ts`,
-//! `network-egress-wire.ts`, `packages/ui-mac/src/main/sidecar-credentials.ts`).
+//! may use and about the calls that leave the fence (`packages/ext/host/shared/execution-wire.ts`,
+//! `network-egress-wire.ts`, `packages/ext/host/main/sidecar-credentials.ts`).
 
 use std::fmt;
 

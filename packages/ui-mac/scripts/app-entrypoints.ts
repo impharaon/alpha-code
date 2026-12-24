@@ -8,8 +8,8 @@
 // From scripts/ these package-root paths name no file; a change to this table still reaches the config through its
 // import and selects the packaging gate.
 export const APP_ENTRYPOINTS = {
-  main: { index: "src/main/index.ts", sidecar: "src/main/sidecar.ts" },
-  mainNode: { "execution-file-worker": "src/main/execution-file-worker.ts" },
+  main: { index: "src/main/index.ts", sidecar: "../ext/host/main/sidecar.ts" },
+  mainNode: { "execution-file-worker": "../ext/host/main/execution-file-worker.ts" },
   preload: { index: "src/preload/index.ts", recovery: "src/preload/recovery.ts", "mcp-app-shell": "src/preload/mcp-app-shell.ts" },
   rendererRoot: "src/renderer",
   renderer: { main: "src/renderer/index.html", recovery: "src/renderer/recovery.html" },

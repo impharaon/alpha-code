@@ -5,7 +5,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { capabilityRulesFile, createCapabilityPolicyStore, declaredAddonRule, policyAccountPartition } from "./capability-policy-store"
+import { capabilityRulesFile, createCapabilityPolicyStore, declaredAddonRule, policyAccountPartition } from "../../../ext/host/main/capability-policy-store"
 import { capabilityRulesAllow, loadCapabilityRules } from "../../../ext/src/policy/store"
 
 const roots: string[] = []

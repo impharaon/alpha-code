@@ -2,13 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { convertPluginTree, pluginTreeDigest, sha256Hex } from "@codepuppy/kernel"
-import { captureFixture } from "../test-fixtures/plugin-helper/fixture"
+import { captureFixture } from "../../ext/test-fixtures/plugin-helper/fixture"
 import { openPackagesStore } from "../src/main/packages-store/index"
 import { installPackage } from "../src/main/packages-store/packages"
 import { extensionRuntimeSnapshot } from "../src/main/packages-store/snapshot"
 import { prepareHostCode } from "../src/main/host-code-prepare"
 import { createHostCodeSupervisor } from "../src/main/host-code-supervisor"
-import type { HostCodeBeginRequest } from "../src/shared/host-code"
+import type { HostCodeBeginRequest } from "../../ext/host/shared/host-code"
 
 // Actual superpowers Git capture; provenance: test-fixtures/plugin-helper/opencode/provenance.json.
 export async function createHostCodeFixture(serverSource?: string) {

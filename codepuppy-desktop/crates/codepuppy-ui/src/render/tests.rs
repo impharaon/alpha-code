@@ -29,11 +29,19 @@ struct Page {
     font_size: u32,
     intents: Vec<UiIntent>,
     escapes: Vec<ApprovalEscapeOutcome>,
+    slots: NativeSlots,
 }
 
 impl Page {
     fn new(node: Node) -> Page {
-        Page { node, locale: Locale::ZhCn, font_size: 14, intents: Vec::new(), escapes: Vec::new() }
+        Page {
+            node,
+            locale: Locale::ZhCn,
+            font_size: 14,
+            intents: Vec::new(),
+            escapes: Vec::new(),
+            slots: NativeSlots::default(),
+        }
     }
 }
 
@@ -42,13 +50,13 @@ impl Page {
 fn page_view(page: &Page, cx: &mut Cx<Page>) -> El {
     let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), page.font_size);
     let catalog = I18nCatalog::new(page.locale);
+    let context = RenderContext { catalog: &catalog, theme: &theme };
+    let parts = WindowParts { slots: Some(&page.slots), ..WindowParts::default() };
     col()
         .key("page/root")
         .w_full()
         .h_full()
-        .child(render_node(&page.node, RenderContext { catalog: &catalog, theme: &theme }, |p: &mut Page, intent| {
-            p.intents.push(intent);
-        }))
+        .child(render_node_in(&page.node, context, parts, |p: &mut Page, intent| p.intents.push(intent)))
         .on_key(|p: &mut Page, event: &KeyEvent, tx| {
             if event.key != Key::Escape || event.mods != Mods::NONE {
                 return false;
@@ -271,7 +279,7 @@ fn composite_validation_rejects_bad_commands_windows_and_duplicate_keys() {
     assert_eq!(duplicate.validate().unwrap_err(), InvalidKey { key: "dup/section", error: IdError::Malformed });
     let bad_tab = Node::Tabs {
         key: "settings/tabs",
-        label_message: "settings.sections.label",
+        label_message: "settings.title",
         tabs: vec![Choice::message("nodomain", "settings.tab.general", true, true)],
     };
     assert_eq!(bad_tab.validate().unwrap_err().key, "nodomain");
@@ -295,7 +303,7 @@ fn rows_sections_badges_and_text_inputs_render_with_their_roles() {
     assert_eq!(first.fill, Palette::LIGHT.tone(Tone::Info).surface.color());
     // A section is a group named by its level-2 heading.
     let section = a11y(&rt, "settings/general");
-    assert_eq!((section.role(), section.label()), (A11yRole::Group, Some("通用")));
+    assert_eq!((section.role(), section.label()), (A11yRole::Group, Some("常规")));
     let heading = a11y(&rt, &section_title_key("settings/general"));
     // The published model stores levels 0-based: `Some(1)` is `aria-level="2"`.
     assert_eq!((heading.role(), heading.level()), (A11yRole::Heading, Some(1)));
@@ -724,6 +732,28 @@ fn the_region_of_a_native_view_says_where_the_layout_has_it_once_and_again_when_
     assert_eq!(rt.state.intents, [first, place(&rt)]);
 }
 
+/// Each region of a window has one container for as long as the window lives, and Rune is given it where
+/// the layout has the region.
+#[test]
+fn a_native_region_keeps_its_place_in_the_window_that_draws_it() {
+    const REGION: &str = "preview/native";
+    let mut rt = runtime(Page::new(Node::NativeRegion { key: REGION }));
+    let slots = rt.state.slots.clone();
+    rt.frame(0.0);
+    let place = slots.of(REGION).unwrap();
+    assert_eq!(rt.state.intents, [place.placed]);
+    // Rune has it in pixels, of which a point is two here.
+    let hosted: Vec<_> = rt.native_views().iter().map(|view| (view.view_id, view.rect)).collect();
+    assert_eq!(hosted, [(place.container.id(), element(&rt, REGION).rect.map(|edge| edge * 2.0))]);
+    rt.set_viewport((640.0, 900.0), 2.0);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let moved = slots.of(REGION).unwrap();
+    assert_eq!(moved.container.id(), place.container.id(), "it is the same view");
+    assert_ne!(moved.placed, place.placed);
+    assert!(slots.of("account/other").is_none());
+}
+
 const RASTER: &str = "preview/page";
 const RASTER_ALT: &str = "第 1 页：季度报告";
 
@@ -807,7 +837,7 @@ fn code_and_terminal_text_keep_their_columns_and_body_text_does_not() {
 fn the_fonts_of_the_settings_reach_body_code_and_terminal_text() {
     let font = |sans: &str, mono: &str, terminal: &str| {
         let [sans, mono, terminal] = [sans, mono, terminal].map(str::to_owned);
-        AppearanceSettings { font_size: 14, sans, mono, terminal }
+        AppearanceSettings { font_size: 14, sans, mono, terminal, color_scheme: ThemeChoice::System }
     };
     // `ui-monospace` and `Inter` are there on every computer; which one is drawn shows in the columns. A
     // name may be a list, as in CSS.
@@ -855,7 +885,8 @@ fn selected_text_shows_and_is_read_as_selected_until_it_is_not() {
             editable: true,
         };
         let context = RenderContext { catalog: &catalog, theme: &theme };
-        render_node_selecting(&field, context, selected.then_some(COMPOSER), |_: &mut bool, _| {})
+        let parts = WindowParts { selected: selected.then_some(COMPOSER), slots: None };
+        render_node_in(&field, context, parts, |_: &mut bool, _| {})
     }
     let mut rt = Runtime::new(true, view, VIEWPORT, Env::new(false, 1.0));
     rt.frame(0.0);

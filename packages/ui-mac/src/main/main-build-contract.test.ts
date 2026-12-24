@@ -53,7 +53,7 @@ test("a node entry builds into one file that the bundled Node launcher runs with
     writeFileSync(join(main, "chunks/engine-fixture.js"), "")
     const out = join(root, "out")
     mkdirSync(out)
-    const vite = mainBuildForVite({ ...request, outDirectory: main, engine: { kind: "packaged-engine", mainDirectory: main }, nodeEntrypoints: { "execution-file-worker": "src/main/execution-file-worker.ts" } })
+    const vite = mainBuildForVite({ ...request, outDirectory: main, engine: { kind: "packaged-engine", mainDirectory: main }, nodeEntrypoints: { "execution-file-worker": "../ext/host/main/execution-file-worker.ts" } })
     const plugin = (vite.plugins as unknown as { writeBundle(options: { dir: string }): Promise<void> }[])[0]!
     await plugin.writeBundle({ dir: out })
     expect(readdirSync(out).sort()).toEqual(["build-context.json", "execution-file-worker.js"])
@@ -115,27 +115,27 @@ test("electron.vite.config.ts quotes no path that names an app source file (entr
   const source = readFileSync(join(packageDir, "electron.vite.config.ts"), "utf8").replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "")
   const quoted = [...source.matchAll(/["'`]([^"'`\r\n]*)["'`]/g)].map((m) => m[1])
   expect(quoted.length, "no quoted strings parsed: the check would pass vacuously").toBeGreaterThan(0)
-  const src = join(packageDir, "src")
+  const sources = [join(packageDir, "src"), join(packageDir, "../ext/host")]
   const named = quoted.filter((q) => {
     const path = resolve(packageDir, q)
-    return (path === src || path.startsWith(`${src}/`)) && existsSync(path)
+    return sources.some((src) => path === src || path.startsWith(`${src}/`)) && existsSync(path)
   })
   expect(named, "these quoted paths name app source files; move them to scripts/app-entrypoints.ts").toEqual([])
   expect(source).toContain("./scripts/app-entrypoints")
 })
 
 test("pure Node ESM loads production and document-quality configs in an isolated copy", () => {
-  const root = mkdtempSync(join(tmpdir(), "main-build-node-"))
+  const packages = mkdtempSync(join(tmpdir(), "main-build-node-"))
+  const root = join(packages, "ui-mac")
   try {
+    mkdirSync(root)
+    symlinkSync(join(packageDir, "../ext"), join(packages, "ext"))
     // Copy the real configs and helpers; sibling sources stay read-only via symlinks.
     cpSync(join(packageDir, "scripts"), join(root, "scripts"), { recursive: true })
     cpSync(join(packageDir, "electron.vite.config.ts"), join(root, "electron.vite.config.ts"))
     cpSync(join(packageDir, "package.json"), join(root, "package.json"))
     symlinkSync(join(packageDir, "node_modules"), join(root, "node_modules"))
     symlinkSync(join(packageDir, "src"), join(root, "src"))
-    // Use the original scanner module so its own source coordinates remain intact.
-    rmSync(join(root, "scripts/package-manager-build.ts"))
-    symlinkSync(join(packageDir, "scripts/package-manager-build.ts"), join(root, "scripts/package-manager-build.ts"))
     const result = spawnSync("node", ["--input-type=module", "-e", `
       import { loadConfigFromFile } from ${JSON.stringify(join(packageDir, "node_modules/electron-vite/dist/index.js"))};
       for (const path of ["electron.vite.config.ts", "scripts/document-quality/electron.vite.config.ts"]) {
@@ -145,6 +145,6 @@ test("pure Node ESM loads production and document-quality configs in an isolated
     `], { encoding: "utf8", env: { ...process.env, ALPHA_ENV: "prod", OPENCODE_CHANNEL: "beta", CODEPUPPY_TARGET_ARCH: "arm64", NODE_ENV_ELECTRON_VITE: "production" } })
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
   } finally {
-    rmSync(root, { recursive: true, force: true })
+    rmSync(packages, { recursive: true, force: true })
   }
 })

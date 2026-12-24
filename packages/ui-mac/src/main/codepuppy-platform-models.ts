@@ -29,10 +29,10 @@ import { CloudAuthError } from "./main-cloud-http-client"
 import { mainCloudHttp } from "./main-cloud-http"
 import { classifyNetFailure, type NetFailure } from "@opencode/schema/codepuppy-net-failure"
 import { getLogger } from "./logging"
-import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { CODEPUPPY_PATHS } from "../../../ext/host/shared/codepuppy-config"
 import type { CloudResult, PlatformLiveModel } from "../preload/types"
-import type { CatalogFailureMeta, EffectiveCatalog } from "../shared/codepuppy-model-types"
-import { getModelCatalog } from "./codepuppy-models"
+import type { CatalogFailureMeta, EffectiveCatalog } from "../../../ext/host/shared/codepuppy-model-types"
+import { getModelCatalog } from "../../../ext/host/main/codepuppy-models"
 import {
   type CatalogSnapshot,
   downloadedByokCatalog,
@@ -41,7 +41,7 @@ import {
   readAppliedPlatformSnapshot,
   readCatalogSnapshot,
   writeCatalogSnapshot,
-} from "./codepuppy-live-allowlist"
+} from "../../../ext/host/main/codepuppy-live-allowlist"
 import { reportContractFailure } from "./codepuppy-contract-health"
 import { reportCatalogRefresh } from "./codepuppy-catalog-health"
 

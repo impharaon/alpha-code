@@ -10,7 +10,7 @@
 // Order (I3): registered after `registerPolicy`, whose first transform records the early registry with the upstream IDs,
 // and before its `seal()`, whose display and masking wrappers then see the rehomed IDs.
 import type { Plugin } from "@opencode/plugin"
-import { REHOMED_TOOL_NAMESPACES } from "../../ui-mac/src/main/upstream-perception-dispositions"
+import { REHOMED_TOOL_NAMESPACES } from "../host/main/upstream-perception-dispositions"
 import { contextText, REHOME_NAMESPACE_DESCRIPTION_ID } from "./context-injection"
 
 export const REHOMED_NAMESPACE = "codepuppy"

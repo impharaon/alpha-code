@@ -1011,11 +1011,21 @@ impl CatalogTrustState {
         clock: &dyn ClockPort,
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<&CoherentCatalogSet, CatalogTrustError> {
-        let now = clock.now_utc();
         let set = self
             .committed_channel(channel)
             .and_then(|item| item.last_known_good.as_ref())
             .ok_or(CatalogTrustError::NoLastKnownGood)?;
+        self.vouches_for(set, clock.now_utc(), verifier)?;
+        Ok(set)
+    }
+
+    /// Whether the committed trust and advisories still hold for `set`, which was committed before.
+    pub fn vouches_for(
+        &self,
+        set: &CoherentCatalogSet,
+        now: UtcTimestamp,
+        verifier: &dyn SignatureVerifierPort,
+    ) -> Result<(), CatalogTrustError> {
         let trust = self.trust.as_ref().ok_or(CatalogTrustError::NoTrust)?;
         let advisories = self.advisories.as_ref().ok_or(CatalogTrustError::AdvisoriesNotPersisted)?;
         if advisories.document.sequence < set.snapshot.entries.advisories.sequence {
@@ -1037,8 +1047,7 @@ impl CatalogTrustState {
             CACHED,
             verifier,
         )?;
-        Self::verify_payload(&set.payload, &set.metadata.target, &trust.document, now, CACHED, verifier)?;
-        Ok(set)
+        Self::verify_payload(&set.payload, &set.metadata.target, &trust.document, now, CACHED, verifier)
     }
 }
 

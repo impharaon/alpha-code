@@ -1,12 +1,12 @@
 import type { TargetPlatform } from "@codepuppy/kernel"
-import { layoutPaths } from "../user-data-layout"
+import { layoutPaths } from "../../../../ext/host/main/user-data-layout"
 import { existsSync, realpathSync } from "node:fs"
 import { openPackagesStore, PackagesStoreError, type PackagesStore } from "./index"
 import { projectBuiltinPolicy } from "../codepuppy-builtin-policy"
 import { writeRuntimeSnapshot } from "./snapshot"
 import { writeProjectPackageProjection } from "./projections"
 import { syncExplicitConfig } from "../engine-explicit-config"
-import { credentialStoreWritten, credentialsPublished } from "../sidecar-credentials"
+import { credentialStoreWritten, credentialsPublished } from "../../../../ext/host/main/sidecar-credentials"
 
 let current: PackagesStore | undefined
 let currentUserData: string | undefined

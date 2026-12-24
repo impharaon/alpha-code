@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // `#1412` —— 用户批准的出网目的地真源的**写端**。只有 main 进程会 import 本文件;它**不得**进 sidecar 的
 // import 闭包(判据:egress-grant-truth.test.ts 对着 process-fence-write-sites.ts 的 sidecarSourceFiles 实测),
 // 理由在 egress-grant-truth.ts 文件头 —— 围栏内的代码能写它,就等于能给自己批准出网。

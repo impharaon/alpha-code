@@ -20,7 +20,7 @@ import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir, userInfo } from "node:os"
 import { join } from "node:path"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 
 const ENABLED = process.env.CODEPUPPY_KEYCHAIN_ISOLATED === "1" && process.platform === "darwin"
 if (!ENABLED)

@@ -1,7 +1,7 @@
 import { ocrScript } from "./assets"
 import { runComponent } from "./process"
 import { fail, type VideoRuntime } from "./runtime"
-import type { Frame } from "./contracts"
+import type { Frame } from "../../../ext/host/video-mcp/contracts"
 
 type Ocr = Frame["ocr"]
 

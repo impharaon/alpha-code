@@ -1,0 +1,82 @@
+// What the native desktop is compared with: this released client. Its rules and its updater read the same vectors and the same feed as
+// the desktop does, and T24 goes through its surfaces and entry points. The gates of the native desktop themselves run in
+// scripts/native-architecture/gates.fast.test.ts and gates.test.ts and need nothing of this package.
+import { expect, test } from "bun:test"
+import { createRequire } from "node:module"
+import { join } from "node:path"
+import { readG10Inputs } from "../../../../scripts/native-architecture/g10"
+import "../../../../scripts/native-architecture/t24-parity.cases"
+import { readWireInputs } from "../../../../scripts/native-architecture/wire"
+import { MANIFEST_FILE, RELEASED_VERSION, SAMPLES } from "../../../../scripts/native-package/release"
+import released from "../../package.json"
+import { checkSelectedModel, preflightBlockReason, preferredModelRef } from "../renderer/codepuppy-ui/model-default-core"
+import { createEngineClient } from "../renderer/services/engine-client"
+
+const root = join(import.meta.dir, "../../../..")
+const { vectors } = readWireInputs(root)
+
+test("golden vectors: a selection of the user's own key is kept, and held back until the engine has it", () => {
+  const model = (text: string) => preferredModelRef(text)!
+  for (const one of vectors.byokRetention) {
+    const engineModels = (one.engine ?? []).map(model)
+    const facts = { loggedIn: false, platformProviderId: "codepuppy", engineModels }
+    const verdict = checkSelectedModel(model(one.selected), {
+      ...facts, accountUsable: false, configuredProviders: [], localKeyedByokProviders: one.localKeyed, catalog: null,
+    })
+    const send = preflightBlockReason(model(one.selected), { ...facts, engineFactsReady: one.engine !== null, hasConfiguredByok: one.localKeyed.length > 0 })
+    expect({ selection: verdict.ok ? "kept" : verdict.reason, send: send ?? "allowed" }, one.case).toEqual({ selection: one.selection, send: one.send })
+  }
+})
+
+test("golden vectors: a send whose answer never came is looked up by its id and never sent again", async () => {
+  const id = "msg_golden"
+  for (const one of vectors.ambiguousSend) {
+    const calls: string[] = []
+    const answer = (): Response => {
+      if (one.answer === "transport") throw new TypeError("connection reset")
+      if (one.answer === "timeout") throw new DOMException("no answer in time", "TimeoutError")
+      if (one.answer === "server-error") return Response.json({ message: "upstream reset" }, { status: 502 })
+      if (one.answer === "conflict") return Response.json({ _tag: "ConflictError", message: "taken" }, { status: 409 })
+      if (one.answer === "session-not-found") return Response.json({ _tag: "SessionNotFoundError", message: "gone" }, { status: 404 })
+      return Response.json({ data: { id, sessionID: "ses_1", type: "user", delivery: "queue" } })
+    }
+    const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      const call = `${request.method} ${new URL(request.url).pathname}`
+      calls.push(call)
+      if (call === "POST /api/session/ses_1/prompt") return answer()
+      if (call === "GET /api/session/ses_1/inbox") {
+        return Response.json({ data: one.found ? [{ id, sessionID: "ses_1", type: "user", delivery: "queue", time: { created: 1 }, data: { text: "hi" } }] : [] })
+      }
+      if (call === "GET /api/session/ses_1") return Response.json({ data: { id: "ses_1", projectID: "prj_1", title: "", location: { directory: "/work" }, time: { created: 1, updated: 1 } } })
+      return Response.json({ message: "not here" }, { status: 404 })
+    }
+    const client = createEngineClient(
+      { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:1" } },
+      { fetch: fetch as typeof globalThis.fetch },
+    )
+    const admission = await client.session.promptAsync("ses_1", { messageID: id, delivery: "queue", parts: [{ type: "text", text: "hi" }] })
+    const result = admission.admitted ? "admitted" : admission.failure.kind === "ambiguous" ? "unconfirmed" : "refused"
+    expect({ probed: calls.some(call => call.endsWith("/inbox")), result }, one.case).toEqual({ probed: one.probed, result: one.result })
+    expect(calls.filter(call => call.endsWith("/prompt")), one.case).toHaveLength(1)
+  }
+})
+
+test("the updater of today reads the feed and would fetch the archive", () => {
+  const { evidence } = readG10Inputs(root)
+  const provider = createRequire(import.meta.path)("electron-updater/out/providers/Provider")
+  const { updater, artifacts, version } = JSON.parse(evidence.get(`${SAMPLES}/${MANIFEST_FILE}`)!.toString("utf8"))
+  const name = updater.feeds[0].filename as string
+  const feed = evidence.get(`${SAMPLES}/${name}`)!.toString("utf8")
+  const info = provider.parseUpdateInfo(feed, name, new URL(`https://example.invalid/${name}`))
+  expect(info.version).toBe(version)
+  // What `MacUpdater` does with them: the files of its architecture, and of those the archive.
+  const offered = provider.resolveFiles(info, new URL("https://example.invalid/")).filter((file: { url: URL }) => file.url.pathname.includes("arm64"))
+  const chosen = provider.findFile(offered, "zip", ["pkg", "dmg"])
+  const archive = artifacts.find((file: { kind: string }) => file.kind === "updater-archive")
+  expect([chosen.url.pathname, chosen.info.sha512, chosen.info.size]).toEqual([`/${archive.filename}`, archive.sha512, archive.size])
+})
+
+test("a native release has to be newer than this client", () => {
+  expect(RELEASED_VERSION).toBe(released.version)
+})

@@ -3,8 +3,8 @@
 import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { engineAuthorization } from "../../../../packages/ui-mac/src/main/engine-authorization"
-import { UPSTREAM_ROUTES } from "../../../../packages/ui-mac/src/shared/upstream-routes"
+import { engineAuthorization } from "../../../../packages/ext/host/main/engine-authorization"
+import { UPSTREAM_ROUTES } from "../../../../packages/ext/host/shared/upstream-routes"
 import { textOf } from "../../../../packages/ui-mac/test-component/codepuppy-engine"
 import { bundleAdapterTurn, close, finish, iso, model, PASSWORD, RUNTIMES, sandbox, sleep, type Check } from "./harness"
 

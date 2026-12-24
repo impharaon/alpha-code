@@ -1,5 +1,5 @@
 import { createStore, reconcile } from "solid-js/store"
-import type { EgressApproval, EgressViewer, NetworkEgressApi, RuntimeTier, SessionRef } from "../../shared/network-egress-wire"
+import type { EgressApproval, EgressViewer, NetworkEgressApi, RuntimeTier, SessionRef } from "../../../../ext/host/shared/network-egress-wire"
 import { sandboxApplied, sandboxGeneration } from "./sandbox-state"
 
 /** The built-in sidecar, or the server whose key is the canonical local engine URL. */

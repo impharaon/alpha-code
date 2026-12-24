@@ -2,7 +2,7 @@
 // 状态与可点的动作都只读 main 的唯一投影(display.actions);这里不按错误文字自己推导。
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js"
 import { Button, StatusIndicator, type Status } from "../design-system"
-import type { ExtensionDisplayAction, ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
+import type { ExtensionDisplayAction, ExtensionStatusProjectionV1 } from "../../../../ext/host/shared/extension-status-projection"
 import { EXTENSION_STAGE_COPY } from "./package-copy"
 import { extensionSettling } from "./extension-status-word"
 

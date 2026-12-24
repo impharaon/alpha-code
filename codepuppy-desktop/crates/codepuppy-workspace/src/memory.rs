@@ -31,7 +31,7 @@ const MAX_INJECTED_ITEMS: u32 = 40;
 /// How many the engine side takes when nothing tells it (`MEMORY_DEFAULT_MAX_ITEMS`).
 pub const MEMORY_CONTEXT_DEFAULT_ITEMS: u32 = 5;
 /// The folder of the data root a running engine reads its memories from before every model call, and
-/// the file in it that says how many it takes (`packages/ui-mac/src/shared/memory-context.ts`).
+/// the file in it that says how many it takes (`packages/ext/host/shared/memory-context.ts`).
 pub const MEMORY_CONTEXT_DIR: &str = "memory-context";
 pub const MEMORY_CONTEXT_LIMIT_FILE: &str = "limit.json";
 const CONTEXT_HEADER: &str = "<!-- codepuppy-memory projectKey:";

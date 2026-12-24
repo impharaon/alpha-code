@@ -4,7 +4,7 @@ import { delimiter, join } from "node:path"
 import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
 import { registerPackageInstructionRenderer } from "@opencode/plugin/codepuppy-package-runtime"
-import { captureStandardFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
+import { captureStandardFixture } from "../test-fixtures/plugin-helper/fixture"
 import { convertPluginTree } from "@codepuppy/kernel"
 
 // Real pinned Langfuse option declarations; settings and process payloads are this host's own contract.

@@ -4,14 +4,14 @@ import { createRequire } from "node:module"
 import { dirname, join, resolve } from "node:path"
 import { tmpdir, homedir } from "node:os"
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 import { EventEmitter } from "node:events"
 import { PassThrough, Writable } from "node:stream"
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { layer } from "@effect/platform-node/NodeFileSystem"
 import { FSUtil } from "@opencode/util/fs-util"
-import { createExecutionFileClient } from "./execution-file-client"
-import { fileMessageReader, frameFileMessage } from "./execution-file-protocol"
+import { createExecutionFileClient } from "../../../ext/host/main/execution-file-client"
+import { fileMessageReader, frameFileMessage } from "../../../ext/host/main/execution-file-protocol"
 
 // The client's own framed protocol, with readiness controlled at the child-process boundary.
 function controlledWorkers() {
@@ -84,7 +84,7 @@ test.skipIf(process.platform !== "darwin")(
     const pkg = dirname(require.resolve("electron/package.json"))
     const electron = join(pkg, "dist", (await readFile(join(pkg, "path.txt"), "utf8")).trim())
     const built = await Bun.build({
-      entrypoints: [resolve(import.meta.dir, "execution-file-worker.ts")],
+      entrypoints: [resolve(import.meta.dir, "../../../ext/host/main/execution-file-worker.ts")],
       outdir: scratch,
       target: "node",
       format: "esm",

@@ -90,11 +90,11 @@ const DEEPSEEK: (&str, &str) = ("api.deepseek.com", "sk-t22-own");
 
 /// The shipped catalog and the one package the journey installs, a document and a picture other programs
 /// made: in the program itself, which runs where there is no repository.
-const CATALOG: &[u8] = include_bytes!("../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
+const CATALOG: &[u8] = include_bytes!("../samples/catalog-v2/snapshot.json");
 const DEV_KIT: (&str, &[u8]) = (
     "packages/package.dev-kit-d7fc23731ae5b15f137a8b6edafb2962a3eb51b925c6dc094e3af39f560c6447.zip",
     include_bytes!(
-        "../../../packages/ui-mac/resources/catalog-v2/packages/package.dev-kit-d7fc23731ae5b15f137a8b6edafb2962a3eb51b925c6dc094e3af39f560c6447.zip"
+        "../samples/catalog-v2/packages/package.dev-kit-d7fc23731ae5b15f137a8b6edafb2962a3eb51b925c6dc094e3af39f560c6447.zip"
     ),
 );
 const DOCUMENT: &[u8] = include_bytes!("../../crates/codepuppy-preview/samples/python-docx.docx");
@@ -356,9 +356,9 @@ fn the_first_frame_needs_nothing(machine: &Machine, host: &DesktopHost, activato
 
 fn a_larger_font(run: &mut Run) {
     let size = |run: &Run| run.host.presented(id_of(&run.rt)).unwrap().font_size;
-    let height = |run: &Run| element(&run.rt, "settings/tab-appearance").unwrap().rect[3];
-    let (before, drawn) = (size(run), height(run));
+    let height = |run: &Run| element(&run.rt, "settings/fonts-apply").unwrap().rect[3];
     press(&mut run.rt, "settings/tab-appearance");
+    let (before, drawn) = (size(run), height(run));
     type_font_size(&mut run.rt, FONT_SIZE);
     run.wait("the new size", |rt| host_of(rt).presented(id_of(rt)).unwrap().font_size == FONT_SIZE);
     refresh(&mut run.rt);
@@ -400,7 +400,7 @@ fn an_account_and_models(run: &mut Run) {
     run.wait("the own model", |rt| offers(rt, "models/picker-option-custom", LARGE).is_some());
     trace("a custom provider", &json!({ "provider": "my-lab", "model": LARGE }));
     choose(&mut run.rt, "models/picker-option-platform", FLASH);
-    assert_eq!(run.host.models_snapshot().send_block, None);
+    assert_eq!(run.host.window_models(id_of(&run.rt)).send_block, None);
 }
 
 /// The folder the user works in: a picture is shown as pixels and a document by its pages.
@@ -796,8 +796,8 @@ fn the_first_start(machine: &Machine, shared: &Shared) {
 }
 
 /// The next start. Before it has an engine it shows what the first one left: the font, the account, the
-/// models with the one that was chosen, and the folder. The chat is found in the list of the past ones, in
-/// the tier it was left in, and goes on.
+/// models with the one used last first, and the folder. The chat is found in the list of the past ones, in
+/// the tier and on the model it was left with, and goes on.
 fn the_next_start(machine: &Machine, shared: &Shared) {
     let calls = machine.gateway.calls();
     let (host, activator) = machine.start();
@@ -805,11 +805,11 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
     let mut run = Run { machine, host, activator, rt };
     assert_eq!(run.host.presented(id_of(&run.rt)).unwrap().font_size, FONT_SIZE);
     assert_eq!(account_of(&run.host).as_deref(), Some(SUBJECT));
-    let models = run.host.models_snapshot();
-    let selected = models.selected.clone().unwrap();
-    assert_eq!((selected.source, selected.model_id.as_str()), (ModelSource::Custom, LARGE));
+    let models = run.host.window_models(id_of(&run.rt));
+    let last_used = &models.choices.first().unwrap().key;
+    assert_eq!((last_used.source, last_used.model_id.as_str()), (ModelSource::Custom, LARGE), "it leads the list");
+    assert_eq!(models.selected, None, "and is chosen for no new chat");
     go(&mut run.rt, Surface::Models);
-    assert_eq!(text_of(&run.rt, "models/selected").as_deref(), Some(LARGE));
     for (source, name) in [(ModelSource::Platform, FLASH), (ModelSource::Custom, LARGE)] {
         let known = models.choices.iter().find(|choice| choice.key.source == source && choice.name == name);
         assert!(known.is_some(), "{name}: {:?}", models.choices);
@@ -822,7 +822,7 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
     assert_eq!(machine.engine_processes(), Vec::<String>::new(), "nothing of that needs an engine");
     trace(
         "restored without an engine",
-        &json!({ "fontSize": FONT_SIZE, "account": SUBJECT, "model": LARGE, "workspace": true, "engineProcesses": 0 }),
+        &json!({ "fontSize": FONT_SIZE, "account": SUBJECT, "lastUsedModel": LARGE, "workspace": true, "engineProcesses": 0 }),
     );
 
     // The list of the models has them as soon as it is opened, while an engine is asked what it has now.

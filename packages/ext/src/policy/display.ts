@@ -17,7 +17,7 @@ import { classifyNetFailure, engineNetFailurePath } from "../../../schema/src/co
 import type { ToolFacts } from "./identity"
 import { NOTHING_PRODUCED_NOTE, OPERATION_REFUSED_NOTE, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
 import { ShellResult } from "../../../core/src/shell/result"
-import { CODEPUPPY_OFFICE_CONNECTORS } from "../../../ui-mac/src/shared/office-advisories"
+import { CODEPUPPY_OFFICE_CONNECTORS } from "../../host/shared/office-advisories"
 
 export const DISPLAY_KEY = "codepuppyDisplay"
 

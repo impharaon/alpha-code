@@ -18,11 +18,11 @@ import fs from "node:fs"
 import path from "node:path"
 import { isContractIncompatibleError } from "@codepuppy/contracts-consumer"
 import { RETIRED_MODEL_IDENTIFIERS, cloudFacadeOperationName, isCloudFacadeTool } from "../../../schema/src/codepuppy-cloud-tools"
-import { parseCloudInbound, type CloudCallReply } from "../shared/cloud-native-bridge"
+import { parseCloudInbound, type CloudCallReply } from "../../../ext/host/shared/cloud-native-bridge"
 import { createCloudNativeTools, viaMainCloudHttp } from "./cloud-native-tools"
 import { downloadArtifactToFile } from "./codepuppy-artifact-download"
 import { createMainCloudHttpClient } from "./main-cloud-http-client"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
 
 const sandbox = engineSandbox()

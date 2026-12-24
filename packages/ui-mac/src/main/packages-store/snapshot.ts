@@ -4,14 +4,14 @@ import { canonicalJson, decodePluginPackageV2, installedExecutables, sha256Hex, 
 import { hostTargetPlatform } from "../platform"
 import { join } from "node:path"
 import { readFileSync, readdirSync, existsSync, rmSync, chmodSync } from "node:fs"
-import type { ExtensionRuntimeSnapshotV1, OpenCodePluginBinding } from "../../shared/extension-runtime-snapshot"
-import { layoutPaths } from "../user-data-layout"
-import { writeLayerFile } from "../layer-file"
+import type { ExtensionRuntimeSnapshotV1, OpenCodePluginBinding } from "../../../../ext/host/shared/extension-runtime-snapshot"
+import { layoutPaths } from "../../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../../ext/host/main/layer-file"
 import { PackagesStoreError, type Reader } from "./index"
 import { packageKey } from "./names"
-import { EXTENSIONS_CONSENT_VERSION } from "../codepuppy-ext-trust"
-import { readInstallMetadata } from "../../shared/package-install-metadata"
-import { runtimeSnapshotCache, skillProjectionLeaf } from "../../shared/extension-runtime-snapshot-read"
+import { EXTENSIONS_CONSENT_VERSION } from "../../../../ext/host/main/codepuppy-ext-trust"
+import { readInstallMetadata } from "../../../../ext/host/shared/package-install-metadata"
+import { runtimeSnapshotCache, skillProjectionLeaf } from "../../../../ext/host/shared/extension-runtime-snapshot-read"
 
 const written = new Set<(revision: number) => void>()
 /** Server forwards each published revision to the sidecar as `codepuppy.runtime-snapshot.changed`. */

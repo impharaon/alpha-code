@@ -18,6 +18,7 @@
 //! Each session has a partition name of its own, so the next one never waits for that.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_contracts::entities::{
@@ -29,11 +30,23 @@ use codepuppy_preview::{NativeTarget, NativeView, Snapshot};
 use crate::crypto::{OsSecretSource, constant_time_eq, decode_hex, encode_hex, mint_token, sha256};
 use crate::proxy::{EgressHost, parse_authority, parse_host};
 
+mod mcp_app;
+#[cfg(not(target_os = "macos"))]
+#[path = "web_surface/no_views.rs"]
+mod native;
+#[cfg(target_os = "macos")]
+#[path = "web_surface/webkit.rs"]
+mod native;
+mod page;
 mod partitioned;
 
+pub use mcp_app::McpAppProxy;
+pub use page::{CapturedImage, PageEvents};
 pub use partitioned::{
     CaptureFrame, LoadedDocument, NativeSlotToken, PlatformWebSurfaceBackend, PreviewDocumentSource, WebSurfaceState,
 };
+/// A place in a window of the shell that a web view is drawn in.
+pub use raw_window_handle::HasWindowHandle as ViewContainer;
 
 /// Request to open an isolated web surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +121,13 @@ impl WebSurfaceCarrier for UnavailableWebSurfaces {
     fn close(&self, _handle: WebSurfaceHandle) -> Result<(), WebSurfaceError> {
         Err(WebSurfaceError::AlreadyClosed)
     }
+}
+
+/// The folder the system keeps the cookies, storage and cache of the wallet's pages in, as they are. It lies
+/// outside of the data root, and nobody who works for the user may read it. `None` where the system has no
+/// web view of ours.
+pub fn web_view_storage() -> Option<PathBuf> {
+    native::storage()
 }
 
 /// Registered scheme of MCP App shells and app documents.
@@ -294,8 +314,9 @@ pub struct PartitionSpec {
 pub enum NetworkAccess {
     /// Direct traffic, with top-level navigation locked to the pinned origin.
     PinnedOrigin(WebOrigin),
-    /// Every request through this view's own authenticated loopback proxy.
-    LoopbackProxy { port: u16, token: Redacted<String> },
+    /// Every request through this view's own authenticated loopback proxy, which runs as long as
+    /// `server` is held.
+    LoopbackProxy { port: u16, token: Redacted<String>, server: Option<Arc<McpAppProxy>> },
     /// No network at all.
     None,
 }
@@ -319,7 +340,8 @@ pub struct SurfacePolicy {
     pub network: NetworkAccess,
     /// CSP of the top-level document; `None` leaves the pinned site's own CSP.
     pub document_csp: Option<String>,
-    /// CSP of the framed app document (MCP Apps only).
+    /// The framed app document and its CSP (MCP Apps only).
+    pub frame: Option<Arc<[u8]>>,
     pub frame_csp: Option<String>,
     pub navigation: NavigationScope,
     /// Whether cookies and credentials are kept and sent.
@@ -357,6 +379,10 @@ pub struct McpAppBinding {
     pub proxy_token: Redacted<String>,
     pub connect_origins: Vec<String>,
     pub resource_origins: Vec<String>,
+    /// The application itself, as HTML.
+    pub document: Arc<[u8]>,
+    /// The proxy behind `proxy_port`, if it is to end with the view.
+    pub proxy: Option<Arc<McpAppProxy>>,
 }
 
 /// Bounds of a deterministic offscreen capture.
@@ -480,6 +506,7 @@ pub fn policy_for(
                 partition: wallet_partition(epoch),
                 network: NetworkAccess::PinnedOrigin(origin.clone()),
                 document_csp: None,
+                frame: None,
                 frame_csp: None,
                 navigation: NavigationScope::Origin(origin),
                 credentials: true,
@@ -502,8 +529,13 @@ pub fn policy_for(
             Ok(SurfacePolicy {
                 profile,
                 partition: PartitionSpec { name: format!("mcp-app-{}", binding.origin_id), persistent: false },
-                network: NetworkAccess::LoopbackProxy { port: binding.proxy_port, token: binding.proxy_token.clone() },
+                network: NetworkAccess::LoopbackProxy {
+                    port: binding.proxy_port,
+                    token: binding.proxy_token.clone(),
+                    server: binding.proxy.clone(),
+                },
                 document_csp: Some(mcp_app_shell_csp(&app_origin)),
+                frame: Some(Arc::clone(&binding.document)),
                 frame_csp: Some(mcp_app_document_csp(&connect, &resource)),
                 navigation: NavigationScope::Scheme {
                     scheme: MCP_APP_SCHEME,
@@ -521,6 +553,7 @@ pub fn policy_for(
             partition: isolated("html-preview"),
             network: NetworkAccess::None,
             document_csp: Some(String::from(HTML_PREVIEW_CSP)),
+            frame: None,
             frame_csp: None,
             navigation: preview_scope,
             credentials: false,
@@ -536,6 +569,7 @@ pub fn policy_for(
                 partition: isolated("offscreen-capture"),
                 network: NetworkAccess::None,
                 document_csp: Some(String::from(HTML_PREVIEW_CSP)),
+                frame: None,
                 frame_csp: None,
                 navigation: preview_scope,
                 credentials: false,
@@ -590,11 +624,20 @@ pub struct BackendFailure;
 /// must not call back into the carrier. While a partition is wiped or the stored ones are listed,
 /// which waits for the disk, every other call is answered.
 pub trait NativeWebViewBackend: Send + Sync {
+    /// Whether this system can show a page of `profile`. One it cannot show is not opened.
+    fn draws(&self, _profile: WebSurfaceProfile) -> bool {
+        true
+    }
     fn create(&self, handle: WebSurfaceHandle, policy: &SurfacePolicy) -> Result<(), BackendFailure>;
     fn load(&self, handle: WebSurfaceHandle, url: &str) -> Result<(), BackendFailure>;
     fn place(&self, handle: WebSurfaceHandle, placement: SurfacePlacement) -> Result<(), BackendFailure>;
     fn destroy(&self, handle: WebSurfaceHandle) -> Result<(), BackendFailure>;
     fn wipe_partition(&self, partition: &PartitionSpec) -> Result<(), BackendFailure>;
+    /// Draws `handle` in `container` while it is placed. Called on the thread that draws; a backend that
+    /// draws nothing has no use for it.
+    fn host(&self, _handle: WebSurfaceHandle, _container: &dyn ViewContainer) {}
+    /// Gives the MCP App of `handle` a `message` as JSON, a credit for the next one of its own, or both.
+    fn tell_app(&self, _handle: WebSurfaceHandle, _message: Option<&str>, _credit: bool) {}
     /// Keeps `cookie` in the persistent partition of the open surface `handle`, instead of the one that is
     /// there. A backend that has no place for it refuses it.
     fn store_cookie(&self, _handle: WebSurfaceHandle, _cookie: &SessionCookie) -> Result<(), BackendFailure> {
@@ -679,6 +722,10 @@ struct CarrierState {
     owner: WalletOwner,
     /// The wallet partition of the epoch, once its wallet was opened.
     wallet: Option<PartitionSpec>,
+    /// The partition an earlier run left for the account of the epoch, once the disk was looked at. It
+    /// ends with the epoch even if its wallet was never opened and its directory is gone by then: the web
+    /// view keeps storage of its own for it.
+    left: Option<PartitionSpec>,
     /// Wallet partitions of ended sessions that are not wiped yet. None is ever opened again.
     ended: BTreeSet<PartitionSpec>,
 }
@@ -733,6 +780,7 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
                 surfaces: BTreeMap::new(),
                 owner: WalletOwner::Nobody,
                 wallet: None,
+                left: None,
                 ended: BTreeSet::new(),
             }),
         }
@@ -812,6 +860,9 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
                 return Err(WebSurfaceError::McpBindingInUse);
             }
         }
+        if !self.backend.draws(spec.profile()) {
+            return Err(WebSurfaceError::Unavailable(spec.profile()));
+        }
         let handle = WebSurfaceHandle(state.next_handle.saturating_add(1));
         let mut policy = policy_for(spec, epoch, handle, wallet_origin)?;
         let refused = |_: BackendFailure| WebSurfaceError::Backend(BackendOperation::Create);
@@ -879,8 +930,8 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         }
         state.epoch = epoch;
         state.owner = owner;
-        let ended = state.wallet.take();
-        state.ended.extend(ended);
+        let ended = [state.wallet.take(), state.left.take()];
+        state.ended.extend(ended.into_iter().flatten());
         state.focused = None;
         for (handle, _) in std::mem::take(&mut state.surfaces) {
             if self.backend.destroy(handle).is_err() {
@@ -904,6 +955,9 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         let ended = {
             let mut state = self.lock();
             let kept = state.wallet.clone().or_else(|| state.left_by_owner(&stored));
+            if state.wallet.is_none() && kept.is_some() {
+                state.left = kept.clone();
+            }
             let left = stored.into_iter().filter(|found| is_wallet_partition(found) && Some(found) != kept.as_ref());
             state.ended.extend(left);
             state.ended.clone()
@@ -933,6 +987,16 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         let entry = state.surfaces.get_mut(&handle).ok_or(WebSurfaceError::AlreadyClosed)?;
         entry.bounds = bounds;
         self.reconcile(&mut state, handle)
+    }
+
+    /// Has an open surface drawn in `container` while it is placed, from the thread that draws. Its bounds
+    /// there are the container's: the shell moves and clips that with its page.
+    pub fn host(&self, handle: WebSurfaceHandle, container: &dyn ViewContainer) -> Result<(), WebSurfaceError> {
+        if !self.lock().surfaces.contains_key(&handle) {
+            return Err(WebSurfaceError::AlreadyClosed);
+        }
+        self.backend.host(handle, container);
+        Ok(())
     }
 
     /// Gives keyboard focus to a surface; it is restored after an occlusion ends.
@@ -987,6 +1051,17 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         Ok(())
     }
 
+    /// Gives the MCP App of `handle` a message of the host, as JSON.
+    pub fn send_app_message(&self, handle: WebSurfaceHandle, message: &str) -> Result<(), WebSurfaceError> {
+        let state = self.lock();
+        let entry = state.surfaces.get(&handle).ok_or(WebSurfaceError::AlreadyClosed)?;
+        if entry.policy.profile != WebSurfaceProfile::McpAppSandbox {
+            return Err(WebSurfaceError::WrongProfile(entry.policy.profile));
+        }
+        self.backend.tell_app(handle, Some(message), false);
+        Ok(())
+    }
+
     /// Accepts one message from an MCP App; a message without a credit is a protocol violation.
     pub fn accept_app_message(&self, handle: WebSurfaceHandle) -> Result<(), WebSurfaceError> {
         let mut state = self.lock();
@@ -1005,7 +1080,10 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         if entry.policy.profile != WebSurfaceProfile::McpAppSandbox {
             return Err(WebSurfaceError::WrongProfile(entry.policy.profile));
         }
-        entry.credits = entry.credits.saturating_add(1).min(MCP_APP_CREDIT_WINDOW);
+        if entry.credits < MCP_APP_CREDIT_WINDOW {
+            entry.credits += 1;
+            self.backend.tell_app(handle, None, true);
+        }
         Ok(entry.credits)
     }
 }
@@ -1111,6 +1189,11 @@ impl<B: NativeWebViewBackend> PreviewSurfaces<B> {
         Ok(Some(handle))
     }
 
+    /// The view of `window`, if it has one.
+    pub fn shown_in(&self, window: WindowId) -> Option<WebSurfaceHandle> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner).get(&window).map(|shown| shown.handle)
+    }
+
     /// Brings the view of every window to what its pane in `panes` says, as [`Self::follow`] does. The
     /// views nobody wants any more go first, those of closed windows among them, so an application that
     /// moved to another window is free there. A view that cannot be shown is named with its window; the
@@ -1185,6 +1268,8 @@ mod tests {
     struct Recording {
         calls: Mutex<Vec<Call>>,
         fail_wipe: Mutex<bool>,
+        /// What this system cannot show.
+        lacks: Mutex<Option<WebSurfaceProfile>>,
     }
 
     impl Recording {
@@ -1198,6 +1283,9 @@ mod tests {
     }
 
     impl NativeWebViewBackend for Recording {
+        fn draws(&self, profile: WebSurfaceProfile) -> bool {
+            *self.lacks.lock().unwrap() != Some(profile)
+        }
         fn create(&self, handle: WebSurfaceHandle, policy: &SurfacePolicy) -> Result<(), BackendFailure> {
             self.push(Call::Create(handle, policy.partition.name.clone()));
             Ok(())
@@ -1238,7 +1326,22 @@ mod tests {
             proxy_token: Redacted::new(String::from(token)),
             connect_origins: vec![String::from("https://api.example.com"), String::from("http://insecure.example.com")],
             resource_origins: vec![String::from("https://cdn.example.com/")],
+            document: Arc::from(*b"<p>app"),
+            proxy: None,
         }
+    }
+
+    /// An older system has no storage or proxy of its own for a page. Such a page is refused by name, and
+    /// nothing of it is begun; the others open.
+    #[test]
+    fn a_page_the_system_cannot_show_is_not_opened() {
+        let carrier = carrier();
+        *carrier.backend().lacks.lock().unwrap() = Some(WebSurfaceProfile::WalletSession);
+        let epoch = AccountEpoch::new(1);
+        let refused = Err(WebSurfaceError::Unavailable(WebSurfaceProfile::WalletSession));
+        assert_eq!(carrier.open_surface(&SurfaceSpec::WalletSession, epoch), refused);
+        assert_eq!(carrier.backend().take(), []);
+        carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, epoch).unwrap();
     }
 
     #[test]
@@ -1370,7 +1473,7 @@ mod tests {
         assert_eq!(policy.partition, PartitionSpec { name: String::from("mcp-app-a1"), persistent: false });
         assert_eq!(
             policy.network,
-            NetworkAccess::LoopbackProxy { port: 47011, token: Redacted::new(String::from(TOKEN)) }
+            NetworkAccess::LoopbackProxy { port: 47011, token: Redacted::new(String::from(TOKEN)), server: None }
         );
         assert!(!policy.credentials);
         let shell = policy.document_csp.unwrap();

@@ -1,5 +1,5 @@
 import type { VideoProgress } from "@opencode/schema/codepuppy-video-progress"
-import type { MediaFailure } from "./contracts"
+import type { MediaFailure } from "../../../ext/host/video-mcp/contracts"
 
 export type ComponentName = "ffmpeg" | "ffprobe" | "sensevoice" | "sensevoice-tokens" | "vad" | "lid-encoder" | "lid-decoder" | "diarization-segmentation" | "speaker-embedding" | "whisper" | "ocr" | "ocr-model" | "python" | "yt-dlp" | "yt-dlp-ejs" | "node" | { kind: "ocr-model"; script: string }
 export type PreparedComponent = { path: string; digest: string }

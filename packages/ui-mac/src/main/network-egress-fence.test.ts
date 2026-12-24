@@ -33,10 +33,10 @@ import { createRequire } from "node:module"
 import * as net from "node:net"
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
-import { sidecarEgressProxyEnv } from "./sidecar-env"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
+import { sidecarEgressProxyEnv } from "../../../ext/host/main/sidecar-env"
 
 const describeDarwin = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec") ? describe : describe.skip
 const require = createRequire(import.meta.url)

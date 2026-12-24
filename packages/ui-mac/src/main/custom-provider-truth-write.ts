@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // `#1391` —— 自定义节点真源的**写端**。只有 main 进程会 import 本文件;它**不得**进 sidecar 的 import 闭包
 // (custom-provider-truth-write.test.ts 对着 process-fence-write-sites.ts 的 sidecarSourceFiles 实测),理由在
 // custom-provider-truth.ts 文件头:写入点一旦跟着读端进闭包,写盘登记簿只能给它填 `main-only` 这个文字标签。
@@ -15,7 +15,7 @@ import {
   canonicalCustomProviderRecord,
   invalidCustomProviderList,
   type CustomProviderRecord,
-} from "./custom-provider-truth"
+} from "../../../ext/host/main/custom-provider-truth"
 
 export type CustomProviderTruthWriteFs = typeof writeLayerFile
 

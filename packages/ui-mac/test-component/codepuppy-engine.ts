@@ -3,35 +3,35 @@ import { installedPackages } from "../src/main/packages-store/queries"
 import { afterAll } from "bun:test"
 import { packageStoreFixture, seedInstalledPackage } from "./package-store-fixture"
 import { closePackagesStore, initializePackagesStore, packagesStore } from "../src/main/packages-store/service"
-import { layoutPaths } from "../src/main/user-data-layout"
+import { layoutPaths } from "../../ext/host/main/user-data-layout"
 import { resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
 import { normalizeEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialLayout } from "../src/main/codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../../ext/host/main/codepuppy-secret-files"
 // `#1662` parity:几份 `*.engine.cases.ts` 共用的宿主 —— 嵌进 sidecar 的那台 OpenCode 2,配置是生产 `injectCodePuppyConfig` 的产物
 // (内联文档 + 显式文件,原样交给 `start()`),装着真 ext(`packages/ext/src/plugin.ts`,以本地目录插件装,与 sidecar 同一个入口形状)、
 // 一个探针插件(拿到插件上下文、注册两个插件工具)与一个本机 OpenAI 兼容模型桩(平台节点经启动文档的 platform.modelProxyBaseURL 指向它)。
 // 调用方必须先 `engineSandbox()` 并在 beforeAll 里 `assertEngineSandboxed()`;本模块不碰沙箱之外的任何目录。
 import fs from "node:fs"
 import path from "node:path"
-import { engineSlot, type EngineSandbox } from "./engine-sandbox"
+import { engineSlot, type EngineSandbox } from "../../ext/test-fixtures/engine-sandbox"
 import { createHash } from "node:crypto"
 import { tryCodePuppyBootstrap, codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { publishTestBootstrap, type TestBootstrapInput } from "./codepuppy-bootstrap-fixture"
 import { engineGlobalConfigDirectory } from "../src/main/engine-paths"
-import { buildEngineServerOptions } from "../src/main/engine-server-options"
-import { engineAuthorization, withEngineAuthorization } from "../src/main/engine-authorization"
-import { injectCodePuppyConfig } from "../src/main/codepuppy-config-injection"
+import { buildEngineServerOptions } from "../../ext/host/main/engine-server-options"
+import { engineAuthorization, withEngineAuthorization } from "../../ext/host/main/engine-authorization"
+import { injectCodePuppyConfig } from "../../ext/host/main/codepuppy-config-injection"
 import { writeEngineConfigForFork } from "../src/main/engine-explicit-config"
-import { secretFilePath, secretFileRef } from "../src/main/codepuppy-secret-files"
+import { secretFilePath, secretFileRef } from "../../ext/host/main/codepuppy-secret-files"
 import { handOverCredentials, startCredentials } from "./credential-table"
-import { buildHubInstallSubjectReply, buildHubRequestReply, buildHubStatusReply, buildHubViewReply, buildNativeFileSyncReply, buildPackageManagerControlReply, buildSourcesSearchReply, buildWriteScopeReply, parseNativeFileSync, parseWriteScopeRequest } from "../src/main/codepuppy-sidecar-messages"
+import { buildHubInstallSubjectReply, buildHubRequestReply, buildHubStatusReply, buildHubViewReply, buildNativeFileSyncReply, buildPackageManagerControlReply, buildSourcesSearchReply, buildWriteScopeReply, parseNativeFileSync, parseWriteScopeRequest } from "../../ext/host/main/codepuppy-sidecar-messages"
 import { plannedWritableTarget } from "../src/main/process-fence-plan"
-import type { EngineFetch } from "../src/main/in-process-engine"
-import { engineProjectTrust } from "../src/main/engine-project-trust"
-import { projectTrustIdentity } from "../src/main/project-trust-truth"
+import type { EngineFetch } from "../../ext/host/main/in-process-engine"
+import { engineProjectTrust } from "../../ext/host/main/engine-project-trust"
+import { projectTrustIdentity } from "../../ext/host/main/project-trust-truth"
 import { publishRuntimeTrust } from "../../ext/test/runtime-fixture"
 import { createNativeSources } from "../src/main/native-sources"
-import { sidecarNativeSources } from "../src/main/sidecar-native-sources"
+import { sidecarNativeSources } from "../../ext/host/main/sidecar-native-sources"
 import { installEngineBuildRewrites } from "./engine-build-rewrites"
 
 const mcpLedgerRoots = new Set<string>()
@@ -402,7 +402,7 @@ export function codepuppyEngine(options: HostOptions) {
 
     for (const target of content.plugins) if (path.isAbsolute(target) && target !== ext) registerRuntimePluginFixture(target)
     await startCredentials() // T1:每一代 start 都随 start 消息带当刻的整表(围栏外 main 在场时经它)
-    const { startEngine } = await import("../engine/engine-embed")
+    const { startEngine } = await import("../../ext/engine/engine-embed")
     let fetch: EngineFetch | undefined
     const password = `cp-${name}`
     const engine = await startEngine(

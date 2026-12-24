@@ -2,10 +2,10 @@ import { afterAll, beforeAll, expect, mock, test } from "bun:test"
 import { mkdtemp, rm, cp, readFile, stat } from "node:fs/promises"
 import { appendFileSync, cpSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import opencode from "../../test-fixtures/plugin-helper/opencode/provenance.json"
-import npm from "../../test-fixtures/plugin-helper/opencode/npm/provenance.json"
-import formalCatalog from "../../test-fixtures/plugin-helper/catalog/catalog.json"
-import catalogProvenance from "../../test-fixtures/plugin-helper/catalog/provenance.json"
+import opencode from "../../../ext/test-fixtures/plugin-helper/opencode/provenance.json"
+import npm from "../../../ext/test-fixtures/plugin-helper/opencode/npm/provenance.json"
+import formalCatalog from "../../../ext/test-fixtures/plugin-helper/catalog/catalog.json"
+import catalogProvenance from "../../../ext/test-fixtures/plugin-helper/catalog/provenance.json"
 import { createHash, createPublicKey, verify } from "node:crypto"
 import { catalogFixture } from "../../test-fixtures/catalog-v2/fixture"
 import { acceptedCatalogPackage } from "./packages-store/catalog"
@@ -13,8 +13,8 @@ import { gunzipSync, gzipSync } from "node:zlib"
 import { join } from "node:path"
 import { rendererCatalogFixture } from "../../test-fixtures/catalog-v2/fixture"
 const catalog = await rendererCatalogFixture()
-import codex from "../../test-fixtures/plugin-helper/codex/provenance.json"
-import { captureStandardFixture, fixtureCommit, fixtureRoot } from "../../test-fixtures/plugin-helper/fixture"
+import codex from "../../../ext/test-fixtures/plugin-helper/codex/provenance.json"
+import { captureStandardFixture, fixtureCommit, fixtureRoot } from "../../../ext/test-fixtures/plugin-helper/fixture"
 
 // Catalog comparison exercises the real official recipe prerequisite with an available unit backend.
 mock.module("./codepuppy-keychain-backend", () => ({ keychainBackend: () => ({ isEncryptionAvailable: () => true }) }))
@@ -456,7 +456,7 @@ test("same name with changed runtime definition remains separate", async () => {
   const sources = (await sourcesModule()).createPluginSources({ catalog: async () => formalCandidates(), catalogPackage: formalPackage, fetch: async (url) => {
     if (!url.includes("codeload.github.com/anthropics")) return fixtureFetch(url)
     // Change only the real GitHub URL inside the recorded archive, rebuilding the same real tar members.
-    const { captureFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+    const { captureFixture } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
     const source = await captureFixture("external_plugins/github")
     const text = new TextDecoder().decode(await source.readFile(".mcp.json"))
     const bytes = new Uint8Array(gunzipSync(await archive()))
@@ -503,7 +503,7 @@ test("recorded source misses preserve catalog Claude Codex OpenCode order", asyn
 })
 
 test("runtime identity includes every MCP and skill while stdio package versions are ignored", async () => {
-  const { captureFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { captureFixture } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const { convertPluginTree } = await import("@codepuppy/kernel")
   const source = (await convertPluginTree(await captureFixture("external_plugins/playwright"))).package
   const identity = (await sourcesModule()).pluginRuntimeIdentity
@@ -532,7 +532,7 @@ test("a real npm tree keeps OpenCode discovery when presented as a local folder"
 
 test("D3 creation eligibility requires a recorded success for every source, not just every returned row", async () => {
   const { allPluginSourcesSucceeded, PLUGIN_SOURCE_ORDER, createPluginSources } = await import("./plugin-sources")
-  const { fixtureFetch } = await import("../../test-fixtures/plugin-helper/source-fetch")
+  const { fixtureFetch } = await import("../../test-fixtures/source-fetch")
   const sources = createPluginSources({ catalog: async () => [], fetch: fixtureFetch })
   expect(sources.searchedSources("unknown")).toBeUndefined()
   const result = await sources.searchSources("frontend-design")
@@ -550,7 +550,7 @@ test("D3 creation eligibility requires a recorded success for every source, not 
 })
 
 test("BC5 pinned OpenCode npm and Git trees contain real skills and never require executing native JS for conversion",async()=>{
- const {entrypointsFetch,verifyEntrySamples,provenance}=await import("../../test-fixtures/plugin-helper/entrypoints/fixture")
+ const {entrypointsFetch,verifyEntrySamples,provenance}=await import("../../test-fixtures/plugin-entrypoints/fixture")
  await verifyEntrySamples()
  const sources=(await sourcesModule()).createPluginSources({catalog:async()=>[],fetch:entrypointsFetch})
  const found=await sources.searchSources(provenance.opencode.name)
@@ -571,7 +571,7 @@ test("BC5 pinned OpenCode npm and Git trees contain real skills and never requir
 })
 
 test("BC5 real Figma plugin and official-MCP query records keep their distinct targets and verified definitions",async()=>{
- const {entrypointsFetch,provenance}=await import("../../test-fixtures/plugin-helper/entrypoints/fixture")
+ const {entrypointsFetch,provenance}=await import("../../test-fixtures/plugin-entrypoints/fixture")
  // A catalog addition changes the premise rather than silently changing this query proof.
  expect(JSON.stringify(catalog).toLowerCase()).not.toContain("figma")
  const sources=(await sourcesModule()).createPluginSources({catalog:async()=>[],fetch:entrypointsFetch})
@@ -599,7 +599,7 @@ test("BC5 real Figma plugin and official-MCP query records keep their distinct t
 test("R12 A1 B5 a stalled fetch aborts only its source and leaves catalog and other sources available", async () => {
  const {jest}=await import("bun:test")
  const {createPluginSources}=await sourcesModule()
- const {fixtureFetch}=await import("../../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../../test-fixtures/source-fetch")
  let release!: (response:Response)=>void
  let signal:AbortSignal|undefined
  const completed:Promise<Response>[]=[]
@@ -626,7 +626,7 @@ test("R12 A1 B5 a stalled fetch aborts only its source and leaves catalog and ot
 test("R12 B5 a whole source deadline also bounds a hung catalog callback", async()=>{
  const {jest}=await import("bun:test")
  const {createPluginSources}=await sourcesModule()
- const {fixtureFetch}=await import("../../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../../test-fixtures/source-fetch")
  let release!: (value:[])=>void
  const completed:Promise<Response>[]=[]
  const sources=createPluginSources({catalog:()=>new Promise(resolve=>{release=resolve}),fetch:url=>{const request=fixtureFetch(url);completed.push(request);return request}})
@@ -646,7 +646,7 @@ test("R12 B5 a whole source deadline also bounds a hung catalog callback", async
 test("R12 B5 archive comparison timeout reports that source failed without hiding the catalog candidate", async()=>{
  const {jest}=await import("bun:test")
  const {createPluginSources}=await sourcesModule()
- const {fixtureFetch}=await import("../../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../../test-fixtures/source-fetch")
  const entry=catalog.entries.find(entry=>entry.id==="mcp:playwright")!
  let release!: (value:Response)=>void
  let entered!:()=>void
@@ -669,7 +669,7 @@ test("R12 B5 archive comparison timeout reports that source failed without hidin
 // These controlled transport/resource variants keep the recorded marketplace and tar bytes.
 for(const declared of [true,false]) test("R12 A2 "+(declared?"declared":"streamed")+" oversized archive fails only its source before buffering it whole",async()=>{
  const {createPluginSources}=await sourcesModule()
- const {fixtureFetch}=await import("../../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../../test-fixtures/source-fetch")
  const archive="https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/refs/heads/main"
  const prefix=new Uint8Array(await (await fixtureFetch(archive)).arrayBuffer())
  const entry=catalog.entries.find(entry=>entry.id==="mcp:playwright")!
@@ -698,7 +698,7 @@ test("R12 A2 async gunzip receives a large real-plugin ceiling and propagates na
  })
  try{
   const {createPluginSources}=await sourcesModule()
-  const {fixtureFetch}=await import("../../test-fixtures/plugin-helper/source-fetch")
+  const {fixtureFetch}=await import("../../test-fixtures/source-fetch")
   const entry=catalog.entries.find(entry=>entry.id==="mcp:playwright")!
   const sources=createPluginSources({catalog:async()=>[{id:entry.id,source:"catalog",name:entry.name,displayName:entry.displayName,description:entry.description,kind:"mcp",upstream:{version:entry.version}}],fetch:fixtureFetch})
   const result=await sources.searchSources("playwright")
@@ -709,7 +709,7 @@ test("R12 A2 async gunzip receives a large real-plugin ceiling and propagates na
 })
 
 test("R12 A3 re-search discards the stale marketplace index and main archive after source-changed",async()=>{
- const {fixtureFetch}=await import("../../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../../test-fixtures/source-fetch")
  const {createPluginSources}=await sourcesModule()
  let indexes=0,archives=0
  const sources=createPluginSources({catalog:async()=>[],fetch:async url=>{
@@ -731,7 +731,7 @@ test("R12 A3 re-search discards the stale marketplace index and main archive aft
 test("R14 search publishes responsive sources before a hung index and finishes within thirty seconds", async () => {
  const {jest}=await import("bun:test")
  const {createPluginSources}=await sourcesModule()
- const {fixtureFetch}=await import("../../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../../test-fixtures/source-fetch")
  let release!: (response:Response)=>void
  const stalled=new Promise<Response>(resolve=>{release=resolve})
  const requested:Promise<Response>[]=[]
@@ -759,7 +759,7 @@ test("R14 search publishes responsive sources before a hung index and finishes w
 test("R14 selecting a candidate keeps the generous capture budget after the search phase", async () => {
  const {jest}=await import("bun:test")
  const {createPluginSources}=await sourcesModule()
- const {fixtureFetch}=await import("../../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../../test-fixtures/source-fetch")
  const archive="https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/refs/heads/main"
  let release!: (response:Response)=>void
  const stalled=new Promise<Response>(resolve=>{release=resolve})
@@ -927,7 +927,7 @@ test("a real mixed plugin root exposes its marketplace without duplicating its l
 })
 
 test("a mixed marketplace also exposes its unlisted root alongside selectable nested real plugins", async () => {
-  const { captureFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { captureFixture } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [] })
   const root = await captureStandardFixture("claude:codspeed")
   const marketplace = JSON.parse(new TextDecoder().decode(await root.readFile(".claude-plugin/marketplace.json")))
@@ -946,13 +946,13 @@ test("a mixed marketplace also exposes its unlisted root alongside selectable ne
 
 test("a connector version suggestion uses the real npm metadata and remains optional", async () => {
   const { suggestPluginVersion } = await import("./plugin-sources")
-  const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { captureStandardFixture } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const { convertPluginTree } = await import("@codepuppy/kernel")
   const converted = await convertPluginTree(await captureStandardFixture("codex:build-ios-apps"))
   const original = converted.package.entries.find(entry => entry.kind === "mcp")!
   if (original.kind !== "mcp" || original.transport !== "stdio") throw Error("XcodeBuildMCP is stdio")
   // Existing recorded npm /latest response, with provenance in opencode/npm/provenance.json.
-  const metadata = await Bun.file(join(import.meta.dir, "../../test-fixtures/plugin-helper/opencode/npm/metadata.json")).json()
+  const metadata = await Bun.file(join(import.meta.dir, "../../../ext/test-fixtures/plugin-helper/opencode/npm/metadata.json")).json()
   const entry = { ...original, floatingVersion: { ...original.floatingVersion!, token: metadata.name + "@latest" } }
   const urls: string[] = []
   expect(await suggestPluginVersion(entry, async url => { urls.push(url); return Response.json(metadata) })).toBe(metadata.version)
@@ -962,12 +962,12 @@ test("a connector version suggestion uses the real npm metadata and remains opti
 
 test("a uvx connector's version suggestion comes from the real PyPI metadata, matched on the normalized project name", async () => {
   const { suggestPluginVersion } = await import("./plugin-sources")
-  const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { captureStandardFixture } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const { convertPluginTree } = await import("@codepuppy/kernel")
   const converted = await convertPluginTree(await captureStandardFixture("codex:build-ios-apps"))
   const original = converted.package.entries.find(entry => entry.kind === "mcp")!
   if (original.kind !== "mcp" || original.transport !== "stdio") throw Error("XcodeBuildMCP is stdio")
-  const published = await Bun.file(join(import.meta.dir, "../../test-fixtures/plugin-helper/pypi/mcp-server-git.json")).json()
+  const published = await Bun.file(join(import.meta.dir, "../../../ext/test-fixtures/plugin-helper/pypi/mcp-server-git.json")).json()
   const uvx = (token: string) => ({ ...original, command: [["uvx"], [token]], floatingVersion: { commandIndex: 1, token } })
   const urls: string[] = []
   expect(await suggestPluginVersion(uvx("mcp-server-git"), async url => { urls.push(url); return Response.json(published) })).toBe(published.info.version)
@@ -1350,8 +1350,8 @@ test("DESIGN-connector-local-reach: card coverage is per kind", async () => {
 // candidate runs in a container.
 test("DESIGN-connector-local-reach: an unpinnable image draws no card; Docker's state comes with container candidates only", async () => {
   const { createPluginSources } = await sourcesModule()
-  const { fixtureFetch } = await import("../../test-fixtures/plugin-helper/source-fetch")
-  const spotdb = JSON.parse(readFileSync(join(import.meta.dir, "../../test-fixtures/plugin-helper/registry/spotdb-registry-version.json"), "utf8")) as { server: { name: string } }
+  const { fixtureFetch } = await import("../../test-fixtures/source-fetch")
+  const spotdb = JSON.parse(readFileSync(join(import.meta.dir, "../../../ext/test-fixtures/plugin-helper/registry/spotdb-registry-version.json"), "utf8")) as { server: { name: string } }
   const registry = "https://registry.modelcontextprotocol.io/v0.1/servers"
   const fetch = async (url: string) =>
     url.startsWith(registry + "?search=spotdb") ? Response.json({ servers: [spotdb], metadata: { count: 1 } })

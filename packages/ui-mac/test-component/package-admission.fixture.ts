@@ -99,7 +99,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   return new Response(payloadBytes, { status: 200 })
 }) as typeof fetch
 
-const { initCodePuppyEnvironment, getCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
+const { initCodePuppyEnvironment, getCodePuppyEnvironment } = await import("../../ext/host/main/codepuppy-environment")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 
 const { packageStoreFixture } = await import("./package-store-fixture")

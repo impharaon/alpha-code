@@ -1,7 +1,7 @@
 import { packageScope } from "./packages-store/packages"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
-import { configureUserDataPath } from "./user-data-path"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
+import { configureUserDataPath } from "../../../ext/host/main/user-data-path"
 // REQ-063 — 外部生态继承 default-deny + consent 导入(检测/转换/记账纯逻辑,temp 目录)。
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
@@ -21,8 +21,8 @@ import {
   type ImportSelectedDeps,
 } from "./ecosystem-import"
 import { importSkillFolder } from "./ext-fs-installer"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
-import { ECOSYSTEM_COMPATIBILITY_PLUGIN, injectCodePuppyConfig } from "./codepuppy-config-injection"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
+import { ECOSYSTEM_COMPATIBILITY_PLUGIN, injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"
 import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { handOverCredentials } from "../../test-component/credential-table"
 

@@ -1,10 +1,10 @@
 import { scheduler } from "node:timers/promises"
-import type { EnginePurpose } from "../shared/host-code"
+import type { EnginePurpose } from "../../../ext/host/shared/host-code"
 import { createMainVideoService } from "./codepuppy-video-cloud"
 import { dispatchVideoUpload } from "./codepuppy-video-transport"
 import { videoCacheRoot } from "./codepuppy-video-environment"
 import { getVideoModels, getVideoCloudJobStatus } from "./codepuppy-cloud-jobs"
-import type { VideoCall, VideoBridgeRequest, VideoBridgeReply } from "../shared/video-understanding"
+import type { VideoCall, VideoBridgeRequest, VideoBridgeReply } from "../../../ext/host/shared/video-understanding"
 import type { UploadPreview } from "../preload/types"
 // alpha cloud jobs IPC (main process). Mirrors account-ipc.ts: thin handlers dispatching/polling cloud
 // jobs on the alpha-platform (B) `cloud` worker using the main-held JWT (codepuppy-cloud-jobs.ts). The
@@ -44,12 +44,12 @@ import { mainCloudHttp } from "./main-cloud-http"
 import { assertSafeUploadResult, createMainUploadService } from "./codepuppy-upload"
 import { isExplicitUploadKind } from "./codepuppy-upload-manifest"
 import { resolveEndpoints } from "./codepuppy-endpoints"
-import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { CODEPUPPY_PATHS } from "../../../ext/host/shared/codepuppy-config"
 import { openWalletWindow } from "./wallet-window"
 import { createCloudNativeTools, viaMainCloudHttp } from "./cloud-native-tools"
 import { cloudAccessState } from "./codepuppy-auth"
 import { activityHub, cloudRunActivity, cloudRunCancellable } from "./activity-ipc"
-import type { CloudRunReady } from "../shared/cloud-native-bridge"
+import type { CloudRunReady } from "../../../ext/host/shared/cloud-native-bridge"
 
 // REQ-020 T4(ADR-021 §1 diff-only):hub 的 code-review dispatch 入口只送 diff,不送全库。
 // 工作树有变更 → `git diff HEAD`(含 staged);干净 → 回退最近一次 commit 的 diff(e2e 常在干净树上跑)。

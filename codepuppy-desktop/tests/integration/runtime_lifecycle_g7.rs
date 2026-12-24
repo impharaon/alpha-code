@@ -11,6 +11,8 @@
 mod fixtures;
 #[path = "../support/packages.rs"]
 mod packages;
+#[path = "../support/processes.rs"]
+mod processes;
 #[path = "../support/production.rs"]
 mod production;
 #[path = "../support/desktop.rs"]
@@ -21,7 +23,7 @@ mod wave2;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Program, ExitStatus, Stdio};
+use std::process::{Command as Program, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -71,11 +73,12 @@ use codepuppy_platform::{HandedLaunch, HostTarget, InstanceClaim, claim_instance
 use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, TimelineEvent};
 use codepuppy_session::{EngineControl, EngineControlPort, PromptReceipt, PromptReconcilePort, ReconcileOutcome};
 use codepuppy_storage::packages_db::PackageKey;
+use codepuppy_ui::Command;
 use codepuppy_ui::host::{CloseResponse, Env, Key, KeyEvent, Mods, Runtime, Tx};
-use codepuppy_ui::{Command, ThemeChoice};
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
 use packages::{content, definition, install, pid};
+use processes::{ENDS_WITHIN, Started, open_application};
 use production::*;
 use serde_json::Value;
 use support::*;
@@ -411,7 +414,6 @@ fn installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing() {
     let root = TempRoot::new("g7-idle-packages", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     // The user's own key: no part of this run needs an account or the network.
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     outside.engine.registers(&[(BYOK, "deepseek-chat")]);
     let mut installed = 0;
     for count in [0, 10, 50, 100] {
@@ -678,7 +680,6 @@ fn kept(host: &DesktopHost, window: WindowId, package: &PackageKey) -> Kept {
 fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     let root = TempRoot::new("g7-idle-engine", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
@@ -730,7 +731,6 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
 fn a_chat_and_a_scheduled_run_share_one_engine_that_ends_when_both_are_done() {
     let root = TempRoot::new("g7-shared-engine", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
@@ -770,7 +770,6 @@ fn a_chat_and_a_scheduled_run_share_one_engine_that_ends_when_both_are_done() {
 fn an_end_of_an_earlier_engine_or_one_already_known_leaves_the_running_turn_its_engine() {
     let root = TempRoot::new("g7-turn-owner", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
@@ -883,7 +882,6 @@ fn a_stop_that_runs_out_of_time_is_quarantined_and_never_replaced_until_its_end_
 fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_confirmed() {
     let root = TempRoot::new("g7-wedged-quit", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     outside.engine.registers(&[(BYOK, "deepseek-chat")]);
     let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
     // A disk that never answers a commit. The watchdog only ends a test that hangs on it.
@@ -916,7 +914,7 @@ fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_con
     let took = begun.elapsed();
     assert!(took < Duration::from_millis(500), "quitting took {took:?}");
     assert!(!gate.rescued(), "quitting waited for the disk");
-    assert_eq!(report.unconfirmed_work, 3, "none of it is said to have landed");
+    assert_eq!((report.unconfirmed_work, report.work_not_begun), (2, 1), "none of it is said to have landed");
     gate.open();
     prompts.open();
 }
@@ -1276,9 +1274,6 @@ impl Live {
     /// The first window of `host` on `root`, as `launch` runs it.
     fn start(host: &DesktopHost, root: &TempRoot, surface: Surface) -> (WindowId, Live) {
         let data_root = root.path.to_str().unwrap().to_owned();
-        let claim = claim_data_root(&window_options(&data_root)).unwrap();
-        let InstanceClaim::First(instance) = claim else { panic!("no other process runs here: {claim:?}") };
-        host.answer_launches(instance);
         let shell = host.open_window(surface);
         let window = shell.window();
         let app = shell.app("Code Puppy (test)");
@@ -1379,8 +1374,8 @@ fn another_window_shares_the_host_and_either_may_close() {
     assert_eq!(others(&host).len(), 1, "one press opens one window");
     let shell = others(&host).remove(0);
     let second = shell.window();
-    assert_ne!(host.window(first).unwrap().theme, ThemeChoice::System);
-    assert_eq!(host.window(second).unwrap().theme, host.window(first).unwrap().theme);
+    assert!(host.window(first).unwrap().theme.is_some());
+    assert_eq!(host.window(second).unwrap().theme, None, "the switch was of the first window only");
     let mut rt = shell.headless(VIEWPORT, Env::new(false, 2.0));
     rt.frame(0.0);
     host.flush_background();
@@ -1416,52 +1411,6 @@ fn another_window_shares_the_host_and_either_may_close() {
 
 // ── one process per data root ───────────────────────────────────────────────────────────────
 
-/// What a program started by a test may not reach on macOS: the window server, so that it never shows a
-/// window to whoever sits at this computer or takes the focus from them, and their key chain.
-const NO_SCREEN: &str = r#"(version 1)(allow default)(deny mach-lookup (global-name-regex #"(?i)windowserver|launchservices|coreservicesd|dock|appleevents|securityd|securityserver"))"#;
-
-/// How long a launch may take to end by itself. One that opened a second host does not.
-const ENDS_WITHIN: Duration = Duration::from_secs(20);
-
-/// A process of a test. It ends with the test.
-struct Started(Child);
-
-impl Started {
-    /// How it ended, or `None` when it still runs after `within`. `meanwhile` is run until then.
-    fn ended(&mut self, within: Duration, mut meanwhile: impl FnMut()) -> Option<ExitStatus> {
-        let deadline = Instant::now() + within;
-        while Instant::now() < deadline {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                return Some(status);
-            }
-            meanwhile();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        None
-    }
-}
-
-impl Drop for Started {
-    fn drop(&mut self) {
-        self.0.kill().ok();
-        self.0.wait().ok();
-    }
-}
-
-/// Opens the application at `program` for a window on `data_root`, as a user or the system does.
-fn open_application(program: &Path, data_root: &str, link: &str) -> Started {
-    let mut command = if host_target() == HostTarget::MacOs {
-        let mut confined = Program::new("/usr/bin/sandbox-exec");
-        confined.args(["-p", NO_SCREEN]).arg(program);
-        confined
-    } else {
-        Program::new(program)
-    };
-    command.args(["--data-root", data_root, link]);
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    Started(command.spawn().unwrap())
-}
-
 /// Another way to the directory at `path`, through a link beside it where the system has them.
 fn linked_beside(path: &Path) -> TempRoot {
     let link = TempRoot::new("g7-one-process-link", BuildChannel::Dev);
@@ -1487,7 +1436,7 @@ fn a_second_launch_reaches_the_first_however_the_data_root_is_spelled() {
     ];
     let program = Path::new(env!("CARGO_BIN_EXE_codepuppy-desktop"));
     for (spelled, section, shown) in spellings {
-        let mut second = open_application(program, &spelled, &format!("codepuppy://settings?section={section}"));
+        let mut second = open_application(program, &spelled, &[&format!("codepuppy://settings?section={section}")]);
         let ended = second.ended(ENDS_WITHIN, || {
             live.rt.frame(0.1);
         });
@@ -1534,7 +1483,7 @@ fn a_second_launch_inside_an_application_folder_reaches_the_first() {
     let mut said = std::io::BufRead::lines(said).map_while(Result::ok);
     assert!(said.any(|line| line.contains(RUNS)), "the first process did not start");
 
-    let mut second = open_application(&program, &data_root, "codepuppy://settings?section=memory");
+    let mut second = open_application(&program, &data_root, &["codepuppy://settings?section=memory"]);
     let ended = second.ended(ENDS_WITHIN, || {});
     assert!(ended.is_some_and(|status| status.success()), "the second launch opened a second host: {ended:?}");
     let ended = first.ended(ENDS_WITHIN, || {});
@@ -1568,14 +1517,18 @@ fn a_launch_during_quitting_waits_for_its_end() {
     let host = outside.start(&root);
     let (_, live) = Live::start(&host, &root, Surface::Models);
     let launch = HandedLaunch { workspace: None, deep_links: vec![String::from("codepuppy://settings")] };
-    let again = |within| claim_instance(&root.path, &launch, within);
     let soon = Duration::from_millis(100);
-    // Nothing draws: the running application has the launch and lands it with its next look.
-    assert!(matches!(again(soon), InstanceClaim::HandedOver));
+    let still_waits = |claim: InstanceClaim, why: &str| match claim {
+        InstanceClaim::Unanswered(pending) => pending,
+        other => panic!("{why}: {other:?}"),
+    };
+    // Nothing draws, so nothing acts on it yet.
+    let pending = claim_instance(&root.path, &launch, soon).unwrap();
+    let pending = still_waits(pending, "the running application only has the launch");
     assert_eq!(host.shutdown(Duration::from_secs(10)).owned_children_remaining, 0);
-    assert!(matches!(again(soon), InstanceClaim::Unanswered), "a second host beside the one that ends");
+    let pending = still_waits(pending.go_on(soon).unwrap(), "a second host beside the one that ends");
     drop((live, host));
-    assert!(matches!(again(ENDS_WITHIN), InstanceClaim::First(_)));
+    assert!(matches!(pending.go_on(ENDS_WITHIN).unwrap(), InstanceClaim::First(_)));
 }
 
 #[test]

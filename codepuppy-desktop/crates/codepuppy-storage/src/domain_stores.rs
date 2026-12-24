@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
 use codepuppy_contracts::layout::{CloudStateFile, LayoutKey, ResolvedDataLayout};
@@ -18,6 +18,7 @@ use crate::custom_providers_document::{CustomProvidersDocumentV1, CustomProvider
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
 use crate::layout::cloud_state_path;
 use crate::packages_db::LedgerCommit;
+use crate::quarantine::Quarantine;
 use crate::runtime_snapshot::ExtensionRuntimeSnapshotV1;
 
 /// One owner-only document at a fixed path.
@@ -92,11 +93,14 @@ impl ExtensionRuntimeSnapshotStore {
 #[derive(Clone, Debug)]
 pub struct CustomProvidersFileStore {
     file: DocumentFile,
+    quarantine: Quarantine,
 }
 
 impl CustomProvidersFileStore {
     pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
-        Self { file: DocumentFile::new(layout.path(LayoutKey::CustomProviders), hardening) }
+        let path = layout.path(LayoutKey::CustomProviders);
+        let quarantine = Quarantine::new(layout.path(LayoutKey::Backups), path);
+        Self { file: DocumentFile::new(path, hardening), quarantine }
     }
 
     pub fn path(&self) -> &Path {
@@ -140,6 +144,15 @@ impl CustomProvidersFileStore {
             }
         })
     }
+
+    /// The explicit repair of a document that is damaged: keeps its bytes as the next copy under the
+    /// backups directory and takes it away, so that the next endpoint starts a new one. Without that
+    /// copy the document stays where it is.
+    pub fn set_aside(&self) -> Result<(), StorageFailure> {
+        let RawReadOutcome::Bytes(bytes) = self.file.read()? else { return Ok(()) };
+        self.quarantine.keep(&bytes, self.file.hardening.as_ref())?;
+        fs::remove_file(&self.file.path).map_err(|error| classify(&error))
+    }
 }
 
 /// Why the custom providers document could not be read or written.
@@ -156,8 +169,6 @@ pub enum CustomProvidersDocumentError {
 pub enum PolicyDocument {
     /// Saved capability rules of the permission domain.
     CapabilityRules,
-    /// Folders the process fence lets the engine write.
-    WriteLocations,
     /// Sites the egress fence admits.
     EgressSites,
     /// Granted egress passes, one JSON object per line.
@@ -167,18 +178,12 @@ pub enum PolicyDocument {
 }
 
 impl PolicyDocument {
-    pub const ALL: [PolicyDocument; 5] = [
-        Self::CapabilityRules,
-        Self::WriteLocations,
-        Self::EgressSites,
-        Self::EgressPasses,
-        Self::GovernanceMaterialized,
-    ];
+    pub const ALL: [PolicyDocument; 4] =
+        [Self::CapabilityRules, Self::EgressSites, Self::EgressPasses, Self::GovernanceMaterialized];
 
     const fn layout_key(self) -> LayoutKey {
         match self {
             Self::CapabilityRules => LayoutKey::PolicyCapabilityRules,
-            Self::WriteLocations => LayoutKey::WriteLocations,
             Self::EgressSites => LayoutKey::EgressSites,
             Self::EgressPasses => LayoutKey::EgressPasses,
             Self::GovernanceMaterialized => LayoutKey::GovernanceMaterialized,
@@ -186,11 +191,13 @@ impl PolicyDocument {
     }
 }
 
-/// Every [`PolicyDocument`] of one data root.
+/// Every [`PolicyDocument`] of one data root. A clone writes the same documents, one change at a time.
 #[derive(Clone)]
 pub struct PolicyJsonStores {
     layout: ResolvedDataLayout,
     hardening: Arc<dyn WriteHardening>,
+    /// Held from the read of a document to its commit, by whoever changes a part of what is in it.
+    pub(crate) changing: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for PolicyJsonStores {
@@ -201,7 +208,7 @@ impl std::fmt::Debug for PolicyJsonStores {
 
 impl PolicyJsonStores {
     pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
-        Self { layout: layout.clone(), hardening }
+        Self { layout: layout.clone(), hardening, changing: Arc::default() }
     }
 
     pub fn path(&self, document: PolicyDocument) -> &Path {
@@ -489,6 +496,15 @@ mod tests {
         assert_eq!(providers.read(), Ok(RawReadOutcome::Bytes(br#"{"v":1,"providers":[{"id":"local"}]}"#.to_vec())));
         assert_eq!(providers.path(), root.0.join("state").join("custom-providers.json"));
 
+        let damaged = br#"{"v":1,"providers":[{"id":"#;
+        providers.commit(damaged).unwrap();
+        providers.set_aside().unwrap();
+        assert_eq!(providers.read_document(), Ok(None), "the next endpoint starts a new document");
+        let kept = root.0.join("state/backups/custom-providers.corrupt-1.bak");
+        assert_eq!(fs::read(&kept).unwrap(), damaged);
+        providers.set_aside().unwrap();
+        assert_eq!(fs::read_dir(kept.parent().unwrap()).unwrap().count(), 1, "nothing was there to be kept");
+
         let policy = PolicyJsonStores::new(&layout, hardening.clone());
         let paths: std::collections::BTreeSet<&Path> =
             PolicyDocument::ALL.iter().map(|document| policy.path(*document)).collect();
@@ -507,7 +523,7 @@ mod tests {
             .filter(|name| name.contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "no temporary file remains");
-        assert_eq!(hardening.restricted(), 2 + PolicyDocument::ALL.len());
+        assert_eq!(hardening.restricted(), 4 + PolicyDocument::ALL.len());
     }
 
     #[test]
@@ -539,15 +555,16 @@ mod tests {
         store.write_document(&document).unwrap();
         assert_eq!(store.read_document(), Ok(Some(document.clone())));
 
-        // The published reader accepts the file as is, and the published writer produces the same bytes.
+        // The reader of the engine's host accepts the file as is, and in its own canonical form the records
+        // give the same bytes.
         let script = r#"
 import { readFileSync } from "node:fs"
-import { readCustomProviderTruth } from "./src/main/custom-provider-truth.ts"
-import { writeCustomProviderTruth } from "./src/main/custom-provider-truth-write.ts"
+import { CUSTOM_PROVIDER_TRUTH_VERSION, canonicalCustomProviderRecord, readCustomProviderTruth } from "./host/main/custom-provider-truth.ts"
 const logs = []
 const read = readCustomProviderTruth(process.env.TRUTH, { readFileSync, log: line => logs.push(line) })
-let written = null
-if (read.ok) writeCustomProviderTruth("unused", read.providers, (_path, text) => { written = String(text) })
+const written = read.ok
+  ? JSON.stringify({ v: CUSTOM_PROVIDER_TRUTH_VERSION, providers: read.providers.map(canonicalCustomProviderRecord) }) + "\n"
+  : null
 console.log(JSON.stringify({ read, logs, written }))
 "#;
         let published = crate::test_support::published_script(script, &[("TRUTH", store.path())]);
@@ -557,7 +574,7 @@ console.log(JSON.stringify({ read, logs, written }))
         assert_eq!(
             published["written"].as_str().map(str::as_bytes),
             Some(fs::read(store.path()).unwrap().as_slice()),
-            "byte-identical to the published writer"
+            "byte-identical to the canonical records"
         );
 
         // A document that fails a check is reported, never read as empty and never written.

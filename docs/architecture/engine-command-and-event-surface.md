@@ -134,7 +134,7 @@ try { return matter(content) } catch { return matter(sanitize(content)) }
 ```
 
 逐跳证据：`main/codepuppy-ext-plugin.ts:28`、`main/server.ts:247`、
-`main/codepuppy-config-injection.ts:96` 与 `:386`、
+`packages/ext/host/main/codepuppy-config-injection.ts:96` 与 `:386`、
 `opencode/src/plugin/loader.ts:76`/`:135`、`plugin/index.ts:177`、`tool/registry.ts:194`、
 `ext/src/plugin.ts:210`、`ext/src/register.ts:15`(白名单，同样**没有 `variant`**)与 `:55`、
 `ext/src/plugin.ts:226`(原子写)与 `:323`(idle 后 dispose)与 `:80`(重建时读项目文件)、

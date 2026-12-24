@@ -3,12 +3,12 @@
 // Bundled by run.ts for plain Node and for Electron's Node; `engine-embed` stays external and resolves to the built engine.
 import { readFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
-import { injectCodePuppyConfig } from "../../../../packages/ui-mac/src/main/codepuppy-config-injection"
-import { buildEngineServerOptions } from "../../../../packages/ui-mac/src/main/engine-server-options"
-import { withEngineAuthorization } from "../../../../packages/ui-mac/src/main/engine-authorization"
-import { publishInProcessEngine } from "../../../../packages/ui-mac/src/main/in-process-engine"
-import { engineProjectTrust } from "../../../../packages/ui-mac/src/main/engine-project-trust"
-import { installExecutionHost } from "../../../../packages/ui-mac/src/main/execution-host"
+import { injectCodePuppyConfig } from "../../../../packages/ext/host/main/codepuppy-config-injection"
+import { buildEngineServerOptions } from "../../../../packages/ext/host/main/engine-server-options"
+import { withEngineAuthorization } from "../../../../packages/ext/host/main/engine-authorization"
+import { publishInProcessEngine } from "../../../../packages/ext/host/main/in-process-engine"
+import { engineProjectTrust } from "../../../../packages/ext/host/main/engine-project-trust"
+import { installExecutionHost } from "../../../../packages/ext/host/main/execution-host"
 import { publishTestBootstrap } from "../../../../packages/ui-mac/test-component/codepuppy-bootstrap-fixture"
 import { handOverCredentials } from "../../../../packages/ui-mac/test-component/credential-table"
 import { codepuppyBootstrap } from "../../../../packages/util/src/codepuppy-bootstrap"
@@ -39,7 +39,7 @@ for (const flag of trial.flags ?? []) content.experimental[flag] = true
 content.providers.codepuppy!.models = { m: { name: "m" } }
 await import(pathToFileURL(`${paths.extPlugin!}/server.js`).href)
 // As sidecar.ts does: the version is the one compiled into the built engine, not one this probe supplies.
-const { startEngine, ENGINE_VERSION } = await import("../../../../packages/ui-mac/engine/engine-embed")
+const { startEngine, ENGINE_VERSION } = await import("../../../../packages/ext/engine/engine-embed")
 let dispatched = false
 const engine = await startEngine(
   buildEngineServerOptions({

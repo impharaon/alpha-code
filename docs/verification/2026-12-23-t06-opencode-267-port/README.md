@@ -56,7 +56,7 @@ Refs impharaon/alpha-work#366。机器可读证据见 [t06-evidence.json](t06-ev
 `probe/run.ts` 在独立 Node 24 上 37 项全过，含首版的 26 项。Node 22 上失败的两项（AI SDK 适配器的一轮对话、经 Code Mode 调连接器）在这里通过。
 
 ```bash
-(cd packages/ui-mac && bun scripts/build-engine.ts) && (cd packages/ext && bun scripts/build.ts)
+(cd packages/ui-mac && bun ../ext/scripts/build-engine.ts --out dist-engine) && (cd packages/ext && bun scripts/build.ts)
 T06_ONLY=node24 T06_NODE24=<node 24> bun docs/verification/2026-12-23-t06-opencode-267-port/probe/run.ts out.json
 ```
 
@@ -81,7 +81,7 @@ T06_ONLY=node24 T06_NODE24=<node 24> bun docs/verification/2026-12-23-t06-openco
 **1. 引擎的请求不再走出网策略代理。** 桌面在加载引擎前把 Node 的全局出口换成策略代理。2.6.7 自带一份 npm `undici`（为客户端证书），它一加载就把出口换回直连。macOS 的围栏只放行代理端口，所以这些请求全部失败（`ENOTFOUND`），没有外泄；没有围栏的平台则会绕过策略。
 
 - 守卫：`packages/ui-mac/src/main/net-failure-real-stack.test.ts`。2.2.5 是 5/5，2.6.7 修前 2/5，修后 5/5。
-- 修法：构建时让自带的那份只用自己的位置（`packages/ui-mac/engine/undici-dispatcher-transform.ts`）。上游改了写法或不再自带，构建就失败。
+- 修法：构建时让自带的那份只用自己的位置（`packages/ext/engine/undici-dispatcher-transform.ts`）。上游改了写法或不再自带，构建就失败。
 - 首版探针没发现，是因为它的模型都在本机，不经代理。
 
 **2. 刚打开的文件夹先答空列表。** 2.6.7 的服务端不再等插件装完。Rust 桌面据此以为连接器名字没人用，装上扩展包的，把用户自己的同名连接器顶掉。
@@ -111,7 +111,7 @@ T06_ONLY=node24 T06_NODE24=<node 24> bun docs/verification/2026-12-23-t06-openco
 | 子任务起了后台工作后，它的下一轮丢掉扩展包的说明、规则与执行权限档 | 还有工作会叫醒它时都保留（`plugin-package-invocation.ts`、`policy/execution.ts`） |
 | 轮数上限靠英文原句识别 | 引擎在那条收尾消息上标 `last-step`，扩展只认标记（`model-request.ts`） |
 | 按停时，经扩展包装的 shell 被硬中断，输出丢失 | 停止信号随调用一起传进去，工具自己收尾（`packages/plugin/src/promise/adapter.ts`） |
-| 上游默认打开了推送与共享值接口 | 我们不用，答 404；217 个接口逐个登记在 [`upstream-routes.ts`](../../../packages/ui-mac/src/shared/upstream-routes.ts)，多一个少一个测试就红 |
+| 上游默认打开了推送与共享值接口 | 我们不用，答 404；217 个接口逐个登记在 [`upstream-routes.ts`](../../../packages/ext/host/shared/upstream-routes.ts)，多一个少一个测试就红 |
 | 测试会写进真实用户的数据目录；探针清空了没核过的目录 | 12 个包统一加隔离预载并有守卫（`scripts/test-isolation/`）；探针只写空目录，否则拒绝 |
 
 关于图片等大文件的存放：2.6.7 把它放在引擎数据目录的 `blobs/`，不跟着数据库文件走；上游的存取与迁移都是这样。2.2.5 没有这个目录，本次开关下我们也不写它。对话库与 `.automation.db` 共用一个数据目录，所以打开 `media_blob` 前要先解决“一个库删掉最后一次引用，另一个库还在用”。
@@ -133,7 +133,7 @@ T06_ONLY=node24 T06_NODE24=<node 24> bun docs/verification/2026-12-23-t06-openco
 
 ## 暂不装的能力
 
-2.6.7 新带来的 16 个插件与 28 个开关逐项有结论，写在 [`upstream-perception-dispositions.ts`](../../../packages/ui-mac/src/main/upstream-perception-dispositions.ts)，由同名测试守住。每项只有三种：与现行决定冲突、还没验证、可用但等 owner 决定。暂不装不等于永久拒绝。
+2.6.7 新带来的 16 个插件与 28 个开关逐项有结论，写在 [`upstream-perception-dispositions.ts`](../../../packages/ext/host/main/upstream-perception-dispositions.ts)，由同名测试守住。每项只有三种：与现行决定冲突、还没验证、可用但等 owner 决定。暂不装不等于永久拒绝。
 
 | 结论 | 插件 | 开关 |
 | --- | --- | --- |

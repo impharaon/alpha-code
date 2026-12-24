@@ -1,5 +1,5 @@
 //! The only place in the native workspace that knows the relative path of a layout key
-//! (G1). Mirrors `LAYER_LAYOUT` in `packages/ui-mac/src/main/user-data-layout.ts`, with the
+//! (G1). Mirrors `LAYER_LAYOUT` in `packages/ext/host/main/user-data-layout.ts`, with the
 //! native relocation of the chat archive cursor into the cloud state directory (D3).
 
 use std::path::{Path, PathBuf};

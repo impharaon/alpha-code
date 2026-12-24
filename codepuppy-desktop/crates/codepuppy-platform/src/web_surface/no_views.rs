@@ -1,0 +1,26 @@
+//! A system whose web views this build has no implementation for: none is drawn, so none is opened.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use codepuppy_contracts::entities::WebSurfaceProfile;
+use raw_window_handle::HasWindowHandle;
+
+use super::WebSurfaceHandle;
+use super::page::{Order, StoreId};
+
+pub(super) fn draws(_profile: WebSurfaceProfile) -> bool {
+    false
+}
+
+pub(super) fn give(_order: Order) {}
+
+pub(super) fn host(_handle: WebSurfaceHandle, _container: &dyn HasWindowHandle) {}
+
+pub(super) fn storage() -> Option<PathBuf> {
+    None
+}
+
+pub(super) fn remove_store(_store: StoreId, _closed: Option<Instant>) -> bool {
+    true
+}

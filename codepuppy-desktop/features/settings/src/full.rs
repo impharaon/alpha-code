@@ -21,6 +21,7 @@ use crate::{DocumentHealth, FONT_SIZES, ModelOption};
 /// The memory projection's item limit the document accepts; the page offers every value in it.
 pub const MEMORY_MAX_ITEMS: std::ops::RangeInclusive<u32> = 1..=40;
 
+/// Names the sections in the intent of their entries ([`SettingsSectionTab::intent`]).
 const TABS_KEY: &str = "settings/tabs";
 const FOLLOWUP_KEY: &str = "settings/followup";
 const TITLEBAR_KEY: &str = "settings/titlebar";
@@ -43,6 +44,11 @@ const MEMORY_CANDIDATE_BUTTONS: [ActionListButton; 2] = [
 /// What the user allowed for good, each with its button to take it back.
 pub const SAVED_RULES: &str = "settings/saved-rules";
 const SAVED_RULES_SECTION: &str = "settings/saved-rules-section";
+/// Says from when a folder that is taken back is closed: the engine that runs keeps its fence for the turn
+/// it works on.
+const FOLDER_RULE_HINT: &str = "settings/folder-rule-hint";
+/// The action of the rule that opens a folder outside the project.
+const FOLDER_RULE: &str = "external_directory";
 const REVOKE_BUTTON: ActionListButton = ActionListButton { part: "revoke", message: Message::ModelsCustomRemove.key() };
 /// Says that this system has no sandbox, whatever tier a chat is in.
 pub const NO_OS_SANDBOX: &str = "settings/no-os-sandbox";
@@ -108,7 +114,13 @@ impl SettingsSectionTab {
         }
     }
 
-    /// Key of the tab in the tab list.
+    /// What a press on the entry of this section asks for. The sidebar of the window has the entries.
+    pub fn intent(self) -> UiIntent {
+        let index = Self::ALL.iter().position(|section| *section == self).unwrap_or_default();
+        UiIntent::Choose { listbox: TABS_KEY, index }
+    }
+
+    /// Key of the entry of this section.
     pub const fn tab_key(self) -> &'static str {
         match self {
             Self::General => "settings/tab-general",
@@ -655,7 +667,7 @@ impl SavedRuleView {
     fn label(&self) -> String {
         let resource = self.resource.as_str();
         match self.action.as_str() {
-            "external_directory" => resource.strip_suffix("/*").or_else(|| resource.strip_suffix("\\*")),
+            FOLDER_RULE => resource.strip_suffix("/*").or_else(|| resource.strip_suffix("\\*")),
             "shell" | "bash" => resource.strip_suffix(" *"),
             action if resource == "*" => Some(action),
             action => return format!("{action} · {resource}"),
@@ -685,10 +697,10 @@ pub struct ViewProps {
     pub clearing: bool,
     /// The model this window would send on waits for a membership or wallet balance.
     pub needs_credit: bool,
-    /// The window's own theme choice.
-    pub theme: ThemeChoice,
     pub revision: Option<String>,
     pub last_error: Option<SettingsWriteError>,
+    /// The scheme picked in this window while the document could not be read. It holds here only.
+    pub unsaved_scheme: Option<ThemeChoice>,
     pub new_chat_options: Vec<ModelOption>,
     /// Sound ids the page offers; a committed sound outside the list is shown too.
     pub sound_options: Vec<String>,
@@ -765,7 +777,7 @@ pub enum FeatureAction {
     SetFont(FontSlot, String),
     /// Every font family back to the default.
     ResetFonts,
-    /// The window's own theme; nothing is written.
+    /// Light or dark for every window that is not switched for now.
     SetTheme(ThemeChoice),
     /// Drops the overrides of every listed command; overrides of other surfaces are kept.
     ResetKeybinds,
@@ -813,6 +825,7 @@ impl FeatureAction {
             Self::SetFollowup(delivery) => ui.general.followup = *delivery,
             Self::SetTitlebar(position) => ui.general.mobile_titlebar_position = *position,
             Self::SetOpenFilesWith(bundle) => ui.general.open_files_with.clone_from(bundle),
+            Self::SetTheme(scheme) => ui.appearance.color_scheme = *scheme,
             Self::SetFontSize(size) => ui.appearance.font_size = *size,
             Self::SetFont(slot, family) => slot.slot(ui).clone_from(family),
             Self::ResetFonts => FontSlot::ALL.into_iter().for_each(|slot| slot.slot(ui).clear()),
@@ -856,7 +869,6 @@ impl FeatureAction {
                 AlertKind::Errors => ui.sounds.errors.clone_from(sound),
             },
             Self::SelectSection(_)
-            | Self::SetTheme(_)
             | Self::SetMemoryMaxItems(_)
             | Self::SaveMemory(_)
             | Self::ReloadMemory
@@ -1070,7 +1082,7 @@ fn font_size_control(props: &ViewProps) -> Node {
     }
 }
 
-fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>, theme: ThemeChoice) -> Vec<Node> {
+fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>) -> Vec<Node> {
     let mut nodes = Vec::new();
     if let Some(ui) = ui {
         nodes.push(font_size_control(props));
@@ -1095,8 +1107,27 @@ fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>, theme: ThemeCho
             ],
         });
     }
-    // The window theme works even when the document cannot be read.
-    nodes.push(theme_control(theme));
+    let unsaved = props.unsaved_scheme.filter(|_| ui.is_none());
+    let saved = ui.map(|ui| ui.appearance.color_scheme);
+    nodes.push(theme_control(saved.or(unsaved).unwrap_or_default()));
+    if unsaved.is_some() {
+        nodes.push(Node::Row {
+            key: "settings/theme-unsaved-row",
+            children: vec![
+                Node::Badge {
+                    key: "settings/theme-unsaved",
+                    tone: Tone::Warning,
+                    label: ChoiceLabel::Message(Message::SettingsThemeUnsaved.key()),
+                },
+                Node::Button {
+                    key: "settings/theme-repair",
+                    message: Message::SettingsRepair.key(),
+                    command: Command::SettingsRepair.id_str(),
+                    enabled: repairable(props.health),
+                },
+            ],
+        });
+    }
     nodes
 }
 
@@ -1178,16 +1209,21 @@ fn permissions(props: &ViewProps) -> Vec<Node> {
         nodes.push(Node::Notice { key: NO_OS_SANDBOX, message: Message::PermissionNoOsSandbox.key() });
     }
     if !props.saved_rules.is_empty() {
+        let mut children = Vec::new();
+        if props.saved_rules.iter().any(|rule| rule.action == FOLDER_RULE) {
+            children.push(Node::Notice { key: FOLDER_RULE_HINT, message: Message::SettingsFolderRuleHint.key() });
+        }
+        children.push(Node::ActionList {
+            key: SAVED_RULES,
+            label_message: Message::ApprovalAllowAlways.key(),
+            buttons: vec![REVOKE_BUTTON],
+            entries: props.saved_rules.iter().map(SavedRuleView::label).collect(),
+            enabled: true,
+        });
         nodes.push(Node::Section {
             key: SAVED_RULES_SECTION,
             title_message: Message::ApprovalAllowAlways.key(),
-            children: vec![Node::ActionList {
-                key: SAVED_RULES,
-                label_message: Message::ApprovalAllowAlways.key(),
-                buttons: vec![REVOKE_BUTTON],
-                entries: props.saved_rules.iter().map(SavedRuleView::label).collect(),
-                enabled: true,
-            }],
+            children,
         });
     }
     nodes
@@ -1414,7 +1450,7 @@ fn section_body(props: &ViewProps) -> Vec<Node> {
             nodes.push(clear_controls(props));
             nodes
         }
-        SettingsSectionTab::Appearance => appearance(props, ui, props.theme),
+        SettingsSectionTab::Appearance => appearance(props, ui),
         SettingsSectionTab::Keybinds => ui.map(|_| keybinds(&props.shortcuts)).unwrap_or_default(),
         SettingsSectionTab::Permissions => {
             // None of this is a preference: it stays when those cannot be read.
@@ -1438,18 +1474,21 @@ fn section_body(props: &ViewProps) -> Vec<Node> {
 
 /// The settings page.
 pub fn view(props: &ViewProps) -> Node {
-    let mut children = vec![
-        Node::Heading { key: "settings/title", message: Message::SettingsTitle.key() },
-        Node::Tabs {
-            key: TABS_KEY,
-            label_message: Message::SettingsSectionsLabel.key(),
-            tabs: SettingsSectionTab::ALL
-                .into_iter()
-                .map(|tab| Choice::message(tab.tab_key(), tab.message().key(), tab == props.section, true))
-                .collect(),
-        },
-    ];
+    let mut children = vec![Node::Heading { key: "settings/title", message: Message::SettingsTitle.key() }];
     children.extend(crate::health_notice(props.health));
+    // Right below why the document cannot be used, whatever the section; at the end while it can.
+    let repair = Node::Button {
+        key: "settings/repair",
+        message: Message::SettingsRepair.key(),
+        command: Command::SettingsRepair.id_str(),
+        enabled: repairable(props.health),
+    };
+    let at_the_end = if repairable(props.health) {
+        children.push(repair);
+        None
+    } else {
+        Some(repair)
+    };
     children.push(Node::Section {
         key: props.section.section_key(),
         title_message: props.section.message().key(),
@@ -1459,14 +1498,14 @@ pub fn view(props: &ViewProps) -> Node {
         children.push(Node::Text { key: "settings/revision", text: revision.clone() });
     }
     if let Some(error) = props.last_error {
-        children.push(Node::Alert { key: "settings/error", message: Message::settings_error(error).key() });
+        // Trying again later does not help a document that has to be repaired first.
+        let message = match error {
+            SettingsWriteError::ReadFailed if repairable(props.health) => Message::SettingsErrorNeedsRepair,
+            error => Message::settings_error(error),
+        };
+        children.push(Node::Alert { key: "settings/error", message: message.key() });
     }
-    children.push(Node::Button {
-        key: "settings/repair",
-        message: Message::SettingsRepair.key(),
-        command: Command::SettingsRepair.id_str(),
-        enabled: repairable(props.health),
-    });
+    children.extend(at_the_end);
     Node::Column { key: "settings/root", children }
 }
 

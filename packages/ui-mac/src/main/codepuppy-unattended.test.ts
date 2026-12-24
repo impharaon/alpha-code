@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from "bun:test"
-import { createUnattendedRuns } from "./codepuppy-unattended"
-import { buildUnattendedAck, type UnattendedLive } from "./codepuppy-sidecar-messages"
+import { createUnattendedRuns } from "../../../ext/host/main/codepuppy-unattended"
+import { buildUnattendedAck, type UnattendedLive } from "../../../ext/host/main/codepuppy-sidecar-messages"
 
 afterEach(() => vi.useRealTimers())
 

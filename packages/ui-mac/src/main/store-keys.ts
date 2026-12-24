@@ -1,4 +1,4 @@
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { USER_DATA_LAYOUT } from "../../../ext/host/main/user-data-layout"
 
 export const SETTINGS_STORE = "opencode.settings"
 /** 更新器设置的 electron-store 名(userData 根下的文件名);store 与围栏的受保护配置清单都取这一个(SPEC-engine-config-fence CF-7)。 */

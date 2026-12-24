@@ -19,6 +19,8 @@ import { PACKAGE_MANAGER_HELPER } from "./src/main/package-manager-helper"
 // registers and decodes against — a second hardcoded list here would silently desynchronise the
 // packaged app from the running one.
 import { DEEP_LINK_SCHEMES } from "./src/shared/route-manifest"
+// The native client takes the place of an installed one, so both builds read one identity.
+import { APP_IDS, PRODUCT_NAMES, RELEASE_FILE, type Channel } from "../../scripts/native-package/identity"
 
 const execFileAsync = promisify(execFile)
 const packageDir = path.dirname(fileURLToPath(import.meta.url))
@@ -41,7 +43,7 @@ async function signWindows(configuration: { path: string }) {
   )
 }
 
-export type Channel = "dev" | "beta" | "prod"
+export type { Channel }
 
 const channel: Channel = (() => {
   const raw = process.env.OPENCODE_CHANNEL
@@ -74,11 +76,7 @@ function rejectRetiredSigningEnv() {
 // userData is NOT keyed on it (main/index.ts APP_IDS is). Changing it resets macOS privacy (TCC) grants and
 // Squirrel cannot auto-update across identifiers, so the release that changes it is a manual install
 // (#1571, docs/runbooks/distribution.md). scripts/install-local.ts imports this map.
-export const APP_IDS = {
-  dev: "com.tide.codepuppy.dev",
-  beta: "com.tide.codepuppy.beta",
-  prod: "com.tide.codepuppy",
-} as const
+export { APP_IDS }
 
 // #1629:从 0.1.26 起 mac 只出 arm64 包,配置解析时拒绝 Intel 目标。见 docs/runbooks/distribution.md §1。
 // 非 mac 平台不读它(win 由 CLI `--x64` 决定),所以这里只在 darwin 上解析,避免影响别的平台打包。
@@ -110,7 +108,7 @@ const packedResources = (
     : path.join(context.appOutDir, "resources")
 
 const getBase = (appId: string): Configuration => ({
-  artifactName: "codepuppy-${os}-${arch}.${ext}",
+  artifactName: `${RELEASE_FILE}-\${os}-\${arch}.\${ext}`,
   // MIT requires OpenCode's copyright + permission notice ship with the app (B15 / D10);
   // full text in resources/NOTICE.txt, also surfaced via app.setAboutPanelOptions.
   copyright: "© 2025 opencode (MIT). Code Puppy fork build.",
@@ -147,7 +145,7 @@ const getBase = (appId: string): Configuration => ({
   },
   mac: {
     extraResources: macResources,
-    artifactName: "codepuppy-${os}-${arch}.${ext}",
+    artifactName: `${RELEASE_FILE}-\${os}-\${arch}.\${ext}`,
     category: "public.app-category.developer-tools",
     icon: `resources/icons/icon.icns`,
     // Notarization requires hardenedRuntime + entitlements; only when actually signing.
@@ -292,7 +290,7 @@ export function getConfig(target: Channel = channel) {
       return {
         ...base,
         appId,
-        productName: "Code Puppy",
+        productName: PRODUCT_NAMES[target],
         rpm: { packageName: "codepuppy" },
       }
     }
@@ -300,8 +298,8 @@ export function getConfig(target: Channel = channel) {
       return {
         ...base,
         appId,
-        productName: "Code Puppy Beta",
-        protocols: { name: "Code Puppy Beta", schemes: [...DEEP_LINK_SCHEMES] },
+        productName: PRODUCT_NAMES[target],
+        protocols: { name: PRODUCT_NAMES[target], schemes: [...DEEP_LINK_SCHEMES] },
         // Own public release repo (impharaon/alpha-code) — NOT anomalyco/opencode, which would auto-
         // download upstream OpenCode over alpha (B9). `beta` channel = pre-release feed.
         publish: { provider: "github", owner: "impharaon", repo: "alpha-code", channel: "beta" },
@@ -312,8 +310,8 @@ export function getConfig(target: Channel = channel) {
       return {
         ...base,
         appId,
-        productName: "Code Puppy",
-        protocols: { name: "Code Puppy", schemes: [...DEEP_LINK_SCHEMES] },
+        productName: PRODUCT_NAMES[target],
+        protocols: { name: PRODUCT_NAMES[target], schemes: [...DEEP_LINK_SCHEMES] },
         // Own public release repo (impharaon/alpha-code) — NOT anomalyco/opencode (B9 wrong-owner feed,
         // which would auto-download upstream OpenCode over alpha). `latest` = stable feed.
         publish: { provider: "github", owner: "impharaon", repo: "alpha-code", channel: "latest" },

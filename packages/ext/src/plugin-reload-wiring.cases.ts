@@ -3,7 +3,7 @@
 // (I1)→ 报告经同一个 port 回 main;Location 关掉(插件作用域释放)⇒ Cleanup 注销,之后的目录请求直接算 reloaded。
 // 宿主 plugin-reload-wiring.test.ts 在**子进程**里跑本文件:parentPort 必须在 ext 模块求值**之前**就在(与 sidecar 预载一样)。
 // 这里只替换 Electron 的 parentPort 与 sidecar 发布的进程内 fetch(引擎的那两条路由)。
-import { publishTestBootstrap } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap } from "../test-fixtures/codepuppy-bootstrap"
 import { expect } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -13,8 +13,8 @@ import { SessionEvent } from "../../schema/src/session-event.ts"
 import { Bus } from "../../core/src/bus.ts"
 import { Location } from "../../core/src/location.ts"
 import { Session } from "../../core/src/session.ts"
-import { buildReloadRequest, parseCodePuppySidecarInbound } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
-import { publishInProcessEngine } from "../../ui-mac/src/main/in-process-engine"
+import { buildReloadRequest, parseCodePuppySidecarInbound } from "../host/main/codepuppy-sidecar-messages"
+import { publishInProcessEngine } from "../host/main/in-process-engine"
 
 const sent: unknown[] = []
 const listeners: Array<(event: { data: unknown }) => void> = []

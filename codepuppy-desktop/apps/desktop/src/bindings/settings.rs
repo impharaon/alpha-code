@@ -1,7 +1,7 @@
 //! Settings binding: projects the settings domain's published snapshot into the full settings
 //! page and forwards page actions to the domain's serial queue. It merges, validates and commits
-//! nothing itself; the theme and the section are the window's own choices and the memory text
-//! belongs to the memory domain.
+//! nothing itself; the section is the window's own choice and the memory text belongs to the memory
+//! domain.
 
 use std::collections::BTreeMap;
 
@@ -16,8 +16,8 @@ use feature_settings::{
     SettingsTextField, ViewProps as SettingsProps,
 };
 
+use crate::application::WindowMemory;
 use crate::composition::{SettingsPortsBox, short_revision};
-use crate::windows::WindowMemory;
 
 /// The notification sounds that ship with the desktop, in the order the page offers them. The
 /// same ids and order as the current desktop's `SOUND_OPTIONS`
@@ -76,8 +76,6 @@ pub type DesktopSettings = SettingsService<SettingsPortsBox>;
 /// What a settings action did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsEffect {
-    /// The window's own theme choice; nothing is written.
-    Theme(ThemeChoice),
     /// The domain accepted the request (`changed` is false when the value was already current).
     Committed { changed: bool },
     /// The domain refused it; the page shows the reason.
@@ -109,8 +107,9 @@ fn new_chat_options(models: &ModelsSnapshot) -> Vec<ModelOption> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSettings {
     pub section: SettingsSectionTab,
-    pub theme: ThemeChoice,
     pub last_error: Option<SettingsWriteError>,
+    /// The scheme picked in the window while the settings could not be read.
+    pub unsaved_scheme: Option<ThemeChoice>,
     pub memory: MemoryProjectionView,
     pub capability: Option<CapabilityDocumentView>,
     /// What the user allowed for good where the window works.
@@ -146,7 +145,7 @@ pub fn capability_view(
 }
 
 /// Full page props from the published snapshots and the window's own state. `models` is the
-/// resolution of the window's own choice.
+/// resolution of the chat the window shows.
 pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: WindowSettings) -> SettingsProps {
     let ui = settings.ui.as_ref().map(|authority| authority.value.clone());
     let shortcuts = ShortcutReport::new(
@@ -164,9 +163,9 @@ pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: Windo
         os_sandbox: window.os_sandbox,
         clearing: window.clearing,
         needs_credit: models.selected_recovery() == Some(ModelRecoveryAction::ShowExistingBillingEntry),
-        theme: window.theme,
         revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
         last_error: window.last_error,
+        unsaved_scheme: window.unsaved_scheme,
         new_chat_options: new_chat_options(models),
         sound_options: BUILT_IN_SOUNDS.iter().map(|sound| (*sound).to_owned()).collect(),
         shortcuts,
@@ -208,18 +207,18 @@ pub fn apply(
     action: &SettingsAction,
 ) -> (SettingsEffect, Option<SettingsAuthority>) {
     match action {
-        SettingsAction::SetTheme(choice) => return (SettingsEffect::Theme(*choice), None),
-        SettingsAction::Repair => return committed(service.repair(None)),
-        _ => {}
+        SettingsAction::Repair => committed(service.repair(None)),
+        _ => {
+            let published = service.shared_snapshot();
+            let Some(patch) = endpoint_patch(&published.endpoints.clone().unwrap_or_default(), action) else {
+                return committed(service.edit_ui(base, |ui| reads_back(action) && action.edit_ui(ui)));
+            };
+            match service.patch_endpoints(&patch) {
+                Ok(snapshot) => (SettingsEffect::Committed { changed: true }, snapshot.ui),
+                Err(error) => (SettingsEffect::Refused(error.code()), None),
+            }
+        }
     }
-    let published = service.shared_snapshot();
-    if let Some(patch) = endpoint_patch(&published.endpoints.clone().unwrap_or_default(), action) {
-        return match service.patch_endpoints(&patch) {
-            Ok(snapshot) => (SettingsEffect::Committed { changed: true }, snapshot.ui),
-            Err(error) => (SettingsEffect::Refused(error.code()), None),
-        };
-    }
-    committed(service.edit_ui(base, |ui| reads_back(action) && action.edit_ui(ui)))
 }
 
 /// Whether what `action` stores can be read back. The new-chat model is, with the models domain's
@@ -291,8 +290,8 @@ mod tests {
             let models = ModelsSnapshot { selected_invalid, ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
             let window = WindowSettings {
                 section: SettingsSectionTab::Models,
-                theme: ThemeChoice::System,
                 last_error: None,
+                unsaved_scheme: None,
                 memory: memory_view(&WindowMemory::default()),
                 capability: None,
                 saved_rules: Vec::new(),

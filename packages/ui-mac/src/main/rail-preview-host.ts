@@ -77,7 +77,7 @@ import {
   type OfficePreviewTarget,
   type PptxPreviewPlan,
 } from "../shared/office-preview"
-import { detectOoxmlContainer } from "../shared/ooxml"
+import { detectOoxmlContainer } from "../../../ext/host/shared/ooxml"
 import {
   DOCUMENT_PREVIEW_JOB_PREFIX,
   isConvertPdfResult,

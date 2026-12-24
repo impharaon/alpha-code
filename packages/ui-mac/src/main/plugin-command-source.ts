@@ -9,10 +9,10 @@ import { access, realpath, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { isAbsolute } from "node:path"
 import type { CommandPluginSource } from "@codepuppy/kernel"
-import { sourceCommandFailure } from "../shared/plugin-install"
+import { sourceCommandFailure } from "../../../ext/host/shared/plugin-install"
 import { sanitizeTransportError } from "./codepuppy-artifact-download"
 import { commandSourceFence, locatedFiles } from "./plugin-command-fence"
-import { sidecarEgressProxyEnv } from "./sidecar-env"
+import { sidecarEgressProxyEnv } from "../../../ext/host/main/sidecar-env"
 
 export { configureCommandSourceFence } from "./plugin-command-fence"
 

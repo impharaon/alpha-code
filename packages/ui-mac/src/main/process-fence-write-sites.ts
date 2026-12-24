@@ -14,7 +14,7 @@
 //
 // ── 扫描的集合 = 真正跑在 sidecar 进程里的 alpha 代码 ──────────────────────────────────
 //   · packages/ext/src/**(非测试):整个 ext bundle 装进引擎;
-//   · packages/ui-mac/src/main/sidecar.ts 经相对 import 的传递闭包(不含 index.ts —— 那是 main 进程,不被围栏)。
+//   · packages/ext/host/main/sidecar.ts 经相对 import 的传递闭包(不含 index.ts —— 那是 main 进程,不被围栏)。
 // 这两处的产物就是 §7.3 派生签名的那四个文件(plugin.js / sidecar.js / ext-bundle-lock / sidecar-stop)的源码。
 // 上游引擎(`virtual:opencode-server`)不在集合里:它的写入面在 §3 表 / §6.3.1,由 W4–W7、W11–W15 罩。
 //
@@ -24,7 +24,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import ts from "typescript"
-import { WRITABLE_ROOT_IDS } from "./process-fence-profile"
+import { WRITABLE_ROOT_IDS } from "../../../ext/host/main/process-fence-profile"
 
 /** 会在盘上留下痕迹的 fs API(同步 / promises 两套)。读 API 刻意不在:这道闸问的是「写到哪」。 */
 export const FS_WRITE_APIS = new Set([
@@ -161,7 +161,7 @@ export function relativeImportClosure(entry: string): string[] {
 export function sidecarSourceFiles(repoRoot: string): string[] {
   const ext: string[] = []
   walk(join(repoRoot, "packages", "ext", "src"), ext)
-  const sidecar = relativeImportClosure(join(repoRoot, "packages", "ui-mac", "src", "main", "sidecar.ts"))
+  const sidecar = relativeImportClosure(join(repoRoot, "packages", "ext", "host", "main", "sidecar.ts"))
   return [...new Set([...ext, ...sidecar])].map((p) => relative(repoRoot, p)).sort()
 }
 

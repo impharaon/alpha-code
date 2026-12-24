@@ -47,11 +47,13 @@ pub const PREVIEW_SURFACE_KEY: &str = "workspace/preview-surface";
 pub const PICTURE_KEY: &str = "workspace/preview-picture";
 pub const PREVIEW_BACK_COMMAND: &str = "workspace.preview.back";
 pub const PREVIEW_FORWARD_COMMAND: &str = "workspace.preview.forward";
+pub const PREVIEW_RELOAD_COMMAND: &str = "workspace.preview.reload";
 pub const OPEN_FOLDER_COMMAND: &str = "workspace.folder.open";
 pub const CLOSE_FOLDER_COMMAND: &str = "workspace.folder.close";
 pub const KEEP_FOLDER_COMMAND: &str = "workspace.folder.keep";
 pub const EDIT_FILE_COMMAND: &str = "workspace.file.edit";
 pub const SAVE_FILE_COMMAND: &str = "workspace.file.save";
+pub const OVERWRITE_FILE_COMMAND: &str = "workspace.file.overwrite";
 pub const DISCARD_FILE_COMMAND: &str = "workspace.file.discard";
 pub const SEND_TERMINAL_COMMAND: &str = "workspace.terminal.send";
 pub const INTERRUPT_TERMINAL_COMMAND: &str = "workspace.terminal.interrupt";
@@ -184,6 +186,8 @@ pub enum AutoSaveStatus {
     Saving,
     Saved,
     Failed,
+    /// It may be in the file or not.
+    Unconfirmed,
 }
 
 impl AutoSaveStatus {
@@ -193,6 +197,7 @@ impl AutoSaveStatus {
             Self::Saving => Message::WorkspaceAutoSaveSaving.key(),
             Self::Saved => Message::WorkspaceAutoSaveSaved.key(),
             Self::Failed => Message::WorkspaceAutoSaveFailed.key(),
+            Self::Unconfirmed => Message::WorkspaceAutoSaveUnconfirmed.key(),
         }
     }
 
@@ -202,6 +207,7 @@ impl AutoSaveStatus {
             Self::Saving => Tone::Info,
             Self::Saved => Tone::Success,
             Self::Failed => Tone::Danger,
+            Self::Unconfirmed => Tone::Warning,
         }
     }
 }
@@ -335,6 +341,14 @@ pub enum PreviewPaneState {
     NotAuthorised,
     IntegrityMismatch,
     Unsupported,
+    /// Reading it again would not help.
+    TooLarge,
+    /// The file was deleted or moved away.
+    Gone,
+    /// The operating system does not let this user read it.
+    NoPermission,
+    /// The document could not be turned into pages.
+    NotConverted,
     Failed,
 }
 
@@ -342,7 +356,40 @@ pub enum PreviewPaneState {
 pub struct PreviewPaneView {
     pub can_back: bool,
     pub can_forward: bool,
+    /// The file of the folder it is on, by its path in it; `None` for anything else.
+    pub file: Option<String>,
     pub state: PreviewPaneState,
+}
+
+impl PreviewPaneView {
+    /// The file to load again after its last load failed.
+    fn to_reload(&self) -> Option<&String> {
+        use PreviewPaneState::{Failed, Gone, NoPermission, NotConverted};
+        self.file.as_ref().filter(|_| matches!(self.state, Gone | NoPermission | NotConverted | Failed))
+    }
+}
+
+/// What puts an edit into its file after a save that did not work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DraftStep {
+    /// The same save again.
+    #[default]
+    Save,
+    /// Write over the version on the disk, which the page shows beside the edit.
+    Overwrite,
+    /// Write the file that is gone anew.
+    Recreate,
+    /// Look what the file holds; nothing is written.
+    LookUp,
+    /// None: this is no file to write any more. The edit is given up, or left while another file is open.
+    Elsewhere,
+}
+
+/// Why the edit is not in its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftProblemView {
+    pub message: Message,
+    pub step: DraftStep,
 }
 
 /// The file of the preview while it is edited, line by line.
@@ -358,7 +405,9 @@ pub struct DraftView {
     /// It says something its file does not.
     pub changed: bool,
     pub saving: bool,
-    /// What a save changes: the lines that go, then those that come instead.
+    /// Why the last save did not work.
+    pub problem: Option<DraftProblemView>,
+    /// What a save changes in the file as it is known now: the lines that go, then those that come instead.
     pub diff: Vec<DiffLineView>,
 }
 
@@ -376,6 +425,28 @@ enum DraftRow {
 }
 
 impl DraftView {
+    fn step(&self) -> DraftStep {
+        self.problem.map(|problem| problem.step).unwrap_or_default()
+    }
+
+    /// The button that puts the edit into its file, with what it asks for; `None` when nothing would.
+    fn save_button(&self) -> Option<(&'static str, Message, &'static str)> {
+        Some(match self.step() {
+            DraftStep::Save => ("workspace/file-save", Message::WorkspaceFileSave, SAVE_FILE_COMMAND),
+            DraftStep::LookUp => ("workspace/file-save", Message::WorkspaceFileLookUp, SAVE_FILE_COMMAND),
+            DraftStep::Overwrite => {
+                ("workspace/file-overwrite", Message::WorkspaceFileOverwrite, OVERWRITE_FILE_COMMAND)
+            }
+            DraftStep::Recreate => ("workspace/file-overwrite", Message::WorkspaceFileRecreate, OVERWRITE_FILE_COMMAND),
+            DraftStep::Elsewhere => return None,
+        })
+    }
+
+    /// Whether that button does something now.
+    fn can_save(&self) -> bool {
+        (self.changed || self.problem.is_some()) && !self.saving
+    }
+
     /// The rows in display order, the two that change the selected line right below it.
     fn rows(&self) -> Vec<DraftRow> {
         let first = self.lines.first().map_or(0, |(index, _)| *index);
@@ -532,8 +603,10 @@ pub enum FeatureAction {
     InsertLine,
     /// Take the line that is typed in away.
     RemoveLine,
-    /// Write the edited file.
+    /// Write the edited file, or look what became of a save whose outcome is not known.
     SaveFile,
+    /// Write the edited file over the version the page shows, or anew when it is gone.
+    OverwriteFile,
     /// Give the edit up; the file stays as it is.
     DiscardFile,
     NewTerminal,
@@ -918,27 +991,37 @@ fn editor(props: &ViewProps, draft: &DraftView) -> Node {
         message: Message::WorkspaceFileEdit.key(),
         choices: draft.rows().iter().map(choice).collect(),
     });
+    if let Some(problem) = &draft.problem {
+        children.push(Node::Alert { key: "workspace/draft-problem", message: problem.message.key() });
+    }
     if !draft.diff.is_empty() {
         let diff: Vec<String> = draft.diff.iter().map(diff_line).collect();
         children.push(Node::Code { key: "workspace/draft-diff", face: CodeFace::Code, text: diff.join("\n") });
     }
-    children.push(Node::Row {
-        key: "workspace/draft-actions",
-        children: vec![
-            Node::Button {
-                key: "workspace/file-save",
-                message: Message::WorkspaceFileSave.key(),
-                command: SAVE_FILE_COMMAND,
-                enabled: draft.changed && !draft.saving,
-            },
-            Node::Button {
-                key: "workspace/file-discard",
-                message: Message::WorkspaceFileDiscard.key(),
-                command: DISCARD_FILE_COMMAND,
-                enabled: !draft.saving,
-            },
-        ],
+    let discard = match draft.step() {
+        DraftStep::Overwrite => Message::WorkspaceFileTakeDisk,
+        DraftStep::Save | DraftStep::Recreate | DraftStep::LookUp | DraftStep::Elsewhere => {
+            Message::WorkspaceFileDiscard
+        }
+    };
+    let save = draft.save_button();
+    if save.is_none() {
+        let message = Message::WorkspaceFileElsewhere.key();
+        children.push(Node::Notice { key: "workspace/draft-elsewhere", message });
+    }
+    let save = save.map(|(key, message, command)| Node::Button {
+        key,
+        message: message.key(),
+        command,
+        enabled: draft.can_save(),
     });
+    let discard = Node::Button {
+        key: "workspace/file-discard",
+        message: discard.key(),
+        command: DISCARD_FILE_COMMAND,
+        enabled: !draft.saving,
+    };
+    children.push(Node::Row { key: "workspace/draft-actions", children: save.into_iter().chain([discard]).collect() });
     Node::Column { key: "workspace/editor", children }
 }
 
@@ -1021,9 +1104,21 @@ fn image(image: &ImageView) -> Vec<Node> {
     children
 }
 
-fn preview_body(state: &PreviewPaneState) -> Node {
+/// Why nothing is shown, with the button that loads the file again.
+fn preview_problem(preview: &PreviewPaneView, message: Message) -> Node {
+    let mut children = vec![Node::Alert { key: "workspace/preview-failed", message: message.key() }];
+    children.extend(preview.to_reload().map(|_| Node::Button {
+        key: "workspace/preview-reload",
+        message: Message::WorkspacePreviewReload.key(),
+        command: PREVIEW_RELOAD_COMMAND,
+        enabled: true,
+    }));
+    Node::Column { key: "workspace/preview-problem", children }
+}
+
+fn preview_body(preview: &PreviewPaneView) -> Node {
     let surface = |children| Node::Column { key: PREVIEW_SURFACE_KEY, children };
-    match state {
+    match &preview.state {
         PreviewPaneState::Empty => {
             Node::Notice { key: "workspace/preview-empty", message: Message::WorkspacePreviewEmpty.key() }
         }
@@ -1045,14 +1140,18 @@ fn preview_body(state: &PreviewPaneState) -> Node {
         PreviewPaneState::Unsupported => {
             Node::Notice { key: "workspace/preview-unsupported", message: Message::WorkspacePreviewUnsupported.key() }
         }
-        PreviewPaneState::Failed => {
-            Node::Alert { key: "workspace/preview-failed", message: Message::WorkspacePreviewFailed.key() }
+        PreviewPaneState::TooLarge => {
+            Node::Notice { key: "workspace/preview-too-large", message: Message::WorkspacePreviewTooLarge.key() }
         }
+        PreviewPaneState::Gone => preview_problem(preview, Message::WorkspaceFileGone),
+        PreviewPaneState::NoPermission => preview_problem(preview, Message::WorkspaceFileNoPermission),
+        PreviewPaneState::NotConverted => preview_problem(preview, Message::WorkspacePreviewNotConverted),
+        PreviewPaneState::Failed => preview_problem(preview, Message::WorkspacePreviewFailed),
     }
 }
 
 fn preview_pane(props: &ViewProps) -> Node {
-    let body = props.draft.as_ref().map_or_else(|| preview_body(&props.preview.state), |draft| editor(props, draft));
+    let body = props.draft.as_ref().map_or_else(|| preview_body(&props.preview), |draft| editor(props, draft));
     Node::Section {
         key: "workspace/preview",
         title_message: Message::WorkspacePreviewLabel.key(),
@@ -1069,6 +1168,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(PREVIEW_FORWARD_COMMAND) => {
             props.preview.can_forward.then_some(FeatureAction::PreviewForward)
         }
+        UiIntent::Command(PREVIEW_RELOAD_COMMAND) => {
+            props.preview.to_reload().map(|path| FeatureAction::OpenFile { path: path.clone() })
+        }
         UiIntent::Command(NEW_TERMINAL_COMMAND) => open.then_some(FeatureAction::NewTerminal),
         UiIntent::Command(CLOSE_TERMINAL_COMMAND) => props
             .selected_terminal()
@@ -1082,9 +1184,11 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(EDIT_FILE_COMMAND) => {
             (props.editable && !props.types_file()).then_some(FeatureAction::EditFile)
         }
-        UiIntent::Command(SAVE_FILE_COMMAND) => {
-            let ready = props.draft.as_ref().is_some_and(|draft| draft.changed && !draft.saving);
-            ready.then_some(FeatureAction::SaveFile)
+        // Only the one that is drawn: what it writes over is what the page shows.
+        UiIntent::Command(id @ (SAVE_FILE_COMMAND | OVERWRITE_FILE_COMMAND)) => {
+            let draft = props.draft.as_ref().filter(|draft| draft.can_save())?;
+            draft.save_button().filter(|(_, _, command)| *command == id)?;
+            Some(if id == SAVE_FILE_COMMAND { FeatureAction::SaveFile } else { FeatureAction::OverwriteFile })
         }
         UiIntent::Command(DISCARD_FILE_COMMAND) => {
             props.draft.as_ref().is_some_and(|draft| !draft.saving).then_some(FeatureAction::DiscardFile)

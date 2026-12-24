@@ -13,12 +13,12 @@ import { dirname, join, resolve } from "node:path"
 import { planConfigFence, planPackageManagerCaches, planUserWritableLocations, planProcessFence, planWritableLocations, planWriteApproval, type PlanProcessFenceDeps, type PlanProcessFenceInput } from "./process-fence-plan"
 import { writableLocationTruthPath } from "./process-fence-workspaces"
 import { SANDBOX_EXEC, trialCompileProfile } from "./process-fence-compile"
-import { libreOfficeSingleInstancePipe, renderProcessFenceProfile, processFenceRulesCover, processFenceWriteRules, type ProcessFenceWriteRule } from "./process-fence-profile"
+import { libreOfficeSingleInstancePipe, renderProcessFenceProfile, processFenceRulesCover, processFenceWriteRules, type ProcessFenceWriteRule } from "../../../ext/host/main/process-fence-profile"
 import { loadCodePuppySecrets, userEnvFile } from "./codepuppy-secrets"
 import { e9EngineWrites } from "../../test-component/e9-engine-writes.fixture"
 import { DATA_VOLUME, withElectronRealpath } from "../../test-component/electron-realpath"
 import { fenceWritesAnyComponent } from "./process-fence-plan"
-import { credentialLayout } from "./codepuppy-secret-files"
+import { credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 
 const describeDarwin = process.platform === "darwin" ? describe : describe.skip
 

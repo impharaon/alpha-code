@@ -2,7 +2,7 @@ import { execFile, spawnSync } from "node:child_process"
 import { accessSync, constants, statSync } from "node:fs"
 import { userInfo } from "node:os"
 import { basename, delimiter, isAbsolute, join } from "node:path"
-import type { EngineRoots } from "./process-fence-profile"
+import type { EngineRoots } from "../../../ext/host/main/process-fence-profile"
 
 export type ShellProbeFenceContext = {
   profile: string

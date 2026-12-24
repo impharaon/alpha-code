@@ -639,7 +639,7 @@ struct AccountGrants {
 }
 
 /// `<userData>/state/policy/capability-rules.json` in the V1 format
-/// (`packages/ui-mac/src/shared/tool-policy-wire.ts`): `{"version":1,"partitions":{<account>:
+/// (`packages/ext/host/shared/tool-policy-wire.ts`): `{"version":1,"partitions":{<account>:
 /// {<workspace>:[{"action","resource","effect":"allow","match"?:"exact","at"}]}}}`.
 ///
 /// The ext policy reads the same file, so the document holds exactly what V1 can state and
@@ -869,6 +869,12 @@ impl CapabilityRulesDocument {
             .find(|entry| entry.account == partition.account)
             .and_then(|entry| entry.workspaces.iter().find(|grants| grants.workspace == partition.workspace))
             .map_or(&[], |grants| grants.grants.as_slice())
+    }
+
+    /// Every grant of `account`, whichever workspace it is of.
+    pub(crate) fn grants_of<'a>(&'a self, account: &AccountPartition) -> impl Iterator<Item = &'a CapabilityGrant> {
+        let own = self.accounts.iter().find(|entry| entry.account == *account);
+        own.into_iter().flat_map(|entry| &entry.workspaces).flat_map(|workspace| &workspace.grants)
     }
 
     /// The rules of one partition, as the evaluator reads them.

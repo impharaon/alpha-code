@@ -2,6 +2,7 @@
 id: VERIFY-2026-12-23-t08-shared-package-parity
 title: "T08：同一批插件包在内核、引擎与原生桌面的对照"
 kind: verification
+scope: native
 status: active
 summary: "用同一份包语料对照内核与 Rust 桌面的摘要、准入、拒绝和转换结果，另用其中一部分定义检查引擎 ext 的快照读取器，修复桌面放行畸形包与误拒有效包的差异，并给出同步、异步、字节、诊断、版本顺序与 Wasm 的结论。"
 owners: [owner]
@@ -14,17 +15,19 @@ last_reviewed: 2026-12-23
 
 ## 结论
 
-**对语料里的每一例，`@codepuppy/kernel` 与 Rust 桌面的 `codepuppy-extensions` 给出同一个摘要、同一个准入结果和同一组拒绝原因，具名差异除外。** 桌面有 10 处与内核不同，逐条写在语料里。首次对照时有 86 份定义，修复前其中 64 份结果不一致，6 份畸形定义会被桌面装上。
-
-三个消费者核对的范围不同，不能一概而论：
+<!-- 结论开始：由 t08-evidence.json 的 consumers 生成，t08-consumers.ts 逐字核对 -->
+**对语料里的每一例，`@codepuppy/kernel` 与 Rust 桌面的 `codepuppy-extensions` 给出同一个摘要、同一个准入结果和同一组拒绝原因，10 处具名差异除外。** 这是这两者在语料范围内的等价。引擎 `ext` 的快照读取器只核对了其中 28 份定义，与前两者不等价。
 
 | 消费者 | 跑过什么 | 没跑什么 |
 | --- | --- | --- |
 | `@codepuppy/kernel` | 整份语料：89 份定义、12 份目录、51 个登录回调地址、8 个转换、2 个暂存后被改动的情形 | — |
 | Rust 桌面 `codepuppy-extensions` | 同一份语料，由另一套原生代码判断 | 不转换，只核对转换器记录下来的结果 |
 | 引擎 `ext` 的快照读取器 | 最初的 22 份有效定义（全部读入）和 6 份曾被桌面装上的畸形定义（跳过 3 份，读入 3 份） | 后来增加的定义、目录、转换和暂存。它信任安装时账本里的校验结果，自己不重做这些检查，所以会读入那 3 份畸形定义 |
+<!-- 结论结束 -->
 
-这是**语料范围内的等价**，不是同源。内核冻结，是包规则的规范。`codepuppy-extensions` 是另写的一份原生解码器，用共用语料交叉验证，不是同一份源码编译出来的，也不是 Wasm 产物。语料没有覆盖的输入，本文不作保证。是否改用同源实现由 U-22 另行决定。
+首次对照时有 86 份定义，修复前其中 64 份结果不一致，6 份畸形定义会被桌面装上。
+
+内核与桌面之间是**语料范围内的等价**，不是同源。内核冻结，是包规则的规范。`codepuppy-extensions` 是另写的一份原生解码器，用共用语料交叉验证，不是同一份源码编译出来的，也不是 Wasm 产物。语料没有覆盖的输入，本文不作保证。是否改用同源实现由 U-22 另行决定。
 
 | AC / 门禁 | 结论 | 依据 |
 | --- | --- | --- |
@@ -51,7 +54,7 @@ gate slot -- cargo test --manifest-path codepuppy-desktop/Cargo.toml --locked --
 | [conversions.json](corpus/conversions.json) | 8 个外部插件转换和 2 个暂存后被改动的情形，记录转换器的原始输出字节 |
 | [record-conversions.ts](corpus/record-conversions.ts) | 有意修改转换器之后，重写上一文件里的 `recorded` 部分 |
 
-转换样本取自仓库已固定来源的 `codex:temporal` 与 `claude:grafana-mcp`（[provenance.json](../../../packages/ui-mac/test-fixtures/plugin-helper/standard/provenance.json)），其余为受控变体。预期的错误码、调用策略和密钥都是手写的，不是从被测程序抄来的。
+转换样本取自仓库已固定来源的 `codex:temporal` 与 `claude:grafana-mcp`（[provenance.json](../../../packages/ext/test-fixtures/plugin-helper/standard/provenance.json)），其余为受控变体。预期的错误码、调用策略和密钥都是手写的，不是从被测程序抄来的。
 
 ## 覆盖
 

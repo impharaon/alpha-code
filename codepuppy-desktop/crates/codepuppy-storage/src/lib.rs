@@ -15,10 +15,13 @@ pub mod io;
 pub mod layout;
 pub mod memory_store;
 pub mod packages_db;
+pub mod policy_repository;
+mod quarantine;
 pub mod runtime_snapshot;
 pub mod settings_store;
 #[cfg(test)]
 mod test_support;
+pub mod workspace_files;
 
 pub use account_store::{CredentialFileStore, CredentialReadReport};
 pub use app_store::{AppStateFileStore, AppStateWriteError, app_state_revision};
@@ -52,3 +55,4 @@ pub use runtime_snapshot::{
     RuntimePackage, RuntimeProjectTrust, RuntimeScope, SkillDirScope, TargetPlatform,
 };
 pub use settings_store::SettingsFileStore;
+pub use workspace_files::{KeepPermissions, WorkspaceFileStore};

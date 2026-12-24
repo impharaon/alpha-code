@@ -46,7 +46,7 @@ mock.module("./logging", () => ({
 }))
 
 const { registerExtIpcHandlers } = await import("./ext-ipc")
-const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
+const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("../../../ext/host/main/codepuppy-environment")
 
 describe("plugin folder picker — CODEPUPPY_OPEN_DIR (#1850)", () => {
   let ledger: ReturnType<typeof packageStoreFixture> | undefined

@@ -487,7 +487,7 @@ describe("managed cap (OpenCode 2 managed documents)", () => {
   // upstream system directory and MDM preferences are not Code Puppy's sources: the same managed deny that M1 caps on is
   // not read, and the cap is the empty set.
   test("M7 hosted: the upstream system directory and MDM preferences are not read; the cap is empty", async () => {
-    const { publishTestBootstrap, unpublishTestBootstrap } = await import("../../../ui-mac/test-component/codepuppy-bootstrap-fixture")
+    const { publishTestBootstrap, unpublishTestBootstrap } = await import("../../test-fixtures/codepuppy-bootstrap")
     const systemDir = tmpdir("codepuppy-managed-system-")
     writeManaged(systemDir, { permissions: [{ action: ID_MCP_PAID, resource: "*", effect: "deny" }] })
     const preferences = { source: "mobileconfig:test", text: JSON.stringify({ permissions: [{ action: ID_MCP_PAID, resource: "*", effect: "deny" }] }) }

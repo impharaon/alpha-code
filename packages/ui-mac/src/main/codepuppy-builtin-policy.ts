@@ -1,7 +1,7 @@
-import { layoutPaths } from "./user-data-layout"
-import { desktopUserDataPath } from "./user-data-path"
-import { writeLayerFile } from "./layer-file"
-import { UNSANDBOXED_AGENT } from "../shared/permission-tier"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { desktopUserDataPath } from "../../../ext/host/main/user-data-path"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
+import { UNSANDBOXED_AGENT } from "../../../ext/host/shared/permission-tier"
 // codepuppy-governance — 上游能力治理层(REQ-037):原生 agent/skill/command 的隐藏/禁用/重写。
 //
 // 真源是 state/packages.db 的 builtin_governance。knownAgents 与策略一起提交，恢复时重建

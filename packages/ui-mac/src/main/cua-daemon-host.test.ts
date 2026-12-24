@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 
 import { createCuaDaemonHost, type CuaDaemonHost } from "./cua-daemon-host"
-import { COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_PERMISSION_NOTES, CUA_HOST_SCHEMA, type CuaPermissionItem } from "../shared/computer-use-service"
+import { COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_PERMISSION_NOTES, CUA_HOST_SCHEMA, type CuaPermissionItem } from "../../../ext/host/shared/computer-use-service"
 
 const FAKE = path.join(import.meta.dir, "fixtures", "cua-mcp", "fake-cua-driver.ts")
 const cleanup: Array<() => Promise<void> | void> = []

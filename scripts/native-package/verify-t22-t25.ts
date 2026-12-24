@@ -1,19 +1,20 @@
 #!/usr/bin/env bun
 // Walks one user through a built candidate, away from the repository, and keeps the ids each action has at every layer:
 //
-//   bun scripts/native-package/verify-t22-t25.ts --bundle <…/CodePuppyNative.app> [--benchmarks <t25-benchmarks.json>] [--evidence <folder>]
+//   bun scripts/native-package/verify-t22-t25.ts --bundle "<…/Code Puppy.app>" [--benchmarks <t25-benchmarks.json>] [--evidence <folder>]
 //
 // The journey is `codepuppy-desktop/tests/scenarios/candidate_core_journey.rs`, built here as the candidate's desktop was and run from
 // a folder of its own. It starts the desktop twice, each time as a new process of the operating system over the same data root. The
 // engine is the one inside the unpacked application, as its own processes in their own sandbox. The desktop is the same library linked
-// into the test program, because the application itself would use this computer's key store, browser and network. With `--benchmarks` a kept T25 report is checked again: that it is whole, that its numbers are what its runs come to, that
-// every invariant is zero in every run, and that it was measured on the code of this candidate.
+// into the test program, because the application itself would use this computer's key store, browser and network. With `--benchmarks` a kept T25 report is checked
+// again: that it is whole, that its numbers are what its runs come to, that every invariant is zero in every run, and that every run
+// was of this very package. Another package of the same source has to be measured itself: nothing but what the source shows is carried over.
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { reportProblems, type Report } from "./benchmarks"
+import { carriedProblems, subjectOf, type Report } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
-import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, openCandidate, place, sourceProblems, unpack } from "./detached"
+import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, openCandidate, place, productTrees, sourceProblems, unpack } from "./detached"
 import { expect, foreign, problems, watch } from "./verify-candidate"
 
 const JOURNEY = "candidate_core_journey"
@@ -92,14 +93,19 @@ function followed(trace: Step[]) {
 async function main() {
   const { values } = parseArgs({ options: { bundle: { type: "string" }, benchmarks: { type: "string" }, evidence: { type: "string" } } })
   if (!values.bundle) throw new Error("--bundle names the application to check")
-  const { bundle, candidate } = openCandidate(values.bundle)
+  const opened = openCandidate(values.bundle)
+  const { candidate, runtime } = opened
+  const subject = subjectOf(candidate, runtime, productTrees(candidate.sourceCommit))
+  // Numbers of another package are none of this one, whatever its journey shows.
+  const foreignNumbers = values.benchmarks ? carriedProblems(JSON.parse(readFileSync(resolve(values.benchmarks), "utf8")) as Report, subject) : []
+  if (foreignNumbers.length > 0) throw new Error(foreignNumbers.join("\n"))
   const foreignSource = sourceProblems(candidate)
   if (foreignSource.length > 0) throw new Error(foreignSource.join("\n"))
-  const built = await buildReleaseTest(JOURNEY, candidate.channel)
+  const built = await buildReleaseTest(JOURNEY, candidate.channel, candidate.buildId)
 
   const folder = detachedFolder("native-journey")
   try {
-    const app = unpack(bundle, join(folder, "Applications"))
+    const app = unpack(opened, join(folder, "Applications"))
     const program = place(built, join(folder, "runner", JOURNEY))
     const work = join(folder, "elsewhere")
     mkdirSync(work)
@@ -125,7 +131,7 @@ async function main() {
       status: problems.length === 0 ? "passed" : "failed",
       checkedAt: new Date().toISOString(),
       machine: machineFacts(),
-      candidate,
+      candidate: subject,
       journey: {
         test: `codepuppy-desktop/tests/scenarios/${JOURNEY}.rs`,
         testProgramSha256: program.sha256,
@@ -151,11 +157,6 @@ async function main() {
       ],
     }
     console.log(JSON.stringify(facts, null, 2))
-    if (values.benchmarks) {
-      const report = JSON.parse(readFileSync(resolve(values.benchmarks), "utf8")) as Report
-      problems.push(...reportProblems(report).map((problem) => `T25 ${problem}`))
-      expect(report.candidate.sourceCommit === candidate.sourceCommit, `T25 was measured on ${report.candidate.sourceCommit}, and this is ${candidate.sourceCommit}`)
-    }
     if (problems.length > 0) throw new Error(`the journey does not hold:\n${problems.join("\n")}`)
     if (values.evidence) {
       mkdirSync(resolve(values.evidence), { recursive: true })

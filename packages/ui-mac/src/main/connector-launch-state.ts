@@ -1,4 +1,4 @@
-import type { EnginePurpose } from "../shared/host-code"
+import type { EnginePurpose } from "../../../ext/host/shared/host-code"
 import {
   isLaunchIdentity,
   isLaunchSnapshot,

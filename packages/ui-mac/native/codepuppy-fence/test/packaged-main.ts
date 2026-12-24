@@ -10,18 +10,18 @@ import { forkLauncherAuthority } from "../../../src/main/connector-launch-genera
 import { defaultDesktopResourceSource, forkDesktopResources } from "../../../src/main/fork-desktop-resources"
 import { readPinnedFiles } from "../../../src/main/pinned-files"
 import { desktopResourcesRequired } from "../../../src/shared/desktop-resources"
-import { credentialLayout, readCredentialTable } from "../../../src/main/codepuppy-secret-files"
-import { engineAuthorization } from "../../../src/main/engine-authorization"
+import { credentialLayout, readCredentialTable } from "../../../../ext/host/main/codepuppy-secret-files"
+import { engineAuthorization } from "../../../../ext/host/main/engine-authorization"
 import { createFenceRevisionRequester } from "../../../src/main/execution-fence-revision"
-import { loadFenceAddon } from "../../../src/main/process-fence-apply"
-import { renderProcessFenceProfile, resolveEngineRoots } from "../../../src/main/process-fence-profile"
+import { loadFenceAddon } from "../../../../ext/host/main/process-fence-apply"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../../ext/host/main/process-fence-profile"
 import { planConfigFence, planCredentialStores } from "../../../src/main/process-fence-plan"
-import { sidecarEgressProxyEnv } from "../../../src/main/sidecar-env"
-import { answerCredentialsMessage } from "../../../src/main/sidecar-credentials"
-import { buildNativeFileSyncReply, parseNativeFileSync } from "../../../src/main/codepuppy-sidecar-messages"
+import { sidecarEgressProxyEnv } from "../../../../ext/host/main/sidecar-env"
+import { answerCredentialsMessage } from "../../../../ext/host/main/sidecar-credentials"
+import { buildNativeFileSyncReply, parseNativeFileSync } from "../../../../ext/host/main/codepuppy-sidecar-messages"
 // R-06:wire 形状只认 sidecar 的协议属主 —— 启动/修订字段改了而这里没跟,PR typecheck 即红(签名运行是否 skip 与此无关)。
-import type { FenceRevisionAck, FenceRevisionCommand, SidecarControlPort, StartCommand } from "../../../src/main/sidecar-protocol"
-import { buildWriteProbeCommand, parseWriteProbeReply } from "../../../src/main/workspace-write-probe"
+import type { FenceRevisionAck, FenceRevisionCommand, SidecarControlPort, StartCommand } from "../../../../ext/host/main/sidecar-protocol"
+import { buildWriteProbeCommand, parseWriteProbeReply } from "../../../../ext/host/main/workspace-write-probe"
 
 const run = process.env.CODEPUPPY_G0_RUN!
 const reportPath = process.env.CODEPUPPY_G0_REPORT!

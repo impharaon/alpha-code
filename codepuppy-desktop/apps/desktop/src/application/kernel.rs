@@ -1,0 +1,229 @@
+//! The kernel of the host: its lanes, clock, ids and what counts for every use case alike. A use case
+//! keeps its own state in its own file; nothing here knows any of them.
+
+use super::receipts::Ticket;
+use super::use_cases::HostReceipt;
+use super::*;
+
+/// The background lanes. Work of one lane runs in order; no lane waits for another. What writes one
+/// document, or moves one generation on, stays in one lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaneName {
+    /// Short commits to the stores of this computer.
+    Host,
+    /// Approvals, the generation the desk decides under and the rules that are kept for good.
+    Decision,
+    /// The automations ledger. A run that starts may wait here for its engine.
+    Automation,
+    Prompt,
+    /// What is asked of a turn that runs: it never waits for a prompt on its way.
+    Control,
+    Account,
+    Cloud,
+    /// Files are read and converted for the preview here, however large they are.
+    Files,
+    /// Folders are looked up here: a volume that does not answer holds up nothing else.
+    Folder,
+    Engine,
+    /// Waits for a user who signs in with a connector's service, or closed that page: nothing else
+    /// may wait with it.
+    ConnectorSignIn,
+    /// Packages are fetched, checked and unpacked here, however long that takes. While none is, what else
+    /// a plugin needs of the outside is done here. Its ledger is written on the host lane, afterwards.
+    ExtensionIo,
+}
+
+impl LaneName {
+    /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
+    /// work.
+    pub(super) const ALL: [LaneName; 12] = [
+        Self::Host,
+        Self::Decision,
+        Self::Automation,
+        Self::Prompt,
+        Self::Control,
+        Self::Account,
+        Self::Cloud,
+        Self::Files,
+        Self::Folder,
+        Self::Engine,
+        Self::ConnectorSignIn,
+        Self::ExtensionIo,
+    ];
+
+    /// What the lane is called where its load is reported.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Decision => "decision",
+            Self::Automation => "automation",
+            Self::Prompt => "prompt",
+            Self::Control => "control",
+            Self::Account => "account",
+            Self::Cloud => "cloud",
+            Self::Files => "files",
+            Self::Folder => "folder",
+            Self::Engine => "engine",
+            Self::ConnectorSignIn => "connector-sign-in",
+            Self::ExtensionIo => "extension-io",
+        }
+    }
+
+    /// Starts the lane, counted in `diagnostics` from now on.
+    fn start(self, diagnostics: &RuntimeDiagnostics) -> HostLane {
+        let lane = SerialLane::start(&format!("codepuppy-{}-worker", self.name()), DEFAULT_CAPACITY);
+        // A turn can always be stopped, however much else is asked of the engine.
+        let lane = if self == Self::Control { lane.keeping(CONTROL_RESERVE) } else { lane };
+        diagnostics.watch_lane(self.name(), lane.gauge());
+        lane
+    }
+}
+
+/// Places of the control lane that only the stop of a turn may use.
+const CONTROL_RESERVE: usize = 16;
+
+/// One lane for each [`LaneName`].
+pub(super) struct Lanes {
+    /// Custom endpoint saves and extensions ledger changes run on this lane, off the frame and input
+    /// path.
+    pub(super) host: HostLane,
+    /// Approval decisions, the fence advances of the desk and the changes of its saved rules.
+    pub(super) decision: HostLane,
+    /// Automation ledger changes, the start of a run among them.
+    pub(super) automation: HostLane,
+    /// Prompt sends and their read-only checks run on this lane: an engine that answers slowly holds
+    /// up neither the frame nor the jobs above, which engine events wait for.
+    pub(super) prompt: HostLane,
+    /// Stop, steer and the withdrawal of a queued follow-up run on this lane: a prompt that takes
+    /// long to be sent never holds up the stop of the turn that runs.
+    pub(super) control: HostLane,
+    /// Sign-ins and sign-outs run on this lane: the key store, the browser and the token endpoint
+    /// answer when they do.
+    pub(super) account: HostLane,
+    /// The restore of the pending cloud runs.
+    pub(super) cloud: HostLane,
+    /// Files are read and converted for the preview on this lane.
+    pub(super) files: HostLane,
+    /// The folders windows open are looked up on this lane.
+    pub(super) folder: HostLane,
+    /// The reads that follow from what the engine reports: a long history holds up no prompt and no
+    /// decision.
+    pub(super) engine: HostLane,
+    /// The sign-ins with the services of connectors.
+    pub(super) connector_sign_in: HostLane,
+    /// The files of the packages that are being installed, and what else a plugin needs of the outside.
+    pub(super) extension_io: HostLane,
+}
+
+/// Work a lane did not begin, because its account had gone, comes back without a receipt.
+pub(super) type HostLane = SerialLane<Option<HostReceipt>, Ticket>;
+
+impl Lanes {
+    fn start(diagnostics: &RuntimeDiagnostics) -> Self {
+        Self {
+            host: LaneName::Host.start(diagnostics),
+            decision: LaneName::Decision.start(diagnostics),
+            automation: LaneName::Automation.start(diagnostics),
+            prompt: LaneName::Prompt.start(diagnostics),
+            control: LaneName::Control.start(diagnostics),
+            account: LaneName::Account.start(diagnostics),
+            cloud: LaneName::Cloud.start(diagnostics),
+            files: LaneName::Files.start(diagnostics),
+            folder: LaneName::Folder.start(diagnostics),
+            engine: LaneName::Engine.start(diagnostics),
+            connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics),
+            extension_io: LaneName::ExtensionIo.start(diagnostics),
+        }
+    }
+}
+
+/// What the host has for every use case and none of them owns.
+pub(super) struct Kernel {
+    pub(super) lanes: Lanes,
+    /// How much work the lanes were ever given; a data clear tells by it whether anything ran beside
+    /// its last wipe.
+    pub(super) submitted: u64,
+    /// What keeps a live application going while no window draws.
+    pub(super) ticker: Option<ScheduleTicker>,
+    /// This process as the one of its data root: where later launches arrive.
+    pub(super) instance: Option<RunningInstance>,
+    pub(super) diagnostics: Arc<RuntimeDiagnostics>,
+    pub(super) clock: Arc<dyn ClockPort>,
+    pub(super) ids: Arc<dyn IdMintPort>,
+    pub(super) locale: Locale,
+    pub(super) timeline: StartupTimeline,
+    /// Bumped whenever something changed that any window may show. What one window or one chat has for itself
+    /// is told to the windows instead ([`WindowManager::redraw`], [`WindowManager::redraw_chat`]).
+    pub(super) generation: u64,
+    /// How often the data root was emptied.
+    root: u64,
+    /// Whether what is being done settles something whose account or data root has gone: no lane takes work
+    /// for it.
+    pub(super) is_over: bool,
+    /// Whether the lanes were stopped for good: the application quits.
+    pub(super) has_ended: bool,
+    /// The number of the last request of each kind a window made.
+    asked: BTreeMap<(Option<WindowId>, &'static str), u64>,
+}
+
+impl Kernel {
+    pub(super) fn start(
+        diagnostics: Arc<RuntimeDiagnostics>,
+        clock: Arc<dyn ClockPort>,
+        ids: Arc<dyn IdMintPort>,
+        locale: Locale,
+        timeline: StartupTimeline,
+    ) -> Self {
+        Self {
+            lanes: Lanes::start(&diagnostics),
+            submitted: 0,
+            ticker: None,
+            instance: None,
+            diagnostics,
+            clock,
+            ids,
+            locale,
+            timeline,
+            generation: 0,
+            root: 0,
+            is_over: false,
+            has_ended: false,
+            asked: BTreeMap::new(),
+        }
+    }
+
+    /// Something was handed to a lane, whichever kind of lane it is.
+    pub(super) const fn count_work(&mut self) {
+        self.submitted += 1;
+    }
+
+    /// Something any window may show changed.
+    pub(super) const fn redraw(&mut self) {
+        self.generation += 1;
+    }
+
+    pub(super) const fn root(&self) -> u64 {
+        self.root
+    }
+
+    /// Whatever was asked before is of the data root that is gone.
+    pub(super) const fn root_emptied(&mut self) {
+        self.root += 1;
+    }
+
+    /// Counts one more request `what` of `window`.
+    pub(super) fn asked(&mut self, window: Option<WindowId>, what: &'static str) -> u64 {
+        let number = self.asked.entry((window, what)).or_default();
+        *number += 1;
+        *number
+    }
+
+    pub(super) fn last_asked(&self, window: Option<WindowId>, what: &'static str) -> u64 {
+        self.asked.get(&(window, what)).copied().unwrap_or_default()
+    }
+
+    /// `window` closed.
+    pub(super) fn window_gone(&mut self, window: WindowId) {
+        self.asked.retain(|(of, _), _| *of != Some(window));
+    }
+}

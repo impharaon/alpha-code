@@ -1,7 +1,8 @@
 //! How an installed application finds what was packaged with it (design E2).
 //!
 //! On macOS that is the `Resources` folder of the bundle around the program, elsewhere the program's own
-//! folder. Nothing here reads an environment variable or a working directory, so a copy of the
+//! folder, which the descriptor of the launcher marks as that of an application. A program that lies in
+//! neither, as one that was just built does, belongs to no application. Nothing here reads an environment variable or a working directory, so a copy of the
 //! application finds its own files wherever it lies.
 //!
 //! On Windows the application is one library with a small program in front of it. Windows Defender reads a
@@ -12,14 +13,17 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-/// Where the application around `executable` carries its resources. The program is taken where it really
-/// is, so a link to it leads to the same place. `None` when it is not there.
+/// Where the application around `executable` carries its resources; `None` for a program that is part of no
+/// application. The program is taken where it really is, so a link to it leads to the same place.
 pub fn packaged_resources(executable: &Path) -> Option<PathBuf> {
     // Windows names a canonical path in a form that not every program takes, and its own is absolute.
     let program = if cfg!(windows) { executable.to_path_buf() } else { std::fs::canonicalize(executable).ok()? };
     let folder = program.parent()?;
     let contents = folder.parent().filter(|contents| folder.ends_with("MacOS") && contents.ends_with("Contents"));
-    Some(contents.map_or_else(|| folder.to_path_buf(), |contents| contents.join("Resources")))
+    match contents {
+        Some(contents) => Some(contents.join("Resources")),
+        None => folder.join(WINDOWS_LAUNCHER_DESCRIPTOR).is_file().then(|| folder.to_path_buf()),
+    }
 }
 
 /// The program that runs now, as the operating system names it.
@@ -124,10 +128,12 @@ mod tests {
         let bundled = program(&base.0.join("Code Puppy.app/Contents/MacOS/codepuppy-desktop"));
         assert_eq!(packaged_resources(&bundled), Some(base.0.join("Code Puppy.app/Contents/Resources")));
         let flat = program(&base.0.join("Code Puppy/codepuppy-desktop"));
+        assert_eq!(packaged_resources(&flat), None, "a program that was built and not installed");
+        program(&base.0.join("Code Puppy").join(WINDOWS_LAUNCHER_DESCRIPTOR));
         assert_eq!(packaged_resources(&flat), Some(base.0.join("Code Puppy")));
         // Only the whole shape of a bundle is one.
         let lookalike = program(&base.0.join("other/MacOS/codepuppy-desktop"));
-        assert_eq!(packaged_resources(&lookalike), Some(base.0.join("other/MacOS")));
+        assert_eq!(packaged_resources(&lookalike), None);
     }
 
     #[cfg(unix)]

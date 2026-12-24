@@ -42,7 +42,7 @@ import { canonicalJsonDigest } from "./store"
 import { mcpBindingDigest, type McpEntry } from "./resolver"
 import type { ToolTransportFact } from "./risk"
 import type { ToolRule } from "@codepuppy/kernel"
-import { REHOMED_TOOL_NAMESPACES } from "../../../ui-mac/src/main/upstream-perception-dispositions"
+import { REHOMED_TOOL_NAMESPACES } from "../../host/main/upstream-perception-dispositions"
 import { REHOMED_NAMESPACE, rehomedFrom } from "../upstream-rehome"
 
 const aliases: Readonly<Record<string, string>> = { Bash: "shell", Read: "read", Write: "write", Edit: "edit", MultiEdit: "edit", Glob: "glob", Grep: "grep", LS: "list", NotebookRead: "read", NotebookEdit: "edit", WebFetch: "webfetch", WebSearch: "websearch", TodoWrite: "todo", AskUserQuestion: "question", Agent: "subagent", Task: "subagent", Skill: "skill", KillShell: "shell_cancel", BashOutput: "shell_read" }

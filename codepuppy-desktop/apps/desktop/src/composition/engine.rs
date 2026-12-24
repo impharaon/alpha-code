@@ -21,6 +21,7 @@ use codepuppy_contracts::entities::{
     SessionId, StagedPromptRef,
 };
 use codepuppy_contracts::layout::{BuildChannel, ResolvedDataLayout};
+use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, EpochFence, LeaseGeneration, LeaseOwner, MutationFailure, ResourceLease,
@@ -37,9 +38,9 @@ use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
-    UnattendedDelivery,
+    LiveModelsFileAdapter, RegistersFor, UnattendedDelivery,
 };
-use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource, StoredModels};
+use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
@@ -48,6 +49,7 @@ use codepuppy_session::{
     PromptTransportPort, ReconcileOutcome, send_prepared,
 };
 
+use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
 use super::egress::EngineEgress;
 use crate::application::SidecarAnswers;
@@ -258,6 +260,10 @@ pub trait EngineActivatorPort: Send + Sync {
     fn refresh_models(&self, _instance: EngineInstanceId) -> bool {
         true
     }
+    /// A folder the user had opened for good is no longer. No fence in force can give one up, so an engine
+    /// that runs or starts now is not up to date from here on ([`Self::refresh_models`]). An activator that
+    /// does not fence its engines has nothing to give up.
+    fn folder_taken_back(&self) {}
 }
 
 /// Hears that the engine of a generation ended by itself. Called from the activator's own threads.
@@ -463,6 +469,8 @@ struct Generations {
     registered: Mutex<Option<(EngineGeneration, Result<EngineModelsSnapshot, CatalogError>)>>,
     /// The registry's instance each engine that was started and not stopped is.
     instances: Mutex<BTreeMap<EngineGeneration, Instance>>,
+    /// Says what the engine of a start registers its models for, for a host that keeps them.
+    registers_for: OnceLock<RegistersFor>,
 }
 
 struct Instance {
@@ -475,6 +483,8 @@ struct Instance {
     /// What the engine reports, kept until it is stopped, so what it said last can still be
     /// read once it is lost.
     live: Option<Arc<dyn EngineLivePort>>,
+    /// What it registers its models for, as that was just before it was started.
+    registers_for: Option<RegisteredFor>,
 }
 
 impl Generations {
@@ -492,7 +502,8 @@ impl Generations {
 
     fn starting(&self, generation: EngineGeneration, context: &StartContext) {
         let (key, lease) = (context.key.clone(), context.generation);
-        let instance = Instance { key, generation: lease, engine: None, lost: false, live: None };
+        let registers_for = self.registers_for.get().map(|now| now());
+        let instance = Instance { key, generation: lease, engine: None, lost: false, live: None, registers_for };
         self.instances().insert(generation, instance);
     }
 
@@ -519,6 +530,18 @@ impl Generations {
         if !superseded && instances.get(&generation).is_some_and(|instance| !instance.lost) {
             *latest = Some((generation, facts));
         }
+    }
+
+    /// The models the engine that runs now registered, and what for. `None` while there are none, and
+    /// once that is another than when the engine started: which of the two it read is not known then.
+    fn offered(&self) -> Option<(RegisteredFor, Vec<EngineModelRef>)> {
+        let now = (self.registers_for.get()?)();
+        let instances = self.instances();
+        let latest = self.latest();
+        let (generation, facts) = latest.as_ref()?;
+        let Ok(EngineModelsSnapshot { facts: EngineModelFacts::Ready(models), .. }) = facts else { return None };
+        let started_for = instances.get(generation)?.registers_for.as_ref()?;
+        (*started_for == now).then(|| (now, models.clone()))
     }
 
     fn gone(&self, generation: EngineGeneration) {
@@ -740,6 +763,7 @@ impl LazyEngine {
             next: AtomicU64::new(site.generation.get()),
             registered: Mutex::new(None),
             instances: Mutex::new(BTreeMap::new()),
+            registers_for: OnceLock::new(),
         });
         let owner = activator.engine_owner();
         activator.watch_losses(Arc::clone(&generations) as Arc<dyn EngineLossWatcher>);
@@ -769,10 +793,21 @@ impl LazyEngine {
     }
 
     /// The same that can tell the models without starting an engine: those an earlier run left in
-    /// `layout`, with the keys of `account`.
+    /// `layout`, with the keys of `account`. Its own are kept there for the next run.
     #[must_use]
     pub fn with_models_at_rest(self, account: Arc<AccountLink>, layout: ResolvedDataLayout) -> Self {
+        let (asked, root) = (Arc::clone(&account), layout.clone());
+        self.generations.registers_for.set(Arc::new(move || asked.registers_for(&root))).ok();
         Self { at_rest: Some((account, layout)), ..self }
+    }
+
+    /// Keeps the models the running engine registered for the next run ([`RegistrationSource::keep`]).
+    fn keep_registration(&self) -> Result<(), CatalogError> {
+        let (Some((_, layout)), Some((reported_for, models))) = (&self.at_rest, self.generations.offered()) else {
+            return Ok(());
+        };
+        let record = LiveModelsFileAdapter::new(layout, EngineGeneration::new(0));
+        record.keep(&reported_for, &models, &PlatformWriteHardening)
     }
 
     /// What an earlier run left of the models ([`AccountLink::stored_models`]). Starts nothing. Reads
@@ -902,9 +937,15 @@ impl LazyEngine {
         }
     }
 
-    /// Stops the engine of `key` if it would call models the way the account did before, so that the
-    /// request at hand gets one that does not. An engine that still has work keeps running, whoever
-    /// asks: `true` then.
+    /// The user took a folder back that was open for good. The engine that runs keeps its fence and what it
+    /// works on; the next request that finds it idle replaces it.
+    pub fn folder_taken_back(&self) {
+        self.activator.folder_taken_back();
+    }
+
+    /// Stops the engine of `key` if it would call models the way the account did before, or write where the
+    /// user no longer lets it, so that the request at hand gets one that does not. An engine that still has
+    /// work keeps running, whoever asks: `true` then.
     fn outdated_at_work(&self, key: &ResourceKey) -> bool {
         let Some((_, generation, instance)) = self.generations.of_key(key) else { return false };
         // Whether anything holds it is decided as it is stopped, so no work gets in between.
@@ -1529,9 +1570,14 @@ impl LazyEngine {
         self.generations.next.fetch_max(generation.get().saturating_add(1), Ordering::SeqCst);
     }
 
-    /// The models and tools the running interactive engine registered.
+    /// The models and tools the running interactive engine registered. One of an earlier account may still be
+    /// ending; it says nothing for the account now.
     pub fn registration(&self) -> Option<Result<EngineModelsSnapshot, CatalogError>> {
-        self.generations.latest().as_ref().map(|(_, facts)| facts.clone())
+        let current = KeyPart::Known(AccountEpoch::new(self.account_epoch.load(Ordering::SeqCst)));
+        let instances = self.generations.instances();
+        let latest = self.generations.latest();
+        let (generation, facts) = latest.as_ref()?;
+        (instances.get(generation)?.key.base().account_epoch == current).then(|| facts.clone())
     }
 
     /// The generation of the interactive engine that runs now.
@@ -1663,6 +1709,10 @@ impl LazyRegistration {
 impl RegistrationSource for LazyRegistration {
     fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
         self.engine.registration().unwrap_or_else(|| self.at_rest.snapshot())
+    }
+
+    fn keep(&self) -> Result<(), CatalogError> {
+        self.engine.keep_registration()
     }
 }
 

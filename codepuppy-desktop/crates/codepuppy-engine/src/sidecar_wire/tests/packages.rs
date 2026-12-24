@@ -81,7 +81,7 @@ fn the_engine_reports_and_reads_a_consent_to_a_skill_but_never_gives_one() {
     ]
     .map(|reply| answered(KIND, request(Value::Null), &HostReply::SkillConsent(reply)));
     let read = in_typescript(
-        "import { createSkillConsentRequester } from './src/main/skill-consent-message'\n\
+        "import { createSkillConsentRequester } from './host/main/skill-consent-message'\n\
          console.log(JSON.stringify(await Promise.all(input.map((reply) => {\n\
            const requester = createSkillConsentRequester(({ id }) => queueMicrotask(() => requester.receive({ ...reply, id })))\n\
            return requester.host.command({ action: 'read' })\n\
@@ -147,7 +147,7 @@ fn a_package_manager_request_is_read_whole_and_may_be_answered_with_a_lease() {
     assert_eq!(sent[0]["result"]["lease"]["shellPrivateInput"], json!({ "fd": 3, "data": "736563726574" }));
     // The bridge hands the extension the bytes themselves, which its parser insists on.
     let read = in_typescript(
-        "import { parsePackageManagerControlReply } from './src/main/codepuppy-sidecar-messages'\n\
+        "import { parsePackageManagerControlReply } from './host/main/codepuppy-sidecar-messages'\n\
          const input3 = input[0].result.lease.shellPrivateInput\n\
          const refused = parsePackageManagerControlReply(input[0]) === undefined\n\
          input3.data = new Uint8Array(Buffer.from(input3.data, 'hex'))\n\

@@ -30,7 +30,7 @@
 // 声明,否则 config 咽喉会把它们当成解释不了的叶子拦下 —— 声明的意义是「我知道这条通路存在」。
 //
 // 第五处不在 ext(`#1296`,REQ-157 的另一半):ui-mac 主进程经 `cfg.instructions` 注入的
-// `codepuppy-identity.md` / `codepuppy-behavior.md`(`packages/ui-mac/src/main/codepuppy-config-injection.ts` 的
+// `codepuppy-identity.md` / `codepuppy-behavior.md`(`packages/ext/host/main/codepuppy-config-injection.ts` 的
 // `addInstruction` 两处)。引擎 `session/instruction.ts:135-150` 按路径读盘、`Instruction.system()` 给每份加一行
 // `Instructions from: <path>` 后交给 `llm/request.ts:63-70` 拼进 system 段 —— 与 agent prompt 同一格。
 // 登记簿是**同一份**(票面明令不造第二本):这里直接 import ui-mac 那两个**零依赖**的内容模块
@@ -56,12 +56,12 @@
 // alpha 的);REQ-063 用户经导入门放进 `<codepuppy-root>/instructions/*.md` 的字(用户的);skills 正文与
 // MCP 工具表(别人的字);ui-mac 写进 agent 与顶层 permission 的动词、`hidden` / `disable` / `enabled` 布尔(不是字)。
 
-import { CODEPUPPY_AGENT_TEXT, type CodePuppyAgentText } from "../../ui-mac/src/main/codepuppy-agents"
-import { CODEPUPPY_BEHAVIOR_MD } from "../../ui-mac/src/main/codepuppy-behavior"
-import { buildCodePuppyIdentity, type CodePuppyCapabilities } from "../../ui-mac/src/main/codepuppy-identity"
-import { COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_PERMISSION_NOTES, COMPUTER_USE_SERVER_INSTRUCTIONS, COMPUTER_USE_UNREACHABLE_NOTE } from "../../ui-mac/src/shared/computer-use-service"
+import { CODEPUPPY_AGENT_TEXT, type CodePuppyAgentText } from "../host/main/codepuppy-agents"
+import { CODEPUPPY_BEHAVIOR_MD } from "../host/main/codepuppy-behavior"
+import { buildCodePuppyIdentity, type CodePuppyCapabilities } from "../host/main/codepuppy-identity"
+import { COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_PERMISSION_NOTES, COMPUTER_USE_SERVER_INSTRUCTIONS, COMPUTER_USE_UNREACHABLE_NOTE } from "../host/shared/computer-use-service"
 import { CLOUD_NATIVE_TOOLS } from "../../schema/src/codepuppy-cloud-tools"
-import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../host/shared/project-hidden-dir"
 import {
   CODEPUPPY_DOCS_DESCRIPTION,
   CODEPUPPY_DOCS_PROMPT,

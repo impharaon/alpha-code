@@ -1,6 +1,6 @@
 //! Platform adapter: the only crate allowed OS-conditional compilation and `std::os` (E5).
 //! It performs operating-system mechanics and never decides product rules or retries.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::path::PathBuf;
 
@@ -20,10 +20,13 @@ pub mod packaging;
 pub mod process;
 pub mod proxy;
 pub mod pty;
+pub mod redaction;
 pub mod release_manifest;
+pub mod repository;
 pub mod signature;
 pub mod single_instance;
 mod subprocess;
+pub mod system;
 pub mod wake;
 pub mod web_surface;
 
@@ -42,7 +45,9 @@ pub use fence::{
     CompiledSeatbeltProfile, FenceCompileError, FencePolicySpec, FenceTarget, SeatbeltCommand, WindowsFenceInput,
     WindowsFenceSpec, WorkspaceCarveOuts, build_windows_fence, compile_seatbelt_profile,
 };
-pub use filesystem::{DEFAULT_PREVIEW_CHUNK_BYTES, PlatformPreviewReader, PlatformWorkspaceFs, restat_directory};
+pub use filesystem::{
+    DEFAULT_PREVIEW_CHUNK_BYTES, PlatformFolderGit, PlatformPreviewReader, PlatformWorkspaceFs, restat_directory,
+};
 pub use fs_identity::{
     ContainedFile, ContainmentError, DirectoryIdentity, contained_file, digest_contained_file, directory_identity,
     resolve_contained_file,
@@ -61,7 +66,7 @@ pub use packaging::{
     LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, own_executable, packaged_resources,
 };
 pub use process::{
-    ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
+    ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
 };
 pub use proxy::{
     EgressDecision, EgressDecisionPort, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict, LoopbackEndpoint,
@@ -71,8 +76,12 @@ pub use pty::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySiz
 pub use release_manifest::{
     ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError, verify_release_manifest,
 };
+pub use repository::VersionControl;
 pub use signature::{CatalogSignatureVerifier, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES, ed25519_spki_der};
-pub use single_instance::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
+pub use single_instance::{
+    ArrivedLaunch, HandedLaunch, InstanceClaim, LaunchReceipt, PendingLaunch, RootOwnership, RunningInstance,
+    claim_instance, claim_root,
+};
 pub use wake::{DEFAULT_WAKE_THRESHOLD, WakeDetector};
 pub use web_surface::{
     ManagedWebSurfaceCarrier, NativeWebViewBackend, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfacePolicy,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Runs a built candidate the way a computer without a checkout does, and says what it saw:
 //
-//   bun scripts/native-package/verify-candidate.ts --bundle <…/CodePuppyNative.app> [--evidence <folder>]
+//   bun scripts/native-package/verify-candidate.ts --bundle "<…/Code Puppy.app>" [--evidence <folder>]
 //
 // Nothing is unpacked or run before the release beside the bundle verifies: its signature under its trust, its bill and the digest of
 // every file of it and of the bundle (`openCandidate`). What is run then is not the bundle but the application taken out of the archive beside it, in a folder of its own with an empty
@@ -12,30 +12,29 @@
 // beside it for the G10 gate.
 import { Database } from "bun:sqlite"
 import { execFileSync } from "node:child_process"
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { release } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { bundleFiles, machineFolders } from "./build-candidate"
+import { filesBelow } from "./build-candidate"
 import {
-  APP_BUNDLE,
-  BUNDLE_IDS,
+  APP_IDS,
+  DATA_ROOTS,
   ENGINE_DIRECTORY,
   ENGINE_FILES,
-  EXECUTABLE,
   RUNTIME_MANIFEST,
-  URL_SCHEME,
+  appBundle,
   engineDirectory,
   executable,
-  forbiddenContents,
-  missingContents,
+  processors,
   type BundleFile,
   type Channel,
 } from "./candidate"
+import { smokeProblems } from "./builds"
 import { detachedFolder, developerFolders, openCandidate, unpack } from "./detached"
 import { REPLY, driveEngine } from "./engine-drive"
 import { repository } from "./engine-runtime"
-import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE } from "./release"
+import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES } from "./release"
 
 /** What a data root holds after a start (`crates/codepuppy-storage/src/layout.rs`). */
 const LAYERS = ["settings.json", "config.jsonc", "credentials", "state", "cache", "runtimes", "opencode", "engine-scratch-cwd", "logs"]
@@ -47,27 +46,21 @@ export const problems: string[] = []
 export const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
 
 /** Every library a Mach-O file of the bundle loads. */
-function linked(files: readonly BundleFile[], bundle: string) {
-  const programs = files.filter((file) => file.bytes.length > 4 && [0xfeedfacf, 0xcafebabe].includes(file.bytes.readUInt32LE(0)))
+export function linked(files: readonly BundleFile[], bundle: string) {
+  const programs = files.filter((file) => processors(file.bytes).length > 0)
   const libraries = programs.flatMap((file) => {
-    const own = run("otool", ["-D", join(bundle, file.path)]).trim().split("\n").slice(1)
-    const loaded = run("otool", ["-L", join(bundle, file.path)]).split("\n").slice(1).map((line) => line.trim().split(" (")[0]!)
-    return loaded.filter((name) => name && !own.includes(name)).map((name) => ({ file: file.path, name }))
+    // A line of its own names the file and, where there are several, the processor. What it is called and what it loads follow it.
+    const said = (what: string) => run("otool", ["-arch", "all", what, join(bundle, file.path)]).split("\n").filter((line) => line && !line.endsWith(":"))
+    const own = said("-D")
+    const loaded = said("-L").map((line) => line.trim().split(" (")[0]!)
+    return loaded.filter((name) => !own.includes(name)).map((name) => ({ file: file.path, name }))
   })
-  for (const { file, name } of libraries) expect(/^(\/usr\/lib|\/System\/Library)\//.test(name), `${file} loads ${name}, which is no part of macOS`)
-  return { programs: programs.map((file) => file.path), libraries: [...new Set(libraries.map((library) => library.name))].sort() }
-}
-
-/** What else can be said of the opened bundle without running it: what it holds, its identity and its signature. */
-function inspect(bundle: string, files: readonly BundleFile[]) {
-  problems.push(...missingContents(new Set(files.map((file) => file.path))), ...forbiddenContents(files, machineFolders()))
-  const plist = JSON.parse(run("plutil", ["-convert", "json", "-o", "-", join(bundle, "Contents/Info.plist")]))
-  const channel = (Object.keys(BUNDLE_IDS) as Channel[]).find((name) => BUNDLE_IDS[name] === plist.CFBundleIdentifier)
-  if (!channel) throw new Error(`${plist.CFBundleIdentifier} is the identifier of no channel`)
-  const schemes = plist.CFBundleURLTypes?.flatMap((type: { CFBundleURLSchemes: string[] }) => type.CFBundleURLSchemes)
-  expect(schemes?.join() === URL_SCHEME && plist.CFBundleExecutable === EXECUTABLE, "Info.plist names another scheme or program")
-  run("codesign", ["--verify", "--deep", "--strict", bundle])
-  return channel
+  const outside = libraries.filter(({ name }) => !/^(\/usr\/lib|\/System\/Library)\//.test(name))
+  return {
+    programs: programs.map((file) => file.path),
+    libraries: [...new Set(libraries.map((library) => library.name))].sort(),
+    problems: [...new Set(outside.map(({ file, name }) => `${file} loads ${name}, which is no part of macOS`))],
+  }
 }
 
 interface Seen {
@@ -126,7 +119,7 @@ type Watched = Awaited<ReturnType<ReturnType<typeof watch>["end"]>>
 
 /** A client of the Electron line in the same home, which goes on writing its ledger. */
 function olderClient(home: string, channel: Channel) {
-  const root = join(home, "Library/Application Support", BUNDLE_IDS[channel].replace(".native", ""))
+  const root = join(home, "Library/Application Support", APP_IDS[channel])
   const documents = {
     "default.dat": '{"settings.v3":"{\\"appearance\\":{\\"fontSize\\":22}}"}',
     "settings.json": '{"ui":{"appearance":{"fontSize":22}}}',
@@ -145,7 +138,7 @@ function olderClient(home: string, channel: Channel) {
   return () => {
     clearInterval(writer)
     const changed = Object.entries(documents).filter(([name, text]) => readFileSync(join(root, name), "utf8") !== text)
-    const added = bundleFiles(root).map((file) => file.path).filter((path) => !(path in documents) && !path.startsWith("state/packages.db"))
+    const added = filesBelow(root).map((file) => file.path).filter((path) => !(path in documents) && !path.startsWith("state/packages.db"))
     expect(changed.length === 0 && added.length === 0, `the older client's files changed: ${[...changed.map(([name]) => name), ...added].join(", ")}`)
     const rows = (ledger.query("SELECT COUNT(*) AS count FROM packages").get() as { count: number }).count
     const integrity = (ledger.query("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check
@@ -153,6 +146,17 @@ function olderClient(home: string, channel: Channel) {
     expect(integrity === "ok" && rows === written && written > 0, `the older client's ledger has ${rows} of ${written} rows and says ${integrity}`)
     return { dataRoot: root.slice(home.length + 1), filesChanged: changed.length + added.length, ledgerWritesMeanwhile: written, ledgerIntegrity: integrity }
   }
+}
+
+/** Puts an engine that must not run where the data root of a channel would carry one: its Node leaves a mark and ends. */
+function strayEngine(dataRoot: string) {
+  const at = (name: string) => join(dataRoot, "runtimes/engine", name)
+  for (const file of Object.values(ENGINE_FILES)) {
+    mkdirSync(dirname(at(file)), { recursive: true })
+    writeFileSync(at(file), "{}")
+  }
+  writeFileSync(at(ENGINE_FILES.node), `#!/bin/sh\n: > "$0.ran"\nexit 9\n`, { mode: 0o755 })
+  return () => existsSync(`${at(ENGINE_FILES.node)}.ran`)
 }
 
 /** Reports what a watched run touched that is not its own. */
@@ -181,10 +185,13 @@ export function foreign(what: string, watched: Watched, folder: string, develope
 async function main() {
   const { values } = parseArgs({ options: { bundle: { type: "string" }, evidence: { type: "string" } } })
   if (!values.bundle) throw new Error("--bundle names the application to check")
-  const { bundle, candidate, files, runtime, manifest, published, archive, cargoLock, cargoLockSha256, trusted } = openCandidate(values.bundle)
+  const opened = openCandidate(values.bundle)
+  const { bundle, candidate, files, runtime, manifest, documents, archive, cargoLock, cargoLockSha256, trusted } = opened
+  const { channel } = candidate
   const developer = developerFolders()
-  const channel = inspect(bundle, files)
+  run("codesign", ["--verify", "--deep", "--strict", bundle])
   const links = linked(files, bundle)
+  problems.push(...links.problems)
   if (problems.length > 0) throw new Error(`the candidate is not run:\n${problems.join("\n")}`)
 
   const folder = detachedFolder("native-candidate")
@@ -194,7 +201,7 @@ async function main() {
       return join(folder, name)
     }
     const [home, elsewhere, work, temporary] = ["home", "other-root", "work", "tmp"].map(at) as [string, string, string, string]
-    const app = unpack(bundle, join(folder, "Applications"))
+    const app = unpack(opened, join(folder, "Applications"))
 
     const environment = { HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: temporary, NODE_PATH: "" }
     const sealed = `(version 1)(allow default)${developer.map((path) => `(deny file-read* file-write* (subpath ${JSON.stringify(path)}))`).join("")}`
@@ -207,7 +214,7 @@ async function main() {
     const sealedDesktop = (...args: string[]) => start(["/usr/bin/sandbox-exec", "-p", sealed, executable(app), ...args])
 
     const older = olderClient(home, channel)
-    const dataRoot = join(home, "Library/Application Support", BUNDLE_IDS[channel])
+    const dataRoot = join(home, "Library/Application Support", DATA_ROOTS[channel])
 
     // The seal holds: the same profile refuses the checkout to a program that asks for it.
     const refused = await start(["/usr/bin/sandbox-exec", "-p", sealed, "/bin/cat", join(repository, "package.json")])
@@ -221,19 +228,21 @@ async function main() {
     for (const { code, out, err } of starts) expect(code === 0 && /^headless-smoke surface=\w+ .* elements=[1-9]\d*$/.test(out), `the headless start ended with ${code}: ${out} ${err}`)
     expect(new Set(starts.map((one) => one.out)).size === 1, "a restart draws another window")
 
+    // On a clean data root, and on one that carries an engine of its own.
+    const strayRan = strayEngine(elsewhere)
     const engineWatch = watch(folder)
-    const smoke = await desktop("--engine-smoke")
+    const smokes = []
+    for (const args of [[], ["--data-root", elsewhere]]) smokes.push(await desktop("--engine-smoke", ...args))
     const smokeSeen = foreign("the engine of the desktop", await engineWatch.end(), folder, developer)
-    const entry = join(engineDirectory(app), ENGINE_FILES.entry)
-    const said = smoke.out.match(/^engine-smoke version=(\S+) pid=\d+ stopped=true entry=(.*)$/)
-    expect(smoke.code === 0 && said?.[1] === runtime.engine && said[2] === entry, `the packaged engine did not start: ${smoke.out} ${smoke.err}`)
+    for (const { code, out, err } of smokes) for (const problem of smokeProblems(runtime, engineDirectory(app), out)) expect(false, `${problem} (exit ${code}) ${err}`)
+    expect(smokes.every((one) => one.code === 0) && !strayRan(), "the engine of a data root was started")
     expect(!existsSync(join(dataRoot, "runtimes/engine")), "an engine was put into the data root")
 
     // Everything in the home that was not there before is the channel's own root or the folder for new projects.
-    const made = bundleFiles(home).map((file) => file.path)
+    const made = filesBelow(home).map((file) => file.path)
     const root = dataRoot.slice(home.length + 1)
     const ours = made.filter((path) => path.startsWith(`${root}/`))
-    const strays = made.filter((path) => !path.startsWith(`${root}/`) && !path.startsWith(`${root.replace(".native", "")}/`))
+    const strays = made.filter((path) => !path.startsWith(`${root}/`) && !path.startsWith(`${root.replace(DATA_ROOTS[channel], APP_IDS[channel])}/`))
     expect(strays.length === 0, `files outside of the data root: ${strays.join(", ")}`)
     const layers = [...new Set(ours.map((path) => path.slice(root.length + 1).split("/")[0]!))].sort()
     // Beside `Library` the engine makes one folder for work without a project (ADR-025#workspace). Nothing is in it yet.
@@ -273,7 +282,7 @@ async function main() {
         node: `${ENGINE_DIRECTORY}/${ENGINE_FILES.node}`,
       },
       release: {
-        manifestSha256: new Bun.CryptoHasher("sha256").update(readFileSync(join(published, MANIFEST_FILE))).digest("hex"),
+        manifestSha256: new Bun.CryptoHasher("sha256").update(documents[MANIFEST_FILE]!).digest("hex"),
         sbomSha256: manifest.sbom.sha256,
         /** Where the lock file of the bill is, so that the bill can be made again after the dependencies went on. */
         candidateBuildCommit: runtime.sourceCommit,
@@ -283,11 +292,14 @@ async function main() {
       },
       signing: { manifestKey: "test", developerId: candidate.macSigning.signed, notarized: candidate.macSigning.notarized },
       execution: {
-        installedFrom: archive.slice(published.length + 1),
+        installedFrom: basename(archive),
         headless: { starts: starts.length, exit: Math.max(...starts.map((one) => one.code)), said: starts[0]!.out, developerFolders: "refused by the kernel", ...headlessSeen },
-        engine: { exit: smoke.code, version: said?.[1], entry: `${APP_BUNDLE}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`, ...smokeSeen },
+        engine: {
+          exit: Math.max(...smokes.map((one) => one.code)), starts: smokes.length, version: runtime.engine, node: runtime.node, buildId: runtime.buildId, sdkMode: runtime.sdkMode,
+          entry: `${appBundle(channel)}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`, engineOfTheDataRoot: "not started", ...smokeSeen,
+        },
         session: { ...turn, ...turnSeen },
-        dataRoot: { name: BUNDLE_IDS[channel], layers, homeEntries: entries, filesOutside: strays.length, instructions: { folder: INSTRUCTIONS, files: [IDENTITY, BEHAVIOR], ...instructions } },
+        dataRoot: { name: DATA_ROOTS[channel], layers, homeEntries: entries, filesOutside: strays.length, instructions: { folder: INSTRUCTIONS, files: [IDENTITY, BEHAVIOR], ...instructions } },
         olderClient: beside,
         ownedChildrenAfterExit: headlessSeen.ownedChildrenAfterExit + smokeSeen.ownedChildrenAfterExit + turnSeen.ownedChildrenAfterExit,
       },
@@ -305,8 +317,9 @@ async function main() {
       evidence.platforms = { ...evidence.platforms, "macOS-arm64": facts }
       const samples = join(resolve(values.evidence), SAMPLES)
       mkdirSync(samples, { recursive: true })
-      for (const name of [MANIFEST_FILE, `${MANIFEST_FILE}.sig`, TRUST_FILE, manifest.updater.feeds[0].filename]) cpSync(join(published, name), join(samples, name))
-      cpSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), join(samples, RUNTIME_MANIFEST))
+      // As they were opened: another candidate may stand there by now.
+      for (const [name, bytes] of Object.entries(documents)) writeFileSync(join(samples, name), bytes)
+      writeFileSync(join(samples, RUNTIME_MANIFEST), files.find((file) => file.path === `${ENGINE_DIRECTORY}/${RUNTIME_MANIFEST}`)!.bytes)
       // The bill is made again from it after the dependencies went on and the commit of the candidate was squashed away.
       writeFileSync(join(samples, "Cargo.lock"), cargoLock)
       writeFileSync(file, `${JSON.stringify(evidence, null, 2)}\n`)

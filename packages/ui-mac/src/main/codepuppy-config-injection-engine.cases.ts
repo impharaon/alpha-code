@@ -1,11 +1,11 @@
-import { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } from "./codepuppy-environment"
-import { layoutPaths } from "./user-data-layout"
+import { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } from "../../../ext/host/main/codepuppy-environment"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { setPackageState } from "./packages-store/packages"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 // `#1667`(#1662 L5,基线 §2.7 / §3 S6,裁决书 N3、R17、OOR-1,编排器 U1):注入产物交给真引擎之后,Code Puppy 握着的决定
 // 是否仍由 Code Puppy 决定 —— 每一条都带反向臂:去掉我们的注入或设置,OpenCode 的默认接管,断言随之变红。
 //
@@ -27,7 +27,7 @@ import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 //      显式文件里没有这一条)⇒ A 导入的技能不可用。不看 consent(与 v1 同:ext 的信任门只管 mcp 与 agent 控制字段)。
 //      与 v1 的三处差别(已裁决接受):① 目录在、项目 codepuppy.jsonc 里没写注册,也会加载;② 项目在 skills.paths 里写的其它条目
 //      不生效;③ ext 的项目身份检查不适用 —— 软链照跟,会话位置是 HOME 时读 `~/.codepuppy/skills`。
-// 引擎跑在临时 HOME/XDG 沙箱里(test-component/engine-sandbox.ts),绝不碰 owner 的数据目录。
+// 引擎跑在临时 HOME/XDG 沙箱里(packages/ext/test-fixtures/engine-sandbox.ts),绝不碰 owner 的数据目录。
 //
 // 本文件由同名 `.test.ts` 宿主起一个独立的 `bun test` 子进程来跑(仓内 `*.cases.ts` 惯例):沙箱要把 HOME / XDG_* / TMPDIR
 // 改指临时目录,而上游在模块装载时就按它们算全局根目录 —— 放在独立进程里,既不会被同进程里先装载的上游模块抢先,
@@ -37,21 +37,21 @@ import { ConfigFlag } from "@opencode/schema/config/flag"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { buildEngineServerOptions, ENGINE_RELEASE_CHANNEL } from "./engine-server-options"
-import { withEngineAuthorization } from "./engine-authorization"
-import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "./codepuppy-config-injection"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
+import { buildEngineServerOptions, ENGINE_RELEASE_CHANNEL } from "../../../ext/host/main/engine-server-options"
+import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"
 
 import { watchExplicitSources, writeEngineConfigForFork, writeFactoryConfig } from "./engine-explicit-config"
-import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
-import { PLATFORM_API_KEY_PLACEHOLDER } from "./codepuppy-models"
-import { createSidecarEnv } from "./sidecar-env"
-import type { EngineFetch } from "./in-process-engine"
+import { customProviderSecretName, secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
+import { PLATFORM_API_KEY_PLACEHOLDER } from "../../../ext/host/main/codepuppy-models"
+import { createSidecarEnv } from "../../../ext/host/main/sidecar-env"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
 import { CODEPUPPY_INIT_TEMPLATE, CODEPUPPY_REVIEW_TEMPLATE } from "../../../ext/src/codepuppy-prompts"
 import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { engineGlobalConfigDirectory } from "./engine-paths"
 import { homedir } from "node:os"
-import { engineProjectTrust } from "./engine-project-trust"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 import { allowProject } from "../../test-component/codepuppy-engine"
 import { handOverCredentials } from "../../test-component/credential-table"
 
@@ -157,7 +157,7 @@ async function engineWith(
   modelsFile?: string,
   opts: { filewatcher?: boolean; globalConfig?: Record<string, unknown>; projectConfig?: Record<string, unknown>; allowProject?: boolean } = {},
 ) {
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const slot = engineSlot(sandbox, name)
   // The built-in discovery plugin reads its origin from provider settings; no shared 1234 listener.
   fs.writeFileSync(path.join(codepuppyBootstrap().paths.engineConfigDirectory, "opencode.json"), JSON.stringify({

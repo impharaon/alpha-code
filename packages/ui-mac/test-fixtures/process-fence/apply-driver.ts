@@ -4,7 +4,7 @@
 //
 //   argv: <addonPath> <profileFile> [insideDir] [outsideDir]
 import { readFileSync } from "node:fs"
-import { applyProcessFence } from "../../src/main/process-fence-apply"
+import { applyProcessFence } from "../../../ext/host/main/process-fence-apply"
 
 const [addonPath, profileFile, insideDir, outsideDir] = process.argv.slice(2)
 try {

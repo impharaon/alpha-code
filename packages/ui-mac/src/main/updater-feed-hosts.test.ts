@@ -7,7 +7,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { createUpdaterController, feedHostBackend } from "./updater-controller"
-import { UPDATE_FEED_HOSTS, UPDATE_FEED_OWNER, UPDATE_FEED_REPO } from "./codepuppy-environment"
+import { UPDATE_FEED_HOSTS, UPDATE_FEED_OWNER, UPDATE_FEED_REPO } from "../../../ext/host/main/codepuppy-environment"
 
 const RELAY = "github-hk.codepuppy.cn"
 const DIRECT = "github.com"

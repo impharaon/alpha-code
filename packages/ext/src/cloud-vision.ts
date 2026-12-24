@@ -26,7 +26,7 @@ import type { VideoFrameReference } from "../../schema/src/codepuppy-video-progr
 import { createHash } from "node:crypto"
 import path from "node:path"
 import type { CloudToolFailureV1 } from "../../schema/src/codepuppy-cloud-tools"
-import type { CloudCallContext } from "../../ui-mac/src/shared/cloud-native-bridge"
+import type { CloudCallContext } from "../host/shared/cloud-native-bridge"
 import type { HubBridge } from "./hub-bridge"
 import {
   contextText,

@@ -20,7 +20,7 @@ use codepuppy_session::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::catalog::LiveModelsFileAdapter;
+use crate::catalog::{LiveModelsFileAdapter, RegistersFor};
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, EngineResponse, ExchangeFailure, NotSentReason};
 use crate::connection::directories::same_directory;
@@ -532,10 +532,11 @@ impl LiveEngineRegistrationSource {
         Self { connection, directory, models_file: None }
     }
 
-    /// Falls back to the governed models file of the engine's data root when a running engine does
-    /// not answer.
-    pub fn with_models_file(self, layout: &ResolvedDataLayout) -> Self {
-        Self { models_file: Some(LiveModelsFileAdapter::new(layout, self.connection.generation())), ..self }
+    /// Falls back to the record an earlier engine left in the data root when a running engine does not
+    /// answer, as long as that one registered its models for what `now` says.
+    pub fn with_models_file(self, layout: &ResolvedDataLayout, now: RegistersFor) -> Self {
+        let record = LiveModelsFileAdapter::new(layout, self.connection.generation()).fitting(now);
+        Self { models_file: Some(record), ..self }
     }
 
     fn read_registered(&self) -> Result<Vec<EngineModelRef>, EngineReadError> {

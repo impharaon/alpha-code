@@ -2,7 +2,7 @@
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { openPackagesStore } from "./index"
-import { layoutPaths } from "../user-data-layout"
+import { layoutPaths } from "../../../../ext/host/main/user-data-layout"
 import { materializePackageTree, recordPackageFiles } from "./trees"
 import { sha256Hex, type TreeNode } from "@codepuppy/kernel"
 

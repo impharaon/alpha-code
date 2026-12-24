@@ -12,7 +12,7 @@ import { join } from "node:path"
 import { mockElectron } from "../../test-component/electron-mock"
 import { writeLauncherFixture } from "../../test-component/connector-launcher-fixture"
 import { hostLauncherPlatform, launcherEntries } from "./connector-launchers"
-import type { CodePuppySidecarOutbound } from "./codepuppy-sidecar-messages"
+import type { CodePuppySidecarOutbound } from "../../../ext/host/main/codepuppy-sidecar-messages"
 
 const appEvents = new EventEmitter()
 let userDataPath = ""
@@ -151,8 +151,8 @@ test("真 host + 真协调器:阶段查询经子进程往返;退出 ⇒ pendingF
   const requests = createHubRequestStages({ log: () => {} })
   const logs: string[] = []
   const canary = "SIDE_CAR_REJECTED_SECRET_CANARY_a23f"
-  let finish!: (outcome: import("../shared/plugin-install").InstallOutcomeV1) => void
-  const installing = new Promise<import("../shared/plugin-install").InstallOutcomeV1>(resolve => { finish = resolve })
+  let finish!: (outcome: import("../../../ext/host/shared/plugin-install").InstallOutcomeV1) => void
+  const installing = new Promise<import("../../../ext/host/shared/plugin-install").InstallOutcomeV1>(resolve => { finish = resolve })
   const host = createCodePuppySidecarHost({ installName: () => undefined, packageAuthorization: async () => ({ ok: false, reason: "not installed" }),
     view: { view: async () => ({ directory: "/w", rows: [], warnings: [] }), viewForAgent: async () => ({ directory: "/w", rows: [], warnings: [] }) },
     requests,
@@ -204,13 +204,13 @@ test("真 host + 真协调器:阶段查询经子进程往返;退出 ⇒ pendingF
 test("#1565 / #1698: fork 的启动文档带 paths.officeMcpManifest,引擎据它认出写策略写下的四条文档工具命令", async () => {
   const { declaredFirstPartyTools } = await import("../../../core/src/mcp/codepuppy-first-party-mcp")
   const { applyMcpWritePolicy } = await import("./ext-mcp-policy")
-  const { CODEPUPPY_OFFICE_CONNECTORS } = await import("../shared/office-advisories")
-  // #1882 R-04:产品 tools.json 只在组装树里;这里用一棵 development-build 树,装进真实样本(fixtures/office-mcp)与真 server.py,
+  const { CODEPUPPY_OFFICE_CONNECTORS } = await import("../../../ext/host/shared/office-advisories")
+  // #1882 R-04:产品 tools.json 只在组装树里;这里用一棵 development-build 树,装进真实样本(packages/ext/test-fixtures/office-mcp)与真 server.py,
   // 写策略与 fork 拿同一个显式资源根。
   const packageDir = mkdtempSync(join(tmpdir(), "codepuppy-sidecar-resources-"))
   const assembled = join(packageDir, "out", "generated-resources")
   mkdirSync(join(assembled, "office-mcp"), { recursive: true })
-  copyFileSync(join(import.meta.dir, "fixtures", "office-mcp", "tools.json"), join(assembled, "office-mcp", "tools.json"))
+  copyFileSync(join(import.meta.dir, "../../../ext/test-fixtures/office-mcp/tools.json"), join(assembled, "office-mcp", "tools.json"))
   copyFileSync(join(import.meta.dir, "..", "..", "resources", "office-mcp", "server.py"), join(assembled, "office-mcp", "server.py"))
   const child = new RecordingChild()
   creditDanglingSweepForSpawn()
@@ -243,7 +243,7 @@ test.skipIf(!hostLauncherPlatform())("#1891: a tampered bundled Node in required
   const resourcesRoot = mkdtempSync(join(tmpdir(), "codepuppy-sidecar-launchers-"))
   await writeLauncherFixture(resourcesRoot, hostLauncherPlatform()!)
   mkdirSync(join(resourcesRoot, "office-mcp"), { recursive: true })
-  copyFileSync(join(import.meta.dir, "fixtures", "office-mcp", "tools.json"), join(resourcesRoot, "office-mcp", "tools.json"))
+  copyFileSync(join(import.meta.dir, "../../../ext/test-fixtures/office-mcp/tools.json"), join(resourcesRoot, "office-mcp", "tools.json"))
   const node = join(resourcesRoot, "connector-launchers", launcherEntries(hostLauncherPlatform()!).node)
   const spawn = (child: RecordingChild, forks: { count: number }) => {
     creditDanglingSweepForSpawn()
@@ -388,9 +388,9 @@ test("#1575: fork 按登录账户 × 本安装写启动文档的 policy.account(
 // hub bridge → parentPort → registerExtIpcHandlers 交回的**生产** codepuppySidecar → main 的 createNativeSources → 账本。
 test("native source sync crosses the production sidecar hook and main host into the ledger", async () => {
   const { registerExtIpcHandlers } = await import("./ext-ipc")
-  const { sidecarNativeSources } = await import("./sidecar-native-sources")
+  const { sidecarNativeSources } = await import("../../../ext/host/main/sidecar-native-sources")
   const { createHubBridge } = await import("../../../ext/src/hub-bridge")
-  const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
+  const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("../../../ext/host/main/codepuppy-environment")
   const { initializePackagesStore, closePackagesStore } = await import("./packages-store/service")
   const { readNativeSources } = await import("./packages-store/native-sources")
   delete process.env.CODEPUPPY_GLOBAL_DIR

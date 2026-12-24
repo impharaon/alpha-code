@@ -22,7 +22,7 @@ test("every direct engine filesystem site has one owner and a reason", () => {
       .map((entry) => join(root, String(entry)))
       .filter((file) => file.endsWith(".ts") && !/\.(?:test|cases|harness|d)\.ts$/.test(file))
   )
-  files.push("packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts")
+  files.push("packages/ext/host/shared/extension-runtime-snapshot-read.ts")
   const sites = files.flatMap(file => scanFileSites(file, readFileSync(join(repo, file), "utf8")))
   const actual = new Set(sites.map(signatureOf))
   const rows = readFileSync(join(repo, ledger), "utf8")

@@ -11,8 +11,8 @@ import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { SANDBOX_EXEC, trialCompileProfile } from "./process-fence-compile"
 import { planConfigFence, planCredentialStores } from "./process-fence-plan"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
-import { credentialLayout } from "./codepuppy-secret-files"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
+import { credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 
 const describeSandbox = process.platform === "darwin" && existsSync(SANDBOX_EXEC) ? describe : describe.skip
 

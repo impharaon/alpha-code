@@ -4,9 +4,9 @@
 //! A press that needs the network, the user's browser or another process goes through three lanes'
 //! work in turn: the host lane says what is needed, the part that waits runs on a lane of its own
 //! without holding the extensions host, and the host lane checks and commits what came back. The
-//! window says it is loading until the last step, and every step's failure is named there.
+//! window says it is loading until the last step, and every step's failure is named there. Each step
+//! carries the [`Press`] it belongs to and answers that one, whatever the window was asked since.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
@@ -14,17 +14,142 @@ use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
 use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_preview::PreviewReadError;
-use codepuppy_storage::PackagesDbError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
-use feature_customization::{ItemRef, OptionKind, OptionRow, OptionValue, SkillRef, option_field};
+use feature_customization::{
+    CustomizationChannel, ItemRef, OptionKind, OptionRow, OptionValue, SkillRef, option_field,
+};
 
 use super::extensions_host::{
-    AskedSkill, ConnectorRuntime, ConnectorTurn, CustomizationServices, InstallStep, ShownFile, Verdict,
+    AskedSkill, AwaitedInstall, ConnectorRuntime, ConnectorTurn, CustomizationServices, ExtensionsLook, InstallEnd,
+    InstallStep, PackageFetch, ShownFile, Verdict,
 };
 use super::local_import::read_import;
+use super::receipts::nothing;
 use super::*;
+use crate::runtime::CacheCounters;
 use crate::windows::PageTextField;
+
+mod capabilities;
+
+/// The extensions ledger and where it opens from; page presses change it on the background lane.
+pub(super) struct ExtensionsScope {
+    host: Arc<Mutex<ExtensionsHost>>,
+    /// The installed packages after the last change, for pages and readers.
+    view: ExtensionsView,
+    /// Which look at the host that is.
+    seen: u64,
+    /// Opens the ledger of a staged start, for the host or for an engine that asks first.
+    restore: Arc<ExtensionsRestore>,
+    /// Opens the ledger again after a data clear.
+    source: PackagesLedgerSource,
+    runtime_snapshot: ExtensionRuntimeSnapshotStore,
+    clock: Arc<dyn ClockPort>,
+    /// When idle connectors were last looked for.
+    swept: Option<MonotonicInstant>,
+    /// The packages whose files are on their way.
+    fetching: usize,
+    /// The presses that wait for an install another one began.
+    joined: Vec<(Press, AwaitedInstall)>,
+    /// What the installed packages offer, for sends.
+    capabilities: CapabilityCache,
+    /// How often a window pressed for something that is answered later.
+    presses: u64,
+}
+
+/// The window-local choices of the Customization Center.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomizationWindow {
+    channel: CustomizationChannel,
+    selected: Option<ItemRef>,
+    /// What the window typed for the options of the selected entry and has not saved, by option.
+    option_drafts: BTreeMap<String, Redacted<String>>,
+    /// The path of a file to import the window typed.
+    import_input: String,
+    /// The presses of the window that are not answered yet, by their number.
+    waiting: BTreeSet<u64>,
+    /// What the last of the others ended in, as the page says it.
+    said: Option<Message>,
+}
+
+impl WindowPart for CustomizationWindow {}
+
+impl CustomizationWindow {
+    pub const fn channel(&self) -> CustomizationChannel {
+        self.channel
+    }
+
+    pub const fn selected(&self) -> Option<&ItemRef> {
+        self.selected.as_ref()
+    }
+
+    /// What the window typed for `option` of the selected entry and has not saved.
+    pub fn option_draft(&self, option: &str) -> Option<&Redacted<String>> {
+        self.option_drafts.get(option)
+    }
+
+    pub fn import_input(&self) -> &str {
+        &self.import_input
+    }
+
+    /// What the page says of the presses of the window: that one is on its way, or what the last ended in.
+    pub fn notice(&self) -> Option<Message> {
+        if self.waiting.is_empty() { self.said } else { Some(Message::CommonLoading) }
+    }
+
+    /// The press `number` came to this. A window that moved on to another channel is not told about the one
+    /// it left, and what it was asked since goes on.
+    fn answer(&mut self, number: u64, message: Option<Message>) {
+        if self.waiting.remove(&number) {
+            self.said = message.or(self.said);
+        }
+    }
+}
+
+/// A press of `window` that is answered by the last of its steps.
+#[derive(Clone, Copy)]
+struct Press {
+    window: WindowId,
+    /// Who was signed in as it was made.
+    account: AccountEpoch,
+    number: u64,
+}
+
+/// What the extensions do for their own receipts.
+pub(super) enum ExtensionsEffect {
+    /// Show the ledger as it is: a change of it did not say how it ended.
+    LookAgain,
+    /// Engines may not have heard that these plugins were switched off.
+    TellAgain(Vec<ConnectorTurn>),
+    /// Something ended that other presses may wait for.
+    AnswerJoined,
+}
+
+/// Opens the extensions ledger of a staged start, once, for whoever needs it first: the host after
+/// its first frame, or an engine that asks about the installed packages before that.
+pub(super) struct ExtensionsRestore {
+    pub(super) due: Mutex<bool>,
+    source: PackagesLedgerSource,
+    snapshot: ExtensionRuntimeSnapshotStore,
+    generation: EngineGeneration,
+    clock: Arc<dyn ClockPort>,
+}
+
+impl ExtensionsRestore {
+    /// Opens, recovers and publishes the ledger into `host` unless that was done. Whoever comes
+    /// meanwhile waits for it.
+    pub(super) fn run(&self, host: &Mutex<ExtensionsHost>) {
+        let mut due = self.due.lock().unwrap_or_else(PoisonError::into_inner);
+        if !std::mem::replace(&mut *due, false) {
+            return;
+        }
+        let ledger = self.source.open();
+        let mut opened = ExtensionsHost::open(ledger, self.snapshot.clone(), self.generation, self.clock.as_ref());
+        let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
+        opened.take_over(&mut held);
+        *held = opened;
+    }
+}
 
 /// How far one step of a press got it.
 enum Step {
@@ -32,39 +157,6 @@ enum Step {
     GoesOn,
     /// It is over, with what the page says about it.
     Ends(Option<Message>),
-}
-
-/// How a window names why its press did nothing. What the ledger could not take is said by the
-/// status line as it always is; what never got that far is refused in the page's own words.
-fn refused(error: CustomizationError) -> HostError {
-    use CustomizationError as E;
-    HostError::OperationRefused(match error {
-        E::AddressRefused | E::Unreachable(_) | E::Answered(_) | E::WrongSize => Message::CustomizationConnectorFailed,
-        E::SecretsMissing | E::AwaitsAuthorization | E::Authorization(_) => Message::CustomizationNeedsAuth,
-        E::Setting(_) => Message::SettingsErrorInvalidInput,
-        E::Import(_) | E::ImportUnread(_) | E::ImportUnfit(_) => Message::CustomizationImportFailed,
-        E::NotConnected(_)
-        | E::WrongContent
-        | E::CatalogUntrusted(_)
-        | E::CatalogUnreadable(_)
-        | E::Ledger(PackagesDbError::ChannelRollback)
-        | E::NotOffered
-        | E::Withdrawn
-        | E::ConsentChanged
-        | E::RequestGone
-        | E::Refused(_)
-        | E::Archive(_)
-        | E::HostCode(_)
-        | E::NothingToAuthorize
-        | E::ConnectionRecord(_)
-        | E::Untestable => Message::AutomationRunFailed,
-        kept @ (E::LedgerUnavailable(_)
-        | E::Ledger(_)
-        | E::SnapshotUnpublished
-        | E::Supervisor(_)
-        | E::Domain(_)
-        | E::FilesUnwritten(_)) => return HostError::Customization(kept),
-    })
 }
 
 /// The least time between two looks at the idle connectors.
@@ -77,36 +169,360 @@ pub(super) const fn language(locale: Locale) -> &'static str {
     }
 }
 
+/// What `act` came to, and what is installed after it.
+fn act_and_look<T>(host: &Mutex<ExtensionsHost>, act: impl FnOnce(&mut ExtensionsHost) -> T) -> (T, ExtensionsLook) {
+    let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
+    (act(&mut host), host.look())
+}
+
+impl ExtensionsScope {
+    /// Opens the ledger `packages`, which holds nothing yet in a staged start.
+    pub(super) fn start(
+        packages: crate::composition::PackagesLedger,
+        source: PackagesLedgerSource,
+        runtime_snapshot: ExtensionRuntimeSnapshotStore,
+        generation: EngineGeneration,
+        clock: Arc<dyn ClockPort>,
+        is_staged: bool,
+    ) -> Self {
+        let host = ExtensionsHost::open(packages, runtime_snapshot.clone(), generation, clock.as_ref());
+        let restore = ExtensionsRestore {
+            due: Mutex::new(is_staged),
+            source: source.clone(),
+            snapshot: runtime_snapshot.clone(),
+            generation,
+            clock: Arc::clone(&clock),
+        };
+        Self {
+            view: host.view(),
+            seen: 0,
+            host: Arc::new(Mutex::new(host)),
+            restore: Arc::new(restore),
+            source,
+            runtime_snapshot,
+            clock,
+            swept: None,
+            fetching: 0,
+            joined: Vec::new(),
+            capabilities: CapabilityCache::default(),
+            presses: 0,
+        }
+    }
+
+    /// The extensions host, which its lanes and the engines share.
+    pub(super) const fn shared(&self) -> &Arc<Mutex<ExtensionsHost>> {
+        &self.host
+    }
+
+    pub(super) const fn restorer(&self) -> &Arc<ExtensionsRestore> {
+        &self.restore
+    }
+
+    /// The installed packages as every window shows them.
+    pub(super) const fn view(&self) -> &ExtensionsView {
+        &self.view
+    }
+
+    /// Where the ledger of an emptied data root opens from.
+    pub(super) const fn source(&self) -> &PackagesLedgerSource {
+        &self.source
+    }
+
+    pub(super) const fn runtime_snapshot(&self) -> &ExtensionRuntimeSnapshotStore {
+        &self.runtime_snapshot
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ExtensionsHost> {
+        self.host.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shows the installed packages as they are now.
+    fn look_again(&mut self) {
+        let look = self.lock().look();
+        self.show(look);
+    }
+
+    /// The lane for what a plugin needs of the outside besides its files: theirs, or `beside` while those of
+    /// some package are on their way, which can take minutes.
+    const fn outside_lane(&self, beside: LaneName) -> LaneName {
+        if self.fetching == 0 { LaneName::ExtensionIo } else { beside }
+    }
+
+    /// A look at the ledger as it is, for the host lane.
+    fn view_job<T: Send + 'static>(
+        &self,
+        act: impl FnOnce(&mut ExtensionsHost) -> T + Send + 'static,
+        then: impl FnOnce(&mut Own<'_, Self>, T) -> Option<HostError> + Send + 'static,
+    ) -> Job<Self> {
+        let host = Arc::clone(&self.host);
+        Job::on(LaneName::Host, move || {
+            let (found, look) = act_and_look(&host, act);
+            let settle: Settle<Self> = Box::new(move |own, _, _| {
+                own.show(look);
+                then(own, found)
+            });
+            settle
+        })
+    }
+
+    /// One step of `press` on the host lane: `act` reads or changes the extensions host, the page shows what
+    /// it left, and `then` goes on from there.
+    fn step<T: Send + 'static>(
+        &self,
+        press: Press,
+        act: impl FnOnce(&mut ExtensionsHost, &dyn ClockPort) -> Result<T, CustomizationError> + Send + 'static,
+        then: impl FnOnce(&mut Own<'_, Self>, T, &mut Effects) -> Step + Send + 'static,
+    ) -> Job<Self> {
+        let (host, clock) = (Arc::clone(&self.host), Arc::clone(&self.clock));
+        press.job(LaneName::Host, move || {
+            let (result, look) = act_and_look(&host, |host| act(host, clock.as_ref()));
+            Box::new(move |own, standing, effects| {
+                own.show(look);
+                own.settle_step(press, result, standing, effects, then)
+            })
+        })
+    }
+
+    /// Asks the window of `press` first, or fetches a package and installs it: `begin` says which.
+    fn install_job(
+        &self,
+        press: Press,
+        begin: impl FnOnce(&mut ExtensionsHost) -> Result<InstallStep, CustomizationError> + Send + 'static,
+    ) -> Job<Self> {
+        self.step(
+            press,
+            move |host, _| begin(host),
+            move |own, step, effects| match step {
+                InstallStep::Fetch(fetch) => {
+                    effects.go_on(own.fetch_job(press, fetch));
+                    Step::GoesOn
+                }
+                InstallStep::OnItsWay(install) => {
+                    own.joined.push((press, install));
+                    // It may have ended since.
+                    effects.settle(ExtensionsEffect::AnswerJoined);
+                    Step::GoesOn
+                }
+                InstallStep::AwaitsConsent | InstallStep::IsThere => Step::Ends(None),
+            },
+        )
+    }
+
+    /// Fetches the files of a package on the lane that may wait for them, then commits the install in the
+    /// order of the ledger's changes.
+    fn fetch_job(&mut self, press: Press, fetch: Box<PackageFetch>) -> Job<Self> {
+        self.fetching += 1;
+        let fetch = press.job(LaneName::ExtensionIo, move || {
+            let result = fetch.run();
+            Box::new(move |own, standing, effects| {
+                own.fetching -= 1;
+                own.settle_step(press, result, standing, effects, move |own, files, effects| {
+                    let install = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+                        host.install_files(files, clock.now_utc())
+                    };
+                    effects.go_on(own.step(press, install, |_, (), _| Step::Ends(None)));
+                    Step::GoesOn
+                })
+            })
+        });
+        fetch.if_lost(move |own, _, _| {
+            own.fetching -= 1;
+            own.answer(press, None);
+        })
+    }
+}
+
+impl Press {
+    /// A step of this press. All of them are for the account that was signed in as it was made; the press is
+    /// over when one is lost.
+    fn job(
+        self,
+        lane: LaneName,
+        work: impl FnOnce() -> Settle<ExtensionsScope> + Send + 'static,
+    ) -> Job<ExtensionsScope> {
+        let job = Job::on(lane, work).asked_in(self.window).within(&[Scope::Account]);
+        job.if_lost(move |own, _, _| own.answer(self, None))
+    }
+
+    /// A step of this press that waits for something outside this process, on `lane`. The extensions host is
+    /// not held.
+    fn outside<T: Send + 'static>(
+        self,
+        lane: LaneName,
+        work: impl FnOnce() -> Result<T, CustomizationError> + Send + 'static,
+        then: impl FnOnce(&mut Own<'_, ExtensionsScope>, T, &mut Effects) -> Step + Send + 'static,
+    ) -> Job<ExtensionsScope> {
+        self.job(lane, move || {
+            let result = work();
+            Box::new(move |own, standing, effects| own.settle_step(self, result, standing, effects, then))
+        })
+    }
+}
+
+impl Own<'_, ExtensionsScope> {
+    /// `window` presses for something that is answered later.
+    fn press(&mut self, window: WindowId, account: AccountEpoch) -> Result<Press, HostError> {
+        let (scope, _) = self.both(window).ok_or(HostError::UnknownWindow)?;
+        scope.presses += 1;
+        Ok(Press { window, account, number: scope.presses })
+    }
+
+    /// Says how `press` went.
+    fn answer(&mut self, press: Press, message: Option<Message>) {
+        if let Some(page) = self.window(press.window) {
+            page.answer(press.number, message);
+        }
+    }
+
+    /// Settles one step of `press`: `then` goes on with what it came to, or the window hears how the press
+    /// ended. A press of an account that has gone ends there and says nothing.
+    fn settle_step<T>(
+        &mut self,
+        press: Press,
+        result: Result<T, CustomizationError>,
+        standing: Standing,
+        effects: &mut Effects,
+        then: impl FnOnce(&mut Self, T, &mut Effects) -> Step,
+    ) -> Option<HostError> {
+        if !self.joined.is_empty() {
+            effects.settle(ExtensionsEffect::AnswerJoined);
+        }
+        let (message, failure) = match result {
+            _ if !standing.is_current() => (None, None),
+            Ok(value) => match then(self, value, effects) {
+                Step::GoesOn => return None,
+                Step::Ends(message) => (message, None),
+            },
+            Err(error) => (None, Some(error.into())),
+        };
+        self.answer(press, message);
+        failure
+    }
+}
+
 impl HostCore {
+    pub(super) fn extensions_effect(&mut self, effect: ExtensionsEffect) -> Result<(), HostError> {
+        match effect {
+            ExtensionsEffect::LookAgain => self.extensions.look_again(),
+            ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
+            ExtensionsEffect::AnswerJoined => self.answer_joined(),
+        }
+        Ok(())
+    }
+
+    /// Tells the presses that wait for an install another one began how it ended, once it did.
+    fn answer_joined(&mut self) {
+        let account = self.account.epoch();
+        for (press, install) in std::mem::take(&mut self.extensions.joined) {
+            let Some(end) = install.end() else {
+                self.extensions.joined.push((press, install));
+                continue;
+            };
+            self.own::<ExtensionsScope>().answer(press, None);
+            if let (InstallEnd::Failed(error), true) = (end, press.account == account) {
+                self.windows.tell(press.window, error.into());
+            }
+            self.kernel.redraw();
+        }
+    }
+
+    /// Drops what windows were asked that are closed by now: nobody answers there.
+    fn drop_unseen_consents(&mut self) {
+        let asked = self.extensions.view.consents.keys();
+        let closed: Vec<_> = asked.copied().filter(|window| !self.windows.contains_key(window)).collect();
+        if !closed.is_empty() {
+            let drop_them = move |host: &mut ExtensionsHost| closed.into_iter().for_each(|it| host.dismiss_consent(it));
+            // A lane that is full is asked again at the next look.
+            self.submit(self.extensions.view_job(drop_them, |_, ()| None)).ok();
+        }
+    }
+
     pub(super) fn extensions_host(&self) -> MutexGuard<'_, ExtensionsHost> {
-        self.extensions.host.lock().unwrap_or_else(PoisonError::into_inner)
+        self.extensions.lock()
+    }
+
+    /// Opens the extensions ledger, recovers it and publishes the runtime snapshot, on the host lane.
+    pub(super) fn open_stored_extensions(&mut self) -> Result<(), TaskSubmitError> {
+        let (host, restore) = (Arc::clone(&self.extensions.host), Arc::clone(&self.extensions.restore));
+        let open = Job::on(LaneName::Host, move || {
+            restore.run(&host);
+            let look = host.lock().unwrap_or_else(PoisonError::into_inner).look();
+            let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
+                own.show(look);
+                None
+            });
+            settle
+        });
+        self.queue(open.if_lost(|_, _, effects| effects.look_again(ExtensionsEffect::LookAgain)))
+    }
+
+    /// [`Self::open_stored_extensions`] on this thread. Off the frame only.
+    pub(super) fn open_extensions_here(&mut self) {
+        self.extensions.restore.run(&self.extensions.host);
+        self.read_extensions_here();
+    }
+
+    /// Reads the installed packages again behind every change that is queued. Whether the lane took it.
+    pub(super) fn reread_extensions(&mut self) -> bool {
+        let read = self.extensions.view_job(|_| (), |_, ()| None);
+        self.submit(read).is_ok()
+    }
+
+    /// [`Self::reread_extensions`] on this thread. Off the frame only.
+    pub(super) fn read_extensions_here(&mut self) {
+        self.extensions.look_again();
+    }
+
+    /// The data root was emptied: `view` is what is installed there now.
+    pub(super) fn extensions_cleared(&mut self, look: ExtensionsLook) {
+        self.extensions.show(look);
+    }
+
+    /// `window` typed `text` as the path of a file to import.
+    pub(super) fn type_import(&mut self, window: WindowId, text: String) {
+        if let Some(page) = self.own::<ExtensionsScope>().window(window) {
+            page.import_input = text;
+        }
+    }
+
+    /// Shows the entry `selected` in `window`, on `channel` when one is named.
+    pub(super) fn show_package(
+        &mut self,
+        window: WindowId,
+        channel: Option<CustomizationChannel>,
+        selected: Option<ItemRef>,
+    ) {
+        if let Some(page) = self.own::<ExtensionsScope>().window(window) {
+            page.channel = channel.unwrap_or(page.channel);
+            page.selected = selected;
+        }
     }
 
     /// Opens the extensions host over `ledger` in place of the one held (whose ledger closes with
     /// it) and shows what it holds. The worker is idle whenever this runs: a data clear finished
     /// every queued job first.
     pub(super) fn reopen_extensions(&mut self, ledger: crate::composition::PackagesLedger) {
-        let generation = self.server.engine_generation;
+        let generation = self.server.generation();
         let snapshot = self.extensions.runtime_snapshot.clone();
-        let mut host = ExtensionsHost::open(ledger, snapshot, generation, self.clock.as_ref());
-        let view = {
+        let mut host = ExtensionsHost::open(ledger, snapshot, generation, self.kernel.clock.as_ref());
+        let look = {
             let mut held = self.extensions_host();
             host.take_over(&mut held);
             *held = host;
-            held.view()
+            held.look()
         };
-        self.show_extensions(view);
+        self.extensions.show(look);
     }
 
     fn reclaim_idle_connectors(&mut self) -> bool {
-        let view = match self.extensions.host.try_lock() {
-            Ok(host) if host.reclaim_idle_connectors() => host.view(),
+        let look = match self.extensions.host.try_lock() {
+            Ok(mut host) if host.reclaim_idle_connectors() => host.look(),
             Ok(_) | Err(_) => return false,
         };
-        let changed = view != self.extensions.view;
+        let changed = look.view != self.extensions.view;
         if changed {
-            self.show_extensions(view);
-            self.generation += 1;
+            self.extensions.show(look);
+            self.kernel.redraw();
         }
         changed
     }
@@ -116,11 +532,14 @@ impl HostCore {
     pub(super) fn sweep_connectors(&mut self) -> bool {
         let settled = self.settle_turned_connectors();
         self.run_connectors_in_opened_folders();
-        let now = self.clock.monotonic();
+        let now = self.kernel.clock.monotonic();
         if self.extensions.swept.is_some_and(|last| now.saturating_elapsed_since(last) < SWEEP_NANOS) {
             return settled;
         }
         self.extensions.swept = Some(now);
+        // An install that was lost on its way ends without a step that says so.
+        self.answer_joined();
+        self.drop_unseen_consents();
         self.tell_left_connectors();
         self.tell_opened_files();
         self.reclaim_idle_connectors() | settled
@@ -130,10 +549,10 @@ impl HostCore {
     /// for, which starts with the first of them. The engine keeps it, restarts it a few times when it
     /// breaks, and ends it with its extension.
     fn tell_opened_files(&mut self) {
-        let Some(engine) = self.server.engine.clone() else { return };
-        let projects = &self.workspace.service.snapshot().open;
+        let Some(engine) = self.server.engine().cloned() else { return };
+        let projects = &self.workspace.snapshot().open;
         let shown = |window| {
-            let pane = self.previews.service.pane(window)?;
+            let pane = self.workspace.pane(window)?;
             let codepuppy_preview::PreviewStatus::Ready(ready) = &pane.status else { return None };
             let Some(PreviewResourceRef::WorkspaceFile { workspace_id, relative_path }) =
                 pane.current().map(|shown| &shown.resource)
@@ -148,16 +567,16 @@ impl HostCore {
         let Ok(mut host) = host.try_lock() else { return };
         let opened = host.opened(&shown);
         if !opened.is_empty() {
-            let work = move || -> HostApply {
+            let tell = move || {
                 for ShownFile { project, path, .. } in opened {
                     let file = conversation_binding::file_attachment(&Path::new(project.as_str()).join(path)).url;
                     if let Ok(open) = PackageLanguageOpen::new(project.as_str(), file) {
                         engine.package_file_opened(open);
                     }
                 }
-                Box::new(|_, _, _| None)
+                nothing::<ExtensionsScope>()
             };
-            if self.submit_lane_work(None, LaneName::Engine, work).is_err() {
+            if self.submit(Job::on(LaneName::Engine, tell)).is_err() {
                 // The next look finds them again.
                 return;
             }
@@ -168,21 +587,21 @@ impl HostCore {
     /// Has the connectors that are on run in the folders the engine has just opened: it knows none of them
     /// by itself (`plugin-local-mcp`).
     fn run_connectors_in_opened_folders(&mut self) {
-        if self.server.news.folders_opened.is_empty() {
+        if self.server.folders_opened().is_empty() {
             return;
         }
         let host = Arc::clone(&self.extensions.host);
         // A busy ledger or a full lane is asked again with the next turn.
         let Ok(held) = host.try_lock() else { return };
-        let tell = held.opened_in(self.server.news.folders_opened.iter().cloned().collect());
+        let tell = held.opened_in(self.server.folders_opened().iter().cloned().collect());
         drop(held);
-        let work = move || -> HostApply {
+        let tell = Job::on(LaneName::Engine, move || {
             let left = tell();
             host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
-            Box::new(|_, _, _| None)
-        };
-        if self.submit_lane_work(None, LaneName::Engine, work).is_ok() {
-            self.server.news.folders_opened.clear();
+            nothing::<ExtensionsScope>()
+        });
+        if self.submit(tell).is_ok() {
+            self.server.connectors_follow();
         }
     }
 
@@ -202,7 +621,9 @@ impl HostCore {
     /// rest. It can grant nothing (`package-disable-pending-mcp-requests`).
     fn settle_turned_connectors(&mut self) -> bool {
         // While a change or a decision is on its way the cards are not what they will be.
-        if self.extensions.view.turned.is_empty() || self.tasks.pending() > 0 {
+        if self.extensions.view.turned.is_empty()
+            || self.kernel.lanes.host.pending() + self.kernel.lanes.decision.pending() > 0
+        {
             return false;
         }
         let host = Arc::clone(&self.extensions.host);
@@ -216,7 +637,7 @@ impl HostCore {
         };
         // A denial releases its whole chat in the engine, so a chat gets one.
         let mut chats = BTreeSet::new();
-        let asked = self.approvals.view.pending.iter().filter(of_one);
+        let asked = self.approvals.view().pending.iter().filter(of_one);
         let denied: Vec<_> =
             asked.filter(|asked| chats.insert(asked.session.clone())).map(PendingApproval::presented).collect();
         drop(held);
@@ -229,13 +650,13 @@ impl HostCore {
         let Ok(mut held) = host.try_lock() else { return true };
         let told = held.turned().is_none_or(|(turned, tell)| {
             let host = Arc::clone(&self.extensions.host);
-            let work = move || -> HostApply {
+            let tell = Job::on(LaneName::Engine, move || {
                 let left = tell();
                 host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
-                Box::new(|_, _, _| None)
-            };
-            let abort = move |core: &mut HostCore, _: &ReceiptTag| core.extensions_host().tell_again(turned);
-            self.submit_lane_work_or(None, LaneName::Engine, abort, work).is_ok()
+                nothing::<ExtensionsScope>()
+            });
+            self.submit(tell.if_lost(move |_, _, effects| effects.look_again(ExtensionsEffect::TellAgain(turned))))
+                .is_ok()
         });
         if told {
             held.told_turned();
@@ -247,14 +668,10 @@ impl HostCore {
     /// Runs an extensions change on the UI thread after the worker finished, and publishes it.
     pub(super) fn extensions_inline<T>(&mut self, act: impl FnOnce(&mut ExtensionsHost, &dyn ClockPort) -> T) -> T {
         self.finish_jobs();
-        let clock = Arc::clone(&self.clock);
-        let (result, view) = {
-            let mut host = self.extensions_host();
-            let result = act(&mut host, clock.as_ref());
-            (result, host.view())
-        };
-        self.show_extensions(view);
-        self.generation += 1;
+        let clock = Arc::clone(&self.kernel.clock);
+        let (result, look) = act_and_look(&self.extensions.host, |host| act(host, clock.as_ref()));
+        self.extensions.show(look);
+        self.kernel.redraw();
         result
     }
 
@@ -266,204 +683,99 @@ impl HostCore {
         removing: Option<ItemRef>,
         act: impl FnOnce(&mut ExtensionsHost, UtcTimestamp) -> Result<(), CustomizationError> + Send + 'static,
     ) -> Result<(), HostError> {
-        let host = Arc::clone(&self.extensions.host);
-        let now = self.clock.now_utc();
-        self.submit_job(Some(window), HostJob::Extensions, move || {
-            let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
-            let result = act(&mut host, now);
+        let now = self.kernel.clock.now_utc();
+        let act = move |host: &mut ExtensionsHost| act(host, now);
+        let change = self.extensions.view_job(act, move |own, result| {
             let removed = removing.filter(|_| result.is_ok());
-            HostOutcome::Extensions { result, removed, view: host.view() }
-        })?;
+            if let Some(page) = own.window(window)
+                && removed.is_some()
+                && page.selected == removed
+            {
+                page.selected = None;
+            }
+            result.err().map(HostError::from)
+        });
+        Ok(self
+            .submit(change.asked_in(window).if_lost(|_, _, effects| effects.look_again(ExtensionsEffect::LookAgain)))?)
+    }
+
+    fn press_in(&mut self, window: WindowId) -> Result<Press, HostError> {
+        let account = self.account.epoch();
+        self.own::<ExtensionsScope>().press(window, account)
+    }
+
+    /// Runs `first`, the first step of `press`. Its window says that it is on its way until it is answered.
+    fn begin_press(&mut self, press: Press, first: Job<ExtensionsScope>) -> Result<(), HostError> {
+        let window = press.window;
+        self.submit(first)?;
+        if let Some(page) = self.own::<ExtensionsScope>().window(window) {
+            page.waiting.insert(press.number);
+            page.said = None;
+        }
         Ok(())
     }
 
-    /// Says how `window`'s press goes. The answer only replaces the loading line the press put there:
-    /// a window that moved on to another channel is not told about the one it left.
-    fn say(&mut self, window: WindowId, message: Option<Message>) {
-        let Some(state) = self.windows.get_mut(&window) else { return };
-        if state.customization.notice.as_deref() == Some(Message::CommonLoading.key()) {
-            state.customization.notice = message.map(|message| message.key().to_owned());
-        }
-    }
-
-    /// Settles one step: the window hears how the press ended, or why it did not go on.
-    fn settle_step(&mut self, window: WindowId, step: Result<Step, HostError>) -> Option<HostError> {
-        match step {
-            Ok(Step::GoesOn) => None,
-            Ok(Step::Ends(message)) => {
-                self.say(window, message);
-                None
-            }
-            Err(error) => {
-                self.say(window, None);
-                Some(error)
-            }
-        }
-    }
-
-    /// One step on the host lane: `act` reads or changes the extensions host, the page shows what it
-    /// left, and `then` goes on from there.
-    fn extensions_step<T: Send + 'static>(
-        &mut self,
-        window: WindowId,
-        act: impl FnOnce(&mut ExtensionsHost, &dyn ClockPort) -> Result<T, CustomizationError> + Send + 'static,
-        then: impl FnOnce(&mut HostCore, T) -> Result<Step, HostError> + Send + 'static,
-    ) -> Result<(), HostError> {
-        let host = Arc::clone(&self.extensions.host);
-        let clock = Arc::clone(&self.clock);
-        let work = move || -> HostApply {
-            let (result, view) = {
-                let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
-                (act(&mut host, clock.as_ref()), host.view())
-            };
-            Box::new(move |core, _, current| {
-                // What changed the identity publishes the view of its own.
-                if current {
-                    core.show_extensions(view);
-                }
-                let step = result.map_err(refused).and_then(|value| then(core, value));
-                core.settle_step(window, step)
-            })
-        };
-        let abort = move |core: &mut HostCore, _: &ReceiptTag| core.say(window, None);
-        Ok(self.submit_lane_work_or(Some(window), LaneName::Host, abort, work)?)
-    }
-
-    /// One step that waits for something outside this process, on `lane`. The extensions host is not
-    /// held. `then` is told whether the identity it was asked under is still the current one.
-    fn outside_step<T: Send + 'static>(
-        &mut self,
-        window: WindowId,
-        lane: LaneName,
-        work: impl FnOnce() -> Result<T, CustomizationError> + Send + 'static,
-        then: impl FnOnce(&mut HostCore, T, bool) -> Result<Step, HostError> + Send + 'static,
-    ) -> Result<(), HostError> {
-        let work = move || -> HostApply {
-            let result = work();
-            Box::new(move |core, _, current| {
-                let step = result.map_err(refused).and_then(|value| then(core, value, current));
-                core.settle_step(window, step)
-            })
-        };
-        let abort = move |core: &mut HostCore, _: &ReceiptTag| core.say(window, None);
-        Ok(self.submit_lane_work_or(Some(window), lane, abort, work)?)
-    }
-
     /// Fetches the published catalog and offers what it lists once it verified.
-    fn refresh_catalog(&mut self, window: WindowId) -> Result<(), HostError> {
-        self.extensions_step(
-            window,
-            |host, _| host.catalog_fetch(),
-            move |core, fetch| {
-                let clock = Arc::clone(&core.clock);
-                core.outside_step(
-                    window,
-                    LaneName::Cloud,
-                    move || fetch.run(clock.as_ref()),
-                    move |core, candidate, _| {
-                        core.extensions_step(
-                            window,
-                            move |host, clock| host.accept_catalog(&candidate, clock),
-                            |_, ()| Ok(Step::Ends(None)),
-                        )?;
-                        Ok(Step::GoesOn)
-                    },
-                )?;
-                Ok(Step::GoesOn)
-            },
-        )
+    fn refresh_catalog(&mut self, press: Press) -> Job<ExtensionsScope> {
+        let ask = |host: &mut ExtensionsHost, _: &dyn ClockPort| host.catalog_fetch();
+        self.extensions.step(press, ask, move |own, fetch, effects| {
+            let (lane, clock) = (own.outside_lane(LaneName::Cloud), Arc::clone(&own.clock));
+            effects.go_on(press.outside(
+                lane,
+                move || fetch.run(clock.as_ref()),
+                move |own, candidate, effects| {
+                    let accept =
+                        move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.accept_catalog(&candidate, clock);
+                    effects.go_on(own.step(press, accept, |_, (), _| Step::Ends(None)));
+                    Step::GoesOn
+                },
+            ));
+            Step::GoesOn
+        })
     }
 
-    /// Goes on with an install `begin` starts: asks the window first, or fetches and installs.
-    fn install(
-        &mut self,
-        window: WindowId,
-        begin: impl FnOnce(&mut ExtensionsHost) -> Result<InstallStep, CustomizationError> + Send + 'static,
-    ) -> Result<(), HostError> {
-        self.extensions_step(
-            window,
-            move |host, clock| match begin(host)? {
-                InstallStep::Ready(files) => host.install_files(*files, clock.now_utc()).map(|()| None),
-                InstallStep::AwaitsConsent => Ok(None),
-                InstallStep::Fetch(fetch) => Ok(Some(fetch)),
-            },
-            move |core, fetch| {
-                let Some(fetch) = fetch else { return Ok(Step::Ends(None)) };
-                core.outside_step(
-                    window,
-                    LaneName::Cloud,
-                    move || fetch.run(),
-                    move |core, files, _| {
-                        core.extensions_step(
-                            window,
-                            move |host, clock| host.install_files(files, clock.now_utc()),
-                            |_, ()| Ok(Step::Ends(None)),
-                        )?;
-                        Ok(Step::GoesOn)
-                    },
-                )?;
-                Ok(Step::GoesOn)
-            },
-        )
+    /// Asks the user to sign in with a connector's service and records what they connected, for the account
+    /// that was signed in as they were asked.
+    fn authorize_connector(&mut self, press: Press, key: PackageKey) -> Job<ExtensionsScope> {
+        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.authorization(&key);
+        self.extensions.step(press, ask, move |_, pending, effects| {
+            let sign_in = move || pending.run();
+            effects.go_on(press.outside(LaneName::ConnectorSignIn, sign_in, move |own, granted, effects| {
+                let record = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+                    host.record_authorization(granted, clock.now_utc())
+                };
+                effects.go_on(own.step(press, record, |_, (), _| Step::Ends(None)));
+                Step::GoesOn
+            }));
+            Step::GoesOn
+        })
     }
 
-    /// Asks the user to sign in with a connector's service and records what they connected.
-    fn authorize_connector(&mut self, window: WindowId, key: PackageKey) -> Result<(), HostError> {
-        self.extensions_step(
-            window,
-            move |host, _| host.authorization(&key),
-            move |core, pending| {
-                core.outside_step(
-                    window,
-                    LaneName::ConnectorSignIn,
-                    move || pending.run(),
-                    move |core, granted, current| {
-                        if !current {
-                            // It was granted to whoever used the app before.
-                            return Ok(Step::Ends(None));
-                        }
-                        core.extensions_step(
-                            window,
-                            move |host, clock| host.record_authorization(granted, clock.now_utc()),
-                            |_, ()| Ok(Step::Ends(None)),
-                        )?;
-                        Ok(Step::GoesOn)
-                    },
-                )?;
-                Ok(Step::GoesOn)
-            },
-        )
-    }
-
-    /// Asks a connector whether it answers and says so in `window`.
-    fn test_connection(&mut self, window: WindowId, key: PackageKey) -> Result<(), HostError> {
+    /// Asks a connector whether it answers and says so in the window that pressed.
+    fn test_connection(&mut self, press: Press, key: PackageKey) -> Job<ExtensionsScope> {
+        let window = press.window;
         let project = self.chat_project(window).map(|(_, workspace, directory)| (workspace, directory));
-        self.extensions_step(
-            window,
-            move |host, _| host.connection_test(&key, window, project.as_ref()),
-            move |core, test| {
-                core.outside_step(
-                    window,
-                    LaneName::Cloud,
-                    move || Ok(test.run()),
-                    move |core, outcome, _| {
-                        core.extensions_step(
-                            window,
-                            move |host, _| host.record_test(outcome),
-                            |_, verdict| {
-                                Ok(Step::Ends(Some(match verdict {
-                                    Verdict::Healthy => Message::CustomizationConnectorHealthy,
-                                    Verdict::NeedsAuth => Message::CustomizationNeedsAuth,
-                                    Verdict::Failed | Verdict::Unknown => Message::CustomizationConnectorFailed,
-                                })))
-                            },
-                        )?;
-                        Ok(Step::GoesOn)
-                    },
-                )?;
-                Ok(Step::GoesOn)
-            },
-        )
+        let ask =
+            move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.connection_test(&key, window, project.as_ref());
+        self.extensions.step(press, ask, move |own, test, effects| {
+            let lane = own.outside_lane(LaneName::Cloud);
+            effects.go_on(press.outside(
+                lane,
+                move || Ok(test.run()),
+                move |own, outcome, effects| {
+                    let record = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.record_test(outcome);
+                    effects.go_on(own.step(press, record, |_, verdict, _| {
+                        Step::Ends(Some(match verdict {
+                            Verdict::Healthy => Message::CustomizationConnectorHealthy,
+                            Verdict::NeedsAuth => Message::CustomizationNeedsAuth,
+                            Verdict::Failed | Verdict::Unknown => Message::CustomizationConnectorFailed,
+                        }))
+                    }));
+                    Step::GoesOn
+                },
+            ));
+            Step::GoesOn
+        })
     }
 
     /// Where a package of `scope` is installed from `window`: a project scope is the project open
@@ -483,10 +795,10 @@ impl HostCore {
     /// some window, as only then the user has let this app into it.
     fn requested_scope(&self, request: &str) -> Result<LedgerScope, HostError> {
         let asked = self.extensions.view.requested.iter().find(|asked| asked.request == request);
-        let Some(directory) = &asked.ok_or_else(|| refused(CustomizationError::RequestGone))?.directory else {
+        let Some(directory) = &asked.ok_or(CustomizationError::RequestGone)?.directory else {
             return Ok(LedgerScope::Global);
         };
-        let open = self.workspace.service.snapshot().open.into_iter().find(|open| open.directory == *directory);
+        let open = self.workspace.snapshot().open.into_iter().find(|open| open.directory == *directory);
         let project = open.ok_or(HostError::NoWorkspace)?.project;
         Ok(LedgerScope::Project { project, path: directory.clone() })
     }
@@ -494,7 +806,7 @@ impl HostCore {
     /// The options of the entry `window` has selected.
     fn selected_options(&self, window: WindowId) -> Option<&[OptionRow]> {
         let state = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Customization)?;
-        let selected = state.customization.selected.as_ref()?;
+        let selected = state.parts.extensions().selected.as_ref()?;
         let mut rows = self.extensions.view.packages.iter().map(|row| (&row.package.key, &row.options));
         rows.find(|(key, _)| key.id == selected.id && key.scope == selected.scope).map(|(_, options)| &**options)
     }
@@ -504,7 +816,7 @@ impl HostCore {
     pub(super) fn option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
         let field = option_field(key)?;
         let row = self.selected_options(window)?.get(field).filter(|row| row.kind != OptionKind::Switch)?;
-        let draft = self.windows.get(&window)?.customization.option_drafts.get(&row.key);
+        let draft = self.windows.get(&window)?.parts.extensions().option_drafts.get(&row.key);
         let text = match (draft, &row.value) {
             (Some(draft), _) => draft.expose_secret().clone(),
             (None, OptionValue::Shown(value)) => value.clone(),
@@ -518,77 +830,59 @@ impl HostCore {
         let Some(key) = self.selected_options(window).and_then(|rows| Some(rows.get(field)?.key.clone())) else {
             return;
         };
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.customization.option_drafts.insert(key, Redacted::new(text));
+        if let Some(page) = self.own::<ExtensionsScope>().window(window) {
+            page.option_drafts.insert(key, Redacted::new(text));
         }
     }
 
-    /// Saves what `window` typed for the options of `item`. The fields keep it until the ledger has it.
-    fn save_options(&mut self, window: WindowId, item: ItemRef) -> Result<(), HostError> {
+    /// Saves what the window of `press` typed for the options of `item`. The fields keep it until the ledger
+    /// has it.
+    fn save_options(&mut self, press: Press, item: ItemRef) -> Result<Job<ExtensionsScope>, HostError> {
+        let window = press.window;
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let typed = state.customization.option_drafts.clone();
+        let typed = state.parts.extensions().option_drafts.clone();
         let key = PackageKey { id: item.id.clone(), scope: item.scope.clone() };
-        self.extensions_step(
-            window,
-            move |host, clock| host.save_options(&key, &typed, clock.now_utc()).map(|()| typed),
-            move |core, saved: BTreeMap<String, Redacted<String>>| {
-                let state = core.windows.get_mut(&window);
-                let shown = state.map(|state| &mut state.customization);
-                if let Some(shown) = shown.filter(|shown| shown.selected.as_ref() == Some(&item)) {
-                    // What was typed since is not saved yet.
-                    shown.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
-                }
-                Ok(Step::Ends(None))
-            },
-        )
+        let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+            host.save_options(&key, &typed, clock.now_utc()).map(|()| typed)
+        };
+        Ok(self.extensions.step(press, save, move |own, saved, _| {
+            if let Some(page) = own.window(window).filter(|page| page.selected.as_ref() == Some(&item)) {
+                // What was typed since is not saved yet.
+                page.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
+            }
+            Step::Ends(None)
+        }))
     }
 
-    /// Reads the file whose path `window` typed and asks there for consent to what it becomes, for all
-    /// projects. The path stays in its field until the file was read.
-    fn import_file(&mut self, window: WindowId) -> Result<(), HostError> {
+    /// Reads the file whose path the window of `press` typed and asks there for consent to what it becomes,
+    /// for all projects. The path stays in its field until the file was read.
+    fn import_file(&mut self, press: Press) -> Result<Job<ExtensionsScope>, HostError> {
+        let window = press.window;
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let typed = state.customization.import_input.clone();
+        let typed = state.parts.extensions().import_input.clone();
         let folder = state.chat.as_ref().map_or("", |chat| chat.directory.as_str());
         let path = Path::new(folder).join(typed.trim());
         if !path.is_absolute() {
-            return Err(refused(CustomizationError::ImportUnread(PreviewReadError::NotFound)));
+            return Err(CustomizationError::ImportUnread(PreviewReadError::NotFound).into());
         }
-        self.outside_step(
-            window,
-            LaneName::Folder,
-            move || read_import(&path),
-            move |core, plugin, _| {
-                let open = core.windows.ids().into_iter().collect();
-                core.install(window, move |host| {
-                    host.request_import(window, &open, plugin, LedgerScope::Global).map(|()| InstallStep::AwaitsConsent)
-                })?;
-                let shown = core.windows.get_mut(&window).map(|state| &mut state.customization);
-                if let Some(shown) = shown.filter(|shown| shown.import_input == typed) {
-                    shown.import_input.clear();
-                }
-                Ok(Step::GoesOn)
-            },
-        )
+        let (lane, read) = (self.extensions.outside_lane(LaneName::Folder), move || read_import(&path));
+        Ok(press.outside(lane, read, move |own, plugin, effects| {
+            let open = own.windows().into_iter().collect();
+            effects.go_on(own.install_job(press, move |host| {
+                host.request_import((window, press.account), &open, plugin, LedgerScope::Global)
+            }));
+            if let Some(page) = own.window(window).filter(|page| page.import_input == typed) {
+                page.import_input.clear();
+            }
+            Step::GoesOn
+        }))
     }
 
     /// The skill the page showed as `shown`, as long as it is that one.
     fn asked_skill(&self, shown: &SkillRef) -> Result<AskedSkill, HostError> {
         let mut asked = self.extensions.view.skills.iter();
         let asked = asked.find(|asked| customization_binding::skill_ref(asked).as_ref() == Some(shown));
-        asked.cloned().ok_or_else(|| refused(CustomizationError::ConsentChanged))
-    }
-
-    /// Runs `press` and shows that it is on its way.
-    fn begin_press(
-        &mut self,
-        window: WindowId,
-        press: impl FnOnce(&mut Self) -> Result<(), HostError>,
-    ) -> Result<(), HostError> {
-        press(self)?;
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.customization.notice = Some(Message::CommonLoading.key().to_owned());
-        }
-        Ok(())
+        asked.cloned().ok_or(CustomizationError::ConsentChanged.into())
     }
 
     pub(super) fn customization_props(
@@ -600,10 +894,10 @@ impl HostCore {
         let asked = self.extensions.view.consents.get(&window);
         customization_binding::props(
             &self.extensions.view,
-            &state.customization,
+            state.parts.extensions(),
             project.as_ref(),
             asked,
-            language(self.locale),
+            language(self.kernel.locale),
         )
     }
 }
@@ -629,27 +923,33 @@ impl DesktopHost {
         let key = |item: ItemRef| PackageKey { id: item.id, scope: item.scope };
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-        core.generation += 1;
+        core.kernel.redraw();
+        let mut own = core.own::<ExtensionsScope>();
+        let page = own.window(window).ok_or(HostError::UnknownWindow)?;
         match action {
             CustomizationAction::SelectChannel(channel) => {
-                let import_input = std::mem::take(&mut state.customization.import_input);
-                state.customization = CustomizationWindow { channel, import_input, ..CustomizationWindow::default() };
+                let import_input = std::mem::take(&mut page.import_input);
+                *page = CustomizationWindow { channel, import_input, ..CustomizationWindow::default() };
             }
             CustomizationAction::Select(item) => {
-                let shown = &mut state.customization;
-                if shown.selected.as_ref() != Some(&item) {
-                    shown.option_drafts.clear();
+                if page.selected.as_ref() != Some(&item) {
+                    page.option_drafts.clear();
                 }
-                shown.selected = Some(item);
+                page.selected = Some(item);
             }
             CustomizationAction::SwitchOption { key, on } => {
-                state.customization.option_drafts.insert(key, Redacted::new(on.to_string()));
+                page.option_drafts.insert(key, Redacted::new(on.to_string()));
             }
             CustomizationAction::SaveOptions(item) => {
-                core.begin_press(window, |core| core.save_options(window, item))?;
+                let press = core.press_in(window)?;
+                let save = core.save_options(press, item)?;
+                core.begin_press(press, save)?;
             }
-            CustomizationAction::Import => core.begin_press(window, |core| core.import_file(window))?,
+            CustomizationAction::Import => {
+                let press = core.press_in(window)?;
+                let read = core.import_file(press)?;
+                core.begin_press(press, read)?;
+            }
             CustomizationAction::ToggleEnabled { item, enabled } => {
                 let key = key(item);
                 core.extensions_job(window, None, move |host, now| host.set_enabled(&key, enabled, now))?;
@@ -667,21 +967,28 @@ impl DesktopHost {
                 core.extensions_job(window, None, move |host, _| host.reset_quarantine(&item.id))?;
             }
             CustomizationAction::RefreshCatalog => {
-                core.begin_press(window, |core| core.refresh_catalog(window))?;
+                let press = core.press_in(window)?;
+                let refresh = core.refresh_catalog(press);
+                core.begin_press(press, refresh)?;
             }
             CustomizationAction::Install(item) => {
                 let open = core.windows.ids().into_iter().collect();
                 let scope = core.ledger_scope(window, item.scope)?;
-                core.begin_press(window, |core| {
-                    core.install(window, move |host| host.request_install(window, &open, &item.id, scope))
-                })?;
+                let press = core.press_in(window)?;
+                let by = (window, press.account);
+                let begin = move |host: &mut ExtensionsHost| host.request_install(by, &open, &item.id, scope);
+                let install = core.extensions.install_job(press, begin);
+                core.begin_press(press, install)?;
             }
             CustomizationAction::AllowConsent(item) => {
                 // What the window shows is what is agreed to, and nothing that took its place since.
                 let shown = core.extensions.view.consents.get(&window).filter(|asked| asked.key == key(item));
                 let digest = shown.map(|asked| asked.definition.digest);
-                let digest = digest.ok_or_else(|| refused(CustomizationError::ConsentChanged))?;
-                core.begin_press(window, |core| core.install(window, move |host| host.allow_consent(window, &digest)))?;
+                let digest = digest.ok_or(CustomizationError::ConsentChanged)?;
+                let press = core.press_in(window)?;
+                let by = (window, press.account);
+                let install = core.extensions.install_job(press, move |host| host.allow_consent(by, &digest));
+                core.begin_press(press, install)?;
             }
             CustomizationAction::DismissConsent => {
                 core.extensions_job(window, None, move |host, _| {
@@ -691,9 +998,10 @@ impl DesktopHost {
             }
             CustomizationAction::ConfirmInstall(request) => {
                 let scope = core.requested_scope(&request)?;
-                core.begin_press(window, |core| {
-                    core.install(window, move |host| host.confirm_request(&request, scope))
-                })?;
+                let press = core.press_in(window)?;
+                let begin = move |host: &mut ExtensionsHost| host.confirm_request(&request, scope, press.account);
+                let install = core.extensions.install_job(press, begin);
+                core.begin_press(press, install)?;
             }
             CustomizationAction::DeclineInstall(request) => {
                 core.extensions_job(window, None, move |host, _| {
@@ -719,10 +1027,14 @@ impl DesktopHost {
                 })?;
             }
             CustomizationAction::AuthorizeConnector(item) => {
-                core.begin_press(window, |core| core.authorize_connector(window, key(item)))?;
+                let press = core.press_in(window)?;
+                let sign_in = core.authorize_connector(press, key(item));
+                core.begin_press(press, sign_in)?;
             }
             CustomizationAction::TestConnection(item) => {
-                core.begin_press(window, |core| core.test_connection(window, key(item)))?;
+                let press = core.press_in(window)?;
+                let test = core.test_connection(press, key(item));
+                core.begin_press(press, test)?;
             }
         }
         Ok(())
@@ -734,28 +1046,16 @@ impl DesktopHost {
     pub fn connect_customization(&self, services: CustomizationServices) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
         let runtime = services.launcher.clone().map(|launcher| {
-            let (clock, ids) = (Arc::clone(&core.clock), Arc::clone(&core.ids));
-            ConnectorRuntime::new(launcher, clock, ids, Arc::clone(&core.diagnostics))
+            let (clock, ids) = (Arc::clone(&core.kernel.clock), Arc::clone(&core.kernel.ids));
+            ConnectorRuntime::new(launcher, clock, ids, Arc::clone(&core.kernel.diagnostics))
         });
-        let host = Arc::clone(&core.extensions.host);
         if core.start.extensions_due() {
             // Nothing is restored yet and no job holds the host; what is restored takes them over.
             core.extensions_host().connect(services, runtime);
             return Ok(());
         }
-        core.submit_lane_work(None, LaneName::Host, move || {
-            let view = {
-                let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
-                host.connect(services, runtime);
-                host.view()
-            };
-            Box::new(move |core, _, current| {
-                if current {
-                    core.show_extensions(view);
-                }
-                None
-            })
-        })?;
+        let connect = core.extensions.view_job(|host| host.connect(services, runtime), |_, ()| None);
+        core.submit(connect)?;
         Ok(())
     }
 
@@ -773,11 +1073,11 @@ impl DesktopHost {
         }
         let open = core.windows.ids().into_iter().collect();
         let scope = core.ledger_scope(window, scope)?;
-        core.begin_press(window, |core| {
-            core.install(window, move |host| {
-                host.request_import(window, &open, plugin, scope).map(|()| InstallStep::AwaitsConsent)
-            })
-        })
+        let press = core.press_in(window)?;
+        let install = core
+            .extensions
+            .install_job(press, move |host| host.request_import((window, press.account), &open, plugin, scope));
+        core.begin_press(press, install)
     }
 
     /// Reclaims connector instances nobody used for their idle limit; their authorization stays.
@@ -840,6 +1140,11 @@ impl DesktopHost {
         self.core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(loaded));
     }
 
+    /// What reading and reusing the capability snapshot cost so far.
+    pub fn capability_counters(&self) -> CacheCounters {
+        self.core.borrow().extensions.capabilities.counters()
+    }
+
     /// What the engine adapter knows about a connector.
     pub fn report_connector(&self, id: PackageId, facts: ConnectorFacts) {
         self.core.borrow_mut().extensions_inline(|host, _| host.report_connector(id, facts));
@@ -855,7 +1160,7 @@ mod tests {
     //! host that runs local connectors.
     //!
     //! Fixtures are published files: packages and their ZIPs of the preinstall seed, the sign-in
-    //! connector of `package:supabase` (`packages/ui-mac/resources/catalog-v2/`) and the kernel's own
+    //! connector of `package:supabase` (`codepuppy-desktop/tests/samples/catalog-v2/`) and the kernel's own
     //! conversion of `obra/superpowers` (`crates/codepuppy-extensions/testdata/`).
 
     use std::collections::HashMap;
@@ -901,16 +1206,18 @@ mod tests {
     use crate::application::extensions_host::{
         CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, applies,
     };
+    use crate::bindings::status::WINDOW_ERROR_KEY;
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
     const NOW: i64 = 1_765_000_000_000;
     const DAY: i64 = 86_400_000;
     const ORIGIN: &str = "https://codepuppy.cn";
-    const SEED: &str = "packages/ui-mac/resources/catalog-v2";
+    const SEED: &str = "codepuppy-desktop/tests/samples/catalog-v2";
     const SERVER: &str = "https://mcp.supabase.com/mcp";
     const TOKEN: &str = "held-by-the-authorizer";
     const GENERATION: EngineGeneration = EngineGeneration::new(1);
+    const ACCOUNT: AccountEpoch = AccountEpoch::new(1);
     /// `idle_reaper.rs`: how long a connection may stay unused.
     const IDLE_MS: u32 = 300_000;
     const PATIENCE: Duration = Duration::from_secs(10);
@@ -976,6 +1283,46 @@ mod tests {
             Offer { definition, zip: read(&zip) }
         }
 
+        /// The next version of [`Self::connector`], with other files.
+        fn next() -> Offer {
+            let seed = json_file(&format!("{SEED}/preinstall-seed.json"));
+            let packages = seed["packages"].as_array().unwrap();
+            let other = packages.iter().find(|package| package["id"] == "package:dev-kit").unwrap();
+            let mut definition = other["manifest"].clone();
+            let first = Self::connector(false).definition;
+            for own in ["id", "name", "source"] {
+                definition[own] = first[own].clone();
+            }
+            let mut connector = first["entries"][0].clone();
+            connector["sourcePath"] = json!("agents/code-reviewer.md");
+            definition["entries"].as_array_mut().unwrap().insert(0, connector);
+            let zip = repo(&format!("{SEED}/{}", other["zipRelPath"].as_str().unwrap()));
+            Offer { definition, zip: read(&zip) }
+        }
+
+        /// A published package that runs code of its own, which the user has to agree to: the files of
+        /// [`superpowers`], as they are in the ZIP.
+        fn with_code() -> Offer {
+            let ConvertedPlugin { definition, files } = superpowers();
+            let long = |value: usize| u32::try_from(value).unwrap().to_le_bytes();
+            let (mut zip, mut listed) = (Vec::new(), Vec::new());
+            for (path, content) in &files {
+                let sizes = [long(content.len()), long(content.len())].concat();
+                let named = [&u16::try_from(path.len()).unwrap().to_le_bytes()[..], &[0; 2]].concat();
+                let local = long(zip.len());
+                zip.extend(
+                    [b"PK\x03\x04\x14\0\0\0\0\0", &[0; 8][..], &sizes, &named, path.as_bytes(), content].concat(),
+                );
+                let mode = (0o100_644_u32 << 16).to_le_bytes();
+                let head = [b"PK\x01\x02\x14\x03\x14\0\0\0\0\0", &[0; 8][..], &sizes, &named, &[0; 6]].concat();
+                listed.extend([&head, &mode[..], &local, path.as_bytes()].concat());
+            }
+            let count = u16::try_from(files.len()).unwrap().to_le_bytes();
+            let end = [b"PK\x05\x06\0\0\0\0", &count[..], &count, &long(listed.len()), &long(zip.len()), &[0; 2]];
+            let zip = [&zip, &listed, &end.concat()].map(Vec::as_slice).concat();
+            Offer { definition, zip }
+        }
+
         fn key(&self) -> PackageKey {
             let id = PackageId::new(self.definition["id"].as_str().unwrap()).unwrap();
             PackageKey { id, scope: InstallScope::Global }
@@ -1004,6 +1351,14 @@ mod tests {
     struct Web {
         files: Mutex<HashMap<String, Vec<u8>>>,
         handshakes: AtomicUsize,
+        /// The addresses that were asked, in order.
+        asked: Mutex<Vec<String>>,
+        /// The address that does not answer for as long as it is this one.
+        stalled: Mutex<Option<String>>,
+        /// What the next answer of an address is, and only that one.
+        once: Mutex<HashMap<String, Vec<u8>>>,
+        /// The catalogs, by sequence, that the trust document takes back.
+        revoked: Mutex<Vec<u32>>,
     }
 
     impl Web {
@@ -1011,9 +1366,35 @@ mod tests {
             self.files.lock().unwrap().insert(url.to_owned(), body);
         }
 
+        /// Answers `url` with `body` once, and with what is published there from then on.
+        fn put_once(&self, url: &str, body: Vec<u8>) {
+            self.once.lock().unwrap().insert(url.to_owned(), body);
+        }
+
         fn sign(&self, url: &str, body: Vec<u8>) {
             self.put(&format!("{url}.sig"), signature_of(&body).into_bytes());
             self.put(url, body);
+        }
+
+        /// Whether `url` was asked, and how often.
+        fn times(&self, url: &str) -> usize {
+            self.asked.lock().unwrap().iter().filter(|asked| *asked == url).count()
+        }
+
+        fn stall(&self, url: Option<String>) {
+            *self.stalled.lock().unwrap() = url;
+        }
+
+        /// What the `sequence`-th catalog lists.
+        fn payload(sequence: u32, offers: &[Offer]) -> Vec<u8> {
+            let payload = json!({
+                "schema": "codepuppy.plugin-catalog.v2",
+                "version": format!("2025-12-06.{sequence}"),
+                "generatedAt": format_iso_utc(UtcTimestamp::from_epoch_millis(NOW)),
+                "kernelRevision": 9,
+                "packages": offers.iter().map(Offer::envelope).collect::<Vec<_>>(),
+            });
+            payload.to_string().into_bytes()
         }
 
         /// Publishes the `sequence`-th catalog the way alpha-web does (`catalog-channels.ts`).
@@ -1025,14 +1406,7 @@ mod tests {
             for offer in offers {
                 self.put(&offer.address(), offer.zip.clone());
             }
-            let payload = json!({
-                "schema": "codepuppy.plugin-catalog.v2",
-                "version": version,
-                "generatedAt": iso(NOW),
-                "kernelRevision": 9,
-                "packages": offers.iter().map(Offer::envelope).collect::<Vec<_>>(),
-            });
-            let payload = payload.to_string().into_bytes();
+            let payload = Self::payload(sequence, offers);
             let payload_url = format!("{base}/releases/{version}/catalog.json");
             let digest = |body: &[u8]| Sha256Digest::hash_bytes(body).to_hex();
             let document = |schema: &str, fields: Value| {
@@ -1053,7 +1427,13 @@ mod tests {
                 "notBefore": iso(NOW - DAY),
                 "notAfter": iso(NOW + 300 * DAY),
             });
-            let trust = document("trust", json!({ "keys": [trusted], "revokedTargets": [] }));
+            let revoked = self.revoked.lock().unwrap();
+            let revoked = revoked.iter().map(|sequence| {
+                let sha256 = digest(&Self::payload(*sequence, offers));
+                json!({ "sha256": sha256, "reason": "published by mistake", "revokedAt": iso(NOW) })
+            });
+            let revoked: Vec<_> = revoked.collect();
+            let trust = document("trust", json!({ "keys": [trusted], "revokedTargets": revoked }));
             let advisories = document("advisories", json!({ "records": [] }));
             let target = json!({
                 "catalogVersion": version,
@@ -1098,7 +1478,14 @@ mod tests {
                 });
                 return answer(200, reply.to_string().into_bytes());
             }
-            match self.files.lock().unwrap().get(request.url().as_str()) {
+            let url = request.url().as_str();
+            self.asked.lock().unwrap().push(url.to_owned());
+            let asked = std::time::Instant::now();
+            while self.stalled.lock().unwrap().as_deref() == Some(url) && asked.elapsed() < PATIENCE {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let once = self.once.lock().unwrap().remove(url);
+            match once.as_ref().or(self.files.lock().unwrap().get(url)) {
                 Some(body) => answer(200, body.clone()),
                 None => Err(TransportFailure::Unreachable),
             }
@@ -1403,6 +1790,14 @@ mod tests {
         host(rt).job_error(rt.state.window())
     }
 
+    /// Why the last press failed, as the window says it.
+    fn failure(rt: &Runtime<WindowShell>) -> Option<&'static str> {
+        match host(rt).presented(rt.state.window()).unwrap().find(WINDOW_ERROR_KEY)? {
+            Node::Alert { message, .. } => Some(message),
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn state(rt: &Runtime<WindowShell>, key: &PackageKey) -> Option<PackageRuntimeState> {
         host(rt).package_state(&key.id, &key.scope)
     }
@@ -1453,13 +1848,13 @@ mod tests {
 
         // A connector that waits for its authorization is not asked, and is not called broken.
         press(&mut rt, "customization/detail-test");
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::CustomizationNeedsAuth)));
+        assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
         assert_eq!((notice(&rt), desk.web.handshakes.load(Ordering::SeqCst)), (None, 0));
 
         // A sign-in the user closes authorizes nothing.
         desk.user.closes.store(true, Ordering::SeqCst);
         press(&mut rt, "customization/detail-authorize");
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::CustomizationNeedsAuth)));
+        assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
         assert_eq!((desk.connections(), status(&rt)), (Vec::new(), says(Message::CustomizationNeedsAuth)));
 
         desk.user.closes.store(false, Ordering::SeqCst);
@@ -1513,12 +1908,12 @@ mod tests {
     fn a_catalog_that_cannot_be_fetched_or_verified_is_named_and_the_last_good_one_stays() {
         let desk = Desk::new("refusals");
         let offer = Offer::connector(false);
-        let unreachable = Some(HostError::OperationRefused(Message::CustomizationConnectorFailed));
-        let untrusted = Some(HostError::OperationRefused(Message::AutomationRunFailed));
+        let unreachable = Some(Message::CustomizationConnectorFailed.key());
+        let untrusted = Some(Message::CustomizationCatalogUntrusted.key());
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-connectors");
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), notice(&rt), offered(&rt)), (unreachable, None, Vec::new()));
+        assert_eq!((failure(&rt), notice(&rt), offered(&rt)), (unreachable, None, Vec::new()));
 
         desk.web.publish(2, std::slice::from_ref(&offer));
         press(&mut rt, "customization/refresh");
@@ -1529,22 +1924,23 @@ mod tests {
         let stable = format!("{ORIGIN}/catalog/v2/channels/stable.json");
         desk.web.put(&format!("{stable}.sig"), signature_of(b"another document").into_bytes());
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), notice(&rt), offered(&rt).len()), (untrusted.clone(), None, 1));
+        assert_eq!((failure(&rt), notice(&rt), offered(&rt).len()), (untrusted, None, 1));
 
         // An older publication, signed as it was, is refused by this run and by the next.
         desk.web.publish(1, &[]);
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), offered(&rt).len()), (untrusted.clone(), 1));
+        assert_eq!((failure(&rt), offered(&rt).len()), (untrusted, 1));
 
         // A download that is not the published file installs nothing.
         desk.web.put(&offer.address(), vec![0; offer.zip.len()]);
         press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
-        assert_eq!((error(&rt), notice(&rt), state(&rt, &offer.key())), (untrusted.clone(), None, None));
+        let unverified = Some(Message::CustomizationNotVerified.key());
+        assert_eq!((failure(&rt), notice(&rt), state(&rt, &offer.key())), (unverified, None, None));
         assert!(!desk.tree(&offer.definition).exists());
         drop(rt);
         let mut rt = desk.start();
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), offered(&rt)), (untrusted, Vec::new()));
+        assert_eq!((failure(&rt), offered(&rt)), (untrusted, Vec::new()));
     }
 
     #[test]
@@ -1552,7 +1948,7 @@ mod tests {
         let desk = Desk::new("alone");
         let mut rt = desk.start_alone();
         press(&mut rt, "customization/refresh");
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+        assert_eq!(failure(&rt), Some(Message::AppOperationFailed.key()));
         assert_eq!(notice(&rt), None);
     }
 
@@ -1712,10 +2108,12 @@ mod tests {
                 scope: scope.install_scope(),
             };
             let need = format!("secret:{}", plugin.definition["secrets"][0]["id"].as_str().unwrap());
-            host.request_import(window, &BTreeSet::from([window]), plugin, scope).unwrap();
+            host.request_import((window, ACCOUNT), &BTreeSet::from([window]), plugin, scope).unwrap();
             let digest = host.view().consents[&window].definition.digest;
-            let InstallStep::Ready(files) = host.allow_consent(window, &digest).unwrap() else { panic!("it is here") };
-            host.install_files(*files, now).unwrap();
+            let InstallStep::Fetch(fetch) = host.allow_consent((window, ACCOUNT), &digest).unwrap() else {
+                panic!("it is new")
+            };
+            host.install_files(fetch.run().unwrap(), now).unwrap();
             let typed = BTreeMap::from([(need, Redacted::new(format!("FAKE-{name}")))]);
             host.save_options(&key, &typed, now).unwrap();
             if trusted {
@@ -1754,7 +2152,7 @@ mod tests {
 
         // The engine opens the folder of the project.
         let opens = || {
-            host.core.borrow_mut().server.news.folders_opened.insert(directory.clone());
+            host.core.borrow_mut().server.folder_opened(directory.clone());
             look(&host);
             let turned = std::mem::take(&mut *desk.launcher.turned.lock().unwrap());
             (turned, std::mem::take(&mut *desk.launcher.on.lock().unwrap()))
@@ -1965,7 +2363,7 @@ mod tests {
 
     /// The engine that asks the host in these tests.
     fn engine() -> AskingEngine {
-        AskingEngine { generation: GENERATION, account_epoch: AccountEpoch::new(1), fence: None }
+        AskingEngine { generation: GENERATION, account_epoch: ACCOUNT, fence: None }
     }
 
     /// What the host answers that engine.
@@ -2030,7 +2428,7 @@ mod tests {
         import(&mut rt);
         // Agreeing covers the definition that was shown, not one that took its place.
         let other = Sha256Digest::hash_bytes(b"another definition");
-        let refused = host(&rt).core.borrow().extensions_host().allow_consent(window, &other).err();
+        let refused = host(&rt).core.borrow().extensions_host().allow_consent((window, ACCOUNT), &other).err();
         assert_eq!((refused, state(&rt, &key)), (Some(CustomizationError::ConsentChanged), None));
         press(&mut rt, "customization/consent-allow");
         assert_eq!((self::error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::PendingReload)));
@@ -2072,6 +2470,14 @@ mod tests {
         assert!(matches!(state(&rt, &key), Some(PackageRuntimeState::Quarantined(_))));
         assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(true));
         assert_eq!(begin(&rt, &load), HostCodeBeginReply::Refused(HostCodeError::Quarantined));
+        press(&mut rt, "customization/installed-item");
+        assert_eq!(status(&rt), says(Message::CustomizationQuarantined));
+
+        // The same code asked for once more is the code that broke.
+        import(&mut rt);
+        press(&mut rt, "customization/consent-allow");
+        assert_eq!((self::error(&rt), notice(&rt)), (None, None));
+        assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(true), "installing it lets nothing back in");
         press(&mut rt, "customization/installed-item");
         assert_eq!(status(&rt), says(Message::CustomizationQuarantined));
 
@@ -2282,7 +2688,7 @@ mod tests {
         let broken = ask_to_install(&mut rt, here.clone());
         press(&mut rt, "customization/request-confirm");
         assert_eq!(installed_from_chat(broken), HubInstallReply::refused(HubInstallRefusal::Unavailable));
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+        assert_eq!(failure(&rt), Some(Message::CustomizationNotVerified.key()));
 
         desk.web.put(&offer.address(), offer.zip.clone());
         let asking = ask_to_install(&mut rt, here);
@@ -2291,6 +2697,460 @@ mod tests {
         let (project_id, ..) = host(&rt).core.borrow().chat_project(rt.state.window()).unwrap();
         let key = PackageKey { scope: InstallScope::Project { project_id }, ..offer.key() };
         assert!(state(&rt, &key).is_some() && state(&rt, &offer.key()).is_none(), "only this project");
+    }
+
+    /// How often `key` was installed or updated, by the ledger.
+    fn generation(desk: &Desk, key: &PackageKey) -> Option<u64> {
+        let packages = desk.ledger().installed_packages().unwrap();
+        packages.iter().find(|package| &package.key == key).map(|package| package.generation)
+    }
+
+    /// Lets the host go on until `done`, while something else may still be on its way.
+    fn until(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
+        let waited = std::time::Instant::now();
+        while !done(rt) {
+            assert!(waited.elapsed() < PATIENCE / 2, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+            host(rt).poll_background();
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    /// A start whose connectors page shows what `offers` were published.
+    fn start_offering(desk: &Desk, offers: &[Offer]) -> Runtime<WindowShell> {
+        desk.web.publish(1, offers);
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "customization/refresh");
+        assert_eq!((error(&rt), offered(&rt).len()), (None, offers.len()));
+        rt
+    }
+
+    /// `extensions_host.rs` of design §6.10: the page and a chat that ask for one package ask for one install.
+    #[test]
+    fn a_package_asked_for_on_the_page_and_in_a_chat_is_installed_once() {
+        let desk = Desk::new("page-and-chat");
+        let offer = Offer::connector(false);
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        let everywhere = || install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        let install = action_list_key("customization/catalog", 0, "install");
+
+        // The page installs what a chat waits for: the chat hears so, and nobody is asked about it again.
+        let asking = ask_to_install(&mut rt, everywhere());
+        press(&mut rt, &install);
+        assert_eq!((error(&rt), notice(&rt), generation(&desk, &key)), (None, None, Some(1)));
+        assert!(page(&rt).find("customization/request").is_none(), "it is there already");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+
+        // Asked for once more it is there as it was asked for.
+        let again = host(&rt).core.borrow().extensions_host().request_from_chat(&everywhere(), ACCOUNT).unwrap();
+        assert_eq!(again.wait(Duration::ZERO, || true), Some(true));
+        settle(&mut rt);
+        assert!(page(&rt).find("customization/request").is_none());
+        assert_eq!(generation(&desk, &key), Some(1));
+
+        // Both are on their way when the first of them gets there.
+        press(&mut rt, "customization/installed-item");
+        press(&mut rt, "customization/detail-uninstall");
+        let fetched = desk.web.times(&offer.address());
+        let asking = ask_to_install(&mut rt, everywhere());
+        desk.web.stall(Some(offer.address()));
+        press_only(&mut rt, "customization/request-confirm");
+        until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) > fetched);
+        press_only(&mut rt, &install);
+        desk.web.stall(None);
+        settle(&mut rt);
+        assert_eq!((error(&rt), notice(&rt), generation(&desk, &key)), (None, None, Some(1)));
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+        assert_eq!(desk.web.times(&offer.address()), fetched + 1, "its files are fetched once");
+
+        // For one project it is an install of its own, which the page's for all of them says nothing about.
+        press(&mut rt, "customization/installed-item");
+        press(&mut rt, "customization/detail-uninstall");
+        let asking = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-project"));
+        press(&mut rt, &install);
+        assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
+        assert!(page(&rt).find("customization/request").is_some());
+        press(&mut rt, "customization/installed-item");
+        press(&mut rt, "customization/detail-uninstall");
+        let (project_id, ..) = host(&rt).core.borrow().chat_project(rt.state.window()).unwrap();
+        let key = PackageKey { id: key.id, scope: InstallScope::Project { project_id } };
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::Install(item)).unwrap();
+        settle(&mut rt);
+        assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
+        assert!(page(&rt).find("customization/request").is_none());
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+    }
+
+    /// Who asks for a package.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Asks {
+        /// The page of one of two windows.
+        Page(usize),
+        Chat,
+    }
+
+    /// `extensions_host.rs` of design §6.10: from the first press to its end there is one install of a package
+    /// in one place. Whoever asks for the same meanwhile waits for that one: it is fetched once, nobody is
+    /// asked about it again, and all of them hear of one end. One that failed can be asked for again.
+    #[test]
+    fn whoever_asks_for_a_package_that_is_on_its_way_waits_for_that_one_and_hears_of_its_end() {
+        use Asks::{Chat, Page};
+        let desk = Desk::new("one-install");
+        let offer = Offer::connector(false);
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        let other = host(&rt).open_window(Surface::Customization).window();
+        let windows = [rt.state.window(), other];
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let press_install = |rt: &Runtime<WindowShell>, window: usize| {
+            host(rt).customization_action(windows[window], CustomizationAction::Install(item.clone())).unwrap();
+        };
+        let everywhere = || install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        let mut fetched = 0;
+        for [first, then] in [[Page(0), Chat], [Chat, Page(0)], [Chat, Chat], [Page(0), Page(1)], [Page(0), Page(0)]] {
+            for is_broken in [true, false] {
+                let case = format!("{first:?}, then {then:?}, broken: {is_broken}");
+                if is_broken {
+                    desk.web.put_once(&offer.address(), vec![0; offer.zip.len()]);
+                }
+                desk.web.stall(Some(offer.address()));
+                let mut chats = Vec::new();
+                match first {
+                    Page(window) => press_install(&rt, window),
+                    Chat => {
+                        chats.push(ask_to_install(&mut rt, everywhere()));
+                        press_only(&mut rt, "customization/request-confirm");
+                    }
+                }
+                until(&mut rt, &case, |_| desk.web.times(&offer.address()) > fetched);
+                match then {
+                    Page(window) => press_install(&rt, window),
+                    Chat => {
+                        let answers = host(&rt).sidecar_answers();
+                        let request = SidecarInbound::HubInstall(everywhere());
+                        chats.push(std::thread::spawn(move || answers.answer(&engine(), &request)));
+                    }
+                }
+                let asked = std::time::Instant::now();
+                until(&mut rt, &case, |rt| {
+                    assert!(page(rt).find("customization/request").is_none(), "{case}: nobody is asked again");
+                    asked.elapsed() > Duration::from_millis(150)
+                });
+                desk.web.stall(None);
+                settle(&mut rt);
+
+                fetched += 1;
+                assert_eq!(desk.web.times(&offer.address()), fetched, "{case}: it is fetched once");
+                let refused = HubInstallReply::refused(HubInstallRefusal::Unavailable);
+                let answer = if is_broken { refused } else { HubInstallReply::ACCEPTED };
+                assert!(chats.into_iter().all(|chat| installed_from_chat(chat) == answer), "{case}");
+                assert_eq!(generation(&desk, &key), (!is_broken).then_some(1), "{case}");
+                for (at, window) in windows.into_iter().enumerate() {
+                    let confirmed_here = at == 0 && first == Chat;
+                    let pressed = confirmed_here || [first, then].contains(&Page(at));
+                    let error = host(&rt).job_error(window);
+                    let failed = matches!(error, Some(HostError::Customization(CustomizationError::WrongContent)));
+                    assert_eq!(failed, pressed && is_broken, "{case}: {window:?} says {error:?}");
+                    let said = host(&rt).page(window).unwrap().find("customization/notice").cloned();
+                    assert_eq!(said, None, "{case}: {window:?} waits for nothing");
+                    host(&rt).core.borrow_mut().windows.take_back(window, error);
+                }
+            }
+            let uninstall = CustomizationAction::Uninstall(item.clone());
+            host(&rt).customization_action(windows[0], uninstall).unwrap();
+            settle(&mut rt);
+        }
+    }
+
+    /// An install ends with the account it was for, or when it is lost on its way: nobody waits for that one.
+    #[test]
+    fn an_install_that_cannot_end_any_more_is_begun_anew() {
+        let desk = Desk::new("begun-anew");
+        let offer = Offer::connector(false);
+        let rt = start_offering(&desk, std::slice::from_ref(&offer));
+        let (host, open) = (host(&rt), BTreeSet::from([rt.state.window()]));
+        let core = host.core.borrow();
+        let mut packages = core.extensions_host();
+        let mut begin = |account| {
+            let by = (rt.state.window(), account);
+            packages.request_install(by, &open, &offer.key().id, LedgerScope::Global).unwrap()
+        };
+        let first = begin(ACCOUNT);
+        assert!(matches!(first, InstallStep::Fetch(_)));
+        assert!(matches!(begin(ACCOUNT), InstallStep::OnItsWay(_)));
+        assert!(matches!(begin(AccountEpoch::new(2)), InstallStep::Fetch(_)), "somebody else signed in");
+        drop(first);
+        assert!(matches!(begin(ACCOUNT), InstallStep::Fetch(_)), "it was lost");
+    }
+
+    /// A package that runs code of its own is asked about once, wherever it was asked for: the page that was
+    /// pressed last has the question, and the chat waits for that answer.
+    #[test]
+    fn a_package_that_needs_consent_is_asked_about_once_for_the_page_and_the_chat() {
+        let desk = Desk::new("one-question");
+        let offer = Offer::with_code();
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-packages");
+        press(&mut rt, "customization/refresh");
+        assert_eq!((error(&rt), offered(&rt).len()), (None, 1));
+        let other = host(&rt).open_window(Surface::Customization).window();
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let everywhere = || install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        // The questions about it: of the page of each window, and of the chat.
+        let questions = |rt: &Runtime<WindowShell>| {
+            let is_asked = |window, key| host(rt).page(window).is_some_and(|page| page.find(key).is_some());
+            let own = rt.state.window();
+            [
+                is_asked(own, "customization/consent"),
+                is_asked(other, "customization/consent"),
+                is_asked(own, "customization/request"),
+            ]
+        };
+
+        // The chat first, and then both pages.
+        let asking = ask_to_install(&mut rt, everywhere());
+        assert_eq!(questions(&rt), [false, false, true]);
+        host(&rt).customization_action(other, CustomizationAction::Install(item.clone())).unwrap();
+        settle(&mut rt);
+        assert_eq!(questions(&rt), [false, true, false]);
+        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        assert_eq!(questions(&rt), [true, false, false]);
+        assert!(!asking.is_finished() && !on_record(&desk, &key));
+        press(&mut rt, "customization/consent-dismiss");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::refused(HubInstallRefusal::Unavailable));
+        assert_eq!((questions(&rt), error(&rt), on_record(&desk, &key)), ([false; 3], None, false));
+
+        // A page first, and then the chat. A window that closes takes its question along.
+        host(&rt).customization_action(other, CustomizationAction::Install(item)).unwrap();
+        settle(&mut rt);
+        let ask = |rt: &Runtime<WindowShell>| {
+            let (answers, request) = (host(rt).sidecar_answers(), SidecarInbound::HubInstall(everywhere()));
+            std::thread::spawn(move || answers.answer(&engine(), &request))
+        };
+        let asking = ask(&rt);
+        let asked = std::time::Instant::now();
+        until(&mut rt, "nobody is asked again", |rt| {
+            assert_eq!(questions(rt), [false, true, false]);
+            asked.elapsed() > Duration::from_millis(150)
+        });
+        host(&rt).close_window(other);
+        desk.clock.advance_millis(1_001);
+        until(&mut rt, "the chat waits for a window that is gone", |_| asking.is_finished());
+        assert_eq!(installed_from_chat(asking), HubInstallReply::refused(HubInstallRefusal::Unavailable));
+
+        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        let asking = ask(&rt);
+        let asked = std::time::Instant::now();
+        until(&mut rt, "nobody is asked again", |_| asked.elapsed() > Duration::from_millis(150));
+        press(&mut rt, "customization/consent-allow");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+        assert_eq!((questions(&rt), error(&rt)), ([false; 3], None));
+        assert_eq!((generation(&desk, &key), desk.web.times(&offer.address())), (Some(1), 1));
+    }
+
+    #[test]
+    fn a_slow_download_holds_up_no_decision_and_nothing_else_of_the_page() {
+        let desk = Desk::new("slow-download");
+        let offer = Offer::connector(false);
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-project").unwrap();
+        let notes = notes_in(&rt, "prj_notes", &folder, true);
+        settle(&mut rt);
+        waits_in(&host(&rt), "apr_1", "ses_a", "notes:find", Some(&folder));
+
+        desk.web.stall(Some(offer.address()));
+        press_only(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) == 1);
+        // A package is switched off and what waits in it decided, and the catalog is read again.
+        let window = rt.state.window();
+        let item = ItemRef { id: notes.id.clone(), scope: notes.scope.clone() };
+        let off = CustomizationAction::ToggleEnabled { item, enabled: false };
+        host(&rt).customization_action(window, off).unwrap();
+        until(&mut rt, "a decision waits for the download", |rt| {
+            state(rt, &notes) == Some(PackageRuntimeState::Disabled) && !desk.replies.0.lock().unwrap().is_empty()
+        });
+        let published = format!("{ORIGIN}/catalog/v2/channels/stable.json");
+        let read = desk.web.times(&published);
+        host(&rt).customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
+        until(&mut rt, "the catalog waits for the download", |_| desk.web.times(&published) > read);
+        assert_eq!(state(&rt, &offer.key()), None, "it is still on its way");
+
+        desk.web.stall(None);
+        settle(&mut rt);
+        assert_eq!((error(&rt), generation(&desk, &offer.key())), (None, Some(1)));
+
+        // With the package there, the lane is free again for what else the page reads.
+        let read = desk.web.times(&published);
+        desk.web.stall(Some(published.clone()));
+        host(&rt).customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
+        until(&mut rt, "the catalog is not read again", |_| desk.web.times(&published) > read);
+        assert_eq!(host(&rt).runtime_diagnostics().lane_loads()["extension-io"].running, 1);
+        desk.web.stall(None);
+        settle(&mut rt);
+    }
+
+    /// Whoever holds the extensions host, an engine that asks or a decision, waits for no file.
+    #[test]
+    fn the_files_of_a_package_are_checked_and_unpacked_without_the_extensions_host() {
+        let desk = Desk::new("unpacked-outside");
+        let offer = Offer::connector(false);
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        desk.web.stall(Some(offer.address()));
+        press_only(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) == 1);
+
+        let (extensions, file) = (Arc::clone(&host(&rt).core.borrow().extensions.host), desk.tree(&offer.definition));
+        let held = extensions.lock().unwrap();
+        desk.web.stall(None);
+        let waited = std::time::Instant::now();
+        while !file.join("README.md").exists() {
+            assert!(waited.elapsed() < PATIENCE / 2, "nothing is unpacked while the host is held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!held.view().packages.iter().any(|row| row.package.key == offer.key()), "and nothing is installed");
+        drop(held);
+        settle(&mut rt);
+        assert_eq!((error(&rt), generation(&desk, &offer.key())), (None, Some(1)));
+    }
+
+    /// Its files, and what it then puts on record, are written before anything is removed, and go along.
+    #[test]
+    fn a_data_clear_waits_for_the_install_that_is_on_its_way_and_takes_it_along() {
+        let desk = Desk::new("clear-beside-install");
+        let offer = Offer::connector(false);
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        desk.web.stall(Some(offer.address()));
+        press_only(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) == 1);
+
+        host(&rt).settings_action(rt.state.window(), SettingsAction::ClearData).unwrap();
+        let pressed = std::time::Instant::now();
+        until(&mut rt, "the clear goes on", |rt| {
+            let phase = host(rt).clear_phase();
+            assert!(matches!(phase, ClearPhase::Quiescing { .. }), "files are still on their way: {phase:?}");
+            pressed.elapsed() > Duration::from_millis(100)
+        });
+        desk.web.stall(None);
+        until(&mut rt, "the clear", |rt| matches!(host(rt).clear_phase(), ClearPhase::Completed { .. }));
+        settle(&mut rt);
+        assert_eq!((error(&rt), state(&rt, &offer.key())), (None, None));
+        let left = on_record(&desk, &offer.key()) || desk.tree(&offer.definition).exists();
+        assert!(!left, "nothing of it is written again");
+    }
+
+    #[test]
+    fn a_package_the_user_removed_while_its_next_version_was_on_its_way_stays_removed() {
+        let desk = Desk::new("removed-on-the-way");
+        let (offer, next) = (Offer::connector(false), Offer::next());
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        desk.web.publish(2, std::slice::from_ref(&next));
+        press(&mut rt, "customization/refresh");
+        assert_eq!((error(&rt), offered(&rt).len()), (None, 1));
+
+        for by_chat in [false, true] {
+            let fetched = desk.web.times(&next.address());
+            let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+            let asking = by_chat.then(|| ask_to_install(&mut rt, request));
+            desk.web.stall(Some(next.address()));
+            if by_chat {
+                press_only(&mut rt, "customization/request-confirm");
+            } else {
+                press_only(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+            }
+            until(&mut rt, "it is not asked for", |_| desk.web.times(&next.address()) > fetched);
+            let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+            host(&rt).customization_action(rt.state.window(), CustomizationAction::Uninstall(item)).unwrap();
+            until(&mut rt, "it is not removed", |rt| state(rt, &key).is_none());
+            desk.web.stall(None);
+            settle(&mut rt);
+            assert_eq!((error(&rt), notice(&rt)), (None, None), "the user removed it: nothing failed");
+            assert_eq!((state(&rt, &key), generation(&desk, &key)), (None, None), "by chat: {by_chat}");
+            assert!(!desk.tree(&next.definition).exists(), "nor are its files left");
+            if let Some(asking) = asking {
+                assert_eq!(installed_from_chat(asking), HubInstallReply::refused(HubInstallRefusal::Unavailable));
+            }
+
+            // Asked for after that, it is installed.
+            press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+            assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
+            press(&mut rt, "customization/installed-item");
+            press(&mut rt, "customization/detail-uninstall");
+            // The version before is there again, to be replaced once more.
+            desk.web.publish(if by_chat { 5 } else { 3 }, std::slice::from_ref(&offer));
+            press(&mut rt, "customization/refresh");
+            press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+            desk.web.publish(if by_chat { 6 } else { 4 }, std::slice::from_ref(&next));
+            press(&mut rt, "customization/refresh");
+            assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
+        }
+    }
+
+    #[test]
+    fn a_catalog_that_is_taken_back_offers_nothing_more_and_ends_what_is_on_its_way() {
+        let desk = Desk::new("revoked");
+        let offer = Offer::connector(false);
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        let window = rt.state.window();
+        let begun = {
+            let host = host(&rt);
+            let core = host.core.borrow();
+            let (by, open) = ((window, ACCOUNT), BTreeSet::from([window]));
+            core.extensions_host().request_install(by, &open, &key.id, LedgerScope::Global).unwrap()
+        };
+        let InstallStep::Fetch(fetch) = begun else { panic!("it runs no code of its own") };
+        let files = fetch.run().unwrap();
+
+        *desk.web.revoked.lock().unwrap() = vec![1, 2];
+        desk.web.publish(2, std::slice::from_ref(&offer));
+        press(&mut rt, "customization/refresh");
+        assert_eq!(failure(&rt), Some(Message::CustomizationCatalogUntrusted.key()));
+        assert_eq!(offered(&rt), Vec::<String>::new(), "nobody vouches for it any more");
+        let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        let asked = host(&rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT).err();
+        assert_eq!(asked, Some(HubInstallRefusal::Unavailable), "nor in a chat");
+        let late =
+            host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.install_files(files, clock.now_utc()));
+        assert_eq!((late, state(&rt, &key)), (Err(CustomizationError::Withdrawn), None));
+
+        // The next catalog is vouched for again.
+        desk.web.publish(3, std::slice::from_ref(&offer));
+        press(&mut rt, "customization/refresh");
+        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
+    }
+
+    #[test]
+    fn an_install_the_app_ended_in_before_its_commit_leaves_nothing_and_can_be_asked_for_again() {
+        let desk = Desk::new("ended-on-the-way");
+        let offer = Offer::connector(false);
+        let (key, tree) = (offer.key(), desk.tree(&offer.definition));
+        let rt = start_offering(&desk, std::slice::from_ref(&offer));
+        let window = rt.state.window();
+        let begun = {
+            let host = host(&rt);
+            let core = host.core.borrow();
+            let (by, open) = ((window, ACCOUNT), BTreeSet::from([window]));
+            core.extensions_host().request_install(by, &open, &key.id, LedgerScope::Global).unwrap()
+        };
+        let InstallStep::Fetch(fetch) = begun else { panic!("it runs no code of its own") };
+        let files = fetch.run().unwrap();
+        assert!(tree.join("README.md").exists());
+        drop((files, rt));
+
+        let mut rt = desk.start();
+        assert_eq!((state(&rt, &key), desk.published_package(&key), generation(&desk, &key)), (None, None, None));
+        assert!(!tree.exists(), "what was unpacked is gone");
+        install_connector(&mut rt);
+        assert_eq!((state(&rt, &key), generation(&desk, &key)), (Some(PackageRuntimeState::NeedsAuth), Some(1)));
     }
 
     /// The engine gives up on an answer long before a user has to have decided.
@@ -2304,15 +3164,15 @@ mod tests {
         press(&mut rt, "customization/tab-connectors");
         press(&mut rt, "customization/refresh");
         let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
-        let first = host(&rt).core.borrow().extensions_host().request_from_chat(&request).unwrap();
+        let first = host(&rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT).unwrap();
         assert_eq!(first.wait(Duration::ZERO, || true), None, "not decided is not declined");
         // Asked again meanwhile: it is the same question.
-        let again = host(&rt).core.borrow().extensions_host().request_from_chat(&request).unwrap();
+        let again = host(&rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT).unwrap();
         host(&rt).core.borrow().extensions_host().decline_request("install_0001");
         assert_eq!((first.wait(PATIENCE, || true), again.wait(PATIENCE, || true)), (Some(false), Some(false)));
 
         let asking = ask_to_install(&mut rt, request);
-        let shut = Arc::clone(&host(&rt).core.borrow().answering).shut();
+        let shut = Arc::clone(host(&rt).core.borrow().cloud.answering()).shut();
         assert!(shut.drained(std::time::Instant::now() + PATIENCE), "the clear does not wait for the user");
         assert_eq!(installed_from_chat(asking), HubInstallReply::refused(HubInstallRefusal::Unavailable));
         drop(shut);
@@ -2524,15 +3384,16 @@ mod tests {
         let missing = desk.root.join("other-tool/no-such.json");
         type_text(&mut rt, IMPORT_INPUT_KEY, missing.to_str().unwrap());
         press(&mut rt, IMPORT_KEY);
-        let failed = Some(HostError::OperationRefused(Message::CustomizationImportFailed));
-        assert_eq!((error(&rt), field(&rt, IMPORT_INPUT_KEY).as_deref()), (failed.clone(), missing.to_str()));
+        let gone = Some(Message::WorkspaceFileGone.key());
+        assert_eq!((failure(&rt), field(&rt, IMPORT_INPUT_KEY).as_deref()), (gone, missing.to_str()));
         assert!(page(&rt).find("customization/consent").is_none());
 
         // The same field, a file that is there, and no server in it.
         write_durable(&missing, b"{ \"theme\": \"dark\" }", Confidentiality::Ordinary, &PlatformWriteHardening)
             .unwrap();
         press(&mut rt, IMPORT_KEY);
-        assert_eq!((error(&rt), page(&rt).find("customization/consent").is_none()), (failed, true));
+        let failed = Some(Message::CustomizationImportFailed.key());
+        assert_eq!((failure(&rt), page(&rt).find("customization/consent").is_none()), (failed, true));
         write_durable(
             &missing,
             br#"{ "notes": { "command": "./notes" } }"#,
@@ -2567,8 +3428,8 @@ mod tests {
         type_text(&mut rt, option_input(0), "/tmp/a");
         type_text(&mut rt, option_input(1), "x");
         press(&mut rt, OPTIONS_SAVE);
-        let refused = Some(HostError::OperationRefused(Message::SettingsErrorInvalidInput));
-        assert_eq!((error(&rt), options(&desk)), (refused, json!({})));
+        let refused = Some(Message::SettingsErrorInvalidInput.key());
+        assert_eq!((failure(&rt), options(&desk)), (refused, json!({})));
         assert_eq!(field(&rt, option_input(1)).as_deref(), Some("20x"), "it can be corrected");
 
         // Another entry of the page has fields of its own.

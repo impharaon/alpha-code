@@ -1,5 +1,5 @@
-import { configureUserDataPath } from "./user-data-path"
-import { layoutPaths } from "./user-data-layout"
+import { configureUserDataPath } from "../../../ext/host/main/user-data-path"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 // REQ-153 #1266 / #1267 —— 「推理」徽标 ⇔ 引擎实际带推理参数,**双向**、走桌面可达路径、用真引擎判。
 //
 // 上一道闸(codepuppy-models.test.ts,#1236)判的是「徽标集合 == 注入 `reasoning:true` 的集合」——
@@ -30,13 +30,13 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import type { ModelInfo as ModelV2Info } from "../shared/engine-types"
-import type { EffectiveCatalog } from "../shared/codepuppy-model-types"
+import type { EffectiveCatalog } from "../../../ext/host/shared/codepuppy-model-types"
 import { buildModelPickerRows, type ModelPickerRow } from "../renderer/codepuppy-ui/model-picker-core"
 import { buildPromptRequest } from "../renderer/codepuppy-ui/composer-state"
-import { buildCodePuppyModelConfig, getModelCatalog } from "./codepuppy-models"
-import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
+import { buildCodePuppyModelConfig, getModelCatalog } from "../../../ext/host/main/codepuppy-models"
+import { pinAppliedCatalog, writeCatalogSnapshot } from "../../../ext/host/main/codepuppy-live-allowlist"
 import { v4Snapshot } from "../../test-component/effective-catalog.fixture"
-import { secretFilePath } from "./codepuppy-secret-files"
+import { secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
 
 const CASES = path.join(import.meta.dir, "codepuppy-reasoning-badge-parity.engine.cases.ts")
 

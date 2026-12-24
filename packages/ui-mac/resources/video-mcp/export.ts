@@ -2,14 +2,14 @@ import { constants } from "node:fs"
 import { copyFile, link, lstat, open, rename, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import path from "node:path"
-import { projectDirectoryIdentity } from "../../src/shared/project-directory-identity"
+import { projectDirectoryIdentity } from "../../../ext/host/shared/project-directory-identity"
 import {
   foldedArtifactNameKey,
   reserveArtifactSavedName,
   resolveProjectArtifactPath,
   sanitizeArtifactName,
 } from "../../src/shared/project-artifact-path"
-import type { TranscriptSegment } from "./contracts"
+import type { TranscriptSegment } from "../../../ext/host/video-mcp/contracts"
 import { fail, type VideoRuntime } from "./runtime"
 import type { Source } from "./source"
 

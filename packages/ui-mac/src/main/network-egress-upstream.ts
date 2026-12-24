@@ -3,12 +3,12 @@ import dns from "node:dns/promises"
 import type { LookupAddress } from "node:dns"
 import http from "node:http"
 import https from "node:https"
-import type { Destination } from "../shared/network-egress-wire"
+import type { Destination } from "../../../ext/host/shared/network-egress-wire"
 import { admitEgressPass, isFakeIpAddress, isNonPublicEgressAddress } from "./network-egress-grants"
 import { isLoopbackHost } from "./network-egress-registry"
-import { SIDECAR_EGRESS_NO_PROXY, type EgressProxyEnvV1 } from "./sidecar-env"
+import { SIDECAR_EGRESS_NO_PROXY, type EgressProxyEnvV1 } from "../../../ext/host/main/sidecar-env"
 
-export type { EgressProxyEnvV1 } from "./sidecar-env"
+export type { EgressProxyEnvV1 } from "../../../ext/host/main/sidecar-env"
 
 export type UpstreamProxyDecision =
   | { kind: "env"; httpsProxy?: string; httpProxy?: string; allProxy?: string }

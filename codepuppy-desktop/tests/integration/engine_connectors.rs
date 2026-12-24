@@ -50,7 +50,7 @@ use serde_json::Value;
 
 const PACKAGE: &str = "package:notes";
 const ADDRESS: &str = "https://notes.example/mcp";
-/// `NEUTRALIZED_MCP_SERVER` of `packages/ui-mac/src/main/mcp-default-deny.ts`: the extension switches off
+/// `NEUTRALIZED_MCP_SERVER` of `packages/ext/host/main/mcp-default-deny.ts`: the extension switches off
 /// whatever points there.
 const NOWHERE: &str = "http://127.0.0.1:1/codepuppy-mcp-disabled";
 

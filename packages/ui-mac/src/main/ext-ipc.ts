@@ -19,7 +19,7 @@ import { engineClient } from "./engine-client"
 import { pluginsLoaded } from "../shared/engine-plugins-loaded"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
-import { projectExecutableRows, projectNativeRows, projectTrustDialogCopy } from "./codepuppy-ext-trust"
+import { projectExecutableRows, projectNativeRows, projectTrustDialogCopy } from "../../../ext/host/main/codepuppy-ext-trust"
 
 
 // Extension Hub IPC handlers (main process). Mirrors ipc.ts's ipcMain.handle pattern. Three thin
@@ -29,20 +29,20 @@ import { projectExecutableRows, projectNativeRows, projectTrustDialogCopy } from
 
 import { listAdvisoryBlockedFacts, makeAdvisoryGate } from "./ext-advisory-gate"
 import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron"
-import { devSwitch } from "./env-injection-guard"
+import { devSwitch } from "../../../ext/host/main/env-injection-guard"
 import fs from "node:fs"
 import { homedir, release as osRelease, tmpdir } from "node:os"
 import { sanitizeTransportError } from "./codepuppy-artifact-download"
 import path from "node:path"
-import { extensionsGranted, hasExtensionsDecision, listProjectExecutables } from "./codepuppy-ext-trust"
+import { extensionsGranted, hasExtensionsDecision, listProjectExecutables } from "../../../ext/host/main/codepuppy-ext-trust"
 
-import { projectTrustIdentity, readProjectTrustEntry } from "./project-trust-truth"
+import { projectTrustIdentity, readProjectTrustEntry } from "../../../ext/host/main/project-trust-truth"
 import { recordProjectTrustDecision } from "./project-trust-truth-write"
 import { projectIpcHandler, resolveProjectIpcEntry, withProjectIpcEntryIdentity } from "./ext-project-entry"
 import type { InstalledPackagesResultV1, ProjectMcpState } from "../preload/types"
-import type { EngineConnection } from "./engine-authorization"
+import type { EngineConnection } from "../../../ext/host/main/engine-authorization"
 
-import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { codepuppyGlobalRoot } from "../../../ext/host/main/engine-config-truth"
 import { listInstalls } from "./packages-store/queries"
 
 
@@ -69,7 +69,7 @@ import { detectExternalSources, discoverExternalCandidates, importSelectedCandid
 import { verifyCatalogSnapshot, type DecodedCatalog, type SignedCatalogSnapshot } from "./catalog-channels"
 import bundledSnapshot from "../../resources/catalog-v2/snapshot.json"
 import type { Catalog } from "../renderer/extensions/catalog-types"
-import { assertCodePuppyEnvironmentIdentity, getCodePuppyEnvironment } from "./codepuppy-environment"
+import { assertCodePuppyEnvironmentIdentity, getCodePuppyEnvironment } from "../../../ext/host/main/codepuppy-environment"
 import { createInventoryQuery } from "./ext-inventory"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
 import { decodeCatalogInstallIntent, decodeSetStateIntent, decodeUninstallIntent, installCatalog, setInstallStateByKey, setPackageStateV1, uninstallByKey } from "./ext-install-planner"
@@ -93,19 +93,19 @@ import {
   type InstallResult,
   type PackageActionResult,
   type PackageScopeKey,
-} from "../shared/extension-status-projection"
+} from "../../../ext/host/shared/extension-status-projection"
 import { createReloadCoordinator, ledgerDelta, reloadRequestFromIpc, skillContentReload, type LedgerPackage } from "./reload-coordinator"
 import { bindConnectorWorkspace } from "./connector-workspace-binding"
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
-import { isHubRequestId, type HubDiagnosticEntry } from "./codepuppy-sidecar-messages"
+import { isHubRequestId, type HubDiagnosticEntry } from "../../../ext/host/main/codepuppy-sidecar-messages"
 import { packageVersionFromRecordsV1 } from "./packages-store/queries"
 
 import { projectScopeIdentity } from "./packages-store/queries"
 import { createNativeSources } from "./native-sources"
 import { decodeHubEntityRef, packageEntityDetail } from "./hub-entity-detail"
 import type { HubEntityDetailResultV1 } from "../shared/hub-entity-detail"
-import { desktopUserDataPath } from "./user-data-path"
-import type { NativeSourceRowsResultV1 } from "../shared/native-source-view"
+import { desktopUserDataPath } from "../../../ext/host/main/user-data-path"
+import type { NativeSourceRowsResultV1 } from "../../../ext/host/shared/native-source-view"
 
 
 
@@ -123,10 +123,10 @@ import { locatedFiles } from "./plugin-command-fence"
 import { capturedPluginAdmission, createSourceInstaller, installCatalogFromSource, installedConnectorDeclaration } from "./install-from-source"
 import { createPackageDeclarationResolver } from "./package-declarations"
 import { connectorAttemptsOf, createManagedMcpConvergence, extensionTargetsOf, managedMcpNamesOf, packageMcpNamesFor } from "./package-mcp-activation"
-import { credentialsPublished } from "./sidecar-credentials"
+import { credentialsPublished } from "../../../ext/host/main/sidecar-credentials"
 
 
-import { isInstallOutcomeV1, packageRemoteHosts, type InstallRequestV1 } from "../shared/plugin-install"
+import { isInstallOutcomeV1, packageRemoteHosts, type InstallRequestV1 } from "../../../ext/host/shared/plugin-install"
 
 
 
@@ -140,7 +140,7 @@ function checkRuntime(tool: unknown, command: unknown): Promise<{ ok: boolean }>
 
 /** registryChannel:冻结环境快照的 registry 通道(REQ-098 #302),由 composition root(index.ts)
  *  注入 —— IPC handler 与 planner 的 catalog 拉取共用同一份,类型必填(无缺省可静默回落 stable)。 */
-export { secretMaskDiagnosticsIn } from "./codepuppy-sidecar-messages"
+export { secretMaskDiagnosticsIn } from "../../../ext/host/main/codepuppy-sidecar-messages"
 
 export function registerExtIpcHandlers(
   userDataPath: string,
@@ -932,7 +932,7 @@ ipcMain.handle(GATED_WRITE_CHANNELS.uninstallPackage, barrier((packageId: unknow
 
 const hostCodeActions = createHostCodeActions({ userDataPath, sources: pluginSources, catalog: async () => { const result = await packageAdmissionDeps.loadVerifiedCatalog(); if (result.source === "none") throw Error("runtime-unavailable"); return result.catalog } })
 const hostCodeWindows = new Set<number>()
-ipcMain.handle("ext-host-code-preview", async (event: IpcMainInvokeEvent, request: import("../shared/host-code").HostCodePreviewRequest) => {
+ipcMain.handle("ext-host-code-preview", async (event: IpcMainInvokeEvent, request: import("../../../ext/host/shared/host-code").HostCodePreviewRequest) => {
   await ledgerReady
   if (!hostCodeWindows.has(event.sender.id)) {
     hostCodeWindows.add(event.sender.id)
@@ -953,7 +953,7 @@ ipcMain.handle("ext-host-code-view", async (_event: IpcMainInvokeEvent, director
     return supervisor ? { ok: true, value: supervisor.view(typeof directory === "string" ? directory : undefined) } : { ok: false, code: "runtime-unavailable" }
   } catch { return { ok: false, code: "runtime-unavailable" } }
 })
-ipcMain.handle(GATED_WRITE_CHANNELS.hostCodeRecover, async (_event: IpcMainInvokeEvent, request: import("../shared/host-code").HostCodeRecoveryRequest) => {
+ipcMain.handle(GATED_WRITE_CHANNELS.hostCodeRecover, async (_event: IpcMainInvokeEvent, request: import("../../../ext/host/shared/host-code").HostCodeRecoveryRequest) => {
   await ledgerReady
   return hostCodeSupervisor()?.recover(request) ?? { ok: false, code: "runtime-unavailable" }
 })

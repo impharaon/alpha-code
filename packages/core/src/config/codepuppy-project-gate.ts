@@ -6,7 +6,7 @@ export * as CodePuppyProjectGate from "./codepuppy-project-gate.js"
 // 接管的 config.ts 在 `load()` 里调用 begin / document / directory / documents / finish,别的上游文件只调用、不复制逻辑。
 //
 // 未安装(上游 CLI、上游包自己的测试)⇒ 所有函数都不作用,行为与上游逐字节相同(A10)。Code Puppy 唯一的引擎入口
-// packages/ui-mac/engine/engine-embed.ts 在 `start()` 之前 install(契约 C)。
+// packages/ext/engine/engine-embed.ts 在 `start()` 之前 install(契约 C)。
 //
 // 一次配置装载 = 一代:begin() 只读一次信任(A3),同一代里所有决定都用这个值。未允许时:
 //   · 项目 JSON 文档在交给上游归一化之前只留契约 B「未允许」列为生效的键与条目字段(A4,校验前);

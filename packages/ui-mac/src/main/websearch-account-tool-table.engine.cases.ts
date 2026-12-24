@@ -18,7 +18,7 @@ import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { mockElectron } from "../../test-component/electron-mock"
 
 const sandbox = engineSandbox()
@@ -54,7 +54,7 @@ mock.module("./codepuppy-keychain-backend", () => ({
 }))
 const { spawnLocalServer } = await import("./server")
 const { creditDanglingSweepForSpawn, resetDanglingSweepLatchForTests } = await import("./dangling-sweep-latch")
-const { CLOUD_WEB_SEARCH_TOOL_ID } = await import("./cloud-web-search")
+const { CLOUD_WEB_SEARCH_TOOL_ID } = await import("../../../ext/host/main/cloud-web-search")
 const { codepuppyEngine, scriptedModel } = await import("../../test-component/codepuppy-engine")
 const fakeFork = ((_file: string, _args: string[], options: Record<string, unknown>) => (forkCalls.push({ options }), new FakeChild())) as never
 const fakePlanFence = () => ({ profile: "(version 1)\n(allow default)\n(deny file-write*)\n", addonPath: "/nonexistent/codepuppy_fence.node" })

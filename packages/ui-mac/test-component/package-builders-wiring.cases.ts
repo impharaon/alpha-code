@@ -118,7 +118,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   throw new Error(`unexpected fetch: ${url}`)
 }) as typeof fetch
 
-const { initCodePuppyEnvironment, getCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
+const { initCodePuppyEnvironment, getCodePuppyEnvironment } = await import("../../ext/host/main/codepuppy-environment")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 // 前置事实用**生产读法**表述,与 buildMcpTxItems 的闸判据同一对函数 —— 不在测试里另写一份等价链。
 const { readMcpLeafStrict } = await import("../src/main/ext-config")

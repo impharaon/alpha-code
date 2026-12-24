@@ -17,7 +17,7 @@ review_after: 2026-12-29
 updater 事实。必需事实缺失或不一致时 producer **拒绝产出 manifest**(fail hard,无 warning
 通道),发布即被阻断。
 
-- 生产端逻辑:`packages/ui-mac/src/main/release-manifest.ts`(纯裁决,负向测试
+- 生产端逻辑:`scripts/native-package/release-manifest.ts`(纯裁决,负向测试
   `release-manifest.test.ts`)+ `packages/ui-mac/src/main/release-sbom.ts`(SBOM)。
 - CLI:`packages/ui-mac/scripts/release-manifest.ts`(keygen / produce / verify)。
 - Windows CI 硬门:`.github/workflows/codepuppy-windows-build.yml` +

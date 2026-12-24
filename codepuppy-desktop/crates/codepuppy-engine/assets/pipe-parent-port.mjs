@@ -128,7 +128,15 @@ async function announceReady(message) {
   if (message.injectionFailure) console.error("the configuration was not applied:", reason(message.injectionFailure.message))
   try {
     const { version } = await engine("/api/info")
-    notice("ready", { listenUrl: `http://${start.hostname}:${start.port}`, engineVersion: String(version) })
+    // What really runs, as this process has it. A packaged engine says which build it is
+    // (`scripts/native-package/builds.ts`); one of the repository is of none.
+    const build = globalThis[Symbol.for("codepuppy.engine.build")]
+    const runtime = {
+      node: process.versions.node,
+      program: process.execPath,
+      build: build ? { buildId: String(build.buildId), sdkMode: String(build.sdkMode) } : null,
+    }
+    notice("ready", { listenUrl: `http://${start.hostname}:${start.port}`, engineVersion: String(version), runtime })
   } catch (error) {
     fail("engine-not-answering", error)
     process.exit(1)

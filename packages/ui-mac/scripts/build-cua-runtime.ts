@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url"
 import { downloadBuildAsset, type BuildDownloadPin } from "./build-download"
 import { CUA_DRIVER_BUILD_DIR } from "./bundled-runtimes.manifest"
 import { videoBinaryTarget, type LauncherPlatform } from "../src/shared/binary-target"
-import { COMPUTER_USE_DECLARATION_ID, CUA_DRIVER_LICENSE_FILES, CUA_DRIVER_RESOURCE_DIR, cuaDriverExecutable, cuaDriverResourcePath, cuaDriverRuntimeFiles } from "../src/shared/computer-use-service"
+import { COMPUTER_USE_DECLARATION_ID, CUA_DRIVER_LICENSE_FILES, CUA_DRIVER_RESOURCE_DIR, cuaDriverExecutable, cuaDriverResourcePath, cuaDriverRuntimeFiles } from "../../ext/host/shared/computer-use-service"
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 

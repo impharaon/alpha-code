@@ -3,7 +3,7 @@ import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
-import type { HubRequestRecord } from "../src/main/codepuppy-sidecar-messages"
+import type { HubRequestRecord } from "../../ext/host/main/codepuppy-sidecar-messages"
 import type { InstalledPackageV1 } from "../src/preload/types"
 
 GlobalRegistrator.register()

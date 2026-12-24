@@ -11,12 +11,12 @@ import { EventEmitter } from "node:events"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { mockElectron } from "../../test-component/electron-mock"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { buildEngineServerOptions } from "./engine-server-options"
-import { withEngineAuthorization } from "./engine-authorization"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
 import { engineDataDirectory, legacyCredentialImportRefusal, LEGACY_CREDENTIAL_FILE, LEGACY_CREDENTIAL_IMPORT_MIGRATION } from "./engine-legacy-credentials"
-import type { EngineFetch } from "./in-process-engine"
-import { engineProjectTrust } from "./engine-project-trust"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const appEvents = new EventEmitter()
@@ -56,7 +56,7 @@ afterAll(async () => {
 })
 
 async function startOn(slot: ReturnType<typeof engineSlot>) {
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   let fetch: EngineFetch | undefined
   const engine = await startEngine(
     buildEngineServerOptions({

@@ -39,10 +39,10 @@ import {
   resolveMacTargetArch,
   type TargetArch,
 } from "../../scripts/target-arch"
-import { parse, serialize } from "../../scripts/latest-yml"
+import { parse, serialize } from "../../../../scripts/native-package/latest-yml"
 import { nodeTarget } from "../../../cli/src/node/target"
 
-import { keyIdOfSpkiDerB64, verifyReleaseManifestBytes } from "./release-manifest"
+import { keyIdOfSpkiDerB64, verifyReleaseManifestBytes } from "../../../../scripts/native-package/release-manifest"
 
 const packageDir = path.resolve(import.meta.dir, "../..")
 const host = process.arch
@@ -448,7 +448,7 @@ async function packagedResources(opts: { arch: TargetArch; unpack: boolean; mode
   }
   const resources = path.join(dir, "app", "Code Puppy.app", "Contents", "Resources")
   fs.mkdirSync(resources, { recursive: true })
-  fs.cpSync(path.join(import.meta.dir, "fixtures/document-assets"), path.join(resources, "document-assets"), { recursive: true })
+  fs.cpSync(path.join(import.meta.dir, "../../../ext/test-fixtures/document-assets"), path.join(resources, "document-assets"), { recursive: true })
   await writeLauncherFixture(resources, "darwin-arm64")
   const { createPackageWithOptions } = await import(createRequire(require.resolve("electron-builder")).resolve("@electron/asar"))
   await createPackageWithOptions(path.join(dir, "source"), path.join(resources, "app.asar"), opts.unpack ? { unpackDir: ENGINE_ASSETS_DIR } : {})

@@ -1,0 +1,18 @@
+{
+  "schema": "codepuppy.catalog.advisories.v1",
+  "sequence": 6,
+  "publishedAt": "2026-07-13T00:00:00.000Z",
+  "expires": "2036-01-01T00:00:00.000Z",
+  "keyId": "dbb0c64c65385d8483d51a63e7c2019d11c2bf616d255c27c0f80daffb036f36",
+  "records": [
+    {
+      "advisoryId": "adv-vector-withdrawn",
+      "catalogId": "mcp:vector-mcp",
+      "reason": "test vector: false alarm (rationale retained after withdraw)",
+      "publishedAt": "2026-07-01T00:00:00.000Z",
+      "status": "withdrawn",
+      "withdrawnAt": "2026-07-13T00:00:00.000Z",
+      "supersededBy": "adv-nonexistent"
+    }
+  ]
+}

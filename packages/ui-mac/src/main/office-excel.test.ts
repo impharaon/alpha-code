@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { statSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { buildOfficeRuntime, installOfficeExcel } from "../../scripts/build-office-runtime"
-import { officePythonPath } from "../shared/document-resources"
+import { officePythonPath } from "../../../ext/host/shared/document-resources"
 // Build (or reuse) the runtime like office-mcp.test.ts: a fresh clone has no native/office-runtime, and
 // installOfficeExcel only syncs the Excel module into a runtime that must already exist.
 let runtime: string
@@ -284,8 +284,8 @@ assert OfficeExcel.recalculate(str(path))['code']=='runtime'
   test("real LibreOffice caches merge into the original package without changing formulas or extension parts", () => run(`
 import hashlib
 from codepuppy_office.cache import merge_caches
-original=Path(${JSON.stringify(join(import.meta.dir, "fixtures/office-excel/cache-original.xlsx"))})
-calculated=Path(${JSON.stringify(join(import.meta.dir, "fixtures/office-excel/cache-calculated.xlsx"))})
+original=Path(${JSON.stringify(join(import.meta.dir, "../../../ext/test-fixtures/office-excel/cache-original.xlsx"))})
+calculated=Path(${JSON.stringify(join(import.meta.dir, "../../../ext/test-fixtures/office-excel/cache-calculated.xlsx"))})
 content,count,errors=merge_caches(original,calculated)
 path.write_bytes(content)
 actual=load_workbook(path,data_only=True)
@@ -336,8 +336,8 @@ else:raise AssertionError('missing source adaptation was silently ignored')
 for (const mode of ["permissions", "termination"] as const) test(`cache replacement preserves source permissions and cleans its temporary file on ${mode}`, () => run(`
 import os,subprocess,sys,textwrap
 from shutil import copyfile
-original=Path(${JSON.stringify(join(import.meta.dir, "fixtures/office-excel/cache-original.xlsx"))})
-calculated=Path(${JSON.stringify(join(import.meta.dir, "fixtures/office-excel/cache-calculated.xlsx"))})
+original=Path(${JSON.stringify(join(import.meta.dir, "../../../ext/test-fixtures/office-excel/cache-original.xlsx"))})
+calculated=Path(${JSON.stringify(join(import.meta.dir, "../../../ext/test-fixtures/office-excel/cache-calculated.xlsx"))})
 copyfile(original,path);path.chmod(0o640)
 # The LO execution boundary is controlled; the package and calculated caches are the real LO fixtures.
 code="""

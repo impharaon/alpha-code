@@ -1,14 +1,14 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { sha256Hex } from "@codepuppy/kernel"
 import { publishTestBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import { projectTrustIdentity, readProjectTrustEntry } from "./project-trust-truth"
+import { projectTrustIdentity, readProjectTrustEntry } from "../../../ext/host/main/project-trust-truth"
 import { recordProjectTrustDecision } from "./project-trust-truth-write"
 import { initializePackagesStore, closePackagesStore, packagesStore } from "./packages-store/service"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { relativeImportClosure } from "./process-fence-write-sites"
 import { writeRuntimeSnapshot } from "./packages-store/snapshot"
 
@@ -65,7 +65,7 @@ test("an unavailable snapshot denies consent and neither the SQLite owner nor it
   expect(readProjectTrustEntry(a)?.granted).toBe(true)
   const repo = resolve(import.meta.dir, "../../../..")
   const closure = relativeImportClosure(join(repo, "packages/ext/src/plugin.ts")).map(file => file.slice(repo.length + 1))
-  expect(closure).toContain("packages/ui-mac/src/main/project-trust-truth.ts")
+  expect(closure).toContain("packages/ext/host/main/project-trust-truth.ts")
   expect(closure).not.toContain("packages/ui-mac/src/main/project-trust-truth-write.ts")
   expect(closure).not.toContain("packages/ui-mac/src/main/packages-store/index.ts")
 })

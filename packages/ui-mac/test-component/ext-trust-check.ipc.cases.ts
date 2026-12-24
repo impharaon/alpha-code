@@ -71,12 +71,12 @@ mock.module("../src/main/remote-catalog", () => ({
   refreshRemoteCatalog: async () => ({ source: "none", error: "offline in this case file" }),
 }))
 
-const { initCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
-const { buildNativeFileSync } = await import("../src/main/codepuppy-sidecar-messages")
+const { initCodePuppyEnvironment } = await import("../../ext/host/main/codepuppy-environment")
+const { buildNativeFileSync } = await import("../../ext/host/main/codepuppy-sidecar-messages")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
-const { projectTrustIdentity, readProjectTrustEntry } = await import("../src/main/project-trust-truth")
+const { projectTrustIdentity, readProjectTrustEntry } = await import("../../ext/host/main/project-trust-truth")
 const { initializePackagesStore, closePackagesStore } = await import("../src/main/packages-store/service")
-const { layoutPaths } = await import("../src/main/user-data-layout")
+const { layoutPaths } = await import("../../ext/host/main/user-data-layout")
 initializePackagesStore(userData, join(tmp, "engine-data"), () => {})
 
 delete process.env.CODEPUPPY_GLOBAL_DIR

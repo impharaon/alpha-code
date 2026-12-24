@@ -1,13 +1,13 @@
 // Freeze the engine's module-captured HOME/XDG before importing any Core-dependent test fixture.
 import { resolveEngineStoragePaths } from "../src/main/engine-paths"
-import { engineSandbox } from "./engine-sandbox"
+import { engineSandbox } from "../../ext/test-fixtures/engine-sandbox"
 const sandbox = engineSandbox()
 const storage = resolveEngineStoragePaths({ packaged: false, channel: "dev", env: process.env, home: sandbox.home, userDataPath: sandbox.root })
 // Match sidecar.prepareSidecarEnv before either Global captures its module defaults.
 Object.assign(process.env, { XDG_DATA_HOME: storage.dataHome, XDG_CACHE_HOME: storage.cacheHome, XDG_STATE_HOME: storage.stateHome })
 
 import { readFileSync } from "node:fs"
-import { sources } from "../engine/file-access-transform"
+import { sources } from "../../ext/engine/file-access-transform"
 import { fencedFiles, useFencedFiles } from "./engine-fenced-files"
 // Match the engine bundle's L1 alias before static imports capture the original file service. The bundle gives it to every engine
 // module; since OpenCode 2.6.7 a Location borrows the host's one file service, so one module left on the original can hand it to all.

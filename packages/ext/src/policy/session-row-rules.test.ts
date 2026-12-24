@@ -12,7 +12,7 @@
 import { expect } from "bun:test"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import { type UnattendedProfile } from "../../../schema/src/codepuppy-unattended"
-import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildUnattendedLive } from "../../host/main/codepuppy-sidecar-messages"
 import { registerPolicy } from "./index"
 import { createUnattendedState } from "./unattended"
 import { E, isolate, it, Location, PermissionPolicy, Plugin, PluginHooks, promisePlugin, publishPolicyAccount, seedProject, Session, SessionContext, Tool, mcpToolMark } from "./policy-host.cases"

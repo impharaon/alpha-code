@@ -29,7 +29,7 @@ import { archiveTurnLimitError, ARCHIVE_REQUEST_MAX_BYTES } from "./chat-archive
 // `billing_path` 由服务端从 `provider_id` 派生(`codepuppy` → platform、`-byok` 后缀 → byok、其余
 // → custom),自定义 provider 也上报 —— 它们同样不经平台,所以服务端本来就没有留证。
 
-import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { CODEPUPPY_PATHS } from "../../../ext/host/shared/codepuppy-config"
 import { backoffMs, parseFrame } from "./codepuppy-cloud-events-core"
 import { buildTurns, billingPathFor, fromEngineV2Messages, type ArchiveTurn, type EngineMessage } from "./chat-archive-turn"
 import { classifyArchiveResponse, type ChatArchiveCursorStore } from "./chat-archive-cursor"

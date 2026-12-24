@@ -1,4 +1,4 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 // REQ-098 单测:唯一环境映射(prod→stable / beta→preview / dev→dev)、环境 mutable root 分域、
 // updater feed 对齐 loud-fail 判定(AC#2)、跨环境不可见(AC#1)、renderer 不可伪造(AC#6,
 // 含 grep 守卫:CODEPUPPY_GLOBAL_DIR 赋值点收敛 + 环境 IPC 零参数只读)。
@@ -8,16 +8,16 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { __resetCodePuppyEnvironmentForTests, assertCodePuppyEnvironmentIdentity, catalogRegistryChannel, defaultCodePuppyBaseRoot, environmentMutableRoot, getCodePuppyEnvironment, initCodePuppyEnvironment, parseAppUpdateYml, registryChannelFor, resolveCodePuppyGlobalRoot, resolveAppEnvironment, updaterFeedChannelFor, verifyUpdaterFeed } from "./codepuppy-environment"
-import { createSidecarEnv } from "./sidecar-env"
+import { __resetCodePuppyEnvironmentForTests, assertCodePuppyEnvironmentIdentity, catalogRegistryChannel, defaultCodePuppyBaseRoot, environmentMutableRoot, getCodePuppyEnvironment, initCodePuppyEnvironment, parseAppUpdateYml, registryChannelFor, resolveCodePuppyGlobalRoot, resolveAppEnvironment, updaterFeedChannelFor, verifyUpdaterFeed } from "../../../ext/host/main/codepuppy-environment"
+import { createSidecarEnv } from "../../../ext/host/main/sidecar-env"
 import { PACKAGES_DB_VERSION } from "./packages-store/schema"
-import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { codepuppyGlobalRoot } from "../../../ext/host/main/engine-config-truth"
 import { openPackagesStore } from "./packages-store/index"
 import { PACKAGES_DB_VERSION } from "./packages-store/schema"
 import { installPackage } from "./packages-store/packages"
 import { writeRuntimeSnapshot } from "./packages-store/snapshot"
 import { convertMcpServerDefinition } from "@codepuppy/kernel"
-import registryFixture from "../../test-fixtures/plugin-helper/registry/github-registry-version.json"
+import registryFixture from "../../../ext/test-fixtures/plugin-helper/registry/github-registry-version.json"
 import { DatabaseSync } from "node:sqlite"
 
 
@@ -271,13 +271,13 @@ describe("AC#6 renderer 不可伪造环境", () => {
   })
 
   test("grep 守卫:CODEPUPPY_GLOBAL_DIR 赋值只允许在 codepuppy-environment.ts 与 index.ts(测试隔离入口)", () => {
-    const mainDir = path.join(import.meta.dir)
+    const dirs = [import.meta.dir, path.join(import.meta.dir, "../../../ext/host/main")]
     const allowed = new Set(["codepuppy-environment.ts", "index.ts"])
     const offenders: string[] = []
-    for (const f of fs.readdirSync(mainDir)) {
+    for (const [dir, f] of dirs.flatMap((dir) => fs.readdirSync(dir).map((f) => [dir, f] as const))) {
       // 测试代码不进产物:`*.cases.ts` 与 `*.test.ts` 同被 tsconfig.json 排除(子进程宿主跑的用例在沙箱里自置环境根)
       if (!f.endsWith(".ts") || f.endsWith(".test.ts") || f.endsWith(".cases.ts")) continue
-      const src = fs.readFileSync(path.join(mainDir, f), "utf8")
+      const src = fs.readFileSync(path.join(dir, f), "utf8")
       if (/\.CODEPUPPY_GLOBAL_DIR\s*=[^=]/.test(src) && !allowed.has(f)) offenders.push(f)
     }
     expect(offenders).toEqual([])

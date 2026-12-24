@@ -9,7 +9,7 @@ import {
   type DocumentCheckAdmission,
   type DeferredDocumentCheck,
 } from "../../../util/src/codepuppy-document"
-import { parseDocumentRuntimeMessage } from "./codepuppy-sidecar-messages"
+import { parseDocumentRuntimeMessage } from "../../../ext/host/main/codepuppy-sidecar-messages"
 import type { createDocumentRuntime } from "./document-runtime"
 
 /** Attached to the existing sidecar receive/attach lane, with its real generation. */

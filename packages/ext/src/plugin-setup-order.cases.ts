@@ -5,7 +5,7 @@ import { registerRuntimePluginFixture } from "../../plugin/test/runtime-plugin-f
 // 为什么在子进程:bun 1.4.4 的 `mock.module` 作用于同一次 `bun test` 里之后的所有文件,连已 import 的模块也被改绑(#1662 整合
 // 实测)—— 同进程跑,排在后面的 ext 测试拿到的就是这个空策略。
 // 反向臂:把 `seal()` 挪到扇出之前 ⇒ 项目插件的注册落在 seal 之后 ⇒ 红;把 registerPolicy 挪到任何注册之后 ⇒ 红。
-import { publishTestBootstrap, unpublishTestBootstrap } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap } from "../test-fixtures/codepuppy-bootstrap"
 import { afterAll, expect, mock, test } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -78,7 +78,7 @@ test("registerPolicy 是 setup 里第一个被 await 的,seal 是最后一个;ex
   const project = join(root, "project")
   mkdirSync(join(project, ".codepuppy", "plugins"), { recursive: true })
   // Main publishes the trusted project in the runtime snapshot before extension setup.
-  const { projectTrustIdentity } = await import("../../ui-mac/src/main/project-trust-truth")
+  const { projectTrustIdentity } = await import("../host/main/project-trust-truth")
   const { publishRuntimeTrust } = await import("../test/runtime-fixture")
   publishRuntimeTrust(globalRoot, projectTrustIdentity(project)!.directory, true)
   writeFileSync(

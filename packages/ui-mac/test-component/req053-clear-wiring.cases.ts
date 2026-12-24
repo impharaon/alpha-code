@@ -1,7 +1,7 @@
 import { seedInstalledPackage } from "./package-store-fixture"
 import { initializePackagesStore, closePackagesStore } from "../src/main/packages-store/service"
-import { layoutPaths } from "../src/main/user-data-layout"
-import { writeLayerFile } from "../src/main/layer-file"
+import { layoutPaths } from "../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../ext/host/main/layer-file"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 import { resolveEngineStoragePaths, configureEngineStoragePaths, engineStoragePaths } from "../src/main/engine-paths"
 import { writeMigrationJson } from "../src/main/sovereignty-migration"
@@ -73,7 +73,7 @@ mock.module("electron", () =>
 
 // mock.module 会**就地改写**已捕获的命名空间对象 ⇒ 真值必须在注册**之前**拷进普通对象。
 const realLogging = { ...(await import("../src/main/logging")) }
-const realCodePuppyEnvironment = { ...(await import("../src/main/codepuppy-environment")) }
+const realCodePuppyEnvironment = { ...(await import("../../ext/host/main/codepuppy-environment")) }
 
 const logged: Array<{ level: string; line: string }> = []
 const recorder = {
@@ -85,7 +85,7 @@ mock.module("../src/main/logging", () => ({ ...realLogging, getLogger: () => rec
 // 只导出 assertCodePuppyEnvironmentIdentity 会让 `resolveCodePuppyGlobalRoot` 变成 undefined —— 那会抛在
 // `tryAcquireBundleLock(codepuppyGlobalRoot(), …)` 上,被 clearData 的外层 catch 吞成一行日志,
 // 现场与本闸毫无关系。整份命名空间照抄,只顶替身份闸。
-mock.module("../src/main/codepuppy-environment", () => ({
+mock.module("../../ext/host/main/codepuppy-environment", () => ({
   ...realCodePuppyEnvironment,
   assertCodePuppyEnvironmentIdentity: () => {},
 }))
@@ -101,7 +101,7 @@ mock.module("../src/main/codepuppy-byok-keys", () => ({ clearByokKeys: () => {} 
 
 const { createDataClearAction } = await import("../src/main/data-clear-boot")
 const { planClear } = await import("../src/main/data-clear")
-const { codepuppyGlobalRoot } = await import("../src/main/engine-config-truth")
+const { codepuppyGlobalRoot } = await import("../../ext/host/main/engine-config-truth")
 const { opencodeHomeDir } = await import("../src/main/codepuppy-bridge")
 
 const realFs: FsDeps = {

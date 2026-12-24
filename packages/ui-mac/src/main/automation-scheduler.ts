@@ -13,7 +13,7 @@ import { waitForSessionCloudRuns } from "./cloud-ipc"
 import { readAutomationDenial } from "./automation-run-outcome"
 import { watchAutomationElicitations } from "./automation-elicitation"
 import { SessionMessage } from "@opencode/schema/session-message"
-import { unattendedRuns } from "./codepuppy-unattended"
+import { unattendedRuns } from "../../../ext/host/main/codepuppy-unattended"
 import { BrowserWindow, Notification, powerMonitor } from "electron"
 // CLIENT subpath(纯 fetch,main 的 Node 环境同样适用;v2 barrel 的 Node-only 依赖问题是 renderer 限定)
 import { randomBytes } from "node:crypto"

@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, rmSync, rmdirSync } from "node:fs"
 import { join } from "node:path"
-import { pluginDataDirectory } from "../shared/installed-plugin-settings"
-export { pluginDataDirectory } from "../shared/installed-plugin-settings"
+import { pluginDataDirectory } from "../../../ext/host/shared/installed-plugin-settings"
+export { pluginDataDirectory } from "../../../ext/host/shared/installed-plugin-settings"
 
 let dataHome: string | undefined
 let environment: Readonly<Record<string, string | undefined>> = {}

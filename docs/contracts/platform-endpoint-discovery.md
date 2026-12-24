@@ -23,7 +23,7 @@ environment override > <userData>/codepuppy-endpoints.json > OAuth token discove
 The executable consumer is
 [`codepuppy-endpoints.ts`](../../packages/ui-mac/src/main/codepuppy-endpoints.ts); bootstrap
 defaults and appended paths are defined in
-[`codepuppy-config.ts`](../../packages/ui-mac/src/shared/codepuppy-config.ts).
+[`codepuppy-config.ts`](../../packages/ext/host/shared/codepuppy-config.ts).
 
 The current `alpha-web` authorization-code and refresh-token responses include:
 

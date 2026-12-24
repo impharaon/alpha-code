@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // `#1391` —— 自定义节点真源(写端)的判据:落盘字节固定字面量、原子性(写到一半失败 ⇒ 盘上仍是旧内容)、坏记录不落盘;
 // 以及基线 §四 子票 1 的实现约束 —— **写模块不进 sidecar 的 import 闭包**,对着生产的闭包工具(process-fence-write-sites.ts
 // sidecarSourceFiles / relativeImportClosure)实测,并用合成三文件臂证明那台仪器看得见 value import、看不见 type import。
@@ -9,7 +9,7 @@ import * as fs from "node:fs"
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
-import { readCustomProviderTruth, type CustomProviderRecord } from "./custom-provider-truth"
+import { readCustomProviderTruth, type CustomProviderRecord } from "../../../ext/host/main/custom-provider-truth"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 import { relativeImportClosure, sidecarSourceFiles } from "./process-fence-write-sites"
 
@@ -90,19 +90,19 @@ describe("判据 4 · 写模块不在 sidecar 的 import 闭包里(生产的闭�
   // 于是配置写器(19 处落在 W2+W6+W1 的写盘点)从此不在 sidecar 进程的可达代码里。这一条顺手成为棘轮:写模块与配置写器都不许回来。
   test("sidecarSourceFiles 含现行只读投影模块且不包含旧 records 适配器,不含写模块,也不再含 ext-config.ts", () => {
     const files = sidecarSourceFiles(repoRoot)
-    expect(files).toContain("packages/ui-mac/src/main/codepuppy-models.ts")
-    expect(files).toContain("packages/ui-mac/src/main/codepuppy-environment.ts")
+    expect(files).toContain("packages/ext/host/main/codepuppy-models.ts")
+    expect(files).toContain("packages/ext/host/main/codepuppy-environment.ts")
     expect(files).not.toContain("packages/ui-mac/src/main/custom-provider-records.ts")
-    expect(files).toContain("packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts")
-    expect(files).toContain("packages/ui-mac/src/main/custom-provider-truth.ts")
+    expect(files).toContain("packages/ext/host/shared/extension-runtime-snapshot-read.ts")
+    expect(files).toContain("packages/ext/host/main/custom-provider-truth.ts")
     expect(files).not.toContain("packages/ui-mac/src/main/custom-provider-truth-write.ts")
     expect(files).not.toContain("packages/ui-mac/src/main/provider-lifecycle.ts")
     expect(files).not.toContain("packages/ui-mac/src/main/ext-config.ts")
   })
 
   test("读模块自己的相对 import 闭包只有它自己:将来(#1392)把它接进 ext-config / codepuppy-models 时,写模块不会跟着进闭包", () => {
-    const closure = relativeImportClosure(join(repoRoot, "packages/ui-mac/src/main/custom-provider-truth.ts")).map((p) => relative(repoRoot, p))
-    expect(closure.sort()).toEqual(["packages/ui-mac/src/main/custom-provider-truth.ts", "packages/ui-mac/src/main/user-data-layout.ts"])
+    const closure = relativeImportClosure(join(repoRoot, "packages/ext/host/main/custom-provider-truth.ts")).map((p) => relative(repoRoot, p))
+    expect(closure.sort()).toEqual(["packages/ext/host/main/custom-provider-truth.ts", "packages/ext/host/main/user-data-layout.ts"])
   })
 
   test("控制臂:闭包工具看得见 value import、看不见 type-only import(合成三文件)", () => {

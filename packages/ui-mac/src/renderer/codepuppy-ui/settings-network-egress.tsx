@@ -1,7 +1,7 @@
 // 设置「工具与网络」的联网部分(#1994,DESIGN-desktop-sole-authority-and-ux §4.5.2;样张 #perm-settings):
 // 一张表列出始终允许的站点(用户全局)与本次运行的一次放行(租约),都能移除;撤销与审批卡共用 main 的同一个服务。
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
-import type { EgressRevocation, EgressSettings, NetworkEgressApi } from "../../shared/network-egress-wire"
+import type { EgressRevocation, EgressSettings, NetworkEgressApi } from "../../../../ext/host/shared/network-egress-wire"
 import { Badge, Button, DataTable, InlineNotice } from "../design-system"
 import { t } from "../i18n"
 

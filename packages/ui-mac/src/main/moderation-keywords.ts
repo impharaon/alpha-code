@@ -21,7 +21,7 @@
 // 401 是「没有 bearer,或它不是一张活的 archive_access」⇒ 换人/登出了,手里那份不再属于这台
 // 机器当前的身份,丢掉。
 
-import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { CODEPUPPY_PATHS } from "../../../ext/host/shared/codepuppy-config"
 import { isBlockedByKeywords, parseKeywordPayload, type ModerationKeyword } from "../shared/moderation-keywords"
 
 export type ModerationKeywordLog = {

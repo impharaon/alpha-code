@@ -6,7 +6,7 @@ import { cachePath, digest } from "./cache"
 import { runComponent } from "./process"
 import { mediaInfo, sourceFile, verifySourceFile, type Source } from "./source"
 import { fail, type PreparedComponent, type VideoRuntime } from "./runtime"
-import type { TranscriptSegment } from "./contracts"
+import type { TranscriptSegment } from "../../../ext/host/video-mcp/contracts"
 
 export const SAMPLE_RATE = 16000
 export type SpeechSpan = { start: number; end: number }

@@ -1,5 +1,5 @@
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron"
-import { hasEgressKeys, isEgressDecision, parseEgressRevocation, parseEgressViewer, parseSessionRef } from "../shared/network-egress-wire"
+import { hasEgressKeys, isEgressDecision, parseEgressRevocation, parseEgressViewer, parseSessionRef } from "../../../ext/host/shared/network-egress-wire"
 import type { NetworkEgressApprovalService } from "./network-egress-approval"
 
 export function registerNetworkEgressIpcHandlers(deps: {

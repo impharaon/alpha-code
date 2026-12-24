@@ -1,13 +1,13 @@
-import { desktopUserDataPath } from "./user-data-path"
-import { writeLayerFile } from "./layer-file"
+import { desktopUserDataPath } from "../../../ext/host/main/user-data-path"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // Production binding is main-only; neither this module nor the atomic writer belongs in the sidecar closure.
 import { readFileSync, mkdirSync, writeFileSync, renameSync, rmSync, appendFileSync, truncateSync, chmodSync } from "node:fs"
 import { dirname } from "node:path"
 import { createEgressPassLog, egressPassLine, egressPassPath, readEgressPasses } from "./network-egress-passes"
-import { resolveCodePuppyStateBase } from "./codepuppy-environment"
+import { resolveCodePuppyStateBase } from "../../../ext/host/main/codepuppy-environment"
 import { egressGrantTruthPath, readEgressGrantTruth } from "./egress-grant-truth"
 import { writeEgressGrantTruth } from "./egress-grant-truth-write"
-import type { RememberedSite } from "../shared/network-egress-wire"
+import type { RememberedSite } from "../../../ext/host/shared/network-egress-wire"
 
 export function createEgressSiteStore(log: (line: string) => void) {
   const base = resolveCodePuppyStateBase("egress sites")

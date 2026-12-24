@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { __resetCodePuppyEnvironmentForTests, initCodePuppyEnvironment } from "./codepuppy-environment"
+import { __resetCodePuppyEnvironmentForTests, initCodePuppyEnvironment } from "../../../ext/host/main/codepuppy-environment"
 
 import { resolveProjectCodePuppyRoot } from "./codepuppy-workdir"
 import { projectDirectoryIdentity } from "../../../ext/src/project-config"
@@ -71,6 +71,7 @@ describe("retired global-root operational ratchet", () => {
     const files = [
       ...readOperationalFiles(join(import.meta.dir, ".."), [".ts", ".tsx"]),
       ...readOperationalFiles(join(import.meta.dir, "../../../ext/src"), [".ts"]),
+      ...readOperationalFiles(join(import.meta.dir, "../../../ext/host"), [".ts"]),
       ...readOperationalFiles(join(import.meta.dir, "../../resources"), [".md"]),
     ]
     const forbidden = [

@@ -1,5 +1,5 @@
-import type { FenceRevisionAck, FenceRevisionCommand } from "../shared/execution-wire"
-import { WRITE_PROBE_TIMEOUT_MS } from "./workspace-write-probe"
+import type { FenceRevisionAck, FenceRevisionCommand } from "../../../ext/host/shared/execution-wire"
+import { WRITE_PROBE_TIMEOUT_MS } from "../../../ext/host/main/workspace-write-probe"
 
 export function createFenceRevisionRequester(post: (command: FenceRevisionCommand) => void) {
   const pending = new Map<number, (reply: FenceRevisionAck) => void>()

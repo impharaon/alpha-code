@@ -24,8 +24,8 @@ import {
   writeMcpSecret,
   writeMcpSecretVersioned,
 } from "./codepuppy-mcp-secrets"
-import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
-import { attachCredentialPublication, type CredentialsMessage } from "./sidecar-credentials"
+import { readCredentialTable, credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
+import { attachCredentialPublication, type CredentialsMessage } from "../../../ext/host/main/sidecar-credentials"
 
 let userData = ""
 beforeEach(() => {

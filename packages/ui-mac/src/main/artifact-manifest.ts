@@ -19,7 +19,7 @@ import { isSafeRunId, safeResolveInCodePuppy } from "./codepuppy-workdir"
 // descriptor 契约 = shared/cloud-artifact-descriptor.ts(#184 落地的平台逐字镜像;真相源在 B 仓)。
 // 本模块只消费:类型 + 校验;manifest 是 A 侧扩展,按镜像纪律不进契约文件。
 import { validateArtifactDescriptor, type ArtifactDescriptor } from "../shared/cloud-artifact-descriptor"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 export type { ArtifactDescriptor } from "../shared/cloud-artifact-descriptor"
 

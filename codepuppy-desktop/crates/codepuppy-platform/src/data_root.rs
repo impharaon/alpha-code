@@ -2,7 +2,7 @@
 //! This is the only place that reads the home directory and XDG variables.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutError, XdgEnvironment};
 
@@ -17,10 +17,11 @@ pub enum PlatformError {
 }
 
 /// Directory names of the live Electron client (`packages/ui-mac/src/main/index.ts` `APP_IDS`).
-/// The native candidate runs beside it and must never open these roots (AC-16, BR-16).
+/// The native client takes its place under the same identifiers and must never open these roots (AC-16, BR-16).
 pub const ELECTRON_DATA_DIRS: [&str; 3] = ["com.tide.codepuppy", "com.tide.codepuppy.beta", "com.tide.codepuppy.dev"];
 
-/// Directory name of the native candidate's data root while it coexists with Electron.
+/// Directory name of the native client's data root. It is none of the identifiers of its package: what the
+/// replaced client left lies in the folders of that name, and is neither read nor moved nor removed.
 pub const fn native_data_dir(channel: BuildChannel) -> &'static str {
     match channel {
         BuildChannel::Prod => "com.tide.codepuppy.native",
@@ -35,6 +36,13 @@ fn absolute_var(name: &str) -> Option<PathBuf> {
 
 fn home() -> Result<PathBuf, PlatformError> {
     absolute_var("HOME").or_else(|| absolute_var("USERPROFILE")).ok_or(PlatformError::HomeUnknown)
+}
+
+/// Where Windows keeps what is this user's on this computer only: the same directory in every shell of
+/// theirs, which the temporary one is not.
+#[cfg(any(not(unix), test))]
+pub(crate) fn local_data_dir() -> Option<PathBuf> {
+    absolute_var("LOCALAPPDATA").or_else(|| Some(absolute_var("USERPROFILE")?.join("AppData").join("Local")))
 }
 
 /// Per-channel application data directory of this operating system.
@@ -61,16 +69,24 @@ pub enum RootPreparationError {
     NotOwnerOnly,
 }
 
+/// The live Electron client root `path` lies in, as it is spelled. The names are compared
+/// case-insensitively because the default macOS volume is case-insensitive.
+fn electron_root(path: &Path) -> Option<&'static str> {
+    path.components().find_map(|component| {
+        let name = component.as_os_str().to_string_lossy();
+        ELECTRON_DATA_DIRS.into_iter().find(|electron| name.eq_ignore_ascii_case(electron))
+    })
+}
+
 /// Creates the channel data root and restricts it to the current user. A root inside a live
-/// Electron client root is refused before anything is created (AC-16, BR-16); the names are
-/// compared case-insensitively because the default macOS volume is case-insensitive.
+/// Electron client root, by its name or through a link, is refused before anything is created
+/// (AC-16, BR-16).
 pub fn prepare_channel_root(layout: &DataRootLayout) -> Result<(), RootPreparationError> {
     let root = layout.root.as_path();
-    for component in root.components() {
-        let name = component.as_os_str().to_string_lossy();
-        if let Some(electron) = ELECTRON_DATA_DIRS.iter().find(|electron| name.eq_ignore_ascii_case(electron)) {
-            return Err(RootPreparationError::ElectronRoot(electron));
-        }
+    // Of a root that is not there yet, the directory it would be made in.
+    let leads_to = root.ancestors().find_map(|directory| directory.canonicalize().ok());
+    if let Some(electron) = electron_root(root).or_else(|| electron_root(&leads_to?)) {
+        return Err(RootPreparationError::ElectronRoot(electron));
     }
     std::fs::create_dir_all(root).map_err(|error| RootPreparationError::Io(error.kind()))?;
     restrict_directory_to_owner(root).map_err(|error| RootPreparationError::Io(error.kind()))?;

@@ -15,9 +15,9 @@ import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
-import type { WorkspaceWriteProbeOutcome } from "./workspace-write-probe"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
+import type { WorkspaceWriteProbeOutcome } from "../../../ext/host/main/workspace-write-probe"
 import { judgeWriteProbeCalibration } from "./workspace-write-probe-judge"
 
 const fixtures = resolve(import.meta.dir, "../../test-fixtures/process-fence")

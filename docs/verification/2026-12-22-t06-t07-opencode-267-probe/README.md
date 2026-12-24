@@ -2,6 +2,7 @@
 id: VERIFY-2026-12-22-t06-t07-opencode-267-probe
 title: "T06 / T07 探针：OpenCode v2.6.7 受管嵌入与 Rust AI SDK 挂点"
 kind: verification
+scope: native
 status: active
 summary: "隔离验证当前受管引擎嵌入构建运行、定位 OpenCode 2.6.7 试合并 43 处冲突与 managed 缺口，并验证 opencode-ai 传输与中间件探针及 ADR-037 切换前置。"
 owners: [owner]
@@ -35,7 +36,7 @@ last_reviewed: 2026-12-22
 
 | | 2.6.7 | 当前 CodePuppy |
 | --- | --- | --- |
-| 入口 | [`start(options, lifecycle?, transform?, remoteURLs?)`](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/process.ts#L118) | [`startEngine`](../../../packages/ui-mac/engine/engine-embed.ts) 调 `start(options, undefined, transform)`（第 102 行） |
+| 入口 | [`start(options, lifecycle?, transform?, remoteURLs?)`](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/process.ts#L118) | [`startEngine`](https://github.com/impharaon/alpha-code/blob/792a9ed80aadc7d68ee7e54f91c7ed9f7a17028b/packages/ui-mac/engine/engine-embed.ts#L102) 调 `start(options, undefined, transform)`（第 102 行） |
 | 续跑未释放会话 | 只在传 `lifecycle` 时装（[process.ts:201](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/process.ts#L201)） | 不传，N1 不变 |
 | 口令 | Basic，用户名 `opencode`（[process.ts:291](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/process.ts#L291)） | `withEngineAuthorization` 仍适用 |
 | 无监听嵌入 | [`ServerFetch.makeWithContext(options, { overrides })`](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/fetch.ts#L23)，但 `serve` 无条件续跑会话（[fetch.ts:65](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/fetch.ts#L65)） | 不用 |
@@ -60,7 +61,7 @@ last_reviewed: 2026-12-22
 | 新的免口令升级 | 浏览器隧道、机器链路（开启时）、MCP 客户端票据（[process.ts:303](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/process.ts#L303)） | 对照进程内 fetch 包装与出网围栏复核 |
 | `LLMClient` → `AI.Service` | [app-node-platform.ts:76](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/core/src/effect/app-node-platform.ts#L76)；`@opencode/ai/route` 导出已删 | 接管文件 `compaction.ts` 第 9、17、25、259 行需重写 |
 | `environment/environment.ts` 删除 | 拆为 `host.ts`、`path.ts`、`workspace-connector.ts` | ADR-051 的执行宿主接缝需重新落点 |
-| 模型快照改为模块 | `rawTextPlugin` 把 `modelsSnapshot` 当作 `models-dev/bundled.ts` 的源码（[vite.node.config.ts:20](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/cli/vite.node.config.ts#L20)），该模块须导出 `bundled` | [build-engine.ts](../../../packages/ui-mac/scripts/build-engine.ts) 第 60 行传原文 `"{}"`。推断（未在 2.6.7 上构建）：I-46 的空目录做法需改成模块形态 |
+| 模型快照改为模块 | `rawTextPlugin` 把 `modelsSnapshot` 当作 `models-dev/bundled.ts` 的源码（[vite.node.config.ts:20](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/cli/vite.node.config.ts#L20)），该模块须导出 `bundled` | [build-engine.ts](https://github.com/impharaon/alpha-code/blob/792a9ed80aadc7d68ee7e54f91c7ed9f7a17028b/packages/ui-mac/scripts/build-engine.ts#L60) 第 60 行传原文 `"{}"`。推断（未在 2.6.7 上构建）：I-46 的空目录做法需改成模块形态 |
 | `env_secrets` 实验开关 | [flag.ts:61](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/schema/src/config/flag.ts#L61) | 与 ADR-050 重叠，保持关闭 |
 
 ### T06.4 接管清单存活与试合并

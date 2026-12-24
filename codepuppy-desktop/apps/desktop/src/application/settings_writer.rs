@@ -29,7 +29,7 @@ use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
 use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view};
 use crate::composition::local::MemoryContext;
-use crate::runtime::{DrainOutcome, LaneOutcome, SerialLane};
+use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane};
 
 /// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -73,9 +73,11 @@ impl WriteDone {
 impl WriterState {
     fn run(&mut self, job: WriteJob) -> SettingsEffect {
         let named = job.base.as_ref().map(|base| base.revision.clone());
+        let stored = self.service.shared_snapshot().ui.as_ref().map(|ui| ui.revision.clone());
         let base = match self.chain.get(&job.window) {
-            // The window has not shown its own last commit yet: build on what it produced.
-            Some((from, produced)) if *from == named => Some(produced.clone()),
+            // The window has not shown its own last commit yet: build on what it produced. What the window
+            // names may be what is stored once more, as after a clear: then that commit is gone.
+            Some((from, produced)) if *from == named && stored != named => Some(produced.clone()),
             _ => job.base,
         };
         let (effect, produced) = apply(&self.service, base.as_ref(), &job.action);
@@ -208,14 +210,16 @@ impl SettingsWriter {
         self.seq
     }
 
-    /// Queues `job`. Never waits for a commit; a full or stopped writer refuses the job.
-    pub fn submit(&mut self, job: WriteJob) {
+    /// Queues `job` and returns its number. Never waits for a commit; a full or stopped writer refuses the
+    /// job.
+    pub fn submit(&mut self, job: WriteJob) -> u64 {
         let edit = (job.window, self.number_edit());
         let state = Arc::clone(&self.state);
         let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
-        if self.lane.submit(edit, run).is_err() {
-            self.local.push(WriteDone::refused(edit));
+        if let Err(refused) = self.lane.submit(edit, run) {
+            self.local.push(WriteDone::refused(refused.meta));
         }
+        edit.1
     }
 
     /// What `ended` and the refusals since the last drain did, in the order the edits were made.
@@ -223,7 +227,7 @@ impl SettingsWriter {
         let mut ready = std::mem::take(&mut self.local);
         ready.extend(ended.into_iter().map(|outcome| match outcome {
             LaneOutcome::Completed { meta: (window, seq), result: effect } => WriteDone { window, seq, effect },
-            LaneOutcome::Aborted { meta } => WriteDone::refused(meta),
+            LaneOutcome::Aborted { meta } | LaneOutcome::NotBegun { meta } => WriteDone::refused(meta),
         }));
         ready.sort_by_key(|done| done.seq);
         ready
@@ -242,11 +246,17 @@ impl SettingsWriter {
         self.settled(ended)
     }
 
-    /// [`Self::finish`] for as long as `deadline` allows; the jobs left are counted. For the end of
-    /// the application.
-    pub fn finish_until(&mut self, deadline: Instant) -> DrainOutcome<WriteDone> {
-        let DrainOutcome { ended, unconfirmed } = self.lane.finish_until(deadline);
-        DrainOutcome { ended: self.settled(ended), unconfirmed }
+    /// [`Self::finish`] for as long as `deadline` allows. For the end of the application.
+    pub fn finish_until(&mut self, deadline: Instant) -> Vec<WriteDone> {
+        let ended = self.lane.finish_until(deadline);
+        self.settled(ended)
+    }
+
+    /// How every job ended that is left once the writer was stopped, counted in `left`.
+    pub fn end(&mut self, left: &mut LeftWork) -> Vec<WriteDone> {
+        let ended = self.lane.end();
+        left.count(&ended);
+        self.settled(ended)
     }
 
     /// Accepts nothing more; what was accepted still runs.
@@ -257,6 +267,11 @@ impl SettingsWriter {
     /// Waits until `deadline` for the worker to end and leaves it behind if it does not.
     pub fn stop_until(&mut self, deadline: Instant) -> bool {
         self.lane.stop_until(deadline)
+    }
+
+    /// Where the writer's edits are, for the diagnostics.
+    pub fn gauge(&self) -> Arc<LaneGauge> {
+        self.lane.gauge()
     }
 
     /// Jobs queued and not yet drained.

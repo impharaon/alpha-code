@@ -6,7 +6,7 @@
 //    (`approveDirectoryWrite`,ADR-051),只能从卡上走;
 //  · 定制中心安装(`metadata.policy.install`、`codepuppy_hub_*`):装上的是会在本机运行的代码;
 //  · 回复失败的那一条(陈旧 / 已了结):回到卡上,让用户看到原因。
-import { directoryAccessMetadata } from "../../shared/directory-write-approval"
+import { directoryAccessMetadata } from "../../../../ext/host/shared/directory-write-approval"
 import type { ApprovalRequest } from "../../shared/engine-types"
 
 export function autoApprovable(request: ApprovalRequest): boolean {

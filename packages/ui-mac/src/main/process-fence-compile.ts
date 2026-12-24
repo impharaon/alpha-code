@@ -15,7 +15,7 @@
 // 非 darwin 上没有 sandbox-exec,本模块不该被调用(planner 在非 darwin 上不产计划)。
 
 import { spawnSync } from "node:child_process"
-import type { TrialCompile } from "./process-fence-profile"
+import type { TrialCompile } from "../../../ext/host/main/process-fence-profile"
 
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 

@@ -1,4 +1,4 @@
-import { isSourceCommandFailure, type PackageSourceV1 } from "../../shared/plugin-install"
+import { isSourceCommandFailure, type PackageSourceV1 } from "../../../../ext/host/shared/plugin-install"
 import { UNAVAILABLE_PLUGIN_HOOKS } from "@codepuppy/kernel/plugin-hook-events"
 import type { PluginSourceIdV1 } from "../../main/plugin-sources"
 import type {
@@ -10,9 +10,9 @@ import type {
 } from "../../shared/catalog-package-view"
 import type { PackageComponentSkipReasonV1 } from "../../shared/catalog-package-view"
 import type { InstalledPackageV1 } from "../../preload/types"
-import type { LanguageServerStateV1 } from "../../main/codepuppy-sidecar-messages"
+import type { LanguageServerStateV1 } from "../../../../ext/host/main/codepuppy-sidecar-messages"
 import type { NotRunningReasonV1 } from "../../shared/package-admission"
-import type { ExtensionComponentStatus, ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
+import type { ExtensionComponentStatus, ExtensionStatusProjectionV1 } from "../../../../ext/host/shared/extension-status-projection"
 
 const NOT_RUNNING_KEYS = {
   "kind-not-supported-yet": "codepuppy.ext.packageNotRunningKind",
@@ -199,7 +199,7 @@ export function packagePresentation(view: CatalogPackageViewV1) {
 
 
 /** User-facing copy uses stable codes; main detail remains diagnostic text. */
-export function pluginInstallFailureKey(code: Extract<import("../../shared/plugin-install").InstallOutcomeV1, { ok: false }>["code"]) {
+export function pluginInstallFailureKey(code: Extract<import("../../../../ext/host/shared/plugin-install").InstallOutcomeV1, { ok: false }>["code"]) {
   return ({
     "unknown-id": "codepuppy.ext.sourceUnknownId",
     "source-unreachable": "codepuppy.ext.sourceUnreachable",
@@ -213,7 +213,7 @@ export function pluginInstallFailureKey(code: Extract<import("../../shared/plugi
 }
 
 /** A failed marketplace source command also names the command and its actual error (BR-27); other details stay diagnostic text. */
-export function pluginInstallFailureDetail(outcome: Extract<import("../../shared/plugin-install").InstallOutcomeV1, { ok: false }>): string | undefined {
+export function pluginInstallFailureDetail(outcome: Extract<import("../../../../ext/host/shared/plugin-install").InstallOutcomeV1, { ok: false }>): string | undefined {
   return outcome.code === "source-unreachable" && isSourceCommandFailure(outcome.detail) ? outcome.detail : undefined
 }
 

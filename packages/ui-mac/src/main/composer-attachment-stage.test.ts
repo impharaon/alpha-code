@@ -4,8 +4,8 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
-import { attachmentAbsolutePath, MAX_ATTACHMENT_BYTES } from "../shared/attachment-path"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { attachmentAbsolutePath, MAX_ATTACHMENT_BYTES } from "../../../ext/host/shared/attachment-path"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 import { stageComposerAttachment } from "./composer-attachment-stage"
 
 const temps: string[] = []

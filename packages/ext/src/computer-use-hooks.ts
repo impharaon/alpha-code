@@ -2,7 +2,7 @@
 // 在 `tool.execute.before` 里默认关掉截图,省去无意义的截屏;残余的图片块仍由引擎 model-request.ts 的 unsupportedParts 换成文字占位,
 // 这里不另造剥图协议。只认随包第一方的那个服务(codepuppy-bundled 权威),同名的别的服务不改。
 import type { ToolFacts } from "./policy/identity"
-import { COMPUTER_USE_MCP_NAME, screenshotOffInput } from "../../ui-mac/src/shared/computer-use-service"
+import { COMPUTER_USE_MCP_NAME, screenshotOffInput } from "../host/shared/computer-use-service"
 
 const PREFIX = `${COMPUTER_USE_MCP_NAME}_`
 

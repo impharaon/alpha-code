@@ -17,6 +17,7 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, ElicitationRequestId, InboxItemId, MessageId, SessionId};
+use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::IdMintPort;
 use codepuppy_contracts::primitives::Sha256Digest;
@@ -35,8 +36,8 @@ use crate::timeline::{
 };
 use crate::tool_display::TrustedBindingSet;
 use crate::{
-    AttachmentRef, Command, DomainError, Draft, DraftKey, LastAgent, Ports, PromptReconcilePort, ReconcileOutcome,
-    SessionEffect, Snapshot, SubmissionRecord, SubmissionState,
+    AttachmentRef, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, Ports, PromptReconcilePort,
+    ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
 };
 
 /// The engine's own agent, which works inside the sandbox without a tier of its own.
@@ -70,11 +71,25 @@ pub struct PreparedPrompt {
     key: DraftKey,
     submission: PromptSubmissionSnapshot,
     confirmed: Draft,
+    /// It is the first of a new chat.
+    starts_chat: bool,
 }
 
 impl PreparedPrompt {
+    /// The draft it was made from.
+    pub const fn key(&self) -> &DraftKey {
+        &self.key
+    }
+
     pub const fn submission(&self) -> &PromptSubmissionSnapshot {
         &self.submission
+    }
+
+    /// The new chat it was written in is a session now, started by a prompt before it.
+    pub fn follow(&mut self, started: &StartedChat) {
+        if self.key == started.slot && self.submission.session_id.as_ref() == Some(&started.session) {
+            self.key.session = Some(started.session.clone());
+        }
     }
 }
 
@@ -124,6 +139,7 @@ pub struct SessionService {
     snapshot: Snapshot,
     trusted: TrustedBindingSet,
     effects: Vec<SessionEffect>,
+    started: Vec<StartedChat>,
 }
 
 impl SessionService {
@@ -141,6 +157,11 @@ impl SessionService {
         std::mem::take(&mut self.effects)
     }
 
+    /// The new chats that became sessions since this was asked last.
+    pub fn take_started_chats(&mut self) -> Vec<StartedChat> {
+        std::mem::take(&mut self.started)
+    }
+
     pub fn apply(&mut self, command: Command) -> Result<&Snapshot, DomainError> {
         match command {
             Command::EditDraft { key, text } => self.edit_draft(key, |draft| draft.text = text),
@@ -154,6 +175,9 @@ impl SessionService {
             Command::SetDraftAgent { key, agent } => self.edit_draft(key, |draft| draft.agent = agent),
             Command::SelectTier { key, tier } => {
                 self.snapshot.chosen_tiers.insert(key, tier);
+            }
+            Command::PickModel { key, pick } => {
+                self.snapshot.picked_models.insert(key, pick);
             }
             Command::DiscardDraft { key } => {
                 self.snapshot.drafts.remove(&key);
@@ -255,19 +279,22 @@ impl SessionService {
 
     /// Merges a history snapshot (snapshot first, then the buffered live events newer than it).
     /// Every user message it holds settles the kept submission with that id, so an admitted
-    /// prompt is shown once and a draft edited while offline is kept. The chat goes on in the tier of
-    /// the last of them, also when an earlier run of this host sent it.
+    /// prompt is shown once and a draft edited while offline is kept. The chat goes on in the tier and on
+    /// the model of the last of them, also when an earlier run of this host sent it.
     pub fn apply_history(
         &mut self,
         session: SessionId,
         mut snapshot: HistorySnapshot,
     ) -> Result<MergeReport, DomainError> {
-        let last = snapshot.last_agent.take();
+        let (last, last_model) = (snapshot.last_agent.take(), snapshot.last_model.take());
         let held = || SessionTimeline::new(session.clone());
         let timeline = self.snapshot.timelines.entry(session.clone()).or_insert_with(held);
         let report = timeline.apply_history(snapshot, &self.trusted).ok_or(DomainError::StaleSnapshot)?;
         if let Some(last) = last {
             self.found_agent(&session, last);
+        }
+        if let Some(last) = last_model {
+            self.go_on_with(&session, last);
         }
         for message_id in &report.user_messages {
             self.settle_seen(message_id);
@@ -301,9 +328,23 @@ impl SessionService {
         origin: PromptOrigin,
         ids: &dyn IdMintPort,
     ) -> Result<PreparedPrompt, DomainError> {
+        self.prepare_after(None, key, directory, origin, ids)
+    }
+
+    /// [`Self::prepare_prompt_submission`] while `waiting`, the last one prepared for `key`, still waits to be
+    /// sent. It is the same message as long as nothing was changed, and one more message of the same chat
+    /// otherwise.
+    pub fn prepare_after(
+        &self,
+        waiting: Option<&PreparedPrompt>,
+        key: &DraftKey,
+        directory: CanonicalDirectory,
+        origin: PromptOrigin,
+        ids: &dyn IdMintPort,
+    ) -> Result<PreparedPrompt, DomainError> {
         let draft = self.snapshot.drafts.get(key).cloned().ok_or(DomainError::NoDraft)?;
         let latest = self.snapshot.latest_submission(key);
-        let previous = latest.map(|record| &record.submission);
+        let previous = waiting.map(PreparedPrompt::submission).or(latest.map(|record| &record.submission));
         let input = PromptInput {
             directory,
             session_id: key.session.clone(),
@@ -315,18 +356,55 @@ impl SessionService {
             variant: draft.variant.clone(),
         };
         let submission = prepare_submission(previous, input, ids)?;
-        let in_flight = latest.is_some_and(|record| {
-            record.state == SubmissionState::Sending && record.submission.message_id == submission.message_id
-        });
-        if in_flight {
+        let is_same = |sent: &PromptSubmissionSnapshot| sent.message_id == submission.message_id;
+        let in_flight =
+            latest.is_some_and(|record| record.state == SubmissionState::Sending && is_same(&record.submission));
+        if in_flight || waiting.is_some_and(|waiting| is_same(&waiting.submission)) {
             return Err(DomainError::SubmissionInFlight);
         }
-        Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft })
+        Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft, starts_chat: key.session.is_none() })
+    }
+
+    /// `prepared` runs on `model`, which was not known yet as it was prepared. The draft it is of says so too
+    /// while it is still the same.
+    pub fn decide_model(
+        &mut self,
+        prepared: &mut PreparedPrompt,
+        model: Option<EngineModelRef>,
+        variant: Option<ReasoningVariantId>,
+    ) {
+        let decided = Draft { model: model.clone(), variant: variant.clone(), ..prepared.confirmed.clone() };
+        if let Some(draft) = self.snapshot.drafts.get_mut(&prepared.key)
+            && *draft == prepared.confirmed
+        {
+            draft.clone_from(&decided);
+        }
+        prepared.confirmed = decided;
+        prepared.submission.model = model;
+        prepared.submission.variant = variant;
+    }
+
+    /// `prepared` is not sent: its text and its files are in the draft of its chat, before what was written
+    /// there since.
+    pub fn give_back(&mut self, prepared: PreparedPrompt) {
+        let PreparedPrompt { key, confirmed: Draft { text, attachments, .. }, .. } = prepared;
+        self.edit_draft(key, |draft| {
+            if draft.text.trim().is_empty() {
+                draft.text = text;
+            } else if !draft.text.starts_with(&text) && !draft.text.ends_with(&text) {
+                draft.text = format!("{text}\n\n{}", draft.text);
+            }
+            for file in attachments {
+                if !draft.attachments.iter().any(|kept| kept.url == file.url) {
+                    draft.attachments.push(file);
+                }
+            }
+        });
     }
 
     /// Records that `prepared` is on its way to the engine. Its draft stays until it is settled.
     pub fn begin_prompt_submission(&mut self, prepared: PreparedPrompt) {
-        let PreparedPrompt { key, submission, confirmed } = prepared;
+        let PreparedPrompt { key, submission, confirmed, starts_chat } = prepared;
         let message_id = submission.message_id.clone();
         self.supersede_latest(&key, &message_id);
         self.snapshot.forget_timed_out(&ElicitationOwner::Global);
@@ -335,15 +413,25 @@ impl SessionService {
             let (directory, text) = (submission.directory.clone(), Some(submission.text.as_str()));
             self.snapshot.chat_used(session.clone(), directory, text);
         }
-        if key.session.is_none()
-            && let Some(session) = &submission.session_id
-        {
-            // The prompt starts the session, so nobody gave it another agent before.
+        if let Some(session) = submission.session_id.as_ref().filter(|_| starts_chat) {
+            // The prompt starts the session, so nobody gave it another agent or model before.
             let started = LastAgent { message_id: message_id.clone(), agent: submission.agent.clone() };
             self.snapshot.last_agents.entry(session.clone()).or_insert(started);
+            if let Some(started) = sent_on(&submission) {
+                self.snapshot.last_models.entry(session.clone()).or_insert(started);
+            }
         }
         let record = SubmissionRecord { key, submission, confirmed, state: SubmissionState::Sending };
         self.snapshot.submissions.insert(message_id, record);
+    }
+
+    /// The prompt `message_id` was never handed to the engine and never will be: it is no submission, and
+    /// its draft is as it was. Anything already known of it stays.
+    pub fn prompt_not_sent(&mut self, message_id: &MessageId) {
+        let is_sending = |record: &SubmissionRecord| record.state == SubmissionState::Sending;
+        if self.snapshot.submissions.get(message_id).is_some_and(is_sending) {
+            self.snapshot.submissions.remove(message_id);
+        }
     }
 
     /// Applies what a send came back with to the submission it was for. The event stream may have
@@ -411,10 +499,31 @@ impl SessionService {
         Ok(outcome)
     }
 
-    /// The new-chat slot `slot` became `session`: the submissions sent to that session from the
-    /// slot now belong to the session's own draft, and so does what was typed, attached and chosen
-    /// there since, with the transcripts under way.
-    pub fn bind_submissions(&mut self, slot: &DraftKey, session: &SessionId) {
+    /// The user goes on to another new chat while the one started from `slot` has no answer yet. That one is
+    /// its session's from now on, with everything it left in the slot, and its answer touches the slot no
+    /// more. A prompt that was refused started nothing and stays to be corrected.
+    pub fn leave_unanswered_chat(&mut self, slot: &DraftKey) {
+        let sent = self.snapshot.latest_submission(slot);
+        let unanswered = sent.filter(|record| !matches!(record.state, SubmissionState::Rejected { .. }));
+        if let Some(session) = unanswered.and_then(|record| record.submission.session_id.clone()) {
+            self.bind_chat(slot, &session);
+        }
+    }
+
+    /// [`Self::leave_unanswered_chat`] for a first prompt that was not handed to the engine yet.
+    pub fn leave_unsent_chat(&mut self, prepared: &mut PreparedPrompt) {
+        let PromptSubmissionSnapshot { session_id, directory, text, .. } = &prepared.submission;
+        let Some(session) = session_id.clone().filter(|_| prepared.key.session.is_none()) else { return };
+        self.snapshot.chat_used(session.clone(), directory.clone(), Some(text.as_str()));
+        self.bind_chat(&prepared.key, &session);
+        prepared.key.session = Some(session);
+    }
+
+    /// The new chat of `slot` became `session`, in this one step: the submissions sent there from the slot,
+    /// and what was typed, attached and chosen since, are the session's own, with the transcripts under
+    /// way. Nothing of it is left for the next new chat. Only words typed in both places stay where they
+    /// were typed.
+    pub(crate) fn bind_chat(&mut self, slot: &DraftKey, session: &SessionId) {
         let bound = DraftKey { session: Some(session.clone()), ..slot.clone() };
         for record in self.snapshot.submissions.values_mut() {
             if &record.key == slot && record.submission.session_id.as_ref() == Some(session) {
@@ -427,6 +536,9 @@ impl SessionService {
         }
         if let Some(tier) = self.snapshot.chosen_tiers.remove(slot) {
             self.snapshot.chosen_tiers.entry(bound.clone()).or_insert(tier);
+        }
+        if let Some(pick) = self.snapshot.picked_models.remove(slot) {
+            self.snapshot.picked_models.entry(bound.clone()).or_insert(pick);
         }
         if !self.snapshot.drafts.contains_key(&bound)
             && let Some(draft) = self.snapshot.drafts.remove(slot)
@@ -639,8 +751,17 @@ impl SessionService {
         self.snapshot.last_agents.insert(session.clone(), last);
     }
 
+    /// The session goes on with `last` unless a later message named another model.
+    fn go_on_with(&mut self, session: &SessionId, last: LastModel) {
+        let known = self.snapshot.last_models.get(session);
+        if known.is_none_or(|known| known.message_id <= last.message_id) {
+            self.snapshot.last_models.insert(session.clone(), last);
+        }
+    }
+
     /// Records the admitted message once in the session projection and clears the draft of
-    /// `key` only if it still equals the submitted draft. Other windows are never touched.
+    /// `key` only if it still equals the submitted draft. Other windows are never touched. The first
+    /// message of a new chat makes it a session.
     fn record_admitted(&mut self, key: &DraftKey, submission: &PromptSubmissionSnapshot, confirmed: &Draft) -> bool {
         let message_id = &submission.message_id;
         if let Some(session) = &submission.session_id {
@@ -649,9 +770,18 @@ impl SessionService {
                 admitted.push(message_id.clone());
             }
             self.record_agent(session, submission);
+            if let Some(last) = sent_on(submission) {
+                self.go_on_with(session, last);
+            }
         }
         if self.snapshot.chosen_tiers.get(key) == Some(&PermissionTier::from_agent_name(submission.agent.as_deref())) {
             self.snapshot.chosen_tiers.remove(key);
+        }
+        let picked = self.snapshot.picked_models.get(key);
+        if picked.is_some_and(|pick| {
+            (Some(pick.model.engine_ref()), &pick.variant) == (submission.model.clone(), &submission.variant)
+        }) {
+            self.snapshot.picked_models.remove(key);
         }
         if self.snapshot.latest.get(key) == Some(message_id) {
             self.snapshot.latest.remove(key);
@@ -662,6 +792,16 @@ impl SessionService {
             self.snapshot.drafts.remove(key);
             self.release_attachments(key);
         }
+        if let Some(session) = submission.session_id.as_ref().filter(|_| key.session.is_none()) {
+            self.bind_chat(key, session);
+            self.started.push(StartedChat { slot: key.clone(), session: session.clone() });
+        }
         cleared
     }
+}
+
+/// The model `submission` names for its session, if it names one.
+fn sent_on(submission: &PromptSubmissionSnapshot) -> Option<LastModel> {
+    let (message_id, variant) = (submission.message_id.clone(), submission.variant.clone());
+    submission.model.clone().map(|model| LastModel { message_id, model, variant })
 }

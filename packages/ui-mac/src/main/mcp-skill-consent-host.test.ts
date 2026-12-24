@@ -5,7 +5,7 @@ import type { McpSkill, RemoteSkillRef, SkillConsentCommand, SkillFile } from "@
 import { createMcpSkillConsentHost, type SkillConsentStore } from "./mcp-skill-consent-host"
 import { PACKAGES_MIGRATIONS, PACKAGES_SCHEMA } from "./packages-store/schema"
 import { decideMcpSkillConsent, readMcpSkillConsent } from "./packages-store/mcp-skill-consents"
-import { createSkillConsentRequester, type SkillConsentReplyMessage } from "./skill-consent-message"
+import { createSkillConsentRequester, type SkillConsentReplyMessage } from "../../../ext/host/main/skill-consent-message"
 
 const sha = (input: string | Uint8Array) => createHash("sha256").update(input).digest("hex")
 const ref: RemoteSkillRef = { scope: { kind: "project", projectKey: "/work/app" }, serverKey: "server-key-1", uri: "skill://docs/review/SKILL.md" }

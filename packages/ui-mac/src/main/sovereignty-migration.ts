@@ -1,9 +1,9 @@
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { USER_DATA_LAYOUT } from "../../../ext/host/main/user-data-layout"
 import { createHash, randomUUID } from "node:crypto"
 import { closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
-import { fsyncDirSync, writeFileAtomicSync } from "./ext-atomic-fs"
-import type { AppEnvironment } from "./codepuppy-environment"
+import { fsyncDirSync, writeFileAtomicSync } from "../../../ext/host/main/ext-atomic-fs"
+import type { AppEnvironment } from "../../../ext/host/main/codepuppy-environment"
 
 export type SovereigntySlice = "user-data" | "engine-data" | "engine-config"
 export type SovereigntyMigrationRecord = {

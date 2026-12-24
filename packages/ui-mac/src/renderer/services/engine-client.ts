@@ -8,8 +8,8 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import { makeEngineApi, type EngineApi } from "../../shared/engine-types"
 import { pluginsLoaded } from "../../shared/engine-plugins-loaded"
 import type { Agent, Command, EngineInternalDirectories, FileContent, FileNode, MessageWithParts, Part, Path, Project, Provider, ProviderList, ServerConnection as Conn, Session, Todo } from "../../shared/engine-types"
-import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
-import { withoutTitleAlias } from "../../shared/codepuppy-model-types"
+import { SESSION_DEFAULT_AGENT_KEY } from "../../../../ext/host/shared/permission-tier"
+import { withoutTitleAlias } from "../../../../ext/host/shared/codepuppy-model-types"
 import { baseID, CONTINUE_METADATA_KEY, syntheticText, todosOf, toMessages, toPrompt, toSession, turnAnchor, withTurnDiffs, type PromptPartInput } from "./engine-shapes"
 
 // ── 服务器连接身份 ─────────────────────────────────────────────────────────────────────────────

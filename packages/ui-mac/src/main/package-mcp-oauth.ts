@@ -1,4 +1,4 @@
-import type { EngineConnection } from "./engine-authorization"
+import type { EngineConnection } from "../../../ext/host/main/engine-authorization"
 import { engineClient, type EngineClient } from "./engine-client"
 import {
   evaluatePackageMcpOauthStatusV1,
@@ -6,7 +6,7 @@ import {
   type PackageMcpOauthEvaluationV1,
   type PackageMcpOauthPrerequisiteItemV1,
 } from "../shared/package-mcp-oauth"
-import { connectorAuthFailureOf, type ConnectorAuthFailure, type PackageScopeKey } from "../shared/extension-status-projection"
+import { connectorAuthFailureOf, type ConnectorAuthFailure, type PackageScopeKey } from "../../../ext/host/shared/extension-status-projection"
 
 /**
  * Main's only MCP OAuth duty on OpenCode 2 is the admission readiness probe. Sign-in itself is the

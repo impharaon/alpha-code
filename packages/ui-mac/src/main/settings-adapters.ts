@@ -1,17 +1,17 @@
 import { readdirSync } from "node:fs"
 
 import { isEditorBundleId } from "../shared/editor-apps"
-import { MEMORY_CONTEXT_MAX_ITEMS } from "../shared/memory-context"
+import { MEMORY_CONTEXT_MAX_ITEMS } from "../../../ext/host/shared/memory-context"
 import { packagesStore } from "./packages-store/service"
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { readUserSettingsFile } from "./layer-state"
 import { createHash } from "node:crypto"
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 
 
-import { fsyncDirRequiredSync, fsyncFileSync } from "./ext-atomic-fs"
+import { fsyncDirRequiredSync, fsyncFileSync } from "../../../ext/host/main/ext-atomic-fs"
 import { writeFileDurableAtomicSync, type DurableAtomicFileSystem, type DurableAtomicWriteOptions } from "./settings-durable-writer"
 import { CODEPUPPY_SETTINGS_DEFAULTS, type CodePuppySettings, type ExtensionStorageResult, type ExtensionStorageSnapshot, type SettingsAuthority, type SettingsReadResult, type SettingsValidateResult, type SettingsWriteResult } from "../shared/settings-adapters"
 
@@ -302,15 +302,17 @@ function decodeGeneral(value: unknown, allowMissing: boolean): CodePuppySettings
 
 function decodeAppearance(value: unknown, allowMissing: boolean): CodePuppySettings["appearance"] | undefined {
   const source = group(value, allowMissing)
-  if (!source || !keysAllowed(source, ["fontSize", "mono", "sans", "terminal"])) return
+  if (!source || !keysAllowed(source, ["fontSize", "mono", "sans", "terminal", "colorScheme"])) return
   const fontSize = numberValue(source, "fontSize", CODEPUPPY_SETTINGS_DEFAULTS.appearance.fontSize, allowMissing)
   const mono = stringValue(source, "mono", CODEPUPPY_SETTINGS_DEFAULTS.appearance.mono, allowMissing)
   const sans = stringValue(source, "sans", CODEPUPPY_SETTINGS_DEFAULTS.appearance.sans, allowMissing)
   const terminal = stringValue(source, "terminal", CODEPUPPY_SETTINGS_DEFAULTS.appearance.terminal, allowMissing)
+  const colorScheme = stringValue(source, "colorScheme", CODEPUPPY_SETTINGS_DEFAULTS.appearance.colorScheme, allowMissing)
   if (fontSize === INVALID || fontSize < 8 || fontSize > 72) return
+  if (colorScheme !== "system" && colorScheme !== "light" && colorScheme !== "dark") return
   if (mono === INVALID || sans === INVALID || terminal === INVALID) return
   if ([mono, sans, terminal].some((font) => font.length > MAX_FONT_CHARS)) return
-  return { fontSize, mono, sans, terminal }
+  return { fontSize, mono, sans, terminal, colorScheme }
 }
 
 function decodeKeybinds(value: unknown, allowMissing: boolean): Record<string, string> | undefined {

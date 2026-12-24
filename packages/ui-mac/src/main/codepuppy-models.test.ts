@@ -1,6 +1,6 @@
-import { configureUserDataPath } from "./user-data-path"
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { configureUserDataPath } from "../../../ext/host/main/user-data-path"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // Unit tests for the sidecar-injected model config assembly (codepuppy-models.ts). This is the load-bearing
 // logic that decides which providers/models opencode sees: BYOK direct nodes (only when keyed), the
 // alpha platform gateway (only when the platform base URL is given AND the key file exists), and user custom
@@ -19,13 +19,13 @@ import {
   writeByokCatalogLkg,
   writeCatalogSnapshot,
   type CatalogSnapshot,
-} from "./codepuppy-live-allowlist"
-import { BYOK_ADAPTERS } from "./byok-adapters"
-import bundledCatalog from "./codepuppy-models.json"
-import { buildCodePuppyModelConfig, catalogVariantOptions, engineModelConfig, getModelCatalog, PLATFORM_API_KEY_PLACEHOLDER, type ModelConfigInputs } from "./codepuppy-models"
-import type { EffectiveCatalog } from "../shared/codepuppy-model-types"
+} from "../../../ext/host/main/codepuppy-live-allowlist"
+import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
+import bundledCatalog from "../../../ext/host/main/codepuppy-models.json"
+import { buildCodePuppyModelConfig, catalogVariantOptions, engineModelConfig, getModelCatalog, PLATFORM_API_KEY_PLACEHOLDER, type ModelConfigInputs } from "../../../ext/host/main/codepuppy-models"
+import type { EffectiveCatalog } from "../../../ext/host/shared/codepuppy-model-types"
 import { buildModelPickerRows } from "../renderer/codepuppy-ui/model-picker-core"
-import { customProviderSecretName, secretFilePath, secretFileRef, syncSecretFiles } from "./codepuppy-secret-files"
+import { customProviderSecretName, secretFilePath, secretFileRef, syncSecretFiles } from "../../../ext/host/main/codepuppy-secret-files"
 import { PROVIDER_KEYCHAIN_MARKER } from "./ext-config"
 import { readCustomProviderRecords, resolveCustomProviderTruthLocation } from "./custom-provider-records"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"

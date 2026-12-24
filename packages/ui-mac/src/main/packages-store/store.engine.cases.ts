@@ -2,9 +2,9 @@ import { expect, test } from "bun:test"
 import { closeSync, existsSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { spawnSync } from "node:child_process"
-import { engineSandbox, assertEngineSandboxed } from "../../../test-component/engine-sandbox"
+import { engineSandbox, assertEngineSandboxed } from "../../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, scriptedModel } from "../../../test-component/codepuppy-engine"
-import { layoutPaths } from "../user-data-layout"
+import { layoutPaths } from "../../../../ext/host/main/user-data-layout"
 
 const sandbox = engineSandbox()
 const userData = process.env.CODEPUPPY_LEDGER_PROOF_USER_DATA!

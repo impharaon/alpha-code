@@ -42,22 +42,25 @@ impl HostCore {
                     Some((chat.workspace.clone(), chat.directory.clone()))
                 };
                 let Some((workspace, directory)) = folder.or_else(own) else { return LinkOutcome::Refused(window) };
+                if session_id.is_none() {
+                    self.leave_started_chat(window, workspace.clone());
+                }
                 self.enter_chat(window, workspace, directory, session_id.clone());
                 // A chat of an earlier start is still with the engine only.
                 let read = session_id.as_ref().map_or(Ok(()), |session| self.open_history(window, session));
-                if let (Err(error), Some(state)) = (read, self.windows.get_mut(&window)) {
-                    state.job_error = Some(error);
+                if let Err(error) = read {
+                    self.windows.tell(window, error);
                 }
                 if let (Some(prompt), Some(key)) = (prompt, self.draft_key(window)) {
                     // A refused edit leaves the draft as it was; the page still opens.
-                    models_binding::append_draft(&mut self.session, &key, prompt).ok();
+                    self.append_draft(&key, prompt).ok();
                 }
             }
             DeepLinkRoute::OpenExtensions { tab, package_id } => {
                 let project = self.chat_project(window).map(|(project, ..)| project);
                 // A package the ledger does not hold opens the channel with nothing selected.
                 let selected = package_id.as_ref().and_then(|id| {
-                    let installed = self.extensions.view.packages.iter().map(|row| &row.package);
+                    let installed = self.extensions.view().packages.iter().map(|row| &row.package);
                     let matching: Vec<_> = installed.filter(|package| &package.key.id == id).collect();
                     let preferred = matching.iter().find(|package| match &package.key.scope {
                         codepuppy_contracts::entities::InstallScope::Project { project_id } => {
@@ -70,33 +73,20 @@ impl HostCore {
                         scope: package.key.scope.clone(),
                     })
                 });
-                if let Some(state) = self.windows.get_mut(&window) {
-                    if let Some(tab) = tab {
-                        state.customization.channel = navigation::extension_channel(*tab);
-                    }
-                    state.customization.selected = selected;
-                }
+                self.show_package(window, tab.map(navigation::extension_channel), selected);
             }
-            DeepLinkRoute::OpenAutomations { automation_id } => {
-                if let Some(state) = self.windows.get_mut(&window)
-                    && automation_id.is_some()
-                {
-                    state.automation.clone_from(automation_id);
-                }
-            }
+            DeepLinkRoute::OpenAutomations { automation_id } => self.select_automation(window, automation_id.clone()),
             DeepLinkRoute::OpenSettings { .. } | DeepLinkRoute::AuthCallback { .. } => {}
         }
         self.switch_surface(window, surface);
-        if let Some(state) = self.windows.get_mut(&window)
-            && let Some(section) = section
-        {
-            state.section = section;
+        if let Some(section) = section {
+            self.go_to_section(window, section);
         }
         // A link to the memory section shows the memory as it is now, like a press on its tab.
         if section == Some(SettingsSectionTab::Memory) {
             self.observe_memory(Some(window));
         }
-        self.generation += 1;
+        self.kernel.redraw();
         LinkOutcome::Delivered(window)
     }
 
@@ -123,7 +113,7 @@ impl DesktopHost {
     /// (in the background of a staged start);
     /// every other link goes to the newest ready window, or waits for the first one.
     pub fn ingest_deep_link(&self, link: &str) -> Result<LinkOutcome, HostError> {
-        let ingested = self.core.borrow_mut().app.deep_links.ingest(link)?;
+        let ingested = self.core.borrow_mut().links.ingest(link)?;
         match ingested {
             Ingested::Queued => Ok(LinkOutcome::Queued),
             Ingested::Deliver { window, route } => Ok(self.core.borrow_mut().deliver(window, route)),
@@ -133,6 +123,6 @@ impl DesktopHost {
 
     /// Links waiting for a ready window.
     pub fn pending_deep_links(&self) -> usize {
-        self.core.borrow().app.deep_links.pending()
+        self.core.borrow().links.pending()
     }
 }

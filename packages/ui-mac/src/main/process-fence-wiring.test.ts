@@ -1,5 +1,5 @@
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument, configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { engineGlobalConfigDirectory } from "./engine-paths"
 import { writeMigrationRecord } from "./sovereignty-migration"
@@ -29,10 +29,10 @@ import * as net from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { mockElectron } from "../../test-component/electron-mock"
-import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand, type CodePuppyOfficeFormat } from "../shared/office-advisories"
+import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand, type CodePuppyOfficeFormat } from "../../../ext/host/shared/office-advisories"
 import { buildOfficeRuntime, OFFICE_READER_SAMPLE_SCRIPT } from "../../scripts/build-office-runtime"
 import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
-import { PACKAGE_MANAGERS_DIRNAME, renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { PACKAGE_MANAGERS_DIRNAME, renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { installCustomMcp } from "./packages-store/custom"
 
@@ -80,15 +80,15 @@ mock.module("./codepuppy-keychain-backend", () => ({
 const { spawnLocalServer } = await import("./server")
 const { clearByokKeys, initByokKeys, storeByokKey } = await import("./codepuppy-byok-keys")
 const { creditDanglingSweepForSpawn, resetDanglingSweepLatchForTests } = await import("./dangling-sweep-latch")
-const { SIDECAR_EGRESS_NO_PROXY, sidecarEgressProxyEnv } = await import("./sidecar-env")
+const { SIDECAR_EGRESS_NO_PROXY, sidecarEgressProxyEnv } = await import("../../../ext/host/main/sidecar-env")
 const { preferAppEnv, prepareShellProbeFence } = await import("./server")
 const { isEgressAuthorizedForSidecar, setConfiguredEgressDestinations } = await import("./network-egress-derived")
 const { writeCustomProviderTruth } = await import("./custom-provider-truth-write")
 const { __resetIgnoredConfigProvidersLogForTests } = await import("./server")
 const { getStore } = await import("./store")
-const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
+const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("../../../ext/host/main/codepuppy-environment")
 const { bootFenceWorkspaceTruth, fenceWorkspaceTruthPath, readWorkspaceTruth, writeWorkspaceTruth } = await import("./process-fence-workspaces")
-const { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } = await import("./process-fence-profile")
+const { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } = await import("../../../ext/host/main/process-fence-profile")
 
 const darwin = process.platform === "darwin"
 /** 假代理提供者:不起监听,只给端口(默认接线的真监听在末尾那条用例里验)。 */

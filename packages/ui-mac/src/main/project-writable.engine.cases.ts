@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { resolveEngineStoragePaths } from "./engine-paths"
 // Backend leg of V3/V4/V5. Production main listener/registry/IPC, real native module and child
@@ -8,16 +8,16 @@ import { fork } from "node:child_process"
 import { EventEmitter } from "node:events"
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 import { mockElectron } from "../../test-component/electron-mock"
 import { scriptedModel, textOf } from "../../test-component/codepuppy-engine"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 import { planConfigFence, planProcessFence, planCredentialStores } from "./process-fence-plan"
 import { createWorkspaceWritableTracker } from "../renderer/codepuppy-ui/workspace-writable-core"
 import { workspaceReadonlyMessage } from "../renderer/codepuppy-ui/workspace-writable"
 import { setLocale } from "../renderer/i18n"
-import { credentialLayout } from "./codepuppy-secret-files"
-import type { WriteApprovalKind } from "../shared/directory-write-approval"
+import { credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
+import type { WriteApprovalKind } from "../../../ext/host/shared/directory-write-approval"
 
 const run = process.env.CODEPUPPY_WRITABLE_TEST_ROOT!
 const A = join(run, "A"), B = join(run, "B"), C = join(run, "C"), D = join(run, "D"), E = join(run, "rewritten")
@@ -66,7 +66,7 @@ const forcedDenied = new Set<string>()
 const { currentConfigFenceRoots, spawnLocalServer } = await import("./server")
 const { registerIpcHandlers } = await import("./ipc")
 const { bootFenceWorkspaceTruth, writeWorkspaceTruth, readWorkspaceTruthOrThrow } = await import("./process-fence-workspaces")
-const { GLOBAL_RENDERER_STORE, TABS_INFO_KEY } = await import("./process-fence-profile")
+const { GLOBAL_RENDERER_STORE, TABS_INFO_KEY } = await import("../../../ext/host/main/process-fence-profile")
 const { creditDanglingSweepForSpawn, resetDanglingSweepLatchForTests } = await import("./dangling-sweep-latch")
 
 const model = scriptedModel()

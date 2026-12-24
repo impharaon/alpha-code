@@ -6,7 +6,7 @@
 // 本票只改呈现:平台那份 → 输入框提示槽 + 平台分组头(从未获取)或弹层底部一行(有已应用旧版本);
 // 自带 Key 那份 → 只在自带 Key 分组头(随包清单本身可用,不进输入框)。
 import { createSignal, onCleanup, onMount } from "solid-js"
-import type { CatalogRefreshHealth } from "../../shared/codepuppy-model-types"
+import type { CatalogRefreshHealth } from "../../../../ext/host/shared/codepuppy-model-types"
 import { t } from "../i18n"
 
 /** 刷新结局:invoke 取当前值(启动那次刷新早于 renderer 挂载)+ 订阅后续变化。两条都要,少一条就有一类失败到不了用户。 */

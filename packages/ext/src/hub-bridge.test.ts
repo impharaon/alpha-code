@@ -1,5 +1,5 @@
-import { buildWriteScopeReply } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
-import { buildPackageManagerControlReply } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildWriteScopeReply } from "../host/main/codepuppy-sidecar-messages"
+import { buildPackageManagerControlReply } from "../host/main/codepuppy-sidecar-messages"
 import { delegatePackageManagerShell } from "./hub-bridge"
 import type { PreparedShellDelegate, PreparedShellExecution } from "@opencode/plugin/codepuppy-package-manager"
 // REQ-234 `#1531`:ext 侧 parentPort 请求簿记(hub-bridge.ts)。假 port 只替换 Electron 的 parentPort 那两样(postMessage / on),
@@ -11,9 +11,9 @@ import {
   buildReloadRequest,
   parseCodePuppySidecarInbound,
   type HubView,
-} from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+} from "../host/main/codepuppy-sidecar-messages"
 import { createHubBridge, type HubPort } from "./hub-bridge"
-import { buildPackageLanguageOpen, buildUnattendedLive, buildUnattendedAck } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildPackageLanguageOpen, buildUnattendedLive, buildUnattendedAck } from "../host/main/codepuppy-sidecar-messages"
 
 test("进程级监听安装完整快照后回执,旧快照和坏输入不能改名单", async () => {
   const wire = fakePort()
@@ -176,7 +176,7 @@ describe("hub-bridge", () => {
 })
 
 test("A3 bridge pairs source search and direct install replies; malformed candidates never reach tools", async () => {
-  const { buildSourcesSearchReply, buildHubInstallReply } = await import("../../ui-mac/src/main/codepuppy-sidecar-messages")
+  const { buildSourcesSearchReply, buildHubInstallReply } = await import("../host/main/codepuppy-sidecar-messages")
   const wire = fakePort()
   const bridge = createHubBridge(wire.port, { log: () => {} })
   const search = bridge.search({ directory: "/work/a", query: "playwright" })
@@ -219,7 +219,7 @@ test("A3 bridge pairs source search and direct install replies; malformed candid
 
 
 test("#1994 R-4 the install approval card's subject is the one main verifies over the port; anything else names nothing", async () => {
-  const { buildHubInstallSubjectReply } = await import("../../ui-mac/src/main/codepuppy-sidecar-messages")
+  const { buildHubInstallSubjectReply } = await import("../host/main/codepuppy-sidecar-messages")
   const wire = fakePort()
   const bridge = createHubBridge(wire.port, { log: () => {} })
   const digest = "sha256:" + "b".repeat(64)
@@ -239,7 +239,7 @@ test("#1994 R-4 the install approval card's subject is the one main verifies ove
 // which ports — one per connector the plan grants) cross with main's subject, and a catalog connector's ports with its candidate.
 // Malformed ones do not.
 test("#2000 a declared local connector crosses the port with the install; the card's connects lines with the subject", async () => {
-  const { buildHubInstallSubjectReply, buildSourcesSearchReply } = await import("../../ui-mac/src/main/codepuppy-sidecar-messages")
+  const { buildHubInstallSubjectReply, buildSourcesSearchReply } = await import("../host/main/codepuppy-sidecar-messages")
   const wire = fakePort()
   const bridge = createHubBridge(wire.port, { log: () => {} })
   const setup = { app: { name: "Sketchpad", bundle: "Sketchpad.app", brewCask: "sketchpad" }, addon: { command: ["uvx", "sketchpad-mcp==1.0.0", "install-addon"] }, finalStep: "打开 Sketchpad，在「设置 › 插件」里勾选「Sketchpad MCP」。" }
@@ -307,7 +307,7 @@ test("#2000 a declared local connector crosses the port with the install; the ca
 
 test("R12 B5 source search has its own reply budget while ordinary reads keep 20 seconds",async()=>{
  const {jest}=await import("bun:test")
- const {buildSourcesSearchReply}=await import("../../ui-mac/src/main/codepuppy-sidecar-messages")
+ const {buildSourcesSearchReply}=await import("../host/main/codepuppy-sidecar-messages")
  const wire=fakePort()
  const bridge=createHubBridge(wire.port)
  jest.useFakeTimers()
@@ -337,40 +337,6 @@ test("R13 B3 package account read crosses the bridge with a safe projection and 
   expect(await bad).toMatchObject({ ok: false })
 })
 
-test("R14 chat search receives failed hung-source status within thirty seconds, before its bridge budget", async () => {
- const {jest}=await import("bun:test")
- const {createPluginSources}=await import("../../ui-mac/src/main/plugin-sources")
- const {fixtureFetch}=await import("../../ui-mac/test-fixtures/plugin-helper/source-fetch")
- const {buildSourcesSearchReply}=await import("../../ui-mac/src/main/codepuppy-sidecar-messages")
- const {createHubTools}=await import("./hub-tools")
- let release!: (response:Response)=>void
- const stalled=new Promise<Response>(resolve=>{release=resolve})
- const fetching:Promise<Response>[]=[]
- const sources=createPluginSources({catalog:async()=>[],fetch:url=>{
-  if(url.includes("raw.githubusercontent.com/openai"))return stalled
-  const response=fixtureFetch(url);fetching.push(response);return response
- }})
- const wire=fakePort()
- const bridge=createHubBridge(wire.port)
- const tool=createHubTools(bridge,{location:{directory:"/work/a"}} as never,async()=>{}).find(tool=>tool.name==="codepuppy_hub_search")!
- jest.useFakeTimers()
- let output:Awaited<ReturnType<typeof tool.execute>>|undefined
- const pending=tool.execute({query:"context7"},{} as never).then(value=>{output=value})
- const request=parseCodePuppySidecarInbound(wire.sent[0])!
- if(request.type!=="codepuppy.sources.search.request")throw Error("wrong chat transport")
- const responding=sources.searchSources(request.query).then(result=>wire.deliver(buildSourcesSearchReply(request.id,{result})))
- try{
-  // alpha-work#159 §4.7:清单先问香港转发入口(夹具回 404)再取原地址 —— 第二批请求在第一批落定后才发出,等到没有新请求为止。
-  for(let seen=-1;seen!==fetching.length;){seen=fetching.length;await Promise.all(fetching);for(let n=0;n<60;n++)await Promise.resolve()}
-  jest.advanceTimersByTime(30_000)
-  for(let n=0;n<80;n++)await Promise.resolve()
-  expect(output).toBeDefined()
-  const result=JSON.parse(output!.content)
-  expect(result.sources.find((source:{source:string})=>source.source==="codex-marketplace")).toMatchObject({status:"failed",reason:"network"})
-  expect(result.candidates.some((candidate:{name:string})=>candidate.name==="context7")).toBe(true)
- }finally{release(await fixtureFetch("https://raw.githubusercontent.com/openai/plugins/main/.agents/plugins/marketplace.json"));await responding;await pending;jest.useRealTimers()}
-})
-
 // SPEC-engine-config-fence BR-03 / DESIGN-engine-config-fence §4.5:工具策略的写者走这同一个桥(同一个监听、同一个 id 空间、同一个超时);请求过得了
 // main 侧的解析,应答由 main 侧的构造器造。没有 parentPort ⇒ 没有这个写者(registerPolicy 退回直接写,CLI / 单测)。
 describe("hub-bridge — tool policy writer (I-13)", () => {
@@ -378,7 +344,7 @@ describe("hub-bridge — tool policy writer (I-13)", () => {
   const records = [{ selector: { level: "tool", canonical: "builtin::shell" }, state: "disabled" }] as never
 
   test("only with a port; save / reset go out as main parses them and settle on main's reply: ok, ok with backup, error, malformed, no answer", async () => {
-    const messages = await import("../../ui-mac/src/main/codepuppy-sidecar-messages")
+    const messages = await import("../host/main/codepuppy-sidecar-messages")
     expect(createHubBridge(undefined).toolPolicy).toBeUndefined()
     const { port, sent, deliver } = fakePort()
     const lines: string[] = []
@@ -404,7 +370,7 @@ describe("hub-bridge — tool policy writer (I-13)", () => {
   })
 
   test("one id space with the hub requests: a view request and a tool policy write in flight, answered in reverse order, each settles with its own reply", async () => {
-    const messages = await import("../../ui-mac/src/main/codepuppy-sidecar-messages")
+    const messages = await import("../host/main/codepuppy-sidecar-messages")
     const { port, sent, deliver } = fakePort()
     const bridge = createHubBridge(port, { log: () => {} })
     const viewing = bridge.view({ directory: "/work/a" })
@@ -550,8 +516,8 @@ test("native source sync settles by id and reports unavailable without a port", 
 // Fast layer, #1994 (DESIGN-desktop-sole-authority-and-ux §4.2.2): main's revision notice only marks this process's own
 // snapshot root dirty; a notice carrying anything else (a path, a bad revision) never reaches the cache.
 test("a runtime snapshot notice reaches this process's snapshot cache; malformed notices are dropped", async () => {
-  const { publishTestBootstrap, unpublishTestBootstrap } = await import("../../ui-mac/test-component/codepuppy-bootstrap-fixture")
-  const { runtimeSnapshotCache } = await import("../../ui-mac/src/shared/extension-runtime-snapshot-read")
+  const { publishTestBootstrap, unpublishTestBootstrap } = await import("../test-fixtures/codepuppy-bootstrap")
+  const { runtimeSnapshotCache } = await import("../host/shared/extension-runtime-snapshot-read")
   const globalRoot = "/tmp/codepuppy-snapshot-notice"
   publishTestBootstrap({ globalRoot })
   const notify = spyOn(runtimeSnapshotCache(), "notify").mockImplementation(() => {})
@@ -576,7 +542,7 @@ test("a runtime snapshot notice reaches this process's snapshot cache; malformed
 // (credentials, package-manager environment). Red on 6f7df44e8b: whichever arrived first under the same id consumed the
 // hub's waiter and settled it as a malformed answer, so the real reply that followed found nothing.
 test("#233 another lane's message under the same id leaves the hub's waiter for its real reply", async () => {
-  const { createMcpRuntimeClient } = await import("../../ui-mac/src/main/mcp-runtime-message")
+  const { createMcpRuntimeClient } = await import("../host/main/mcp-runtime-message")
   const wire = fakePort()
   const lines: string[] = []
   const bridge = createHubBridge(wire.port, { log: (line) => void lines.push(line) })

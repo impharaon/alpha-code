@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, resolve, join } from "node:path"
 import { spawnSync } from "node:child_process"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 import { buildPackageManagerHelper } from "../../scripts/build-package-manager-helper"
 
 test.skipIf(process.platform !== "darwin")("native package-manager helper authenticates the kernel peer, streams bytes, and preserves fenced stdin", async () => {

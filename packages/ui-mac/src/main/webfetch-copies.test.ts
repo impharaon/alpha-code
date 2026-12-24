@@ -58,13 +58,15 @@ function sourceFiles(): string[] {
   }
   for (const pkg of readdirSync(join(REPO_ROOT, "packages"), { withFileTypes: true })) {
     if (!pkg.isDirectory() || SKIP_DIRS.has(pkg.name)) continue
-    const src = join(REPO_ROOT, "packages", pkg.name, "src")
-    try {
-      if (!statSync(src).isDirectory()) continue
-    } catch {
-      continue
+    // ext 除 src/ 外还有引擎宿主(host/)与打进引擎的那一半(engine/)。
+    for (const src of ["src", "host", "engine"].map((name) => join(REPO_ROOT, "packages", pkg.name, name))) {
+      try {
+        if (!statSync(src).isDirectory()) continue
+      } catch {
+        continue
+      }
+      walk(src)
     }
-    walk(src)
   }
   return found
 }

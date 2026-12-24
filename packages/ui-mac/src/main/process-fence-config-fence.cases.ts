@@ -1,4 +1,4 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { resolveEngineStoragePaths } from "./engine-paths"
 // SPEC-engine-config-fence AC-01 (DESIGN-engine-config-fence E1 / E2): nothing the fenced process tree runs can create,
 // change, replace, rename, delete, hard-link or clone a protected configuration location, nor create, rename or delete any
@@ -27,11 +27,11 @@ import { beforeAll, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 import { trialCompileProfile } from "./process-fence-compile"
 import { planProcessFence, planProtectedLocations, planCredentialStores, type PlanProcessFenceInput, type ProcessFencePlan } from "./process-fence-plan"
-import { processFenceRulesCover, processFenceWriteRules, resolvePackageManagerLocations, renderProcessFenceProfile } from "./process-fence-profile"
-import { credentialLayout } from "./codepuppy-secret-files"
+import { processFenceRulesCover, processFenceWriteRules, resolvePackageManagerLocations, renderProcessFenceProfile } from "../../../ext/host/main/process-fence-profile"
+import { credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 import { documentRuntimeLocations } from "./document-runtime"
 
 const run = process.env.CODEPUPPY_CONFIG_FENCE_TEST_ROOT!

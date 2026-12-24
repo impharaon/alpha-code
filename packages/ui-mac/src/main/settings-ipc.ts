@@ -3,7 +3,7 @@ import { app, ipcMain } from "electron"
 import { createExtensionStorageAdapter, createSettingsAdapter } from "./settings-adapters"
 import { engineStoragePaths } from "./engine-paths"
 import { storageUsage } from "./storage-usage"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 import { RENDERER_SETTINGS_STORE } from "./store-keys"
 

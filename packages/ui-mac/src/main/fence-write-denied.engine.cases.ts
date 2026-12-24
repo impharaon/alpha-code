@@ -1,4 +1,4 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 // Real engine + production fence/native addon + ext + local scripted model. This child has no main
 // open-register channel. A refusal therefore gets a neutral stop instruction even for a known
@@ -8,15 +8,15 @@ import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
 import { serveCredentialsFromOutside } from "../../test-component/credential-table"
-import { applyProcessFence } from "./process-fence-apply"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { applyProcessFence } from "../../../ext/host/main/process-fence-apply"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 import { planConfigFence, planCredentialStores } from "./process-fence-plan"
 import { engineGlobalConfigDirectory } from "./engine-paths"
-import { credentialLayout } from "./codepuppy-secret-files"
+import { credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 
 const describeDarwin = process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec") ? describe : describe.skip
 const RESTART = /restart(?:ed|ing)?|fixed when it starts/i

@@ -9,7 +9,7 @@ import {
   type McpTaskOwner,
   type McpTaskView,
 } from "@opencode/util/codepuppy-mcp-runtime"
-import { createMcpRuntimeClient, serveMcpRuntime } from "./mcp-runtime-message"
+import { createMcpRuntimeClient, serveMcpRuntime } from "../../../ext/host/main/mcp-runtime-message"
 
 const owner = (directory: string): McpTaskOwner => ({ serverKey: `key-${directory}`, taskId: "t1", sessionID: "ses_1", messageID: "msg_1", toolCallID: "call_1" })
 const view = (directory: string): McpTaskView => ({

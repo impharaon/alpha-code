@@ -1,7 +1,7 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { parse as parseJsonc } from "jsonc-parser"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
-import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 // #607:alpha 注入的**执行级**闸门。#603 R2 勘破的缺口:全仓没有任何测试 import 过 sidecar.ts
 // (它的第一个 import 就是 bun 未实现的 `node:module` registerHooks,顶层还有 getParentPort()),
 // 于是「注入到底有没有跑起来」零覆盖 —— 而 injectCodePuppyConfig 有一层**函数级 catch**,内部任何
@@ -37,17 +37,17 @@ import * as path from "node:path"
 import { Config as ConfigSchema } from "@opencode/schema/config"
 import { Permission } from "@opencode/schema/permission"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
-import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../shared/codepuppy-config"
+import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../../../ext/host/shared/codepuppy-config"
 import { catalogRules } from "../../../ext/src/policy/catalog"
 import { evaluate } from "../../../ext/src/policy/gate"
-import { COMPUTER_USE_MCP_NAME } from "../shared/computer-use-service"
+import { COMPUTER_USE_MCP_NAME } from "../../../ext/host/shared/computer-use-service"
 import {
   ECOSYSTEM_COMPATIBILITY_PLUGIN,
   ENGINE_EXPERIMENTAL_FLAGS,
   HELD_UPSTREAM_PLUGINS,
   UPSTREAM_ONLY_PLUGINS,
   injectCodePuppyConfig,
-} from "./codepuppy-config-injection"
+} from "../../../ext/host/main/codepuppy-config-injection"
 import { ProviderPlugins } from "@opencode/core/plugin/provider"
 import { GatewayDiscoveryPlugin } from "@opencode/core/plugin/provider/discovery"
 import { ConfigFlag } from "@opencode/schema/config/flag"
@@ -57,15 +57,15 @@ import BrowserPlugin from "../../../plugin-browser/src/index"
 import { SkillPlugin } from "@opencode/core/plugin/skill"
 import { Permission } from "@opencode/core/permission"
 import { engineModelsPath, explicitConfigPath, writeEngineConfigForFork } from "./engine-explicit-config"
-import { codepuppyGlobalRoot } from "./engine-config-truth"
-import { readRuntimeSnapshot, runtimeSnapshotPath, skillProjectionLeaf } from "../shared/extension-runtime-snapshot-read"
+import { codepuppyGlobalRoot } from "../../../ext/host/main/engine-config-truth"
+import { readRuntimeSnapshot, runtimeSnapshotPath, skillProjectionLeaf } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { pluginText } from "@codepuppy/kernel"
-import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
+import { customProviderSecretName, secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { installCustomMcp } from "./packages-store/custom"
-import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
-import { CLOUD_WEB_SEARCH_TOOL_ID } from "./cloud-web-search"
-import { PLATFORM_API_KEY_PLACEHOLDER } from "./codepuppy-models"
+import { NEUTRALIZED_MCP_SERVER } from "../../../ext/host/main/mcp-default-deny"
+import { CLOUD_WEB_SEARCH_TOOL_ID } from "../../../ext/host/main/cloud-web-search"
+import { PLATFORM_API_KEY_PLACEHOLDER } from "../../../ext/host/main/codepuppy-models"
 import {
   CODEPUPPY_INIT_DESCRIPTION,
   CODEPUPPY_INIT_TEMPLATE,

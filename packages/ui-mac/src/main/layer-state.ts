@@ -1,9 +1,9 @@
 import { existsSync, readFileSync, renameSync } from "node:fs"
 import { CODEPUPPY_SETTINGS_DEFAULTS, type CodePuppySettings } from "../shared/settings-adapters"
-import type { CodePuppyEndpoints } from "../shared/codepuppy-config"
+import type { CodePuppyEndpoints } from "../../../ext/host/shared/codepuppy-config"
 import type { SurfaceFailure } from "./codepuppy-surfaces"
 import type { SurfaceId } from "../shared/codepuppy-surfaces"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 export type UserSettingsV1 = {
   v: 1

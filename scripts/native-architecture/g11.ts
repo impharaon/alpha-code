@@ -1,10 +1,11 @@
-// G11 (ADR-062#governance): a decision cited by the native sources, this gate or the native probe evidence must be in
-// force for the native scope. scripts/adr.py applies the same reading to the rule documents and owns the registry;
+// G11 (ADR-062#governance): a decision cited by the native sources, their gates and scripts or a current record of the native
+// upgrade must be in force for the native scope. A record is found by whose it is and never by its date. scripts/adr.py applies the same reading to the rule documents and owns the registry;
 // native-architecture.fast.test.ts runs both over every clause of the registry, so the two cannot drift apart.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import before from "./records-before-native.json"
 
 type Decision = {
   status: string
@@ -17,15 +18,18 @@ type Citation = { owner?: string; ref: string; broken?: string }
 
 const REGISTRY = "docs/decisions/adr-registry.json"
 const INDEX = "docs/decisions/DECISIONS.md"
-/** Git pathspecs of everything that states native architecture. */
-const INPUTS = [
+/** Git pathspecs of every source, gate and script of the native desktop. */
+const SOURCES = [
   ":(glob)codepuppy-desktop/**/*.rs",
   ":(glob)codepuppy-desktop/**/*.toml",
   ":(glob)codepuppy-desktop/**/*.md",
-  "scripts/native-architecture",
-  // Every verification record of the native upgrade: the documents and the machine-readable evidence beside them.
-  ":(glob)docs/verification/2026-12-22-*/**",
+  ":(glob)scripts/native-*/**",
+  ":(glob)scripts/*native*",
 ]
+/** Every file or folder in it is one verification record: its documents and the machine-readable evidence beside them. */
+const RECORDS = "docs/verification"
+/** What only a record of the native desktop speaks of: its sources, its scripts and its specification. */
+const NATIVE_MATERIAL = /\bcodepuppy-desktop\/|\bscripts\/native-|\bcodepuppy-native-(?:architecture|integration|upgrade)\b/
 
 const CLAUSE = "[a-z][a-z0-9-]*"
 const CITATION = new RegExp(`(?:(?<owner>${CLAUSE}):)?ADR-(?<number>[0-9]+)(?<clause>#${CLAUSE})?`, "gi")
@@ -42,12 +46,42 @@ export function readDecisionRegistry(root: string): DecisionRegistry {
   return { external, decisions, scopes: read(REGISTRY.replace(/\.json$/, ".schema.json")).$defs.scope.enum }
 }
 
-/** The files G11 reads, tracked or new, keyed by repository path. */
-export function readG11Files(root: string) {
-  const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...INPUTS],
-    { cwd: root, encoding: "utf8" })
-  const paths = listed.split("\0").filter(file => file && existsSync(join(root, file)))
-  return new Map(paths.map(file => [file, readFileSync(join(root, file), "utf8")]))
+/** The files at `pathspecs`, tracked or new, by repository path. */
+function list(root: string, pathspecs: string[]) {
+  const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...pathspecs],
+    { cwd: root, encoding: "utf8", maxBuffer: 1 << 26 })
+  return [...new Set(listed.split("\0"))].filter(file => file && existsSync(join(root, file)))
+}
+
+/**
+ * Whether the record `name` states what is true of the native desktop now, or `undefined` when it does not say whose it is. It says so
+ * by `scope:` in the front matter of its Markdown file or README.md, in the scopes of the registry, or by what it speaks of. One that
+ * another record replaced keeps the citations of its day, and is no authority for anything after it.
+ */
+function isCurrentNative(name: string, files: Map<string, string>, scopes: string[]) {
+  const header = (files.get(`${RECORDS}/${name}/README.md`) ?? files.get(`${RECORDS}/${name}`) ?? "").match(/^---\n([\s\S]*?)\n---\n/)?.[1] ?? ""
+  const field = (key: string) => header.match(new RegExp(`^${key}: *(\\S+) *$`, "m"))?.[1] ?? ""
+  const native = ["native", "shared"].includes(field("scope")) || [...files.values()].some(text => NATIVE_MATERIAL.test(text))
+  if (!native) return scopes.includes(field("scope")) ? false : undefined
+  return field("status") !== "superseded"
+}
+
+/** The files G11 reads, keyed by repository path. Throws the name of every record that does not say whose it is. */
+export function readG11Files(root: string, { scopes }: Pick<DecisionRegistry, "scopes">) {
+  const read = (paths: string[]) => new Map(paths.map(file => [file, readFileSync(join(root, file), "utf8")]))
+  const files = read(list(root, SOURCES))
+  const older = new Set(before.records)
+  const unowned: string[] = []
+  for (const [name, paths] of Map.groupBy(list(root, [RECORDS]), file => file.split("/")[2]!)) {
+    if (older.has(name)) continue
+    const record = read(paths)
+    const current = isCurrentNative(name, record, scopes)
+    if (current === undefined) unowned.push(`${RECORDS}/${name}`)
+    if (current) for (const [file, text] of record) files.set(file, text)
+  }
+  assert(unowned.length === 0, "G11 cannot tell which record to read:\n" + unowned.map(name =>
+    `  ${name} does not say whose it is: write \`scope: native\`, or one of ${scopes.join(", ")}, in its front matter`).join("\n"))
+  return files
 }
 
 function* citations(source: string): Generator<Citation> {

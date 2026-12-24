@@ -2,6 +2,7 @@
 id: VERIFY-2026-12-22-c6-t24-t25-t26-readiness
 title: "T22 / T24 / T25 / T26：候选包旅程、能力对照、性能实测与替换条件"
 kind: verification
+scope: native
 status: active
 summary: "汇总两个桌面进程走完的随包引擎旅程（T22）、30 轮运行时性能矩阵与 13 项硬零值实测（T25）、旧端入口与 88 项决定的逐项对照（T24）、22 项 AC 及 macOS/Windows 独立替换条件（T26）。"
 owners: [owner]

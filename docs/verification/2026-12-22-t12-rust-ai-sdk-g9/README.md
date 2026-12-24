@@ -2,6 +2,7 @@
 id: VERIFY-2026-12-22-t12-rust-ai-sdk-g9
 title: "T12：本地 Rust AI SDK 隔离验证与 G9 门禁"
 kind: verification
+scope: native
 status: active
 summary: "在本机 TCP/SSE 回环端点上验证固定上游的 opencode-ai：三路单次发送与取消，以及 ADR-037#switch 六轴的隔离证明和反转对照。生产没有切换，六轴的生产缺口与切换前提单独列出。"
 owners: [owner]

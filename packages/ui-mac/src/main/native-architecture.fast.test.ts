@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import architecture from "../../../../scripts/native-architecture/baseline/architecture.json"
 import capabilityWiring from "../../../../scripts/native-architecture/baseline/capability-wiring.json"
 import catalog from "../../../../scripts/native-architecture/baseline/contracts.json"
@@ -11,6 +11,7 @@ import runtimeBenchmarks from "../../../../scripts/native-architecture/baseline/
 import runtimeComponents from "../../../../scripts/native-architecture/baseline/runtime-components.json"
 import runtimeResources from "../../../../scripts/native-architecture/baseline/runtime-resources.json"
 import runtimeTransitions from "../../../../scripts/native-architecture/baseline/runtime-transitions.json"
+import older from "../../../../scripts/native-architecture/records-before-native.json"
 import rustWorkspaces from "../../../../scripts/native-architecture/baseline/rust-workspaces.json"
 import lock from "../../../../scripts/native-architecture/baseline/source.lock.json"
 import { checkFoundation, type FoundationInputs } from "../../../../scripts/native-architecture/foundation"
@@ -1516,14 +1517,18 @@ const CITING_FILES = [
   "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
   "docs/verification/2026-12-22-t09-t23-candidate-g10/README.md",
   "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/README.md",
+  "docs/verification/2026-12-23-t08-shared-package-parity/README.md",
+  "docs/verification/2026-12-23-t09-clean-root-coexistence/t09-evidence.json",
+  "scripts/native-package/verify-candidate.ts",
+  "scripts/native-sdk-probe/verify-t12.ts",
 ]
 
 test.if(hasRealWorkspace)("G11: native sources, gate scripts and probe evidence cite only decisions in force", () => {
-  const files = readG11Files(repoRoot)
+  const files = readG11Files(repoRoot, decisionRegistry)
   for (const file of CITING_FILES) expect(files.has(file), file).toBe(true)
-  // No record of the native upgrade is left out, whichever task wrote it.
-  const records = readdirSync(join(repoRoot, "docs/verification")).filter(name => name.startsWith("2026-12-22-"))
-  expect(records.length).toBeGreaterThanOrEqual(5)
+  // No record of the native upgrade is left out, whichever task wrote it and on whatever day.
+  const records = readdirSync(join(repoRoot, "docs/verification")).filter(name => /^2026-12-2[2-9]-/.test(name))
+  expect(records.length).toBeGreaterThanOrEqual(8)
   for (const record of records) expect(files.has("docs/verification/" + record + "/README.md"), record).toBe(true)
   expect(checkG11Native(files, decisionRegistry).cited).toBeGreaterThan(0)
 
@@ -1557,6 +1562,92 @@ test.if(hasRealWorkspace)("G11: native sources, gate scripts and probe evidence 
       expect(() => checkG11Native(cited, decisionRegistry), citation).toThrow(`${file}:${line}: ${problem}`)
     }
   }
+})
+
+/** A checkout with nothing in it but `files`, for the discovery of what G11 reads. */
+function checkoutOf(files: Record<string, string>) {
+  const root = mkdtempSync(join(tmpdir(), "g11-"))
+  expect(spawnSync("git", ["init", "-q", root]).status).toBe(0)
+  for (const [file, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, file)), { recursive: true })
+    writeFileSync(join(root, file), text)
+  }
+  return root
+}
+const g11Of = (files: Record<string, string>) => {
+  const root = checkoutOf(files)
+  try {
+    return checkG11Native(readG11Files(root, decisionRegistry), decisionRegistry)
+  } finally {
+    rmSync(root, { recursive: true })
+  }
+}
+const record = (scope: string, text: string) => `---\nkind: verification\nstatus: active\n${scope}---\n\n${text}\n`
+
+// By whose it is, on whatever day it was written: no day is named in the gate.
+const NATIVE_PLACES: Record<string, (citation: string) => Record<string, string>> = {
+  "docs/verification/2026-12-22-native-a/README.md": text => ({ "docs/verification/2026-12-22-native-a/README.md": record("scope: native\n", text) }),
+  "docs/verification/2026-12-23-native-b/README.md": text => ({ "docs/verification/2026-12-23-native-b/README.md": record("", "Run `codepuppy-desktop/tests/scenarios/x.rs`.\n" + text) }),
+  "docs/verification/2027-03-04-windows/evidence.json": text => ({
+    "docs/verification/2027-03-04-windows/README.md": record("scope: native\n", "On a device."),
+    "docs/verification/2027-03-04-windows/evidence.json": JSON.stringify({ rule: text }),
+  }),
+  "docs/verification/2027-05-06-without-a-readme/facts.json": text => ({
+    "docs/verification/2027-05-06-without-a-readme/facts.json": JSON.stringify({ by: "scripts/native-package/verify-candidate.ts", rule: text }),
+  }),
+  "docs/verification/native-without-a-date.md": text => ({ "docs/verification/native-without-a-date.md": record("scope: shared\n", text) }),
+  "scripts/native-package/sbom.ts": text => ({ "scripts/native-package/sbom.ts": "// " + text }),
+  "scripts/native-sdk-probe/t12-client.rs": text => ({ "scripts/native-sdk-probe/t12-client.rs": "// " + text }),
+  "scripts/native-tomorrow/run.ts": text => ({ "scripts/native-tomorrow/run.ts": "// " + text }),
+  "scripts/native-prepare.sh": text => ({ "scripts/native-prepare.sh": "# " + text }),
+}
+const REFUSED_CITATIONS = {
+  unknown: ["ADR-999#runtime", "ADR-999#runtime: unknown decision"],
+  retired: ["ADR-040#all-host-code", "ADR-040#all-host-code: retired"],
+  "out of scope": ["ADR-045#memory", "ADR-045#memory: no active clause for native"],
+  "without its clause": ["ADR-048", "ADR-048: partially_superseded, use an active clause"],
+} as const
+
+test.each(Object.keys(NATIVE_PLACES))("G11: %s is read, whatever its date", file => {
+  const place = NATIVE_PLACES[file]!
+  for (const [why, [citation, problem]] of Object.entries(REFUSED_CITATIONS))
+    expect(() => g11Of(place("Required by " + citation)), why).toThrow(new RegExp(file.replaceAll(".", "\\.") + ":\\d+: " + problem))
+  for (const citation of ["ADR-059#runtime", "ADR-060", "legacy:ADR-012#channels"])
+    expect(g11Of(place("Required by " + citation)).cited, citation).toBe(1)
+})
+
+test("G11: a record that does not say whose it is fails by its name, and another line's history stays as it was written", () => {
+  const named = /docs\/verification\/2027-07-08-somebody does not say whose it is/
+  for (const header of ["", "scope:\n", "scope: nativ\n"])
+    expect(() => g11Of({ "docs/verification/2027-07-08-somebody/README.md": record(header, "It works.") }), header).toThrow(named)
+  expect(() => g11Of({ "docs/verification/2027-07-08-somebody/shot.txt": "It works." })).toThrow(named)
+
+  // Another line's record, a record from before the native desktop, and a native record that another one replaced.
+  const retired = "Required by ADR-040#all-host-code"
+  expect(g11Of({ "docs/verification/2027-07-08-engine/README.md": record("scope: engine\n", retired) })).toEqual({ files: 0, cited: 0 })
+  expect(g11Of({ "docs/verification/2026-08-20-721-cloud-mcp-capability/README.md": retired })).toEqual({ files: 0, cited: 0 })
+  const replaced = record("scope: native\n", retired).replace("status: active", "status: superseded")
+  expect(g11Of({ "docs/verification/2027-07-08-native/README.md": replaced })).toEqual({ files: 0, cited: 0 })
+  // What another line says of itself does not hide what is native in it.
+  const both = record("scope: engine\n", "codepuppy-desktop/Cargo.toml\n" + retired)
+  expect(() => g11Of({ "docs/verification/2027-07-08-engine/README.md": both })).toThrow("retired")
+})
+
+test("G11: the closed list of older records hides nothing native", () => {
+  const listed = spawnSync("git", ["ls-files", "-z", "--", ...older.records.map(name => "docs/verification/" + name)], { cwd: repoRoot, encoding: "utf8" })
+  const files = listed.stdout.split("\0").filter(Boolean)
+  expect(new Set(files.map(file => file.split("/")[2]))).toEqual(new Set(older.records))
+  // Were they not on it, each would have to say whose it is, and none would be read as native.
+  const copies = Object.fromEntries(files.filter(file => /\.(md|json|ts|txt)$/.test(file)).map(file =>
+    [file.replace(/^docs\/verification\/([^/]+)/, (_, name: string) => "docs/verification/copy-of-" + name), readFileSync(join(repoRoot, file), "utf8")]))
+  const said = (() => {
+    try {
+      return g11Of(copies)
+    } catch (error) {
+      return String(error)
+    }
+  })()
+  for (const name of new Set(Object.keys(copies).map(file => file.split("/")[2]))) expect(said, name).toContain(`docs/verification/${name} does not say whose it is`)
 })
 
 test("G11: citations of clauses in force pass, whatever scope they name", () => {

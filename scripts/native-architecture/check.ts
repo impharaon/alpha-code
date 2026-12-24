@@ -61,7 +61,8 @@ const g7 = files.size ? checkG7(files, rules, runtime) : undefined
 const g8 = files.size ? checkG8(files, rules) : undefined
 const g9 = files.size ? checkG9(readG9Options(root)) : undefined
 const g10 = files.size ? checkG10(files, readG10Inputs(root)) : undefined
-const g11 = checkG11Native(readG11Files(root), readDecisionRegistry(root))
+const registry = readDecisionRegistry(root)
+const g11 = checkG11Native(readG11Files(root, registry), registry)
 const t24 = verifyT24Parity()
 assert(t24.ok, "T24/EP-14 parity failed:\n" + t24.errors.join("\n"))
 const missed = missedMutations()

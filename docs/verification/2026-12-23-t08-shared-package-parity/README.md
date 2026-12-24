@@ -2,6 +2,7 @@
 id: VERIFY-2026-12-23-t08-shared-package-parity
 title: "T08：同一批插件包在内核、引擎与原生桌面的对照"
 kind: verification
+scope: native
 status: active
 summary: "用同一份包语料对照内核与 Rust 桌面的摘要、准入、拒绝和转换结果，另用其中一部分定义检查引擎 ext 的快照读取器，修复桌面放行畸形包与误拒有效包的差异，并给出同步、异步、字节、诊断、版本顺序与 Wasm 的结论。"
 owners: [owner]

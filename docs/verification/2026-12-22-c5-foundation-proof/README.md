@@ -2,6 +2,7 @@
 id: VERIFY-2026-12-22-c5-foundation-proof
 title: "C5 首个场景：设置与对话在正式装配上走通"
 kind: verification
+scope: native
 status: active
 summary: "在正式生产装配与真实无头 Rune 窗口上证明设置落盘重开（Path A）、经受管引擎受理对话、中途停止与断流只读对账不重发（Path B），以及记忆（含应用外的改动）、推理摘要、输入框旁的四档权限、用户自己的询问与拒绝规则、登录用户的长期审批规则在运行中的引擎上生效（Path C）；附设置字段逐项消费表。"
 owners: [owner]

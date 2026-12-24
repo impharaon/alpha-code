@@ -2,6 +2,7 @@
 id: VERIFY-2026-12-22-t06-t07-opencode-267-probe
 title: "T06 / T07 探针：OpenCode v2.6.7 受管嵌入与 Rust AI SDK 挂点"
 kind: verification
+scope: native
 status: active
 summary: "隔离验证当前受管引擎嵌入构建运行、定位 OpenCode 2.6.7 试合并 43 处冲突与 managed 缺口，并验证 opencode-ai 传输与中间件探针及 ADR-037 切换前置。"
 owners: [owner]

@@ -89,6 +89,7 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         needs_credit: true,
         revision: Some(String::from("rev 1a2b3c4d")),
         last_error: None,
+        unsaved_scheme: None,
         new_chat_options: vec![ModelOption {
             reference: String::from("deepseek-byok/deepseek-chat"),
             name: String::from("deepseek-chat"),
@@ -674,6 +675,15 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         // The clears and the capability document do not depend on the preferences.
         assert!(matches!(tree.find("settings/clear-data"), Some(Node::Button { enabled: true, .. })));
         assert_eq!(intent_action(&props, UiIntent::Command("settings.clear.data")), Some(FeatureAction::ClearData));
+        // The scheme can be picked, and says beside itself that it is not saved.
+        props.section = SettingsSectionTab::Appearance;
+        assert!(view(&props).find("settings/theme-unsaved").is_none());
+        props.unsaved_scheme = Some(ThemeChoice::Dark);
+        let tree = view(&props);
+        assert_eq!(tree.validate(), Ok(()));
+        assert!(matches!(tree.find("settings/theme-unsaved"), Some(Node::Badge { .. })));
+        assert!(matches!(tree.find("settings/theme-repair"), Some(Node::Button { enabled: true, .. })));
+        assert!(matches!(tree.find("settings/theme"), Some(Node::Listbox { choices, .. }) if choices[2].selected));
         props.section = SettingsSectionTab::Permissions;
         let tree = view(&props);
         assert!(tree.find(SAVED_RULES).is_some(), "what was allowed can be taken back all the same");

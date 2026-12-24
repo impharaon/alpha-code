@@ -20,7 +20,7 @@ use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
-use codepuppy_ui::{ColorMode, Message, Node};
+use codepuppy_ui::{ColorMode, Command, Message, Node};
 use entrypoints::*;
 use serde_json::{Value, json};
 use support::*;
@@ -29,6 +29,9 @@ use support::*;
 const SYSTEM: &str = "settings/theme-option#0";
 const LIGHT: &str = "settings/theme-option#1";
 const DARK: &str = "settings/theme-option#2";
+/// Says that what was picked is not saved, and offers the repair, in the line of the control.
+const UNSAVED: &str = "settings/theme-unsaved";
+const REPAIR: &str = "settings/theme-repair";
 
 /// A window on the appearance settings, on a computer that is light.
 fn window(host: &DesktopHost) -> Runtime<WindowShell> {
@@ -49,6 +52,11 @@ fn chosen(rt: &Runtime<WindowShell>) -> Option<usize> {
         Node::Listbox { choices, .. } => choices.iter().position(|choice| choice.selected),
         other => panic!("{other:?}"),
     }
+}
+
+/// Whether the page says that the scheme picked here is not saved.
+fn is_unsaved(rt: &Runtime<WindowShell>) -> bool {
+    matches!(node(rt, UNSAVED), Some(Node::Badge { .. }))
 }
 
 fn toggle(rt: &mut Runtime<WindowShell>) {
@@ -146,23 +154,66 @@ fn a_scheme_that_could_not_be_saved_changes_no_window_and_can_be_picked_again() 
 
 /// A document with a scheme this build does not know is not used and not touched. The shortcut still
 /// switches its window, and the page says what to do.
+/// The settings name a scheme nobody knows, from the start or since the window opened. What is picked then
+/// holds for that window and its line says that it was not saved; the file keeps every byte until the user
+/// has it repaired, and from then on the page and the windows show what is saved.
 #[test]
-fn an_unknown_scheme_is_kept_as_it_is_and_nothing_is_saved_over_it() {
-    let world = World::new("look-unknown");
-    let path = world.root.compose().layout.path(LayoutKey::Settings).to_owned();
-    let foreign = br#"{"v":1,"ui":{"appearance":{"fontSize":17,"colorScheme":"sepia"}}}"#;
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, foreign).unwrap();
-    let host = world.start();
-    let mut rt = window(&host);
-    host.flush_background();
-    assert_eq!(looks(&mut rt), ColorMode::Light);
-    assert!(host.settings_snapshot().ui.is_none(), "it is no valid document");
-    press(&mut rt, DARK);
-    let refused = Some(Message::settings_error(SettingsWriteError::ReadFailed).key());
-    until(&mut rt, "the refusal", |rt| says(rt, "settings/error") == refused);
-    assert_eq!(looks(&mut rt), ColorMode::Light);
-    toggle(&mut rt);
-    assert_eq!(looks(&mut rt), ColorMode::Dark);
-    assert_eq!(std::fs::read(&path).unwrap(), foreign);
+fn a_scheme_picked_while_the_settings_cannot_be_read_holds_for_its_window_until_they_are_repaired() {
+    let foreign: &[u8] = br#"{"v":1,"ui":{"appearance":{"fontSize":17,"colorScheme":"sepia"}}}"#;
+    for since_the_start in [true, false] {
+        let world = World::new("look-unknown");
+        let path = world.root.compose().layout.path(LayoutKey::Settings).to_owned();
+        let spoil = || write(&path, foreign);
+        if since_the_start {
+            spoil();
+        }
+        let host = world.start();
+        let (mut picked, mut other) = (window(&host), window(&host));
+        host.flush_background();
+        if !since_the_start {
+            spoil();
+        }
+        assert_eq!((looks(&mut picked), is_unsaved(&picked)), (ColorMode::Light, false));
+
+        press(&mut picked, DARK);
+        assert_eq!(looks(&mut picked), ColorMode::Dark);
+        assert_eq!((chosen(&picked), looks(&mut other)), (Some(2), ColorMode::Light));
+        assert!(host.settings_snapshot().ui.is_none(), "it is no valid document");
+        assert!(is_unsaved(&picked) && !is_unsaved(&other));
+        assert_eq!(says(&picked, "settings/error"), None, "said once");
+        let [control, unsaved, repair] =
+            ["settings/theme", UNSAVED, REPAIR].map(|key| element(&picked, key).unwrap().rect);
+        assert!(control[1] + control[3] <= unsaved[1], "under the options: {control:?} {unsaved:?}");
+        let middle = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
+        assert!((middle(unsaved) - middle(repair)).abs() < 1.0, "in one line: {unsaved:?} {repair:?}");
+        assert_eq!(out_of_view(&picked, &["settings/theme", UNSAVED, REPAIR]), [""; 0]);
+        // A window opened from this one looks like it.
+        host.run_command(id_of(&picked), Command::WindowNew).unwrap();
+        let mut opened = opened(host.open_windows().pop().unwrap().headless(VIEWPORT, Env::new(false, 2.0)));
+        assert_eq!((id_of(&opened) != id_of(&picked), looks(&mut opened)), (true, ColorMode::Dark));
+        // The shortcut goes on from there, and back.
+        toggle(&mut picked);
+        assert_eq!(looks(&mut picked), ColorMode::Light);
+        toggle(&mut picked);
+        assert_eq!(looks(&mut picked), ColorMode::Dark);
+        press(&mut picked, LIGHT);
+        assert_eq!(looks(&mut picked), ColorMode::Light);
+        press(&mut picked, DARK);
+        assert_eq!(looks(&mut picked), ColorMode::Dark);
+        host.flush_background();
+        assert_eq!(std::fs::read(&path).unwrap(), foreign);
+
+        press(&mut picked, REPAIR);
+        until(&mut picked, "the repair", |rt| host_of(rt).settings_snapshot().ui.is_some());
+        for rt in [&mut picked, &mut other] {
+            assert_eq!(looks(rt), ColorMode::Light);
+            assert_eq!((chosen(rt), is_unsaved(rt)), (Some(0), false));
+        }
+        press(&mut picked, DARK);
+        assert_eq!(looks(&mut picked), ColorMode::Dark);
+        assert_eq!(
+            (looks(&mut other), stored(&world).unwrap()["colorScheme"].clone()),
+            (ColorMode::Dark, json!("dark"))
+        );
+    }
 }

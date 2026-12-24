@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError};
 use codepuppy_models::{ModelRecoveryAction, Snapshot as ModelsSnapshot, preferred_model_ref};
 use codepuppy_settings::{CapabilityDocument, DocumentState, SettingsService, Snapshot as SettingsSnapshot};
-use codepuppy_ui::ShortcutReport;
 use codepuppy_ui::host::KeyPlatform;
+use codepuppy_ui::{ShortcutReport, ThemeChoice};
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, DocumentHealth, EndpointKind, FeatureAction as SettingsAction,
     MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ModelOption, SavedRuleView, SettingsSectionTab,
@@ -108,6 +108,8 @@ fn new_chat_options(models: &ModelsSnapshot) -> Vec<ModelOption> {
 pub struct WindowSettings {
     pub section: SettingsSectionTab,
     pub last_error: Option<SettingsWriteError>,
+    /// The scheme picked in the window while the settings could not be read.
+    pub unsaved_scheme: Option<ThemeChoice>,
     pub memory: MemoryProjectionView,
     pub capability: Option<CapabilityDocumentView>,
     /// What the user allowed for good where the window works.
@@ -163,6 +165,7 @@ pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: Windo
         needs_credit: models.selected_recovery() == Some(ModelRecoveryAction::ShowExistingBillingEntry),
         revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
         last_error: window.last_error,
+        unsaved_scheme: window.unsaved_scheme,
         new_chat_options: new_chat_options(models),
         sound_options: BUILT_IN_SOUNDS.iter().map(|sound| (*sound).to_owned()).collect(),
         shortcuts,
@@ -288,6 +291,7 @@ mod tests {
             let window = WindowSettings {
                 section: SettingsSectionTab::Models,
                 last_error: None,
+                unsaved_scheme: None,
                 memory: memory_view(&WindowMemory::default()),
                 capability: None,
                 saved_rules: Vec::new(),

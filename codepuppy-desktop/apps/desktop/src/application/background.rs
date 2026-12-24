@@ -138,6 +138,8 @@ impl HostCore {
                         field.committed(ui, endpoints).is_none_or(|committed| !field.settled(draft, &committed))
                     });
                 }
+                // The page says it beside the control, once: the scheme holds for this window, unsaved.
+                SettingsEffect::Refused(_) if published.ui.is_none() && state.scheme_unsaved(seq) => {}
                 SettingsEffect::Refused(code) => state.settings_error.refused(seq, code),
             }
         }

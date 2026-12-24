@@ -255,8 +255,12 @@ pub(crate) struct WindowState {
     pub(crate) memory: WindowMemory,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
-    /// The number of the settings edit that picks a scheme in this window and ends its switch once saved.
-    pub(crate) scheme_edit: Option<u64>,
+    /// The settings edit that picks a scheme in this window and ends its switch once saved: its number and
+    /// the scheme.
+    pub(crate) scheme_edit: Option<(u64, ThemeChoice)>,
+    /// The scheme picked in this window while the settings could not be read. It holds, for this window
+    /// only, as long as they cannot.
+    pub(crate) unsaved_scheme: Option<ThemeChoice>,
     /// The model picked while the window had no chat yet: the first new chat it gets takes it over.
     pub(crate) early_pick: Option<ModelPick>,
     /// What the window typed into the open model picker's search field.
@@ -326,6 +330,7 @@ impl WindowState {
             memory: WindowMemory::default(),
             chat,
             scheme_edit: None,
+            unsaved_scheme: None,
             early_pick: None,
             picker_query: String::new(),
             custom_provider_form: None,
@@ -402,21 +407,34 @@ impl WindowState {
         }
     }
 
-    /// Switches this window to the other of light and dark for now; `saved` is the scheme of the settings.
+    /// The scheme this window is drawn in; `saved` is the one of the settings, if they can be read.
+    pub(crate) fn scheme(&self, saved: Option<ThemeChoice>) -> ThemeChoice {
+        self.summary.theme.or(saved).or(self.unsaved_scheme).unwrap_or_default()
+    }
+
+    /// Switches this window to the other of light and dark for now; `saved` as in [`Self::scheme`].
     /// A scheme picked here before and still on its way to the disk does not end this later switch.
-    pub(crate) fn switch_scheme(&mut self, saved: ThemeChoice) {
+    pub(crate) fn switch_scheme(&mut self, saved: Option<ThemeChoice>) {
         let system_dark = self.presented.as_ref().is_some_and(|presented| presented.system_dark);
-        self.summary.theme = Some(self.summary.theme.unwrap_or(saved).toggled(system_dark));
+        self.summary.theme = Some(self.scheme(saved).toggled(system_dark));
         self.scheme_edit = None;
     }
 
     /// The settings edit `seq` of this window was saved. If it picked the scheme, the window follows the
     /// settings from now on.
     pub(crate) fn scheme_saved(&mut self, seq: u64) {
-        if self.scheme_edit == Some(seq) {
-            self.scheme_edit = None;
+        if self.scheme_edit.take_if(|(edit, _)| *edit == seq).is_some() {
             self.summary.theme = None;
         }
+    }
+
+    /// The settings edit `seq` of this window was refused because the settings cannot be read. If it picked
+    /// the scheme, this window has it until they can. Returns whether it did.
+    pub(crate) fn scheme_unsaved(&mut self, seq: u64) -> bool {
+        let Some((_, picked)) = self.scheme_edit.take_if(|(edit, _)| *edit == seq) else { return false };
+        self.summary.theme = None;
+        self.unsaved_scheme = Some(picked);
+        true
     }
 
     /// Forgets everything the window typed, selected or was told after the data root was emptied;
@@ -425,6 +443,7 @@ impl WindowState {
         self.memory = WindowMemory::default();
         self.saved_rules = None;
         self.early_pick = None;
+        self.unsaved_scheme = None;
         self.picker_query.clear();
         self.custom_provider_form = None;
         self.workspace_folder_input.clear();
@@ -525,17 +544,17 @@ mod tests {
         let summary =
             WindowSummary { surface: Surface::Settings, theme: None, locale: Locale::ZhCn, picker_open: false };
         let mut state = WindowState::new(summary, None);
-        state.switch_scheme(ThemeChoice::Dark);
+        state.switch_scheme(Some(ThemeChoice::Dark));
         assert_eq!(state.summary.theme, Some(ThemeChoice::Light));
-        state.scheme_edit = Some(7);
+        state.scheme_edit = Some((7, ThemeChoice::Dark));
         state.scheme_saved(6);
         assert_eq!(state.summary.theme, Some(ThemeChoice::Light), "an earlier edit was not the pick");
         state.scheme_saved(7);
         assert_eq!(state.summary.theme, None);
 
         // Switched again while the next pick was on its way to the disk: the last thing done holds.
-        state.scheme_edit = Some(8);
-        state.switch_scheme(ThemeChoice::System);
+        state.scheme_edit = Some((8, ThemeChoice::Light));
+        state.switch_scheme(None);
         state.scheme_saved(8);
         assert_eq!(state.summary.theme, Some(ThemeChoice::Dark));
     }

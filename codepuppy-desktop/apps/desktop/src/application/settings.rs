@@ -17,6 +17,7 @@ impl HostCore {
         let window = WindowSettings {
             section: state.section,
             last_error: state.settings_error.error().copied(),
+            unsaved_scheme: state.unsaved_scheme,
             memory: settings_binding::memory_view(&state.memory),
             capability: self.settings_writer.capability.view(state.text_drafts.get(&SettingsTextField::Capability)),
             saved_rules: self.saved_rules_of(state),
@@ -293,17 +294,18 @@ impl DesktopHost {
             }
             _ => {}
         }
-        // The window edits what it showed; before its first frame that is the current value.
-        let base = match &state.presented {
-            Some(presented) => presented.settings.clone(),
-            None => current.ui.clone(),
-        };
+        // The window edits what it showed; one that showed none yet edits the current value.
+        let shown = state.presented.as_ref().and_then(|presented| presented.settings.clone());
+        let base = shown.or_else(|| current.ui.clone());
         // The commit runs on the writer; the window shows its result once the host absorbs it.
         core.submitted += 1;
-        let picks_scheme = matches!(action, SettingsAction::SetTheme(_));
+        let scheme = match action {
+            SettingsAction::SetTheme(scheme) => Some(scheme),
+            _ => None,
+        };
         let edit = core.settings_writer.submit(WriteJob { window, base, action });
-        if picks_scheme {
-            state.scheme_edit = Some(edit);
+        if let Some(scheme) = scheme {
+            state.scheme_edit = Some((edit, scheme));
         }
         let ready = core.settings_writer.drain();
         core.absorb(ready);

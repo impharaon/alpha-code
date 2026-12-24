@@ -30,6 +30,8 @@ use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, LeaseOwner, Redacted};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
+use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, SendFailure};
+use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::composition::engine::{
     EngineAnswer, EngineChild, EngineDemand, EngineHold, EngineInstanceId, EngineSite, EngineStart,
 };
@@ -373,6 +375,47 @@ fn a_late_answer_finds_the_chat_it_is_for_and_not_the_new_chat_begun_meanwhile()
         // The first chat is there to be gone back to, on the model it was started with.
         host.open_chat_session(window, sent[0].session_id.clone()).unwrap();
         assert_eq!((host.draft(window), host.window_models(window).selected), (String::new(), Some(picked)), "{name}");
+    }
+}
+
+/// The engine gets a chat with its first message. A window that goes back there before it did, or after it
+/// refused that message, finds what was typed there: this is no chat that was deleted.
+#[test]
+fn a_chat_the_engine_did_not_get_yet_is_not_taken_for_a_deleted_one() {
+    for name in ["back-start", "back-answer", "back-refused"] {
+        let root = TempRoot::new(name, BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let (host, window, mut rt) = signed_in_host(&root, &outside);
+        host.set_surface(window, Surface::Conversation);
+        let gate = if name == "back-start" { outside.engine.hold_starts() } else { outside.engine.prompts.hold() };
+        let is_refused = name == "back-refused";
+        if is_refused {
+            let failure = SendFailure::definite(DefiniteSendError::SelectionFailed);
+            outside.engine.prompts.admissions.lock().unwrap().push_back(PromptAdmission::Rejected { failure });
+        }
+        press_send(&host, window, "the first chat");
+        poll_until(&host, "the wait", |_| gate.entered() == 1);
+        host.conversation_action(window, ConversationAction::NewChat).unwrap();
+        if is_refused {
+            gate.open();
+            host.flush_background();
+        }
+
+        let directory = host.chat(window).unwrap().directory;
+        let listed = host.session_snapshot().chats_in(&directory, "the first chat");
+        let [first] = listed.as_slice() else { panic!("{name}: {listed:?}") };
+        host.conversation_action(window, ConversationAction::OpenChat(first.session.clone())).unwrap();
+        gate.open();
+        poll_until(&host, "the first prompt", |host| {
+            outside.engine.prompts.submitted().len() == 1 && host.pending_background_jobs() == 0
+        });
+        rt.frame(0.0);
+        assert!(element(&rt, GONE_KEY).is_none(), "{name}: it is there");
+        let left = is_refused.then_some("the first chat");
+        assert_eq!(host.draft(window), left.unwrap_or_default(), "{name}");
+        let snapshot = host.session_snapshot();
+        assert_eq!(snapshot.unsent.of(Some(&first.session)), left, "{name}: and it outlives the application");
+        assert_eq!(snapshot.chats_in(&directory, "the first chat"), listed, "{name}: it is still in the list");
     }
 }
 

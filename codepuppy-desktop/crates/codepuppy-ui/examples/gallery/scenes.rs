@@ -12,11 +12,14 @@ use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
 
 #[path = "patterns.rs"]
 mod patterns;
+#[path = "rail.rs"]
+mod rail;
 
 /// The names of the pages.
-pub const SCENES: [&str; 22] = [
+pub const SCENES: [&str; 30] = [
     "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet", "notices",
     "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges", "written", "nodes",
+    "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty",
 ];
 
 /// An answer that is being written.
@@ -37,13 +40,22 @@ impl Gallery {
         match intent {
             UiIntent::Choose { index, .. } => self.chosen = index,
             UiIntent::Command(_) => self.is_on = !self.is_on,
-            UiIntent::Placed { .. } => {}
+            UiIntent::Diff { .. } | UiIntent::Placed { .. } => {}
         }
     }
 
     /// The page named by `scene`.
     pub fn page(&self) -> Node {
+        // What stands in the right rail goes to its edges.
         let rows = match self.scene {
+            "changes" => return rail::changes(false),
+            "split" => return rail::changes(true),
+            "tree" => return rail::tree(self.chosen),
+            "code" => return rail::code(),
+            "excerpt" => return rail::excerpt(),
+            "cards" => return rail::cards(),
+            "picture" => return rail::picture(),
+            "empty" => return rail::empty(self.chosen),
             "buttons" => buttons(),
             "status" => status(),
             "choices" => self.choices(),

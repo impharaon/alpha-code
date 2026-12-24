@@ -1,4 +1,5 @@
-//! Code in an answer: its words in their colours on the ground of code, and the button that copies it.
+//! Code: its words in their colours on the ground of code, and the button that copies it. In an answer it is a
+//! block, and [`view`] shows a whole file.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -14,8 +15,11 @@ use crate::theme::{Palette, Swatch};
 use crate::tokens::radius;
 
 mod tokens;
+mod view;
 
-use tokens::{Token, tokens};
+pub(crate) use tokens::{Token, tokens};
+pub use view::CodeView;
+pub(crate) use view::{Document, coloured_line, columns_of, pages};
 
 /// How many seconds the copy button says that it copied.
 const COPIED_FOR: f32 = 1.5;
@@ -24,11 +28,11 @@ const COPIED_FOR: f32 = 1.5;
 /// slanted comma of PingFang; and in code none that is drawn for two.
 const LETTERS: &str = "'tnum' 1, 'ss01' 1, 'cv01' 1, 'liga' 0";
 
-/// How many columns a stop of the tabs is from the next, as in a browser.
+/// How many columns a stop of the tabs is from the next in an answer, as in a browser.
 const TAB: f32 = 8.0;
 
 impl Token {
-    fn ink(self, palette: &Palette) -> Swatch {
+    pub(crate) fn ink(self, palette: &Palette) -> Swatch {
         match self {
             Self::Keyword => palette.syntax_keyword,
             Self::Text => palette.syntax_string,
@@ -50,7 +54,7 @@ pub(super) fn code_block(draw: &Draw<'_>, key: &str, code: &str, language: &str)
         .collect();
     let style = draw.theme.typography.code(size).lh(size * 1.6).features(LETTERS);
     let lines = text(code).font(style).color(palette.text_primary.color()).nowrap().by_line();
-    let lines = lines.color_spans_shared(colours).span_styles(tabs(code, style));
+    let lines = lines.color_spans_shared(colours).span_styles(tabs(code, style, TAB));
     let lines = lines.selectable(true).copy_breaks(2, 2);
     let scroller = col().key(format!("{key}:lines")).w_full().scroll_x();
     let scroller = scroller.child(col().items_start().px(12.0).py(10.0).child(lines));
@@ -58,7 +62,7 @@ pub(super) fn code_block(draw: &Draw<'_>, key: &str, code: &str, language: &str)
     let float = row().pin(None, Some(5.0), Some(5.0), None).padding(2.0).radius(radius::MD);
     let float =
         outlined(raised(float.fill(palette.panel_background.color()), draw.theme.shadows.xs), palette.border_faint);
-    let float = float.group_opacity(0.0, 1.0).child(copy_button(draw, format!("{key}:copy"), code));
+    let float = float.group_opacity(0.0, 1.0).child(copy_button(draw, format!("{key}:copy"), Message::CodeCopy, code));
 
     let frame = col().w_full().radius(radius::MD).clip_rounded(radius::MD).hover_group().role("code");
     outlined(frame.fill(palette.subtle_background.color()), palette.border_faint)
@@ -67,15 +71,15 @@ pub(super) fn code_block(draw: &Draw<'_>, key: &str, code: &str, language: &str)
         .child(float)
 }
 
-/// The room of every tab in `code` beyond that of a space: it goes on to the next stop, and to the one after
-/// it where that is less than half a column away.
-fn tabs(code: &str, style: TextStyle) -> Vec<SpanStyle> {
+/// The room of every tab in `code` beyond that of a space: it goes on to the next stop, one every `columns`,
+/// and to the one after it where that is less than half a column away.
+pub(crate) fn tabs(code: &str, style: TextStyle, columns: f32) -> Vec<SpanStyle> {
     let mut tabs = Vec::new();
     if !code.contains('\t') {
         return tabs;
     }
     let column = advance(" ", style);
-    let stop = TAB * column;
+    let stop = columns * column;
     let mut start = 0;
     for line in code.split('\n') {
         let mut from = 0;
@@ -93,7 +97,7 @@ fn tabs(code: &str, style: TextStyle) -> Vec<SpanStyle> {
 
 /// The button that puts `words` on the clipboard, and says so for a moment. When the clipboard does not take
 /// them it says nothing.
-fn copy_button(draw: &Draw<'_>, key: String, words: &str) -> El {
+fn copy_button(draw: &Draw<'_>, key: String, label: Message, words: &str) -> El {
     let digest = digest_of(words);
     let is_copied = draw.memory.is_copied(&key, digest);
     let copy = {
@@ -108,8 +112,7 @@ fn copy_button(draw: &Draw<'_>, key: String, words: &str) -> El {
             });
         })
     };
-    let (name, label) =
-        if is_copied { (IconName::Check, Message::CommonCopied) } else { (IconName::Copy, Message::CodeCopy) };
+    let (name, label) = if is_copied { (IconName::Check, Message::CommonCopied) } else { (IconName::Copy, label) };
     let button = IconButton::new(key.clone(), name, label).sm().drawn(draw, Some(copy));
 
     // Nothing to see: it fades when the button says that it copied, and once it has the button stops.
@@ -146,7 +149,7 @@ mod tests {
         let column = advance(" ", style);
         // How many columns wide each tab is.
         let widths = |code: &str| {
-            let tabs = tabs(code, style);
+            let tabs = tabs(code, style, TAB);
             let width = |tab: &SpanStyle| (1.0 + tab.span_letter_spacing().unwrap_or_default() / column).round();
             tabs.iter().map(|tab| (tab.range(), width(tab))).collect::<Vec<_>>()
         };

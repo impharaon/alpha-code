@@ -9,13 +9,17 @@ use crate::i18n::{I18nCatalog, Locale};
 use crate::theme::{DesktopTheme, PINGFANG, Palette, ThemeChoice};
 use crate::{IconName, NativeSlots, RenderContext, WindowParts, render_node_in};
 
+mod changes;
+mod code;
 mod controls;
 mod fields;
 mod markdown;
 mod overlays;
 mod patterns;
+mod preview;
 mod ranges;
 mod tables;
+mod trees;
 
 const WINDOW: (f32, f32) = (800.0, 900.0);
 

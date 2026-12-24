@@ -1621,7 +1621,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     match intent {
         UiIntent::Command(id) => command_action(props, id),
         UiIntent::Choose { listbox, index } => choose_action(props, listbox, index),
-        UiIntent::Placed { .. } => None,
+        UiIntent::Diff { .. } | UiIntent::Placed { .. } => None,
     }
 }
 

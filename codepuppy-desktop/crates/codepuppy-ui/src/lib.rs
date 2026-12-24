@@ -19,6 +19,7 @@
 
 pub mod commands;
 pub mod components;
+mod diff;
 pub mod i18n;
 pub mod icons;
 pub mod native_slot;
@@ -45,6 +46,7 @@ pub use commands::{
     Command, CommandRegistry, DesktopMenu, EditChord, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow,
     name_menus,
 };
+pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_part_key};
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
 pub use icons::{BrandName, IconName, ProviderMark};
 pub use native_slot::{NativeSlot, NativeSlots};
@@ -102,6 +104,8 @@ pub enum Role {
     Meter,
     Progressbar,
     Separator,
+    Tree,
+    TreeItem,
     /// Only room or a line: not read.
     Presentation,
 }
@@ -143,6 +147,8 @@ impl Role {
             Self::Meter => "meter",
             Self::Progressbar => "progressbar",
             Self::Separator => "separator",
+            Self::Tree => "tree",
+            Self::TreeItem => "treeitem",
             Self::Presentation => "presentation",
         }
     }
@@ -323,6 +329,14 @@ pub enum Node {
         face: CodeFace,
         text: String,
     },
+    /// Changed files with their lines (`role="list"`), of any length: only the rows in view are drawn, as
+    /// the page around them scrolls. A press on a row arrives as [`UiIntent::Diff`] with this node's key,
+    /// and the room the rows have as [`UiIntent::Placed`].
+    Diff {
+        key: &'static str,
+        label_message: &'static str,
+        rows: std::sync::Arc<[DiffRow]>,
+    },
     /// A picture (`role="img"`) read as `alt`: straight-alpha sRGB RGBA8 pixels, rows top first. It is
     /// drawn a point per pixel, or as wide as there is room, in its own shape. Pass the same `Arc`
     /// while the picture stays the same: its bytes then go to the graphics card once, not every frame.
@@ -385,6 +399,7 @@ impl Node {
             | Self::VirtualList { key, .. }
             | Self::ActionList { key, .. }
             | Self::Code { key, .. }
+            | Self::Diff { key, .. }
             | Self::RasterImage { key, .. }
             | Self::NativeRegion { key } => key,
             Self::Component(component) => component.part().key(),
@@ -408,7 +423,7 @@ impl Node {
             }
             Self::Tabs { .. } => Role::TabList,
             Self::Badge { .. } => Role::Status,
-            Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
+            Self::VirtualList { .. } | Self::ActionList { .. } | Self::Diff { .. } => Role::List,
             Self::RasterImage { .. } => Role::Img,
             Self::Component(component) => component.part().role(),
         }
@@ -544,6 +559,10 @@ impl Node {
                 check_message(label_message)?;
                 buttons.iter().try_for_each(|button| check_message(button.message))
             }
+            Self::Diff { label_message, rows, .. } => {
+                check_message(label_message)?;
+                rows.iter().filter_map(DiffRow::message_key).try_for_each(check_message)
+            }
             Self::RasterImage { width, height, rgba, .. } => {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());
                 if fits { Ok(()) } else { Err(invalid(key, IdError::Malformed)) }
@@ -558,7 +577,7 @@ impl Node {
                         Fact::Sends(Some(UiIntent::Choose { listbox, .. })) => {
                             A11yNodeKey::new(listbox).map(|_| ()).map_err(|error| invalid(listbox, error))
                         }
-                        Fact::Sends(Some(UiIntent::Placed { .. }) | None) => Ok(()),
+                        Fact::Sends(Some(UiIntent::Diff { .. } | UiIntent::Placed { .. }) | None) => Ok(()),
                     };
                     if checked.is_ok() {
                         checked = next;

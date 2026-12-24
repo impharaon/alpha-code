@@ -12,8 +12,9 @@ use rune::{El, FocusGroupAxis, Pixels, StateAccess, col, el, row, text};
 use crate::commands::Command;
 use crate::components::{
     ApprovalDockCard, Button, Draw, Host, Ink, Item, Memory, Part, Switch, Tabs, Text, TextSize, Weight, Width,
-    listbox_option,
+    diff_rows, listbox_option,
 };
+use crate::diff::DiffPress;
 use crate::i18n::{I18nCatalog, Message};
 use crate::native_slot::NativeSlots;
 use crate::theme::{DesktopTheme, Tone};
@@ -54,7 +55,10 @@ pub enum UiIntent {
     Command(&'static str),
     /// Pick the choice at `index` of the listbox keyed `listbox`.
     Choose { listbox: &'static str, index: usize },
-    /// No press: the layout has the native region keyed `region` here, in logical pixels of the window.
+    /// What was pressed on row `row` of the diff keyed `diff`.
+    Diff { diff: &'static str, row: usize, press: DiffPress },
+    /// No press: the layout has the native region or the diff keyed `region` here, in logical pixels of
+    /// the window.
     Placed { region: &'static str, x: i32, y: i32, width: u32, height: u32 },
 }
 
@@ -63,7 +67,7 @@ impl UiIntent {
     pub fn command(&self) -> Option<Command> {
         match self {
             Self::Command(id) => Command::from_id_str(id),
-            Self::Choose { .. } | Self::Placed { .. } => None,
+            Self::Choose { .. } | Self::Diff { .. } | Self::Placed { .. } => None,
         }
     }
 }
@@ -279,6 +283,9 @@ where
             })
             .color(palette.text_primary.color())
             .wrap(),
+        Node::Diff { key, label_message, rows } => {
+            on_page(context, parts, dispatch, |draw| diff_rows(draw, key, say(label_message), rows))
+        }
         Node::RasterImage { key, alt, width, height, rgba } => el()
             .key(*key)
             .role(Role::Img.aria())

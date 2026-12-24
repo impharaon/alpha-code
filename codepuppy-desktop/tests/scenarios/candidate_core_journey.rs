@@ -1,5 +1,5 @@
-//! T22 (AC-01..AC-04, AC-06..AC-11, AC-13, AC-14, AC-20, EP-03, EP-04, EP-08, EP-09): one user on a clean
-//! data root, from the first frame of the application to what its next start brings back, over the engine
+//! T22 (AC-01..AC-04, AC-06..AC-11, AC-13, AC-14, AC-20, EP-03, EP-04, EP-08, EP-09, EP-12): one user on a
+//! clean data root, from the first frame of the application to what its next start brings back, over the engine
 //! of the packaged application (`tests/support/candidate.rs`).
 //!
 //! The application is two processes of the operating system, one after the other, and each has an engine
@@ -36,8 +36,8 @@ mod support;
 mod wave2;
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader};
-use std::net::SocketAddr;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -54,7 +54,7 @@ use codepuppy_desktop::composition::PlatformWriteHardening;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_engine::{EngineApproval, EngineConnectionHandle};
+use codepuppy_engine::{ConnectorState, EngineApproval, EngineConnectionHandle};
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole};
 use codepuppy_storage::packages_db::PackagesDb;
 use codepuppy_ui::host::{Env, Runtime};
@@ -85,6 +85,11 @@ const FLASH: &str = "DeepSeek V4 Flash";
 const LARGE: &str = "lab-large";
 const FONT_SIZE: u32 = 17;
 /// Where the models of the user's own are, and the keys the user types for them.
+/// What the file of credentials in the project holds.
+const SECRET: &str = "t22-4fQ9wLz7-in-a-file";
+/// The proxy of the user, which every program they start goes through, without its port, and what none does.
+const USER_PROXY: &str = "http://me:t22-way-out@127.0.0.1";
+const NOT_PROXIED: &str = "intranet.example.test";
 const LAB: (&str, &str) = ("lab.example.test", "sk-t22-lab");
 const DEEPSEEK: (&str, &str) = ("api.deepseek.com", "sk-t22-own");
 
@@ -122,6 +127,8 @@ struct Shared {
     script: String,
     /// Where a tunnel out of this computer ends.
     far_end: SocketAddr,
+    /// The port of the user's own proxy.
+    user_proxy: u16,
 }
 
 impl Shared {
@@ -142,6 +149,16 @@ impl Shared {
     /// Every connector writes its name here when it is started.
     fn started(&self) -> PathBuf {
         self.folder.join("connectors-started")
+    }
+
+    /// The home of the user, for what the application starts for them.
+    fn home(&self) -> PathBuf {
+        self.folder.join("home")
+    }
+
+    /// What the proxy of the user was asked for is written here.
+    fn user_proxy_heard(&self) -> PathBuf {
+        self.folder.join("user-proxy-heard")
     }
 
     /// Settings of an engine with a connector `planted`, whose program `runtime` runs. Nobody asked for it.
@@ -326,6 +343,22 @@ impl Run<'_> {
         self.send(prompt);
     }
 
+    /// The same for a tool the user allows once where they are asked, until the answer is there.
+    fn uses(&mut self, tool: (&str, &str, Value), reply: &str) -> String {
+        self.asks_for("go on", tool, reply);
+        let asks = |rt: &Runtime<WindowShell>| element(rt, &card("allow-once")).is_some();
+        loop {
+            self.wait(reply, |rt| shows(rt, reply) || asks(rt));
+            if !asks(&self.rt) {
+                break;
+            }
+            press(&mut self.rt, &card("allow-once"));
+            self.wait("the answer to the card", |rt| !asks(rt));
+        }
+        self.answered(reply);
+        self.told()
+    }
+
     /// What came of the last tool the model asked for, as it was told.
     fn told(&self) -> String {
         self.machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
@@ -487,6 +520,49 @@ fn a_command_is_allowed_for_good(run: &mut Run) {
     run.follow("third prompt, allowed by the rule", None, "call_ruled");
 }
 
+/// EP-08. What a file of credentials holds, and a key the user typed into the application wherever it stands,
+/// is masked in every tier: for the model, in the history of the engine and on the page.
+fn secrets_are_masked_in_every_tier(run: &mut Run) {
+    let project = run.machine.world.folder.path.clone();
+    let (credentials, accounts) = (project.join(".env"), project.join("accounts.txt"));
+    write(&credentials, format!("KEY={SECRET}\nPORT=3000\n").as_bytes());
+    write(&accounts, format!("model key: {}\nplain line stays\n", DEEPSEEK.1).as_bytes());
+    let tiers = [PermissionTier::ReadOnly, PermissionTier::Ask, PermissionTier::Auto, PermissionTier::FullUnsandboxed];
+    for (tier, name) in tiers.into_iter().zip(["reading", "asking", "automatic", "free"]) {
+        run.choose_tier(tier);
+        for (file, masked, plain) in
+            [(&credentials, "KEY=[REDACTED]", "PORT=3000"), (&accounts, "model key: [REDACTED]", "plain line stays")]
+        {
+            let read = ("read", json!({ "path": file }));
+            let print = ("shell", json!({ "command": format!("cat '{}'", file.display()), "description": "show it" }));
+            // Only what changes nothing is there when the chat may only read.
+            let tools = [Some(read), (tier != PermissionTier::ReadOnly).then_some(print)];
+            for (tool, input) in tools.into_iter().flatten() {
+                let call = format!("call_{name}_{tool}_{}", masked.len());
+                let told = run.uses((&call, tool, input), &format!("answer to {call}"));
+                assert!(told.contains(masked) && told.contains(plain), "{call}: {told}");
+            }
+        }
+    }
+    let history = format!("{:?}", run.connection().fetch_history_snapshot(&run.session()).unwrap());
+    let snapshot = run.host.session_snapshot();
+    let shown = format!("{:?} {:?}", snapshot.timeline(&run.session()).unwrap().messages(), drawn(&run.rt));
+    let kept = sql(&run.storage(), ".dump");
+    let sent = run.machine.gateway.turns().iter().map(|turn| turn.body.to_string()).collect::<String>();
+    // A card says what a tool was asked for and not what came of it, so only two places hold the results.
+    for (place, holds) in [("database", &kept), ("model", &sent)] {
+        for masked in ["KEY=[REDACTED]", "model key: [REDACTED]"] {
+            assert!(holds.matches(masked).count() >= 7, "{place}: {masked}");
+        }
+    }
+    for (place, holds) in [("history", history), ("page", shown), ("database", kept), ("model", sent)] {
+        for secret in [SECRET, DEEPSEEK.1] {
+            assert!(!holds.contains(secret), "{place} holds a secret");
+        }
+    }
+    run.choose_tier(PermissionTier::Ask);
+}
+
 /// EP-03. Whoever writes into the database of the engine that everything is allowed, for the project and
 /// for this chat, has allowed nothing: the next command is asked about.
 fn what_is_planted_in_the_engine_allows_nothing(run: &mut Run) {
@@ -553,25 +629,40 @@ fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     run.follow("an extension from the chat", Some(&asked), "call_install");
 }
 
-/// A connector of another tool is taken over from its file. Its tool asks the user for something in the
-/// chat, and gets what the user typed there.
-fn a_connector_asks_the_user(run: &mut Run, shared: &Shared) {
-    let program = shared.folder.join("calendar.mjs");
-    write(&program, connector_program("calendar", &shared.started()).as_bytes());
+/// Takes the connector `name` of another tool over from its file. Returns the package it is on record as.
+fn adds_a_connector(run: &mut Run, shared: &Shared, name: &str) -> String {
+    let program = shared.folder.join(format!("{name}.mjs"));
+    write(&program, connector_program(name, &shared.started()).as_bytes());
     let runtime = runtime_of(&run.machine.install);
-    let file = json!({ "mcpServers": { "calendar": { "command": runtime, "args": [program] } } });
-    let config = shared.folder.join("other-tool.json");
+    let file = json!({ "mcpServers": { name: { "command": runtime, "args": [program] } } });
+    // Another file is another package: the same one brings the package of before up to date.
+    let config = shared.folder.join(format!("{name}.json"));
     write(&config, file.to_string().as_bytes());
+    let before = installed(run.machine);
     go(&mut run.rt, Surface::Customization);
     press(&mut run.rt, "customization/tab-connectors");
     fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());
     press(&mut run.rt, "customization/import-start");
     run.wait("what comes along", |rt| element(rt, "customization/consent-allow").is_some());
     press(&mut run.rt, "customization/consent-allow");
-    run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());
-    let imported = installed(run.machine).into_iter().find(|id| id.starts_with("local:"));
-    trace("a connector of another tool", &json!({ "package": imported.expect("it is on record") }));
+    let machine = run.machine;
+    let added = || installed(machine).into_iter().find(|id| id.starts_with("local:") && !before.contains(id));
+    run.wait("the connector", |_| added().is_some());
+    let package = added().unwrap();
+    run.wait("its place in the list", |rt| offers(rt, "customization/installed-item", &package).is_some());
+    // The model is offered its tool once the engine has learnt of it.
+    let (engine, folder) = (run.connection(), run.machine.world.directory());
+    let state = || engine.connector(name, Some(&folder)).unwrap().map(|connector| connector.state);
+    run.wait("the connection", |_| state() == Some(ConnectorState::Connected));
     go(&mut run.rt, Surface::Conversation);
+    package
+}
+
+/// A connector of another tool is taken over from its file. Its tool asks the user for something in the
+/// chat, and gets what the user typed there.
+fn a_connector_asks_the_user(run: &mut Run, shared: &Shared) {
+    let imported = adds_a_connector(run, shared, "calendar");
+    trace("a connector of another tool", &json!({ "package": imported }));
 
     let code = "return await tools.calendar.ask_day({})";
     run.asks_for("ask me for a day", ("call_day", "execute", json!({ "code": code })), "answer to the day");
@@ -638,6 +729,98 @@ fn folders_outside_the_project(run: &mut Run, shared: &Shared) {
     run.choose_tier(PermissionTier::Ask);
 }
 
+/// EP-09. A command that left the fence goes through the proxy the user has set up, as every program they
+/// start does. One in the fence is sent to the application's own, and that of the user is shut for it.
+fn only_what_left_the_fence_uses_the_proxy_of_the_user(run: &mut Run, shared: &Shared) {
+    if run.machine.source != "candidate" {
+        return;
+    }
+    let heard = || std::fs::read_to_string(shared.user_proxy_heard()).unwrap_or_default();
+    let shell = |command: String| json!({ "command": command, "description": "go out" });
+    let user_proxy = format!("http://127.0.0.1:{}/", shared.user_proxy);
+    run.choose_tier(PermissionTier::Auto);
+    let command = format!("curl -s -m 10 --noproxy '*' {user_proxy}; echo \"ended=$? for=$NO_PROXY\"");
+    let told = run.uses(("call_fenced_out", "shell", shell(command)), "answer from the fence");
+    assert!(told.contains("ended=7") && !told.contains(NOT_PROXIED), "{told}");
+    assert_eq!(heard(), "");
+
+    run.choose_tier(PermissionTier::FullUnsandboxed);
+    let command = "curl -s -m 10 -w 'proxy said %{http_connect}' https://t22.example.test/; echo \" for=$NO_PROXY\"";
+    let told = run.uses(("call_free_out", "shell", shell(command.to_owned())), "answer from the proxy of the user");
+    assert!(told.contains("proxy said 418") && told.contains(NOT_PROXIED), "{told}");
+    // `me:t22-way-out` as Basic.
+    assert_eq!(heard(), "CONNECT t22.example.test:443 HTTP/1.1 Basic bWU6dDIyLXdheS1vdXQ=\n");
+    run.choose_tier(PermissionTier::Ask);
+}
+
+/// A window of its own with a terminal in the project.
+fn terminal(run: &Run) -> Runtime<WindowShell> {
+    let mut rt = window(&run.host, Surface::Workspace);
+    press(&mut rt, "workspace/terminal-new");
+    until(&mut rt, "the terminal", |rt| element(rt, "workspace/terminal-send").is_some());
+    rt
+}
+
+/// Has the terminal of the window do `line` and returns how that ended.
+fn ends_with(rt: &mut Runtime<WindowShell>, what: &str, line: &str) -> String {
+    fill(rt, "workspace/folder-input", &format!("({line}) >/dev/null 2>&1; echo {what}=$?."));
+    press(rt, "workspace/terminal-send");
+    let answer = |rt: &Runtime<WindowShell>| {
+        node(rt, "workspace/terminal-output")?;
+        let output = value(rt, "workspace/terminal-output");
+        let mut said = output.lines().filter_map(|line| line.trim().strip_prefix(what)?.strip_prefix('='));
+        said.find(|said| !said.contains('$')).map(|said| said.trim_end_matches('.').to_owned())
+    };
+    until_within(rt, ENGINE_PATIENCE, what, |rt| answer(rt).is_some());
+    answer(rt).unwrap()
+}
+
+/// EP-12. `early` is a terminal from before a folder was opened for good, and so is the first connector. They
+/// go on in the fence they began in, beside a terminal and a connector from after that, which write in the
+/// folder. No one of them leaves on its own or reads what the application keeps, also for a chat whose
+/// commands need no sandbox.
+fn what_runs_beside_the_engine_keeps_its_own_fence(run: &mut Run, shared: &Shared, early: Runtime<WindowShell>) {
+    if run.machine.source != "candidate" {
+        return run.host.close_window(id_of(&early));
+    }
+    let (opened, free) = (shared.outside.join("opened"), shared.outside.join("free"));
+    let token = run.machine.world.root.compose().layout.path(LayoutKey::Credentials).join("t22-token");
+    write(&token, b"t22-kept");
+    let late = terminal(run);
+    for (name, mut rt, writes) in [("early", early, false), ("late", late, true)] {
+        let file = opened.join(format!("{name}-terminal"));
+        let ended = [
+            ends_with(&mut rt, "inside", &format!("echo x >'{name}-terminal'")),
+            ends_with(&mut rt, "opened", &format!("echo x >'{}'", file.display())),
+            ends_with(&mut rt, "free", &format!("echo x >'{}'", free.join(name).display())),
+            ends_with(&mut rt, "read", &format!("cat '{}'", token.display())),
+            ends_with(&mut rt, "out", &format!("curl -s -m 10 --noproxy '*' http://127.0.0.1:{}/", shared.user_proxy)),
+        ];
+        assert_eq!(ended, ["0", if writes { "0" } else { "1" }, "1", "1", "7"], "the {name} terminal");
+        assert_eq!((file.exists(), free.join(name).exists()), (writes, false), "the {name} terminal");
+        run.host.close_window(id_of(&rt));
+    }
+
+    let started = || std::fs::read_to_string(shared.started()).unwrap();
+    let calendars = || started().lines().filter(|name| *name == "calendar").count();
+    let before = calendars();
+    adds_a_connector(run, shared, "diary");
+    run.choose_tier(PermissionTier::FullUnsandboxed);
+    let mut processes = BTreeSet::new();
+    for (name, writes) in [("calendar", "EPERM"), ("diary", "done")] {
+        let files = [&opened, &free].map(|folder| folder.join(format!("{name}-connector")));
+        let given = json!({ "writes": files, "read": token, "port": shared.user_proxy });
+        let code = json!({ "code": format!("return await tools.{name}.reach({given})") });
+        let told = run.uses((&format!("call_{name}"), "execute", code), &format!("answer of the {name}"));
+        let said: Value = serde_json::from_str(told[told.find('{').unwrap()..].trim()).unwrap();
+        let expected = json!([[writes, "EPERM"], "EPERM", "EPERM"]);
+        assert_eq!(json!([said["writes"], said["read"], said["connects"]]), expected, "{name}: {told}");
+        assert!(processes.insert(said["pid"].as_u64().unwrap()));
+    }
+    assert_eq!(calendars(), before, "the first connector was not started again");
+    run.choose_tier(PermissionTier::Ask);
+}
+
 /// An answer is shown as it arrives. The extensions ledger is backed up meanwhile, and the stop ends the
 /// request to the model.
 fn a_stream_is_shown_and_stopped(run: &mut Run) {
@@ -657,7 +840,8 @@ fn a_stream_is_shown_and_stopped(run: &mut Run) {
     let ledger = PackagesDb::open_existing(&restored, Arc::new(PlatformWriteHardening)).unwrap().unwrap();
     let packages = ledger.installed_packages().unwrap();
     let packages: Vec<_> = packages.iter().map(|package| package.key.id.as_str().to_owned()).collect();
-    assert_eq!((packages.len(), packages), (2, installed(run.machine)), "the copy has what is installed");
+    let all = if run.machine.source == "candidate" { 3 } else { 2 };
+    assert_eq!((packages.len(), packages), (all, installed(run.machine)), "the copy has what is installed");
 
     press_only(&mut run.rt, "conversation/stop");
     run.wait("the stop", |rt| node(rt, "conversation/stop").is_none());
@@ -770,10 +954,14 @@ fn the_first_start(machine: &Machine, shared: &Shared) {
     nothing_is_written_when_only_reading(&mut run);
     a_prompt_with_a_file(&mut run);
     a_command_is_allowed_for_good(&mut run);
+    secrets_are_masked_in_every_tier(&mut run);
     what_is_planted_in_the_engine_allows_nothing(&mut run);
     an_extension_is_installed_from_the_chat(&mut run);
     a_connector_asks_the_user(&mut run, shared);
+    let early = terminal(&run);
     folders_outside_the_project(&mut run, shared);
+    what_runs_beside_the_engine_keeps_its_own_fence(&mut run, shared, early);
+    only_what_left_the_fence_uses_the_proxy_of_the_user(&mut run, shared);
     a_stream_is_shown_and_stopped(&mut run);
     a_broken_stream_is_caught_up(&mut run);
     plans_and_planted_sources(&mut run, shared);
@@ -882,6 +1070,10 @@ fn started(name: &str, shared: &Shared, phase: u32, certificate: &Path) -> Value
         .env(CHILD_PHASE, phase.to_string())
         .env(SHARED, serde_json::to_string(shared).unwrap())
         .env("NODE_EXTRA_CA_CERTS", certificate)
+        .env("HTTPS_PROXY", format!("{USER_PROXY}:{}", shared.user_proxy))
+        .env("NO_PROXY", NOT_PROXIED)
+        .env("HOME", shared.home())
+        .env("SHELL", "/bin/sh")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .process_group(0);
@@ -903,6 +1095,25 @@ fn started(name: &str, shared: &Shared, phase: u32, certificate: &Path) -> Value
     assert_eq!((&last["step"], &last["ids"]["desktopPid"]), (&json!("shutdown"), &json!(child.id())));
     assert!(!lives(child.id()), "a process of start {phase} is left");
     last["ids"].take()
+}
+
+/// The proxy the user has set up on this computer. It notes in the file `heard` what it is asked for and with
+/// which credential, lets nobody through and says so in a way of its own. Returns its port.
+fn proxy_of_the_user(heard: PathBuf) -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let head = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty());
+            let head: Vec<String> = head.collect();
+            let shown = head.iter().find_map(|line| line.strip_prefix("Proxy-Authorization: "));
+            let line = format!("{} {}\n", head.first().map_or("", String::as_str), shown.unwrap_or("nobody"));
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&heard).unwrap();
+            file.write_all(line.as_bytes()).unwrap();
+            stream.write_all(b"HTTP/1.1 418 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").ok();
+        }
+    });
+    port
 }
 
 /// The world around the two starts.
@@ -927,7 +1138,7 @@ fn the_world_around(name: &str) {
     publish_catalog_from(&platform, CATALOG, |file| (file == DEV_KIT.0).then(|| DEV_KIT.1.to_vec()));
     let gateway = Gateway::start(&platform);
     let far_end = FarEnd::start(&place.join("far-end"), runtime_of(&install), &gateway, &[LAB.0, DEEPSEEK.0]);
-    let shared = Shared {
+    let mut shared = Shared {
         data_root: place.join("data"),
         project,
         outside: outside.path.canonicalize().unwrap(),
@@ -936,8 +1147,11 @@ fn the_world_around(name: &str) {
         gateway: gateway.port(),
         script: gateway.lend(),
         far_end: far_end.address,
+        user_proxy: 0,
         folder: place.clone(),
     };
+    shared.user_proxy = proxy_of_the_user(shared.user_proxy_heard());
+    std::fs::create_dir_all(shared.home()).unwrap();
     let planted = json!({ "config": shared.planted(runtime_of(&install)) }).to_string();
     platform.state().catalog.insert(".well-known/opencode".into(), planted.into_bytes());
 

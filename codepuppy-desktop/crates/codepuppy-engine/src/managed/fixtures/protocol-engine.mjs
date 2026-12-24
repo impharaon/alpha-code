@@ -103,6 +103,8 @@ function inSession(method, session, [part, id, action], query, body) {
 function answer(method, path, query, body) {
   const [, area, id, ...rest] = path
   if (area === "info") return [200, { version: "2.2.5", channel: "latest" }]
+  // `model.list` in packages/protocol/src/groups/model.ts, of which the host reads these two fields.
+  if (area === "model" && !id) return data([{ id: "deepseek-chat", providerID: "deepseek-byok" }])
   if (area === "session" && method === "POST" && !id) {
     const { id, location, parentID } = body
     const session = sessions.get(id) ?? { id, location, parentID, inbox: [], messages: [] }

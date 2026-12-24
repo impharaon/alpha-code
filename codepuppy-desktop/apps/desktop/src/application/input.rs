@@ -181,7 +181,7 @@ impl DesktopHost {
             return None;
         }
         let settings = core.settings.shared_snapshot();
-        let props = core.settings_props(state, &settings, &core.window_models(window));
+        let props = core.settings_props(state, &settings, &core.window_models(window, &settings));
         if !props.editable(field) {
             return None;
         }
@@ -277,8 +277,9 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let Some(state) = core.windows.get(&window) else { return };
+            let models = core.window_models(window, &core.settings.shared_snapshot());
             feature_models::edit_search(
-                &models_binding::picker_props(&core.window_models(window), state.parts.models().picker_query()),
+                &models_binding::picker_props(&models, state.parts.models().picker_query()),
                 edit,
             )
         };

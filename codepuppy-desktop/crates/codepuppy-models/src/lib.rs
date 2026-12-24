@@ -138,7 +138,13 @@ pub struct ChatChoice {
     pub session: Option<SessionBinding>,
     /// The reasoning variant asked for with either of them.
     pub variant: Option<ReasoningVariantId>,
+    /// The saved model of new chats as it was when this was asked. Without one the published one counts
+    /// ([`Command::PreferenceChanged`]).
+    pub saved: Option<SavedDefault>,
 }
+
+/// The user's new-chat default model in one revision of the settings; `None` while none is set.
+pub type SavedDefault = Option<EngineModelRef>;
 
 /// Immutable view published to windows: the facts, resolved for one chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,7 +251,7 @@ pub enum Command {
     /// What an earlier run stored was read at the start. It fills in only what this run does not know yet.
     StoredModelsArrived(StoredModels),
     /// The user's new-chat default model, parsed with [`preferred_model_ref`].
-    PreferenceChanged(Option<EngineModelRef>),
+    PreferenceChanged(SavedDefault),
     /// The model an earlier run used last. It leads the list of its source and decides nothing.
     LastUsed(ModelKey),
     /// Picker facts of the catalog models ([`model_traits_index`]).

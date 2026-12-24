@@ -148,23 +148,38 @@ impl HostCore {
         }
     }
 
-    /// Reads what the last engine run registered and the custom endpoint document, on the host lane.
+    /// Reads the custom endpoint document on the host lane. What an engine registers follows once it is known
+    /// who is signed in ([`Self::look_up_registration`]).
     fn restore_models(&mut self) -> Result<(), TaskSubmitError> {
         if !self.start.models_due {
             return Ok(());
         }
-        self.read_stored_models()?;
+        self.read_stored_endpoints()?;
         self.start.models_due = false;
         self.note_restore("model-catalog");
         Ok(())
     }
 
-    /// Waits until what is stored about models is known. Off the frame only.
-    pub(super) fn finish_models(&mut self) -> Result<(), TaskSubmitError> {
+    /// Waits until the custom endpoint document was read. Off the frame only.
+    pub(super) fn finish_endpoints(&mut self) -> Result<(), TaskSubmitError> {
         self.restore_models()?;
-        if !self.models.is_known() {
+        if self.models.custom_list() == CustomListState::NotRead {
             let ended = self.kernel.lanes.host.finish();
             self.absorb_jobs(ended);
+        }
+        Ok(())
+    }
+
+    /// Waits until what is stored about models is known, which takes knowing who is signed in. Off the frame
+    /// only.
+    pub(super) fn finish_models(&mut self) -> Result<(), TaskSubmitError> {
+        self.finish_endpoints()?;
+        if !self.models.is_known() {
+            self.restore_account()?;
+            for lane in [LaneName::Account, LaneName::Host] {
+                let ended = self.lane(lane).finish();
+                self.absorb_jobs(ended);
+            }
         }
         Ok(())
     }
@@ -388,7 +403,7 @@ impl DesktopHost {
         }
         // Nothing due starts any more.
         core.kernel.ticker = None;
-        core.conversation.drop_starting();
+        core.take_back_sends(|_| true);
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.
         let left = deadline.saturating_duration_since(Instant::now());
         let engines = core

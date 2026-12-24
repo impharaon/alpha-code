@@ -30,7 +30,8 @@ use crate::resolve::{
 };
 use crate::variants::resolve_active_variant;
 use crate::{
-    ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, RegistrationSource, SessionBinding, Snapshot,
+    ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, RegistrationSource, SavedDefault,
+    SessionBinding, Snapshot,
 };
 
 /// Account facts of one epoch, as the account domain publishes them.
@@ -127,7 +128,7 @@ pub struct ModelsService {
     catalog: CatalogFacts,
     /// The providers the key table holds a key of; `None` until somebody read it.
     configured_byok: Option<BTreeSet<ProviderId>>,
-    preferred: Option<EngineModelRef>,
+    preferred: SavedDefault,
     traits: ModelTraitsIndex,
     custom: Option<CustomProvidersV1>,
     /// The model an earlier run used last: history that orders the list and never decides.
@@ -173,7 +174,8 @@ impl ModelsService {
     /// its sends both take their model from here and nowhere else.
     pub fn snapshot_for(&self, choice: &ChatChoice) -> Snapshot {
         let account = self.account.as_ref();
-        let ctx = self.resolve_ctx(account);
+        let saved = choice.saved.as_ref().unwrap_or(&self.preferred);
+        let ctx = self.resolve_ctx(account, saved);
         let platform = self.catalog.platform_provider_id.as_ref();
         let custom = self.custom.as_ref();
         let (selected, bound) = match (&choice.explicit, &choice.session) {
@@ -219,7 +221,7 @@ impl ModelsService {
             account_epoch: self.snapshot.account_epoch,
             engine: self.snapshot.engine.clone(),
             choices,
-            source: bound.or_else(|| self.default_source(&default)),
+            source: bound.or_else(|| default_source(&default, saved)),
             selected,
             selected_invalid,
             missing_key,
@@ -241,13 +243,6 @@ impl ModelsService {
             provider_id: model.provider_id.clone(),
             model_id: model.model_id.clone(),
         }
-    }
-
-    /// Whether a resolved default is the one the user saved.
-    fn default_source(&self, default: &DefaultResolution) -> Option<ChoiceSource> {
-        let resolved = default_ref(default)?;
-        let saved = self.preferred.as_ref() == Some(&resolved);
-        Some(if saved { ChoiceSource::SavedDefault } else { ChoiceSource::PlatformDefault })
     }
 
     /// Reads registration facts from the current source. A catalog failure makes the facts
@@ -386,7 +381,7 @@ impl ModelsService {
 
     /// Resolution inputs. Without account facts of the current epoch the account is treated
     /// as unverified and signed out; only account-independent verdicts are read from it.
-    fn resolve_ctx(&self, account: Option<&AccountFacts>) -> ModelResolveCtx {
+    fn resolve_ctx(&self, account: Option<&AccountFacts>, saved: &SavedDefault) -> ModelResolveCtx {
         ModelResolveCtx {
             logged_in: account.is_some_and(|account| account.logged_in),
             account_usable: account.is_some_and(|account| account.account_usable),
@@ -395,7 +390,7 @@ impl ModelsService {
             engine_models: self.engine_models(),
             configured_providers: self.registered_keyed_providers(),
             local_keyed_byok_providers: self.keyed_providers(),
-            preferred: self.preferred.clone(),
+            preferred: saved.clone(),
             catalog: self.catalog.catalog.clone(),
             custom_providers: self.custom.clone(),
         }
@@ -421,6 +416,12 @@ impl ModelsService {
     fn recompute(&mut self) {
         self.snapshot = self.snapshot_for(&ChatChoice::default());
     }
+}
+
+/// Whether a resolved default is the one the user `saved`.
+fn default_source(default: &DefaultResolution, saved: &SavedDefault) -> Option<ChoiceSource> {
+    let resolved = default_ref(default)?;
+    Some(if saved.as_ref() == Some(&resolved) { ChoiceSource::SavedDefault } else { ChoiceSource::PlatformDefault })
 }
 
 /// The engine reference of a resolved default, if there is one.

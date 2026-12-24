@@ -337,7 +337,7 @@ fn a_send_pressed_before_the_stored_models_are_read_goes_out_once_they_are() {
     host.models_action(window, feature_models::FeatureAction::Select(model)).unwrap();
     press_send(&host, window, "early");
     host.models_action(window, feature_models::FeatureAction::Send).unwrap();
-    gate.wait_entered(1);
+    poll_until(&host, "the read of the models", |_| gate.entered() == 1);
     assert_eq!(host.draft(window), "early", "nothing is lost meanwhile");
     assert_eq!(outside.engine.start_count(), 0, "and no engine is asked for what is on disk");
 

@@ -17,6 +17,7 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, ElicitationRequestId, InboxItemId, MessageId, SessionId};
+use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::IdMintPort;
 use codepuppy_contracts::primitives::Sha256Digest;
@@ -82,6 +83,13 @@ impl PreparedPrompt {
 
     pub const fn submission(&self) -> &PromptSubmissionSnapshot {
         &self.submission
+    }
+
+    /// The new chat it was written in is a session now, started by a prompt before it.
+    pub fn follow(&mut self, started: &StartedChat) {
+        if self.key == started.slot && self.submission.session_id.as_ref() == Some(&started.session) {
+            self.key.session = Some(started.session.clone());
+        }
     }
 }
 
@@ -320,9 +328,23 @@ impl SessionService {
         origin: PromptOrigin,
         ids: &dyn IdMintPort,
     ) -> Result<PreparedPrompt, DomainError> {
+        self.prepare_after(None, key, directory, origin, ids)
+    }
+
+    /// [`Self::prepare_prompt_submission`] while `waiting`, the last one prepared for `key`, still waits to be
+    /// sent. It is the same message as long as nothing was changed, and one more message of the same chat
+    /// otherwise.
+    pub fn prepare_after(
+        &self,
+        waiting: Option<&PreparedPrompt>,
+        key: &DraftKey,
+        directory: CanonicalDirectory,
+        origin: PromptOrigin,
+        ids: &dyn IdMintPort,
+    ) -> Result<PreparedPrompt, DomainError> {
         let draft = self.snapshot.drafts.get(key).cloned().ok_or(DomainError::NoDraft)?;
         let latest = self.snapshot.latest_submission(key);
-        let previous = latest.map(|record| &record.submission);
+        let previous = waiting.map(PreparedPrompt::submission).or(latest.map(|record| &record.submission));
         let input = PromptInput {
             directory,
             session_id: key.session.clone(),
@@ -334,13 +356,50 @@ impl SessionService {
             variant: draft.variant.clone(),
         };
         let submission = prepare_submission(previous, input, ids)?;
-        let in_flight = latest.is_some_and(|record| {
-            record.state == SubmissionState::Sending && record.submission.message_id == submission.message_id
-        });
-        if in_flight {
+        let is_same = |sent: &PromptSubmissionSnapshot| sent.message_id == submission.message_id;
+        let in_flight =
+            latest.is_some_and(|record| record.state == SubmissionState::Sending && is_same(&record.submission));
+        if in_flight || waiting.is_some_and(|waiting| is_same(&waiting.submission)) {
             return Err(DomainError::SubmissionInFlight);
         }
         Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft, starts_chat: key.session.is_none() })
+    }
+
+    /// `prepared` runs on `model`, which was not known yet as it was prepared. The draft it is of says so too
+    /// while it is still the same.
+    pub fn decide_model(
+        &mut self,
+        prepared: &mut PreparedPrompt,
+        model: Option<EngineModelRef>,
+        variant: Option<ReasoningVariantId>,
+    ) {
+        let decided = Draft { model: model.clone(), variant: variant.clone(), ..prepared.confirmed.clone() };
+        if let Some(draft) = self.snapshot.drafts.get_mut(&prepared.key)
+            && *draft == prepared.confirmed
+        {
+            draft.clone_from(&decided);
+        }
+        prepared.confirmed = decided;
+        prepared.submission.model = model;
+        prepared.submission.variant = variant;
+    }
+
+    /// `prepared` is not sent: its text and its files are in the draft of its chat, before what was written
+    /// there since.
+    pub fn give_back(&mut self, prepared: PreparedPrompt) {
+        let PreparedPrompt { key, confirmed: Draft { text, attachments, .. }, .. } = prepared;
+        self.edit_draft(key, |draft| {
+            if draft.text.trim().is_empty() {
+                draft.text = text;
+            } else if !draft.text.starts_with(&text) && !draft.text.ends_with(&text) {
+                draft.text = format!("{text}\n\n{}", draft.text);
+            }
+            for file in attachments {
+                if !draft.attachments.iter().any(|kept| kept.url == file.url) {
+                    draft.attachments.push(file);
+                }
+            }
+        });
     }
 
     /// Records that `prepared` is on its way to the engine. Its draft stays until it is settled.

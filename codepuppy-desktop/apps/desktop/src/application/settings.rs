@@ -612,7 +612,10 @@ impl DesktopHost {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            feature_settings::intent_action(&core.settings_props(state, &settings, &core.window_models(window)), intent)
+            feature_settings::intent_action(
+                &core.settings_props(state, &settings, &core.window_models(window, &settings)),
+                intent,
+            )
         };
         match action {
             Some(action) => self.settings_action(window, action),

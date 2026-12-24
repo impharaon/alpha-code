@@ -522,7 +522,8 @@ impl DesktopHost {
 
     /// The same facts resolved for the chat `window` shows: what its pages show and its sends run on.
     pub fn window_models(&self, window: WindowId) -> ModelsSnapshot {
-        self.core.borrow().window_models(window)
+        let core = self.core.borrow();
+        core.window_models(window, &core.settings.shared_snapshot())
     }
 
     pub fn session_snapshot(&self) -> SessionSnapshot {

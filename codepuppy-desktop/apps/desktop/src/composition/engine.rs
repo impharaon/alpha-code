@@ -1530,9 +1530,14 @@ impl LazyEngine {
         self.generations.next.fetch_max(generation.get().saturating_add(1), Ordering::SeqCst);
     }
 
-    /// The models and tools the running interactive engine registered.
+    /// The models and tools the running interactive engine registered. One of an earlier account may still be
+    /// ending; it says nothing for the account now.
     pub fn registration(&self) -> Option<Result<EngineModelsSnapshot, CatalogError>> {
-        self.generations.latest().as_ref().map(|(_, facts)| facts.clone())
+        let current = KeyPart::Known(AccountEpoch::new(self.account_epoch.load(Ordering::SeqCst)));
+        let instances = self.generations.instances();
+        let latest = self.generations.latest();
+        let (generation, facts) = latest.as_ref()?;
+        (instances.get(generation)?.key.base().account_epoch == current).then(|| facts.clone())
     }
 
     /// The generation of the interactive engine that runs now.

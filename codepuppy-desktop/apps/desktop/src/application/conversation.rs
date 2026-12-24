@@ -12,7 +12,7 @@ use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_session::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, classify_attachment};
 use codepuppy_ui::Message;
 
-use self::sending::{HeldSend, StartingSend};
+use self::sending::WaitingSend;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
 use super::*;
@@ -30,10 +30,8 @@ pub(super) struct ConversationScope {
     trusted: Option<TrustedBindingSet>,
     /// What the engine was asked about running turns, with what it answered.
     controls: Vec<(EngineControl, Result<(), ControlFailure>)>,
-    /// Sends pressed before it was known which models there are, one per draft.
-    held: Vec<HeldSend>,
-    /// Prompts that wait for the engine to start, in the order they were sent.
-    starting: Vec<StartingSend>,
+    /// The messages that wait for an engine or for what is not known yet, in the order they were sent.
+    waiting: Vec<WaitingSend>,
 }
 
 /// What a window keeps of the conversation page.
@@ -120,23 +118,20 @@ impl ConversationScope {
         self.session.snapshot()
     }
 
-    /// Whether a prompt waits for the engine to start.
+    /// Whether a message waits for the engine to start.
     pub(super) fn is_starting(&self) -> bool {
-        !self.starting.is_empty()
+        self.waiting.iter().any(WaitingSend::waits_for_engine)
     }
 
-    pub(super) fn starting(&self) -> usize {
-        self.starting.len()
-    }
-
-    /// Lets go of the prompts that wait for an engine: they were never sent, and their drafts stay.
-    pub(super) fn drop_starting(&mut self) {
-        self.starting.clear();
+    /// How many messages wait, for whatever it is.
+    pub(super) fn waiting(&self) -> usize {
+        self.waiting.len()
     }
 
     /// The data root is emptied: drafts, timelines, submissions and scroll positions all go. What was
     /// written for new chats stays when it was `written_since`: it is of no chat that goes.
     pub(super) fn cleared(&mut self, written_since: bool) {
+        self.waiting.retain(|send| written_since && send.key().session.is_none());
         let before = std::mem::replace(&mut self.session, SessionService::new());
         if let Some(bindings) = self.trusted.clone() {
             self.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
@@ -636,6 +631,9 @@ impl HostCore {
         let show_reasoning = general.show_reasoning_summaries;
         let mut props =
             conversation_binding::props(snapshot, key.as_ref(), approval, part.preedit.clone(), show_reasoning);
+        if self.waits_to_send(window) {
+            props.submission = feature_conversation::SubmissionState::Held;
+        }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
         if let Some(card) = props.approval.as_mut()
@@ -667,6 +665,11 @@ impl HostCore {
             conversation_binding::show_rows(&mut props, snapshot, &viewport, folds);
         }
         props
+    }
+
+    /// Whether a message of the chat `window` shows waits to be sent.
+    pub(super) fn waits_to_send(&self, window: WindowId) -> bool {
+        self.draft_key(window).is_some_and(|key| self.conversation.waiting.iter().any(|send| send.key() == &key))
     }
 
     /// The past chats of the folder of a window that match what it searches for; `None` while it lists none.
@@ -815,7 +818,17 @@ impl DesktopHost {
             ConversationAction::ReconcileNow => ModelsAction::Reconcile,
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();
-                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                let key = core.draft_key(window);
+                let is_taken_back = core.take_back_sends(|of| Some(of) == key.as_ref());
+                let running = |session: &SessionId| {
+                    let held = core.conversation.snapshot().timeline(session);
+                    held.is_some_and(|held| matches!(held.status(), ExecutionStatus::Running { .. }))
+                };
+                let session = core.chat_session(window);
+                if is_taken_back && !session.as_ref().is_some_and(running) {
+                    return Ok(());
+                }
+                let session = session.ok_or(HostError::NoChatSession)?;
                 // Whether or not an engine still answers.
                 core.stop_computer_use();
                 core.control_ready(true)?;

@@ -33,8 +33,8 @@ impl HostCore {
         };
         let step =
             self.data_clear.clear.press(window, level, running, (self.kernel.clock.monotonic(), Instant::now()))?;
-        // A prompt that waits for an engine is not sent: its draft stays, and no engine is held for it.
-        self.conversation.drop_starting();
+        // A message that waits is not sent: its draft stays, and no engine is held for it.
+        self.take_back_sends(|_| true);
         self.kernel.redraw();
         self.do_for_clear(vec![step]);
         Ok(())

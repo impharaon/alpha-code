@@ -10,7 +10,7 @@ fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
     match stopped {
         SendNotice::Blocked(reason) => Some(HostError::OperationRefused(codepuppy_ui::Message::send_block(reason))),
         SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
-        SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
+        SendNotice::Held | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
     }
 }
 
@@ -71,7 +71,7 @@ impl DesktopHost {
     pub fn page(&self, window: WindowId) -> Option<Node> {
         let core = self.core.borrow();
         let settings = core.settings.shared_snapshot();
-        core.page(window, &settings, &core.window_models(window)).map(|(page, _)| page)
+        core.page(window, &settings, &core.window_models(window, &settings)).map(|(page, _)| page)
     }
 }
 
@@ -114,7 +114,7 @@ impl DesktopHost {
         }
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);
-        let models = core.window_models(window);
+        let models = core.window_models(window, &settings);
         let state = core.windows.get(&window);
         let failure = state.and_then(|state| state.job_error.clone().or_else(|| unsent(state, &models)));
         let status = status_binding::view(&status_binding::summary(&models, &settings), failure.as_ref());

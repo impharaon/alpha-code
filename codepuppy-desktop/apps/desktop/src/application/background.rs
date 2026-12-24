@@ -80,7 +80,7 @@ impl HostCore {
         self.finish_folders();
         // Sends that wait for the stored models go out before the ones on their way are waited for.
         self.finish_models().ok();
-        self.finish_starting_sends();
+        self.finish_waiting_sends();
         for lane in [LaneName::Prompt, LaneName::Control] {
             let ended = self.lane(lane).finish();
             self.absorb_jobs(ended);
@@ -93,8 +93,8 @@ impl HostCore {
         // What an account change handed to the lanes above.
         self.finish_jobs();
         self.show_answered();
-        // The cloud lane, and what a job that ended handed to another lane.
-        while self.has_work() {
+        // The cloud lane, what a job that ended handed to another lane, and what a message waited for.
+        while self.finish_waiting_sends() || self.has_work() {
             for lane in LaneName::ALL {
                 let ended = self.lane(lane).finish();
                 self.absorb_jobs(ended);
@@ -234,7 +234,7 @@ impl DesktopHost {
             &core.kernel.lanes.extension_io,
         ];
         let queued: usize = kept.into_iter().chain(engine).chain(outside).map(SerialLane::pending).sum();
-        queued + core.conversation.starting() + core.server.waiting()
+        queued + core.conversation.waiting() + core.server.waiting()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it

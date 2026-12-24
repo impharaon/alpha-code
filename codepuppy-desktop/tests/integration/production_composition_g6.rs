@@ -509,7 +509,12 @@ fn a_defective_composition_is_named_by_the_capability_it_cannot_serve() {
             // A cloud run is paid by the account that is signed in.
             &["account.sign-in", "automation.cloud"],
         ),
-        ("no RegistrationSource", environment(|environment| environment.registration = None), &["models.custom"]),
+        (
+            "no RegistrationSource",
+            environment(|environment| environment.registration = None),
+            // Nobody hears which models the engine has, so no message goes out on one.
+            &["models.custom", "conversation.send"],
+        ),
         (
             "no engine activator",
             environment(|environment| {

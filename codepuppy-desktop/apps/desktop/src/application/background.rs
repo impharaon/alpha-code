@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use super::kernel::HostLane;
 use super::*;
+use crate::shell::SystemAsk;
 
 /// How often a live application looks at its schedule and its background work while no window draws.
 /// A slot starts on time to the second, and two looks a second are nothing to a computer at rest.
@@ -177,6 +178,7 @@ impl DesktopHost {
         changed |= core.sweep_connectors();
         changed |= core.show_answered();
         changed |= core.follow_engine();
+        changed |= core.follow_shell();
         core.follow_preview_views();
         changed
     }
@@ -243,6 +245,12 @@ impl DesktopHost {
         let queued: usize = kept.into_iter().chain(engine).chain(outside).map(SerialLane::pending).sum();
         let starting = core.conversation.starting() + usize::from(core.start.is_warming_up());
         queued + starting + core.server.waiting()
+    }
+
+    /// What `window` has the system do now.
+    pub(crate) fn take_asks(&self, window: WindowId) -> Vec<SystemAsk> {
+        let mut core = self.core.borrow_mut();
+        core.windows.get_mut(&window).map(|state| std::mem::take(&mut state.asks)).unwrap_or_default()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it

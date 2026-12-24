@@ -4,16 +4,21 @@
     {
       "id": "route.home",
       "nativeOwnerCrate": "codepuppy-desktop",
-      "nativeSourceFiles": ["codepuppy-desktop/apps/desktop/src/bootstrap.rs"],
-      "requiredSymbols": ["Surface::Models", "open_window"],
+      "nativeSourceFiles": [
+        "codepuppy-desktop/apps/desktop/src/navigation.rs",
+        "codepuppy-desktop/apps/desktop/src/bootstrap.rs",
+        "codepuppy-desktop/apps/desktop/src/application/pages.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/status.rs"
+      ],
+      "requiredSymbols": ["FIRST_PAGE", "GREETING_KEY", "greeted"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
         "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one"
       ],
-      "evidenceLevel": "②",
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
+      "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "原生没有首页。第一个窗口直接打开模型页，没有问候语、项目列表、工作区标签和配置损坏提示。没有用例断言启动后的第一页是模型页，用例只走过没有选文件夹的冷启动。",
-      "nativeCounterpart": "none",
-      "absentInNative": ["Surface::Home"]
+      "gap": "启动后的第一页是首页：问候语和输入框，项目与对话在左栏。首页没有工作区标签和配置损坏提示，没选文件夹时还不能直接发消息。"
     },
     {
       "id": "route.directory",
@@ -91,22 +96,33 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/bindings/sidebar.rs",
         "codepuppy-desktop/apps/desktop/src/application/sidebar.rs",
+        "codepuppy-desktop/apps/desktop/src/application/shell.rs",
+        "codepuppy-desktop/crates/codepuppy-ui/src/sidebar.rs",
         "codepuppy-desktop/crates/codepuppy-ui/src/frame.rs",
-        "codepuppy-desktop/apps/desktop/src/navigation.rs",
-        "codepuppy-desktop/apps/desktop/src/application/window.rs"
+        "codepuppy-desktop/apps/desktop/src/navigation.rs"
       ],
-      "requiredSymbols": ["Sidebar", "sidebar_intent", "window_frame", "frame_intent", "Surface"],
+      "requiredSymbols": [
+        "Sidebar",
+        "SidebarTarget",
+        "sidebar_intent",
+        "ContextualSidebar",
+        "window_frame",
+        "Surface"
+      ],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_chats_of_every_project",
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_is_renamed_and_deleted_from_the_sidebar",
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_is_copied_from_the_sidebar",
+        "codepuppy-desktop/tests/scenarios/shell.rs::chats_that_cannot_be_read_are_asked_for_again",
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_chats_and_goes_back_to_one",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
         "codepuppy-desktop/apps/desktop/src/navigation.rs::every_surface_round_trips_through_its_tab_key",
-        "codepuppy-desktop/apps/desktop/src/bindings/sidebar.rs::an_entry_leads_where_it_was_drawn_to",
-        "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_chats_and_goes_back_to_one"
+        "codepuppy-desktop/apps/desktop/src/bindings/sidebar/tests.rs::a_project_shows_its_latest_chats_and_the_others_once_they_are_asked_for"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_chats_of_every_project",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "左栏列出当前文件夹的对话和设置的各节。没有项目列表和跨项目的会话树，也不能给会话改名或删除会话。",
-      "absentInNative": ["rename_session", "delete_session"]
+      "gap": "对话模式的左栏列出每个项目的对话，可以折叠、归档、改名、复制和删除。定制和自动化的左栏还只有标题，左栏里没有搜索入口。"
     },
     {
       "id": "overlay.onboarding",
@@ -280,22 +296,23 @@
     },
     {
       "id": "overlay.dialog",
-      "nativeOwnerCrate": "codepuppy-ui",
+      "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/crates/codepuppy-ui/src/lib.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/dialog.rs",
+        "codepuppy-desktop/apps/desktop/src/application/shell.rs",
         "codepuppy-desktop/features/settings/src/full.rs"
       ],
-      "requiredSymbols": ["ApprovalBanner", "clear_controls"],
+      "requiredSymbols": ["ChatDialog", "answer_dialog", "clear_controls"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_is_renamed_and_deleted_from_the_sidebar",
         "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs::a_pressed_data_clear_ends_engines_and_terminals_and_empties_the_data_root_without_holding_the_caller",
         "codepuppy-desktop/features/settings/src/full/tests.rs::each_clear_has_its_own_button_and_none_starts_while_one_runs"
       ],
-      "provenBy": "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_is_renamed_and_deleted_from_the_sidebar",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "没有对话框。审批和安装确认写在页面里。清除数据按一次就开始，没有二次确认。",
-      "absentInNative": ["DialogNode", "ConfirmDialog"]
+      "gap": "改名和删除对话有对话框。清除数据按一次就开始，没有二次确认；安装确认写在页面里。"
     },
     {
       "id": "boot.recovery",
@@ -1828,20 +1845,21 @@
     {
       "id": "session.new",
       "legacyIds": ["session.new"],
-      "nativeCommands": [],
-      "nativeOwnerCrate": "feature-conversation",
+      "nativeCommands": ["SessionNew"],
+      "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
-        "codepuppy-desktop/features/conversation/src/lib.rs",
-        "codepuppy-desktop/apps/desktop/src/shell.rs"
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/application/window.rs"
       ],
-      "requiredSymbols": ["NEW_CHAT", "take_menu"],
+      "requiredSymbols": ["SessionNew", "NewChat"],
       "verificationTests": [
-        "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone"
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_new_chat_is_one_shortcut_away_on_every_page",
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs::every_menu_entry_runs_the_one_command_it_is_named_after"
       ],
-      "provenBy": "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone",
-      "evidenceLevel": "③",
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::a_new_chat_is_one_shortcut_away_on_every_page",
+      "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "新建对话只有页面按钮，没有菜单项和 `mod+shift+s` 快捷键。"
+      "gap": "菜单项和 `mod+shift+s` 与正式版相同，另外还绑了 `mod+n`；正式版没有绑这个键。"
     },
     {
       "id": "project.open",

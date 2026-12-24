@@ -1366,7 +1366,7 @@ fn another_window_shares_the_host_and_either_may_close() {
     let host = outside.start(&root);
     let (first, mut live) = Live::start(&host, &root, Surface::Conversation);
     host.run_command(first, Command::ThemeToggle).unwrap();
-    live.rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD });
+    live.rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD.union(Mods::SHIFT) });
     live.rt.frame(0.1);
     let others = |host: &DesktopHost| {
         host.open_windows().into_iter().filter(|shell| shell.window() != first).collect::<Vec<WindowShell>>()
@@ -1374,6 +1374,7 @@ fn another_window_shares_the_host_and_either_may_close() {
     assert_eq!(others(&host).len(), 1, "one press opens one window");
     let shell = others(&host).remove(0);
     let second = shell.window();
+    assert_eq!(host.window(second).unwrap().surface, Surface::Conversation, "it begins at home");
     assert!(host.window(first).unwrap().theme.is_some());
     assert_eq!(host.window(second).unwrap().theme, host.window(first).unwrap().theme);
     let mut rt = shell.headless(VIEWPORT, Env::new(false, 2.0));

@@ -19,6 +19,9 @@ pub enum Surface {
     Settings,
 }
 
+/// Where a window begins that was asked for no page: at home, the chat nothing was said in yet.
+pub const FIRST_PAGE: Surface = Surface::Conversation;
+
 impl Surface {
     pub const ALL: [Surface; 7] = [
         Surface::Conversation,

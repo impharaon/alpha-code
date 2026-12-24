@@ -23,6 +23,7 @@ pub mod i18n;
 pub mod icons;
 pub mod native_slot;
 pub mod render;
+pub mod sidebar;
 pub mod theme;
 pub mod timeline;
 pub mod widgets;
@@ -55,6 +56,7 @@ pub use render::{
     RenderContext, UiIntent, WindowParts, action_list_key, approval_part_key, choice_text, list_item_key, option_key,
     render_node, render_node_in, section_title_key,
 };
+pub use sidebar::{ContextualSidebar, SideButton, SideLevel, SideMark, SidePart, SideRow, SideSearch, SideSection};
 pub use theme::risk_tone;
 pub use theme::{ColorMode, DesktopTheme, Palette, Swatch, ThemeChoice, Tone, ToneColors, Typography};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
@@ -282,21 +284,8 @@ pub enum Node {
         /// Whether the buttons can be pressed now.
         enabled: bool,
     },
-    /// The head of a column: its name, and buttons with an icon at its right end.
-    Head {
-        key: &'static str,
-        title: ChoiceLabel,
-        buttons: Vec<HeadButton>,
-    },
-    /// Where a sidebar leads: entries one under another (`role="list"`), under the title of the list if it
-    /// has one. It is one Tab stop, and the arrow keys move between the entries. A press arrives as
-    /// [`UiIntent::Choose`] with this node's key and the index of the entry.
-    NavList {
-        key: &'static str,
-        label_message: &'static str,
-        is_titled: bool,
-        entries: Vec<NavEntry>,
-    },
+    /// What stands left of a page.
+    Sidebar(Box<ContextualSidebar>),
     /// Code, a diff or terminal output, in the user's font for it, line breaks as they are.
     Code {
         key: &'static str,
@@ -334,26 +323,6 @@ pub struct ActionListButton {
     pub message: &'static str,
 }
 
-/// One button of a [`Node::Head`]: an icon, read as `message`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HeadButton {
-    pub key: &'static str,
-    pub icon: IconName,
-    pub message: &'static str,
-    pub command: &'static str,
-}
-
-/// One entry of a [`Node::NavList`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NavEntry {
-    /// The key of the entry. One of a list that changes has none and is keyed by its place in the list.
-    pub key: Option<&'static str>,
-    pub label: ChoiceLabel,
-    pub icon: Option<IconName>,
-    /// The window shows what the entry leads to.
-    pub is_selected: bool,
-}
-
 /// Which key of a node failed validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidKey {
@@ -377,8 +346,6 @@ impl Node {
             | Self::Row { key, .. }
             | Self::Section { key, .. }
             | Self::Tabs { key, .. }
-            | Self::Head { key, .. }
-            | Self::NavList { key, .. }
             | Self::Badge { key, .. }
             | Self::TextInput { key, .. }
             | Self::ApprovalBanner { key, .. }
@@ -387,6 +354,7 @@ impl Node {
             | Self::Code { key, .. }
             | Self::RasterImage { key, .. }
             | Self::NativeRegion { key } => key,
+            Self::Sidebar(sidebar) => sidebar.key,
         }
     }
 
@@ -394,8 +362,7 @@ impl Node {
     pub const fn role(&self) -> Role {
         match self {
             Self::Column { .. } => Role::Group,
-            Self::Heading { .. } | Self::Head { .. } => Role::Heading,
-            Self::NavList { .. } => Role::List,
+            Self::Heading { .. } => Role::Heading,
             Self::Text { .. } | Self::Code { .. } => Role::Text,
             Self::Notice { .. } => Role::Status,
             Self::Alert { .. } => Role::Alert,
@@ -403,9 +370,11 @@ impl Node {
             Self::Switch { .. } => Role::Switch,
             Self::Listbox { .. } => Role::Listbox,
             Self::Textbox { .. } | Self::TextInput { .. } => Role::Textbox,
-            Self::Row { .. } | Self::Section { .. } | Self::ApprovalBanner { .. } | Self::NativeRegion { .. } => {
-                Role::Group
-            }
+            Self::Row { .. }
+            | Self::Section { .. }
+            | Self::Sidebar(_)
+            | Self::ApprovalBanner { .. }
+            | Self::NativeRegion { .. } => Role::Group,
             Self::Tabs { .. } => Role::TabList,
             Self::Badge { .. } => Role::Status,
             Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
@@ -426,6 +395,9 @@ impl Node {
     pub fn find(&self, key: &str) -> Option<&Node> {
         if self.key() == key {
             return Some(self);
+        }
+        if let Self::Sidebar(sidebar) = self {
+            return sidebar.nodes().into_iter().find_map(|node| node.find(key));
         }
         self.children().iter().find_map(|child| child.find(key))
     }
@@ -483,21 +455,12 @@ impl Node {
                 check_choices(tabs)
             }
             Self::Badge { label, .. } => check_label(label),
-            Self::Head { title, buttons, .. } => {
-                check_label(title)?;
-                buttons.iter().try_for_each(|button| {
-                    A11yNodeKey::new(button.key).map_err(|error| InvalidKey { key: button.key, error })?;
-                    check_message(button.message)?;
-                    check_command(button.command)
-                })
-            }
-            Self::NavList { label_message, entries, .. } => {
-                check_message(label_message)?;
-                entries.iter().try_for_each(|entry| {
-                    let own = entry.key.map(|key| A11yNodeKey::new(key).map_err(|error| InvalidKey { key, error }));
-                    own.transpose()?;
-                    check_label(&entry.label)
-                })
+            Self::Sidebar(sidebar) => {
+                if !sidebar.has_keys_of_its_own() {
+                    return Err(InvalidKey { key, error: IdError::Malformed });
+                }
+                sidebar.messages().into_iter().try_for_each(check_message)?;
+                sidebar.nodes().into_iter().try_for_each(|node| node.validate_into(seen))
             }
             Self::TextInput { label_message, placeholder_message, .. } => {
                 check_message(label_message)?;

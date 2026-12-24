@@ -166,6 +166,7 @@ impl HostCore {
             self.windows.values_mut().for_each(WindowState::leave_session);
         } else {
             self.workspaces_cleared();
+            self.arrangement_cleared();
             self.windows.values_mut().for_each(WindowState::reset_after_data_clear);
         }
         self.kernel.redraw();

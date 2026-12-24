@@ -1428,7 +1428,8 @@ mod launch_inputs {
             let activator =
                 Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
             let instance = Mutex::new(Some(instance));
-            Self { root, app, activator, instance, generation: AtomicU64::new(1) }
+            // Later than any engine its host warms up by itself.
+            Self { root, app, activator, instance, generation: AtomicU64::new(1_000) }
         }
 
         fn layout(&self) -> ResolvedDataLayout {
@@ -2390,7 +2391,8 @@ mod launch_inputs {
             let engine = bench.run(host.account_snapshot().unwrap().epoch);
 
             // One table of both owners, in which the platform's credential stays the same throughout.
-            let started = values(&extension.heard("start")[0]["credentials"]);
+            let starts = extension.heard("start");
+            let started = values(&starts.last().unwrap()["credentials"]);
             let [_, platform] = started.as_slice() else { panic!("{} entries", started.len()) };
             let with = |connector: &str| vec![connector.to_owned(), platform.clone()];
             assert!(started == with("one") && !platform.is_empty());
@@ -2424,7 +2426,7 @@ mod launch_inputs {
             extension.say(&json!({ "type": "credentials.unavailable", "id": 900 }));
             let next = reload["generation"].as_u64().unwrap() + 1;
             extension.hears("codepuppy.reload.request", |reload| reload["generation"] == next);
-            assert_eq!(extension.heard("start").len(), 1, "it was never started again");
+            assert_eq!(extension.heard("start").len(), starts.len(), "it was never started again");
             let output = bench.activator.process(EnginePurpose::Interactive).unwrap().output();
             assert!(!["five", platform].iter().any(|secret| says(&output, secret)), "a credential in the log");
             bench.stop(&engine);

@@ -179,6 +179,11 @@ impl ServerScope {
         (self.news.chats_wanted, self.news.chats_failed) = (true, false);
     }
 
+    /// Whether the last try to read the projects and chats failed.
+    pub(super) const fn chats_unread(&self) -> bool {
+        self.news.chats_failed
+    }
+
     /// The folders the engine has opened that its connectors are not in yet.
     pub(super) const fn folders_opened(&self) -> &BTreeSet<CanonicalDirectory> {
         &self.news.folders_opened

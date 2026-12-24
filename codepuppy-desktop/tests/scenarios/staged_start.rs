@@ -118,18 +118,21 @@ fn the_first_frame_waits_for_nothing_and_each_part_is_restored_once_after_it() {
     assert!(host.timeline().elapsed_nanos(StartupMilestone::FirstFrame).is_some());
     poll_until(&host, "the restore", settled);
     let parts = restored(&host);
-    assert_eq!(names(&parts), ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in"]);
+    assert_eq!(
+        names(&parts),
+        ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in", "window-layout"]
+    );
     assert!(parts.iter().all(|(_, why)| *why == AFTER_FRAME), "{parts:?}");
     for _ in 0..5 {
         host.poll_background();
     }
     host.flush_background();
-    assert_eq!(restored(&host).len(), 5, "nothing is restored twice");
+    assert_eq!(restored(&host).len(), 6, "nothing is restored twice");
 
     // A second window is a first frame of its own, not a second start.
     let (_, _rt2) = open_drawn(&host, Surface::Settings);
     host.flush_background();
-    assert_eq!(restored(&host).len(), 5);
+    assert_eq!(restored(&host).len(), 6);
     // One engine is there for whoever asks first, and nothing else was started by itself.
     for kind in ResourceKind::ALL {
         let there: &[RuntimeState] = if kind == ResourceKind::Engine { &[RuntimeState::Ready] } else { &[] };
@@ -443,7 +446,10 @@ fn an_existing_schedule_resumes_without_a_window_once_per_revision() {
     let (_, _rt) = open_drawn(&host, Surface::Automations);
     poll_until(&host, "the restore", settled);
     let parts = restored(&host);
-    assert_eq!(names(&parts), ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in"]);
+    assert_eq!(
+        names(&parts),
+        ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in", "window-layout"]
+    );
     assert_eq!(parts[2].1, AFTER_FRAME);
 }
 

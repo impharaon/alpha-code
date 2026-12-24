@@ -1,53 +1,118 @@
-//! The sidebar of a window: what it lists, and where a press on it leads.
+//! The sidebar of a window: what it lists, and what a press in it does.
+
+use codepuppy_ui::I18nCatalog;
 
 use super::*;
+use crate::bindings::sidebar::{CHATS_SHOWN, ChatList, Projects};
 
 impl HostCore {
     /// What stands left of the page of `state`.
     pub(super) fn sidebar(&self, state: &WindowState) -> Sidebar {
         let surface = state.summary.surface;
         match surface.mode() {
-            SurfaceMode::Chat => {
-                let shown = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
-                sidebar_binding::chats(self.chats_of(state, ""), shown)
-            }
+            SurfaceMode::Chat => sidebar_binding::chats(self.chat_list(state), &I18nCatalog::new(state.summary.locale)),
             SurfaceMode::Extensions => Sidebar::named(Message::NavCustomization),
             SurfaceMode::Automations => Sidebar::named(Message::NavAutomations),
             SurfaceMode::Settings => sidebar_binding::settings(surface, state.parts.settings().section()),
         }
+    }
+
+    /// The projects with their chats as `state` shows them. A host without an engine knows no others than
+    /// those it was in itself.
+    fn chat_list<'a>(&'a self, state: &'a WindowState) -> ChatList<'a> {
+        let chats = self.conversation.snapshot();
+        if self.server.engine().is_some() && !chats.projects.is_known() {
+            return if self.server.chats_unread() { ChatList::Failed } else { ChatList::Loading };
+        }
+        let (layout, part) = (self.shell.layout(), state.parts.shell());
+        let shown = |folder: &CanonicalDirectory| {
+            let is_folded = layout.folded_projects.contains(folder);
+            match part.expanded().contains(folder) {
+                _ if is_folded => 0,
+                true => usize::MAX,
+                false => CHATS_SHOWN,
+            }
+        };
+        let archived = &layout.archived_projects;
+        ChatList::Known(Projects {
+            listed: chats.projects(archived, shown),
+            folded: &layout.folded_projects,
+            expanded: part.expanded(),
+            archived: archived.iter().cloned().zip(chats.folder_names(archived)).collect(),
+            shows_archived: part.shows_archived(),
+            shown: state.chat.as_ref().and_then(|chat| chat.session.as_ref()),
+            now: self.kernel.clock.now_utc(),
+            offset_minutes: self.shell.offset_minutes(),
+        })
+    }
+
+    /// Asks the engine again which projects and chats there are; the list is loading until then.
+    fn retry_chats(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.server.chats_are_due();
+        self.windows.redraw(window);
+        let asked = self.look_for_chats(window);
+        if asked.is_err() {
+            self.chats_unlisted(None);
+        }
+        asked
     }
 }
 
 impl DesktopHost {
     /// Takes a press on the sidebar of `window`, as its last frame drew it.
     pub fn sidebar_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let UiIntent::Choose { listbox, index } = intent else {
-            return match intent {
-                UiIntent::Command(sidebar_binding::NEW_CHAT) => {
-                    self.conversation_action(window, ConversationAction::NewChat)
-                }
-                _ => Ok(()),
-            };
-        };
         let target = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let drawn = state.presented.as_ref().and_then(|presented| presented.sidebar.target(listbox, index));
-            drawn.cloned()
+            state.presented.as_ref().and_then(|presented| presented.sidebar.target(intent)).cloned()
         };
+        let Some(target) = target else { return Ok(()) };
         match target {
-            Some(SidebarTarget::Page(surface)) => {
-                self.set_surface(window, surface);
-                Ok(())
-            }
-            Some(SidebarTarget::Section(section)) => {
+            SidebarTarget::Page(surface) => self.set_surface(window, surface),
+            SidebarTarget::Section(section) => {
                 self.set_surface(window, Surface::Settings);
-                self.settings_intent(window, section.intent())
+                return self.settings_intent(window, section.intent());
             }
-            Some(SidebarTarget::Chat(session)) => {
-                self.conversation_action(window, ConversationAction::OpenChat(session))
+            SidebarTarget::Back => {
+                let before = self.core.borrow().before_settings(window);
+                self.set_surface(window, before);
             }
-            None => Ok(()),
+            SidebarTarget::NewChat(folder) => return self.go_to_chat_in(window, folder, None),
+            SidebarTarget::Chat(session) => {
+                let folder = self.core.borrow().conversation.snapshot().chat_folder(&session).cloned();
+                return self.go_to_chat_in(window, folder, Some(session));
+            }
+            SidebarTarget::AddProject => return self.run_command(window, Command::WorkspaceChoose),
+            SidebarTarget::Rename(session) => return self.core.borrow_mut().ask_for_name(window, session),
+            SidebarTarget::Copy(session) => return self.core.borrow_mut().copy_chat(window, session),
+            SidebarTarget::Delete(session) => return self.core.borrow_mut().ask_to_delete(window, session),
+            SidebarTarget::ShowAll(folder) => return self.core.borrow_mut().show_all_chats(window, folder),
+            SidebarTarget::Arrange(change) => self.core.borrow_mut().arrange(change),
+            SidebarTarget::ToggleArchived => return self.core.borrow_mut().toggle_archived(window),
+            SidebarTarget::Retry => return self.core.borrow_mut().retry_chats(window),
+        }
+        Ok(())
+    }
+
+    /// Shows the chat `session` in `window`, or a new one, in `folder`: the one the window is in without any.
+    pub(super) fn go_to_chat_in(
+        &self,
+        window: WindowId,
+        folder: Option<CanonicalDirectory>,
+        session: Option<SessionId>,
+    ) -> Result<(), HostError> {
+        let current = self.chat(window).map(|chat| chat.directory);
+        let Some(folder) = folder.filter(|folder| current.as_ref() != Some(folder)) else {
+            return self.conversation_action(
+                window,
+                session.map_or(ConversationAction::NewChat, ConversationAction::OpenChat),
+            );
+        };
+        let route =
+            DeepLinkRoute::OpenChat { directory: Some(folder.as_str().to_owned()), session_id: session, prompt: None };
+        match self.core.borrow_mut().deliver(window, route) {
+            LinkOutcome::Refused(_) => Err(HostError::NoWorkspace),
+            _ => Ok(()),
         }
     }
 }

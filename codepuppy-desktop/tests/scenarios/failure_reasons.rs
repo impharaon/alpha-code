@@ -352,8 +352,9 @@ fn asking(name: &str) -> Asking {
 }
 
 fn chat(host: &DesktopHost) -> Runtime<WindowShell> {
-    let rt = runtime(host.open_window(Surface::Conversation), false);
+    let mut rt = runtime(host.open_window(Surface::Conversation), false);
     host.open_chat_session(rt.state.window(), Some(SessionId::new("ses_reasons").unwrap())).unwrap();
+    refresh(&mut rt);
     rt
 }
 

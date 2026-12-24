@@ -229,6 +229,7 @@ impl DesktopHost {
             }
             PageTextField::Import => core.type_import(window, text),
             PageTextField::Option { field, .. } => core.type_option(window, field, text),
+            PageTextField::ChatName => core.type_chat_name(window, text),
         }
         core.windows.redraw(window);
     }
@@ -390,6 +391,11 @@ impl DesktopHost {
             }
         }
         if plain && let Some((field, current)) = self.focused_page_text(window, focused) {
+            if field == PageTextField::ChatName && event.key == Key::Enter {
+                let taken = self.core.borrow_mut().answer_dialog(window);
+                self.record_intent_result(window, taken);
+                return true;
+            }
             let edited = match &event.key {
                 Key::Text(typed) => Some(current + &single_line(typed)),
                 Key::Backspace => {
@@ -684,8 +690,13 @@ pub(super) mod tests {
         paths: Vec<PathBuf>,
         meanwhile: impl FnOnce(&DesktopHost, WindowId),
     ) {
+        // What the host changed since the last frame is drawn before anything is dropped on it, with the entry
+        // of the chat brought into view, and what the frames began is done.
+        for _ in 0..2 {
+            rt.frame(0.0);
+            host.flush_background();
+        }
         let release = host.core.borrow_mut().hold_lane(LaneName::Folder);
-        // What the host changed since the last frame is drawn before anything is dropped on it.
         rt.frame(0.0);
         rt.drop_files(paths, None);
         rt.frame(0.0);

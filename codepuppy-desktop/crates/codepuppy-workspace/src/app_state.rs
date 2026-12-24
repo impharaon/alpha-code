@@ -19,6 +19,7 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_contracts::window::WindowRestoreV1;
 use serde::{Deserialize, Serialize};
 
+use crate::layout::{LayoutChange, SidebarLayoutV1};
 use crate::sha256::revision_of;
 
 /// Document version marker; only `1` is accepted.
@@ -59,6 +60,8 @@ pub struct AppStateV1 {
     /// Where the window that was used last left off.
     #[serde(default, skip_serializing_if = "left_nothing")]
     pub window: WindowRestoreV1,
+    #[serde(default, skip_serializing_if = "SidebarLayoutV1::is_default")]
+    pub sidebar: SidebarLayoutV1,
 }
 
 fn left_nothing(window: &WindowRestoreV1) -> bool {
@@ -72,6 +75,7 @@ pub enum AppStateCommand {
     SetLastActiveWorkspace(Option<CanonicalDirectory>),
     SetSurfaceDiagnostics(bool),
     SetSelectedModel(Option<ModelKey>),
+    ChangeSidebar(LayoutChange),
 }
 
 impl AppStateV1 {
@@ -83,6 +87,7 @@ impl AppStateV1 {
             AppStateCommand::SetLastActiveWorkspace(directory) => next.last_active_workspace = directory,
             AppStateCommand::SetSurfaceDiagnostics(opt_in) => next.surface_diagnostics_opt_in = opt_in,
             AppStateCommand::SetSelectedModel(model) => next.window.selected_model = model,
+            AppStateCommand::ChangeSidebar(change) => next.sidebar.change(change),
         }
         next
     }

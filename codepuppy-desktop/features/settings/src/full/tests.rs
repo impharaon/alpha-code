@@ -22,7 +22,7 @@ fn settings() -> CodePuppySettings {
     ui.models.new_chat = String::from("gone-byok/old");
     ui.keybinds = BTreeMap::from([
         (String::from("theme.toggle"), String::from("mod+shift+t")),
-        (String::from("session.new"), String::from("mod+n")),
+        (String::from("terminal.toggle"), String::from("mod+j")),
     ]);
     ui
 }
@@ -592,7 +592,7 @@ fn shortcuts_show_every_chord_with_diagnostics_and_reset_only_this_pages_overrid
     assert!(action.edit_ui(&mut ui));
     assert_eq!(
         ui.keybinds,
-        BTreeMap::from([(String::from("session.new"), String::from("mod+n"))]),
+        BTreeMap::from([(String::from("terminal.toggle"), String::from("mod+j"))]),
         "overrides of other surfaces are kept"
     );
     // Broken and clashing overrides are both reported.

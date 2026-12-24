@@ -115,6 +115,12 @@ impl Columns {
         }
     }
 
+    /// The sidebar is as the user left it the last time: closed or not, and `width` wide if they sized it.
+    pub fn arrange_sidebar(&mut self, is_closed: bool, width: Option<f32>) {
+        self.is_sidebar_closed = is_closed;
+        self.resize(Column::Sidebar, width.unwrap_or(SIDEBAR_DEFAULT_WIDTH));
+    }
+
     /// The user drags `column` to `width`. A narrow window shows it narrower and does not change that.
     pub fn resize(&mut self, column: Column, width: f32) {
         match column {

@@ -19,8 +19,10 @@ use feature_models::CustomProviderField;
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::pages::Place;
 use crate::application::{HostError, WindowParts};
+use crate::bindings::dialog;
 use crate::bindings::sidebar::Sidebar;
 use crate::navigation::Surface;
+use crate::shell::SystemAsk;
 
 /// Window size of a real window, in points.
 pub const WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
@@ -121,6 +123,8 @@ pub(crate) enum PageTextField {
         field: usize,
         secret: bool,
     },
+    /// What the chat is to be called that the dialog asks about.
+    ChatName,
 }
 
 impl PageTextField {
@@ -135,6 +139,7 @@ impl PageTextField {
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
+            Self::ChatName => dialog::NAME_KEY,
         }
     }
 
@@ -172,6 +177,8 @@ pub(crate) struct WindowState {
     /// Why the window's last press, or the background work it queued, failed; until a later press
     /// is accepted.
     pub(crate) job_error: Option<HostError>,
+    /// What the window still has to have the system do, in this order.
+    pub(crate) asks: Vec<SystemAsk>,
     /// What the use cases keep in this window.
     pub(crate) parts: WindowParts,
 }
@@ -191,6 +198,7 @@ impl WindowState {
             rendered_generation: 0,
             is_changed: false,
             job_error: None,
+            asks: Vec::new(),
             parts: WindowParts::default(),
         }
     }
@@ -210,6 +218,9 @@ impl WindowState {
 
     /// The page text field keyed `key` with its text, when a page the window shows has it now.
     pub(crate) fn page_text(&self, key: &str) -> Option<(PageTextField, &str)> {
+        if key == dialog::NAME_KEY {
+            return self.parts.shell().typed_name().map(|name| (PageTextField::ChatName, name));
+        }
         Surface::ALL.into_iter().filter(|page| self.shows(*page)).find_map(|page| self.text_on(page, key))
     }
 
@@ -325,6 +336,13 @@ impl WindowManager {
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &WindowState> {
         self.windows.values()
+    }
+
+    /// `window` has the system do `ask` with its next poll.
+    pub(crate) fn ask_system(&mut self, window: WindowId, ask: SystemAsk) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.asks.push(ask);
+        }
     }
 
     /// `window` says why something failed, until a later press of it is accepted.

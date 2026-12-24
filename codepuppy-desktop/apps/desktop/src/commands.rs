@@ -34,6 +34,8 @@ pub enum CommandRoute {
     CollapseApproval,
     /// Open another window of the same host, in the language and theme of the one that asked.
     NewWindow,
+    /// Go to a new chat in the folder the window is in.
+    NewChat,
 }
 
 /// The route of `command`.
@@ -69,6 +71,7 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::CustomizationRefresh => CommandRoute::Customization(CustomizationAction::RefreshCatalog),
         Command::ApprovalDismiss => CommandRoute::CollapseApproval,
         Command::WindowNew => CommandRoute::NewWindow,
+        Command::SessionNew => CommandRoute::NewChat,
     }
 }
 

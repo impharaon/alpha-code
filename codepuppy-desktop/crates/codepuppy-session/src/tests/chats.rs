@@ -1,8 +1,8 @@
 //! The chats a window can go back to (P0-07, AC-08).
 
-use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, MessageId, PartId};
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, PartId};
 use codepuppy_contracts::ports::SequentialIdMint;
-use codepuppy_contracts::session::PromptAdmission;
+use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 
 use super::{dir, key, session};
 use crate::prompt::PromptOrigin;
@@ -11,7 +11,7 @@ use crate::timeline::{
     AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload,
     TextPart,
 };
-use crate::{ChatListing, Command, DraftKey, ListedChat};
+use crate::{ChatListing, Command, DraftKey, ListedChat, QueuedPrompt};
 
 fn titles(sessions: &SessionService, directory: &CanonicalDirectory, query: &str) -> Vec<String> {
     sessions.snapshot().chats_in(directory, query).into_iter().map(|chat| chat.title.unwrap_or_default()).collect()
@@ -153,4 +153,54 @@ fn a_chat_has_the_name_the_engine_keeps_and_until_then_what_was_said_first() {
     sessions.apply(Command::ChatGone { session: session("ses_a") }).unwrap();
     assert_eq!(name(&sessions), None);
     assert_eq!(titles(&sessions, &dir(), ""), Vec::<String>::new());
+}
+
+#[test]
+fn a_chat_that_was_deleted_is_gone_until_the_engine_lists_it_again() {
+    let mut sessions = SessionService::new();
+    let all = || ["ses_a", "ses_b"].map(|id| kept(id, Some(id), 1, &dir())).to_vec();
+    list(&mut sessions, all());
+    assert!(!sessions.snapshot().is_gone(&session("ses_a")));
+    sessions.apply(Command::ChatGone { session: session("ses_a") }).unwrap();
+    // Deleted by somebody else, which only the next list says.
+    list(&mut sessions, Vec::new());
+    for id in ["ses_a", "ses_b"] {
+        assert!(sessions.snapshot().is_gone(&session(id)), "{id}");
+    }
+    assert!(!sessions.snapshot().is_gone(&session("ses_never")), "nobody knows of that one");
+    list(&mut sessions, all());
+    assert!(!sessions.snapshot().is_gone(&session("ses_a")));
+}
+
+#[test]
+fn a_chat_is_copied_as_what_each_side_said_with_what_still_waits() {
+    let message = |id: &str, role, parts: Vec<PartPayload>| {
+        let parts = parts
+            .into_iter()
+            .enumerate()
+            .map(|(at, payload)| HistoryPart { id: PartId::new(format!("prt_{id}_{at}")).unwrap(), payload });
+        HistoryMessage { id: MessageId::new(id).unwrap(), role, turn_id: None, parts: parts.collect() }
+    };
+    let file = AttachmentPart { mime: String::new(), url: "file:///a".into(), filename: None };
+    let mut history = HistorySnapshot {
+        generation: EngineGeneration::new(1),
+        seq: EventSeq::new(1),
+        messages: vec![
+            message("msg_1", MessageRole::User, vec![text(" 看看周报 "), PartPayload::Attachment(file.clone())]),
+            message("msg_2", MessageRole::Assistant, vec![text("第一段"), text("第二段")]),
+            message("msg_3", MessageRole::User, vec![PartPayload::Attachment(file)]),
+        ],
+        execution: HistoryExecution::Idle,
+        inbox: vec![QueuedPrompt {
+            id: InboxItemId::new("inb_1").unwrap(),
+            text: String::from("改成三段"),
+            delivery: PromptDelivery::Queue,
+        }],
+        last_agent: None,
+        last_model: None,
+    };
+    let said = "## 用户\n看看周报\n\n## 助手\n第一段\n第二段\n\n## 用户\n改成三段";
+    assert_eq!(history.said("用户", "助手").as_deref(), Some(said));
+    (history.messages, history.inbox) = (Vec::new(), Vec::new());
+    assert_eq!(history.said("用户", "助手"), None);
 }

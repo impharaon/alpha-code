@@ -310,6 +310,7 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     let world = World::new("g8-conversation");
     let host = world.start();
     let mut rt = window(&host, Surface::Conversation);
+    until(&mut rt, "the chats", |rt| host_of(rt).session_snapshot().projects.is_known());
     ready_to_chat(&world, &mut rt, "acct_c");
     assert_text_fields(&rt, COMPOSER);
 
@@ -420,8 +421,8 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     });
     press(&mut rt, "conversation/send");
     until(&mut rt, "the new turn", |_| world.engine.prompts_of("重新开始") == 1);
-    // One was warmed up for nobody signed in and one for the account; the first prompt went to that one.
-    let asked_for = [ActivationReason::Prewarm, ActivationReason::Prewarm, ActivationReason::UserAction];
+    // The one that was warmed up said which chats there are and ended with the sign-in.
+    let asked_for = [ActivationReason::Prewarm, ActivationReason::UserAction, ActivationReason::UserAction];
     assert_eq!(engine_asked_for(host_of(&rt)), asked_for);
     assert_eq!(world.engine.start_count(), asked_for.len());
     assert!(!carries(&mut tunnel), "the connection of the engine that is gone is closed");

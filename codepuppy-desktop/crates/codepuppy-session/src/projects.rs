@@ -5,7 +5,7 @@
 //! one stand under the folder each is in. Which chat stands where changes only with what the engine lists and
 //! with what is used here, so it is arranged then and not for every frame.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -168,7 +168,7 @@ impl Snapshot {
     /// The projects that are not in `archived`, each with as many of its chats as `shown` says.
     pub fn projects(
         &self,
-        archived: &BTreeSet<CanonicalDirectory>,
+        archived: &[CanonicalDirectory],
         shown: impl Fn(&CanonicalDirectory) -> usize,
     ) -> Vec<ProjectEntry> {
         let groups: Vec<_> = self
@@ -190,6 +190,28 @@ impl Snapshot {
                 chats: group.chats.iter().take(shown(folder)).filter_map(|chat| self.project_chat(chat)).collect(),
             })
             .collect()
+    }
+
+    /// The project the chat `session` stands in, and its place there.
+    pub fn place_of_chat(&self, session: &SessionId) -> Option<(&CanonicalDirectory, usize)> {
+        self.projects.arranged.iter().find_map(|group| {
+            let place = group.chats.iter().position(|chat| chat == session)?;
+            Some((group.folder.as_ref()?, place))
+        })
+    }
+
+    /// The folder the chat `session` is in, which is not always the one of its project.
+    pub fn chat_folder(&self, session: &SessionId) -> Option<&CanonicalDirectory> {
+        self.chats.get(session).map(|chat| &chat.directory)
+    }
+
+    /// What the projects in `folders` are called, whether or not the engine still lists them.
+    pub fn folder_names(&self, folders: &[CanonicalDirectory]) -> Vec<String> {
+        let called = |folder: &CanonicalDirectory| {
+            let is_default = self.projects.default_folder.as_ref() == Some(folder);
+            if is_default { DEFAULT_FOLDER_NAME } else { folder_name(folder) }.to_owned()
+        };
+        distinct_names(&folders.iter().map(|folder| (folder, called(folder))).collect::<Vec<_>>())
     }
 
     fn project_chat(&self, session: &SessionId) -> Option<ProjectChat> {
@@ -336,7 +358,7 @@ mod tests {
 
     /// Every project with the chats it shows.
     fn shown(sessions: &SessionService, archived: &[&str], most: usize) -> Vec<(String, usize, Vec<String>)> {
-        let archived = archived.iter().map(|path| folder(path)).collect();
+        let archived: Vec<_> = archived.iter().map(|path| folder(path)).collect();
         let projects = sessions.snapshot().projects(&archived, |_| most).into_iter();
         let ids = |chats: Vec<ProjectChat>| chats.into_iter().map(|chat| chat.chat.session.as_str().to_owned());
         projects.map(|project| (project.name, project.total, ids(project.chats).collect())).collect()
@@ -397,9 +419,25 @@ mod tests {
         let now = shown(&sessions, &[], 5);
         assert_eq!((now[3].0.as_str(), now[3].1), ("docs", 1));
         assert_eq!((now[4].0.as_str(), now[4].1), ("Code Puppy", 1));
-        let projects = sessions.snapshot().projects(&BTreeSet::new(), |_| 5);
+        let projects = sessions.snapshot().projects(&[], |_| 5);
         assert_eq!(projects[3].chats[0].updated, None, "the engine has not listed it");
         assert_eq!(projects[0].chats[0].updated, Some(UtcTimestamp::from_epoch_millis(30)));
+    }
+
+    #[test]
+    fn a_chat_is_found_in_its_project_and_a_project_by_its_folder() {
+        let mut sessions = SessionService::new();
+        sessions.apply(Command::ChatsListed(listing())).unwrap();
+        let snapshot = sessions.snapshot();
+        let id = |id: &str| SessionId::new(id).unwrap();
+        assert_eq!(snapshot.place_of_chat(&id("ses_1")), Some((&folder("/work/shop"), 1)));
+        assert_eq!(snapshot.place_of_chat(&id("ses_2")), Some((&folder("/work/shop"), 0)));
+        assert_eq!(snapshot.chat_folder(&id("ses_2")), Some(&folder("/work/shop/worktree")), "where it works");
+        assert_eq!(snapshot.place_of_chat(&id("ses_7")), None, "it is in nothing that is shown");
+        assert_eq!(snapshot.chat_folder(&id("ses_none")), None);
+        // Also one the engine does not list any more, and two of one name can be told apart.
+        let away = ["/gone/shop", "/work/shop", "/Users/tide/Code Puppy Files"].map(folder);
+        assert_eq!(snapshot.folder_names(&away), ["shop · gone", "shop · work", "Code Puppy"]);
     }
 
     #[test]

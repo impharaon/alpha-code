@@ -465,6 +465,10 @@ pub struct Chat {
     pub inbox: Vec<Value>,
     pub messages: Vec<Value>,
     pub running: bool,
+    /// Its name, once somebody gave it one, its project and when something last happened there.
+    pub title: Option<String>,
+    pub project: Option<String>,
+    pub updated: Option<u64>,
 }
 
 #[derive(Default)]
@@ -503,6 +507,12 @@ pub struct EngineState {
     pub local: BTreeSet<String>,
     /// The engine does not come up.
     pub broken: bool,
+    /// The repositories it knows, as it lists them.
+    pub projects: Vec<Value>,
+    /// It does not say which chats it keeps.
+    pub unlisted: bool,
+    /// It neither renames nor deletes a chat.
+    pub obstinate: bool,
 }
 
 /// An engine that speaks its own HTTP protocol, as `protocol-engine.mjs` does, and leaves it to the
@@ -601,6 +611,16 @@ impl Engine {
                 }
                 data(json!({ "id": id, "location": chat.location }))
             }
+            ("GET", ["project"]) => {
+                let nowhere = json!({ "id": "global", "canonical": "/", "sandboxes": [], "time": {} });
+                Reply::Json(200, state.projects.iter().cloned().chain([nowhere]).collect())
+            }
+            ("GET", ["session"]) if state.unlisted => refused(500, "UnknownError"),
+            ("GET", ["session"]) => {
+                let mut kept: Vec<_> = state.chats.iter().map(|(id, chat)| Self::listed(id, chat)).collect();
+                kept.sort_by_key(|chat| std::cmp::Reverse(chat["time"]["updated"].as_u64()));
+                Reply::Json(200, json!({ "data": kept, "cursor": {} }))
+            }
             ("GET", ["debug", "location"]) => Reply::Json(200, json!([])),
             ("GET", ["mcp"]) => {
                 let row = |(name, status): (&String, &&str)| {
@@ -645,6 +665,33 @@ impl Engine {
         }
     }
 
+    /// A session as it stands in the list (`Session.Info`).
+    fn listed(id: &str, chat: &Chat) -> Value {
+        let mut time = json!({ "created": NOW, "updated": chat.updated.unwrap_or(NOW as u64) });
+        if chat.updated.is_some() || !chat.messages.is_empty() {
+            time["idle"] = time["updated"].clone();
+        }
+        let project = chat.project.as_deref().unwrap_or("global");
+        json!({ "id": id, "projectID": project, "title": chat.title, "location": chat.location, "time": time })
+    }
+
+    /// A chat of an earlier run called `title`, where something last happened `minutes` ago.
+    pub fn keeps(&self, id: &str, folder: &str, title: &str, minutes: u64) {
+        let said = |kind: &str, text: Value| json!({ "id": format!("msg_{id}_{kind}"), "type": kind, "time": { "created": NOW }, "text": text });
+        let answer = json!({
+            "id": format!("msg_{id}_answer"), "type": "assistant", "time": { "created": NOW },
+            "content": [{ "type": "text", "text": format!("About {title}") }],
+        });
+        let chat = Chat {
+            location: json!({ "directory": folder }),
+            title: Some(title.to_owned()),
+            updated: Some(NOW as u64 - minutes * 60_000),
+            messages: vec![said("user", json!(title)), answer],
+            ..Chat::default()
+        };
+        self.state().chats.insert(id.to_owned(), chat);
+    }
+
     pub fn in_session(state: &mut EngineState, method: &str, id: &str, rest: &[&str], asked: &Asked) -> Reply {
         let refused = |status, tag: &str| Reply::Json(status, json!({ "_tag": tag, "message": "said by the engine" }));
         let data = |value: Value| Reply::Json(200, json!({ "data": value }));
@@ -657,6 +704,15 @@ impl Engine {
                     info["model"] = chat.model.clone();
                 }
                 data(info)
+            }
+            ("PATCH" | "DELETE", []) if state.obstinate => refused(500, "UnknownError"),
+            ("PATCH", []) => {
+                chat.title = asked.body["title"].as_str().map(str::to_owned);
+                done()
+            }
+            ("DELETE", []) => {
+                state.chats.remove(id);
+                done()
             }
             ("POST", ["model"]) => {
                 chat.model = asked.body["model"].clone();

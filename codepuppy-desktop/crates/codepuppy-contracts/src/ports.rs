@@ -1,7 +1,7 @@
 //! Deterministic time and identifier ports (E6). Domains never read the ambient clock,
 //! environment or home directory; the composition root injects these ports.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI16, AtomicI64, AtomicU64, Ordering};
 
 use crate::entities::{IdError, MessageId, PartId, RequestId, SessionId, WindowId};
 use crate::primitives::{LeaseId, UtcTimestamp};
@@ -28,6 +28,12 @@ impl MonotonicInstant {
 pub trait ClockPort: Send + Sync {
     fn now_utc(&self) -> UtcTimestamp;
     fn monotonic(&self) -> MonotonicInstant;
+
+    /// How many minutes the clock on the wall is ahead of UTC now, as the operating system says it; `None`
+    /// when it does not. Asking takes a moment: never on the thread that draws.
+    fn read_local_offset(&self) -> Option<i16> {
+        None
+    }
 }
 
 /// Mints identifiers in the formats the owning systems require.
@@ -45,17 +51,23 @@ pub trait IdMintPort: Send + Sync {
 pub struct ManualClock {
     wall_millis: AtomicI64,
     monotonic_nanos: AtomicU64,
+    local_offset: AtomicI16,
 }
 
 impl ManualClock {
     pub fn starting_at(wall: UtcTimestamp) -> Self {
-        Self { wall_millis: AtomicI64::new(wall.epoch_millis()), monotonic_nanos: AtomicU64::new(0) }
+        Self { wall_millis: AtomicI64::new(wall.epoch_millis()), ..Self::default() }
     }
 
     /// Advances both clocks by `millis`.
     pub fn advance_millis(&self, millis: u32) {
         self.wall_millis.fetch_add(i64::from(millis), Ordering::SeqCst);
         self.monotonic_nanos.fetch_add(u64::from(millis).saturating_mul(1_000_000), Ordering::SeqCst);
+    }
+
+    /// Takes the clock on the wall to a place that is `minutes` ahead of UTC.
+    pub fn move_to_offset(&self, minutes: i16) {
+        self.local_offset.store(minutes, Ordering::SeqCst);
     }
 }
 
@@ -66,6 +78,10 @@ impl ClockPort for ManualClock {
 
     fn monotonic(&self) -> MonotonicInstant {
         MonotonicInstant::from_nanos(self.monotonic_nanos.load(Ordering::SeqCst))
+    }
+
+    fn read_local_offset(&self) -> Option<i16> {
+        Some(self.local_offset.load(Ordering::SeqCst))
     }
 }
 

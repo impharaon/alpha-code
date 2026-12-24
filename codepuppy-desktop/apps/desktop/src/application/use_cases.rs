@@ -173,5 +173,7 @@ use_cases! {
     Automation(AutomationScope, AutomationWindow, AutomationEffect): automation, automation_effect;
     Cloud(CloudScope, (), CloudEffect): cloud, cloud_effect;
     Workspace(WorkspaceScope, WorkspacePart, WorkspaceEffect): workspace, workspace_effect;
+    /// Changes a chat of the sidebar, or takes in how the windows were arranged.
+    Shell(ShellScope, ShellWindow, ShellEffect): shell, shell_effect;
     DataClear(ClearScope, (), ClearDone): data_clear, clear_effect;
 }

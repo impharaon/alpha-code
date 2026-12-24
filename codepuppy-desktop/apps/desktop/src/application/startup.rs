@@ -62,6 +62,7 @@ enum WarmUp {
 pub(super) struct StagedStart {
     order: StartOrder,
     models_due: bool,
+    layout_due: bool,
     schedule_due: bool,
     extensions_due: bool,
     /// Where the stored sign-in is read from, until it is.
@@ -82,6 +83,7 @@ impl StagedStart {
         Self {
             order,
             models_due: staged,
+            layout_due: staged,
             schedule_due: staged,
             extensions_due: staged,
             account_due: staged.then_some(credentials),
@@ -104,7 +106,7 @@ impl StagedStart {
 
     /// Whether a part is still to be read. The cloud runs follow the sign-in by themselves.
     const fn is_due(&self) -> bool {
-        self.models_due || self.schedule_due || self.extensions_due || self.account_due.is_some()
+        self.models_due || self.layout_due || self.schedule_due || self.extensions_due || self.account_due.is_some()
     }
 
     /// Whether it was read who is signed in.
@@ -176,6 +178,17 @@ impl HostCore {
         Ok(())
     }
 
+    /// Reads how the windows were arranged, on the host lane.
+    fn restore_layout(&mut self) -> Result<(), TaskSubmitError> {
+        if !self.start.layout_due {
+            return Ok(());
+        }
+        self.read_arrangement()?;
+        self.start.layout_due = false;
+        self.note_restore("window-layout");
+        Ok(())
+    }
+
     /// Waits until what is stored about models is known. Off the frame only.
     pub(super) fn finish_models(&mut self) -> Result<(), TaskSubmitError> {
         self.restore_models()?;
@@ -233,6 +246,7 @@ impl HostCore {
         if self.start.is_due() {
             // A part a lane refuses stays due. The models go first: a page is waiting for them.
             self.restore_models().ok();
+            self.restore_layout().ok();
             self.restore_account().ok();
             self.restore_schedule().ok();
             self.restore_extensions().ok();

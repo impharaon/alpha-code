@@ -36,7 +36,18 @@ export type Binding = {
 }
 
 export const SURFACES: Record<string, Binding> = {
-  "route.home": { action: "Surface::Home", seen: ["NoWorkspace"], absent: ["Surface::Home"], says: { gap: "首页" } },
+  "route.home": {
+    action: "FIRST_PAGE",
+    proof: {
+      says: [
+        "assert_eq!(headless_smoke(&options).unwrap().surface, Surface::Conversation);",
+        "let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);",
+        'assert_eq!(text_of(&rt, GREETING_KEY).as_deref(), Some("What shall we work on?"));',
+      ],
+    },
+    seen: ["NoWorkspace"],
+    says: { gap: "首页" },
+  },
   "route.directory": {
     action: "DeepLinkRoute",
     proof: {
@@ -87,13 +98,13 @@ export const SURFACES: Record<string, Binding> = {
     action: "Sidebar",
     proof: {
       says: [
-        "go_by_keyboard(&mut rt, surface);",
-        'assert!(host.shows(id_of(&rt), surface), "Tab leads to it");',
+        'press(&mut rt, &chat("ses_notes"));',
+        'assert_eq!((shown.directory, title(&rt).as_str()), (notes.clone(), "Minutes of Monday"));',
+        'assert!(element(&rt, &chat("ses_shop0")).is_none(), "it is still folded");',
       ],
     },
-    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "CHATS_KEY"],
-    absent: ["rename_session", "delete_session"],
-    says: { gap: "会话树" },
+    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "chat_key"],
+    says: { gap: "左栏" },
   },
   "overlay.onboarding": {
     action: "prepare_channel_root",
@@ -204,17 +215,16 @@ export const SURFACES: Record<string, Binding> = {
     seen: ["conversation/approval"],
   },
   "overlay.dialog": {
-    action: "ApprovalBanner",
+    action: "ChatDialog",
     proof: {
-      in: "a_chat_about_a_clip_that_may_use_the_computer",
       says: [
-        'press(rt, &card("allow-once"));',
-        'until(rt, "the upload", |_| world.platform.state().uploaded.len() == 1);',
+        'press(&mut rt, &part("ses_shop0", "rename"));',
+        'assert!(shows_words(&rt, "The chat was not renamed. Try again."));',
+        'assert_eq!(world.engine.state().chats["ses_shop0"].title.as_deref(), Some("Spring sale"));',
       ],
     },
-    seen: ["settings/clear-data", "ClearData"],
-    absent: ["DialogNode", "ConfirmDialog"],
-    says: { gap: "没有对话框" },
+    seen: ["settings/clear-data", "ClearData", "allow-once"],
+    says: { gap: "对话框" },
   },
   "boot.recovery": {
     action: "repair",
@@ -753,14 +763,16 @@ const MENUS = ["menu_label"]
 const EVERY_PAGE = ["Surface::ALL", "{surface:?}"]
 export const COMMANDS: Record<string, Binding> = {
   "session.new": {
-    action: "NEW_CHAT",
+    action: "SessionNew",
     proof: {
       says: [
-        "press(&host, window, feature_conversation::NEW_CHAT);",
-        "assert_eq!((host.chat(window).unwrap().session, host.draft(window)), (None, String::new()));",
+        "key(&mut rt, Key::Command(pressed), mods);",
+        "assert_eq!(host.chat(id_of(&rt)).unwrap().session, None);",
+        'assert_eq!(host.open_windows().len(), 1, "it is the same window");',
       ],
     },
-    says: { gap: "新建对话" },
+    seen: ["DesktopMenu", "Command::from_id_str"],
+    says: { gap: "`mod+n`" },
   },
   "project.open": {
     action: "WorkspaceChoose",
@@ -786,7 +798,7 @@ export const COMMANDS: Record<string, Binding> = {
   "window.new": {
     action: "WindowNew",
     proof: {
-      says: ["live.rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD });", '"one press opens one window"'],
+      says: ["live.rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD.union(Mods::SHIFT) });", '"one press opens one window"'],
     },
   },
   "window.close": {

@@ -4,10 +4,8 @@
 use rune::{Cx, ElementInfo, Env, Runtime};
 
 use super::*;
-use crate::render::{RenderContext, UiIntent, list_item_key, render_node};
 use crate::theme::ThemeChoice;
 use crate::widgets::action_button;
-use crate::{ChoiceLabel, HeadButton, I18nCatalog, Locale, NavEntry, Node};
 
 const WINDOW: (f32, f32) = (1280.0, 800.0);
 const MODES: [(&str, &str, IconName); 4] = [
@@ -27,7 +25,6 @@ struct Window {
     has_notice: bool,
     has_dialog: bool,
     intents: Vec<FrameIntent>,
-    presses: Vec<UiIntent>,
 }
 
 impl Window {
@@ -40,7 +37,6 @@ impl Window {
             has_notice: false,
             has_dialog: false,
             intents: Vec::new(),
-            presses: Vec::new(),
         }
     }
 }
@@ -51,6 +47,7 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         let row = |row| action_button(&format!("{place}/row-{row}"), "row", true, false, &theme, |_: &mut Window| {});
         col().w_full().children((0..ROWS).map(row).collect::<Vec<_>>())
     };
+    let sidebar = |rows: El| col().key("sidebar/list").w_full().h_full().scroll(ScrollSpec::default()).child(rows);
     let modes = MODES.map(|(key, label, icon)| ModeButton {
         key,
         icon,
@@ -69,7 +66,8 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         title: "A chat",
         tools: None,
         rail_toggle: Some(RailToggle { key: "nav/workspace", label: "Rail", is_open: window.rail.is_some() }),
-        sidebar: window.sidebar.map(|width| (rows("sidebar"), width)),
+        // A sidebar scrolls by itself, between its head and its foot.
+        sidebar: window.sidebar.map(|width| (sidebar(rows("sidebar")), width)),
         page: PageSlot { key: window.mode, body: rows("page"), is_subtle: false },
         rail: window.rail.map(|width| (rows("rail"), width)),
         notice: window.has_notice.then(|| (text("It failed").key("notice/text"), "Close")),
@@ -259,51 +257,4 @@ fn a_notice_stands_in_the_corner_until_it_is_closed_and_a_dialog_holds_the_windo
     assert_eq!((rt.state.mode, &rt.state.intents[..]), ("nav/conversation", &[FrameIntent::DialogLeft][..]));
     type_key(&mut rt, Key::Escape);
     assert_eq!(rt.state.intents.len(), 2);
-}
-
-/// A head and a list, as a sidebar has them.
-fn sidebar_view(window: &Window, _: &mut Cx<Window>) -> El {
-    let theme = DesktopTheme::resolve(ThemeChoice::Light, false, window.font_size);
-    let entry = |label: &str, is_selected| NavEntry {
-        key: None,
-        label: ChoiceLabel::Text(label.to_owned()),
-        icon: Some(IconName::Folder),
-        is_selected,
-    };
-    let new = HeadButton { key: "sidebar/new", icon: IconName::Plus, message: "conversation.new", command: "chat.new" };
-    let head =
-        Node::Head { key: "sidebar/head", title: ChoiceLabel::Text(String::from("Code Puppy")), buttons: vec![new] };
-    let list = Node::NavList {
-        key: "sidebar/chats",
-        label_message: "nav.conversation",
-        is_titled: true,
-        entries: vec![entry("first", false), entry("second", true), entry("third", false)],
-    };
-    let node = Node::Column { key: "sidebar/body", children: vec![head, list] };
-    node.validate().unwrap();
-    let catalog = I18nCatalog::new(Locale::ZhCn);
-    assert_eq!(catalog.missing_keys(&node), Vec::<&str>::new());
-    render_node(&node, RenderContext { catalog: &catalog, theme: &theme }, |window: &mut Window, intent| {
-        window.presses.push(intent);
-    })
-}
-
-#[test]
-fn the_entries_of_a_sidebar_are_tab_stops_and_say_which_was_pressed() {
-    let mut rt = Runtime::new(Window::new(), sidebar_view, (248.0, 600.0), Env::new(false, 2.0));
-    rt.frame(0.0);
-    let list = shown(&rt, "sidebar/chats").unwrap();
-    assert_eq!((list.role, list.label.as_deref()), ("list", Some("对话")));
-    press(&mut rt, "sidebar/new");
-    press(&mut rt, &list_item_key("sidebar/chats", 2));
-    let pressed = [UiIntent::Command("chat.new"), UiIntent::Choose { listbox: "sidebar/chats", index: 2 }];
-    assert_eq!(rt.state.presses, pressed);
-
-    let mut rt = Runtime::new(Window::new(), sidebar_view, (248.0, 600.0), Env::new(false, 2.0));
-    rt.frame(0.0);
-    for index in [0, 1, 2] {
-        tab_to(&mut rt, &list_item_key("sidebar/chats", index));
-        type_key(&mut rt, Key::Enter);
-        assert_eq!(rt.state.presses.pop(), Some(UiIntent::Choose { listbox: "sidebar/chats", index }));
-    }
 }

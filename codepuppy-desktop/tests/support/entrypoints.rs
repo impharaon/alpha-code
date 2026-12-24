@@ -4,7 +4,7 @@
 //! request to anywhere else is refused, which [`World::nothing_left_this_computer`] shows.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -47,6 +47,7 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
+use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{A11yRole, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, action_list_key, approval_part_key};
 use feature_conversation::COMPOSER;
@@ -94,6 +95,7 @@ pub fn sample(fixture: &str) -> Value {
 pub struct Asked {
     /// `POST /v1/cloud/jobs`, without the query.
     pub line: String,
+    pub query: String,
     /// By their names in lower case.
     pub headers: BTreeMap<String, String>,
     pub bearer: Option<String>,
@@ -147,9 +149,9 @@ pub fn exchange(stream: &TcpStream, answer: &dyn Fn(&Asked) -> Reply) -> std::io
     let mut bytes = vec![0; headers.get("content-length").and_then(|length| length.parse().ok()).unwrap_or(0)];
     reader.read_exact(&mut bytes)?;
     let line = line.trim_end().trim_end_matches(" HTTP/1.1");
-    let line = line.split('?').next().unwrap();
+    let (line, query) = line.split_once('?').unwrap_or((line, ""));
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let asked = Asked { line: line.to_owned(), headers, bearer, body, bytes };
+    let asked = Asked { line: line.to_owned(), query: query.to_owned(), headers, bearer, body, bytes };
     let mut stream = stream;
     let (status, headers, body) = match answer(&asked) {
         Reply::Json(status, Value::Null) => (status, Vec::new(), Vec::new()),
@@ -201,12 +203,117 @@ pub struct PlatformState {
     pub models: Vec<String>,
     /// The state of each job by its name, or the result of one that has ended with it.
     pub jobs: BTreeMap<String, Value>,
+    /// What the cloud does by itself, and what becomes of the next changes of that.
+    pub schedules: Schedules,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
     /// The page of the wallet, as HTML. Empty: there is none. [`LOST_PAGE`]: its connection ends.
     pub wallet_page: String,
     /// Every connection ends without an answer.
     pub offline: bool,
+}
+
+/// What becomes of a request that changes a schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Done,
+    /// It is done, and nobody hears of it.
+    AnswerLost,
+    /// It never arrives.
+    Lost,
+    /// Refused with this status and code.
+    Refused(u16, &'static str),
+}
+
+/// A file a job made: the id of the artifact, what the cloud calls it and what is in it.
+pub type MadeFile = (&'static str, &'static str, &'static [u8]);
+
+/// The schedules of the cloud as alpha-platform `packages/gateway/src/lib/schedules.ts` and
+/// `routes/cloud-schedules.ts` keep them (revision 1bb0924).
+#[derive(Default)]
+pub struct Schedules {
+    /// Each as `ScheduleView` shows it.
+    pub kept: Vec<Value>,
+    /// What becomes of the next changes; the ones after them are done.
+    pub fates: VecDeque<Fate>,
+    /// Every change that arrived: its line and what it said.
+    pub changes: Vec<(String, Value)>,
+    /// What they started: the schedule, the job and when.
+    pub fired: Vec<(String, String, i64)>,
+    /// The files of the jobs.
+    pub files: BTreeMap<String, Vec<MadeFile>>,
+    made: usize,
+}
+
+impl Schedules {
+    pub fn change(&mut self, asked: &Asked) -> Reply {
+        let fate = self.fates.pop_front().unwrap_or(Fate::Done);
+        if fate == Fate::Lost {
+            return Reply::Lost;
+        }
+        self.changes.push((asked.line.clone(), asked.body.clone()));
+        if let Fate::Refused(status, code) = fate {
+            return Reply::Json(status, json!({ "error": "refused", "code": code }));
+        }
+        let (verb, path) = asked.line.split_once(' ').unwrap();
+        let id = path.strip_prefix("/v1/cloud/schedules/");
+        let at = self.kept.iter().position(|kept| Some(kept["id"].as_str().unwrap()) == id);
+        let answer = match (verb, at) {
+            ("POST", _) => {
+                self.made += 1;
+                self.kept.push(json!({
+                    "id": format!("sch_{}", self.made), "name": asked.body["name"], "cron": asked.body["cron"],
+                    "tz": "Asia/Shanghai", "envelope": asked.body["envelope"],
+                    "enabled": asked.body.get("enabled").unwrap_or(&json!(true)), "next_fire_at": NOW + 3_600_000,
+                    "last_job_id": null, "consecutive_failures": 0, "disabled_reason": null, "created_at": NOW,
+                    "updated_at": NOW,
+                }));
+                Reply::Json(201, self.kept.last().unwrap().clone())
+            }
+            (_, None) => Reply::Json(404, json!({ "error": "schedule not found" })),
+            ("DELETE", Some(at)) => {
+                self.kept.remove(at);
+                Reply::Json(200, json!({ "ok": true }))
+            }
+            (_, Some(at)) => {
+                let kept = self.kept[at].as_object_mut().unwrap();
+                for (field, value) in asked.body.as_object().unwrap() {
+                    assert!(kept.insert(field.clone(), value.clone()).is_some(), "a schedule has no {field}");
+                }
+                if asked.body["enabled"] == true {
+                    kept["consecutive_failures"] = json!(0);
+                    kept["disabled_reason"] = Value::Null;
+                }
+                Reply::Json(200, self.kept[at].clone())
+            }
+        };
+        if fate == Fate::AnswerLost { Reply::Lost } else { answer }
+    }
+
+    /// The jobs since the time the query names.
+    fn since(&self, query: &str) -> Value {
+        let named = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
+        assert_eq!(named("origin"), Some("schedule"));
+        let since: i64 = named("since").unwrap().parse().unwrap();
+        let jobs = self.fired.iter().filter(|(.., at)| *at >= since);
+        let jobs = jobs.map(|(schedule, job, at)| json!({ "schedule_id": schedule, "job_id": job, "fired_at": at }));
+        json!({ "jobs": jobs.collect::<Vec<_>>() })
+    }
+
+    fn files_of(&self, job: &str) -> Value {
+        let file = |(id, name, bytes): &MadeFile| {
+            json!({
+                "schemaVersion": 1, "id": id, "name": name, "size": bytes.len(),
+                "contentRef": { "kind": "http-stream", "url": format!("/v1/cloud/artifacts/{id}/content") },
+            })
+        };
+        json!({ "artifacts": self.files.get(job).into_iter().flatten().map(file).collect::<Vec<_>>() })
+    }
+
+    fn content(&self, id: &str) -> Reply {
+        let file = self.files.values().flatten().find(|(known, ..)| *known == id);
+        file.map_or(Reply::Json(404, Value::Null), |(.., bytes)| Reply::Raw(200, Vec::new(), bytes.to_vec()))
+    }
 }
 
 /// A page the website ends the connection for instead of sending it.
@@ -354,6 +461,13 @@ impl Platform {
                 state.archived.push(serde_json::from_str(turn).unwrap());
                 Reply::Json(200, json!({}))
             }
+            "GET /v1/cloud/schedules" => Reply::Json(200, json!({ "schedules": state.schedules.kept })),
+            _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked),
+            "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query)),
+            _ if path.starts_with("/v1/cloud/jobs/") && path.ends_with("/artifacts") => {
+                Reply::Json(200, state.schedules.files_of(path.rsplit('/').nth(1).unwrap()))
+            }
+            _ if path.starts_with("/v1/cloud/artifacts/") => state.schedules.content(path.rsplit('/').nth(1).unwrap()),
             line if line.starts_with("GET /v1/cloud/jobs/") => {
                 let job = path.rsplit('/').next().unwrap();
                 let Some(status) = state.jobs.get(job) else { return Reply::Json(404, Value::Null) };
@@ -1129,6 +1243,8 @@ pub fn said(rt: &Runtime<WindowShell>, message: Message) -> String {
 pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
     match node(rt, key) {
         Some(Node::TextInput { value, .. } | Node::Textbox { value, .. }) => value,
+        Some(Node::Component(Component::TextArea(area))) => area.value,
+        Some(Node::Component(Component::TextField(field))) => field.value,
         other => panic!("{key}: {other:?}"),
     }
 }

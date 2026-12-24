@@ -81,6 +81,8 @@ fn a_schedule_is_made_changed_switched_and_ended() {
     harness.transport.answer(Err(MutationFailure::definite(CloudFailure::NotFound)));
     ask(&harness, |jobs, planner, ctx| jobs.end_schedule(&id, planner, ctx)).unwrap();
     assert_eq!(harness.transport.sent(3).method(), HttpMethod::Delete);
+    // Nobody answers, also not to what the cloud has now.
+    harness.transport.answer(lost());
     harness.transport.answer(lost());
     let ended = ask(&harness, |jobs, planner, ctx| jobs.end_schedule(&id, planner, ctx));
     assert_eq!(ended, Err(DomainError::Unreachable));
@@ -106,6 +108,39 @@ fn a_schedule_whose_answer_was_lost_is_found_and_not_made_twice() {
     harness.transport.answer(body(&json!({ "schedules": [view("sch_other", "cp-other")] })));
     let lost = ask(&harness, |jobs, planner, ctx| jobs.make_schedule(&form(), true, planner, ctx));
     assert_eq!(lost, Err(DomainError::Unreachable), "it was not made, and the user can try again");
+}
+
+/// The same for a change: this computer would show one thing and the cloud do another.
+#[test]
+fn a_change_whose_answer_was_lost_counts_when_the_cloud_has_it() {
+    let harness = Harness::new(1);
+    let key = crate::tools::IdempotencyKey::for_request(
+        &codepuppy_contracts::ports::IdMintPort::mint_request_id(&Harness::new(1).ids).unwrap(),
+    );
+    let has = |schedules: Value| harness.transport.answer(body(&json!({ "schedules": schedules })));
+    let id = schedule("sch_1");
+    harness.transport.answer(lost());
+    has(json!([view("sch_1", key.as_str())]));
+    let changed = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), planner, ctx));
+    assert_eq!(changed.unwrap().id, id);
+    harness.transport.answer(lost());
+    has(json!([view("sch_1", "cp-before")]));
+    let changed = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), planner, ctx));
+    assert_eq!(changed, Err(DomainError::Unreachable), "it still does what it did");
+
+    for (on, has_it) in [(true, true), (false, false)] {
+        harness.transport.answer(lost());
+        has(json!([view("sch_other", "cp-other"), view("sch_1", "cp-before")]));
+        let turned = ask(&harness, |jobs, planner, ctx| jobs.turn_schedule(&id, on, planner, ctx));
+        assert_eq!(turned.is_ok(), has_it, "{turned:?}");
+    }
+
+    for (left, has_ended) in [(json!([view("sch_other", "cp-other")]), true), (json!([view("sch_1", "cp")]), false)] {
+        harness.transport.answer(lost());
+        has(left);
+        let ended = ask(&harness, |jobs, planner, ctx| jobs.end_schedule(&id, planner, ctx));
+        assert_eq!(ended.is_ok(), has_ended, "{ended:?}");
+    }
 }
 
 #[test]

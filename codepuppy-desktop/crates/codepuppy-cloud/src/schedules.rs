@@ -164,16 +164,26 @@ impl CloudJobService {
         let key = IdempotencyKey::for_request(&ctx.ids.mint_request_id()?);
         let mut body = document(form, &key);
         body["enabled"] = json!(enabled);
-        let made =
-            self.ask_free(CloudRoute::ScheduleMake, About { body: Some(body), ..About::default() }, planner, ctx);
-        match made {
-            // It may run there by now, and nobody here would know of it.
+        let about = About { body: Some(body), ..About::default() };
+        let is_it = |kept: &KeptSchedule| kept.key.as_deref() == Some(key.as_str());
+        self.have_kept(CloudRoute::ScheduleMake, about, is_it, planner, ctx)
+    }
+
+    /// Has the cloud keep a schedule as `about` says. When nobody hears the answer it may do so by now, and
+    /// here nobody would know of it: then it is the one of its schedules that `is_it`.
+    fn have_kept(
+        &self,
+        route: CloudRoute,
+        about: About<'_>,
+        is_it: impl Fn(&KeptSchedule) -> bool,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<KeptSchedule, DomainError> {
+        match self.ask_free(route, about, planner, ctx) {
             Err(DomainError::Unreachable) => {
-                let kept = self.schedules(planner, ctx)?;
-                let made = kept.into_iter().find(|kept| kept.key.as_deref() == Some(key.as_str()));
-                made.ok_or(DomainError::Unreachable)
+                self.schedules(planner, ctx)?.into_iter().find(is_it).ok_or(DomainError::Unreachable)
             }
-            made => read::<ScheduleWire>(&made?)?.kept(),
+            answer => read::<ScheduleWire>(&answer?)?.kept(),
         }
     }
 
@@ -187,7 +197,8 @@ impl CloudJobService {
     ) -> Result<KeptSchedule, DomainError> {
         let key = IdempotencyKey::for_request(&ctx.ids.mint_request_id()?);
         let about = About { schedule: Some(id), body: Some(document(form, &key)), ..About::default() };
-        read::<ScheduleWire>(&self.ask_free(CloudRoute::ScheduleChange, about, planner, ctx)?)?.kept()
+        let is_it = |kept: &KeptSchedule| kept.id == *id && kept.key.as_deref() == Some(key.as_str());
+        self.have_kept(CloudRoute::ScheduleChange, about, is_it, planner, ctx)
     }
 
     /// Switches the schedule `id` on or off. On also clears why the cloud had switched it off.
@@ -199,7 +210,8 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<KeptSchedule, DomainError> {
         let about = About { schedule: Some(id), body: Some(json!({ "enabled": on })), ..About::default() };
-        read::<ScheduleWire>(&self.ask_free(CloudRoute::ScheduleChange, about, planner, ctx)?)?.kept()
+        let is_it = |kept: &KeptSchedule| kept.id == *id && kept.enabled == on;
+        self.have_kept(CloudRoute::ScheduleChange, about, is_it, planner, ctx)
     }
 
     /// Ends the schedule `id`. One the cloud does not have has ended.
@@ -212,6 +224,10 @@ impl CloudJobService {
         let about = About { schedule: Some(id), ..About::default() };
         match self.ask_free(CloudRoute::ScheduleEnd, about, planner, ctx) {
             Ok(_) | Err(DomainError::Refused(CloudFailure::NotFound)) => Ok(()),
+            Err(DomainError::Unreachable) => {
+                let is_there = self.schedules(planner, ctx)?.iter().any(|kept| kept.id == *id);
+                if is_there { Err(DomainError::Unreachable) } else { Ok(()) }
+            }
             Err(error) => Err(error),
         }
     }

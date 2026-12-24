@@ -1,12 +1,12 @@
 //! Tasks the cloud starts by itself: it keeps their schedule, and what it ran while this computer was off is
 //! read later. Here they are never due.
 
-use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, CloudJobId, CloudScheduleId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{AutomationService, CloudJobState, MAX_HISTORY_PER_AUTOMATION, TaskEntry};
-use crate::{AutomationContext, DomainError};
+use super::{AutomationService, CloudJobState, MAX_HISTORY_PER_AUTOMATION, TaskEntry, TaskOptions};
+use crate::{AutomationContext, AutomationTask, DomainError};
 
 /// How far back the cloud is asked for what ran while nobody looked, when nothing is known yet.
 const LOOKS_BACK_MILLIS: i64 = 7 * 24 * 3_600_000;
@@ -54,6 +54,33 @@ impl AutomationService {
     /// The tasks the cloud starts, with where it keeps them.
     pub fn in_the_cloud(&self) -> impl Iterator<Item = (&AutomationId, &CloudPlace)> {
         self.document.tasks.iter().filter_map(|entry| Some((&entry.task.id, entry.cloud.as_ref()?)))
+    }
+
+    /// A new task the cloud starts at `place`. When that cannot be written there is none: this machine would
+    /// start it by itself, which nobody asked for.
+    pub fn add_in_cloud(
+        &mut self,
+        task: AutomationTask,
+        project: Option<CanonicalDirectory>,
+        options: TaskOptions,
+        place: CloudPlace,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        task.schedule.validate()?;
+        let id = task.id.clone();
+        let task = AutomationTask { next_due: None, queued: None, ..task };
+        self.document.tasks.push(TaskEntry {
+            task,
+            agent: None,
+            workspace_directory: project,
+            options,
+            cloud: Some(place),
+        });
+        let written = self.persist(ctx);
+        if written.is_err() {
+            self.document.tasks.retain(|entry| entry.task.id != id);
+        }
+        written
     }
 
     /// The cloud starts the task from now on, or with `None` this machine does. When that cannot be written

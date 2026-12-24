@@ -281,8 +281,7 @@ impl HostCore {
         options: TaskOptions,
     ) -> Result<(), HostError> {
         let form = form(&task.name, &task.schedule, &task.prompt)?;
-        let (id, on) = (task.id.clone(), self.is_wanted(task.enabled));
-        let made = id.clone();
+        let (made, on) = (task.id.clone(), self.is_wanted(task.enabled));
         self.ask_cloud(Asked {
             window,
             press: Press::Make,
@@ -290,13 +289,7 @@ impl HostCore {
             record: Box::new(move |kept| {
                 Box::new(move |host, ids, clock| {
                     host.in_ledger(ids, clock, |service, ctx| {
-                        service.upsert_task_in(task, project, options, ctx)?;
-                        let moved = service.move_task(&id, Some(place_of(&kept)), ctx);
-                        if moved.is_err() {
-                            // Here it would start by itself, which nobody asked for.
-                            service.delete_task(&id, ctx).ok();
-                        }
-                        moved
+                        service.add_in_cloud(task, project, options, place_of(&kept), ctx)
                     })
                 })
             }),

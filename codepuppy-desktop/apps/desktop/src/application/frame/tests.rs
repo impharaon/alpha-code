@@ -268,6 +268,44 @@ fn a_shared_change_is_drawn_in_every_window_that_shows_it() {
     }
 }
 
+/// The sidebar of every window names the chats of its folder. It is drawn again when one of them gets its name, by
+/// the stream or by its history, and not for every word that is said in it.
+#[test]
+fn a_chat_that_gets_its_name_is_named_in_every_window_that_lists_it() {
+    let host = host("named");
+    let (chat, beside) = (window_on(&host, "ses_1"), window_on(&host, "ses_2"));
+    host.session_history(session("ses_2"), history(1, (0..2).map(message).collect())).unwrap();
+    host.session_history(session("ses_1"), history(1, Vec::new())).unwrap();
+    settle(&host, &[chat, beside]);
+    let lists = |name: &str| {
+        let Frame::Open(frame) = host.present(beside, Env::new(false, 1.0), 1280.0) else { panic!("it is open") };
+        format!("{:?}", frame.places[&Place::Sidebar]).contains(name)
+    };
+
+    let asked = |text: &str| TimelineEvent::PartUpserted {
+        message_id: MessageId::new("msg_000000").unwrap(),
+        part_id: PartId::new("prt_000000").unwrap(),
+        part: PartPayload::Text(TextPart { text: text.to_owned() }),
+    };
+    let user = TimelineEvent::MessageStarted {
+        message_id: MessageId::new("msg_000000").unwrap(),
+        role: MessageRole::User,
+        turn_id: None,
+    };
+    live(&host, "ses_1", 2, user);
+    live(&host, "ses_1", 3, asked("周报怎么写"));
+    assert_eq!(stale(&host, &[chat, beside]), [true, true], "it has a name now");
+    assert!(lists("周报怎么写"));
+    settle(&host, &[chat, beside]);
+
+    host.session_history(session("ses_1"), history(9, vec![message(0), message(1)])).unwrap();
+    assert_eq!(stale(&host, &[chat, beside]), [true, true], "the history has another first word");
+    assert!(lists(&said(0)[..40]));
+    settle(&host, &[chat, beside]);
+    live(&host, "ses_1", 10, grows(1));
+    assert_eq!(stale(&host, &[chat, beside]), [true, false], "its answer goes on where it is shown");
+}
+
 // ── the rows in view ────────────────────────────────────────────────────────────────────────────
 
 /// The rows `page` shows: the place of the first among how many, and what each says.

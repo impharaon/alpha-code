@@ -459,7 +459,9 @@ impl HostCore {
     pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
         self.windows.redraw_chat(&session);
         let turn = TurnChange::of(&event);
+        let name = self.conversation.snapshot().chat_name(&session);
         let outcome = self.conversation.session.apply_live_event(session.clone(), event);
+        self.show_new_name(&session, name.as_deref());
         // Only what the timeline took is news: a repeated or late event says nothing about the turn
         // that runs now.
         if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
@@ -473,6 +475,17 @@ impl HostCore {
         outcome
     }
 
+    /// Every window lists the chats of its folder by name. When `session` is not named `before` any more, those
+    /// in its folder show that.
+    fn show_new_name(&mut self, session: &SessionId, before: Option<&str>) {
+        let known = self.conversation.snapshot();
+        if known.chat_name(session).as_deref() != before
+            && let Some(chat) = known.chats.get(session)
+        {
+            self.windows.redraw_folder(&chat.directory);
+        }
+    }
+
     /// Merges the history the engine returned for `session`. The end or the start of a turn may be
     /// among what the stream missed, so the turn is taken from the merged timeline.
     pub(super) fn history_arrived(
@@ -482,7 +495,9 @@ impl HostCore {
     ) -> Result<MergeReport, HostError> {
         self.windows.redraw_chat(&session);
         let generation = snapshot.generation;
+        let name = self.conversation.snapshot().chat_name(&session);
         let report = self.conversation.session.apply_history(session.clone(), snapshot)?;
+        self.show_new_name(&session, name.as_deref());
         let timeline = self.conversation.snapshot().timelines.get(&session);
         match timeline.map(SessionTimeline::status) {
             Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),

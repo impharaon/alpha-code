@@ -341,6 +341,14 @@ impl WindowManager {
         }
     }
 
+    /// Something of the folder `directory` changed that every window in it shows.
+    pub(crate) fn redraw_folder(&mut self, directory: &CanonicalDirectory) {
+        self.changes += 1;
+        for state in self.windows.values_mut() {
+            state.is_changed |= state.chat.as_ref().is_some_and(|chat| chat.directory == *directory);
+        }
+    }
+
     pub(crate) const fn changes(&self) -> u64 {
         self.changes
     }

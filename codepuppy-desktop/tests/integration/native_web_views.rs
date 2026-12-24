@@ -35,7 +35,7 @@ mod macos {
     use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressTarget};
     use codepuppy_platform::web_surface::{
         McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents, SurfaceBounds, WebsiteSession,
-        preview_document_url,
+        preview_document_url, web_view_storage,
     };
     use codepuppy_platform::{
         ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfaceSpec, WalletOwner,
@@ -477,20 +477,18 @@ mod macos {
         unsafe { kill(process, 0) == 0 }
     }
 
+    fn files(folder: &Path) -> Vec<PathBuf> {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
+        entries.flat_map(|path| if path.is_dir() { files(&path) } else { vec![path] }).collect()
+    }
+
     /// Every file below `folder` that holds `text`, in the encodings a web view stores text in.
     fn files_with(folder: &Path, text: &str) -> Vec<PathBuf> {
         let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let holds = |bytes: &[u8], text: &[u8]| bytes.windows(text.len()).any(|found| found == text);
-        let mut found = Vec::new();
-        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                found.extend(files_with(&path, text));
-            } else if fs::read(&path).is_ok_and(|bytes| holds(&bytes, text.as_bytes()) || holds(&bytes, &wide)) {
-                found.push(path);
-            }
-        }
-        found
+        let is_with =
+            |path: &PathBuf| fs::read(path).is_ok_and(|bytes| holds(&bytes, text.as_bytes()) || holds(&bytes, &wide));
+        files(folder).into_iter().filter(is_with).collect()
     }
 
     /// The storages the web view has on the disk.
@@ -555,6 +553,11 @@ mod macos {
         let kept = |home: &Path| files_with(&home.join("Library"), KEPT).len();
         until(|| kept(&desk.home) > 0).expect("the page keeps what it stores, or nothing below says anything");
         assert_eq!((storages(&desk.home).len(), files_with(&desk.home, TICKET)), (1, Vec::new()));
+        // The folder the application keeps closed to commands is all the system uses.
+        let own = web_view_storage().unwrap();
+        assert!(storages(&desk.home).iter().all(|store| store.starts_with(&own)), "{own:?}");
+        let elsewhere = files(&desk.home.join("Library")).into_iter().find(|file| !file.starts_with(&own));
+        assert_eq!(elsewhere, None);
         let processes = BTreeSet::from_iter(host.container.process());
         host.sign_in(SECOND, "berta");
         let wiped = host.carrier.wipe_ended_wallets();

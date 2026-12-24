@@ -93,6 +93,19 @@ fn the_storage_of_the_engine_is_open_but_not_what_it_is_governed_by() {
     assert_eq!(elsewhere.standing(policy, &[dir("/xdg")]), WriteStanding::Protected);
 }
 
+/// The system keeps what the pages of the wallet store in the user's home.
+#[test]
+fn credentials_outside_of_the_data_root_stay_closed_in_a_home_that_was_opened() {
+    let storage = "/Users/a/Library/WebKit/app";
+    let protected = listed().with_credentials(&dir(storage));
+    assert!(protected.credentials().contains(&ProtectedLocation::Subtree(storage.to_owned())));
+    assert!(!protected.configuration().contains(&ProtectedLocation::Subtree(storage.to_owned())));
+    let home = [dir("/Users/a")];
+    let standing = |path: &str| protected.standing(path, &home);
+    assert_eq!(standing("/Users/a/Library/WebKit/app/WebsiteDataStore/1/Cookies"), WriteStanding::Protected);
+    assert_eq!(standing("/Users/a/Library/WebKit/another/x"), WriteStanding::Writable);
+}
+
 #[test]
 fn a_location_behind_a_link_is_protected_where_it_really_is_too() {
     let protected = listed()

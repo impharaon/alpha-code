@@ -173,6 +173,36 @@ fn a_press_that_fails_says_so_in_the_corner_until_that_is_closed() {
     assert_eq!(host.place(id_of(&rt), Place::Notices), None, "it does not come back by itself");
 }
 
+/// Two things went wrong: the message was not sent, and later a press failed. Closing what the corner
+/// shows shows the other; that one was not read yet.
+#[test]
+fn closing_a_notice_leaves_the_one_below_it() {
+    let world = World::new("shell-notices");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    let said = |rt: &Runtime<WindowShell>| label_of(rt, WINDOW_ERROR_KEY);
+    fill(&mut rt, COMPOSER, "not yet");
+    press(&mut rt, "conversation/send");
+    let unsent = said(&rt).expect("no model to send it to");
+    a_press_fails(&world, &mut rt);
+    let failed = said(&rt);
+    assert_ne!(failed, Some(unsent.clone()), "the later one is on top");
+    press(&mut rt, NOTICE_CLOSE_KEY);
+    assert_eq!(said(&rt), Some(unsent));
+    press(&mut rt, NOTICE_CLOSE_KEY);
+    assert_eq!(said(&rt), None);
+}
+
+/// The refresh of the catalog fails without a network; the window is back at the chat then.
+fn a_press_fails(world: &World, rt: &mut Runtime<WindowShell>) {
+    world.platform.state().offline = true;
+    press(rt, Surface::Customization.tab_key());
+    press(rt, "customization/tab-connectors");
+    press(rt, "customization/refresh");
+    press(rt, Surface::Conversation.tab_key());
+    assert!(element(rt, NOTICES_KEY).is_some(), "it says so in the corner");
+}
+
 /// A text takes the keys that write in it, the space bar and Return as well, before they press anything. What
 /// else a key leads to is done in one place: without that, nothing happens, whatever has the focus.
 #[test]

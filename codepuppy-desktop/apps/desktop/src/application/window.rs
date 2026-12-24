@@ -31,13 +31,21 @@ impl HostCore {
 }
 
 impl HostCore {
-    /// `window` does not say any more why something failed.
-    fn close_notice(&mut self, window: WindowId) {
-        self.unsent_read(window);
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.job_error = None;
-            self.windows.redraw(window);
+    /// Closes the notice `window` shows; what waits below it was not read and is shown next. Whether there
+    /// was one.
+    fn close_notice(&mut self, window: WindowId) -> bool {
+        let Some(state) = self.windows.get_mut(&window) else { return false };
+        let shown = state.presented.as_mut().and_then(|presented| presented.places.remove(&Place::Notices));
+        if shown.is_none() {
+            return false;
         }
+        if state.job_error.as_ref().map(status_binding::view) == shown {
+            state.job_error = None;
+        } else {
+            self.unsent_read(window);
+        }
+        self.windows.redraw(window);
+        true
     }
 }
 
@@ -171,7 +179,9 @@ impl DesktopHost {
                     core.windows.redraw(window);
                 }
             }
-            FrameIntent::NoticeClosed => self.core.borrow_mut().close_notice(window),
+            FrameIntent::NoticeClosed => {
+                self.core.borrow_mut().close_notice(window);
+            }
             FrameIntent::DialogLeft => {}
         }
     }

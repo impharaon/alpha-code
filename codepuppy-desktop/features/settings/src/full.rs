@@ -1214,6 +1214,7 @@ const fn shortcut_row_key(command: Command) -> &'static str {
         Command::ZoomIn => "settings/keybind-zoom-in",
         Command::ZoomOut => "settings/keybind-zoom-out",
         Command::FullScreen => "settings/keybind-full-screen",
+        Command::CheckForUpdates => "settings/keybind-check-for-updates",
     }
 }
 

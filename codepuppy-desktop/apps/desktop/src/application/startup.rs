@@ -173,7 +173,8 @@ impl HostCore {
             | LaneName::Terminal
             | LaneName::Engine
             | LaneName::ConnectorSignIn
-            | LaneName::ExtensionIo => Ok(()),
+            | LaneName::ExtensionIo
+            | LaneName::Update => Ok(()),
         }
     }
 
@@ -368,7 +369,7 @@ impl HostCore {
     /// Applies what every lane finishes by `deadline`.
     fn finish_lanes(&mut self, deadline: Instant) {
         self.finish_settings_until(deadline);
-        for lane in LaneName::ALL {
+        for lane in LaneName::ALL.into_iter().filter(|lane| *lane != LaneName::Update) {
             let ended = self.lane(lane).finish_until(deadline);
             self.absorb_jobs(ended);
         }
@@ -401,7 +402,9 @@ impl HostCore {
         }
         self.settings.stop_until(deadline);
         for lane in LaneName::ALL {
-            self.lane(lane).stop_until(deadline);
+            // Whatever an update is at, the next start goes on from there.
+            let soon = deadline.min(Instant::now() + DROP_GRACE);
+            self.lane(lane).stop_until(if lane == LaneName::Update { soon } else { deadline });
         }
     }
 
@@ -532,6 +535,7 @@ impl DesktopHost {
         }
         // Nothing due starts any more.
         core.kernel.ticker = None;
+        core.system.updates().stop();
         core.take_back_sends(|_| true);
         core.store_unsent();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.

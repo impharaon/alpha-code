@@ -715,10 +715,10 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.settings": {
     action: "SettingsService",
-    unserved: 15,
+    unserved: 9,
     proof: { in: "a_larger_font", says: ["type_font_size(&mut run.rt, FONT_SIZE);", ".font_size == FONT_SIZE);"] },
-    seen: ["settings/tab-", "patch_updater", "codepuppy://settings"],
-    absent: ["check_for_updates", "pinch_zoom"],
+    seen: ["settings/tab-", "patch_updater", "codepuppy://settings", "INSTALL_KEY"],
+    absent: ["pinch_zoom"],
     says: { gap: "设置读写", justification: "键值桥" },
     published:
       /^(settings-.+|consume-initial-deep-links|deep-link|acknowledge-deep-links|menu-command|popup-app-menu|run-desktop-menu-action|recovery-.+|STARTUP_TIMELINE_CHANNEL|kill-sidecar|sidecar-generation.*|await-initialization|[gs]et-(default-server-url|display-backend|zoom-factor|pinch-zoom-enabled)|store-.+|get-window-.+|set-window-focus|show-window|set-(titlebar|background-color)|relaunch|codepuppy-(environment|surface-failure|recovery-incident|contract-.+)|record-fatal-renderer-error|updater-.+|app-version|build-identity|(pinch-)?zoom-.+-changed|zoom-factor-changed)$/,
@@ -911,15 +911,13 @@ export const COMMANDS: Record<string, Binding> = {
     seen: EVERY_PAGE,
   },
   "app.checkForUpdates": {
-    action: "ReleaseManifestV1",
+    action: "CheckForUpdates",
     proof: {
       says: [
-        "manifest.admit_update(&expected(BuildChannel::Dev)).unwrap();",
-        "Err(ReleaseVerifyError::SignatureInvalid)",
+        "host.run_command(window, Command::CheckForUpdates).unwrap();",
+        'says(&mut rt, "已是最新版本", &[DISMISS_KEY]);',
       ],
     },
-    absent: ["check_for_updates", "CheckForUpdates"],
-    says: { gap: "检查更新" },
   },
   "logs.export": {
     action: "export_logs",
@@ -978,7 +976,7 @@ export const COMMANDS: Record<string, Binding> = {
   },
   "help.static": {
     action: "menu_label",
-    proof: { says: ['assert_eq!(named(Label::Menu("Help")), None,'] },
+    proof: { says: ['assert_eq!(named(Label::Menu("History")), None,'] },
     absent: ["NOTICE"],
     says: { gap: "开源声明" },
     published: /^label:(卸载|关于|开源声明)/,
@@ -1143,16 +1141,15 @@ export const CALLBACKS: Record<string, Binding> = {
     published: /^app:setLoginItemSettings$/,
   },
   updater: {
-    action: "ReleaseManifestV1",
+    action: "install_after_quit",
     proof: {
       says: [
-        "manifest.verify_staged_artifact(zip, ArtifactPlatform::Darwin, &staged).unwrap();",
-        "assert!(manifest.verify_staged_artifact(zip, ArtifactPlatform::Darwin, &swapped).is_err());",
+        'assert_eq!(installed.releases.calls(), ["check", "fetch 0.5.0"], "nothing is put in place by itself");',
+        'assert_eq!(installed.releases.calls(), ["install 0.5.0"]);',
       ],
     },
-    seen: ["NotNewer"],
-    absent: ["check_for_updates"],
-    says: { gap: "安装更新" },
+    seen: ["UpdateState::", "--stage-warm", "ReleaseManifestV1", "NotNewer"],
+    says: { gap: "候选包" },
     published: /^autoUpdater$/,
   },
 }

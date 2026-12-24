@@ -110,6 +110,10 @@ name = "account_usage"
 path = "../../tests/scenarios/account_usage.rs"
 
 [[test]]
+name = "own_updates"
+path = "../../tests/scenarios/own_updates.rs"
+
+[[test]]
 name = "wallet_window"
 path = "../../tests/scenarios/wallet_window.rs"
 

@@ -134,6 +134,7 @@ impl DesktopHost {
                 Ok(())
             }
             MenuAction::Scheme(scheme) => self.settings_action(window, SettingsAction::SetTheme(scheme)),
+            MenuAction::CheckForUpdates => self.core.borrow_mut().ask_for_updates(window),
             MenuAction::Help => ask(SystemAsk::OpenLink(FEEDBACK_URL.to_owned())),
             MenuAction::CopyVersion => {
                 let locale = self.window(window).map(|summary| summary.locale).unwrap_or_default();

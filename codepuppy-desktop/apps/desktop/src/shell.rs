@@ -66,6 +66,8 @@ pub(crate) enum SystemAsk {
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
     /// The user says where a file called `name` goes, and it holds `text`.
     SaveText { name: String, text: String },
+    /// The application quits.
+    Quit,
 }
 
 /// How long quitting waits for the host's background work and the engines it started.
@@ -879,6 +881,7 @@ impl WindowShell {
             SystemAsk::Focus(key) => tx.focus_when_shown(key, key != feature_workspace::TERMINAL_SCREEN_KEY),
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
+            SystemAsk::Quit => tx.quit(),
             SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } | SystemAsk::SaveText { .. }
                 if self.has_dialog => {}
             SystemAsk::ChooseFolder { start } => {

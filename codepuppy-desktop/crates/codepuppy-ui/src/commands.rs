@@ -48,11 +48,12 @@ pub enum Command {
     ZoomIn,
     ZoomOut,
     FullScreen,
+    CheckForUpdates,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 35] = [
+    pub const ALL: [Command; 36] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -88,6 +89,7 @@ impl Command {
         Command::ZoomIn,
         Command::ZoomOut,
         Command::FullScreen,
+        Command::CheckForUpdates,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -128,6 +130,7 @@ impl Command {
             Self::ZoomIn => "view.zoomIn",
             Self::ZoomOut => "view.zoomOut",
             Self::FullScreen => "view.toggleFullscreen",
+            Self::CheckForUpdates => "app.checkForUpdates",
         }
     }
 
@@ -184,7 +187,8 @@ impl Command {
             | Self::AccountSignOut
             | Self::ModelsCustomAdd
             | Self::GoBack
-            | Self::GoForward => "",
+            | Self::GoForward
+            | Self::CheckForUpdates => "",
         }
     }
 
@@ -226,6 +230,7 @@ impl Command {
             Self::ZoomIn => Message::CommandZoomIn,
             Self::ZoomOut => Message::CommandZoomOut,
             Self::FullScreen => Message::CommandFullScreen,
+            Self::CheckForUpdates => Message::CommandCheckForUpdates,
         }
     }
 }
@@ -401,17 +406,20 @@ pub enum DesktopMenu {
     Application,
     File,
     View,
+    /// macOS has what is in it in the menu of the application.
+    Help,
 }
 
 impl DesktopMenu {
-    pub const ALL: [DesktopMenu; 3] = [Self::Application, Self::File, Self::View];
+    pub const ALL: [DesktopMenu; 4] = [Self::Application, Self::File, Self::View, Self::Help];
 
     /// What the menu offers on `platform`, in order. macOS keeps the settings in the application
     /// menu, the others list them with the pages.
     pub const fn commands(self, platform: KeyPlatform) -> &'static [Command] {
         match (self, platform) {
-            (Self::Application, KeyPlatform::Mac) => &[Command::SurfaceSettings],
-            (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) => &[],
+            (Self::Application, KeyPlatform::Mac) => &[Command::CheckForUpdates, Command::SurfaceSettings],
+            (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) | (Self::Help, KeyPlatform::Mac) => &[],
+            (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => &[Command::CheckForUpdates],
             (Self::File, _) => &[Command::SessionNew, Command::WorkspaceChoose, Command::WindowNew],
             (Self::View, KeyPlatform::Mac) => &[
                 Command::SurfaceConversation,
@@ -452,6 +460,7 @@ impl DesktopMenu {
             Self::Application => None,
             Self::File => Some("File"),
             Self::View => Some("View"),
+            Self::Help => Some("Help"),
         }
     }
 
@@ -522,6 +531,7 @@ const fn menu_label(label: Label<'_>) -> Option<Message> {
             b"Edit" => Some(Message::MenuEdit),
             b"View" => Some(Message::MenuView),
             b"Window" => Some(Message::MenuWindow),
+            b"Help" => Some(Message::MenuHelp),
             _ => None,
         },
         _ => None,
@@ -807,8 +817,8 @@ mod tests {
     fn the_menus_and_their_standard_entries_are_named_in_chinese() {
         let zh = I18nCatalog::new(Locale::ZhCn);
         let named = |label| menu_label(label).map(|message| zh.text(message));
-        let menus = ["File", "Edit", "View", "Window"].map(|name| named(Label::Menu(name)));
-        assert_eq!(menus, [Some("文件"), Some("编辑"), Some("视图"), Some("窗口")]);
+        let menus = ["File", "Edit", "View", "Window", "Help"].map(|name| named(Label::Menu(name)));
+        assert_eq!(menus, [Some("文件"), Some("编辑"), Some("视图"), Some("窗口"), Some("帮助")]);
         let edit = [Label::Undo, Label::Redo, Label::Cut, Label::Copy, Label::Paste, Label::SelectAll].map(named);
         assert_eq!(edit, [Some("撤销"), Some("重做"), Some("剪切"), Some("复制"), Some("粘贴"), Some("全选")]);
         assert_eq!([Label::OpenLink, Label::CopyLink].map(named), [Some("打开链接"), Some("复制链接")]);
@@ -819,7 +829,7 @@ mod tests {
         let words = ["关于 Code Puppy", "服务", "隐藏 Code Puppy", "隐藏其他", "全部显示"];
         assert_eq!(own.map(named), words.map(Some));
         assert_eq!(named(Label::Quit(app)), Some("退出 Code Puppy"));
-        assert_eq!(named(Label::Menu("Help")), None, "a menu that is not ours keeps its name");
+        assert_eq!(named(Label::Menu("History")), None, "a menu that is not ours keeps its name");
         for menu in DesktopMenu::ALL {
             assert!(menu.name().is_none_or(|name| named(Label::Menu(name)).is_some()), "{menu:?} has no name");
         }

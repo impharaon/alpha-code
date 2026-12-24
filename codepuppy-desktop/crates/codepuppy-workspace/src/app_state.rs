@@ -65,6 +65,9 @@ pub struct AppStateV1 {
     pub window: WindowRestoreV1,
     #[serde(default, skip_serializing_if = "SidebarLayoutV1::is_default")]
     pub sidebar: SidebarLayoutV1,
+    /// The version of the application that ran here last: one that is newer than it says what is new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<String>,
 }
 
 fn left_nothing(window: &WindowRestoreV1) -> bool {
@@ -79,6 +82,7 @@ pub enum AppStateCommand {
     SetSurfaceDiagnostics(bool),
     SetSelectedModel(Option<ModelKey>),
     ChangeSidebar(LayoutChange),
+    SetLastVersion(String),
 }
 
 impl AppStateV1 {
@@ -97,6 +101,7 @@ impl AppStateV1 {
             AppStateCommand::SetSurfaceDiagnostics(opt_in) => next.surface_diagnostics_opt_in = opt_in,
             AppStateCommand::SetSelectedModel(model) => next.window.selected_model = model,
             AppStateCommand::ChangeSidebar(change) => next.sidebar.change(change),
+            AppStateCommand::SetLastVersion(version) => next.last_version = Some(version),
         }
         next
     }

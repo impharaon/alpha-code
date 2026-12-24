@@ -60,6 +60,7 @@ use super::{
 };
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
+use crate::application::system::SystemPorts;
 use crate::application::{PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, process_endpoints};
 use crate::runtime::RuntimeDiagnostics;
@@ -89,6 +90,8 @@ pub struct HostSeams {
     pub process_endpoints: ProcessEndpointOverrides,
     /// The user's folders and the applications that open their files.
     pub user_files: UserFiles,
+    /// The release that runs, and what the application does for itself.
+    pub system: SystemPorts,
 }
 
 impl HostSeams {
@@ -111,6 +114,7 @@ impl HostSeams {
         let documents = PolicyJsonStores::new(&resolved, Arc::new(PlatformWriteHardening));
         let egress =
             EgressDesk::new(documents, Arc::clone(&clock), Arc::clone(&ids), Arc::new(UserProxyDialer::default()), run);
+        let system = SystemPorts::of_this_computer(layout.channel, &clock);
         Ok(HostSeams {
             ids,
             clock,
@@ -122,6 +126,7 @@ impl HostSeams {
             egress_listener: Some(egress),
             process_endpoints: process_endpoints(read_variable),
             user_files: UserFiles { system: Some(Arc::new(SystemFiles::default())), default_folder: None },
+            system,
         })
     }
 
@@ -147,9 +152,9 @@ impl BrowserOpener for NoNetwork {
 }
 
 /// Counts a seam's use on the UI thread, where none of these may run (ADR-059, zero per run).
-struct Watched<S: ?Sized> {
-    seam: Arc<S>,
-    diagnostics: Arc<RuntimeDiagnostics>,
+pub(super) struct Watched<S: ?Sized> {
+    pub(super) seam: Arc<S>,
+    pub(super) diagnostics: Arc<RuntimeDiagnostics>,
 }
 
 impl HttpExchangePort for Watched<dyn HttpExchangePort> {
@@ -278,6 +283,7 @@ pub struct ProductionPorts {
     /// Runs the terminals of every window.
     pub pty: Arc<dyn PtySupervisor>,
     pub user_files: UserFiles,
+    pub system: SystemPorts,
     /// The published catalog, and the engine that runs connectors and signs in to them.
     pub customization: CustomizationServices,
     pub settings: SettingsFileStore,
@@ -422,6 +428,7 @@ impl HostEnvironment {
             }),
             workspace_disk: None,
             user_files: ports.user_files,
+            system: ports.system,
             pty: Some(ports.pty),
             customization: Some(ports.customization),
             preview_reader: ports.preview_reader.map(Wired::into_port),
@@ -769,9 +776,11 @@ pub fn production_ports(
         egress_listener,
         process_endpoints,
         user_files,
+        system,
     } = seams;
     let watch = |seam| Arc::new(Watched { seam, diagnostics: Arc::clone(&diagnostics) }) as Arc<dyn SystemFilesPort>;
     let user_files = UserFiles { system: user_files.system.map(watch), ..user_files };
+    let system = system.watched(&diagnostics);
     let http: Arc<dyn HttpExchangePort> = Arc::new(Watched { seam: http, diagnostics: Arc::clone(&diagnostics) });
     let browser: Arc<dyn BrowserOpener> = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
     let link = Arc::new(AccountLink::default());
@@ -859,6 +868,7 @@ pub fn production_ports(
         )),
         account_link: link,
         user_files,
+        system,
         egress,
         customization,
         settings: composition.settings.clone(),

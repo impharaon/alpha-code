@@ -38,13 +38,15 @@ pub mod bindings {
     pub mod settings;
     pub mod sidebar;
     pub mod status;
+    pub mod updates;
     pub(crate) mod wall_time;
     pub mod workspace;
 }
 
 pub use application::pages::Place;
 pub use application::{
-    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome, UserFiles,
+    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
+    UpdateState, UserFiles,
 };
 pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use bootstrap::{

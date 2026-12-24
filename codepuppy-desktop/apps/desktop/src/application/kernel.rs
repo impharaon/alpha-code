@@ -48,12 +48,15 @@ pub(super) enum LaneName {
     /// Packages are fetched, checked and unpacked here, however long that takes. While none is, what else
     /// a plugin needs of the outside is done here. Its ledger is written on the host lane, afterwards.
     ExtensionIo,
+    /// A newer release of the application is looked for, fetched and laid out here, which takes minutes. It
+    /// lies outside the data root, and quitting does not wait for it: the next start goes on with it.
+    Update,
 }
 
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work. The time that is left goes last to those a folder may keep for ever.
-    pub(super) const ALL: [LaneName; 13 + COMMANDS + LOOK_UPS] = [
+    pub(super) const ALL: [LaneName; 14 + COMMANDS + LOOK_UPS] = [
         Self::Host,
         Self::Decision,
         Self::Automation,
@@ -71,6 +74,7 @@ impl LaneName {
         Self::Engine,
         Self::ConnectorSignIn,
         Self::ExtensionIo,
+        Self::Update,
         Self::Request(0),
         Self::Request(1),
         Self::Request(2),
@@ -87,7 +91,7 @@ impl LaneName {
     /// or draws a screen does not, nor does a look-up, which a drive that is gone may keep for ever: no clear
     /// waits for that. On the engine lane a clear itself is done, so nothing else is there meanwhile.
     const fn may_write(self) -> bool {
-        !matches!(self, Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Request(_))
+        !matches!(self, Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Request(_) | Self::Update)
     }
 
     /// What the lane is called where its load is reported.
@@ -114,6 +118,7 @@ impl LaneName {
             Self::Engine => "engine",
             Self::ConnectorSignIn => "connector-sign-in",
             Self::ExtensionIo => "extension-io",
+            Self::Update => "update",
         }
     }
 
@@ -168,6 +173,8 @@ pub(super) struct Lanes {
     pub(super) connector_sign_in: HostLane,
     /// The files of the packages that are being installed, and what else a plugin needs of the outside.
     pub(super) extension_io: HostLane,
+    /// The updates of the application.
+    pub(super) update: HostLane,
 }
 
 /// Work a lane did not begin, because its account had gone, comes back without a receipt.
@@ -191,6 +198,7 @@ impl Lanes {
             engine: LaneName::Engine.start(diagnostics, writes, waker),
             connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics, writes, waker),
             extension_io: LaneName::ExtensionIo.start(diagnostics, writes, waker),
+            update: LaneName::Update.start(diagnostics, writes, waker),
         }
     }
 }

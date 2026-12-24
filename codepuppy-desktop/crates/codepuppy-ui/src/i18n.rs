@@ -852,6 +852,7 @@ messages! {
     AccountMenuAppearance = "account.menu.appearance" { zh: "外观", en: "Appearance" }
     AccountMenuNotCopied = "account.menu.not-copied" { zh: "没能复制", en: "It couldn’t be copied" }
     AccountMenuFollowsSystem = "account.menu.follows-system" { zh: "系统", en: "System" }
+    AccountMenuUpdates = "account.menu.updates" { zh: "检查更新", en: "Check for updates" }
     AccountMenuHelp = "account.menu.help" { zh: "帮助与反馈", en: "Help and feedback" }
     AccountMenuCopied = "account.menu.copied" { zh: "已复制", en: "Copied" }
     CloudUnreachable = "cloud.unreachable" {
@@ -1439,6 +1440,7 @@ messages! {
     CommandRailToggle = "command.rail.toggle" { zh: "显示或隐藏右栏", en: "Show or hide the right sidebar" }
     CommandGoBack = "command.go.back" { zh: "后退", en: "Back" }
     CommandGoForward = "command.go.forward" { zh: "前进", en: "Forward" }
+    CommandCheckForUpdates = "command.updates.check" { zh: "检查更新…", en: "Check for Updates…" }
     CommandZoomReset = "command.zoom.reset" { zh: "实际大小", en: "Actual Size" }
     CommandZoomIn = "command.zoom.in" { zh: "放大", en: "Zoom In" }
     CommandZoomOut = "command.zoom.out" { zh: "缩小", en: "Zoom Out" }
@@ -1449,6 +1451,7 @@ messages! {
     MenuEdit = "menu.edit" { zh: "编辑", en: "Edit" }
     MenuView = "menu.view" { zh: "视图", en: "View" }
     MenuWindow = "menu.window" { zh: "窗口", en: "Window" }
+    MenuHelp = "menu.help" { zh: "帮助", en: "Help" }
     MenuAbout = "menu.app.about" { zh: "关于 Code Puppy", en: "About Code Puppy" }
     MenuServices = "menu.app.services" { zh: "服务", en: "Services" }
     MenuHide = "menu.app.hide" { zh: "隐藏 Code Puppy", en: "Hide Code Puppy" }
@@ -1470,6 +1473,20 @@ messages! {
 
     // ── words of the components ─────────────────────────────────────────────────────────
     CommonCancel = "common.cancel" { zh: "取消", en: "Cancel" }
+    // Updates of the application itself.
+    UpdateChecking = "update.checking" { zh: "正在检查更新…", en: "Checking for updates…" }
+    UpdateDownloading = "update.downloading" { zh: "正在下载更新 {}…", en: "Downloading update {}…" }
+    UpdateReady = "update.ready" { zh: "更新 {} 已就绪", en: "Update {} is ready" }
+    UpdateInstall = "update.install" { zh: "重启安装", en: "Restart to install" }
+    UpdateLatest = "update.latest" { zh: "已是最新版本", en: "You're on the latest version" }
+    UpdateInstalling = "update.installing" { zh: "正在安装更新 {}…", en: "Installing update {}…" }
+    UpdateFailed = "update.failed" { zh: "更新没成功", en: "The update didn't go through" }
+    UpdateUnsupported = "update.unsupported" {
+        zh: "这一份 Code Puppy 不能自动更新",
+        en: "This copy of Code Puppy can't update itself"
+    }
+    UpdateNews = "update.news" { zh: "已更新到 {}", en: "Updated to {}" }
+    UpdateNewsShow = "update.news.show" { zh: "更新内容", en: "What's new" }
     CommonClose = "common.close" { zh: "关闭", en: "Close" }
     CommonClear = "common.clear" { zh: "清除", en: "Clear" }
     CommonExpand = "common.expand" { zh: "展开", en: "Expand" }

@@ -19,6 +19,7 @@ use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::CompositionError;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::engine::{
@@ -511,13 +512,16 @@ pub struct Outside {
     pub browser: Arc<RecordingBrowser>,
     pub keys: Arc<CountingKeys>,
     pub clock: Arc<ManualClock>,
+    /// The release that runs, and what it does for itself: nothing unless a test gives it.
+    pub system: SystemPorts,
 }
 
 impl Outside {
     pub fn new(engine: Arc<CountingEngine>) -> Self {
         let folder = TempRoot::new("folder", BuildChannel::Dev);
         std::fs::create_dir_all(&folder.path).unwrap();
-        Self { folder, engine, http: Arc::default(), browser: Arc::default(), keys: Arc::default(), clock: clock() }
+        let (http, browser, keys) = Default::default();
+        Self { folder, engine, http, browser, keys, clock: clock(), system: SystemPorts::default() }
     }
 
     /// A first start in [`Self::folder`] with nobody signed in.
@@ -539,6 +543,7 @@ impl Outside {
             egress_listener: None,
             process_endpoints: ProcessEndpointOverrides::default(),
             user_files: UserFiles::default(),
+            system: self.system.clone(),
         }
     }
 

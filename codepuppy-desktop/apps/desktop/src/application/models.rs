@@ -2430,6 +2430,7 @@ mod tests {
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
                 user_files: UserFiles::default(),
+                system: crate::application::system::SystemPorts::default(),
             };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
             codepuppy_platform::prepare_channel_root(&root.layout()).unwrap();

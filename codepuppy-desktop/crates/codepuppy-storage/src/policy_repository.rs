@@ -50,49 +50,43 @@ impl PolicyJsonStores {
         }
     }
 
-    /// Changes the saved rules by `change`, which says whether it changed any, and returns them as they are
-    /// then.
-    fn change_rules(
-        &self,
-        change: impl FnOnce(&mut CapabilityRulesDocument) -> Result<bool, StorageFailure>,
-    ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
-        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut document = self.rules().map_err(MutationFailure::definite)?;
-        if change(&mut document).map_err(MutationFailure::definite)? {
-            let bytes = document.encode().map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-            self.commit(PolicyDocument::CapabilityRules, &bytes)?;
-        }
-        Ok(document)
-    }
-
-    /// Saves `rules` in each of `partitions` at once, in the bytes V1 writes. A rule the document cannot
-    /// state is refused before anything is written.
+    /// Saves `rules` in each of `partitions` at once, with the names those are, in the bytes V1 writes. A rule
+    /// the document cannot state is refused before anything is written.
     pub fn save_rules(
         &self,
         partitions: &[PolicyPartition],
         rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        let saved = self.change_rules(|document| {
-            for rule in rules {
-                for partition in partitions {
-                    document.upsert(partition, rule.clone()).map_err(|_| StorageFailure::Other)?;
-                }
-            }
-            Ok(true)
-        });
-        saved.map(drop)
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut document = self.rules().map_err(MutationFailure::definite)?;
+        document.save(partitions, rules).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        self.commit_rules(&document)
     }
 
-    /// Takes the rule that allows `action` for `resource` out of every one of `partitions` at once, and
-    /// returns what is still saved. The extension of an engine reads the document for each call, so the next
-    /// one is asked about.
+    /// Takes the rule that allows `action` for `resource` back in every one of `partitions`, under every name
+    /// it was saved for: in all of them or in none. Returns what is on the disk then, which is looked at
+    /// again whatever the write said of itself. The extension of an engine reads the document for each call,
+    /// so the next one is asked about.
     pub fn take_back_rule(
         &self,
         partitions: &[PolicyPartition],
         action: &str,
         resource: &str,
     ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
-        self.change_rules(|document| Ok(document.take_back(partitions, action, resource)))
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut document = self.rules().map_err(MutationFailure::definite)?;
+        let written =
+            if document.take_back(partitions, action, resource) { self.commit_rules(&document) } else { Ok(()) };
+        match self.rules() {
+            Ok(kept) if kept == document => Ok(kept),
+            Ok(_) => Err(written.err().unwrap_or(MutationFailure::definite(StorageFailure::Other))),
+            Err(unread) => Err(written.err().unwrap_or(MutationFailure::definite(unread))),
+        }
+    }
+
+    fn commit_rules(&self, document: &CapabilityRulesDocument) -> Result<(), MutationFailure<StorageFailure>> {
+        let bytes = document.encode().map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        self.commit(PolicyDocument::CapabilityRules, &bytes)
     }
 
     /// The fence truth; `None` for one this build cannot read.
@@ -144,13 +138,17 @@ impl PolicyJsonStores {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::io;
+    use std::path::Path;
+    use std::sync::Arc;
     use std::thread;
 
-    use codepuppy_contracts::entities::ApprovalScope;
-    use codepuppy_permissions::partitions::partition_of;
+    use codepuppy_contracts::entities::{ApprovalScope, ProjectId};
+    use codepuppy_permissions::partitions::{partition_of, partitions_of};
     use codepuppy_permissions::rules::{CapabilityGrant, SavedAt};
 
     use super::*;
+    use crate::io::WriteHardening;
     use crate::test_support::root;
 
     fn rule(resource: &str) -> CapabilityRule {
@@ -189,6 +187,46 @@ mod tests {
         let kept = document.grants_in(&user);
         assert_eq!(kept.len(), 40);
         assert!(kept.iter().all(|grant| grant.resource.starts_with("new ")), "what was taken back stays gone");
+    }
+
+    /// Cannot write a file, or cannot say whether what was written stays.
+    struct Failing {
+        writes: bool,
+    }
+
+    impl WriteHardening for Failing {
+        fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+            if self.writes { Ok(()) } else { Err(io::ErrorKind::StorageFull.into()) }
+        }
+
+        fn sync_directory(&self, _: &Path) -> io::Result<()> {
+            Err(io::ErrorKind::Other.into())
+        }
+    }
+
+    #[test]
+    fn a_rule_is_taken_back_under_every_name_or_under_none_and_the_disk_says_which() {
+        let (_root, layout, hardening) = root("policy-names");
+        let project = ProjectId::new("prj_1").unwrap();
+        let scope = ApprovalScope::Project { project_id: project, workspace_key: String::from("wsp_1") };
+        let named = |name: &str| partitions_of(&scope, None, Some(ProjectId::new(name).unwrap()));
+        let names = [named("engine-1"), named("engine-2")];
+        let policy = PolicyJsonStores::new(&layout, hardening);
+        for names in &names {
+            policy.save_rules(names, &[rule("ls")]).unwrap();
+        }
+        let own = partitions_of(&scope, None, None);
+        let is_kept = |partition: &PolicyPartition| !policy.rules().unwrap().grants_for(partition).is_empty();
+
+        let full = PolicyJsonStores::new(&layout, Arc::new(Failing { writes: false }));
+        let refused = full.take_back_rule(&own, "shell", "ls").unwrap_err();
+        assert_eq!(refused, MutationFailure::definite(StorageFailure::StorageFull));
+        assert!(names.iter().flatten().all(is_kept));
+
+        // The write cannot vouch for itself, and it did take the rule back.
+        let unsure = PolicyJsonStores::new(&layout, Arc::new(Failing { writes: true }));
+        let left = unsure.take_back_rule(&own, "shell", "ls").unwrap();
+        assert_eq!((left, names.iter().flatten().any(is_kept)), (CapabilityRulesDocument::default(), false));
     }
 
     #[test]

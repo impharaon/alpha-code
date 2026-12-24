@@ -932,6 +932,60 @@ mod tests {
         assert!(mine.iter().all(|partition| resources(partition).is_empty()));
     }
 
+    /// The names a rule was granted under stay with it. What the disk says of the project as the rule is
+    /// taken back, or as the page lists it, changes nothing.
+    #[test]
+    fn a_rule_is_taken_back_under_the_names_it_was_granted_for_whatever_the_project_is_called_by_then() {
+        let folder = repository("renamed");
+        let layout = DataRootLayout {
+            channel: BuildChannel::Dev,
+            root: DataRoot::new(std::path::PathBuf::from(format!("{}-data", folder.as_str()))).unwrap(),
+        };
+        let start = || {
+            let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            let host = crate::desktop_host(&composition, Some(Path::new(folder.as_str()))).unwrap();
+            let window = host.open_window(Surface::Settings).window();
+            (host, window)
+        };
+        let show = |host: &DesktopHost, window| {
+            host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+            host.flush_background();
+        };
+        let mark = Path::new(folder.as_str()).join(".hg");
+        let away = mark.with_file_name("away");
+        let (host, window) = start();
+        let (project_id, workspace, directory) = host.core.borrow().chat_project(window).unwrap();
+        let scope = ApprovalScope::Project { project_id, workspace_key: workspace.as_str().to_owned() };
+        let names = partitions_of(&scope, None, EngineProjects::default().name(&directory));
+        assert_eq!(names.len(), 2);
+        let policy = host.core.borrow().approvals.policy.clone();
+        let allowed = [grant("shell", "cargo test"), grant("shell", "ls")];
+        policy.save_rules(&names, &allowed).unwrap();
+        let left = |partition: &PolicyPartition| -> Vec<String> {
+            policy.rules().unwrap().grants_for(partition).iter().map(|grant| grant.resource.clone()).collect()
+        };
+
+        // The page lists the rule, then the project cannot be told for a moment.
+        show(&host, window);
+        assert_eq!(listed(&host, window), ["cargo test", "ls"]);
+        std::fs::rename(&mark, &away).unwrap();
+        revoke(&host, window, 0);
+        std::fs::rename(&away, &mark).unwrap();
+        assert_eq!(host.job_error(window), None);
+        assert_eq!((left(&names[0]), left(&names[1])), (vec!["ls".to_owned()], vec!["ls".to_owned()]));
+
+        // It cannot be told as the page is opened either, by a later start.
+        drop(host);
+        std::fs::rename(&mark, &away).unwrap();
+        let (host, window) = start();
+        show(&host, window);
+        assert_eq!(listed(&host, window), ["ls"]);
+        revoke(&host, window, 0);
+        std::fs::rename(&away, &mark).unwrap();
+        assert_eq!((listed(&host, window), host.job_error(window)), (Vec::new(), None));
+        assert_eq!((left(&names[0]), left(&names[1])), (Vec::new(), Vec::new()));
+    }
+
     #[test]
     fn a_rules_document_this_build_cannot_read_is_left_as_it_is_and_the_window_says_so() {
         let folder = repository("unreadable");

@@ -143,6 +143,13 @@ name = "native_web_view_shell"
 path = "../../tests/integration/native_web_view_shell.rs"
 harness = false
 
+# It opens windows on the screen of whoever runs it, so it runs only when it is named.
+[[test]]
+name = "on_screen_t05"
+path = "../../tests/scenarios/on_screen_t05.rs"
+harness = false
+test = false
+
 [[test]]
 name = "candidate_packaging_and_backup"
 path = "../../tests/integration/candidate_packaging_and_backup.rs"

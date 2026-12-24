@@ -1,9 +1,11 @@
 //! A test of real windows needs the main thread of a process, so it runs without the test harness and is
 //! its own supervisor: it starts itself once more with a home of its own, which is all the system's web
 //! view knows of the disk, ends that run if it hangs and removes the home afterwards.
+#![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,27 @@ const PATIENCE: Duration = Duration::from_secs(150);
 /// The cases among `names` this run was asked for, and its home. The supervisor never returns from here,
 /// nor does a run that was asked for none of them or only for their names.
 pub fn begin(names: &[&'static str]) -> (Vec<&'static str>, PathBuf) {
+    let (chosen, words) = chosen(names);
+    match std::env::var_os(HOME) {
+        Some(home) => (chosen, PathBuf::from(home)),
+        None => exit(supervise(&words, |_| Command::new(std::env::current_exe().unwrap()))),
+    }
+}
+
+/// The same for cases that each need a process of their own, one after the other. `program` says how a run
+/// of the case it is given starts, with the home of that run.
+pub fn begin_each(names: &[&'static str], program: impl Fn(&str, &Path) -> Command) -> (&'static str, PathBuf) {
+    let (chosen, _) = chosen(names);
+    if let Some(home) = std::env::var_os(HOME) {
+        return (chosen[0], PathBuf::from(home));
+    }
+    let ended: Vec<i32> =
+        chosen.iter().map(|name| supervise(&[(*name).to_owned()], |home| program(name, home))).collect();
+    exit(ended.into_iter().max().unwrap_or_default())
+}
+
+/// The cases of `names` the words of the command line ask for, and those words.
+fn chosen(names: &[&'static str]) -> (Vec<&'static str>, Vec<String>) {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let filters: Vec<&String> = words.iter().filter(|word| !word.starts_with('-')).collect();
     let is_chosen = |name: &str| filters.is_empty() || filters.iter().any(|filter| name.contains(filter.as_str()));
@@ -25,16 +48,15 @@ pub fn begin(names: &[&'static str]) -> (Vec<&'static str>, PathBuf) {
     if chosen.is_empty() {
         exit(0);
     }
-    match std::env::var_os(HOME) {
-        Some(home) => (chosen, PathBuf::from(home)),
-        None => exit(supervise(&words)),
-    }
+    (chosen, words)
 }
 
-fn supervise(words: &[String]) -> i32 {
-    let home = std::env::temp_dir().join(format!("codepuppy-web-views-{}", std::process::id()));
+fn supervise(words: &[String], program: impl Fn(&Path) -> Command) -> i32 {
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let home = std::env::temp_dir().join(format!("codepuppy-web-views-{}-{run}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
-    let mut run = Command::new(std::env::current_exe().unwrap());
+    let mut run = program(&home);
     let mut run = run.args(words).envs([(HOME, &home), ("CFFIXED_USER_HOME", &home)]).spawn().unwrap();
     let until = Instant::now() + PATIENCE;
     let ended = loop {

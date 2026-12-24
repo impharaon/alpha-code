@@ -1,18 +1,33 @@
-//! The icons of the released client (lucide, on a grid of 24), by the names its design system gives them.
-//! Each is drawn with a line that suits its size, in the colour of the element it is on.
+//! The icons of the released client, by the names its design system gives them: the line icons
+//! ([`IconName`], lucide on a grid of 24), the marks of other products ([`BrandName`]) and those of the
+//! vendors of models ([`ProviderMark`]). A test holds the drawings to the released client's files.
+//!
+//! None of them is read out: a control says its own name. A picture that is the only one to say
+//! something gets a role and a label from who draws it.
 
-use rune::Icon;
+use rune::{El, Icon, el};
 
-macro_rules! icons {
-    ($($name:ident = $id:literal $body:literal)+) => {
-        /// An icon of the design system.
+use crate::tokens::Swatch;
+
+mod brands;
+mod lucide;
+mod providers;
+
+pub use brands::BrandName;
+pub use lucide::IconName;
+pub use providers::ProviderMark;
+
+/// The names of a set, each with its name in the design system.
+macro_rules! named {
+    ($(#[$doc:meta])* $set:ident $($name:ident = $id:literal)+) => {
+        $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum IconName {
+        pub enum $set {
             $($name),+
         }
 
-        impl IconName {
-            pub const ALL: &'static [IconName] = &[$(IconName::$name),+];
+        impl $set {
+            pub const ALL: &'static [$set] = &[$($set::$name),+];
 
             /// The name in the design system.
             pub const fn id(self) -> &'static str {
@@ -21,31 +36,19 @@ macro_rules! icons {
                 }
             }
 
-            /// The drawing for a box of `size` points: smaller ones have a stronger line.
-            pub(crate) fn drawing(self, size: f32) -> &'static Icon {
-                match self {
-                    $(Self::$name => {
-                        static SMALL: Icon = stroked!($id, "2", $body);
-                        static MEDIUM: Icon = stroked!($id, "1.75", $body);
-                        static LARGE: Icon = stroked!($id, "1.6", $body);
-                        if size < 16.0 {
-                            &SMALL
-                        } else if size < 18.0 {
-                            &MEDIUM
-                        } else {
-                            &LARGE
-                        }
-                    })+
-                }
+            /// The one the design system calls `id`.
+            pub fn from_id(id: &str) -> Option<$set> {
+                Self::ALL.iter().copied().find(|known| known.id() == id)
             }
         }
     };
 }
+use named;
 
 macro_rules! stroked {
     ($id:literal, $width:literal, $body:literal) => {
-        Icon {
-            name: concat!($id, "-", $width),
+        rune::Icon {
+            name: $id,
             view: 24.0,
             body: concat!(
                 "<g fill=\"none\" stroke=\"currentColor\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"",
@@ -57,45 +60,131 @@ macro_rules! stroked {
         }
     };
 }
+use stroked;
 
-icons! {
-    Message = "message" r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#
-    Blocks = "blocks" r#"<rect width="7" height="7" x="14" y="3" rx="1"/><path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"/>"#
-    Clock = "clock" r#"<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>"#
-    Settings = "settings" r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>"#
-    PanelRight = "panel-right" r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>"#
-    PanelLeft = "panel-left" r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#
-    Plus = "plus" r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#
-    Search = "search" r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#
-    X = "x" r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#
-    ChevronLeft = "chevron-left" r#"<path d="m15 18-6-6 6-6"/>"#
-    Folder = "folder" r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#
-    FolderOpen = "folder-open" r#"<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>"#
-    More = "more" r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#
-    Loader = "loader" r#"<path d="M21 12a9 9 0 1 1-6.219-8.56"/>"#
-    Sun = "sun" r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>"#
-    Bell = "bell" r#"<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>"#
-    Keyboard = "keyboard" r#"<path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/>"#
-    Gauge = "gauge" r#"<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>"#
-    Cpu = "cpu" r#"<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>"#
-    Wrench = "wrench" r#"<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>"#
-    Notebook = "notebook" r#"<path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><rect width="16" height="20" x="4" y="2" rx="2"/><path d="M9.5 8h5"/><path d="M9.5 12H16"/><path d="M9.5 16H14"/>"#
-    Link = "link" r#"<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>"#
-    Volume = "volume" r#"<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/>"#
-    CircleX = "circle-x" r#"<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>"#
+macro_rules! icons {
+    ($($name:ident = $id:literal $body:literal)+) => {
+        super::named! {
+            /// A line icon of the design system.
+            IconName $($name = $id)+
+        }
+
+        impl IconName {
+            /// The drawing for a box of `size` points: smaller ones have a stronger line.
+            pub(crate) fn drawing(self, size: f32) -> &'static rune::Icon {
+                match self {
+                    $(Self::$name => {
+                        static DRAWINGS: [rune::Icon; 5] = [
+                            super::stroked!($id, "2.2", $body),
+                            super::stroked!($id, "2", $body),
+                            super::stroked!($id, "1.75", $body),
+                            super::stroked!($id, "1.6", $body),
+                            super::stroked!($id, "1.5", $body),
+                        ];
+                        &DRAWINGS[super::step(size)]
+                    })+
+                }
+            }
+
+            /// The icon as the released client has it, without the line around it.
+            #[cfg(test)]
+            pub(super) const fn body(self) -> &'static str {
+                match self {
+                    $(Self::$name => $body),+
+                }
+            }
+        }
+    };
+}
+use icons;
+
+/// Which of the five strengths of line suits a box of `size` points.
+fn step(size: f32) -> usize {
+    [12.0, 14.0, 16.0, 18.0].iter().position(|largest| size <= *largest).unwrap_or(4)
+}
+
+macro_rules! ink {
+    (current) => {
+        super::Ink::Current
+    };
+    ($color:literal) => {
+        super::Ink::Own(crate::tokens::Swatch::rgba($color))
+    };
+}
+use ink;
+
+macro_rules! marks {
+    ($(#[$doc:meta])* $set:ident $($name:ident = $id:literal $view:literal [$($ink:tt $body:literal)+])+) => {
+        super::named! {
+            $(#[$doc])*
+            $set $($name = $id)+
+        }
+
+        impl $set {
+            pub(super) fn layers(self) -> &'static [super::Layer] {
+                match self {
+                    $(Self::$name => {
+                        static LAYERS: &[super::Layer] = &[$(super::Layer {
+                            ink: super::ink!($ink),
+                            drawing: rune::Icon { name: $id, view: $view, body: $body },
+                        }),+];
+                        LAYERS
+                    })+
+                }
+            }
+        }
+    };
+}
+use marks;
+
+/// The colour of a part of a mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ink {
+    /// That of the text beside the mark.
+    Current,
+    Own(Swatch),
+}
+
+/// A part of a mark that has one colour. Rune draws an icon in a single one, so a mark in several is
+/// drawn part by part, one over the other.
+struct Layer {
+    ink: Ink,
+    drawing: Icon,
+}
+
+impl ProviderMark {
+    /// The mark of the vendor `id`; one without a mark of its own gets the general one.
+    pub fn of(id: &str) -> ProviderMark {
+        Self::from_id(id).unwrap_or(Self::Synthetic)
+    }
+}
+
+/// The line icon `name` in a box of `size` points: 12, 14, 16, 18 or 20.
+pub fn icon(name: IconName, size: f32, ink: Swatch) -> El {
+    rune::icon(name.drawing(size), size).color(ink.color()).a11y_hidden()
+}
+
+/// The mark of another product, `size` points square; `ink` is for the parts without a colour of
+/// their own.
+pub fn brand_icon(name: BrandName, size: f32, ink: Swatch) -> El {
+    layered(name.layers(), size, ink)
+}
+
+/// The mark of the vendor `id` of a model, `size` points square.
+pub fn provider_mark(id: &str, size: f32, ink: Swatch) -> El {
+    layered(ProviderMark::of(id).layers(), size, ink)
+}
+
+fn layered(layers: &'static [Layer], size: f32, ink: Swatch) -> El {
+    el().size(size, size).a11y_hidden().children(layers.iter().map(|layer| {
+        let color = match layer.ink {
+            Ink::Current => ink,
+            Ink::Own(own) => own,
+        };
+        rune::icon(&layer.drawing, size).color(color.color()).absolute(0.0, 0.0)
+    }))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_size_of_an_icon_is_a_drawing_of_its_own() {
-        for icon in IconName::ALL {
-            let names = [12.0, 16.0, 18.0].map(|size| icon.drawing(size).name);
-            assert!(names.iter().all(|name| name.starts_with(icon.id())), "{names:?}");
-            assert!(names[0] != names[1] && names[1] != names[2], "{names:?}");
-            assert!(icon.drawing(16.0).view_box().is_some(), "{icon:?}");
-        }
-    }
-}
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;

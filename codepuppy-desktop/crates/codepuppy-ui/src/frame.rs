@@ -14,6 +14,7 @@ use rune::{
 
 use crate::Role;
 use crate::columns::{Column, MODE_BAR_WIDTH, PAGE_MIN_WIDTH, RAIL_MIN_WIDTH, SIDEBAR_MIN_WIDTH};
+use crate::components::overlay_layer;
 use crate::icons::IconName;
 use crate::theme::{ColorMode, DesktopTheme, Swatch};
 use crate::widgets::control_label;
@@ -256,10 +257,11 @@ where
                 .child(close),
         );
     }
-    match frame.dialog {
-        Some(dialog) => window.child(dialog_layer(dialog, colours, theme, &on_intent)),
-        None => window,
+    if let Some(dialog) = frame.dialog {
+        window = window.child(dialog_layer(dialog, colours, theme, &on_intent));
     }
+    // The menus, dialogs and toasts of the components are drawn over all of it.
+    window.child(overlay_layer())
 }
 
 fn shadow() -> Shadow {

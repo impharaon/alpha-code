@@ -1,0 +1,411 @@
+//! `CatalogCard` and `DirectoryRow`: things to pick from. `EntityDetailHeader`, `KeyValueCard` and
+//! `KeyValueList`: the page of one of them.
+
+use rune::{El, GridTrack, col, row};
+
+use super::draw::{Draw, outlined, soft, wrapping_row};
+use super::layout::{TextSize, Weight};
+use super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role, Stack, UiIntent};
+use crate::theme::Swatch;
+use crate::tokens::{focus, leading, radius};
+
+/// Things to pick from in two columns, each a [`DirectoryRow`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CatalogCard {
+    pub key: NodeKey,
+    pub label: ChoiceLabel,
+    pub children: Vec<Node>,
+    pub is_one_column: bool,
+}
+
+impl CatalogCard {
+    /// `label` is the name of the list, for a reader.
+    pub fn new(key: impl Into<NodeKey>, label: impl Into<ChoiceLabel>, children: Vec<Node>) -> CatalogCard {
+        CatalogCard { key: key.into(), label: label.into(), children, is_one_column: false }
+    }
+
+    with! {
+        /// One under another instead of in two columns.
+        fn one_column() => is_one_column = true;
+    }
+}
+
+impl Part for CatalogCard {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::List
+    }
+
+    fn nodes(&self) -> &[Node] {
+        &self.children
+    }
+
+    fn nodes_mut(&mut self) -> &mut [Node] {
+        &mut self.children
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(Some(&self.label)));
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let list = if self.is_one_column || !draw.has_room_for_columns() {
+            col()
+        } else {
+            col().grid_columns(&[GridTrack::new(0.0, 1.0); 2]).gaps(0.0, 32.0)
+        };
+        let list = list.key(&*self.key).role(Role::List.aria()).label(draw.say(&self.label));
+        list.children(draw.nodes(&self.children))
+    }
+}
+
+/// The key of what opens the [`DirectoryRow`] keyed `key`.
+pub fn open_key(key: &str) -> String {
+    format!("{key}:open")
+}
+
+/// One thing in a [`CatalogCard`]. The whole row opens it, and the buttons at its end are pressed by
+/// themselves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DirectoryRow {
+    pub key: NodeKey,
+    pub name: ChoiceLabel,
+    pub description: Option<ChoiceLabel>,
+    pub open: Option<UiIntent>,
+    pub places: Places<4>,
+}
+
+impl DirectoryRow {
+    pub fn new(key: impl Into<NodeKey>, name: impl Into<ChoiceLabel>) -> DirectoryRow {
+        let key = key.into();
+        let places = Places::new(&key);
+        DirectoryRow { key, name: name.into(), description: None, open: None, places }
+    }
+
+    with! {
+        /// What it is, on one line under the name.
+        fn description(words: impl Into<OptionalLabel>) => description = words.into().0;
+        /// What a press on the row sends.
+        fn open(intent: impl Into<UiIntent>) => open = Some(intent.into());
+    }
+    places! {
+        /// The picture before the name, mostly a framed [`Glyph`](super::Glyph).
+        fn lead => 0;
+        /// Badges after the name.
+        fn badge => 1;
+        /// How it is doing, before the buttons.
+        fn meta => 2;
+        /// The buttons at its end.
+        fn actions => 3;
+    }
+}
+
+impl Part for DirectoryRow {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::ListItem
+    }
+
+    fn nodes(&self) -> &[Node] {
+        &self.places.0
+    }
+
+    fn nodes_mut(&mut self) -> &mut [Node] {
+        &mut self.places.0
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(Some(&self.name)));
+        tell(Fact::Words(self.description.as_ref()));
+        tell(Fact::Sends(self.open));
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let name = draw.say(&self.name);
+        let title = draw.label(name.clone(), TextSize::Label, Weight::Medium, palette.text_primary);
+        let title = row().items_center().gap(6.0).child(title).children(draw.nodes(self.places.at(1)));
+        let description = self.description.as_ref().map(|words| draw.say(words));
+        let line = description.clone().map(|words| {
+            let line = draw.line(words.clone(), TextSize::Small, Weight::Regular, palette.text_muted);
+            line.mt(2.0).help_when_truncated(words)
+        });
+        let words = col().grow(1.0).shrink().child(title).children(line);
+        // The name and what is before it are one button: the only thing of the row a reader presses to open it.
+        let mut front = row().grow(1.0).shrink().items_center().gap(12.0).children(draw.nodes(self.places.at(0)));
+        front = front.child(words);
+        let line = row()
+            .key(&*self.key)
+            .role(Role::ListItem.aria())
+            .items_center()
+            .gap(12.0)
+            .min_h(64.0)
+            .px(8.0)
+            .py(10.0)
+            .mx(-8.0)
+            .radius(radius::MD);
+        let line = match self.open {
+            Some(open) => {
+                let key = open_key(&self.key);
+                front = front.key(&*key).role(Role::Button.aria()).label(name).focusable(true).no_focus_ring();
+                if let Some(description) = description {
+                    front = front.description(description);
+                }
+                front = front.press_on_return().on_press(draw.press(open));
+                soft(line)
+                    .hover_fill(palette.overlay_hover.color())
+                    .focus_ring_for(key, focus::WIDTH, focus::GAP, palette.focus_ring.color())
+                    .on_press(draw.press(open))
+            }
+            None => line.label(name),
+        };
+        line.child(front).children(draw.nodes(self.places.at(2))).children(draw.nodes(self.places.at(3)))
+    }
+}
+
+/// The head of the page of one thing: its picture, its name, how it is doing and what can be done with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EntityDetailHeader {
+    pub key: NodeKey,
+    pub title: ChoiceLabel,
+    pub places: Places<4>,
+}
+
+impl EntityDetailHeader {
+    pub fn new(key: impl Into<NodeKey>, title: impl Into<ChoiceLabel>) -> EntityDetailHeader {
+        let key = key.into();
+        let places = Places::new(&key);
+        EntityDetailHeader { key, title: title.into(), places }
+    }
+
+    places! {
+        /// The picture before the name, mostly a framed [`Glyph`](super::Glyph).
+        fn lead => 0;
+        /// Badges after the name.
+        fn badge => 1;
+        /// What is said about it on the line under the name: small, muted [`Text`](super::Text)s.
+        fn meta => 2;
+        /// The buttons at the right.
+        fn actions => 3;
+    }
+}
+
+impl Part for EntityDetailHeader {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::Group
+    }
+
+    fn nodes(&self) -> &[Node] {
+        &self.places.0
+    }
+
+    fn nodes_mut(&mut self) -> &mut [Node] {
+        &mut self.places.0
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(Some(&self.title)));
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let title = draw.heading(&self.title, TextSize::Heading, 2);
+        let badges = draw.nodes(self.places.at(1));
+        let title = row().items_center().gap(10.0).flex_wrap().child(title).children(badges);
+        let meta = self.places.at(2);
+        let meta = (!meta.is_empty())
+            .then(|| row().mt(4.0).items_center().gaps(4.0, 12.0).flex_wrap().children(draw.nodes(meta)));
+        let words = draw.beside_buttons(col()).child(title).children(meta);
+        let actions = row().items_center().gap(8.0).flex_wrap().max_w_full();
+        let line = wrapping_row().grow(1.0).shrink().gap(16.0).child(words);
+        let line = line.child(actions.children(draw.nodes(self.places.at(3))));
+        row().key(&*self.key).items_center().gap(16.0).children(draw.nodes(self.places.at(0))).child(line)
+    }
+}
+
+/// What is called what: a list of names and values. Beside its words a value may have nodes of the page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyValues {
+    pub labels: Vec<ChoiceLabel>,
+    pub values: Vec<Option<ChoiceLabel>>,
+    /// The nodes after the words of each value, a [`Stack`] for each.
+    pub nodes: Vec<Node>,
+}
+
+impl KeyValues {
+    fn push(&mut self, key: &str, label: ChoiceLabel, value: Option<ChoiceLabel>, nodes: Vec<Node>) {
+        let at = self.labels.len();
+        self.labels.push(label);
+        self.values.push(value);
+        self.nodes.push(Stack::row(format!("{key}:value{at}")).children(nodes).into());
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        self.labels.iter().for_each(|label| tell(Fact::Words(Some(label))));
+        self.values.iter().for_each(|value| tell(Fact::Words(value.as_ref())));
+    }
+
+    /// Every name with its value as they are drawn: the words by `words`, and the nodes after them.
+    fn drawn(&self, draw: &Draw<'_>, words: impl Fn(String) -> El) -> Vec<(String, Vec<El>)> {
+        let values = self.values.iter().zip(&self.nodes).map(|(value, nodes)| {
+            let value = value.as_ref().map(|value| words(draw.say(value)).font_features([(*b"tnum", 1)]));
+            value.into_iter().chain(draw.nodes(nodes.children())).collect()
+        });
+        self.labels.iter().map(|label| draw.say(label)).zip(values).collect()
+    }
+}
+
+macro_rules! key_values {
+    () => {
+        /// One more name with its value.
+        #[must_use]
+        pub fn item(self, label: impl Into<ChoiceLabel>, value: impl Into<ChoiceLabel>) -> Self {
+            self.item_with(label, value.into(), Vec::new())
+        }
+
+        /// One more name, with nodes of the page after the words of its value, or without words.
+        #[must_use]
+        pub fn item_with(
+            mut self,
+            label: impl Into<ChoiceLabel>,
+            value: impl Into<OptionalLabel>,
+            nodes: Vec<Node>,
+        ) -> Self {
+            self.items.push(&self.key, label.into(), value.into().0, nodes);
+            self
+        }
+    };
+}
+
+/// Three or four numbers that matter, side by side on a card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyValueCard {
+    pub key: NodeKey,
+    pub items: KeyValues,
+    pub columns: Option<u16>,
+}
+
+impl KeyValueCard {
+    pub fn new(key: impl Into<NodeKey>) -> KeyValueCard {
+        KeyValueCard { key: key.into(), items: KeyValues::default(), columns: None }
+    }
+
+    key_values!();
+    with! {
+        /// So many beside each other: all of them unless given.
+        fn columns(count: u16) => columns = Some(count.max(1));
+    }
+}
+
+impl Part for KeyValueCard {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::Group
+    }
+
+    fn nodes(&self) -> &[Node] {
+        &self.items.nodes
+    }
+
+    fn nodes_mut(&mut self) -> &mut [Node] {
+        &mut self.items.nodes
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        self.items.facts(tell);
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let count = self.columns.map_or(self.items.labels.len(), usize::from);
+        let count = if draw.has_room_for_columns() { count.max(1) } else { 1 };
+        let one_line = |words: String| {
+            let line = draw.words(words.clone(), TextSize::Label, Weight::Medium, palette.text_primary);
+            line.truncate().help_when_truncated(words)
+        };
+        let cells = self.items.drawn(draw, one_line).into_iter().enumerate().map(|(index, (label, value))| {
+            let label = draw.words(label, TextSize::Caption, Weight::Regular, palette.text_muted).mb(4.0);
+            let cell = col().px(16.0).py(12.0).child(label).child(row().items_center().gap(6.0).children(value));
+            // A line before every one but the first of a line, and over every line but the first.
+            let [above, before] = [index >= count, index % count != 0].map(|is| if is { 1.0 } else { 0.0 });
+            cell.border_sides([above, 0.0, 0.0, before], palette.border_faint.color())
+        });
+        let card = col().grid_columns(&vec![GridTrack::new(0.0, 1.0); count]).children(cells);
+        let card = card.radius(radius::LG).clip_rounded(radius::LG).fill(palette.panel_background.color());
+        outlined(card, palette.border).key(&*self.key)
+    }
+}
+
+/// Names with their values, one under another: what a page says of a thing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyValueList {
+    pub key: NodeKey,
+    pub items: KeyValues,
+}
+
+impl KeyValueList {
+    pub fn new(key: impl Into<NodeKey>) -> KeyValueList {
+        KeyValueList { key: key.into(), items: KeyValues::default() }
+    }
+
+    key_values!();
+}
+
+impl Part for KeyValueList {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::Group
+    }
+
+    fn nodes(&self) -> &[Node] {
+        &self.items.nodes
+    }
+
+    fn nodes_mut(&mut self) -> &mut [Node] {
+        &mut self.items.nodes
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        self.items.facts(tell);
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let words = |words: String, ink: Swatch| {
+            let style = draw.style(TextSize::Label, Weight::Regular);
+            draw.words(words, TextSize::Label, Weight::Regular, ink).font(style.lh(style.size * leading::NORMAL))
+        };
+        let items = self.items.drawn(draw, |value| words(value, palette.text_primary));
+        let cells = items.into_iter().flat_map(|(label, value)| {
+            let value = row().items_center().gap(6.0).flex_wrap().children(value);
+            [words(label, palette.text_muted), value]
+        });
+        let list = col().key(&*self.key);
+        if !draw.has_room_for_columns() {
+            return list.gap(8.0).children(cells);
+        }
+        // The names are as wide as the longest of them, up to a third of a page.
+        let names = GridTrack::fit_content(draw.theme.typography.body * 20.0);
+        list.grid_columns(&[names, GridTrack::new(0.0, 1.0)]).gaps(8.0, 24.0).children(cells)
+    }
+}

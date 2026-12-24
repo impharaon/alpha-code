@@ -27,7 +27,7 @@ impl HostCore {
         let mut nodes: BTreeMap<Place, Node> =
             Place::ALL.into_iter().filter_map(|place| Some((place, self.draw(place, &drawing)?))).collect();
         if let Some((field, preedit)) = &state.page_composing {
-            nodes.values_mut().for_each(|node| show_composition(node, field, preedit));
+            nodes.values_mut().for_each(|node| node.show_composition(field, preedit));
         }
         Some(Places { nodes, workspace, sidebar })
     }
@@ -59,25 +59,6 @@ struct Places {
     nodes: BTreeMap<Place, Node>,
     workspace: Option<PresentedWorkspace>,
     sidebar: Sidebar,
-}
-
-/// Shows the input method's open composition after the text of the editable field keyed `field`.
-fn show_composition(node: &mut Node, field: &str, composition: &str) {
-    match node {
-        Node::Column { children, .. } | Node::Row { children, .. } | Node::Section { children, .. } => {
-            children.iter_mut().for_each(|child| show_composition(child, field, composition));
-        }
-        Node::Textbox { key, preedit, .. } if *key == field => *preedit = Some(composition.to_owned()),
-        Node::TextInput { key, label_message, value, editable: true, .. } if *key == field => {
-            *node = Node::Textbox {
-                key,
-                message: label_message,
-                value: std::mem::take(value),
-                preedit: Some(composition.to_owned()),
-            };
-        }
-        _ => {}
-    }
 }
 
 impl DesktopHost {

@@ -25,7 +25,7 @@ use codepuppy_ui::host::{
 };
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Column, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message, ModeButton,
-    NativeSlots, Node, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts, name_menus,
+    NativeSlots, Node, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts, dress_app, name_menus,
     press_scope, render_node, render_node_in, window_frame,
 };
 use feature_settings::SettingsTextField;
@@ -413,7 +413,7 @@ impl WindowShell {
         spec.poll = Some(window_poll);
         spec.on_key = Some(window_key);
         let (x, y) = TRAFFIC_LIGHTS;
-        spec.with_state(self)
+        dress_app(spec.with_state(self))
             .titlebar(Titlebar::new(TITLE_BAR_HEIGHT).traffic_lights(x, y))
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
@@ -618,6 +618,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 Some(ui) => theme.with_fonts(&ui.value.appearance),
                 None => theme,
             };
+            theme.dress(cx);
             let catalog = I18nCatalog::new(summary.locale);
             let context = RenderContext { catalog: &catalog, theme: &theme };
             let parts = WindowParts { selected: shell.editing.selected_key(), slots: Some(&shell.slots) };

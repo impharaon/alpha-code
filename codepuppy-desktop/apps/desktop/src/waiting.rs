@@ -13,7 +13,8 @@ use std::time::Duration;
 use codepuppy_platform::{HandedLaunch, InstanceClaim, PendingLaunch, RunningInstance, claim_instance};
 use codepuppy_ui::host::{App, AppHandle, AppSpec, Cx, El, Tx, WindowSpec, open_window};
 use codepuppy_ui::{
-    DesktopTheme, I18nCatalog, Locale, Message, Node, RenderContext, ThemeChoice, UiIntent, name_menus, render_node,
+    DesktopTheme, I18nCatalog, Locale, Message, Node, RenderContext, ThemeChoice, UiIntent, dress_app, name_menus,
+    render_node,
 };
 
 use crate::bootstrap::LaunchError;
@@ -90,8 +91,7 @@ impl WaitingWindow {
         let mut spec = AppSpec::without_init(title, WAITING_SIZE, view);
         spec.min_size = Some(WAITING_SIZE);
         spec.poll = Some(poll);
-        let app = spec
-            .with_state(self)
+        let app = dress_app(spec.with_state(self))
             .standard_menus()
             .on_open_url(|waiting, link, _| waiting.links.push(link.to_owned()))
             .args(Vec::new());
@@ -160,6 +160,7 @@ fn poll(waiting: &mut WaitingWindow, _seconds: f64, tx: &mut Tx) -> bool {
 
 fn view(_: &WaitingWindow, cx: &mut Cx<WaitingWindow>) -> El {
     let theme = DesktopTheme::for_env(ThemeChoice::System, cx.env(), FONT_SIZE);
+    theme.dress(cx);
     let catalog = I18nCatalog::new(Locale::default());
     let quit = Node::Button { key: QUIT, message: Message::AppQuit.key(), command: QUIT, enabled: true };
     let says = Node::Column {

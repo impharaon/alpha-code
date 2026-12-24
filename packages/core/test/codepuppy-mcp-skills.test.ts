@@ -44,8 +44,6 @@ import { registerIntegrationPolicy } from "./fixture/policy"
 import { mcpServices } from "./fixture/codepuppy-mcp-services"
 import { hostEnvironmentLayer } from "./fixture/environment"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
-import { ChatCompletions } from "@opencode/ai/apis"
-import { languageModel } from "../../ai/test/lib/model"
 import { Agent } from "@opencode/core/agent"
 import { Database } from "@opencode/core/database/database"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
@@ -528,26 +526,22 @@ describe("SkillInstructions index budget (AC-01)", () => {
   })
 })
 
-// `#1894`: the window comes from the model the Session resolves. A projection that declares no window (limit.context 0,
+// `#1894`: the window comes from the model the Session selects; resolving it, which runs a package's model hook and reads the
+// credentials, is left to the request. A projection that declares no window (limit.context 0,
 // every platform and BYOK model in 0.3.0) is an unknown window, not a zero-token one: clamping to it emptied the whole index.
 describe("SessionContext skill index budget (#1894)", () => {
   const sessionID = SessionSchema.ID.make("ses_zero_window_index")
-  const zeroWindow = Layer.mock(SessionRunnerModel.Service)({
-    select: () => Effect.succeed({ info: { ...Model.Info.default(Provider.ID.make("test"), Model.ID.make("no-window")), limit: { context: 0, output: 0 } }, variant: undefined }),
-    resolve: () =>
-      Effect.succeed(
-        SessionRunnerModel.resolved(languageModel({ id: "no-window", provider: "test", api: ChatCompletions }), {
-          capabilities: { tools: true, input: ["text"], output: ["text"] },
-          cost: [],
-          limit: { context: 0, output: 0 },
-        }),
-      ),
+  let limit = { context: 0, output: 0 }
+  const selects = Layer.mock(SessionRunnerModel.Service)({
+    select: () =>
+      Effect.sync(() => ({ info: { ...Model.Info.default(Provider.ID.make("test"), Model.ID.make("m")), limit }, variant: undefined })),
+    resolve: () => Effect.die(new Error("sizing the index must not resolve the model")),
   })
   const it = testEffect(
     AppNodeBuilder.build(
       LayerNode.group([Database.node, Bus.node, Project.node, SessionProjector.node, SessionStore.node, Agent.node, SessionContext.node]),
       [
-        SessionRunnerModel.node.replace(zeroWindow),
+        SessionRunnerModel.node.replace(selects),
         Skill.node.replace(Layer.mock(Skill.Service, { descriptors: () => Effect.succeed(["alpha", "bravo"].map((id) => descriptor(id))) })),
         InstructionBuiltIns.node.replace(Layer.mock(InstructionBuiltIns.Service, { load: () => Effect.succeed(Instructions.empty) })),
         InstructionDiscovery.node.replace(
@@ -568,7 +562,7 @@ describe("SessionContext skill index budget (#1894)", () => {
     ),
   )
 
-  it.effect("a model that declares no window keeps every skill in the index", () =>
+  it.effect("a declared window bounds the index, and a model that declares none keeps every skill", () =>
     Effect.gen(function* () {
       const { db } = yield* Database.Service
       const projects = yield* Project.Service
@@ -591,11 +585,13 @@ describe("SessionContext skill index budget (#1894)", () => {
         })
         .run()
         .pipe(Effect.orDie)
-      const selection = yield* (yield* SessionContext.Service).select(sessionID)
-      const { text } = yield* readInitial(selection.instructions)
-      expect(text).toContain("<available_skills>")
-      expect(text).toContain("<id>alpha</id>")
-      expect(text).toContain("<id>bravo</id>")
+      const context = yield* SessionContext.Service
+      for (const [window, indexed] of [[0, ["alpha", "bravo"]], [100_000, ["alpha", "bravo"]], [1, []]] as const) {
+        limit = { context: window, output: 0 }
+        const { text } = yield* readInitial((yield* context.select(sessionID)).instructions)
+        expect([...text.matchAll(/<id>(\w+)<\/id>/g)].map((match) => match[1])).toEqual([...indexed])
+        expect(text).toContain('skill(action="list")')
+      }
     }),
   )
 })

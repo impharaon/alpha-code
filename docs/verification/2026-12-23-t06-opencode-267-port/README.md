@@ -169,7 +169,7 @@ ADR-037 六个轴现在都有答案。首版的缺项是持久化，由上面的
 
 上游自带的用例里有一批按 Code Puppy 的既定决定就该红：项目级保存的审批与会话行放行不生效（I-05、I-13）、不加载远程配置（I-13 L3）、会话所选模型优先于命令（#1560）。其中 `permission.test.ts`、`tool-shell.test.ts` 与 `permission-saved.test.ts` 的已逐条钉在 `packages/ext/src/policy/session-grant-upstream-reds.cases.ts`；`environments`、`session-permission-decline`、`command`、`command-subagent` 里的没有钉。
 
-core 那一败是 `session-runner.test.ts` 的「refreshes preparation after overflow compaction…」：它要求模型只解析一次，而我们为技能清单的预算多解析一次（#1885）。它在审计的提交 `9c80efe228` 上同样红；2.2.5 上代码与期望都相同，没有在那里重跑。
+core 那一败是 `session-runner.test.ts` 的「refreshes preparation after overflow compaction…」：它要求模型只解析一次，而我们为技能清单的预算多解析一次（#1885）。它在 `51a1d49303`（2.2.5）上重跑同样红。随后修好：预算只看所选模型的窗口，不再多解析一次，全组 293 过 0 败。
 
 真引擎一直提供插件列表，但三处测试用的假引擎没有，补上后断言未改：`engine_connectors`、引擎连接测试与桌面共用的 `tests/support/entrypoints.rs`。
 
@@ -187,7 +187,7 @@ core 那一败是 `session-runner.test.ts` 的「refreshes preparation after ove
 
 - **子任务默认在后台跑**；扩展包写明 `background: false` 的仍在调用里返回，从命令发起的除外（那里没有调用可返回，由报告带回结果）。子任务默认可再派一层（深度 1 → 2）。
 - 后台子任务到了轮数上限，提示放在主会话的系统内容里，只存内存，重启即失。
-- `packages/cli` 与 `packages/tui` 的测试也会碰到真实数据目录，但它们的测试配置是上游文件；加隔离等于新增两条接管，要 owner 点头。
+- `packages/cli` 与 `packages/tui` 的测试也会碰到真实数据目录，但它们的测试配置是上游文件。我们不发布这两个包，也不跑它们的测试，所以不为此新增接管，见 [`upstream-update.md`](../../runbooks/upstream-update.md)。
 - 解析不了的 shell 命令现在会询问，以前直接失败。
 - 引擎升级后，已登记过的 OAuth 客户端下次登录会重新登记一次。
 - 写文件被拒后模型会多跑两轮。这是扩展侧的旧问题，2.2.5 相同：`packages/ext/src/secret-mask.ts:191` 起。未在本次修改。

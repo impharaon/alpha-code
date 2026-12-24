@@ -263,16 +263,16 @@ const layer = Layer.effect(
           mcp: mcpInstructions.load(tools),
           machines: machineInstructions.load(),
           entries: entries.load(sessionID),
-          model: resolveModel(session, { kind: "primary", agent: agent.id }).pipe(Effect.option),
         },
         { concurrency: "unbounded" },
       )
-      // codepuppy(#1885): the skill index budget comes from this epoch's model window, fixed instructions and output
+      // codepuppy(#1885): the skill index budget comes from the selected model's window, fixed instructions and output
       // reserve only (§4.3, R-B); the date, environment and Session entries are left out so a new turn keeps it.
       // codepuppy(#1894): a window of 0 is an unknown window (Model.Info reports unknown limits as 0), not a zero-token one.
-      const budget = yield* Option.match(Option.filter(fixed.model, (model) => model.limit.context > 0), {
+      // Only `load` resolves the model: resolving runs a package's model hook and reads the credentials.
+      const budget = yield* Option.match(Option.fromUndefinedOr(selected?.info.limit).pipe(Option.filter((limit) => limit.context > 0)), {
         onNone: () => Effect.succeed(undefined),
-        onSome: (model) =>
+        onSome: (limit) =>
           fixedInstructionTokens([
             CodeModeInstructions.make(tools.codeModeCatalog),
             fixed.mcp,
@@ -280,9 +280,9 @@ const layer = Layer.effect(
             fixed.discovery,
           ]).pipe(
             Effect.map((tokens) => ({
-              contextWindowTokens: model.limit.context,
+              contextWindowTokens: limit.context,
               fixedInstructionTokens: tokens,
-              reservedOutputTokens: model.limit.output,
+              reservedOutputTokens: limit.output,
             })),
           ),
       })

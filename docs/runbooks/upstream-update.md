@@ -74,6 +74,8 @@ review_after: 2027-11-09
    - 跑 `packages/ext/src/upstream-probes/` 的上游行为探针(每条标题点名依赖它的 Code Puppy 文件)与 `packages/ui-mac/src/main/*.engine.test.ts`
      真引擎用例;
    - 红了先分清是引擎改了形状(改对应 service)还是界面多了依赖(用户可见的部分交 owner,ADR-048)。
+   - `packages/cli` 与 `packages/tui` 的测试不跑,也不为它们新增接管:我们不发布这两个包。它们的测试没有隔离,直接跑会碰到本机真实的
+     `~/.local/share/opencode`;`scripts/engine-smoke.sh` 起 CLI 时自带隔离,不受影响。
 
 6. **握不住就停。** 任何一项在新上游上握不住(钩子没了、接口不给、只能改上游文件而阶梯又上不去),立即停下,把这一项交 owner:
    哪项权威、为什么握不住、可选做法与用户看到的差别。不先合、不写「后续再补」、不在登记册里自己标退役。

@@ -11,6 +11,7 @@ import { Session } from "../../../core/src/session"
 import { PluginHooks } from "../../../core/src/plugin/hooks"
 import { Location } from "../../../core/src/location"
 import { Bus } from "../../../core/src/bus"
+import type { SessionIdle } from "../../../plugin/src/effect/session"
 import { SessionEvent } from "../../../core/src/session/event"
 import { Tool } from "../../../core/src/tool"
 import { Permission } from "../../../core/src/permission"
@@ -162,6 +163,23 @@ packageIt.live(
         metadata: { sessionID: nested.id, status: "running" },
       })
       expect(yield* decide(nested.id, "general")).toEqual({ candidate: true, rootSessionID: root.id })
+      const bus = yield* Bus.Service
+      const ends = (sessionID: typeof root.id) =>
+        Effect.gen(function* () {
+          yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID })
+          // The policy hears of one end after the other: once it dropped this one it has seen the first.
+          bindings.set(other.id, { directory: location.directory, root: other.id, tier: "build", drivingCallID: "", drivingSessionID: "", drivingMessageID: "" })
+          yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID: other.id })
+          yield* Effect.repeat(Effect.yieldNow, { while: () => bindings.has(other.id) }).pipe(Effect.timeout("2 seconds"))
+        })
+      const idles = (background: SessionIdle["background"]) =>
+        hooks.trigger("session", "experimental.idle", { sessionID: child.id, background })
+      // A subagent goes idle while the one it started still works. That one's end wakes it, and it goes on as before.
+      yield* idles([
+        { kind: "subagent", sessionID: child.id, childSessionID: nested.id, agent: "general", description: "nested" },
+      ])
+      yield* ends(child.id)
+      expect(yield* decide(child.id, "general")).toEqual({ candidate: true, rootSessionID: root.id })
       yield* hooks.trigger("tool", "execute.after", {
         ...call,
         input: {},
@@ -201,7 +219,17 @@ packageIt.live(
         ...call,
         metadata: { sessionID: child.id, status: "running" },
       })
-      const bus = yield* Bus.Service
+      // Its end is the end of the binding only when nothing of it can wake it again.
+      yield* idles([{ kind: "shell", sessionID: child.id, shellID: "sh_1", command: "sleep 1" }])
+      yield* ends(child.id)
+      expect(bindings.has(child.id)).toBe(true)
+      yield* idles([])
+      yield* ends(child.id)
+      expect(bindings.has(child.id)).toBe(false)
+      yield* hooks.trigger("tool", "execute.progress", {
+        ...call,
+        metadata: { sessionID: child.id, status: "running" },
+      })
       yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID: child.id, reason: "user" })
       yield* Effect.repeat(Effect.yieldNow, { while: () => bindings.has(child.id) }).pipe(Effect.timeout("2 seconds"))
       expect(bindings.has(child.id)).toBe(false)

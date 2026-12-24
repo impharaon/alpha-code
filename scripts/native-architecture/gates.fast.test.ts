@@ -2143,7 +2143,7 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
     ["the composer drops what was chosen", rewrite(input, /if let Ime::Commit\(text\) = event \{(?=[^}]*ModelsAction::AppendDraft)/, "if let Ime::Disabled = event {"), /handle_ime does nothing with Ime::Commit in the text draft_focused finds/],
     ["the composer shows no composition", rewrite(input, /Ime::Preedit\(text, \.\.\) => Some\(\(!text\.is_empty\(\)\)\.then\(\|\| text\.clone\(\)\)\),/, "Ime::Preedit(..) => None,"), /handle_ime does nothing with Ime::Preedit in the text draft_focused finds/],
     ["the composer takes no characters", rewrite(input, /Key::Text\(text\) => Some\(ModelsAction::AppendDraft\(text\.clone\(\)\)\),/, "Key::Text(_) => None,"), /handle_key does nothing with Key::Text in the text draft_focused finds/],
-    ["a text box is drawn as a group", rewrite("crates/codepuppy-ui/src/widgets.rs", /text_input\(&TextEdit::new\(content\), [^\n]*\)\n/, 'col().role("group")\n'), /Node::Textbox is drawn without a keyed text_input of Rune/],
+    ["a text box is drawn as a group", rewrite("crates/codepuppy-ui/src/widgets.rs", /text_input\(&edit, shown\.font\)\n/, 'col().role("group")\n'), /Node::Textbox is drawn without a keyed text_input of Rune/],
   ]
   for (const [name, apply, expected] of cases) {
     expect(g8Failures(apply(realSources())), name).toContainEqual(expect.stringMatching(expected))

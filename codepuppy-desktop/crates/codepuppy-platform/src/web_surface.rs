@@ -127,7 +127,8 @@ impl WebSurfaceCarrier for UnavailableWebSurfaces {
 
 /// The folder the system keeps the cookies, storage and cache of the wallet's pages in, as they are. It lies
 /// outside of the data root, and nobody who works for the user may read it. `None` where the system has no
-/// web view of ours.
+/// web view of ours, and for a process that was given another home than the system uses: that folder is of
+/// another installation.
 pub fn web_view_storage() -> Option<PathBuf> {
     native::storage()
 }

@@ -51,12 +51,13 @@ mod macos {
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 12] = [
+    const CASES: [Case; 13] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
         ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
         ("a_storage_is_gone_once_nobody_writes_to_it_any_more", written_late),
         ("a_storage_nothing_names_any_more_is_found_and_removed", unnamed),
         ("an_application_removes_a_storage_before_it_drew_any_page", never_drawn),
+        ("an_application_in_another_home_leaves_that_of_the_account_alone", another_home),
         ("a_preview_is_drawn_without_script_or_network", preview),
         ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
         ("a_capture_has_the_pixels_it_was_asked_for", capture),
@@ -812,6 +813,21 @@ mod macos {
         let left = left_by(desk, "never-drawn", &site);
         assert_eq!(wipes_in(&desk.home, &desk.home, &left), "1 wiped, []\n");
         assert_eq!((storages(&desk.home), fs::read_dir(&left).unwrap().count()), (Vec::new(), 0));
+    }
+
+    /// The system has the storages in the home of the account. An application that was given another one, as a
+    /// harness does, is none of that home: it leaves alone what it finds there and does not say that it is gone.
+    fn another_home(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let left = left_by(desk, "another-home", &site);
+        let before = storages(&desk.home);
+        assert_eq!(before.len(), 1);
+        let elsewhere = desk.home.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        // Neither the partition it knows nor what may lie there without a name.
+        assert_eq!(wipes_in(&elsewhere, &desk.home, &left), "0 wiped, [WipePartition, WipePartition]\n");
+        assert_eq!((storages(&desk.home), fs::read_dir(&left).unwrap().count()), (before, 1));
+        assert_eq!(wipes_in(&desk.home, &desk.home, &left), "1 wiped, []\n");
     }
 
     /// The partitions of a run called `name` whose wallet was open.

@@ -34,7 +34,8 @@ fn absolute_var(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
-fn home() -> Result<PathBuf, PlatformError> {
+/// The home this process was given: everything of the application lies below it.
+pub(crate) fn home() -> Result<PathBuf, PlatformError> {
     absolute_var("HOME").or_else(|| absolute_var("USERPROFILE")).ok_or(PlatformError::HomeUnknown)
 }
 

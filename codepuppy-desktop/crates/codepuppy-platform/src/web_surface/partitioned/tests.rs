@@ -664,3 +664,29 @@ fn a_session_of_an_account_that_is_gone_or_that_cannot_be_kept_opens_no_wallet()
     let report = carrier.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
     assert_eq!(report.closed, [], "nothing was left open");
 }
+
+/// macOS has the storages in the home of the account, whatever `HOME` says. A process that was given another
+/// home names none of them, for a fence or to be removed, and does not say that nothing is there.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_process_in_another_home_names_no_storage_of_the_account() {
+    const PLAYS: &str = "CODEPUPPY_STORAGE_TEST_PLAYS";
+    if std::env::var_os(PLAYS).is_some() {
+        let stores = stores(Path::new("/data/Partitions")).map_err(|error| error.kind());
+        println!("plays {:?} {stores:?} {}", native::storage(), native::remove_store([7; 16]));
+        return;
+    }
+    let root = DataRoot::new();
+    fs::create_dir_all(&root.0).unwrap();
+    let test = "web_surface::partitioned::tests::a_process_in_another_home_names_no_storage_of_the_account";
+    let mut other = std::process::Command::new(std::env::current_exe().unwrap());
+    other.args([test, "--exact", "--nocapture"]).env(PLAYS, "").env("HOME", &root.0);
+    let said = |other: &mut std::process::Command| {
+        let output = String::from_utf8(other.output().unwrap().stdout).unwrap();
+        output.lines().find_map(|line| line.split_once("plays ")).unwrap().1.to_owned()
+    };
+    assert_eq!(said(other.env_remove("CFFIXED_USER_HOME")), "None Err(NotFound) false");
+    // Where the system goes by the same home, the folder there is named, and nothing is in it.
+    let named = said(other.env("CFFIXED_USER_HOME", &root.0));
+    assert!(named.starts_with("Some(") && named.contains("/Library/WebKit/") && named.ends_with("Ok([]) true"), "{named}");
+}

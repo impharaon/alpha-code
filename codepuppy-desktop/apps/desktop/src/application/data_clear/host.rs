@@ -77,8 +77,8 @@ impl HostCore {
                         alone = !self.is_writing();
                     }
                     let account = self.account.service().cloned();
-                    let (ticket, root) = (step.ticket, self.cleared_root());
-                    self.queue_clear(ticket, move || step.run(account, &root));
+                    let (ticket, root, writes) = (step.ticket, self.cleared_root(), Arc::clone(&self.kernel.writes));
+                    self.queue_clear(ticket, move || step.run(account, &root, &writes));
                     self.data_clear.clear.wipe_queued(ticket, alone.then_some(self.kernel.submitted));
                 }
                 ClearEffect::WipeHere { leave, running } => {
@@ -137,17 +137,21 @@ impl HostCore {
     }
 
     /// Does on this thread what `leave` allows, once nothing could write any more. `is_done` is whether the
-    /// clear is over with that: whether the credentials went, and nobody lost sight of it before. Off the
-    /// frame only, or without a worker to do it.
+    /// clear is over with that: whether the credentials went, and nobody lost sight of it before. Waits for
+    /// nobody: what is still written stays, and the clear is not done. Off the frame only, or without a worker
+    /// to do it.
     fn clear_here(&mut self, leave: WipeAuthorization, is_done: bool) -> Result<ClearPhase, HostError> {
+        let writes = Arc::clone(&self.kernel.writes);
         let (done, domains) = if leave.level() == ClearLevel::Credentials {
             (is_done, None)
-        } else {
+        } else if let Some(_alone) = writes.shut(Instant::now()) {
             // What was begun since the windows forgot the rest.
             self.leave_data_root(true);
             self.reopen_extensions(self.extensions.source().unopened());
             let Emptied { removed, domains } = self.cleared_root().empty(&leave);
             (removed && is_done, Some(domains))
+        } else {
+            (false, Some(self.cleared_root().read()))
         };
         let phase = self.data_clear.clear.finish(leave, done)?;
         self.show_what_is_left(domains);

@@ -29,7 +29,7 @@ use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
 use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view};
 use crate::composition::local::MemoryContext;
-use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane};
+use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane, WriteGate};
 
 /// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -189,9 +189,10 @@ pub struct SettingsWriter {
 }
 
 impl SettingsWriter {
-    pub fn start(service: Arc<DesktopSettings>) -> SettingsWriter {
+    /// Starts the writer of what lies behind `writes`.
+    pub fn start(service: Arc<DesktopSettings>, writes: Arc<WriteGate>) -> SettingsWriter {
         SettingsWriter {
-            lane: SerialLane::start("codepuppy-settings-writer", QUEUE_CAPACITY),
+            lane: SerialLane::start_behind("codepuppy-settings-writer", QUEUE_CAPACITY, Some(writes)),
             state: Arc::new(Mutex::new(WriterState { service, chain: BTreeMap::new(), context: None })),
             local: Vec::new(),
             seq: 0,

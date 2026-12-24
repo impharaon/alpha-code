@@ -439,6 +439,8 @@ impl HostCore {
     ) -> Result<T, AutomationError> {
         self.finish_jobs();
         self.kernel.redraw();
+        let writes = Arc::clone(&self.kernel.writes);
+        let _writing = writes.enter(|_| {});
         self.own::<AutomationScope>().change(act)
     }
 

@@ -143,8 +143,10 @@ impl SettingsScope {
         app_state: AppStateFileStore,
         memory: Arc<DesktopMemory>,
         diagnostics: &RuntimeDiagnostics,
+        writes: &Arc<WriteGate>,
     ) -> Self {
-        let (writer, memory) = (SettingsWriter::start(Arc::clone(&store)), MemoryWorker::start(memory));
+        let writer = SettingsWriter::start(Arc::clone(&store), Arc::clone(writes));
+        let memory = MemoryWorker::start(memory, Arc::clone(writes));
         diagnostics.watch_lane("settings", writer.gauge());
         diagnostics.watch_lane("memory", memory.gauge());
         Self { store, writer, app_state, memory, memory_scope: MemoryScope::UserPrivate }
@@ -1133,10 +1135,17 @@ mod tests {
         }
     }
 
-    /// The worker of a clear ends while it wipes, and the files go without it. What another lane had done
-    /// for the user until then is heard of only after that, and is not shown again.
+    /// The worker of a clear ends while it wipes, and the files go without it, unless something still runs that
+    /// may write beside that. What another lane had done for the user until then is heard of only after that, and
+    /// is not shown again.
     #[test]
     fn what_was_done_before_a_clear_lost_its_worker_does_not_come_back_with_its_receipt() {
+        for (lane, stays) in [(LaneName::Files, false), (LaneName::Automation, true)] {
+            loses_its_worker_beside(lane, stays);
+        }
+    }
+
+    fn loses_its_worker_beside(lane: LaneName, stays: bool) {
         let root = Root::new("clear-late");
         let ((mut tell, told), (hear, heard)) = (channel(), channel::<()>());
         let terminals = Arc::new(Terminals { until_told: Mutex::new([told].into()), ..Terminals::default() });
@@ -1165,18 +1174,19 @@ mod tests {
             tell.send(()).unwrap();
             tell = next;
         }
-        let late = Job::<SettingsScope>::on(LaneName::Automation, move || {
+        let late = Job::<SettingsScope>::on(lane, move || {
             heard.recv().ok();
             super::super::receipts::nothing()
         });
         host.core.borrow_mut().submit(late.asked_in(window)).unwrap();
         drop(tell);
         until(&|| matches!(host.clear_phase(), ClearPhase::Aborted { .. }));
-        assert_eq!((host.job_error(window), root.is_filled()), (Some(HostError::Interrupted), Some(false)));
-        assert!(tasks() == Some(0) && host.pending_background_jobs() > 0);
+        assert_eq!((host.job_error(window), root.is_filled()), (Some(HostError::Interrupted), Some(stays)));
+        let left = Some(usize::from(stays));
+        assert!(tasks() == left && host.pending_background_jobs() > 0);
         drop(hear);
         host.flush_background();
-        assert_eq!((tasks(), host.pending_background_jobs()), (Some(0), 0), "it ended, and brought nothing back");
+        assert_eq!((tasks(), host.pending_background_jobs()), (left, 0), "it ended, and brought nothing back");
     }
 
     fn hourly(anchor: UtcTimestamp) -> AutomationTask {

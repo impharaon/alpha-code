@@ -86,6 +86,7 @@ use crate::composition::{
 use crate::navigation::{self, Surface};
 use crate::runtime::{
     CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError,
+    WriteGate,
 };
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, Opening, Presented, WindowManager, WindowState, WindowSummary};
@@ -384,7 +385,8 @@ impl DesktopHost {
         let fence = EpochFence { account_epoch: account.epoch(), engine_generation, workspace_id: None };
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
-        let settings = SettingsScope::start(settings, app_state.clone(), memory, &diagnostics);
+        let writes = Arc::<WriteGate>::default();
+        let settings = SettingsScope::start(settings, app_state.clone(), memory, &diagnostics, &writes);
         let models = ModelsScope::start(
             ModelsStart {
                 registration,
@@ -437,7 +439,7 @@ impl DesktopHost {
             views: preview_views,
         };
         let mut core = HostCore {
-            kernel: Kernel::start(diagnostics, clock, ids, locale, timeline),
+            kernel: Kernel::start(diagnostics, writes, clock, ids, locale, timeline),
             start: StagedStart::new(order, credential_files),
             links: DeepLinkQueue::default(),
             windows: WindowManager::default(),

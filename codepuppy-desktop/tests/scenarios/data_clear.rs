@@ -183,6 +183,11 @@ fn go_to_folder(host: &DesktopHost, outside: &Outside, window: WindowId, name: &
     poll_until(host, name, |host| host.chat(window).is_some_and(|chat| chat.directory.as_str() == folder));
 }
 
+/// Whether one of the lanes that write to the data root is the `lane` asked for and waits for a clear to end.
+fn waits_for_the_clear(host: &DesktopHost, lane: &str) -> bool {
+    host.runtime_diagnostics().lane_loads()[lane].is_held
+}
+
 fn is_empty(root: &TempRoot) -> bool {
     fs::read_dir(&root.path).map_or(0, Iterator::count) == 0
 }
@@ -558,6 +563,42 @@ fn a_folder_that_is_left_while_a_clear_removes_is_noted_only_when_nothing_went()
             host.run_due_work();
             host.flush_background();
             assert!(is_empty(&root), "{:?}", files(&root.path).keys());
+        }
+    }
+}
+
+/// What a window saves as the clear begins to remove is not written beside that: it waits until the clear is over
+/// with it. Then it goes with the rest, or is saved when nothing was removed.
+#[test]
+fn a_save_waits_for_the_clear_that_removes_and_never_lands_beside_it() {
+    for stays in [false, true] {
+        let root = TempRoot::new("clear-saves", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let terminals = Arc::<Terminals>::default();
+        let (host, window, _rt) = start(&outside, &root, &terminals);
+        let other = host.open_window(Surface::Settings).window();
+        host.settings_action(window, SettingsAction::SetFontSize(18)).unwrap();
+        host.flush_background();
+        let settings = root.compose().layout.path(LayoutKey::Settings).to_path_buf();
+        let before = fs::read(&settings).unwrap();
+
+        let wipe = hold_the_wipe(&host, window, &terminals);
+        host.settings_action(other, SettingsAction::SetFontSize(19)).unwrap();
+        poll_until(&host, "the writer gets to it", |host| {
+            waits_for_the_clear(host, "settings") || fs::read(&settings).unwrap() != before
+        });
+        assert!(fs::read(&settings).unwrap() == before, "written while the clear removes");
+        terminals.left.store(usize::from(stays), Ordering::SeqCst);
+        wipe.send(()).unwrap();
+        poll_until(&host, "the clear", is_over);
+        host.flush_background();
+        let size = host.settings_snapshot().ui.map(|ui| ui.value.appearance.font_size);
+        if stays {
+            assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+            assert_eq!(size, Some(19));
+        } else {
+            assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+            assert_eq!((size, is_empty(&root)), (Some(14), true));
         }
     }
 }

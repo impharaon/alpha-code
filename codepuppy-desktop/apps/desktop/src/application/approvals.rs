@@ -256,6 +256,8 @@ impl HostCore {
     /// Moves the desk on here when no lane took that. Off the frame only.
     pub(super) fn advance_fence_here(&mut self) {
         if self.approvals.fence_due {
+            let writes = Arc::clone(&self.kernel.writes);
+            let _writing = writes.enter(|_| {});
             let view = self.approvals.fence_advance(Arc::clone(&self.kernel.clock))();
             self.approvals.fence_due = false;
             self.approvals.view = view;

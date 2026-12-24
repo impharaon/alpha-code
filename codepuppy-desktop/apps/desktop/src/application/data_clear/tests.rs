@@ -211,7 +211,7 @@ fn a_wipe_that_finds_something_running_removes_nothing_and_can_be_repeated() {
     let mut clearing = Clearing::new();
     let ticket = clearing.press();
     clearing.begin_wipe(ticket);
-    let effects = clearing.settle(ticket, StepEnded::Kept { domains: None });
+    let effects = clearing.settle(ticket, StepEnded::Kept { subsystem: ClearSubsystem::EngineSidecars, domains: None });
     assert!(matches!(&effects[..], [ClearEffect::Return, ClearEffect::Tell(..)]) && is_told(&effects, None));
     let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
     assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&stopped_at), NOT_STARTED));
@@ -221,7 +221,8 @@ fn a_wipe_that_finds_something_running_removes_nothing_and_can_be_repeated() {
     clearing.around.submitted += 1;
     let effects = clearing.settle(ticket, wiped());
     assert!(matches!(&effects[..], [ClearEffect::Leave { again: true }, ClearEffect::Wipe(step)] if step.again));
-    let effects = clearing.settle(ticket, StepEnded::Kept { domains: Some(first_run()) });
+    let effects = clearing
+        .settle(ticket, StepEnded::Kept { subsystem: ClearSubsystem::BackgroundWriters, domains: Some(first_run()) });
     assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
     assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
 

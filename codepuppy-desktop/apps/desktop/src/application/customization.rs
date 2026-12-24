@@ -668,7 +668,8 @@ impl HostCore {
     /// Runs an extensions change on the UI thread after the worker finished, and publishes it.
     pub(super) fn extensions_inline<T>(&mut self, act: impl FnOnce(&mut ExtensionsHost, &dyn ClockPort) -> T) -> T {
         self.finish_jobs();
-        let clock = Arc::clone(&self.kernel.clock);
+        let (clock, writes) = (Arc::clone(&self.kernel.clock), Arc::clone(&self.kernel.writes));
+        let _writing = writes.enter(|_| {});
         let (result, look) = act_and_look(&self.extensions.host, |host| act(host, clock.as_ref()));
         self.extensions.show(look);
         self.kernel.redraw();

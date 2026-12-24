@@ -117,9 +117,9 @@ pub(super) struct ClearReceipt {
 enum StepEnded {
     /// Whether every engine, terminal and answer under way has ended.
     Quiesced { quiet: bool },
-    /// Something ran again as the wipe began, so it removed nothing. `domains` is what the data root holds if
-    /// an earlier wipe of this clear had emptied it.
-    Kept { domains: Option<Box<ClearedDomains>> },
+    /// Something ran again as the wipe began, so it removed nothing: what is named by `subsystem`. `domains` is
+    /// what the data root holds if an earlier wipe of this clear had emptied it.
+    Kept { subsystem: ClearSubsystem, domains: Option<Box<ClearedDomains>> },
     /// The credentials went, or did not; `emptied` is what became of the data root, if it was to go.
     Wiped { credentials_gone: bool, emptied: Option<Emptied> },
     /// The step was not done, for this reason if it is not that of the clear, or nobody heard its end.
@@ -243,10 +243,10 @@ impl DataClear {
         // Put back by whatever goes on with the clear; without that it is over.
         match ended {
             StepEnded::Quiesced { quiet } => self.quiesced(pressed, quiet, around, effects),
-            StepEnded::Kept { domains } if pressed.is_emptied => self.end(pressed, false, domains, effects),
-            StepEnded::Kept { .. } => {
+            StepEnded::Kept { domains, .. } if pressed.is_emptied => self.end(pressed, false, domains, effects),
+            StepEnded::Kept { subsystem, .. } => {
                 if let Some(leave) = take(&pressed.held) {
-                    self.coordinator.stopped(leave, ClearSubsystem::EngineSidecars).ok();
+                    self.coordinator.stopped(leave, subsystem).ok();
                 }
                 effects.extend([ClearEffect::Return, ClearEffect::Tell(ticket.window, None)]);
             }

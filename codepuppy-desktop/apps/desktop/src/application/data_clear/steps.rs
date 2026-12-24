@@ -90,12 +90,23 @@ impl Quiesce {
 impl Wipe {
     /// Ends what was started since, forgets the credentials of `account` and, for a data clear, empties
     /// `root`. Whoever signed in beside an earlier wipe of this clear is forgotten with the rest. Nothing goes
-    /// while something still runs.
-    pub(super) fn run(self, account: Option<Arc<AccountService>>, root: &ClearedRoot) -> ClearReceipt {
+    /// while something still runs, and nothing is written behind `writes` before this is over.
+    pub(super) fn run(
+        self,
+        account: Option<Arc<AccountService>>,
+        root: &ClearedRoot,
+        writes: &WriteGate,
+    ) -> ClearReceipt {
         std::thread::sleep(self.pause);
-        if !self.running.end(self.until) {
+        let alone = writes.shut(self.until);
+        let runs = if alone.is_none() {
+            Some(ClearSubsystem::BackgroundWriters)
+        } else {
+            (!self.running.end(self.until)).then_some(ClearSubsystem::EngineSidecars)
+        };
+        if let Some(subsystem) = runs {
             let domains = self.again.then(|| root.read());
-            return ClearReceipt { ticket: self.ticket, ended: StepEnded::Kept { domains } };
+            return ClearReceipt { ticket: self.ticket, ended: StepEnded::Kept { subsystem, domains } };
         }
         let credentials_gone = account.is_some_and(|account| account.forget_all_credentials().persisted.is_ok());
         let emptied = match self.held.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {

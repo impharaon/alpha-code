@@ -18,7 +18,7 @@ use codepuppy_workspace::{MemoryEntryId, MemoryError, MemoryProjection, MemorySc
 
 use super::background::TICK_EVERY;
 use crate::composition::local::{DesktopMemory, MemoryContext};
-use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane};
+use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane, WriteGate};
 
 /// Memory jobs that can wait for the worker at once; a full queue refuses instead of blocking.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -132,8 +132,9 @@ pub struct MemoryWorker {
 }
 
 impl MemoryWorker {
-    pub fn start(memory: Arc<DesktopMemory>) -> MemoryWorker {
-        let lane = SerialLane::start("codepuppy-memory-worker", QUEUE_CAPACITY);
+    /// Starts the worker on the memory that lies behind `writes`.
+    pub fn start(memory: Arc<DesktopMemory>, writes: Arc<WriteGate>) -> MemoryWorker {
+        let lane = SerialLane::start_behind("codepuppy-memory-worker", QUEUE_CAPACITY, Some(writes));
         MemoryWorker { lane, memory, context: None, looked: None, local: Vec::new(), seq: 0 }
     }
 
@@ -285,7 +286,7 @@ mod tests {
         let store = ThreadNotingStore::default();
         let memory =
             DesktopMemory::new(MemoryPortsBox(Box::new(store.clone())), SharedClock(Arc::new(SystemClock::new())));
-        let mut worker = MemoryWorker::start(Arc::new(memory));
+        let mut worker = MemoryWorker::start(Arc::new(memory), Arc::default());
         let window = WindowId::new(1);
         let read = MemoryJob {
             purpose: MemoryPurpose::Observe(None),
@@ -349,7 +350,7 @@ mod tests {
         let files = Files::default();
         let memory =
             DesktopMemory::new(MemoryPortsBox(Box::new(files.clone())), SharedClock(Arc::new(SystemClock::new())));
-        let mut worker = MemoryWorker::start(Arc::new(memory));
+        let mut worker = MemoryWorker::start(Arc::new(memory), Arc::default());
         let project = |id| MemoryScope::Project(ProjectId::new(id).unwrap());
         let scopes = [MemoryScope::UserPrivate, project("one"), project("two")];
         for (scope, text) in scopes.iter().zip(["- [x] mine", "- [x] of one", "- [x] of two"]) {

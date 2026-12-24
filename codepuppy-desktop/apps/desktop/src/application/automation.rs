@@ -550,12 +550,14 @@ impl HostCore {
         self.submit(Job::on(LaneName::Automation, work)).is_ok()
     }
 
-    /// Tells the system when the application has to be there, when that changed. The jobs of the system are
-    /// those of the one process of the data root.
+    /// What has the system start the application. Its jobs are those of the one process of the data root.
+    pub(super) fn wakes(&self) -> Option<ScheduledWakes> {
+        self.automation.wakes.clone().filter(|_| self.kernel.instance.is_some())
+    }
+
+    /// Tells the system when the application has to be there, when that changed.
     pub(super) fn tell_when_to_wake(&mut self) -> bool {
-        let Some(wakes) = self.automation.wakes.clone().filter(|_| self.kernel.instance.is_some()) else {
-            return false;
-        };
+        let Some(wakes) = self.wakes() else { return false };
         let Some(turn) = self.automation.view.take_wakes() else { return false };
         let work = move || -> Settle<AutomationScope> {
             turn.answered(wakes.register(&turn.plan));
@@ -2429,6 +2431,45 @@ mod tests {
             assert!(!has(&mut rt, "automation/remark"));
             host.shutdown(PATIENCE);
         }
+    }
+
+    /// Clears the data as the settings page does, and what the system still has when that is over.
+    fn cleared(world: &World, jobs: &Arc<Jobs>) -> (ClearPhase, Vec<WakeTimes>, Option<HostError>) {
+        let host = world.start();
+        host.wake_by(jobs.wakes());
+        let (window, _rt) = open(&host);
+        rest(&host);
+        assert_eq!(jobs.times(), each_hour());
+        host.core.borrow_mut().press_clear(window, ClearLevel::Data).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        // Nobody looks at the schedule again before the process ends.
+        while !matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. }) {
+            assert!(Instant::now() < deadline, "the clear hangs: {:?}", host.clear_phase());
+            host.poll_background();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (host.clear_phase(), jobs.times(), host.job_error(window))
+    }
+
+    /// A7: what is cleared is not started again and again by the system.
+    #[test]
+    fn a_data_clear_is_over_once_the_system_has_no_job_any_more() {
+        let world = World::new("cleared-jobs").with_hourly();
+        let (ended, times, error) = cleared(&world, &Arc::new(Jobs::default()));
+        assert!(matches!(ended, ClearPhase::Completed { .. }), "{ended:?}");
+        assert_eq!((times, error), (Vec::new(), None));
+    }
+
+    #[test]
+    fn a_job_the_system_keeps_is_named_by_the_clear() {
+        let world = World::new("cleared-in-vain").with_hourly();
+        let jobs = Arc::new(Jobs::default());
+        jobs.keep(true);
+        let (ended, times, error) = cleared(&world, &jobs);
+        assert!(matches!(ended, ClearPhase::Aborted { .. }), "{ended:?}");
+        assert_eq!(times, each_hour());
+        let told = said(crate::bindings::status::window_error(&error.unwrap()));
+        assert_eq!(told, "数据已清除，但系统里还留着 Code Puppy 的定时启动，请再清一次");
     }
 
     #[test]

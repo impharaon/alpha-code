@@ -5,10 +5,12 @@
 
 use std::time::{Duration, Instant};
 
-use codepuppy_workspace::WipeAuthorization;
+use codepuppy_workspace::{ClearAbortReason, WipeAuthorization};
 
 use super::steps::{ClearedDomains, ClearedRoot, Emptied, Running};
-use super::{Around, ClearDone, ClearEffect, ClearReceipt, ClearScope, ClearTicket, Left, StepEnded, TERMINALS_WITHIN};
+use super::{
+    Around, ClearDone, ClearEffect, ClearReceipt, ClearScope, ClearTicket, Left, StepEnded, TERMINALS_WITHIN, went,
+};
 use crate::application::*;
 use crate::runtime::ResourceKind;
 
@@ -88,10 +90,10 @@ impl HostCore {
                         if let Some(account) = self.account.service() {
                             account.forget_all_credentials();
                         }
-                        self.clear_here(leave, false).ok();
+                        self.clear_here(leave, Err(ClearAbortReason::WipeFailed)).ok();
                     } else {
                         // Part of it may be gone already, and the rest stays while something may write.
-                        self.data_clear.clear.finish(leave, false).ok();
+                        self.data_clear.clear.finish(leave, Err(ClearAbortReason::WipeFailed)).ok();
                         let left = self.cleared_root().read();
                         self.show_what_is_left(Some(left));
                     }
@@ -139,7 +141,11 @@ impl HostCore {
     /// Does on this thread what `leave` allows, once nothing could write any more. `is_done` is whether the
     /// clear is over with that: whether the credentials went, and nobody lost sight of it before. Off the
     /// frame only, or without a worker to do it.
-    fn clear_here(&mut self, leave: WipeAuthorization, is_done: bool) -> Result<ClearPhase, HostError> {
+    fn clear_here(
+        &mut self,
+        leave: WipeAuthorization,
+        is_done: Result<(), ClearAbortReason>,
+    ) -> Result<ClearPhase, HostError> {
         let (done, domains) = if leave.level() == ClearLevel::Credentials {
             (is_done, None)
         } else {
@@ -147,7 +153,7 @@ impl HostCore {
             self.leave_data_root(true);
             self.reopen_extensions(self.extensions.source().unopened());
             let Emptied { removed, domains } = self.cleared_root().empty(&leave);
-            (removed && is_done, Some(domains))
+            (is_done.and(removed), Some(domains))
         };
         let phase = self.data_clear.clear.finish(leave, done)?;
         self.show_what_is_left(domains);
@@ -210,6 +216,7 @@ impl HostCore {
             packages: self.extensions.source().clone(),
             runtime_snapshot: self.extensions.runtime_snapshot().clone(),
             automations: Arc::clone(self.automation.shared()),
+            wakes: self.wakes(),
             cloud: Arc::clone(self.cloud.host()),
             clock: Arc::clone(&self.kernel.clock),
             diagnostics: Arc::clone(&self.kernel.diagnostics),
@@ -326,6 +333,6 @@ impl DesktopHost {
             }
             core.leave_data_root(false);
         }
-        core.clear_here(authorization, credentials_gone)
+        core.clear_here(authorization, went(credentials_gone))
     }
 }

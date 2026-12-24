@@ -244,7 +244,9 @@ impl DataClear {
         // Put back by whatever goes on with the clear; without that it is over.
         match ended {
             StepEnded::Quiesced { quiet } => self.quiesced(pressed, quiet, around, effects),
-            StepEnded::Kept { domains } if pressed.is_emptied => self.end(pressed, false, domains, effects),
+            StepEnded::Kept { domains } if pressed.is_emptied => {
+                self.end(pressed, Err(ClearAbortReason::WipeFailed), domains, effects);
+            }
             StepEnded::Kept { .. } => {
                 if let Some(leave) = take(&pressed.held) {
                     self.coordinator.stopped(leave, ClearSubsystem::EngineSidecars).ok();
@@ -252,7 +254,7 @@ impl DataClear {
                 effects.extend([ClearEffect::Return, ClearEffect::Tell(ticket.window, None)]);
             }
             StepEnded::Wiped { credentials_gone, emptied: None } => {
-                self.end(pressed, credentials_gone, None, effects);
+                self.end(pressed, went(credentials_gone), None, effects);
             }
             StepEnded::Wiped { emptied: Some(emptied), .. } => self.emptied(pressed, emptied, around, effects),
             StepEnded::Lost(error) => {
@@ -321,18 +323,18 @@ impl DataClear {
             return;
         }
         let Emptied { removed, domains } = emptied;
-        self.end(pressed, removed && alone, Some(domains), effects);
+        self.end(pressed, went(alone).and(removed), Some(domains), effects);
     }
 
-    /// Ends `pressed`, `done` or not, and has every window show what is left.
+    /// Ends `pressed`, `done` or with what is left of it, and has every window show that.
     fn end(
         &mut self,
         pressed: PressedClear,
-        done: bool,
+        done: Result<(), ClearAbortReason>,
         domains: Option<Box<ClearedDomains>>,
         effects: &mut Vec<ClearEffect>,
     ) {
-        let done = take(&pressed.held).is_some_and(|leave| self.finish(leave, done).is_ok()) && done;
+        let done = done.is_ok() & take(&pressed.held).is_some_and(|leave| self.finish(leave, done).is_ok());
         effects.push(ClearEffect::Show { domains, running: pressed.running });
         if !done {
             effects.push(ClearEffect::Tell(pressed.window, None));
@@ -349,7 +351,11 @@ impl DataClear {
     }
 
     /// Ends the clear `leave` was given for.
-    fn finish(&mut self, leave: WipeAuthorization, done: bool) -> Result<ClearPhase, ClearError> {
+    fn finish(
+        &mut self,
+        leave: WipeAuthorization,
+        done: Result<(), ClearAbortReason>,
+    ) -> Result<ClearPhase, ClearError> {
         self.coordinator.finish(leave, done).cloned()
     }
 
@@ -359,6 +365,11 @@ impl DataClear {
             self.answers_shut = None;
         }
     }
+}
+
+/// What a clear says of a part that went, or did not.
+const fn went(is_gone: bool) -> Result<(), ClearAbortReason> {
+    if is_gone { Ok(()) } else { Err(ClearAbortReason::WipeFailed) }
 }
 
 fn take(held: &HeldWipe) -> Option<WipeAuthorization> {

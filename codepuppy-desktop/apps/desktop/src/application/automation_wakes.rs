@@ -72,6 +72,17 @@ impl ScheduledWakes {
         done
     }
 
+    /// Has the system start the application no more. Whether it has none of its jobs by then, which it is
+    /// asked: a removal that says it worked is not what a clear goes by.
+    pub(crate) fn clear(&self) -> bool {
+        self.register(&WakePlan::default()).ok();
+        match self.port.registered() {
+            Ok(left) => left.is_empty(),
+            // This system never had one.
+            Err(failure) => failure == SystemFailure::Unsupported,
+        }
+    }
+
     fn jobs(&self, plan: &WakePlan) -> Vec<WakeJob> {
         let at = (!plan.at.is_empty()).then(|| (AT_TIMES, WakeTimes::At(plan.at.iter().copied().collect())));
         let again = plan.every.map(|minutes| (AGAIN, WakeTimes::Every { minutes }));
@@ -197,7 +208,7 @@ fn times_of(cron: &Cron) -> Vec<WakeTime> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(super) mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use codepuppy_automation::{CatchUpPolicy, LocalTime, OverlapPolicy};
     use codepuppy_contracts::entities::AutomationId;
@@ -325,6 +336,8 @@ pub(super) mod tests {
     pub(in crate::application) struct Jobs {
         has: Mutex<Vec<WakeJob>>,
         refuses: Mutex<Option<SystemFailure>>,
+        /// It says that it dropped a job and has it all the same.
+        keeps: AtomicBool,
         /// How often it was asked for something.
         asked: AtomicUsize,
     }
@@ -352,6 +365,10 @@ pub(super) mod tests {
             self.asked.load(Ordering::SeqCst)
         }
 
+        pub(in crate::application) fn keep(&self, keeps: bool) {
+            self.keeps.store(keeps, Ordering::SeqCst);
+        }
+
         pub(in crate::application) fn refuse(&self, refusal: Option<SystemFailure>) {
             *self.refuses.lock().unwrap() = refusal;
         }
@@ -369,6 +386,9 @@ pub(super) mod tests {
         }
 
         fn remove(&self, name: &WakeName) -> Result<(), SystemFailure> {
+            if self.keeps.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             self.has.lock().unwrap().retain(|job| job.name != *name);
             Ok(())
         }

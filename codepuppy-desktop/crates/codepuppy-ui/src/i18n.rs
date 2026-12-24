@@ -381,6 +381,10 @@ messages! {
         zh: "还有任务没停下来，没有清除任何内容，请稍后重试",
         en: "Something is still running, so nothing was cleared. Try again shortly."
     }
+    SettingsClearWakesLeft = "settings.clear.wakes-left" {
+        zh: "数据已清除，但系统里还留着 Code Puppy 的定时启动，请再清一次",
+        en: "The data was cleared, but the system still starts Code Puppy on a schedule. Clear again."
+    }
     SettingsClearIncomplete = "settings.clear.incomplete" {
         zh: "没有清完，剩下的内容还在这台电脑上，请再清一次",
         en: "Not everything was cleared. The rest is still on this computer. Clear again."

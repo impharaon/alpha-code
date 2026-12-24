@@ -94,7 +94,7 @@ fn first_run() -> Box<ClearedDomains> {
 }
 
 fn wiped() -> StepEnded {
-    StepEnded::Wiped { credentials_gone: true, emptied: Some(Emptied { removed: true, domains: first_run() }) }
+    StepEnded::Wiped { credentials_gone: true, emptied: Some(Emptied { removed: Ok(()), domains: first_run() }) }
 }
 
 /// Whether the last of `effects` tells the window that pressed: `error`, or what the clear stopped at.
@@ -171,7 +171,7 @@ fn a_lost_step_ends_the_clear_and_wipes_only_with_a_leave() {
     let mut effects = clearing.settle(ticket, StepEnded::Lost(Some(HostError::Interrupted)));
     assert!(effects.len() == 2 && is_told(&effects, Some(&HostError::Interrupted)));
     let ClearEffect::WipeHere { leave, .. } = effects.remove(0) else { panic!("part of it may be gone already") };
-    clearing.clear.finish(leave, false).unwrap();
+    clearing.clear.finish(leave, Err(ClearAbortReason::WipeFailed)).unwrap();
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
     clearing.press();
 }

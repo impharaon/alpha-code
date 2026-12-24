@@ -1266,6 +1266,7 @@ impl World {
                 cloud: service(),
                 ..ProcessEndpointOverrides::default()
             },
+            environment_keys: Vec::new(),
             user_files: UserFiles::default(),
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;

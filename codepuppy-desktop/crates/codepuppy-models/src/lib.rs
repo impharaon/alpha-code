@@ -31,7 +31,7 @@ pub use catalog_wire::{
     BYOK_ADAPTERS, ByokAdapter, ByokCatalogEntryV2, ByokCatalogV2, ByokModelV2, CatalogWireError, MinPlan, Modality,
     ModelCapabilities, ModelLimits, ModelTraits, ModelTraitsIndex, PlatformCatalogV4, PlatformModelV4, PricingDisplay,
     PricingMultiplier, ProviderProtocol, applied_platform_catalog, assemble_model_catalog, byok_adapter,
-    decode_byok_catalog_v2, decode_model_catalog_v4, model_traits_index, project_byok_providers,
+    decode_byok_catalog_v2, decode_model_catalog_v4, model_traits_index, packaged_byok_catalog, project_byok_providers,
 };
 pub use custom_providers::{
     BaseUrlRejection, CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError,
@@ -248,6 +248,8 @@ pub enum Command {
     /// A platform catalog was fetched or read back: its models and their picker facts replace the
     /// ones before, and nothing else changes ([`CatalogFacts::with_platform`]).
     PlatformCatalogArrived(PlatformCatalogV4),
+    /// A list of direct providers was fetched. One that is not newer than the one in force changes nothing.
+    ByokCatalogArrived(ByokCatalogV2),
     /// What an earlier run stored was read at the start. It fills in only what this run does not know yet.
     StoredModelsArrived(StoredModels),
     /// The user's new-chat default model, parsed with [`preferred_model_ref`].

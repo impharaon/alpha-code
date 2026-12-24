@@ -5,11 +5,12 @@
 
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use codepuppy_account::{
     AccountService, ByokKeyStatus, ByokKeyTable, Command as AccountCommand, Edition, EndpointInputs, EndpointSet,
-    EnvironmentTier, EnvironmentsV1, ModelAccess, PlatformPurposeScope, Ports, ProcessEndpointOverrides,
-    RouteSelection, TokenPurpose,
+    EnvironmentKey, EnvironmentTier, EnvironmentsV1, ModelAccess, PlatformPurposeScope, Ports,
+    ProcessEndpointOverrides, RouteSelection, TokenPurpose,
 };
 use codepuppy_cloud::CloudRoute;
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
@@ -21,7 +22,10 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_models::{RegisteredFor, StoredModels, applied_platform_catalog, byok_adapter};
 use codepuppy_permissions::partitions::{account_partition, policy_account};
 use codepuppy_permissions::rules::AccountPartition;
-use codepuppy_platform::{CatalogFetchError, CloudCredentialPort, EndpointSource, PlatformModelCatalog};
+use codepuppy_platform::{
+    CatalogFetchError, CloudCredentialPort, EndpointSource, PlatformModelCatalog, ProbeFailure, ProbeTarget,
+    ServiceProbe,
+};
 use codepuppy_storage::{CredentialFileStore, CustomProvidersFileStore, read_raw};
 
 use super::PlatformWriteHardening;
@@ -54,45 +58,54 @@ fn stored_keys(ports: &dyn Ports) -> ByokKeyTable {
 
 /// The account domain of one host, bound when the host is assembled.
 #[derive(Default)]
-pub struct AccountLink(OnceLock<AccountFactsSource>);
+pub struct AccountLink {
+    account: OnceLock<AccountFactsSource>,
+    /// The names the keys of providers have in the environment, with what this process found there.
+    environment_keys: Vec<EnvironmentKey>,
+}
 
 impl AccountLink {
+    pub fn with_keys_in(environment_keys: Vec<EnvironmentKey>) -> Self {
+        Self { environment_keys, ..Self::default() }
+    }
+
     /// Binds the account domain. The first one stays: a host has one account domain for its life. From
     /// here on a key can be edited, which a start that restores the stored ones later has not read yet.
     pub fn bind(&self, source: AccountFactsSource) {
         source.service.read_stored_keys_with(stored_keys);
-        self.0.set(source).ok();
+        source.service.look_for_keys_in(self.environment_keys.clone());
+        self.account.set(source).ok();
     }
 
     /// The access token of the route's own purpose, only while `epoch` is the current account.
     fn token(&self, epoch: AccountEpoch, purpose: TokenPurpose) -> Option<Redacted<String>> {
-        let lease = self.0.get()?.service.credential_for(purpose).ok()?;
+        let lease = self.account.get()?.service.credential_for(purpose).ok()?;
         (lease.epoch == epoch).then_some(lease.token.access_token)
     }
 
     /// The signed-in account's own endpoints: process pins, then the settings document's, then the
     /// login discovery, then the locked registry.
     fn route(&self) -> Option<RouteSelection> {
-        let account = self.0.get()?;
+        let account = self.account.get()?;
         let manual = account.manual_endpoints();
         account.service.resolve_endpoints(&account.process, &manual).ok()
     }
 
     /// Who is signed in while `epoch` is the current one's; `None` when nobody is.
     pub fn account_id(&self, epoch: AccountEpoch) -> Option<AccountId> {
-        let current = self.0.get()?.service.snapshot();
+        let current = self.account.get()?.service.snapshot();
         current.account.filter(|_| current.epoch == epoch)
     }
 
     /// Whose rules what works for the user now goes by.
     pub fn policy_partition(&self) -> AccountPartition {
-        account_partition(self.0.get().and_then(|account| account.service.snapshot().account).as_ref())
+        account_partition(self.account.get().and_then(|account| account.service.snapshot().account).as_ref())
     }
 
     /// What an engine started for the account of `epoch` calls models with; `None` once another
     /// account is the current one. A host without an account domain has nothing to call them with.
     pub fn model_access(&self, epoch: AccountEpoch) -> Option<ModelAccess> {
-        let Some(account) = self.0.get() else { return Some(ModelAccess::default()) };
+        let Some(account) = self.account.get() else { return Some(ModelAccess::default()) };
         let manual = account.manual_endpoints();
         account.service.model_access(epoch, &account.process, &manual).ok()
     }
@@ -100,7 +113,7 @@ impl AccountLink {
     /// Which providers have a key, and the revision of everything models are called with. It names no
     /// key, so a page may show it.
     pub fn byok_status(&self) -> ByokKeyStatus {
-        self.0.get().map(|account| account.service.byok_status()).unwrap_or_default()
+        self.account.get().map(|account| account.service.byok_status()).unwrap_or_default()
     }
 
     /// Seals `api_key` as the key of `provider` (a built-in one by display id, or a custom endpoint) and
@@ -116,7 +129,7 @@ impl AccountLink {
     }
 
     fn edit_byok(&self, edit: AccountCommand) -> Result<ByokKeyStatus, HostError> {
-        let account = self.0.get().ok_or(HostError::AccountUnavailable)?;
+        let account = self.account.get().ok_or(HostError::AccountUnavailable)?;
         account.service.apply(edit)?;
         Ok(account.service.byok_status())
     }
@@ -136,7 +149,7 @@ impl AccountLink {
         let endpoints = CustomProvidersFileStore::new(layout, Arc::new(PlatformWriteHardening)).read_document();
         StoredModels {
             custom: endpoints.ok().flatten().and_then(|document| custom_list_of(&document, &keyed).ok()),
-            configured_byok: self.0.get().map(|_| configured),
+            configured_byok: self.account.get().map(|_| configured),
             ..StoredModels::of_catalogs(platform.as_deref(), byok.as_deref())
         }
     }
@@ -148,7 +161,7 @@ impl AccountLink {
     /// is never called from a frame. Until the stored credentials were restored nobody is signed in and
     /// no provider has a key.
     pub fn registers_for(&self, layout: &ResolvedDataLayout) -> RegisteredFor {
-        let account = self.0.get().and_then(|account| account.service.snapshot().account);
+        let account = self.account.get().and_then(|account| account.service.snapshot().account);
         let account = account.and_then(|account| Some(policy_account(&account)?.key().to_owned()));
         let bytes = |key| match read_raw(layout.path(key)) {
             Ok(RawReadOutcome::Bytes(bytes)) => bytes,
@@ -179,7 +192,7 @@ impl AccountLink {
     /// account service, and the service of each provider the user has a key of. The cloud and its
     /// tools are the host's own to call (ADR-055#cloud), so they are not among them.
     pub fn engine_addresses(&self) -> Vec<String> {
-        let Some(account) = self.0.get() else { return Vec::new() };
+        let Some(account) = self.account.get() else { return Vec::new() };
         let route = self.route();
         let sets = route.iter().flat_map(|route| [Some(&route.preferred), route.direct_fallback.as_ref()]).flatten();
         let platform = sets.flat_map(|set| [&set.web, &set.platform, &set.account]).map(ToString::to_string);
@@ -201,7 +214,7 @@ pub struct SignInEndpoints(pub Arc<AccountLink>);
 
 impl EndpointSource for SignInEndpoints {
     fn endpoints(&self, edition: Option<Edition>) -> Option<EndpointSet> {
-        let account = self.0.0.get()?;
+        let account = self.0.account.get()?;
         let manual = account.manual_endpoints();
         let inputs = EndpointInputs {
             tier: account.tier,
@@ -237,22 +250,37 @@ const fn platform_purpose(route: CloudRoute) -> Option<PlatformPurposeScope> {
     }
 }
 
-/// Where the models the platform offers come from.
+/// Where the models a user can choose come from. None of it is called from a frame.
 pub trait CatalogFeedPort: Send + Sync {
-    /// The platform catalog as the account of `epoch` sees it. Never called from a frame.
+    /// The platform catalog as the account of `epoch` sees it.
     fn fetch(&self, epoch: AccountEpoch) -> Result<Vec<u8>, CatalogFetchError>;
+
+    /// The providers a user can bring a key of, which are the same for everybody.
+    fn fetch_providers(&self) -> Result<Vec<u8>, CatalogFetchError>;
+
+    /// How long the service of `target` takes to answer with its key.
+    fn ask_service(&self, target: ProbeTarget) -> Result<Duration, ProbeFailure>;
 }
 
-/// The platform catalog, read with the credential the account calls models with.
+/// The lists of the platform, the first of them read with the credential the account calls models with.
 pub struct AccountCatalog {
     pub catalog: PlatformModelCatalog,
     pub account: Arc<AccountLink>,
+    pub services: ServiceProbe,
 }
 
 impl CatalogFeedPort for AccountCatalog {
     fn fetch(&self, epoch: AccountEpoch) -> Result<Vec<u8>, CatalogFetchError> {
         let purpose = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
         self.catalog.fetch(self.account.token(epoch, purpose).ok_or(CatalogFetchError::Unauthorized)?)
+    }
+
+    fn fetch_providers(&self) -> Result<Vec<u8>, CatalogFetchError> {
+        self.catalog.fetch_providers()
+    }
+
+    fn ask_service(&self, target: ProbeTarget) -> Result<Duration, ProbeFailure> {
+        self.services.ask(target)
     }
 }
 

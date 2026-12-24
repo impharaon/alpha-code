@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use codepuppy_account::{EnvironmentTier, GatewayError, ProcessEndpointOverrides};
+use codepuppy_account::{EnvironmentKey, EnvironmentTier, GatewayError, ProcessEndpointOverrides};
 use codepuppy_automation::AutomationEnginePort;
 use codepuppy_cloud::CloudTransportPort;
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WindowId};
@@ -35,9 +35,9 @@ use codepuppy_platform::{
     EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, ManagedWebSurfaceCarrier,
     MasterKey, MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway, PlatformCloudTransport,
     PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs,
-    PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, SignInClient, SystemBrowserOpener,
-    SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError,
-    WebSurfaceHandle, own_executable, packaged_resources,
+    PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, ServiceProbe, SignInClient,
+    SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier,
+    WebSurfaceError, WebSurfaceHandle, own_executable, packaged_resources,
 };
 use codepuppy_preview::{OfficeFormat, PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
@@ -61,7 +61,7 @@ use super::{
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
 use crate::application::{PreviewViewsPort, UserFiles};
-use crate::bindings::account::{AccountGateway, process_endpoints};
+use crate::bindings::account::{AccountGateway, environment_keys, process_endpoints};
 use crate::runtime::RuntimeDiagnostics;
 use crate::runtime::resource_registry::DataRootKey;
 
@@ -87,6 +87,8 @@ pub struct HostSeams {
     /// without a network.
     pub egress_listener: Option<Arc<dyn EgressListener>>,
     pub process_endpoints: ProcessEndpointOverrides,
+    /// The names the keys of providers have in the environment, with what this process found there.
+    pub environment_keys: Vec<EnvironmentKey>,
     /// The user's folders and the applications that open their files.
     pub user_files: UserFiles,
 }
@@ -119,7 +121,8 @@ impl HostSeams {
             browser: Arc::new(SystemBrowserOpener::default()),
             engine: Some(engine),
             egress_listener: Some(egress),
-            process_endpoints: process_endpoints(read_variable),
+            process_endpoints: process_endpoints(&read_variable),
+            environment_keys: environment_keys(&read_variable),
             user_files: UserFiles { system: Some(Arc::new(SystemFiles::default())), default_folder: None },
         })
     }
@@ -767,18 +770,20 @@ pub fn production_ports(
         engine,
         egress_listener,
         process_endpoints,
+        environment_keys,
         user_files,
     } = seams;
     let watch = |seam| Arc::new(Watched { seam, diagnostics: Arc::clone(&diagnostics) }) as Arc<dyn SystemFilesPort>;
     let user_files = UserFiles { system: user_files.system.map(watch), ..user_files };
     let http: Arc<dyn HttpExchangePort> = Arc::new(Watched { seam: http, diagnostics: Arc::clone(&diagnostics) });
     let browser: Arc<dyn BrowserOpener> = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
-    let link = Arc::new(AccountLink::default());
+    let link = Arc::new(AccountLink::with_keys_in(environment_keys));
     let sign_in = Arc::new(SignInEndpoints(Arc::clone(&link)));
     let gateway = PlatformAccountGateway::new(Arc::clone(&http), Arc::clone(&browser), sign_in, sign_in_client());
     let routes = CloudRouteTable::desktop_baseline();
     let uploads = Arc::new(UploadShelf::default());
     let catalog = PlatformModelCatalog::new(Arc::clone(&http), link.clone());
+    let services = ServiceProbe::new(Arc::clone(&http));
     let cloud = PlatformCloudTransport::new(Arc::clone(&http), link.clone(), link.clone(), routes, uploads.clone());
     // The one engine there is, for conversations and automation runs alike, leaves through one proxy.
     let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
@@ -848,7 +853,7 @@ pub fn production_ports(
         diagnostics,
         web_surfaces: Arc::new(web_surfaces),
         browser,
-        catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link) }),
+        catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link), services }),
         uploads,
         pty: Arc::new(terminals(
             composition.layout.clone(),

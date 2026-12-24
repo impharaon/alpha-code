@@ -538,6 +538,7 @@ impl Outside {
             engine: Some(self.engine.clone()),
             egress_listener: None,
             process_endpoints: ProcessEndpointOverrides::default(),
+            environment_keys: Vec::new(),
             user_files: UserFiles::default(),
         }
     }

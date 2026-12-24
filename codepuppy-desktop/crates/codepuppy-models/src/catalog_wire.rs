@@ -643,6 +643,25 @@ pub fn decode_byok_catalog_v2(text: &str) -> Result<ByokCatalogV2, CatalogWireEr
     Ok(ByokCatalogV2 { catalog_version: wire.catalog_version, published_at: wire.published_at, providers })
 }
 
+/// The list of direct providers this build comes with, for the time before a newer one was fetched.
+pub fn packaged_byok_catalog() -> Option<ByokCatalogV2> {
+    decode_byok_catalog_v2(include_str!("../assets/byok-catalog.json")).ok().map(ByokCatalogV2::with_adapters_only)
+}
+
+impl ByokCatalogV2 {
+    /// Without the providers this build has no adapter for: no key of theirs could go anywhere.
+    fn with_adapters_only(mut self) -> Self {
+        self.providers.retain(|provider| byok_adapter(provider.id.as_str()).is_some());
+        self
+    }
+
+    /// This list as it is taken in the place of `current`; `None` when it is not newer than that one.
+    pub fn in_place_of(self, current: Option<&Self>) -> Option<Self> {
+        let is_newer = current.is_none_or(|current| self.catalog_version > current.catalog_version);
+        is_newer.then(|| self.with_adapters_only())
+    }
+}
+
 // ── projection onto the resolution inputs ───────────────────────────────────────────────────
 
 /// BYOK catalog providers that have a built-in adapter, with their per-model variant names.

@@ -60,8 +60,9 @@ pub use hardening::{
 pub use network::{
     BrowserError, BrowserOpener, CatalogFetchError, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable,
     CurlHttpsClient, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
-    LoopbackHttpClient, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ReconcileEndpoint,
-    SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort, user_proxy,
+    LoopbackHttpClient, ModelApi, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ProbeFailure,
+    ProbeTarget, ReconcileEndpoint, RequestError, ServiceProbe, SignInClient, SystemBrowserOpener, SystemHttpClient,
+    TransportFailure, UploadSourcePort, user_proxy,
 };
 pub use packaging::{
     LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, own_executable, packaged_resources,

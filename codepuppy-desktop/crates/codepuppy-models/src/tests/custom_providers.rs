@@ -158,6 +158,7 @@ fn service(registered: Vec<EngineModelRef>, local_keyed: &[&str]) -> Chat {
             catalog: Some(catalog()),
             configured_providers: Vec::new(),
             local_keyed_byok_providers: local_keyed.iter().map(|p| pid(p)).collect(),
+            ..CatalogFacts::default()
         }))
         .unwrap();
     models.apply(Command::AccountFactsArrived(signed_out())).unwrap();

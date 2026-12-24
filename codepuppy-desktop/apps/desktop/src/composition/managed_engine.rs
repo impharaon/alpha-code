@@ -55,7 +55,9 @@ use codepuppy_engine::{
 use codepuppy_extensions::decoder::{KernelError, KernelErrorCode, decode_package};
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::supervisor::TripReason;
-use codepuppy_models::{applied_platform_catalog, byok_adapter, decode_model_catalog_v4};
+use codepuppy_models::{
+    applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, packaged_byok_catalog,
+};
 use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_permissions::rules::AccountPartition;
@@ -931,12 +933,25 @@ struct Opened {
     directories: Vec<CanonicalDirectory>,
 }
 
-/// The models an engine is started with (`codepuppy-applied-catalog.json`). Of the direct providers it
-/// takes those it was built with, as this document names none.
+/// The models an engine is started with (`codepuppy-applied-catalog.json`). Without a list of the direct
+/// providers it takes those it was built with, which are the ones this application comes with.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct AppliedCatalog<P> {
     generation: u64,
     platform: Option<P>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    byok: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    byok_source: Option<&'static str>,
+}
+
+/// The list of direct providers a fetch kept in `bytes`, when it is newer than the one this application
+/// comes with.
+fn fetched_providers(bytes: &[u8]) -> Option<Value> {
+    let kept = decode_byok_catalog_v2(std::str::from_utf8(bytes).ok()?).ok()?;
+    kept.in_place_of(packaged_byok_catalog().as_ref())?;
+    serde_json::from_slice(bytes).ok()
 }
 
 /// What the installed packages mean for an engine that starts now, read from the same snapshot the
@@ -1274,10 +1289,10 @@ impl ManagedEngineActivator {
         }
     }
 
-    /// Writes the platform's models as the engine of `generation` gets to know them. An engine reads them
-    /// as it starts, from a copy of its own: the kept catalog may be replaced by a fetch meanwhile
-    /// (`pinAppliedCatalog` of `codepuppy-live-allowlist.ts`). Without a catalog it knows none of them; the
-    /// providers it comes with are its own.
+    /// Writes the platform's models and the direct providers as the engine of `generation` gets to know them.
+    /// An engine reads them as it starts, from a copy of its own: the kept lists may be replaced by a fetch
+    /// meanwhile (`pinAppliedCatalog` of `codepuppy-live-allowlist.ts`). Without a catalog it knows none of the
+    /// platform's.
     fn pin_catalog(&self, generation: EngineGeneration) -> Result<(), StartFailure> {
         let kept = self.layout.path(LayoutKey::LiveModels);
         let catalog = match read_raw(kept) {
@@ -1292,7 +1307,12 @@ impl ManagedEngineActivator {
         let fetched = format_iso_utc(UtcTimestamp::from_epoch_millis(fetched.unwrap_or_default()));
         let platform = catalog.as_ref().map(|catalog| applied_platform_catalog(catalog, &fetched));
         let unwritten = || StartFailure::clean("engine-catalog-unwritable");
-        let applied = serde_json::to_vec(&AppliedCatalog { generation: generation.get(), platform });
+        let byok = match read_raw(self.layout.path(LayoutKey::ByokCatalog)) {
+            Ok(RawReadOutcome::Bytes(bytes)) => fetched_providers(&bytes),
+            Ok(RawReadOutcome::Missing) | Err(_) => None,
+        };
+        let byok_source = byok.is_some().then_some("remote");
+        let applied = serde_json::to_vec(&AppliedCatalog { generation: generation.get(), platform, byok, byok_source });
         let (path, hardening) = (self.layout.path(LayoutKey::AppliedCatalog), &PlatformWriteHardening);
         write_durable(path, &applied.map_err(|_| unwritten())?, Confidentiality::Ordinary, hardening)
             .map_err(|_| unwritten())

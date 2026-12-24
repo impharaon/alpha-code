@@ -285,6 +285,7 @@ pub fn catalog() -> CatalogFacts {
         }),
         configured_providers: Vec::new(),
         local_keyed_byok_providers: vec![ProviderId::new(BYOK).unwrap()],
+        ..CatalogFacts::default()
     }
 }
 

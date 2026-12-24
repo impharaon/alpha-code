@@ -2423,6 +2423,7 @@ mod tests {
                 engine: Some(Arc::new(Handle(Arc::clone(&engine)))),
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
+                environment_keys: Vec::new(),
                 user_files: UserFiles::default(),
             };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
@@ -2548,6 +2549,7 @@ mod tests {
             }),
             configured_providers: Vec::new(),
             local_keyed_byok_providers: vec![ProviderId::new(BYOK).unwrap()],
+            ..CatalogFacts::default()
         };
         let models = registered.iter().map(|(provider, model)| reference(provider, model)).collect();
         let facts = EngineModelsSnapshot { generation: GENERATION, facts: EngineModelFacts::Ready(models) };

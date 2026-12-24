@@ -327,13 +327,50 @@ impl ByokKeyTable {
     }
 }
 
-/// Which providers the user has a key of, and nothing of the keys themselves.
+/// Where the key of a provider is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeySource {
+    /// The user saved it here.
+    Saved,
+    /// It stands in the environment, under the name the provider has for it.
+    Environment,
+}
+
+/// What may be said of a key: enough for its owner to know which one it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyMark {
+    pub source: KeySource,
+    /// Its last four characters. One that has no more than those is told by two dots instead.
+    pub end: String,
+}
+
+impl KeyMark {
+    pub(crate) fn of(source: KeySource, key: &Redacted<String>) -> Self {
+        let characters: Vec<char> = key.expose_secret().chars().collect();
+        let end = characters.len().checked_sub(4).filter(|before| *before > 0);
+        Self { source, end: end.map_or_else(|| String::from("••"), |before| characters[before..].iter().collect()) }
+    }
+}
+
+/// The name a provider's key may stand under in the environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentKey {
+    pub provider: ProviderId,
+    /// Looked up in the environment file of this data root.
+    pub name: EnvSecretName,
+    /// What the environment of the process had there as the application started. It goes before the file.
+    pub exported: Option<Redacted<String>>,
+}
+
+/// Which providers the user has a key of, and nothing of the keys themselves but their marks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ByokKeyStatus {
     /// The revision this is true of; a status of a lower one is out of date.
     pub revision: CredentialRevision,
     /// Built-in providers by display id (`deepseek`) and custom endpoints by their own.
     pub configured: BTreeSet<ProviderId>,
+    /// Of each of them which key it is.
+    pub marks: BTreeMap<ProviderId, KeyMark>,
 }
 
 /// Names that load code into a starting process, switch TLS verification off or flip a

@@ -222,6 +222,7 @@ impl HostCore {
     fn show_cleared(&mut self, domains: ClearedDomains) {
         let ClearedDomains { engine, custom, approvals, extensions, automation } = domains;
         self.release_terminals();
+        self.workspace.forget_last_folder();
         self.models_cleared(engine, custom);
         self.approvals_cleared(approvals);
         self.extensions_cleared(extensions);

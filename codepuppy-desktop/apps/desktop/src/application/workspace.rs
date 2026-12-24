@@ -237,6 +237,11 @@ pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateComma
 }
 
 impl WorkspaceScope {
+    /// The data root was emptied, and which folder the windows went to last goes with it.
+    pub(super) fn forget_last_folder(&self) {
+        self.service.take_unstored_folder();
+    }
+
     pub(super) fn start(parts: WorkspaceStart, fence: &EpochFence) -> Self {
         let WorkspaceStart { folders, pty, roots, default_directory, disk, app_state, authority, reader, views } =
             parts;
@@ -723,8 +728,11 @@ impl HostCore {
     }
 
     /// Hands the last folder to the folder lane, which stores it for the next start. A lane that is full
-    /// is asked again on the next poll.
+    /// is asked again on the next poll, and so it is once a clear is over: until then it may remove what is stored.
     fn store_last_folder(&mut self) {
+        if self.data_clear.is_running() {
+            return;
+        }
         let Some(folder) = self.workspace.service.take_unstored_folder() else { return };
         let (store, stored) = (self.workspace.app_state.clone(), folder.clone());
         let write = move || {
@@ -1513,8 +1521,8 @@ impl HostCore {
         // While a clear removes what is stored this waits: nobody asked for it.
         if !self.data_clear.is_running() {
             self.restore_last_folder();
-            self.store_last_folder();
         }
+        self.store_last_folder();
         for window in self.windows.ids() {
             self.own::<WorkspaceScope>().follow_preview(window);
             self.follow_region(window);

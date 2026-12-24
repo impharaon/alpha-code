@@ -167,6 +167,22 @@ fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     found
 }
 
+/// Another window of `host` on `surface`, in the folder `name` beside the one the others are in.
+fn window_beside(host: &DesktopHost, outside: &Outside, name: &str, surface: Surface) -> (WindowId, Drawn) {
+    let (window, rt) = open_drawn(host, surface);
+    go_to_folder(host, outside, window, name);
+    (window, rt)
+}
+
+/// Has `window` open the folder `name` and waits until it is there.
+fn go_to_folder(host: &DesktopHost, outside: &Outside, window: WindowId, name: &str) {
+    let folder = fs::canonicalize(&outside.folder.path).unwrap().join(name);
+    fs::create_dir_all(&folder).unwrap();
+    let folder = folder.to_str().unwrap().to_owned();
+    host.workspace_action(window, WorkspaceAction::OpenDirectory { path: folder.clone() }).unwrap();
+    poll_until(host, name, |host| host.chat(window).is_some_and(|chat| chat.directory.as_str() == folder));
+}
+
 fn is_empty(root: &TempRoot) -> bool {
     fs::read_dir(&root.path).map_or(0, Iterator::count) == 0
 }
@@ -510,4 +526,38 @@ fn a_clear_that_left_something_behind_takes_it_the_next_time() {
     assert!(kept.join("one").exists());
 
     assert!(matches!(clear(&host, window), ClearPhase::Completed { .. }) && is_empty(&root));
+}
+
+/// Which folder a window went to or left last is written by itself. While a clear removes, that waits: it goes
+/// with what is removed, and is written when nothing was.
+#[test]
+fn a_folder_that_is_left_while_a_clear_removes_is_noted_only_when_nothing_went() {
+    for stays in [false, true] {
+        let root = TempRoot::new("clear-folder", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let terminals = Arc::<Terminals>::default();
+        let (host, window, _rt) = start(&outside, &root, &terminals);
+        let (other, _drawn) = window_beside(&host, &outside, "other", Surface::Settings);
+        let is_noted =
+            || files(&root.path).into_values().any(|bytes| String::from_utf8_lossy(&bytes).contains("/other\""));
+        poll_until(&host, "the note of the folder", |host| is_noted() && host.pending_background_jobs() == 0);
+
+        let wipe = hold_the_wipe(&host, window, &terminals);
+        let before = files(&root.path);
+        host.workspace_action(other, WorkspaceAction::CloseWorkspace).unwrap();
+        poll_until(&host, "all but the clear", |host| host.pending_background_jobs() == 1);
+        assert!(files(&root.path) == before, "written while the clear removes");
+        terminals.left.store(usize::from(stays), Ordering::SeqCst);
+        wipe.send(()).unwrap();
+        poll_until(&host, "the clear", is_over);
+        if stays {
+            assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+            poll_until(&host, "the note of what was left", |_| !is_noted());
+        } else {
+            assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+            host.run_due_work();
+            host.flush_background();
+            assert!(is_empty(&root), "{:?}", files(&root.path).keys());
+        }
+    }
 }

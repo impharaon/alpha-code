@@ -24,5 +24,18 @@ thiserror = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 rune-objc = { workspace = true, features = ["foundation", "app-kit", "core-graphics"] }
 
-[lints]
-workspace = true
+# It draws in a real window, which the main thread of a process does.
+[[test]]
+name = "native_web_views"
+path = "../../tests/integration/native_web_views.rs"
+harness = false
+
+# The lints of the workspace, but for `unsafe_code`: `web_surface::webkit` alone may call the system's web view.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+await_holding_lock = "deny"

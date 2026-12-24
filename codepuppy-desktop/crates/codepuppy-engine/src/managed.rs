@@ -200,6 +200,12 @@ pub struct EngineLost {
 pub trait SidecarHost: Send + Sync {
     fn receive(&self, call: SidecarCall);
 
+    /// The process of an engine was started, as the leader of a tree of its own, and was told nothing yet:
+    /// until this returns it does nothing.
+    fn process_started(&self, pid: u32) {
+        let _ = pid;
+    }
+
     /// The engine opened a stream. A host that takes none cancels it, which dropping it does.
     fn stream_opened(&self, stream: EngineStreamChannel) {
         drop(stream);
@@ -619,6 +625,7 @@ impl ManagedEngineSupervisor {
         else {
             return Err(StartError::Launch(io::ErrorKind::BrokenPipe));
         };
+        self.host.process_started(child.pid());
         let (link, calls) = Link::open(spec.generation, Pipes { stdin, stdout, stderr })?;
         // Before anyone else can see the process, so nothing reaches the engine ahead of its start.
         link.start(command)?;

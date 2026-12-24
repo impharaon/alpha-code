@@ -3,7 +3,7 @@
 //!
 //! What needs an engine takes two steps. The engine, which the conversations share, is waited for on the
 //! engine lane, in short turns between the reads of that lane, so a slow start holds up no window, no
-//! approval and no conversation. The run is recorded, staged and steered on the host lane, in order
+//! approval and no conversation. The run is recorded, staged and steered on the automation lane, in order
 //! with every other ledger change. The application holds the engine, never a window: closing the
 //! window a run was started from changes nothing.
 
@@ -158,7 +158,7 @@ impl HostCore {
         result
     }
 
-    /// Queues an automation change on the host lane; a lane that cannot take it refuses it by name.
+    /// Queues an automation change on its lane; a lane that cannot take it refuses it by name.
     /// `held` is given back once the change is made.
     fn automation_job(&mut self, job: AutomationJob, held: Option<EngineHold>) -> Result<(), HostError> {
         let AutomationJob { window, change, settled } = job;
@@ -168,7 +168,7 @@ impl HostCore {
             let view = core.automations().view();
             core.automation.view = view;
         };
-        self.submit_lane_work_or(window, LaneName::Host, read_back, move || -> HostApply {
+        self.submit_lane_work_or(window, LaneName::Automation, read_back, move || -> HostApply {
             let (result, view) = {
                 let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
                 let result = change(&mut host, ids.as_ref(), clock.as_ref());
@@ -444,6 +444,8 @@ impl HostCore {
 
     /// Hands the next turn of the schedule to the background, when there is something to do.
     fn poll_schedule(&mut self, woke: bool) -> bool {
+        // What is due is the business of the one process of the data root.
+        let Some(owner) = self.root_ownership() else { return false };
         let Some((turn, need)) = self.automation.view.take_turn(self.clock.as_ref(), woke) else { return false };
         if need != ScheduleNeed::Ledger && !self.start.account_known() {
             // An engine is not started signed out only because nobody looked who is signed in. What
@@ -453,7 +455,7 @@ impl HostCore {
         let awaited = self.automation.view.awaited_cloud_jobs().into_iter();
         let abandoned: BTreeSet<CloudJobId> = awaited.filter(|job| !self.cloud_job_followed(job)).collect();
         let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
-            host.run_schedule(&abandoned, ids, clock)
+            host.run_schedule(&owner, &abandoned, ids, clock)
         };
         let settled = move |core: &mut HostCore, result: Result<(), AutomationError>| {
             if let Err(error) = result {
@@ -684,9 +686,12 @@ impl DesktopHost {
         self.core.borrow_mut().automation_job(job, None)
     }
 
-    /// Starts every due automation slot and waits for it, so never from a frame.
+    /// Starts every due automation slot and waits for it, so never from a frame. A host that is not the one
+    /// of its data root starts none.
     pub fn tick_automations(&self) -> Result<usize, HostError> {
-        Ok(self.core.borrow_mut().automation_inline(|host, ids, clock| host.tick(ids, clock))?)
+        let mut core = self.core.borrow_mut();
+        let Some(owner) = core.root_ownership() else { return Ok(0) };
+        Ok(core.automation_inline(|host, ids, clock| host.tick(&owner, ids, clock))?)
     }
 
     /// Moves a run forward: a staged prompt is steered once the ledger says it is staged.
@@ -1361,8 +1366,29 @@ mod tests {
             }
         }
 
+        /// This process as the one of the data root, once the desktop before has gone.
+        fn claim(&self) -> RunningInstance {
+            let options = crate::LaunchOptions {
+                mode: crate::LaunchMode::Window,
+                data_root: Some(std::env::temp_dir().join(&self.name)),
+                workspace: None,
+                deep_links: Vec::new(),
+            };
+            match crate::claim_data_root(&options).unwrap() {
+                codepuppy_platform::InstanceClaim::First(instance) => instance,
+                taken => panic!("another desktop runs: {taken:?}"),
+            }
+        }
+
         /// The desktop, started over what is on disk. No window is open and nothing is restored yet.
         fn start(&self) -> DesktopHost {
+            let host = self.assembled();
+            host.answer_launches(self.claim());
+            host
+        }
+
+        /// The same before it has the data root.
+        fn assembled(&self) -> DesktopHost {
             let root = std::env::temp_dir().join(&self.name);
             let data_root = DataRootKey::of_path(&root);
             let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
@@ -1627,6 +1653,25 @@ mod tests {
             }
         }
         assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
+    #[test]
+    fn a_due_slot_is_left_to_the_process_that_has_the_data_root() {
+        let world = World::new("not-its-own").with_hourly();
+        let host = world.assembled();
+        let plan = BackgroundPlan { id: String::from("schedule"), revision: 1 };
+        assert_eq!(host.resume_background_schedule(&plan), BackgroundResume::Resumed);
+        world.clock.advance_millis(HOUR);
+        for _ in 0..50 {
+            host.on_system_wake();
+            host.poll_automation_schedule();
+        }
+        assert_eq!((host.tick_automations(), runs(&host).len()), (Ok(0), 0));
+        assert_eq!(world.inbox().counts(), (0, 0, 0));
+
+        host.answer_launches(world.claim());
+        drive(&host, "the run", runs_now);
+        assert_eq!(runs(&host).len(), 1);
     }
 
     #[test]

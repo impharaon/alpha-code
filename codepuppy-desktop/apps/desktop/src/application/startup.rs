@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
+use codepuppy_platform::RootOwnership;
 use codepuppy_storage::CredentialFileStore;
 
 use super::*;
@@ -197,14 +198,14 @@ impl HostCore {
     /// take the work either.
     pub(super) fn restore_before(&mut self, lane: LaneName) -> Result<(), TaskSubmitError> {
         match lane {
-            LaneName::Host => {
-                self.restore_schedule()?;
-                self.restore_extensions()
-            }
+            LaneName::Host => self.restore_extensions(),
+            LaneName::Automation => self.restore_schedule(),
             LaneName::Account => self.restore_account(),
-            LaneName::Prompt
+            LaneName::Decision
+            | LaneName::Prompt
             | LaneName::Control
             | LaneName::Cloud
+            | LaneName::Files
             | LaneName::Folder
             | LaneName::Engine
             | LaneName::ConnectorSignIn
@@ -237,7 +238,12 @@ impl HostCore {
         Ok(())
     }
 
-    /// Reads the automations and reconciles unfinished runs read-only, on the host lane.
+    /// The proof that this process is the one of the data root; `None` for a host that only looks at it.
+    pub(super) fn root_ownership(&self) -> Option<RootOwnership> {
+        self.instance.as_ref().map(|instance| instance.ownership().clone())
+    }
+
+    /// Reads the automations and reconciles unfinished runs read-only, on the automation lane.
     fn restore_schedule(&mut self) -> Result<(), TaskSubmitError> {
         if !self.start.schedule_due {
             return Ok(());
@@ -316,7 +322,7 @@ impl HostCore {
         self.restore_cloud();
     }
 
-    /// The parts of the host lane, restored here when the lane cannot take them. Off the frame only.
+    /// Both ledgers, restored here when their lanes cannot take them. Off the frame only.
     pub(super) fn finish_ledgers(&mut self) {
         self.restore_schedule().ok();
         self.restore_extensions().ok();
@@ -407,7 +413,7 @@ impl DesktopHost {
         }
         let drawn = std::mem::replace(&mut core.start.trigger, (ActivationPolicy::OnEvent, ActivationReason::Recovery));
         core.restore_schedule().ok();
-        let ended = core.tasks.finish();
+        let ended = core.automation_jobs.finish();
         core.absorb_jobs(ended);
         let scheduled = core.automations().has_enabled_schedule();
         if scheduled {
@@ -508,5 +514,44 @@ impl DesktopHost {
     /// What reading and reusing the capability snapshot cost so far.
     pub fn capability_counters(&self) -> CacheCounters {
         self.core.borrow().capabilities.counters()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::entities::CanonicalDirectory;
+    use codepuppy_platform::{InstanceClaim, claim_root};
+    use codepuppy_ui::host::Env;
+
+    use crate::HostEnvironment;
+    use crate::bootstrap::{LaunchMode, LaunchOptions, application, claim_data_root};
+    use crate::windows::WINDOW_SIZE;
+
+    /// What the program makes of a data root once it has it, at its start or in the place of a process that
+    /// stood still.
+    #[test]
+    fn the_application_opens_in_the_folder_of_its_launch_with_every_link() {
+        let name = HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let root = std::env::temp_dir().join(format!("cp-application-{}", name.as_str()));
+        let project = root.with_extension("project");
+        let options = LaunchOptions {
+            mode: LaunchMode::Window,
+            data_root: Some(root.clone()),
+            workspace: Some(project.clone()),
+            deep_links: vec![String::from("codepuppy://settings?section=memory")],
+        };
+        let InstanceClaim::First(instance) = claim_data_root(&options).unwrap() else { panic!("nobody runs there") };
+        let later = [String::from("codepuppy://chat?prompt=hi"), String::from("codepuppy://chat/../etc")];
+        // Nothing is drawn, so nothing of this computer is used.
+        let runtime =
+            application(&options, &later, instance).unwrap().headless_runtime(WINDOW_SIZE, Env::new(false, 2.0));
+        let host = runtime.state.host();
+        assert_eq!(host.pending_deep_links(), 2, "a refused link takes no other with it");
+        let project = CanonicalDirectory::new(project.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(host.core.borrow().workspace.default_directory, Some(project));
+        drop(runtime);
+        // The place stays taken until the process has ended.
+        assert!(claim_root(&root).unwrap().is_none());
     }
 }

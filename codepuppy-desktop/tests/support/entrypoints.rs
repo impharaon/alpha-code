@@ -42,7 +42,8 @@ use codepuppy_engine::{
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
 use codepuppy_platform::{
-    EgressTarget, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, SystemHttpClient, TransportFailure,
+    EgressTarget, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, RunningInstance, SystemHttpClient,
+    TransportFailure,
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
@@ -1002,6 +1003,11 @@ impl World {
 
     /// The same with another engine.
     pub fn compose_with(&self, engine: Arc<dyn EngineActivatorPort>) -> ComposedHost {
+        self.compose_on(engine, self.root.claim())
+    }
+
+    /// The same for the claim the engine was made for.
+    pub fn compose_on(&self, engine: Arc<dyn EngineActivatorPort>, instance: RunningInstance) -> ComposedHost {
         let service = || Some(self.platform.url.clone());
         let (clock, ids) = (self.clock.clone(), self.ids.clone());
         let desk =
@@ -1024,7 +1030,7 @@ impl World {
             },
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-        compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams).unwrap()
+        compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams, instance).unwrap()
     }
 
     /// The Production host as the application starts it in the user's folder.

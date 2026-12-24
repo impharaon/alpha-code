@@ -2029,8 +2029,11 @@ mod tests {
                 process_endpoints: system.process_endpoints,
             };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+            codepuppy_platform::prepare_channel_root(&root.layout()).unwrap();
+            let claim = codepuppy_platform::claim_instance(&root.0, &Default::default(), Duration::ZERO).unwrap();
+            let codepuppy_platform::InstanceClaim::First(instance) = claim else { panic!("another host runs") };
             let mut composed =
-                compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+                compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
             composed.environment.catalog_feed = None;
             composed.environment.cloud_transport = None;
             composed.desktop_host(config(&root, account(false, false, true), CatalogFacts::default()))

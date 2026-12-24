@@ -907,7 +907,9 @@ fn a_job_an_engine_starts_belongs_to_the_run_whose_session_asked_for_it() {
     let mut environment = outside(&website, StartOrder::BeforeFirstFrame, false);
     let anchor = environment.clock.now_utc();
     environment.automation_engine = Some(inbox.clone());
-    let rt = signed_in_at(&composition.desktop_host(signed_out_config(), environment), &website);
+    let host = composition.desktop_host(signed_out_config(), environment);
+    host.answer_launches(root.claim());
+    let rt = signed_in_at(&host, &website);
     let host = host_of(&rt);
     let id = AutomationId::new("nightly").unwrap();
     let task = AutomationTask {

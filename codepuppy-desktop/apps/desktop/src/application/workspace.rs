@@ -315,7 +315,7 @@ impl HostCore {
         Ok(outcome)
     }
 
-    /// Converts a verified document into its pages on the folder lane. A pane that shows something
+    /// Converts a verified document into its pages on the files lane. A pane that shows something
     /// else by then ignores what comes back, and the job itself stops early.
     fn convert_document(&mut self, job: codepuppy_preview::OfficeConversionJob) -> Result<(), TaskSubmitError> {
         let (window, request, source_digest) = (job.window, job.request, job.source_digest);
@@ -335,10 +335,10 @@ impl HostCore {
             });
             Box::new(move |core, _, _| core.preview(answer).err())
         };
-        self.submit_lane_work_or(Some(window), LaneName::Folder, put_back, convert)
+        self.submit_lane_work_or(Some(window), LaneName::Files, put_back, convert)
     }
 
-    /// Decodes the pixels of a verified image on the folder lane, as [`Self::convert_document`] does a
+    /// Decodes the pixels of a verified image on the files lane, as [`Self::convert_document`] does a
     /// document.
     fn decode_picture(&mut self, job: codepuppy_preview::PictureJob) -> Result<(), TaskSubmitError> {
         let window = job.window;
@@ -350,7 +350,7 @@ impl HostCore {
             let answer = picture_of(&job, picture);
             Box::new(move |core, _, _| core.preview(answer).err())
         };
-        self.submit_lane_work_or(Some(window), LaneName::Folder, put_back, decode)
+        self.submit_lane_work_or(Some(window), LaneName::Files, put_back, decode)
     }
 
     fn apply_preview(

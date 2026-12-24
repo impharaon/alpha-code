@@ -83,7 +83,8 @@ use crate::composition::{
 };
 use crate::navigation::{self, Surface};
 use crate::runtime::{
-    CapabilityCache, LaneOutcome, Receipt, ReceiptTag, RuntimeDiagnostics, SerialLane, TaskSubmitError,
+    CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, Receipt, ReceiptTag, RuntimeDiagnostics, SerialLane,
+    TaskSubmitError,
 };
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, CustomizationWindow, Opening, Presented, WindowManager, WindowState, WindowSummary};
@@ -307,13 +308,6 @@ impl ApprovalsView {
     }
 }
 
-/// The published copies of the facts the background lane changes, read together on the worker.
-struct HostViews {
-    approvals: ApprovalsView,
-    automation: AutomationView,
-    extensions: ExtensionsView,
-}
-
 /// What a background job is for. The host keeps it until the job ends, so a job whose worker ended
 /// first still settles.
 enum HostJob {
@@ -348,45 +342,86 @@ enum HostJob {
     Work { lane: LaneName, on_abort: Option<HostAbort> },
 }
 
-/// The background lanes. Work of one lane runs in order; no lane waits for another.
+/// The background lanes. Work of one lane runs in order; no lane waits for another. What writes one
+/// document, or moves one generation on, stays in one lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LaneName {
+    /// Short commits to the stores of this computer.
     Host,
+    /// Approvals, the generation the desk decides under and the rules that are kept for good.
+    Decision,
+    /// The automations ledger. A run that starts may wait here for its engine.
+    Automation,
     Prompt,
     /// What is asked of a turn that runs: it never waits for a prompt on its way.
     Control,
     Account,
     Cloud,
+    /// Files are read and converted for the preview here, however large they are.
+    Files,
     /// Folders are looked up here: a volume that does not answer holds up nothing else.
     Folder,
     Engine,
     /// Waits for a user who signs in with a connector's service, or closed that page: nothing else
     /// may wait with it.
     ConnectorSignIn,
-    /// Packages are fetched, checked and unpacked here, however long that takes. Their commit is the host
-    /// lane's.
+    /// Packages are fetched, checked and unpacked here, however long that takes, and what else a plugin
+    /// needs of the outside is done here. Its ledger is written on the host lane, afterwards.
     ExtensionIo,
 }
 
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work.
-    const ALL: [LaneName; 9] = [
+    const ALL: [LaneName; 12] = [
         Self::Host,
+        Self::Decision,
+        Self::Automation,
         Self::Prompt,
         Self::Control,
         Self::Account,
         Self::Cloud,
+        Self::Files,
         Self::Folder,
         Self::Engine,
         Self::ConnectorSignIn,
         Self::ExtensionIo,
     ];
+
+    /// What the lane is called where its load is reported.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Decision => "decision",
+            Self::Automation => "automation",
+            Self::Prompt => "prompt",
+            Self::Control => "control",
+            Self::Account => "account",
+            Self::Cloud => "cloud",
+            Self::Files => "files",
+            Self::Folder => "folder",
+            Self::Engine => "engine",
+            Self::ConnectorSignIn => "connector-sign-in",
+            Self::ExtensionIo => "extension-io",
+        }
+    }
+
+    /// Starts the lane, counted in `diagnostics` from now on.
+    fn start(self, diagnostics: &RuntimeDiagnostics) -> SerialLane<HostOutcome, JobTicket> {
+        let lane = SerialLane::start(&format!("codepuppy-{}-worker", self.name()), DEFAULT_CAPACITY);
+        // A turn can always be stopped, however much else is asked of the engine.
+        let lane = if self == Self::Control { lane.keeping(CONTROL_RESERVE) } else { lane };
+        diagnostics.watch_lane(self.name(), lane.gauge());
+        lane
+    }
 }
+
+/// Places of the control lane that only the stop of a turn may use.
+const CONTROL_RESERVE: usize = 16;
 
 impl HostJob {
     /// What talks to the engine, the browser and token endpoint, or the cloud never holds up the
-    /// local changes of the host lane.
+    /// local changes of the host lane, and no two of them each other.
     const fn lane(&self) -> LaneName {
         match self {
             // A transcript may start the engine first, as a prompt may, and is withdrawn after it.
@@ -404,14 +439,17 @@ impl HostJob {
             Self::Folder => LaneName::Folder,
             Self::SessionRead { .. } => LaneName::Engine,
             Self::Work { lane, .. } => *lane,
-            Self::CustomProviders { .. }
-            | Self::Models
-            | Self::Approval
-            | Self::FenceAdvance
-            | Self::Automation
-            | Self::Extensions
-            | Self::PreviewRead { .. } => LaneName::Host,
+            Self::Approval | Self::FenceAdvance => LaneName::Decision,
+            Self::Automation => LaneName::Automation,
+            Self::PreviewRead { .. } => LaneName::Files,
+            Self::CustomProviders { .. } | Self::Models | Self::Extensions => LaneName::Host,
         }
+    }
+
+    /// Whether the job stops a turn. It gets through while the lane is full of other requests, and there is
+    /// one of it for each turn that runs.
+    const fn stops_a_turn(&self) -> bool {
+        matches!(self, Self::Control(EngineControl::Interrupt { .. }))
     }
 }
 
@@ -421,9 +459,9 @@ enum HostOutcome {
     CustomProviders { seq: u64, written: Result<CustomProvidersV1, MutationFailure<CustomProvidersDocumentError>> },
     /// An approval decision (policy rule, fence grant, journal and engine reply).
     Approval { result: Result<Option<ApprovalReceipt>, ApprovalError>, view: Box<ApprovalsView> },
-    /// The approval desk is under the current fence. Everything queued before it has landed, so the
-    /// views it read are the facts receipts of the earlier fence were not allowed to publish.
-    FenceAdvanced(Box<HostViews>),
+    /// The approval desk is under the current fence. Every decision queued before it has landed, so the
+    /// view it read holds what receipts of the earlier fence were not allowed to publish.
+    FenceAdvanced(Box<ApprovalsView>),
     /// An automation change written to its ledger.
     Automation { result: Result<(), AutomationError>, view: AutomationView },
     /// A change written to the extensions ledger, its runtime snapshot published; `removed` is the
@@ -667,9 +705,13 @@ struct HostCore {
     settings: Arc<DesktopSettings>,
     /// Settings actions run on this lane, off the frame and input path.
     settings_writer: SettingsWriter,
-    /// Approval decisions, custom endpoint saves, automation and extensions ledger changes and
-    /// preview reads run on this lane, off the frame and input path.
+    /// Custom endpoint saves and extensions ledger changes run on this lane, off the frame and input
+    /// path.
     tasks: SerialLane<HostOutcome, JobTicket>,
+    /// Approval decisions, the fence advances of the desk and the changes of its saved rules.
+    decisions: SerialLane<HostOutcome, JobTicket>,
+    /// Automation ledger changes, the start of a run among them.
+    automation_jobs: SerialLane<HostOutcome, JobTicket>,
     /// Prompt sends and their read-only checks run on this lane: an engine that answers slowly holds
     /// up neither the frame nor the jobs above, which engine events wait for.
     prompts: SerialLane<HostOutcome, JobTicket>,
@@ -681,6 +723,8 @@ struct HostCore {
     accounts: SerialLane<HostOutcome, JobTicket>,
     /// The restore of the pending cloud runs.
     clouds: SerialLane<HostOutcome, JobTicket>,
+    /// Files are read and converted for the preview on this lane.
+    files: SerialLane<HostOutcome, JobTicket>,
     /// The folders windows open are looked up on this lane.
     folders: SerialLane<HostOutcome, JobTicket>,
     /// The reads that follow from what the engine reports: a long history holds up no prompt and no
@@ -688,8 +732,8 @@ struct HostCore {
     engine_reads: SerialLane<HostOutcome, JobTicket>,
     /// The sign-ins with the services of connectors.
     connector_sign_ins: SerialLane<HostOutcome, JobTicket>,
-    /// The files of the packages that are being installed.
-    package_files: SerialLane<HostOutcome, JobTicket>,
+    /// The files of the packages that are being installed, and what else a plugin needs of the outside.
+    extension_io: SerialLane<HostOutcome, JobTicket>,
     /// How much work the lanes were ever given; a data clear tells by it whether anything ran beside
     /// its last wipe.
     submitted: u64,
@@ -863,6 +907,9 @@ impl DesktopHost {
         let settings_writer = SettingsWriter::start(Arc::clone(&settings));
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
+        let memory = MemoryWorker::start(memory);
+        diagnostics.watch_lane("settings", settings_writer.gauge());
+        diagnostics.watch_lane("memory", memory.gauge());
         let app = ApplicationScope {
             app_state,
             wiper,
@@ -870,7 +917,7 @@ impl DesktopHost {
             answers_shut: None,
             wiped_at: None,
             deep_links: DeepLinkQueue::default(),
-            memory: MemoryWorker::start(memory),
+            memory,
             memory_scope: MemoryScope::UserPrivate,
         };
         let account_scope = AccountScope {
@@ -939,15 +986,18 @@ impl DesktopHost {
             app,
             settings,
             settings_writer,
-            tasks: SerialLane::start("codepuppy-host-worker", crate::runtime::DEFAULT_CAPACITY),
-            prompts: SerialLane::start("codepuppy-prompt-worker", crate::runtime::DEFAULT_CAPACITY),
-            controls: SerialLane::start("codepuppy-control-worker", crate::runtime::DEFAULT_CAPACITY),
-            accounts: SerialLane::start("codepuppy-account-worker", crate::runtime::DEFAULT_CAPACITY),
-            clouds: SerialLane::start("codepuppy-cloud-worker", crate::runtime::DEFAULT_CAPACITY),
-            folders: SerialLane::start("codepuppy-folder-worker", crate::runtime::DEFAULT_CAPACITY),
-            engine_reads: SerialLane::start("codepuppy-engine-reader", crate::runtime::DEFAULT_CAPACITY),
-            connector_sign_ins: SerialLane::start("codepuppy-connector-sign-in", crate::runtime::DEFAULT_CAPACITY),
-            package_files: SerialLane::start("codepuppy-package-files", crate::runtime::DEFAULT_CAPACITY),
+            tasks: LaneName::Host.start(&diagnostics),
+            decisions: LaneName::Decision.start(&diagnostics),
+            automation_jobs: LaneName::Automation.start(&diagnostics),
+            prompts: LaneName::Prompt.start(&diagnostics),
+            controls: LaneName::Control.start(&diagnostics),
+            accounts: LaneName::Account.start(&diagnostics),
+            clouds: LaneName::Cloud.start(&diagnostics),
+            files: LaneName::Files.start(&diagnostics),
+            folders: LaneName::Folder.start(&diagnostics),
+            engine_reads: LaneName::Engine.start(&diagnostics),
+            connector_sign_ins: LaneName::ConnectorSignIn.start(&diagnostics),
+            extension_io: LaneName::ExtensionIo.start(&diagnostics),
             submitted: 0,
             ticker: None,
             instance: None,

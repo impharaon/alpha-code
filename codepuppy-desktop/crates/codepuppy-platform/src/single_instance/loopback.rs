@@ -21,16 +21,21 @@ pub(super) struct LoopbackDoor {
 impl LoopbackDoor {
     /// The door called `name`. The temporary directory of a Windows user is their own.
     #[cfg(not(unix))]
+    #[allow(clippy::unnecessary_wraps)]
     pub(super) fn of(_root: &Path, name: &str) -> io::Result<Self> {
-        Self::within(&std::env::temp_dir().join("codepuppy-instances"), name)
+        Ok(Self::within(&std::env::temp_dir().join("codepuppy-instances"), name))
     }
 
-    pub(super) fn within(folder: &Path, name: &str) -> io::Result<Self> {
-        if !folder.is_dir() {
-            std::fs::create_dir_all(folder)?;
-            restrict_directory_to_owner(folder)?;
+    pub(super) fn within(folder: &Path, name: &str) -> Self {
+        Self { folder: folder.to_owned(), name: name.to_owned() }
+    }
+
+    pub(super) fn ready(&self) -> io::Result<()> {
+        if !self.folder.is_dir() {
+            std::fs::create_dir_all(&self.folder)?;
+            restrict_directory_to_owner(&self.folder)?;
         }
-        Ok(Self { folder: folder.to_owned(), name: name.to_owned() })
+        Ok(())
     }
 
     /// The note: the port and the secret, with a space between them.
@@ -43,13 +48,17 @@ impl Door for LoopbackDoor {
     type Listener = TcpListener;
     type Stream = TcpStream;
 
-    fn lock_target(&self) -> io::Result<File> {
+    fn lock_target(&self) -> io::Result<Option<File>> {
         // Not every system can lock a directory.
         let path = self.folder.join(format!("{}.lock", self.name));
-        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+        let kept = self
+            .ready()
+            .and_then(|()| OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path));
+        Ok(kept.ok())
     }
 
     fn open(&self) -> io::Result<(TcpListener, Vec<u8>)> {
+        self.ready()?;
         self.remove();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let secret = mint_token(&OsSecretSource)?.into_secret();
@@ -80,5 +89,10 @@ impl Door for LoopbackDoor {
 
     fn remove(&self) {
         std::fs::remove_file(self.note()).ok();
+    }
+
+    fn notes(&self) -> io::Result<PathBuf> {
+        self.ready()?;
+        Ok(self.folder.join(format!("{}.children", self.name)))
     }
 }

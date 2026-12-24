@@ -697,5 +697,6 @@ fn a_link_on_the_command_line_lands_before_the_first_frame() {
     assert_eq!(summary.settings_section, Some(SettingsSectionTab::Memory));
     assert_eq!(summary.refused_links, 1, "the malformed link was refused, not queued");
     assert!(summary.elements > 0);
-    assert!(!root.path.exists(), "a headless run reads; it writes nothing");
+    let written = std::fs::read_dir(&root.path).unwrap().count();
+    assert_eq!(written, 0, "a headless run without anything stored reads; it writes nothing");
 }

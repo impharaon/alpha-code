@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 
 use codepuppy_contracts::entities::RequestId;
@@ -19,6 +19,7 @@ use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_ui::{DiagnosticLabel, StartupTimeline};
 
 use super::resource_registry::{AcquireError, ResourceKind};
+use super::task_supervisor::{LaneGauge, LaneLoad};
 
 /// Reasons whose activations are counted on their own, apart from what the user's current action
 /// needed (`runtime-benchmarks.json` `separateReasons`, RX-01).
@@ -153,6 +154,7 @@ struct Entries {
     stops: BTreeMap<StopReason, u64>,
     milestones: BTreeMap<StartupMilestone, MonotonicInstant>,
     permission_contexts: VecDeque<u64>,
+    lanes: BTreeMap<&'static str, Arc<LaneGauge>>,
 }
 
 /// The runtime's diagnostics. Shared by the registry, the capability cache and the host.
@@ -204,6 +206,16 @@ impl RuntimeDiagnostics {
     /// (`permissionContext` in `runtime-benchmarks.json`).
     pub fn permission_contexts(&self) -> Vec<u64> {
         self.lock().permission_contexts.iter().copied().collect()
+    }
+
+    /// Counts the background lane called `name` from now on.
+    pub fn watch_lane(&self, name: &'static str, gauge: Arc<LaneGauge>) {
+        self.lock().lanes.insert(name, gauge);
+    }
+
+    /// Where the work of every background lane is now, by the name of the lane.
+    pub fn lane_loads(&self) -> BTreeMap<&'static str, LaneLoad> {
+        self.lock().lanes.iter().map(|(name, gauge)| (*name, gauge.load())).collect()
     }
 
     /// Records one start of a registry resource.

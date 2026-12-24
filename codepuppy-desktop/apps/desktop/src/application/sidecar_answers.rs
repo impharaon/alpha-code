@@ -646,9 +646,19 @@ impl HostCore {
         }
     }
 
-    /// Shows what engines were told since the last look. The ledgers are read on the host lane, in
-    /// order with every other change of them. Returns whether anything changed already.
+    /// Shows what engines were told since the last look. Returns whether anything changed already.
     pub(super) fn show_answered(&mut self) -> bool {
+        self.reread_ledgers();
+        let account = self.answered.account.swap(false, Ordering::SeqCst);
+        if account {
+            self.publish_account();
+        }
+        account
+    }
+
+    /// Reads the ledgers again that are not what the windows show any more, each on its own lane and in
+    /// order with every other change of it. Returns whether a lane could not take that now.
+    pub(super) fn reread_ledgers(&mut self) -> bool {
         let notes = Arc::clone(&self.answered);
         if notes.extensions.swap(false, Ordering::SeqCst) {
             let host = Arc::clone(&self.extensions.host);
@@ -667,11 +677,26 @@ impl HostCore {
         if notes.automations.swap(false, Ordering::SeqCst) {
             notes.automations.fetch_or(!self.reread_automations(), Ordering::SeqCst);
         }
-        let account = notes.account.swap(false, Ordering::SeqCst);
-        if account {
-            self.publish_account();
+        notes.extensions.load(Ordering::SeqCst) || notes.automations.load(Ordering::SeqCst)
+    }
+
+    /// What the windows show of the ledgers is of an earlier identity: both are read again.
+    pub(super) fn outdate_ledgers(&mut self) {
+        self.answered.extensions.store(true, Ordering::SeqCst);
+        self.answered.automations.store(true, Ordering::SeqCst);
+        self.reread_ledgers();
+    }
+
+    /// [`Self::reread_ledgers`] on this thread, for lanes that take nothing any more. Off the frame only.
+    pub(super) fn read_ledgers_here(&mut self) {
+        if self.answered.extensions.swap(false, Ordering::SeqCst) {
+            let view = self.extensions_host().view();
+            self.show_extensions(view);
         }
-        account
+        if self.answered.automations.swap(false, Ordering::SeqCst) {
+            let view = self.automations().view();
+            self.automation.view = view;
+        }
     }
 }
 

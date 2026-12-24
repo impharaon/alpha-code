@@ -534,7 +534,8 @@ impl Machine {
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let layout = world.root.layout();
-        let activator = Arc::new(ManagedEngineActivator::new(&layout, &roots, config).unwrap());
+        let instance = world.root.claim();
+        let activator = Arc::new(ManagedEngineActivator::new(&layout, &roots, config, instance.ownership()).unwrap());
         let (clock, ids) = (Arc::clone(&self.clock), world.ids.clone());
         let desk = EgressDesk::new(world.root.compose().policy, clock, ids, world.upstream.clone(), [7; 16]);
         // Two starts of one computer never mint the same id.
@@ -557,7 +558,7 @@ impl Machine {
                 ..ProcessEndpointOverrides::default()
             },
         };
-        let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams).unwrap();
+        let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();
         (composed.desktop_host(world.config(None)), activator)
     }
 

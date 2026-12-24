@@ -1309,8 +1309,8 @@ mod approvals {
 /// The activator is the one of Production, on a real process that speaks the engine's protocol.
 mod launch_inputs {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use codepuppy_account::{AccountIdentity, CredentialTable, RestoredAccount, StoredAuth};
@@ -1334,7 +1334,7 @@ mod launch_inputs {
         EngineApproval, EngineLiveNotification, EngineReadError, ManagedLimits, ManagedNodeRuntime, UnattendedDelivery,
     };
     use codepuppy_permissions::partitions::partition_of;
-    use codepuppy_platform::SystemClock;
+    use codepuppy_platform::{RunningInstance, SystemClock};
     use codepuppy_session::timeline::HistorySnapshot;
     use serde_json::{Value, json};
 
@@ -1379,6 +1379,8 @@ mod launch_inputs {
         root: TempRoot,
         app: PathBuf,
         activator: Arc<ManagedEngineActivator>,
+        /// The claim it was made for, until there is a host.
+        instance: Mutex<Option<RunningInstance>>,
         generation: AtomicU64,
     }
 
@@ -1422,8 +1424,11 @@ mod launch_inputs {
                 ManagedEngineConfig { install, home: Some(app.join("home")), limits, memory_inject_disabled: false }
                     .switched_by(read_variable);
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-            let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
-            Self { root, app, activator, generation: AtomicU64::new(1) }
+            let instance = root.claim();
+            let activator =
+                Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+            let instance = Mutex::new(Some(instance));
+            Self { root, app, activator, instance, generation: AtomicU64::new(1) }
         }
 
         fn layout(&self) -> ResolvedDataLayout {
@@ -1440,7 +1445,9 @@ mod launch_inputs {
         fn host(&self, outside: &Outside) -> DesktopHost {
             let seams = HostSeams { engine: Some(self.activator.clone()), ..outside.seams() };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-            let composed = compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams);
+            let instance = self.instance.lock().unwrap().take().expect("this activator has its host");
+            let layout = self.root.layout();
+            let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance);
             composed.unwrap().desktop_host(outside.config())
         }
 
@@ -1699,7 +1706,13 @@ mod launch_inputs {
         let home = Some(bench.app.join("home"));
         let config = ManagedEngineConfig { install, home, limits, memory_inject_disabled: false };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-        bench.activator = Arc::new(ManagedEngineActivator::new(&bench.root.layout(), &roots, config).unwrap());
+        let layout = bench.root.layout();
+        let activator = {
+            let instance = bench.instance.lock().unwrap();
+            let ownership = instance.as_ref().unwrap().ownership();
+            ManagedEngineActivator::new(&layout, &roots, config, ownership).unwrap()
+        };
+        bench.activator = Arc::new(activator);
 
         let engine = bench.run(EPOCH);
         let process = bench.activator.process(EnginePurpose::Interactive).unwrap();
@@ -2114,7 +2127,6 @@ mod launch_inputs {
     /// what the host tells it without being asked.
     mod at_work {
         use std::cell::Cell;
-        use std::sync::Mutex;
         use std::time::Instant;
 
         use codepuppy_contracts::entities::{CanonicalDirectory, MessageId};

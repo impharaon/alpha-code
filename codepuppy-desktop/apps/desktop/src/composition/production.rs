@@ -26,8 +26,8 @@ use codepuppy_platform::{
     EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, ManagedWebSurfaceCarrier,
     MasterKey, MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway, PlatformCloudTransport,
     PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs,
-    PreviewDocumentSource, ProxyFence, PtySupervisor, SecretSource, SignInClient, SystemBrowserOpener, SystemClock,
-    SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceError, WebSurfaceHandle,
+    PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, SignInClient, SystemBrowserOpener,
+    SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceError, WebSurfaceHandle,
 };
 use codepuppy_preview::{PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
@@ -591,6 +591,7 @@ pub(super) fn compose_production(
     layout: &DataRootLayout,
     engine_roots: &EngineStorageRoots,
     seams: HostSeams,
+    instance: RunningInstance,
 ) -> Result<ComposedHost, CompositionError> {
     let diagnostics = Arc::new(RuntimeDiagnostics::default());
     diagnostics.enter_phase(StartupPhase::L0);
@@ -601,7 +602,7 @@ pub(super) fn compose_production(
     let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
     let ports = production_ports(&composition, layout.channel, sealer, seams, diagnostics);
     let environment = HostEnvironment::production(ports)?;
-    Ok(ComposedHost { profile: CompositionProfile::Production, composition, environment })
+    Ok(ComposedHost { profile: CompositionProfile::Production, composition, environment, instance })
 }
 
 impl CompositionError {

@@ -568,7 +568,9 @@ impl Machine {
         let config =
             ManagedEngineConfig { install, home: Some(self.app().join("home")), limits, memory_inject_disabled: false };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-        let activator = Arc::new(ManagedEngineActivator::new(&self.root.layout(), &roots, config).unwrap());
+        let instance = self.root.claim();
+        let activator =
+            Arc::new(ManagedEngineActivator::new(&self.root.layout(), &roots, config, instance.ownership()).unwrap());
         let observed = Observed { activator: Arc::clone(&activator), traffic: Arc::clone(&self.traffic) };
         let seams = HostSeams {
             engine: Some(Arc::new(observed)),
@@ -577,7 +579,8 @@ impl Machine {
             process_endpoints,
             ..self.outside.seams()
         };
-        let composed = compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams).unwrap();
+        let composed =
+            compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams, instance).unwrap();
         let mut config = self.outside.config();
         config.workspace = Some(self.project());
         (composed.desktop_host(config), activator)

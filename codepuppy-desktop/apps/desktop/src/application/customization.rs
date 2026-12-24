@@ -252,7 +252,7 @@ impl HostCore {
     /// rest. It can grant nothing (`package-disable-pending-mcp-requests`).
     fn settle_turned_connectors(&mut self) -> bool {
         // While a change or a decision is on its way the cards are not what they will be.
-        if self.extensions.view.turned.is_empty() || self.tasks.pending() > 0 {
+        if self.extensions.view.turned.is_empty() || self.tasks.pending() + self.decisions.pending() > 0 {
             return false;
         }
         let host = Arc::clone(&self.extensions.host);
@@ -406,7 +406,7 @@ impl HostCore {
                 let clock = Arc::clone(&core.clock);
                 core.outside_step(
                     window,
-                    LaneName::Cloud,
+                    LaneName::ExtensionIo,
                     move || fetch.run(clock.as_ref()),
                     move |core, candidate, _| {
                         core.extensions_step(
@@ -520,7 +520,7 @@ impl HostCore {
             move |core, test| {
                 core.outside_step(
                     window,
-                    LaneName::Cloud,
+                    LaneName::ExtensionIo,
                     move || Ok(test.run()),
                     move |core, outcome, _| {
                         core.extensions_step(
@@ -631,7 +631,7 @@ impl HostCore {
         }
         self.outside_step(
             window,
-            LaneName::Folder,
+            LaneName::ExtensionIo,
             move || read_import(&path),
             move |core, plugin, _| {
                 let open = core.windows.ids().into_iter().collect();

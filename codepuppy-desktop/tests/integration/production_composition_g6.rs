@@ -767,10 +767,12 @@ fn signing_out_uses_no_disk_on_the_ui_thread_and_the_wallet_session_is_removed_b
     sign_out(&host, window);
     let stale = carrier.open_surface(&SurfaceSpec::WalletSession, signed_in);
     assert_eq!(stale, Err(WebSurfaceError::StaleAccountEpoch), "it ended before it is wiped");
-    poll_until(&host, "the wipe", |_| !session.exists());
-    assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "the wipe is not the UI thread's");
-    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
+    // The session's own file goes before the directories around it: only the word of the wipe says that
+    // nothing is left.
     poll_until(&host, "word of the wipe", |host| !host.epoch_log().last().unwrap().wiped.wiped.is_empty());
+    assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "the wipe is not the UI thread's");
+    assert!(!session.exists());
+    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
     let wiped = host.epoch_log().last().unwrap().wiped.clone();
     assert_eq!((wiped.closed.len(), wiped.wiped.len(), wiped.failures), (1, 1, Vec::new()));
 }

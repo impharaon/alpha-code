@@ -2,9 +2,10 @@
 //! composer, as a pure view over the session projection.
 //!
 //! The timeline is a virtual list: only a window of [`VIEWPORT_ROWS`] rows is mounted, starting at
-//! the scroll anchor. The page says which rows that are ([`viewport`]) and is given no others. Mounted rows recycle a fixed set of slot keys (the row's position modulo the
-//! window size), so a row keeps its keys while it stays in view. When the conversation is longer than
-//! the window, or the window has left the newest rows, history controls move it ([`scroll_intent`],
+//! the scroll anchor. The page says which rows that are ([`viewport`]) and is given no others.
+//! Mounted rows recycle a fixed set of slot keys (the row's position modulo the window size), so a
+//! row keeps its keys while it stays in view. When the conversation is longer than the window, or the
+//! window has left the newest rows, history controls move it ([`scroll_intent`],
 //! [`ViewProps::scrolled`]). Approval requests show in a bar under the timeline that never traps
 //! focus (#1478): the timeline, tabs and composer stay usable.
 #![forbid(unsafe_code)]

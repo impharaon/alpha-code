@@ -123,10 +123,10 @@ impl HostCore {
         for WriteDone { window, seq, effect } in ready {
             let Some(state) = self.windows.get_mut(&window) else { continue };
             match effect {
-                SettingsEffect::Theme(choice) => state.summary.theme = choice,
                 SettingsEffect::Committed { .. } => {
                     // An older edit landing after a newer one was refused does not answer for it.
                     state.settings_error.committed(seq);
+                    state.scheme_saved(seq);
                     // The window now shows its own commit; its next edit is based on it.
                     if let Some(presented) = state.presented.as_mut() {
                         presented.settings.clone_from(&published.ui);

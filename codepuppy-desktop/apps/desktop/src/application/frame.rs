@@ -130,12 +130,12 @@ impl DesktopHost {
         let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
         let chats = core.windows.get(&window).and_then(|state| core.past_chats(state));
         let Some(state) = core.windows.get_mut(&window) else {
-            let theme =
-                DesktopTheme::for_env(ThemeChoice::System, env, ui.appearance.font_size).with_fonts(&ui.appearance);
-            return Frame::Closed { locale: core.locale, theme };
+            let look = DesktopTheme::for_env(ui.appearance.color_scheme, env, ui.appearance.font_size);
+            return Frame::Closed { locale: core.locale, theme: look.with_fonts(&ui.appearance) };
         };
         let summary = state.summary;
-        let theme = DesktopTheme::for_env(summary.theme, env, ui.appearance.font_size).with_fonts(&ui.appearance);
+        let scheme = summary.theme.unwrap_or(ui.appearance.color_scheme);
+        let theme = DesktopTheme::for_env(scheme, env, ui.appearance.font_size).with_fonts(&ui.appearance);
         let page = page.unwrap_or(Node::Column { key: "app/empty", children: Vec::new() });
         let account_epoch = account_epoch.unwrap_or(published_epoch);
         state.presented = Some(Presented {

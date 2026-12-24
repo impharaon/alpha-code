@@ -144,6 +144,8 @@ fn the_first_commit_on_an_empty_root_writes_the_example_layout() {
     assert!(saved.changed);
     let mut expected: Value = serde_json::from_str(EXAMPLE).unwrap();
     expected["ui"]["appearance"]["fontSize"] = Value::from(16);
+    // What the sample does not name is saved as what it means.
+    expected["ui"]["appearance"]["colorScheme"] = Value::from("system");
     assert_eq!(settings.ports.json(), expected);
     assert_eq!(saved.authority.revision, ui_revision(&with_font(&CodePuppySettings::default(), 16)));
 }

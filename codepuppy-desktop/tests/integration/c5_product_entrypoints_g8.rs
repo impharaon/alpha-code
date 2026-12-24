@@ -1163,9 +1163,14 @@ fn every_page_is_operated_by_keyboard_and_named_for_a_screen_reader() {
         assert_eq!((field.label(), field.value()), (Some("Font size"), Some("14")));
         assert_eq!(element(&rt, "settings/font-size").unwrap().role, "textbox");
         tab_to(&mut rt, "settings/theme-option#0");
-        key(&mut rt, Key::Down, Mods::NONE);
-        key(&mut rt, Key::Enter, Mods::NONE);
-        assert_eq!(host.window(id_of(&rt)).unwrap().theme, ThemeChoice::Light);
+        // It is saved for every window, so the last pick gives the next one the system's look back.
+        for (arrow, scheme) in [(Key::Down, ThemeChoice::Light), (Key::Up, ThemeChoice::System)] {
+            key(&mut rt, arrow, Mods::NONE);
+            key(&mut rt, Key::Enter, Mods::NONE);
+            host.flush_background();
+            refresh(&mut rt);
+            assert_eq!(host.presented(id_of(&rt)).unwrap().theme.choice, scheme);
+        }
         host.close_window(id_of(&rt));
         drawn_as.push(pages);
     }

@@ -50,8 +50,8 @@ fn journey(locale: Locale, system_dark: bool) {
     let root = TempRoot::new("journey", BuildChannel::Dev);
     let host =
         host_in(&root, config(locale), memory_environment(settings, Box::new(registration.clone()), Some(prompts)));
-    let w1 = host.open_window_with(Surface::Models, locale, ThemeChoice::System);
-    let w2 = host.open_window_with(Surface::Models, locale, ThemeChoice::System);
+    let w1 = host.open_window_with(Surface::Models, locale, None);
+    let w2 = host.open_window_with(Surface::Models, locale, None);
     let (id1, id2) = (w1.window(), w2.window());
     let mut rt1 = runtime(w1, system_dark);
     let mut rt2 = runtime(w2, system_dark);
@@ -122,22 +122,26 @@ fn journey(locale: Locale, system_dark: bool) {
     press(&mut rt1, "settings/tab-appearance");
     let dark_choice = if system_dark { "settings/theme-option#1" } else { "settings/theme-option#2" };
     press(&mut rt1, dark_choice);
-    let toggled = host.window(id1).unwrap().theme;
-    assert_ne!(toggled, ThemeChoice::System);
+    settle_writes(&mut rt1);
+    let saved = host.settings_snapshot().ui.unwrap().value.appearance.color_scheme;
+    assert_ne!(saved, ThemeChoice::System);
+    assert_eq!(host.presented(id1).unwrap().theme.choice, saved);
     type_font_size(&mut rt1, 16);
     settle_writes(&mut rt1);
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 16);
     key(&mut rt1, Key::Command('2'), Mods::CMD);
     assert_eq!(host.window(id1).unwrap().surface, Surface::Models);
     key(&mut rt1, Key::Command('L'), Mods::CMD | Mods::SHIFT);
-    assert_ne!(host.window(id1).unwrap().theme, toggled, "the theme shortcut toggles the window's theme");
+    let toggled = host.window(id1).unwrap().theme;
+    assert!(toggled.is_some_and(|theme| theme != saved), "the theme shortcut toggles the window's theme");
     assert_eq!(host.draft(id1), WINDOW1_DRAFT);
     assert_eq!(host.draft(id2), WINDOW2_DRAFT);
     assert_eq!(host.window_models(id1).selected.as_ref(), Some(&byok));
     let window2 = host.window(id2).unwrap();
-    assert_eq!((window2.surface, window2.theme), (Surface::Models, ThemeChoice::System));
+    assert_eq!((window2.surface, window2.theme), (Surface::Models, None));
     refresh(&mut rt2);
-    assert_eq!(host.presented(id2).unwrap().font_size, 16, "the other window shows the committed font");
+    let other = host.presented(id2).unwrap();
+    assert_eq!((other.font_size, other.theme.choice), (16, saved), "the other window shows what was committed");
     assert_eq!(text_of(&rt2, "models/draft:text").as_deref(), Some(WINDOW2_DRAFT));
 
     // Keyboard users reach the composer controls with Tab.

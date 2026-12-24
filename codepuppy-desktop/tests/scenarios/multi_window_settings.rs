@@ -485,7 +485,8 @@ fn every_appearance_control_is_within_reach_in_the_window_a_user_gets() {
             scroll_to(&mut rt, control);
         }
         press(&mut rt, LAST);
-        assert_eq!(host.window(window).unwrap().theme, ThemeChoice::Dark);
+        assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.color_scheme, ThemeChoice::Dark);
+        assert_eq!(host.presented(window).unwrap().theme.choice, ThemeChoice::Dark);
         scroll_to(&mut rt, "settings/font-size-decrease");
         press(&mut rt, "settings/font-size-decrease");
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 71);

@@ -265,6 +265,15 @@ mod tests {
     /// Shared golden vector, embedded at compile time (the domain performs no file I/O).
     const EXAMPLE: &str = include_str!("../../../../scripts/native-architecture/baseline/settings.example.json");
 
+    /// The sample, with the scheme a document without one means as long as the sample itself has none.
+    fn example() -> String {
+        if EXAMPLE.contains("colorScheme") {
+            return EXAMPLE.to_owned();
+        }
+        let terminal = "\"terminal\": \"\"";
+        EXAMPLE.replacen(terminal, &format!("{terminal},\n      \"colorScheme\": \"system\""), 1)
+    }
+
     fn bytes(text: &str) -> RawReadOutcome {
         RawReadOutcome::Bytes(text.as_bytes().to_vec())
     }
@@ -277,7 +286,7 @@ mod tests {
         };
         assert_eq!(document, UserSettingsV1::default());
         let encoded = encode_settings_document(UiPayload::Typed(&document.ui), &Sections::default()).unwrap();
-        assert_eq!(String::from_utf8(encoded).unwrap(), EXAMPLE);
+        assert_eq!(String::from_utf8(encoded).unwrap(), example());
         let SettingsDocument::Valid { document: stored, revision: stored_revision, unknown } =
             decode_settings_document(&bytes(EXAMPLE))
         else {

@@ -1,15 +1,15 @@
 //! Settings binding: projects the settings domain's published snapshot into the full settings
 //! page and forwards page actions to the domain's serial queue. It merges, validates and commits
-//! nothing itself; the theme and the section are the window's own choices and the memory text
-//! belongs to the memory domain.
+//! nothing itself; the section is the window's own choice and the memory text belongs to the memory
+//! domain.
 
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError};
 use codepuppy_models::{ModelRecoveryAction, Snapshot as ModelsSnapshot, preferred_model_ref};
 use codepuppy_settings::{CapabilityDocument, DocumentState, SettingsService, Snapshot as SettingsSnapshot};
+use codepuppy_ui::ShortcutReport;
 use codepuppy_ui::host::KeyPlatform;
-use codepuppy_ui::{ShortcutReport, ThemeChoice};
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, DocumentHealth, EndpointKind, FeatureAction as SettingsAction,
     MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ModelOption, SavedRuleView, SettingsSectionTab,
@@ -76,8 +76,6 @@ pub type DesktopSettings = SettingsService<SettingsPortsBox>;
 /// What a settings action did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsEffect {
-    /// The window's own theme choice; nothing is written.
-    Theme(ThemeChoice),
     /// The domain accepted the request (`changed` is false when the value was already current).
     Committed { changed: bool },
     /// The domain refused it; the page shows the reason.
@@ -109,7 +107,6 @@ fn new_chat_options(models: &ModelsSnapshot) -> Vec<ModelOption> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSettings {
     pub section: SettingsSectionTab,
-    pub theme: ThemeChoice,
     pub last_error: Option<SettingsWriteError>,
     pub memory: MemoryProjectionView,
     pub capability: Option<CapabilityDocumentView>,
@@ -164,7 +161,6 @@ pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: Windo
         os_sandbox: window.os_sandbox,
         clearing: window.clearing,
         needs_credit: models.selected_recovery() == Some(ModelRecoveryAction::ShowExistingBillingEntry),
-        theme: window.theme,
         revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
         last_error: window.last_error,
         new_chat_options: new_chat_options(models),
@@ -207,10 +203,8 @@ pub fn apply(
     base: Option<&SettingsAuthority>,
     action: &SettingsAction,
 ) -> (SettingsEffect, Option<SettingsAuthority>) {
-    match action {
-        SettingsAction::SetTheme(choice) => return (SettingsEffect::Theme(*choice), None),
-        SettingsAction::Repair => return committed(service.repair(None)),
-        _ => {}
+    if *action == SettingsAction::Repair {
+        return committed(service.repair(None));
     }
     let published = service.shared_snapshot();
     if let Some(patch) = endpoint_patch(&published.endpoints.clone().unwrap_or_default(), action) {
@@ -291,7 +285,6 @@ mod tests {
             let models = ModelsSnapshot { selected_invalid, ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
             let window = WindowSettings {
                 section: SettingsSectionTab::Models,
-                theme: ThemeChoice::System,
                 last_error: None,
                 memory: memory_view(&WindowMemory::default()),
                 capability: None,

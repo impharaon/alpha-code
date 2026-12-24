@@ -31,7 +31,7 @@ use codepuppy_desktop::{DesktopHost, HostConfig, HostError, LinkOutcome, Surface
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_storage::PolicyDocument;
-use codepuppy_ui::{Locale, ThemeChoice, approval_part_key};
+use codepuppy_ui::{Command, Locale, ThemeChoice, approval_part_key};
 use feature_account::FeatureAction as AccountAction;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
@@ -92,16 +92,16 @@ fn two_windows_keep_their_own_page_draft_picker_theme_and_section_but_share_comm
     let prompts: Arc<dyn codepuppy_session::Ports> = transport;
     let host = file_host(&composition, Some(prompts), config(Locale::ZhCn));
 
-    let w1 = host.open_window_with(Surface::Models, Locale::ZhCn, ThemeChoice::Dark);
-    let w2 = host.open_window_with(Surface::Settings, Locale::EnUs, ThemeChoice::Light);
+    let w1 = host.open_window_with(Surface::Models, Locale::ZhCn, Some(ThemeChoice::Dark));
+    let w2 = host.open_window_with(Surface::Settings, Locale::EnUs, Some(ThemeChoice::Light));
     let (id1, id2) = (w1.window(), w2.window());
     let mut rt1 = runtime(w1, false);
     let mut rt2 = runtime(w2, false);
 
     // Pages, locales and themes are each window's own.
     let (s1, s2) = (host.window(id1).unwrap(), host.window(id2).unwrap());
-    assert_eq!((s1.surface, s1.locale, s1.theme), (Surface::Models, Locale::ZhCn, ThemeChoice::Dark));
-    assert_eq!((s2.surface, s2.locale, s2.theme), (Surface::Settings, Locale::EnUs, ThemeChoice::Light));
+    assert_eq!((s1.surface, s1.locale, s1.theme), (Surface::Models, Locale::ZhCn, Some(ThemeChoice::Dark)));
+    assert_eq!((s2.surface, s2.locale, s2.theme), (Surface::Settings, Locale::EnUs, Some(ThemeChoice::Light)));
     assert_ne!(host.presented(id1).unwrap().theme, host.presented(id2).unwrap().theme);
 
     // Both compose in the same workspace, under their own draft.
@@ -124,10 +124,15 @@ fn two_windows_keep_their_own_page_draft_picker_theme_and_section_but_share_comm
     assert_eq!(host.settings_section(id2), Some(SettingsSectionTab::Appearance));
     assert_ne!(host.settings_section(id1), Some(SettingsSectionTab::Appearance));
 
-    // A theme change in one window writes nothing and changes no other window.
-    host.settings_action(id1, SettingsAction::SetTheme(ThemeChoice::System)).unwrap();
-    assert_eq!(host.window(id1).unwrap().theme, ThemeChoice::System);
-    assert_eq!(host.window(id2).unwrap().theme, ThemeChoice::Light);
+    // Switching the theme of one window writes nothing and changes no other window.
+    let written = host.settings_snapshot();
+    host.run_command(id1, Command::ThemeToggle).unwrap();
+    host.flush_background();
+    assert_eq!(host.settings_snapshot(), written);
+    assert_eq!(host.window(id1).unwrap().theme, Some(ThemeChoice::Light));
+    host.run_command(id1, Command::ThemeToggle).unwrap();
+    assert_eq!(host.window(id1).unwrap().theme, Some(ThemeChoice::Dark));
+    assert_eq!(host.window(id2).unwrap().theme, Some(ThemeChoice::Light));
 
     // A committed preference is the one document: both windows draw the same revision of it.
     let before = host.settings_snapshot().ui.map(|authority| authority.revision);

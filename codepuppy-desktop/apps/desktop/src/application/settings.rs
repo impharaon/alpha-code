@@ -93,7 +93,6 @@ impl HostCore {
     ) -> feature_settings::ViewProps {
         let window = WindowSettings {
             section: state.section,
-            theme: state.summary.theme,
             last_error: state.settings_error.error().copied(),
             memory: settings_binding::memory_view(&state.memory),
             capability: self.settings_writer.capability.view(state.text_drafts.get(&SettingsTextField::Capability)),
@@ -779,7 +778,7 @@ impl DesktopHost {
         if core.windows.contains_key(&window) { act(&mut core) } else { Err(HostError::UnknownWindow) }
     }
 
-    /// Forwards a settings page action: the theme and the section stay in the window, the memory
+    /// Forwards a settings page action: the section stays in the window, the memory
     /// text and the memory candidates go to the memory worker, the capability document to its own
     /// editor, a clear to the clear coordinator, everything else to the settings writer.
     pub fn settings_action(&self, window: WindowId, action: SettingsAction) -> Result<(), HostError> {
@@ -821,12 +820,6 @@ impl DesktopHost {
         let current = core.settings.shared_snapshot();
         let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
         match action {
-            // The theme is the window's own choice; nothing is written.
-            SettingsAction::SetTheme(choice) => {
-                state.summary.theme = choice;
-                core.generation += 1;
-                return Ok(());
-            }
             SettingsAction::SelectSection(section) => {
                 state.section = section;
                 match section {
@@ -860,7 +853,11 @@ impl DesktopHost {
         };
         // The commit runs on the writer; the window shows its result once the host absorbs it.
         core.submitted += 1;
-        core.settings_writer.submit(WriteJob { window, base, action });
+        let picks_scheme = matches!(action, SettingsAction::SetTheme(_));
+        let edit = core.settings_writer.submit(WriteJob { window, base, action });
+        if picks_scheme {
+            state.scheme_edit = Some(edit);
+        }
         let ready = core.settings_writer.drain();
         core.absorb(ready);
         Ok(())

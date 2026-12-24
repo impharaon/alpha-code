@@ -87,7 +87,6 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         os_sandbox: false,
         clearing: false,
         needs_credit: true,
-        theme: ThemeChoice::Dark,
         revision: Some(String::from("rev 1a2b3c4d")),
         last_error: None,
         new_chat_options: vec![ModelOption {
@@ -181,6 +180,7 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         A::SetFont(FontSlot::Mono, _) => "appearance.mono",
         A::ResetFonts => return Some(vec!["appearance.mono", "appearance.sans", "appearance.terminal"]),
         A::SetFont(FontSlot::Terminal, _) => "appearance.terminal",
+        A::SetTheme(_) => "appearance.color_scheme",
         A::ResetKeybinds => "keybinds",
         A::SetMemoryInject(_) => "memory.inject",
         A::SetMemoryMaxItems(_) => "memory.max_items",
@@ -210,7 +210,6 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
             return (!changed.is_empty()).then_some(changed);
         }
         A::SelectSection(_)
-        | A::SetTheme(_)
         | A::SaveMemory(_)
         | A::ReloadMemory
         | A::ConfirmMemoryCandidate(_)

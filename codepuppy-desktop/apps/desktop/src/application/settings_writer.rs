@@ -208,14 +208,16 @@ impl SettingsWriter {
         self.seq
     }
 
-    /// Queues `job`. Never waits for a commit; a full or stopped writer refuses the job.
-    pub fn submit(&mut self, job: WriteJob) {
+    /// Queues `job` and returns its number. Never waits for a commit; a full or stopped writer refuses the
+    /// job.
+    pub fn submit(&mut self, job: WriteJob) -> u64 {
         let edit = (job.window, self.number_edit());
         let state = Arc::clone(&self.state);
         let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
         if self.lane.submit(edit, run).is_err() {
             self.local.push(WriteDone::refused(edit));
         }
+        edit.1
     }
 
     /// What `ended` and the refusals since the last drain did, in the order the edits were made.

@@ -139,7 +139,8 @@ pub struct SavedRules {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowSummary {
     pub surface: Surface,
-    pub theme: ThemeChoice,
+    /// What the window was switched to for now; without it the window follows the settings.
+    pub theme: Option<ThemeChoice>,
     pub locale: Locale,
     pub picker_open: bool,
 }
@@ -254,6 +255,8 @@ pub(crate) struct WindowState {
     pub(crate) memory: WindowMemory,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
+    /// The number of the settings edit that picks a scheme in this window and ends its switch once saved.
+    pub(crate) scheme_edit: Option<u64>,
     /// The model picked while the window had no chat yet: the first new chat it gets takes it over.
     pub(crate) early_pick: Option<ModelPick>,
     /// What the window typed into the open model picker's search field.
@@ -322,6 +325,7 @@ impl WindowState {
             saved_rules: None,
             memory: WindowMemory::default(),
             chat,
+            scheme_edit: None,
             early_pick: None,
             picker_query: String::new(),
             custom_provider_form: None,
@@ -395,6 +399,23 @@ impl WindowState {
             PageTextField::Import => self.customization.import_input = text,
             // The question itself keeps it, and the option at an index is the host's to know.
             PageTextField::Elicitation(_) | PageTextField::Option { .. } => {}
+        }
+    }
+
+    /// Switches this window to the other of light and dark for now; `saved` is the scheme of the settings.
+    /// A scheme picked here before and still on its way to the disk does not end this later switch.
+    pub(crate) fn switch_scheme(&mut self, saved: ThemeChoice) {
+        let system_dark = self.presented.as_ref().is_some_and(|presented| presented.system_dark);
+        self.summary.theme = Some(self.summary.theme.unwrap_or(saved).toggled(system_dark));
+        self.scheme_edit = None;
+    }
+
+    /// The settings edit `seq` of this window was saved. If it picked the scheme, the window follows the
+    /// settings from now on.
+    pub(crate) fn scheme_saved(&mut self, seq: u64) {
+        if self.scheme_edit == Some(seq) {
+            self.scheme_edit = None;
+            self.summary.theme = None;
         }
     }
 
@@ -500,13 +521,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_saved_scheme_ends_the_switch_it_was_picked_over_and_not_a_later_one() {
+        let summary =
+            WindowSummary { surface: Surface::Settings, theme: None, locale: Locale::ZhCn, picker_open: false };
+        let mut state = WindowState::new(summary, None);
+        state.switch_scheme(ThemeChoice::Dark);
+        assert_eq!(state.summary.theme, Some(ThemeChoice::Light));
+        state.scheme_edit = Some(7);
+        state.scheme_saved(6);
+        assert_eq!(state.summary.theme, Some(ThemeChoice::Light), "an earlier edit was not the pick");
+        state.scheme_saved(7);
+        assert_eq!(state.summary.theme, None);
+
+        // Switched again while the next pick was on its way to the disk: the last thing done holds.
+        state.scheme_edit = Some(8);
+        state.switch_scheme(ThemeChoice::System);
+        state.scheme_saved(8);
+        assert_eq!(state.summary.theme, Some(ThemeChoice::Dark));
+    }
+
+    #[test]
     fn a_data_clear_forgets_every_page_draft_and_selection_of_the_window() {
-        let summary = WindowSummary {
-            surface: Surface::Workspace,
-            theme: ThemeChoice::System,
-            locale: Locale::ZhCn,
-            picker_open: false,
-        };
+        let summary =
+            WindowSummary { surface: Surface::Workspace, theme: None, locale: Locale::ZhCn, picker_open: false };
         let mut state = WindowState::new(summary, None);
         state.custom_provider_form = Some(CustomProviderForm::default());
         state.set_page_text(PageTextField::CustomProvider(CustomProviderField::ApiKey), String::from("sk-typed"));

@@ -90,6 +90,10 @@ name = "host_convergence"
 path = "../../tests/scenarios/host_convergence.rs"
 
 [[test]]
+name = "appearance"
+path = "../../tests/scenarios/appearance.rs"
+
+[[test]]
 name = "model_choice"
 path = "../../tests/scenarios/model_choice.rs"
 

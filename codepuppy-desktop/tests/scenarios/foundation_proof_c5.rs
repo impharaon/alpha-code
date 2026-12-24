@@ -82,8 +82,8 @@ use codepuppy_session::timeline::{ExecutionStatus, HistorySnapshot, MessageRole}
 use codepuppy_session::{
     ControlFailure, EngineControl, EngineControlPort, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
 };
+use codepuppy_ui::approval_part_key;
 use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
-use codepuppy_ui::{ThemeChoice, approval_part_key};
 use codepuppy_workspace::{MemoryPorts, MemoryScope};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
@@ -843,7 +843,7 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     desk.rt(chat).key(KeyEvent { key: Key::Command('L'), mods: Mods::CMD | Mods::SHIFT });
     desk.compose(chat, "你好", " draft");
     let theme = desk.host.window(desk.id(chat)).unwrap().theme;
-    assert_ne!(theme, ThemeChoice::System);
+    assert!(theme.is_some());
 
     // The settings window: follow-up Queue → Steer, font size 14 → 17, by way of the smallest and the
     // largest one. A press waits for no file, and no size is one the window cannot leave again.
@@ -887,7 +887,7 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     // What was a window's own still is.
     let (own, other) = (desk.host.window(desk.id(chat)).unwrap(), desk.host.window(desk.id(settings)).unwrap());
     assert_eq!((own.surface, own.theme), (Surface::Conversation, theme));
-    assert_eq!((other.surface, other.theme), (Surface::Settings, ThemeChoice::System));
+    assert_eq!((other.surface, other.theme), (Surface::Settings, None));
     assert_eq!(desk.host.draft(desk.id(chat)), "你好 draft");
     assert_eq!(desk.host.draft(desk.id(settings)), "");
     quiet(&desk);

@@ -35,7 +35,7 @@ use codepuppy_desktop::{
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_platform::PlatformWorkspaceFs;
-use codepuppy_ui::ThemeChoice;
+use codepuppy_ui::{Command, ThemeChoice};
 use codepuppy_workspace::WorkspaceFsPorts;
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
@@ -384,8 +384,8 @@ fn a_callback_of_a_cold_start_waits_for_the_stored_challenge_it_answers() {
     let (window, _rt) = open_drawn(&host, Surface::Account);
     gate.wait_entered(1);
     // The token endpoint has not answered yet and the window works.
-    host.settings_action(window, SettingsAction::SetTheme(ThemeChoice::Dark)).unwrap();
-    assert_eq!(host.window(window).unwrap().theme, ThemeChoice::Dark);
+    host.run_command(window, Command::ThemeToggle).unwrap();
+    assert_eq!(host.window(window).unwrap().theme, Some(ThemeChoice::Dark));
     gate.open();
     poll_until(&host, "the sign-in", |host| published_account(host).as_deref() == Some(SUBJECT));
     host.flush_background();

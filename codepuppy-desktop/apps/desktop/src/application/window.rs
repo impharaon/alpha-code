@@ -21,13 +21,14 @@ impl HostCore {
 }
 
 impl DesktopHost {
-    /// Opens a window on `surface` in the host's locale and the system theme.
+    /// Opens a window on `surface` in the host's locale and the look of the settings.
     pub fn open_window(&self, surface: Surface) -> WindowShell {
         let locale = self.core.borrow().locale;
-        self.open_window_with(surface, locale, ThemeChoice::System)
+        self.open_window_with(surface, locale, None)
     }
 
-    pub fn open_window_with(&self, surface: Surface, locale: Locale, theme: ThemeChoice) -> WindowShell {
+    /// Opens a window that is switched to `theme` for now, if to any.
+    pub fn open_window_with(&self, surface: Surface, locale: Locale, theme: Option<ThemeChoice>) -> WindowShell {
         // A new window composes in the workspace named on the command line or chosen last; without one
         // it starts with no chat (a chat link can still open one in it) and a chat action says that no
         // workspace is open. The data root is never a workspace.
@@ -38,14 +39,14 @@ impl DesktopHost {
     /// Opens a window that composes in `folder`, whatever the others are in.
     pub fn open_window_in(&self, folder: CanonicalDirectory) -> WindowShell {
         let locale = self.core.borrow().locale;
-        self.add_window(Surface::Models, locale, ThemeChoice::System, Some(folder))
+        self.add_window(Surface::Models, locale, None, Some(folder))
     }
 
     fn add_window(
         &self,
         surface: Surface,
         locale: Locale,
-        theme: ThemeChoice,
+        theme: Option<ThemeChoice>,
         folder: Option<CanonicalDirectory>,
     ) -> WindowShell {
         let mut core = self.core.borrow_mut();
@@ -164,9 +165,9 @@ impl DesktopHost {
             }
             CommandRoute::ToggleTheme => {
                 let mut core = self.core.borrow_mut();
+                let saved = ui_value(&core.settings.shared_snapshot()).appearance.color_scheme;
                 let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-                let system_dark = state.presented.as_ref().is_some_and(|presented| presented.system_dark);
-                state.summary.theme = state.summary.theme.toggled(system_dark);
+                state.switch_scheme(saved);
                 core.generation += 1;
             }
             CommandRoute::SignIn => {

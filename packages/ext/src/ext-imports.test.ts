@@ -10,6 +10,9 @@
 // 同形缺陷三次漏过 PR 门、都在夜间才发现:#1783 network-egress、#1758 secret-mask/mutations/read(#1812 修)、#1776
 // plugin-package-invocation(7744bf7e52 修)。照常可用:`import type`、包名 `@opencode/schema/...`、不经 tool.ts 的相对 import
 // (codepuppy-protected-files 等)。运行期与否用 Bun 自己的转译器判(`scanImports` 丢掉只作类型用的 import,与引擎装载时一致)。
+//
+// 原生客户端 U30:引擎宿主(host/)、引擎包入口(engine/)、它们的构建脚本与 ext 自己都是原生候选包的产品输入,旧端是它们的
+// 使用者。生产代码(含只作类型用的 import)不得反过来引用 packages/ui-mac,否则没有旧端的树里就打不出引擎。
 import { expect, test } from "bun:test"
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { dirname, extname, join, resolve, sep } from "node:path"
@@ -84,4 +87,22 @@ test("packages/ext/src 的生产代码没有会在引擎里载入第二份 schem
   expect(production.length).toBeGreaterThan(20)
   const offenders = production.flatMap((file) => secondEngineToolImports(file).map((spec) => `${file.slice(SRC.length + 1)}: ${spec}`))
   expect(offenders).toEqual([])
+})
+
+const OLD_CLIENT = resolve(SRC, "../../ui-mac")
+const oldClientImports = (file: string, source: string) =>
+  [...source.matchAll(/(?:\bfrom|\bimport|\bimport\s*\()\s*["'](\.[^"'\n]+)["']/g)].map(([, spec]) => spec!).filter((spec) => resolve(dirname(file), spec).startsWith(OLD_CLIENT + sep))
+
+test.each([
+  ["import type 也算", `import type { X } from "../../../ui-mac/src/shared/hub"`, 1],
+  ["动态 import", `const x = await import("../../../ui-mac/scripts/release-verify")`, 1],
+  ["宿主自己的模块不算", `import { x } from "../shared/hub"`, 0],
+] as const)("探针:%s", (_, source, found) => {
+  expect(oldClientImports(join(SRC, "../host/main/sidecar.ts"), source)).toHaveLength(found)
+})
+
+test("packages/ext 的生产代码不引用旧端 packages/ui-mac", () => {
+  const production = ["src", "host", "engine", "scripts"].flatMap((dir) => sourceFiles(resolve(SRC, "..", dir))).filter((file) => !isTestFile(file))
+  expect(production.some((file) => file.endsWith(join("host", "main", "sidecar.ts")))).toBe(true)
+  expect(production.flatMap((file) => oldClientImports(file, readFileSync(file, "utf8")).map((spec) => `${file.slice(resolve(SRC, "..").length + 1)}: ${spec}`))).toEqual([])
 })

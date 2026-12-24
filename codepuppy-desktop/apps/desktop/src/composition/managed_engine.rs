@@ -33,14 +33,14 @@ use codepuppy_engine::managed::{PushedRevision, RevisionDelivery};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
     CloudFailureNext, CloudToolFailure, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
-    CredentialsSnapshot, CredentialsTable, EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime,
-    HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply,
-    HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure,
-    NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerEnvironment,
-    PackageManagerReply, PinnedFileFailure, PinnedFileResult, PlatformBootstrap, ProjectConfigSections,
-    ProjectConfigViewReply, SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply, UnattendedSession,
-    UnfenceReply, VideoUnderstandReply, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult,
-    WriteScopeUnavailable,
+    CredentialsSnapshot, CredentialsTable, EgressProxyEnv, EngineSessionRef, ExtPluginPaths, FenceRevision,
+    FenceRuntime, HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal,
+    HubInstallReply, HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure,
+    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen,
+    PackageManagerEnvironment, PackageManagerReply, PinnedFileFailure, PinnedFileResult, PlatformBootstrap,
+    ProjectConfigSections, ProjectConfigViewReply, SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply,
+    UnattendedSession, UnfenceReply, VideoUnderstandReply, WorkspaceWriteProbeReply, WriteProbeOutcome,
+    WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections, EngineEventStream,
@@ -60,7 +60,7 @@ use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use codepuppy_platform::{
     HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
-    prepare_channel_root, xdg_environment,
+    prepare_channel_root, user_proxy, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
@@ -481,6 +481,13 @@ impl KnownEngine {
         connection.session_lineage(&SessionId::new(session.session_id.as_str()).ok()?, &session.directory)
     }
 
+    /// Tells the engine the proxy of the user as it is now, for the call that is about to leave the fence.
+    fn tell_user_proxy(&self) {
+        let Some((process, _)) = self.running.get() else { return };
+        let proxy = user_proxy().and_then(|proxy| EgressProxyEnv::new(proxy.url, proxy.bypass).ok());
+        process.notify(&HostNotice::EgressProxy(proxy.unwrap_or_default())).ok();
+    }
+
     /// Takes what its extension says is running. Nothing is made of it but whether it speaks of this
     /// engine: the cards of its connections name no tool yet.
     fn confirm(&self, report: &NetworkActivityReport) -> NetworkActivityReply {
@@ -541,6 +548,9 @@ impl Question {
                 let lineage = || engine.lineage(&asked.session);
                 let sessions = || lock(&engine.sessions).clone();
                 let decided = answers.unfence(admitted, &engine.asking(), asked, lineage, sessions);
+                if decided.0.is_ok() {
+                    engine.tell_user_proxy();
+                }
                 // Later than that nobody waits for it.
                 (self.asked_at.elapsed() < UNFENCE_ANSWER).then_some(HostReply::Unfence(decided))
             }

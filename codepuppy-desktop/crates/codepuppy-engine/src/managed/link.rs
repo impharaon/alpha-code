@@ -570,8 +570,10 @@ impl Link {
     }
 
     pub fn notify(&self, notice: &HostNotice) -> Result<(), WireError> {
-        if let HostNotice::Credentials(snapshot) = notice {
-            self.shared.keep_out(snapshot.credentials.secrets());
+        match notice {
+            HostNotice::Credentials(snapshot) => self.shared.keep_out(snapshot.credentials.secrets()),
+            HostNotice::EgressProxy(proxy) => self.shared.keep_out(proxy.secrets()),
+            _ => {}
         }
         let mut state = self.shared.state();
         let frame = notice.encode(&mut state.mux)?;

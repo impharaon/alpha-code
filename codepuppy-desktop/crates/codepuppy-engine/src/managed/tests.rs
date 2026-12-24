@@ -33,10 +33,10 @@ use crate::ports::LiveEngineRegistrationSource;
 use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
-    CredentialsSnapshot, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView, HubViewReply,
-    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerLease, PackageManagerReply,
-    ShellPrivateInput, SidecarInbound, SkillConsentCommand, SkillConsentFailure, SkillConsentReply, UnattendedSession,
-    UnfenceReply, VideoUnderstandReply, kind,
+    CredentialsSnapshot, EgressProxyEnv, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView,
+    HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerLease,
+    PackageManagerReply, ShellPrivateInput, SidecarInbound, SkillConsentCommand, SkillConsentFailure,
+    SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -683,10 +683,12 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
         &bench,
         &bench.supervisor,
         "port.on('message', ({ data }) => {
-           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'skill-consent.', 'video.', 'package-manager.', 'reload.']
+           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'skill-consent.', 'video.', 'package-manager.', 'reload.', 'egress-proxy']
            if (!kinds.some((kind) => data.type?.includes(kind))) return
            const bytes = data.result?.lease?.shellPrivateInput.data
-           console.log('said', JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data))
+           const told = JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data)
+           if (data.type === 'egress-proxy') console.log(told)
+           console.log('said', told.replaceAll('@', ' at '))
          })
          const session = { generation: 1, sessionID: 'ses_1', directory: '/work/repo' }
          const call = { directory: '/w', sessionID: 'ses_1', agent: 'build', callID: 'c', messageID: 'msg_1' }
@@ -730,11 +732,27 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
 
     process.notify(&HostNotice::NetworkAttached).unwrap();
     process.notify(&HostNotice::Reload(CredentialReload { generation: 9 })).unwrap();
-    eventually("both notices", || said(&process).len() == 9);
+    let proxy = "http://me:t22@127.0.0.1:3128";
+    let set_up = EgressProxyEnv::new(Redacted::new(proxy.to_owned()), vec![String::from("intranet.example")]);
+    process.notify(&HostNotice::EgressProxy(set_up.unwrap())).unwrap();
+    process.notify(&HostNotice::EgressProxy(EgressProxyEnv::default())).unwrap();
+    eventually("every notice", || said(&process).len() == 11);
     let notices = said(&process).split_off(7);
     // Exactly these members: the extension drops a notice with one more.
     assert_eq!(notices[0], json!({ "type": "codepuppy.network.attached", "generation": 1 }));
     assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!(9), &json!("credential-recovery")));
+    // The proxy of the user, for programs that read its name either way; then the user has none any more. What
+    // the engine prints of it is kept out of its output.
+    assert!(!process.output().iter().any(|line| line.contains("t22@")));
+    let environment = &notices[2]["environment"];
+    let proxy = proxy.replace('@', " at ");
+    let proxy = proxy.as_str();
+    let direct = "127.0.0.1,localhost,::1,intranet.example";
+    for (name, value) in [("HTTPS_PROXY", proxy), ("http_proxy", proxy), ("NO_PROXY", direct), ("no_proxy", direct)] {
+        assert_eq!(environment[name], value, "{name}: {environment}");
+    }
+    let without = json!({ "NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1" });
+    assert_eq!(notices[3], json!({ "type": "egress-proxy", "environment": without }));
 }
 
 // ── ending ──────────────────────────────────────────────────────────────────────────────────

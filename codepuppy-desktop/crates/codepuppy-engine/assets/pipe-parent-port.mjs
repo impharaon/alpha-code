@@ -556,8 +556,10 @@ function receiveControl(payload) {
       return deliver(body.message)
     case "egress-proxy": {
       const direct = [...new Set([...LOOPBACK, ...body.bypass])].join(",")
-      const environment = { HTTPS_PROXY: body.proxyUrl, HTTP_PROXY: body.proxyUrl, NO_PROXY: direct, no_proxy: direct }
-      return deliver({ type: kind, environment })
+      // curl reads the proxy of an unencrypted address from the small name only.
+      const names = body.proxyUrl ? ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] : []
+      const proxied = Object.fromEntries(names.map((name) => [name, body.proxyUrl]))
+      return deliver({ type: kind, environment: { ...proxied, NO_PROXY: direct, no_proxy: direct } })
     }
     case "write-probe":
       return deliver({ type: kind, id: requestId, directory: body.directory })

@@ -2817,7 +2817,8 @@ mod launch_inputs {
             fn writes_in(&self, folder: &CanonicalDirectory) -> bool {
                 let heard = std::fs::read_to_string(self.extension.app.join("heard")).unwrap();
                 let told = heard.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
-                let profile = told.filter_map(|told| told["profile"].as_str().map(str::to_owned)).last().unwrap();
+                let mut profiles = told.filter_map(|told| told["profile"].as_str().map(str::to_owned));
+                let profile = profiles.next_back().unwrap();
                 let (folder, script) = (folder.as_str(), r#"D="$FOLDER"; echo 2 > "$D/b""#);
                 let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
                 command.args(["-p", &profile, "/bin/sh", "-c", script]).env("FOLDER", folder);

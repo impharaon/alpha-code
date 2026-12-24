@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, UserFiles, WindowShell};
-use codepuppy_platform::system::files::{Handed, SystemFiles, SystemFilesPort};
+use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFiles, SystemFilesPort};
 use codepuppy_preview::{CancellationToken, PictureJob, PreviewRequestId};
 use codepuppy_ui::components::open_key;
 use codepuppy_ui::host::{CopyError, Env, FileDialogKind, Key, Mods, Runtime};
@@ -52,6 +52,8 @@ struct Applications {
     given: Mutex<Vec<(PathBuf, String)>>,
     /// Why the next one does not take its file.
     refuses: Mutex<Vec<SystemFailure>>,
+    /// What another program does before the next copy is made.
+    before_a_copy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Applications {
@@ -80,7 +82,10 @@ impl SystemFilesPort for Applications {
         self.take(handed, "the file manager")
     }
 
-    fn save_copy(&self, from: Handed<'_>, to: &Path) -> Result<(), SystemFailure> {
+    fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure> {
+        if let Some(act) = self.before_a_copy.lock().unwrap().take() {
+            act();
+        }
         SystemFiles::default().save_copy(from, to)
     }
 }
@@ -311,6 +316,41 @@ fn the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy() 
     refresh(&mut rt);
     assert!(rt.file_dialog().is_none() && error(&rt).is_some(), "there is nothing to copy");
     fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+}
+
+/// The user chooses where a copy goes, and the dialog of the system asks when something is there. What another
+/// program puts there after that is not what they agreed to lose.
+#[test]
+fn a_copy_replaces_what_the_user_agreed_to_and_nothing_that_came_there_since() {
+    let desktop = Desktop::new("files-copy");
+    let file = desktop.world.folder.path.join("film.bin");
+    fs::write(&file, [0_u8, 1, 2]).unwrap();
+    let (_host, mut rt) = desktop.start(true, Surface::Workspace);
+    rail::enter(&mut rt, "film.bin");
+    until(&mut rt, "no preview", |rt| node(rt, "workspace/preview-unsupported").is_some());
+    let place = desktop.default_folder().parent().unwrap().to_owned();
+    fs::create_dir_all(&place).unwrap();
+    let copy = place.join("copy.bin");
+    let save = |rt: &mut Runtime<WindowShell>| {
+        rail::of_file(rt, Message::WorkspaceFileSaveCopy);
+        dialog(rt);
+        answer(rt, Some(&copy));
+        refresh(rt);
+    };
+
+    // The lane is still at something else while another program writes there.
+    let other = copy.clone();
+    *desktop.applications.before_a_copy.lock().unwrap() = Some(Box::new(move || fs::write(other, "theirs").unwrap()));
+    save(&mut rt);
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "theirs");
+    assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::WorkspaceFileCopyTaken)));
+    assert_eq!(fs::read(&file).unwrap(), [0, 1, 2]);
+    assert_eq!(fs::read_dir(&place).unwrap().count(), 1, "nothing it began is left");
+
+    // The same place once more: the dialog has asked about what is there now.
+    save(&mut rt);
+    assert_eq!((fs::read(&copy).unwrap(), error(&rt)), (vec![0, 1, 2], None));
+    fs::remove_dir_all(&place).unwrap();
 }
 
 /// A link of an answer opens the browser, or the file of the folder in the preview. Anything else opens

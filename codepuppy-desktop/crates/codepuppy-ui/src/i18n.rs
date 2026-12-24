@@ -600,6 +600,10 @@ messages! {
         zh: "不能保存到这里，请换一个位置",
         en: "It can’t be saved here. Choose another place."
     }
+    WorkspaceFileCopyTaken = "workspace.file.copy-taken" {
+        zh: "那里刚多了一个同名文件，没有覆盖它，请另选名字",
+        en: "Another file has just taken that name and was left alone. Choose another name."
+    }
     WorkspaceLinkOutside = "workspace.link.outside" {
         zh: "这个链接指向的文件不在当前项目里",
         en: "This link points to a file outside the current project"

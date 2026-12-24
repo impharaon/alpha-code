@@ -4,7 +4,7 @@
 //! the system runs on the folder lane.
 
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_platform::system::files::{Handed, SystemFilesPort, make_folder};
+use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort, make_folder};
 use codepuppy_preview::opens_in_editor;
 use codepuppy_workspace::{LinkTarget, link_target};
 use feature_workspace::FolderChoiceView;
@@ -37,7 +37,7 @@ enum HandOn {
     Open { editor: Option<String> },
     Look,
     Reveal,
-    CopyTo(PathBuf),
+    CopyTo(CopyPlace),
 }
 
 impl HandOn {
@@ -60,6 +60,7 @@ impl HandOn {
             (Self::CopyTo(_), SystemFailure::NotPermitted | SystemFailure::Gone | SystemFailure::Device) => {
                 Message::WorkspaceFileCopyRefused
             }
+            (Self::CopyTo(_), SystemFailure::Taken) => Message::WorkspaceFileCopyTaken,
             (Self::CopyTo(_), _) => Message::WorkspaceFileCopyFailed,
             (Self::Open { .. } | Self::Look | Self::Reveal, SystemFailure::NotPermitted) => {
                 Message::WorkspaceFileNoPermission
@@ -279,7 +280,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let done = match place {
             Ok(None) => return,
-            Ok(Some(place)) => core.hand_on(file, window, HandOn::CopyTo(place)),
+            Ok(Some(place)) => core.hand_on(file, window, HandOn::CopyTo(CopyPlace::chosen_now(place))),
             Err(_) => Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceFileCopyFailed)),
         };
         if let Err(error) = done {

@@ -26,7 +26,7 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::proxy::DirectDialer;
 use codepuppy_platform::system::SystemFailure;
-use codepuppy_platform::system::files::{Handed, SystemFiles, SystemFilesPort};
+use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFiles, SystemFilesPort};
 use codepuppy_platform::web_surface::{
     BackendOperation, EpochWipeReport, PageEvents, PreviewSurfaces, SurfaceBounds, ViewContainer, WebsiteSession,
 };
@@ -181,7 +181,7 @@ impl SystemFilesPort for Watched<dyn SystemFilesPort> {
         self.seam.reveal(handed)
     }
 
-    fn save_copy(&self, from: Handed<'_>, to: &Path) -> Result<(), SystemFailure> {
+    fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure> {
         self.diagnostics.frame().note_blocking();
         self.seam.save_copy(from, to)
     }

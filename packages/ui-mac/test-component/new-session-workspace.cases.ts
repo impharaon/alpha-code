@@ -307,6 +307,8 @@ function projectsApi(projects: CodePuppyProject[]): CodePuppyProjectsApi {
       ({
         api: {
           agent: { list: async () => ({ data: [] }) },
+          // `GET /api/plugin`: a folder whose plugins are there, which the composer waits for before it reads the helpers.
+          plugin: { list: async () => ({ data: [{ id: "codepuppy.ext", state: { status: "active" } }] }) },
           provider: { get: async () => ({ data: { id: CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } }) },
           model: { list: async () => ({ data: platformModels }) },
           session: { get: async () => ({ id: "s" }), switchModel: async () => {} },
@@ -2716,6 +2718,7 @@ test("MCP resource refresh stays in the typed @ menu and ignores superseded work
   const sdk = {
     api: {
       agent: { list: async () => ({ data: [] }) },
+      plugin: { list: async () => ({ data: [{ id: "codepuppy.ext", state: { status: "active" } }] }) },
       mcp: { resource: { catalog: (input: { location: { directory: string } }) => {
         const response = Promise.withResolvers<ResourceCatalog>()
         requests.push({ directory: input.location.directory, response })

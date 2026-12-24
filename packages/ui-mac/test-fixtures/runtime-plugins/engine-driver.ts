@@ -9,7 +9,8 @@ import { installRuntimePluginResolveGuard } from "../../src/main/host-code-resol
 import { buildEngineServerOptions } from "../../src/main/engine-server-options"
 import { HOST_CODE_TIMING, type EnginePurpose } from "../../src/shared/host-code"
 import type { ExtensionRuntimeSnapshotV1 } from "../../src/shared/extension-runtime-snapshot"
-import { engineAuthorization } from "../../src/main/engine-authorization"
+import { engineAuthorization, withEngineAuthorization } from "../../src/main/engine-authorization"
+import { awaitPluginInventory, EXT_READY_DEADLINE_MS } from "../../src/main/sidecar-ext-ready"
 
 // Scenario driver: actual production engine entry and admission/checkpoint modules; Bun IPC replaces only parentPort.
 const input = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as {
@@ -83,12 +84,12 @@ const created = await engine.dispatch(
 if (created.status !== 200) throw Error(`session admission: ${created.status} ${await created.text()}`)
 const models = await engine.dispatch(initialModelPrewarmRequest(directory, "runtime-engine-test")!)
 if (models.status !== 200) throw Error(`model prewarm: ${models.status} ${await models.text()}`)
-const inventoryURL = new URL("http://runtime.test/api/plugin")
-inventoryURL.searchParams.set("location[directory]", directory)
-const inventory = await engine.dispatch(
-  new Request(inventoryURL, { headers: { authorization: engineAuthorization("runtime-engine-test") } }),
-)
-if (inventory.status !== 200) throw Error(`plugin inventory: ${inventory.status}`)
+// The sidecar's own wait: it reports ready only once the folder lists its plugins (sidecar-ext-ready.ts), so an import that
+// never returns is caught before ready.
+const inventory = await awaitPluginInventory(withEngineAuthorization(engine.dispatch, "runtime-engine-test"), directory, {
+  deadline: Date.now() + EXT_READY_DEADLINE_MS,
+})
+if (!inventory.ok || inventory.plugins.length === 0) throw Error(`plugin inventory: ${JSON.stringify(inventory)}`)
 process.send?.({ type: "runtime.ready", url: engine.url, pid: process.pid })
 process.on("message", (message) => {
   const command = message as { type?: string }

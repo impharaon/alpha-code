@@ -18,6 +18,7 @@ import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-com
 import { buildEngineServerOptions } from "./engine-server-options"
 import { engineAuthorization, withEngineAuthorization } from "./engine-authorization"
 import { engineProjectTrust } from "./engine-project-trust"
+import { pluginsLoaded } from "../shared/engine-plugins-loaded"
 
 const sandbox = engineSandbox()
 const PASSWORD = "cp-l5-engine-host"
@@ -166,11 +167,15 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     process.env.OPENCODE_CONFIG_CONTENT = agent("cp-l5-env-only")
     try {
       const { published, slot } = await start("config-channel", agent("cp-l5-options"))
-      const response = await published(
-        new Request("http://codepuppy-sidecar.invalid/api/agent", {
-          headers: { "x-opencode-directory": encodeURIComponent(slot.projectDirectory) },
-        }),
-      )
+      const read = (path: string) =>
+        published(
+          new Request(`http://codepuppy-sidecar.invalid${path}`, {
+            headers: { "x-opencode-directory": encodeURIComponent(slot.projectDirectory) },
+          }),
+        )
+      // 2.6.7 起刚起来的引擎先答空清单,插件装完才有 agent;生产读一次的地方也先问这一句。
+      await pluginsLoaded(async () => (await read("/api/plugin")).json())
+      const response = await read("/api/agent")
       expect(response.status).toBe(200)
       const body = JSON.stringify(await response.json())
       expect(body).toContain("cp-l5-options")

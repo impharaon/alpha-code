@@ -188,6 +188,8 @@ pub(super) enum WorkspaceEffect {
     },
     /// These files of `workspace` changed: every pane that shows one reads it again.
     FilesChanged { workspace: WorkspaceId, changed: ChangedFiles },
+    /// The screen of this terminal is another one now.
+    TerminalDrawn(LeaseId),
 }
 
 /// Which files changed.
@@ -634,6 +636,7 @@ impl HostCore {
                 self.check_produced(&workspace, |path| changed.names(path));
                 self.read_files_again(&workspace, |path| changed.names(path));
             }
+            WorkspaceEffect::TerminalDrawn(lease) => self.terminal_drawn(lease),
         }
         Ok(())
     }

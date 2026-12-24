@@ -89,6 +89,25 @@ fn terminal(host: &DesktopHost, window: WindowId) -> LeaseId {
     host.window_leases(window).last().unwrap().lease_id
 }
 
+/// One look at what the programs wrote, with the rounds that follow from it.
+fn turn(host: &DesktopHost) {
+    host.poll_background();
+    host.flush_background();
+}
+
+/// Draws `windows` until nothing is left to draw.
+fn settle(host: &DesktopHost, windows: &[WindowId]) {
+    for _ in 0..3 {
+        turn(host);
+        windows.iter().for_each(|window| drop(host.present(*window, Env::new(false, 1.0), 1280.0)));
+    }
+    assert_eq!(stale(host, windows), vec![false; windows.len()]);
+}
+
+fn stale(host: &DesktopHost, windows: &[WindowId]) -> Vec<bool> {
+    windows.iter().map(|window| host.is_stale(*window)).collect()
+}
+
 /// More terminals than the lane has places, all but one of which write without an end. That one has its turn
 /// all the same: here it is what says that its program ended.
 #[test]
@@ -106,4 +125,33 @@ fn every_terminal_has_its_turn_however_much_the_others_write() {
         host.core.borrow().workspace.terminals[last].program == Program::Ended
     });
     assert!(has_ended, "nobody saw that its program ended");
+}
+
+/// What a program writes is new to the window that shows its screen and to no other: not to one beside it, nor to
+/// its own while that shows something else. That it ended stands on its tab, whichever tab is open.
+#[test]
+fn what_a_program_writes_is_drawn_by_the_window_that_shows_it_alone() {
+    let (host, programs) = host("windows");
+    let windows @ [own, _] = [(); 2].map(|()| host.open_window(Surface::Workspace).window());
+    let lease = terminal(&host, own);
+    let has = |what| programs.have.lock().unwrap().insert(lease, what);
+    let on_screen =
+        |text: &str| host.core.borrow().workspace.service.terminal(lease).unwrap().view.text().contains(text);
+
+    settle(&host, &windows);
+    has(Has::Said("seen"));
+    turn(&host);
+    assert!(on_screen("seen"));
+    assert_eq!(stale(&host, &windows), [true, false], "seen");
+
+    host.workspace_action(own, WorkspaceAction::SelectTab(WorkspaceTab::Files)).unwrap();
+    settle(&host, &windows);
+    has(Has::Said("behind"));
+    turn(&host);
+    assert!(on_screen("behind"));
+    assert_eq!(stale(&host, &windows), [false, false], "behind another page");
+
+    has(Has::Ended);
+    turn(&host);
+    assert_eq!(stale(&host, &windows), [true, false], "its tab says that it ended");
 }

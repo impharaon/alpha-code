@@ -1,6 +1,6 @@
-//! Conversation page binding: the session projection as the conversation page shows it and the
-//! translation between the page's scroll position and the anchor the session domain keeps. It
-//! decides nothing; the approval card it shows is the approval desk's.
+//! Conversation page binding: the session projection as the conversation page shows it. Of the history it
+//! takes the rows in view, which the page names and the row index of the session finds. It decides
+//! nothing; the approval card it shows is the approval desk's.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -11,16 +11,16 @@ use codepuppy_contracts::session::{ElicitationField, ElicitationFieldKind};
 use codepuppy_permissions::can_remember;
 use codepuppy_permissions::fingerprint::classify_risk;
 use codepuppy_session::SubmissionState as SessionSubmission;
-use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent};
+use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent, TimelineRow};
 use codepuppy_session::tool_display::{ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance};
 use codepuppy_session::{
     AttachmentRef, DraftKey, Elicitation, ElicitationState, ScrollAnchor, Snapshot as SessionSnapshot,
-    TranscriptPrefetchState,
+    TranscriptPrefetchState, ViewportKey,
 };
 use feature_conversation::{
     AttachmentChipView, ChatView, ChipStatus, ElicitationControl, ElicitationFieldView, ElicitationStatus,
     ElicitationView, ExecutionView, InlineApprovalView, ProvenanceView, QueuedPromptView, SubmissionState,
-    TimelineAnchor, TimelineItemView, ToolCardView, ToolStatusView, ViewProps,
+    TimelineAnchor, TimelineItemView, TimelineScroll, ToolCardView, ToolStatusView, ViewProps,
 };
 
 use crate::application::approval_desk::PendingApproval;
@@ -107,106 +107,59 @@ impl ToolCardFolds<'_> {
     }
 }
 
-/// The part the row `item` of the page shows, when it is a tool call.
-pub fn tool_call_at(session: &SessionSnapshot, id: &SessionId, item: usize) -> Option<PartId> {
-    let part = session.timeline(id)?.messages().iter().flat_map(|message| &message.parts).nth(item)?;
-    matches!(part.content, PartContent::ToolCall(_)).then(|| part.id.clone())
-}
-
-fn timeline_items(session: &SessionSnapshot, id: &SessionId) -> Vec<TimelineItemView> {
-    let Some(timeline) = session.timeline(id) else { return Vec::new() };
-    let mut items = Vec::new();
-    for message in timeline.messages() {
-        for part in &message.parts {
-            let item = match &part.content {
-                PartContent::Text(text) => match message.role {
-                    MessageRole::User => TimelineItemView::UserText { text: text.text.clone() },
-                    MessageRole::Assistant => TimelineItemView::AssistantText { text: text.text.clone() },
-                },
-                PartContent::Reasoning(reasoning) => TimelineItemView::Reasoning { summary: reasoning.summary.clone() },
-                PartContent::ToolCall(call) => TimelineItemView::ToolCard(ToolCardView {
-                    title: call.display.title.clone(),
-                    summary: (!call.display.is_metadata_only() && !call.display.summary.is_empty())
-                        .then(|| call.display.summary.clone()),
-                    provenance: provenance(call.display.provenance()),
-                    risk: call.display.risk,
-                    status: tool_status(call.display.status),
-                    expanded: None,
-                }),
-                PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
-                    name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
-                    status: ChipStatus::Plain,
-                }),
-                PartContent::ArtifactReceipt(receipt) => {
-                    TimelineItemView::Artifact { label: receipt.label.clone(), preview: receipt.preview.clone() }
-                }
-                PartContent::CompactionSummary(summary) => {
-                    TimelineItemView::CompactionSummary { summary: summary.summary.clone() }
-                }
-                PartContent::TurnError(error) => TimelineItemView::TurnError { message: error.message.clone() },
-            };
-            items.push(item);
+fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>) -> TimelineItemView {
+    match &row.part.content {
+        PartContent::Text(text) => match row.message.role {
+            MessageRole::User => TimelineItemView::UserText { text: text.text.clone() },
+            MessageRole::Assistant => TimelineItemView::AssistantText { text: text.text.clone() },
+        },
+        PartContent::Reasoning(reasoning) => TimelineItemView::Reasoning { summary: reasoning.summary.clone() },
+        PartContent::ToolCall(call) => TimelineItemView::ToolCard(ToolCardView {
+            part: row.part.id.clone(),
+            title: call.display.title.clone(),
+            summary: (!call.display.is_metadata_only() && !call.display.summary.is_empty())
+                .then(|| call.display.summary.clone()),
+            provenance: provenance(call.display.provenance()),
+            risk: call.display.risk,
+            status: tool_status(call.display.status),
+            expanded: folds.expanded(&row.part.id, &call.display),
+        }),
+        PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
+            name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
+            status: ChipStatus::Plain,
+        }),
+        PartContent::ArtifactReceipt(receipt) => {
+            TimelineItemView::Artifact { label: receipt.label.clone(), preview: receipt.preview.clone() }
         }
-    }
-    items
-}
-
-/// Folds the tool cards of the page of the chat `id`, which shows one row per part.
-pub fn fold_cards(page: &mut ViewProps, session: &SessionSnapshot, id: &SessionId, folds: ToolCardFolds<'_>) {
-    let messages = session.timeline(id).map_or(&[][..], |timeline| timeline.messages());
-    for (part, row) in messages.iter().flat_map(|message| &message.parts).zip(&mut page.timeline) {
-        if let (PartContent::ToolCall(call), TimelineItemView::ToolCard(card)) = (&part.content, row) {
-            card.expanded = folds.expanded(&part.id, &call.display);
+        PartContent::CompactionSummary(summary) => {
+            TimelineItemView::CompactionSummary { summary: summary.summary.clone() }
         }
+        PartContent::TurnError(error) => TimelineItemView::TurnError { message: error.message.clone() },
     }
 }
 
-/// Nominal height of one virtual timeline row. The session domain keeps a pinned position as a
-/// message and a pixel offset from its top; the page moves by whole rows, so a row inside a message
-/// is kept as that many rows of this height above the viewport.
-pub const TIMELINE_ROW_PX: i32 = 24;
+/// Puts the rows `viewport` has in view on `page`, where its window scrolled to in the chat.
+pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &ViewportKey, folds: ToolCardFolds<'_>) {
+    let Some(timeline) = session.timeline(&viewport.session) else { return };
+    let reasoning = page.show_reasoning_summaries;
+    let first = timeline.first_row(&session.scroll_anchor(viewport), reasoning);
+    page.anchor = first.map_or(TimelineAnchor::FollowTail, |item| TimelineAnchor::Pinned { item });
+    page.total_rows = timeline.row_count(reasoning);
+    let rows = timeline.rows(feature_conversation::viewport(page.total_rows, page.anchor), reasoning);
+    page.timeline = rows.into_iter().map(|row| timeline_item(row, folds)).collect();
+}
 
-/// Index of the first page row of each message, in timeline order (one row per part).
-fn first_rows(
+/// The anchor the session domain keeps for the chat `id` once `page` was moved by `scroll`.
+pub fn anchor_after(
+    page: &ViewProps,
     session: &SessionSnapshot,
     id: &SessionId,
-) -> Vec<(codepuppy_contracts::entities::MessageId, usize, usize)> {
-    let Some(timeline) = session.timeline(id) else { return Vec::new() };
-    let mut first = 0;
-    timeline
-        .messages()
-        .iter()
-        .map(|message| {
-            let row = (message.id.clone(), first, message.parts.len());
-            first += message.parts.len();
-            row
-        })
-        .collect()
-}
-
-/// Where the page starts for the anchor the session domain keeps for one window. A pinned message
-/// that left the timeline follows the tail again.
-pub fn page_anchor(session: &SessionSnapshot, id: &SessionId, anchor: &ScrollAnchor) -> TimelineAnchor {
-    let ScrollAnchor::PinnedMessage { message_id, offset_px } = anchor else { return TimelineAnchor::FollowTail };
-    let Some((_, first, parts)) = first_rows(session, id).into_iter().find(|(message, ..)| message == message_id)
-    else {
-        return TimelineAnchor::FollowTail;
-    };
-    let rows = usize::try_from(offset_px.saturating_neg() / TIMELINE_ROW_PX).unwrap_or(0);
-    TimelineAnchor::Pinned { item: first + rows.min(parts.saturating_sub(1)) }
-}
-
-/// The anchor the session domain keeps for a page position: the message of the first row in view
-/// and how many rows of it are above the viewport.
-pub fn session_anchor(session: &SessionSnapshot, id: &SessionId, anchor: TimelineAnchor) -> ScrollAnchor {
-    let TimelineAnchor::Pinned { item } = anchor else { return ScrollAnchor::FollowTail };
-    first_rows(session, id).into_iter().find(|(_, first, parts)| item >= *first && item < first + parts).map_or(
-        ScrollAnchor::FollowTail,
-        |(message_id, first, _)| {
-            let rows = i32::try_from(item - first).unwrap_or(i32::MAX / TIMELINE_ROW_PX);
-            ScrollAnchor::PinnedMessage { message_id, offset_px: -(rows.saturating_mul(TIMELINE_ROW_PX)) }
-        },
-    )
+    scroll: TimelineScroll,
+) -> ScrollAnchor {
+    match (page.scrolled(scroll), session.timeline(id)) {
+        (TimelineAnchor::Pinned { item }, Some(timeline)) => timeline.anchor_at(item, page.show_reasoning_summaries),
+        _ => ScrollAnchor::FollowTail,
+    }
 }
 
 /// The past chats of `directory` that `query` leaves, the one used last first. One without a name is
@@ -273,7 +226,7 @@ fn elicitation(asked: &Elicitation) -> ElicitationView {
     }
 }
 
-/// The conversation page of the chat `key` composes in.
+/// The conversation page of the chat `key` composes in, without the rows of its history ([`show_rows`]).
 pub fn props(
     session: &SessionSnapshot,
     key: Option<&DraftKey>,
@@ -310,28 +263,25 @@ pub fn props(
         Some(SessionSubmission::Rejected { .. }) => SubmissionState::Refused,
         None => SubmissionState::Idle,
     };
-    if let Some(id) = &id {
-        props.timeline = timeline_items(session, id);
-        if let Some(timeline) = session.timeline(id) {
-            props.execution = match timeline.status() {
-                ExecutionStatus::Idle => ExecutionView::Idle,
-                ExecutionStatus::Running { .. } => ExecutionView::Running,
-                ExecutionStatus::Stopping => ExecutionView::Stopping,
-                ExecutionStatus::Disconnected { pending_reconcile } => {
-                    ExecutionView::Disconnected { pending_reconcile: *pending_reconcile }
-                }
-            };
-            props.queued = timeline
-                .dock()
-                .queue()
-                .iter()
-                .map(|queued| QueuedPromptView {
-                    id: queued.id.clone(),
-                    text: queued.text.clone(),
-                    delivery: queued.delivery,
-                })
-                .collect();
-        }
+    if let Some(timeline) = id.as_ref().and_then(|id| session.timeline(id)) {
+        props.execution = match timeline.status() {
+            ExecutionStatus::Idle => ExecutionView::Idle,
+            ExecutionStatus::Running { .. } => ExecutionView::Running,
+            ExecutionStatus::Stopping => ExecutionView::Stopping,
+            ExecutionStatus::Disconnected { pending_reconcile } => {
+                ExecutionView::Disconnected { pending_reconcile: *pending_reconcile }
+            }
+        };
+        props.queued = timeline
+            .dock()
+            .queue()
+            .iter()
+            .map(|queued| QueuedPromptView {
+                id: queued.id.clone(),
+                text: queued.text.clone(),
+                delivery: queued.delivery,
+            })
+            .collect();
     }
     props.approval = approval.map(|pending| InlineApprovalView {
         title: pending.title.clone(),

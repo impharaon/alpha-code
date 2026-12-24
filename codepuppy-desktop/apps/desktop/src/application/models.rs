@@ -1133,7 +1133,10 @@ impl DesktopHost {
     pub fn picker_action(&self, window: WindowId, action: PickerAction) -> Result<(), HostError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        core.kernel.redraw();
+        match action {
+            PickerAction::SetSearchQuery(_) => core.windows.redraw(window),
+            _ => core.kernel.redraw(),
+        }
         let mut own = core.own::<ModelsScope>();
         let part = own.window(window).ok_or(HostError::UnknownWindow)?;
         match action {
@@ -1214,7 +1217,10 @@ impl DesktopHost {
             return Err(HostError::UnknownWindow);
         }
         core.mark(StartupMilestone::InputReady);
-        core.kernel.redraw();
+        match action {
+            ModelsAction::AppendDraft(_) | ModelsAction::DeleteBackward => core.windows.redraw(window),
+            _ => core.kernel.redraw(),
+        }
         match action {
             ModelsAction::TogglePicker => {
                 let is_open = core.windows.get(&window).is_some_and(|state| state.summary.picker_open);

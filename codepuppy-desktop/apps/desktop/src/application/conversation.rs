@@ -386,7 +386,7 @@ impl HostCore {
 
     /// Applies one event of the engine's live stream.
     pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
-        self.kernel.redraw();
+        self.windows.redraw_chat(&session);
         let turn = TurnChange::of(&event);
         let outcome = self.conversation.session.apply_live_event(session.clone(), event);
         // Only what the timeline took is news: a repeated or late event says nothing about the turn
@@ -409,7 +409,7 @@ impl HostCore {
         session: SessionId,
         snapshot: HistorySnapshot,
     ) -> Result<MergeReport, HostError> {
-        self.kernel.redraw();
+        self.windows.redraw_chat(&session);
         let generation = snapshot.generation;
         let report = self.conversation.session.apply_history(session.clone(), snapshot)?;
         let timeline = self.conversation.snapshot().timelines.get(&session);
@@ -659,13 +659,12 @@ impl HostCore {
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
             let viewport = ViewportKey { window, session: session.clone() };
-            props.anchor = conversation_binding::page_anchor(snapshot, session, &snapshot.scroll_anchor(&viewport));
             let folds = conversation_binding::ToolCardFolds {
                 shell_expanded: general.shell_tool_parts_expanded,
                 edit_expanded: general.edit_tool_parts_expanded,
                 turned: &part.turned_cards,
             };
-            conversation_binding::fold_cards(&mut props, snapshot, session, folds);
+            conversation_binding::show_rows(&mut props, snapshot, &viewport, folds);
         }
         props
     }
@@ -793,11 +792,11 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
         let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let page = core.conversation_props(window, state).scrolled(scroll);
-        let anchor = conversation_binding::session_anchor(core.conversation.snapshot(), &session, page);
+        let page = core.conversation_props(window, state);
+        let anchor = conversation_binding::anchor_after(&page, core.conversation.snapshot(), &session, scroll);
         let viewport = ViewportKey { window, session };
         core.conversation.session.apply(codepuppy_session::Command::SetScrollAnchor { viewport, anchor })?;
-        core.kernel.redraw();
+        core.windows.redraw(window);
         Ok(())
     }
 
@@ -808,7 +807,7 @@ impl DesktopHost {
             ConversationAction::EditDraft(text) => {
                 let mut core = self.core.borrow_mut();
                 let key = core.draft_key(window).ok_or(HostError::NoWorkspace)?;
-                core.kernel.redraw();
+                core.windows.redraw(window);
                 return core.write_draft(key, text);
             }
             ConversationAction::Send => ModelsAction::Send,
@@ -853,7 +852,7 @@ impl DesktopHost {
                 let mut own = core.own::<ConversationScope>();
                 let part = own.window(window).ok_or(HostError::UnknownWindow)?;
                 part.choosing_tier = !part.choosing_tier;
-                core.kernel.redraw();
+                core.windows.redraw(window);
                 return Ok(());
             }
             ConversationAction::SelectTier(tier) => return self.select_tier(window, tier),
@@ -863,7 +862,7 @@ impl DesktopHost {
                 let part = own.window(window).ok_or(HostError::UnknownWindow)?;
                 let opens = part.chat_search.is_none();
                 part.chat_search = opens.then(String::new);
-                core.kernel.redraw();
+                core.windows.redraw(window);
                 return if opens { core.look_for_chats(window) } else { Ok(()) };
             }
             ConversationAction::NewChat => return self.go_to_chat(window, None),
@@ -878,19 +877,14 @@ impl DesktopHost {
             ConversationAction::CancelElicitation => {
                 return self.core.borrow_mut().settle_elicitation(window, ElicitationVerdict::Cancel);
             }
-            ConversationAction::ToggleToolCard(item) => {
+            ConversationAction::ToggleToolCard(card) => {
                 let mut core = self.core.borrow_mut();
-                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
-                let Some(card) = conversation_binding::tool_call_at(core.conversation.snapshot(), &session, item)
-                else {
-                    return Ok(());
-                };
                 let mut own = core.own::<ConversationScope>();
                 let part = own.window(window).ok_or(HostError::UnknownWindow)?;
                 if !part.turned_cards.remove(&card) {
                     part.turned_cards.insert(card);
                 }
-                core.kernel.redraw();
+                core.windows.redraw(window);
                 return Ok(());
             }
         };
@@ -907,7 +901,7 @@ impl DesktopHost {
         if let Some(part) = core.own::<ConversationScope>().window(window) {
             part.choosing_tier = false;
         }
-        core.kernel.redraw();
+        core.windows.redraw(window);
         Ok(())
     }
 

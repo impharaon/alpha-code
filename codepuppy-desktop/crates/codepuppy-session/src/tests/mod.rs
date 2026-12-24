@@ -8,6 +8,7 @@ mod media_prefetch;
 mod model;
 mod prompt;
 mod recovery;
+mod rows;
 mod service;
 mod tier;
 mod timeline;

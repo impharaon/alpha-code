@@ -257,7 +257,7 @@ impl HostCore {
     pub(super) fn follow_engine(&mut self) -> bool {
         let Some(engine) = self.server.engine.clone() else { return false };
         engine.registry().tick();
-        let before = self.kernel.generation;
+        let before = (self.kernel.generation, self.windows.changes());
         for (milestone, at) in self.kernel.diagnostics.milestones() {
             // One the timeline has already stays as it is.
             self.kernel.timeline.mark(milestone, at, None).ok();
@@ -266,7 +266,7 @@ impl HostCore {
         self.take_over_engine();
         self.follow_events(&engine);
         self.report_viewed_folders(&engine);
-        self.kernel.generation != before
+        (self.kernel.generation, self.windows.changes()) != before
     }
 
     /// Takes over the generation of the engine that runs now, once, with what it registered.
@@ -1527,7 +1527,7 @@ mod tests {
         let core = host.core.borrow();
         let page = core.conversation_props(window, core.windows.get(&window).unwrap());
         assert_eq!(page.attachments.iter().map(|chip| chip.name.as_str()).collect::<Vec<_>>(), ["报价.csv"]);
-        assert_eq!(page.timeline.len(), 41);
+        assert_eq!((page.total_rows, page.timeline.len()), (41, feature_conversation::VIEWPORT_ROWS));
         drop(core);
         // The engine started neither again for that, and read nothing twice.
         assert_eq!(*engine.starts.lock().unwrap(), 1);
@@ -1950,7 +1950,10 @@ mod tests {
         ] {
             call_with(&host, seq, call, (tool, ToolOrigin::Builtin), "what it did");
         }
-        // The first row is the user's own message.
+        let turn_over = |call: &str| {
+            let card = PartId::new(format!("tool:{call}")).unwrap();
+            host.conversation_action(window, ConversationAction::ToggleToolCard(card)).unwrap();
+        };
         let open = |window: WindowId| -> Vec<Option<bool>> {
             let core = host.core.borrow();
             let state = core.windows.get(&window).unwrap();
@@ -1962,7 +1965,7 @@ mod tests {
             cards.into_iter().filter_map(card).collect()
         };
         assert_eq!(open(window), [Some(false), Some(false), None]);
-        host.conversation_action(window, ConversationAction::ToggleToolCard(1)).unwrap();
+        turn_over("call_1");
         assert_eq!(open(window), [Some(true), Some(false), None]);
         let other = host.open_window(Surface::Conversation).window();
         host.open_chat_session(other, Some(session("ses_1"))).unwrap();
@@ -1972,8 +1975,8 @@ mod tests {
         host.settings_action(window, on).unwrap();
         settle(&host);
         assert_eq!(open(window), [Some(true), Some(true), None]);
-        host.conversation_action(window, ConversationAction::ToggleToolCard(1)).unwrap();
-        host.conversation_action(window, ConversationAction::ToggleToolCard(2)).unwrap();
+        turn_over("call_1");
+        turn_over("call_2");
         assert_eq!(open(window), [Some(false), Some(false), None]);
         assert!(engine.answers.lock().unwrap().is_empty());
     }

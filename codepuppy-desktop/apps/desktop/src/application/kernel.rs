@@ -152,7 +152,8 @@ pub(super) struct Kernel {
     pub(super) ids: Arc<dyn IdMintPort>,
     pub(super) locale: Locale,
     pub(super) timeline: StartupTimeline,
-    /// Bumped whenever something any window shows changed.
+    /// Bumped whenever something changed that any window may show. What one window or one chat has for itself
+    /// is told to the windows instead ([`WindowManager::redraw`], [`WindowManager::redraw_chat`]).
     pub(super) generation: u64,
     /// How often the data root was emptied.
     root: u64,
@@ -196,7 +197,7 @@ impl Kernel {
         self.submitted += 1;
     }
 
-    /// Something a window shows changed.
+    /// Something any window may show changed.
     pub(super) const fn redraw(&mut self) {
         self.generation += 1;
     }

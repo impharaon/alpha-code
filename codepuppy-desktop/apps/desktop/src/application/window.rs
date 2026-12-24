@@ -12,7 +12,7 @@ impl HostCore {
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
         }
-        self.kernel.redraw();
+        self.windows.redraw(window);
         if before.mode() != surface.mode() {
             // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
             self.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
@@ -120,13 +120,14 @@ impl DesktopHost {
         self.core.borrow().windows.get(&window).and_then(|state| state.presented.clone())
     }
 
-    /// Whether `window` has not yet shown the current state of the services.
+    /// Whether `window` has not yet shown the current state of the services, or of what is its own. Another
+    /// window that looks different, scrolls or is typed in is none of that.
     pub fn is_stale(&self, window: WindowId) -> bool {
         let core = self.core.borrow();
         let Some(state) = core.windows.get(&window) else { return false };
         let published = core.settings.shared_snapshot();
         let shown = state.presented.as_ref().map(|presented| &presented.settings);
-        state.rendered_generation != core.kernel.generation || shown != Some(&published.ui)
+        state.is_changed || state.rendered_generation != core.kernel.generation || shown != Some(&published.ui)
     }
 
     /// Selects the surface whose navigation tab is `key`.

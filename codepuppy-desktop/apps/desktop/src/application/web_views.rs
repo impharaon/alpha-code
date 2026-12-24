@@ -21,7 +21,7 @@ impl HostCore {
     pub(super) fn close_wallet(&mut self, window: WindowId) {
         if let Some(page) = self.account.wallet_page() {
             page.close_wallet_page(window);
-            self.kernel.redraw();
+            self.windows.redraw(window);
         }
     }
 }

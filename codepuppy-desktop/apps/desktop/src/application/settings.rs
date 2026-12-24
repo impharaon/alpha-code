@@ -244,7 +244,7 @@ impl HostCore {
         if let Some(part) = self.own::<SettingsScope>().window(window) {
             part.text_drafts.insert(field, text);
         }
-        self.kernel.redraw();
+        self.windows.redraw(window);
     }
 
     /// The input method has `composing` open in a field of the settings page of `window`.
@@ -252,7 +252,7 @@ impl HostCore {
         if let Some(part) = self.own::<SettingsScope>().window(window) {
             part.composing = composing;
         }
-        self.kernel.redraw();
+        self.windows.redraw(window);
     }
 
     /// The settings page of `window` is at `section` the next time it is shown.
@@ -271,7 +271,7 @@ impl HostCore {
         if let Some(part) = self.own::<SettingsScope>().window(window) {
             part.scheme_edit = None;
         }
-        self.kernel.redraw();
+        self.windows.redraw(window);
         Ok(())
     }
 
@@ -553,7 +553,7 @@ impl DesktopHost {
             return Err(HostError::MemoryUnavailable);
         }
         part.memory.draft = Some(text.to_owned());
-        core.kernel.redraw();
+        core.windows.redraw(window);
         Ok(())
     }
 
@@ -682,7 +682,7 @@ impl DesktopHost {
                     }
                     _ => {}
                 }
-                core.kernel.redraw();
+                core.windows.redraw(window);
                 return Ok(());
             }
             SettingsAction::ReloadMemory => {

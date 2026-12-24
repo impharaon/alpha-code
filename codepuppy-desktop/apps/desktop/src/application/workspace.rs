@@ -830,6 +830,7 @@ impl HostCore {
         &mut self,
         command: codepuppy_preview::Command,
     ) -> Result<codepuppy_preview::Outcome, HostError> {
+        let concerns = command.window();
         let outcome = self.apply_preview(command)?;
         let mut failed = Vec::new();
         let mut texts = Vec::new();
@@ -893,7 +894,7 @@ impl HostCore {
         }
         // A file that is not shown any more is not typed in either.
         self.windows.ids().into_iter().for_each(|window| self.own::<WorkspaceScope>().follow_preview(window));
-        self.kernel.redraw();
+        concerns.map_or_else(|| self.kernel.redraw(), |window| self.windows.redraw(window));
         Ok(outcome)
     }
 

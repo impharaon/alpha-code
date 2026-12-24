@@ -346,6 +346,11 @@ impl HostCore {
         }
     }
 
+    /// The user read why the last send of `window` went nowhere.
+    pub(super) fn unsent_read(&mut self, window: WindowId) {
+        self.own::<ConversationScope>().say_unsent(window, None);
+    }
+
     /// The input method composes `composing` in the draft of `window`.
     pub(super) fn compose_draft(&mut self, window: WindowId, composing: Option<String>) {
         if let Some(part) = self.own::<ConversationScope>().window(window) {
@@ -689,12 +694,22 @@ impl HostCore {
 
     /// The past chats of the folder of a window that match what it searches for; `None` while it lists none.
     pub(super) fn past_chats(&self, state: &WindowState) -> Option<Vec<feature_conversation::ChatView>> {
-        let query = state.parts.conversation().chat_search()?;
+        Some(self.chats_of(state, state.parts.conversation().chat_search()?))
+    }
+
+    /// The chats of the folder `state` is in that `query` leaves, the one used last first.
+    pub(super) fn chats_of(&self, state: &WindowState, query: &str) -> Vec<feature_conversation::ChatView> {
         let untitled = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ConversationUntitled);
         let listed = |chat: &ChatSlot| {
             conversation_binding::past_chats(self.conversation.snapshot(), &chat.directory, query, untitled)
         };
-        Some(state.chat.as_ref().map(listed).unwrap_or_default())
+        state.chat.as_ref().map(listed).unwrap_or_default()
+    }
+
+    /// The name of the chat `state` is in; `None` for a new one.
+    pub(super) fn chat_title(&self, state: &WindowState) -> Option<String> {
+        let session = state.chat.as_ref()?.session.as_ref()?;
+        self.conversation.snapshot().chat_name(session)
     }
 
     /// The question `window` shows on its conversation page.

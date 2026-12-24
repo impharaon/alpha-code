@@ -8,9 +8,9 @@ import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-
 import { expect, test } from "bun:test"
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../test-component/engine-sandbox"
+import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 
-import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../../test-fixtures/source-fetch"
 import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { createPluginSources } from "./plugin-sources"
 import { createSourceInstaller, installCatalogFromSource } from "./install-from-source"
@@ -298,7 +298,7 @@ test("catalog item is usable only in project A and leaves both projects' config 
   const sockets = (await import("node:fs")).mkdtempSync("/tmp/catalog-pw-")
   process.env.PWTEST_SOCKETS_DIR = sockets
   const unexpected = (): never => { throw Error("unexpected adapter: the real pinned catalog fixture needs neither credentials nor non-MCP installers") }
-  const entry = await Bun.file(join(import.meta.dir, "../../test-fixtures/plugin-helper/catalog-scope/playwright.json")).json() as CatalogEntry
+  const entry = await Bun.file(join(import.meta.dir, "../../../ext/test-fixtures/plugin-helper/catalog-scope/playwright.json")).json() as CatalogEntry
   const native: PlannerDeps = {
     ...h.planner,
     resolveEntry: async (id) => id === entry.id ? { entry, channel: "bundled", catalogVersion: entry.version! } : null,

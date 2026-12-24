@@ -31,6 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::PathBuf;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, EngineGeneration, HostCodeAttemptId, IdError, PackageId, ServerEndpoint,
@@ -91,6 +92,8 @@ pub mod kind {
     pub const CREDENTIALS_PUBLISHED: &str = "credentials.published";
     pub const READY: &str = "ready";
     pub const HEARTBEAT: &str = "engine.heartbeat";
+    /// Only from an engine that has it, and only because `assets/pipe-parent-port.mjs` names it.
+    pub const PERMISSION_STEP: &str = "engine.permission.v1";
     pub const WRITE_PROBE: &str = "write-probe";
     pub const PROJECT_CONFIG_VIEW: &str = "project-config-view";
     pub const FATAL_STARTUP_ERROR: &str = "fatal-startup-error";
@@ -712,6 +715,27 @@ impl HostNotice {
 pub struct SidecarReady {
     pub listen_url: ServerEndpoint,
     pub engine_version: String,
+    pub runtime: EngineRuntime,
+}
+
+/// What a running engine says it runs in and is, from the inside.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineRuntime {
+    /// The version of its Node.
+    pub node: String,
+    /// The program of its process.
+    pub program: PathBuf,
+    /// Which build of a packaged engine it is.
+    pub build: Option<EngineBuild>,
+}
+
+/// One build of the packaged engine, and through what it asks models.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineBuild {
+    pub build_id: String,
+    pub sdk_mode: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -719,6 +743,61 @@ pub struct SidecarReady {
 pub struct EngineHeartbeat {
     pub monotonic_ms: u64,
     pub active_turns: u32,
+}
+
+/// Whether what a step's tools rest on still held from an earlier step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionCache {
+    Hit,
+    /// Something had changed, and it was put together again.
+    Miss,
+    /// The policy's rules were not in place; the tools were judged for this step alone.
+    Bypass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionOutcome {
+    Ok,
+    Cancelled,
+    Failed,
+}
+
+/// `engine.permission.v1` (`packages/util/src/codepuppy-permission-timing.ts`): how long the engine took, by
+/// its own clock, to put together which tools the model may see and use in one model step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionStep {
+    /// The envelope's.
+    pub request_id: u64,
+    pub step_id: String,
+    pub duration_us: u64,
+    pub cache: PermissionCache,
+    pub outcome: PermissionOutcome,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionStepBody {
+    step_id: String,
+    duration_us: u64,
+    cache_result: PermissionCache,
+    outcome: PermissionOutcome,
+}
+
+/// Longest name of a step that is taken; the engine's are message ids.
+const MAX_STEP_ID: usize = 128;
+
+impl PermissionStepBody {
+    /// A step id is a bare name: no text, path or anything else someone wrote.
+    fn check(self, request_id: u64) -> Result<PermissionStep, WireError> {
+        let Self { step_id, duration_us, cache_result: cache, outcome } = self;
+        let bare = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+        if step_id.is_empty() || step_id.len() > MAX_STEP_ID || !step_id.bytes().all(bare) {
+            return Err(WireError::InvalidField("stepId"));
+        }
+        Ok(PermissionStep { request_id, step_id, duration_us, cache, outcome })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -2093,6 +2172,12 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
         other => return Err(WireError::UnknownKind(other.to_owned())),
     };
     Ok(DecodedInbound { generation: control.generation, request_id: control.request_id, message })
+}
+
+/// Decodes the one diagnostic an engine may send, [`kind::PERMISSION_STEP`]. It is no message of the three
+/// families: nothing the engine does or asks for depends on it.
+pub fn decode_permission_step(control: &InboundControl) -> Result<PermissionStep, WireError> {
+    family2::<PermissionStepBody>(control)?.check(control.request_id)
 }
 
 #[derive(Deserialize)]

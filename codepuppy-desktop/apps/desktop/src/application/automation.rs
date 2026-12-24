@@ -2697,7 +2697,7 @@ mod tests {
                 host.set_surface(window, Surface::Automations);
                 press(&mut rt, button);
                 assert_eq!(host.preview_pane(window).unwrap().current().unwrap().resource, report());
-                assert_eq!(host.window(window).unwrap().surface, Surface::Workspace, "{button} shows the report");
+                assert!(host.shows(window, Surface::Workspace), "{button} shows the report");
             }
             rest(&host);
             let after = (world.inbox().counts(), world.inbox().probes.load(Ordering::SeqCst), only_run(&host));

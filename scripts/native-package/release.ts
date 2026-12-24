@@ -49,12 +49,10 @@ export function updaterFeed(input: { version: string; releaseDate: string; artif
   return serialize({ version: input.version, releaseDate: input.releaseDate, files: files.map(({ filename: url, sha512, size }) => ({ url, sha512, size })) })
 }
 
-const numbers = (version: string) => version.split("-")[0]!.split(".").map(Number)
-const isNewer = (offered: string, installed: string) => {
-  const [a, b] = [numbers(offered), numbers(installed)]
-  const at = a.findIndex((part, index) => part !== b[index])
-  return at >= 0 ? a[at]! > b[at]! : installed.includes("-") && !offered.includes("-")
-}
+/** The last release of the client the native one takes the place of. Nothing that is not newer reaches whoever has it. */
+export const RELEASED_VERSION = "0.3.10"
+/** As the updater orders versions: a word after a hyphen comes before the plain one, and its numbers count as numbers. */
+const isNewer = (offered: string, installed: string) => Bun.semver.order(offered, installed) === 1
 
 /**
  * Why a client that reads feeds with `electron-updater` could not update itself with this one. `installed` is the version such a
@@ -64,6 +62,7 @@ export function feedBridgeProblems(input: { feed: string; platform: ArtifactPlat
   const { version, files, releaseDate } = parse(input.feed)
   const problems: string[] = []
   if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) problems.push(`the feed version is "${version}"`)
+  else if (input.installed && !isNewer(version, input.installed)) problems.push(`${version} is not newer than the installed ${input.installed}`)
   if (!Number.isFinite(Date.parse(releaseDate))) problems.push("the feed has no release date")
   // Squirrel.Mac installs from the archive only, and picks the one of its architecture by name.
   const installs = files.filter(({ url }) => (input.platform === "darwin" ? /arm64.*\.zip$/ : /\.exe$/).test(url))
@@ -73,7 +72,6 @@ export function feedBridgeProblems(input: { feed: string; platform: ArtifactPlat
     if (!known) problems.push(`${file.url} is no artifact of this release`)
     else if (known.sha512 !== file.sha512 || known.size !== file.size) problems.push(`${file.url} is not the file the feed describes`)
   }
-  if (input.installed && !isNewer(version, input.installed)) problems.push(`${version} is not newer than the installed ${input.installed}`)
   return problems
 }
 
@@ -102,7 +100,7 @@ export function writeRelease(input: ReleaseInput) {
   const feeds = platforms.map((platform) => {
     const artifacts = input.artifacts.filter((entry) => entry.platform === platform)
     const feed = updaterFeed({ version: input.version, releaseDate: input.publishedAt, artifacts })
-    const problems = feedBridgeProblems({ feed, platform, artifacts })
+    const problems = feedBridgeProblems({ feed, platform, artifacts, installed: RELEASED_VERSION })
     if (problems.length > 0) throw new Error(problems.join("\n"))
     return { ...write(feedName(input.channel, platform), feed), doc: parseUpdaterFeed(feed) }
   })
@@ -147,7 +145,7 @@ export function releaseProblems(out: string, trust: unknown, now = new Date()): 
   })
   for (const feed of updater.feeds) {
     const platform = feed.filename.endsWith("-mac.yml") ? "darwin" : "win32"
-    problems.push(...feedBridgeProblems({ feed: read(feed.filename).toString("utf8"), platform, artifacts }))
+    problems.push(...feedBridgeProblems({ feed: read(feed.filename).toString("utf8"), platform, artifacts, installed: RELEASED_VERSION }))
   }
   return problems
 }

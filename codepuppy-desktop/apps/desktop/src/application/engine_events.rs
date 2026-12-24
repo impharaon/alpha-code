@@ -966,16 +966,15 @@ mod tests {
     use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT, UNSANDBOXED_AGENT};
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
-    use codepuppy_contracts::storage::RawReadOutcome;
     use codepuppy_engine::{ApprovalSource, EngineReadError, ExchangeFailure};
     use codepuppy_models::resolve::{CatalogModel, ModelCatalog};
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
+    use codepuppy_permissions::rules::AccountPartition;
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, TextPart, TimelineEvent,
     };
     use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
-    use codepuppy_storage::PolicyDocument;
     use codepuppy_workspace::{DeepLinkRoute, VIEW_RETRY_MS};
 
     use super::*;
@@ -1558,7 +1557,7 @@ mod tests {
         let first = host.chat(window).unwrap().session;
         press(&host, window, feature_conversation::NEW_CHAT);
         press(&host, window, feature_conversation::CHATS_BUTTON);
-        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        assert!(matches!(host.present(window, Env::new(false, 1.0), 1280.0), frame::Frame::Open(_)));
         // Another window starts one meanwhile, which takes the first place.
         send(&host, &engine, other, "第二个");
         assert_eq!(listed(&host, window).unwrap()[0], "第二个");
@@ -1954,13 +1953,13 @@ mod tests {
 
         // A press answers the question that was drawn, never the one that took its place.
         host.elicitation_asked(question("frm_5", "global"));
-        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        assert!(matches!(host.present(window, Env::new(false, 1.0), 1280.0), frame::Frame::Open(_)));
         host.elicitation_settled(id("frm_5"), ElicitationResolution::Cancelled { message: None });
         host.elicitation_asked(question("frm_6", "global"));
         host.conversation_action(window, ConversationAction::CancelElicitation).unwrap();
         settle(&host);
         assert_eq!(told(), []);
-        assert!(matches!(host.present(window, Env::new(false, 1.0)), frame::Frame::Open(_)));
+        assert!(matches!(host.present(window, Env::new(false, 1.0), 1280.0), frame::Frame::Open(_)));
         press(&host, window, ELICITATION_CANCEL);
         settle(&host);
         assert_eq!(told().len(), 1);
@@ -2307,10 +2306,8 @@ mod tests {
         );
         assert_eq!(answered_and_waiting(&host, &engine), (vec![(String::from("per_1"), true)], Vec::new()));
         let policy = host.core.borrow().approvals.policy().clone();
-        for document in [PolicyDocument::WriteLocations, PolicyDocument::CapabilityRules] {
-            let Ok(RawReadOutcome::Bytes(bytes)) = policy.read(document) else { panic!("{document:?} was not kept") };
-            assert!(String::from_utf8(bytes).unwrap().contains(&folder), "{document:?}");
-        }
+        let kept = policy.folders_of(&AccountPartition::Anonymous);
+        assert_eq!(kept.iter().map(CanonicalDirectory::as_str).collect::<Vec<_>>(), [folder.as_str()]);
     }
 
     #[test]
@@ -2361,14 +2358,8 @@ mod tests {
             assert_eq!(answered, [(request.to_owned(), true)]);
         }
         let policy = host.core.borrow().approvals.policy().clone();
-        for document in [PolicyDocument::WriteLocations, PolicyDocument::CapabilityRules] {
-            let Ok(RawReadOutcome::Bytes(bytes)) = policy.read(document) else { panic!("{document:?} was not kept") };
-            let kept = String::from_utf8(bytes).unwrap();
-            for folder in [&sound, &other] {
-                let named = [format!("{folder}\""), format!("{folder}/*\"")];
-                assert!(named.iter().any(|named| kept.contains(named)), "{document:?}: {kept}");
-            }
-        }
+        let kept = policy.folders_of(&AccountPartition::Anonymous);
+        assert_eq!(kept.iter().map(CanonicalDirectory::as_str).collect::<Vec<_>>(), [&*sound, &*other]);
 
         let (moved, kept) = (folder_beside(&host, "swapped"), folder_beside(&host, "holds"));
         let internals = format!("{kept}/.git");

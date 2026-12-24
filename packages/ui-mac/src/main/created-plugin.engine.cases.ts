@@ -4,11 +4,11 @@ import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bo
 import { expect, test } from "bun:test"
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../test-component/engine-sandbox"
+import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 import { publishPluginDataHome } from "./plugin-package-data"
 import { pluginHostName } from "./packages-store/names"
 import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../../test-fixtures/source-fetch"
 import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { createPluginSources } from "./plugin-sources"
 import { createSourceInstaller } from "./install-from-source"
@@ -45,7 +45,7 @@ test("created skill installs hot through the shared entry, completes its task an
   mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
   // `#1889`: plugin-helper now ships in the core-skills first-party package; this engine case keeps a pinned copy as its fixture.
-  const factory = new URL("../../test-fixtures/plugin-helper/skill", import.meta.url).pathname
+  const factory = new URL("../../../ext/test-fixtures/plugin-helper/skill", import.meta.url).pathname
   const input = join(slot.projectDirectory, "input.json")
   writeFileSync(input, JSON.stringify({ rows: [{ name: "柚子", count: 2 }, { name: "柚子", count: 5 }, { name: "苹果", count: 3 }] }))
   const before = snapshot(slot.projectDirectory)

@@ -32,10 +32,12 @@ pub mod bindings {
     pub mod customization;
     pub mod models;
     pub mod settings;
+    pub mod sidebar;
     pub mod status;
     pub mod workspace;
 }
 
+pub use application::pages::Place;
 pub use application::{
     BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
 };

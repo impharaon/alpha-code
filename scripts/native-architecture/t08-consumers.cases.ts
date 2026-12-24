@@ -1,5 +1,5 @@
 // The three consumers of a plugin package were shown different things, and the receipt has to keep them apart.
-// `packages/ui-mac/src/main/native-architecture.fast.test.ts` runs this file. That the reader does today what is said of it is shown
+// `scripts/native-architecture/gates.fast.test.ts` runs this file. That the reader does today what is said of it is shown
 // by `t08-reader.cases.ts`.
 import { expect, test } from "bun:test"
 import { join } from "node:path"

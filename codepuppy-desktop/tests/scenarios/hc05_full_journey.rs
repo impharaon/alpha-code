@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use support::*;
 
 /// A clip of 40 ms that the platform's own tests use, and a document and a picture other programs made.
-const CLIP: &str = "packages/ui-mac/src/main/fixtures/video/platform-sample.mp4";
+const CLIP: &str = "codepuppy-desktop/tests/samples/platform-sample.mp4";
 const SAMPLES: &str = "codepuppy-desktop/crates/codepuppy-preview/samples";
 /// How many files of a folder are listed at once, and how many the long folder has.
 const BATCH: usize = 2000;
@@ -334,7 +334,7 @@ fn the_task_runs_and_shows_its_report(world: &World, host: &DesktopHost, rt: &mu
     assert_eq!(badge(rt, "automation/last-run"), Some(Message::AutomationRunSucceeded.key()));
     press(rt, "automation/view-report");
     until(rt, "the report", |rt| node(rt, "workspace/preview-text").is_some());
-    assert_eq!(host.window(id_of(rt)).unwrap().surface, Surface::Workspace, "the window goes where the report is");
+    assert!(host.shows(id_of(rt), Surface::Workspace), "the window goes where the report is");
     assert_eq!(value(rt, "workspace/preview-text"), "一切正常");
     assert_eq!((world.engine.prompts_of("巡检项目"), runs_of(host).len()), (1, 1), "nothing ran twice");
 }

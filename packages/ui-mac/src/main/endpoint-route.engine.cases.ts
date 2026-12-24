@@ -15,7 +15,7 @@ import type { ConfigProvider } from "@opencode/schema/config/provider"
 import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import type { EgressLogRecord, EgressProxyHandle } from "./network-egress-proxy"
 import { mockElectron } from "../../test-component/electron-mock"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, textOf } from "../../test-component/codepuppy-engine"
 import { CODEPUPPY_ENDPOINTS } from "../../../ext/host/shared/codepuppy-config"
 

@@ -1,5 +1,5 @@
 // Where the Node of a candidate comes from: the archive its publisher signed for, or nothing. The one place that runs it is
-// `packages/ui-mac/src/main/native-architecture.test.ts`. No archive is downloaded here.
+// `scripts/native-architecture/gates.test.ts`. No archive is downloaded here.
 import { afterAll, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"

@@ -18,7 +18,7 @@
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { basename, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { POPULATIONS, SPANS, cell, cellName, contract, ranOf, reportProblems, subjectOf, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
+import { ENGINE_SPANS, POPULATIONS, SPANS, cell, cellName, contract, ranOf, reportProblems, subjectOf, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
 import { buildReleaseTest, bundleFiles } from "./build-candidate"
 import { executable } from "./candidate"
 import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, openCandidate, place, productTrees, sourceProblems, unpack } from "./detached"
@@ -59,7 +59,8 @@ async function main() {
   if (!values.bundle) throw new Error("--bundle names the application to measure")
   const runs = Number(values.runs)
   if (!Number.isInteger(runs) || runs < contract.minimumRuns) throw new Error(`--runs is a whole number from ${contract.minimumRuns}`)
-  const { bundle, candidate, runtime } = openCandidate(values.bundle)
+  const opened = openCandidate(values.bundle)
+  const { candidate, runtime } = opened
   const problems = sourceProblems(candidate)
   if (problems.length > 0) throw new Error(problems.join("\n"))
   const built = await buildReleaseTest(DRIVER, candidate.channel, candidate.buildId)
@@ -73,7 +74,7 @@ async function main() {
   const files = Object.fromEntries(["candidate", "testProgram"].map((name) => [name, { firstStartOfACopy: [] as number[], nextStartFromDisk: [] as number[] }]))
   let driver: string | undefined
   try {
-    const unpacked = unpack(bundle, join(folder, "unpacked"))
+    const unpacked = unpack(opened, join(folder, "unpacked"))
     for (let run = 0; run < runs; run++) {
       const copies = join(folder, `${run}-copies`)
       mkdirSync(copies, { recursive: true })
@@ -151,6 +152,8 @@ async function main() {
     timingGate: contract.timingGate,
     /** What each duration of the contract was measured by, and what is in it besides. */
     spans: SPANS,
+    /** What the engine measured by itself. */
+    engineSpans: ENGINE_SPANS,
     /** Suggested, not agreed on: a comparison and no verdict. */
     candidateTargetsMs: contract.candidateMs,
     /** The other builds the contract lists. Nothing here stands in for them. */

@@ -169,8 +169,6 @@ pub enum CustomProvidersDocumentError {
 pub enum PolicyDocument {
     /// Saved capability rules of the permission domain.
     CapabilityRules,
-    /// Folders the process fence lets the engine write.
-    WriteLocations,
     /// Sites the egress fence admits.
     EgressSites,
     /// Granted egress passes, one JSON object per line.
@@ -180,18 +178,12 @@ pub enum PolicyDocument {
 }
 
 impl PolicyDocument {
-    pub const ALL: [PolicyDocument; 5] = [
-        Self::CapabilityRules,
-        Self::WriteLocations,
-        Self::EgressSites,
-        Self::EgressPasses,
-        Self::GovernanceMaterialized,
-    ];
+    pub const ALL: [PolicyDocument; 4] =
+        [Self::CapabilityRules, Self::EgressSites, Self::EgressPasses, Self::GovernanceMaterialized];
 
     const fn layout_key(self) -> LayoutKey {
         match self {
             Self::CapabilityRules => LayoutKey::PolicyCapabilityRules,
-            Self::WriteLocations => LayoutKey::WriteLocations,
             Self::EgressSites => LayoutKey::EgressSites,
             Self::EgressPasses => LayoutKey::EgressPasses,
             Self::GovernanceMaterialized => LayoutKey::GovernanceMaterialized,
@@ -563,15 +555,16 @@ mod tests {
         store.write_document(&document).unwrap();
         assert_eq!(store.read_document(), Ok(Some(document.clone())));
 
-        // The published reader accepts the file as is, and the published writer produces the same bytes.
+        // The reader of the engine's host accepts the file as is, and in its own canonical form the records
+        // give the same bytes.
         let script = r#"
 import { readFileSync } from "node:fs"
-import { readCustomProviderTruth } from "./host/main/custom-provider-truth.ts"
-import { writeCustomProviderTruth } from "../ui-mac/src/main/custom-provider-truth-write.ts"
+import { CUSTOM_PROVIDER_TRUTH_VERSION, canonicalCustomProviderRecord, readCustomProviderTruth } from "./host/main/custom-provider-truth.ts"
 const logs = []
 const read = readCustomProviderTruth(process.env.TRUTH, { readFileSync, log: line => logs.push(line) })
-let written = null
-if (read.ok) writeCustomProviderTruth("unused", read.providers, (_path, text) => { written = String(text) })
+const written = read.ok
+  ? JSON.stringify({ v: CUSTOM_PROVIDER_TRUTH_VERSION, providers: read.providers.map(canonicalCustomProviderRecord) }) + "\n"
+  : null
 console.log(JSON.stringify({ read, logs, written }))
 "#;
         let published = crate::test_support::published_script(script, &[("TRUTH", store.path())]);
@@ -581,7 +574,7 @@ console.log(JSON.stringify({ read, logs, written }))
         assert_eq!(
             published["written"].as_str().map(str::as_bytes),
             Some(fs::read(store.path()).unwrap().as_slice()),
-            "byte-identical to the published writer"
+            "byte-identical to the canonical records"
         );
 
         // A document that fails a check is reported, never read as empty and never written.

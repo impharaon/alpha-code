@@ -13,7 +13,7 @@ import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugi
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
 import { assertExtPluginActive } from "../../../ext/host/main/sidecar-ext-ready"

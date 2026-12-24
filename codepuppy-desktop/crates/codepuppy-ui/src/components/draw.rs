@@ -1,0 +1,309 @@
+//! What the components are drawn with: the words and colours of the page, the shared looks of the design
+//! system (outline, shadow, ring, pointer) and the way a press leaves the page.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rune::{
+    Curve, El, Icon, LoopSpec, OverlayTarget, StateAccess, TextStyle, Transition, TxHandler, el, row, spacer, text,
+};
+
+use super::layout::{TextSize, Weight};
+use super::{Gate, Memory};
+use crate::i18n::{I18nCatalog, Message};
+use crate::icons::{BrandName, IconName, brand_icon, icon, provider_mark};
+use crate::render::{TEXT_BOX_EMS, UiIntent, in_column, in_row};
+use crate::theme::{DesktopTheme, Palette, Swatch};
+use crate::tokens::{ShadowLayer, focus, leading, motion, radius, tracking};
+use crate::widgets::TextBox;
+use crate::{ChoiceLabel, Node, Role};
+
+/// The layer over the window that popups, dialogs and toasts are drawn in, each over those opened before it.
+pub(crate) const OVERLAYS: OverlayTarget = OverlayTarget::new("app/overlays");
+
+/// The layer popups, dialogs and toasts are drawn in: the last child of the root of every window.
+pub fn overlay_layer() -> El {
+    let layer = el().key("app/overlays").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    layer.overlay_target(OVERLAYS)
+}
+
+/// An element that takes no room in the page and draws `layers` over the window.
+pub(crate) fn over_window(key: &str, layers: impl IntoIterator<Item = El>) -> El {
+    let place = el().key(format!("{key}:place")).absolute(0.0, 0.0).size(0.0, 0.0);
+    layers.into_iter().fold(place, |place, layer| place.portal(OVERLAYS, layer))
+}
+
+/// What a component asks of the page it is on.
+pub(crate) trait Host {
+    /// Another node of the page.
+    fn node(&self, node: &Node) -> El;
+
+    /// [`Self::node`] in the popup of the control `popup`, which a press on it closes.
+    fn node_in_popup(&self, node: &Node, popup: &str) -> El;
+
+    /// A box the application types in. Rune asks it for the type of the window's state, which only the
+    /// page knows.
+    fn text_box(&self, text_box: &TextBox<'_>) -> El;
+}
+
+/// A picture in the page: straight-alpha sRGB RGBA8 pixels, rows top first. Pass the same `Arc` while it
+/// stays the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+}
+
+/// The small picture before a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// A line icon, in the colour of its place.
+    Icon(IconName),
+    /// The mark of another product, in its own colours.
+    Brand(BrandName),
+    /// The mark of the vendor with this id; one without a mark of its own gets the general one.
+    Provider(String),
+    /// The first letter of a name that has no picture.
+    Letters(String),
+    Picture(Picture),
+}
+
+impl From<IconName> for Mark {
+    fn from(name: IconName) -> Mark {
+        Mark::Icon(name)
+    }
+}
+
+impl From<BrandName> for Mark {
+    fn from(name: BrandName) -> Mark {
+        Mark::Brand(name)
+    }
+}
+
+impl From<Picture> for Mark {
+    fn from(picture: Picture) -> Mark {
+        Mark::Picture(picture)
+    }
+}
+
+/// The half of a ring that turns on a busy button.
+static HALF_RING: Icon = Icon {
+    name: "half-ring",
+    view: 14.0,
+    body: r#"<path d="M2.757 2.757A6 6 0 0 1 11.243 11.243" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+};
+
+/// The page a component is drawn on.
+pub(crate) struct Draw<'a> {
+    pub catalog: &'a I18nCatalog,
+    pub theme: &'a DesktopTheme,
+    /// The key of the text field whose text is selected.
+    pub selected: Option<&'a str>,
+    pub memory: Memory,
+    pub send: Rc<dyn Fn(StateAccess<'_>, UiIntent)>,
+    pub host: &'a dyn Host,
+}
+
+impl Draw<'_> {
+    pub fn palette(&self) -> &'static Palette {
+        self.theme.palette
+    }
+
+    /// The words of `label` in the language of the window.
+    pub fn say(&self, label: &ChoiceLabel) -> String {
+        match label {
+            ChoiceLabel::Message(message) => self.catalog.text_or_key(message).to_owned(),
+            ChoiceLabel::Text(text) => text.clone(),
+        }
+    }
+
+    pub fn word(&self, message: Message) -> &'static str {
+        self.catalog.text(message)
+    }
+
+    /// What a press on a control that sends `intent` does.
+    pub fn press(&self, intent: UiIntent) -> TxHandler {
+        let send = Rc::clone(&self.send);
+        TxHandler::from_erased(move |state, _| send(state, intent))
+    }
+
+    pub fn nodes(&self, nodes: &[Node]) -> Vec<El> {
+        nodes.iter().map(|node| self.host.node(node)).collect()
+    }
+
+    /// The nodes of a column: each as wide as the column, but a button or a badge.
+    pub fn in_column(&self, nodes: &[Node]) -> Vec<El> {
+        in_column(nodes, |node| self.host.node(node)).collect()
+    }
+
+    /// The nodes of a row: one that takes text is as wide as the others leave it.
+    pub fn in_row(&self, nodes: &[Node]) -> Vec<El> {
+        in_row(nodes, self.theme.typography.body, |node| self.host.node(node)).collect()
+    }
+
+    // ── room ────────────────────────────────────────────────────────────────────────────
+
+    /// Words that take the room the buttons beside them leave in a [`wrapping_row`]. When that is less than
+    /// a few letters the buttons go under them.
+    pub fn beside_buttons(&self, words: El) -> El {
+        words.grow(1.0).shrink().flex_basis(self.theme.typography.body * TEXT_BOX_EMS)
+    }
+
+    /// Whether two columns side by side have room for words of the size the user chose.
+    pub fn has_room_for_columns(&self) -> bool {
+        self.theme.typography.body < 24.0
+    }
+
+    // ── text ────────────────────────────────────────────────────────────────────────────
+
+    pub fn style(&self, size: TextSize, weight: Weight) -> TextStyle {
+        let scale = &self.theme.typography;
+        let points = size.points(scale);
+        match weight {
+            Weight::Regular => scale.regular(points),
+            Weight::Medium => scale.medium(points),
+            Weight::Strong => scale.strong(points),
+        }
+    }
+
+    /// Words of the page itself: they wrap, and are read.
+    pub fn words(&self, words: impl Into<String>, size: TextSize, weight: Weight, ink: Swatch) -> El {
+        let style = self.style(size, weight);
+        text(words.into()).font(style.lh(style.size * leading::NORMAL)).color(ink.color()).shrink().wrap()
+    }
+
+    /// Words of a control. Its name already says them, so they are not read again; what is wider than the
+    /// control wraps in it.
+    pub fn label(&self, words: impl Into<String>, size: TextSize, weight: Weight, ink: Swatch) -> El {
+        let style = self.style(size, weight);
+        let style = style.lh(style.size * leading::SNUG);
+        text(words.into()).font(style).color(ink.color()).shrink().wrap().a11y_hidden()
+    }
+
+    /// [`Self::label`] on one line that ends in "…" where the room does.
+    pub fn line(&self, words: impl Into<String>, size: TextSize, weight: Weight, ink: Swatch) -> El {
+        let style = self.style(size, weight);
+        let style = style.lh(style.size * leading::SNUG);
+        text(words.into()).font(style).color(ink.color()).shrink().truncate().a11y_hidden()
+    }
+
+    /// Room above and under one line of `size` in a control `height` points high. The control is that high
+    /// at the usual size of text and grows with it.
+    pub fn inset(&self, height: f32, size: TextSize) -> f32 {
+        ((height - size.design() * leading::SNUG) / 2.0).max(0.0)
+    }
+
+    /// What went wrong, read out as it appears.
+    pub fn failure(&self, words: &ChoiceLabel) -> El {
+        let ink = self.palette().danger.on_surface;
+        let words = self.say(words);
+        let line = row().role(Role::Alert.aria()).label(words.clone()).w_full().items_center().gap(4.0);
+        let words = self.label(words, TextSize::Caption, Weight::Regular, ink);
+        line.child(icon(IconName::CircleAlert, 12.0, ink)).child(words)
+    }
+
+    /// A heading of `level`, 1 for the page.
+    pub fn heading(&self, words: &ChoiceLabel, size: TextSize, level: u32) -> El {
+        let style = self.style(size, Weight::Strong);
+        let style = if size.is_large() {
+            style.lh(style.size * leading::TIGHT).tracking(style.size * tracking::TIGHT)
+        } else {
+            style.lh(style.size * leading::SNUG)
+        };
+        let words = text(self.say(words)).font(style).color(self.palette().text_primary.color()).shrink().wrap();
+        words.role(Role::Heading.aria()).level(level)
+    }
+
+    // ── marks ───────────────────────────────────────────────────────────────────────────
+
+    /// `mark` in a square of `size` points.
+    pub fn mark(&self, mark: &Mark, size: f32, ink: Swatch) -> El {
+        match mark {
+            Mark::Icon(name) => icon(*name, size, ink),
+            Mark::Brand(name) => brand_icon(*name, size, ink),
+            Mark::Provider(id) => provider_mark(id, size, ink),
+            Mark::Letters(name) => {
+                let palette = self.palette();
+                let first: String = name.trim().chars().next().into_iter().flat_map(char::to_uppercase).collect();
+                let letter = text(first).font(self.theme.typography.strong(size * 0.55));
+                row()
+                    .size(size, size)
+                    .items_center()
+                    .justify_center()
+                    .radius(radius::XS)
+                    .fill(palette.inset_background.color())
+                    .a11y_hidden()
+                    .child(letter.color(palette.text_secondary.color()))
+            }
+            Mark::Picture(Picture { width, height, rgba }) => {
+                el().size(size, size).a11y_hidden().pixels(&crate::render::raster_pixels(*width, *height, rgba))
+            }
+        }
+    }
+
+    /// The turning icon of something that is going on.
+    pub fn loader(&self, size: f32, ink: Swatch) -> El {
+        icon(IconName::Loader, size, ink).looping(LoopSpec::rotation(0.9).essential(true))
+    }
+
+    /// The half ring that turns over the words of a busy button.
+    pub fn half_ring(&self, ink: Swatch) -> El {
+        let ring = rune::icon(&HALF_RING, 14.0).color(ink.color()).a11y_hidden();
+        ring.looping(LoopSpec::rotation(0.8).essential(true))
+    }
+
+    // ── what controls share ─────────────────────────────────────────────────────────────
+
+    /// `control`, which `gate` allows or not: with the lock before it and the reason as its tooltip.
+    pub fn gated(&self, gate: &Gate, control: El) -> El {
+        let Some(reason) = &gate.reason else { return control };
+        let lock = icon(IconName::Lock, 12.0, self.palette().text_muted);
+        row().items_center().gap(6.0).max_w_full().child(lock).child(control.shrink().help(self.say(reason)))
+    }
+}
+
+/// The line around a control, inside its edge.
+pub(crate) fn outlined(control: El, line: Swatch) -> El {
+    control.border(1.0, line.color())
+}
+
+/// `control` over the shadow made of `layers`.
+pub(crate) fn raised(control: El, layers: &[ShadowLayer]) -> El {
+    layers.iter().rev().fold(control, |control, layer| control.box_shadow(layer.shadow()))
+}
+
+/// The ring around `control` while the keyboard is on it.
+pub(crate) fn ringed(control: El, palette: &Palette) -> El {
+    control.focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color())
+}
+
+/// The look of a field while the text goes to it: a line inside the edge and a soft one around it. Rune
+/// draws one ring per element, so the soft one is on a frame around `field` with the same edge.
+pub(crate) fn field_ringed(field: El, corner: f32, palette: &Palette) -> El {
+    let field = field.focus_within_ring(1.0, -1.0, palette.focus_ring.color());
+    row().radius(corner).focus_within_ring(3.0, 0.0, palette.overlay_active.color()).child(field.grow(1.0).shrink())
+}
+
+/// `control` changes softly under the pointer.
+pub(crate) fn soft(control: El) -> El {
+    let turn = Curve::tween(motion::FAST, motion::EASE);
+    control.hover_motion(turn, turn)
+}
+
+/// The surface of a popup: rounded, with the deep shadow and a line around it. It is there at once.
+pub(crate) fn popup_surface(surface: El, theme: &DesktopTheme) -> El {
+    let palette = theme.palette;
+    let surface = surface.radius(radius::LG).fill(palette.raised_background.color());
+    outlined(raised(surface, theme.shadows.overlay), palette.border).transition(Transition::none()).instant_changes()
+}
+
+/// The room a row leaves between two of its parts, which are `gap` points apart at least.
+pub(crate) fn rest(gap: f32) -> El {
+    spacer().mr(-gap)
+}
+
+/// Parts side by side, centred on one line. What has no room there goes on the next.
+pub(crate) fn wrapping_row() -> El {
+    row().flex_wrap().items_center()
+}

@@ -1,5 +1,5 @@
 // The reader of the engine extension does today what T08 says of it, over the definitions it was given then.
-// `packages/ui-mac/src/main/native-architecture.test.ts` runs this file: the reader reads its snapshot from a folder.
+// `scripts/native-architecture/gates.test.ts` runs this file: the reader reads its snapshot from a folder.
 import { expect, spyOn, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"

@@ -91,7 +91,8 @@ function followed(trace: Step[]) {
 async function main() {
   const { values } = parseArgs({ options: { bundle: { type: "string" }, benchmarks: { type: "string" }, evidence: { type: "string" } } })
   if (!values.bundle) throw new Error("--bundle names the application to check")
-  const { bundle, candidate, runtime } = openCandidate(values.bundle)
+  const opened = openCandidate(values.bundle)
+  const { candidate, runtime } = opened
   const subject = subjectOf(candidate, runtime, productTrees(candidate.sourceCommit))
   // Numbers of another package are none of this one, whatever its journey shows.
   const foreignNumbers = values.benchmarks ? carriedProblems(JSON.parse(readFileSync(resolve(values.benchmarks), "utf8")) as Report, subject) : []
@@ -102,7 +103,7 @@ async function main() {
 
   const folder = detachedFolder("native-journey")
   try {
-    const app = unpack(bundle, join(folder, "Applications"))
+    const app = unpack(opened, join(folder, "Applications"))
     const program = place(built, join(folder, "runner", JOURNEY))
     const work = join(folder, "elsewhere")
     mkdirSync(work)

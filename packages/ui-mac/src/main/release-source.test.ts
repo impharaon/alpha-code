@@ -21,24 +21,29 @@ function fixture() {
   dirs.push(dir)
   git(dir, "init", "--bare", "origin.git")
   git(dir, "clone", path.join(dir, "origin.git"), "work")
-  const cwd = path.join(dir, "work")
+  // The package lies where it does in the repository: its configuration reaches out of it (`../ext`, `../../scripts`).
+  const cwd = path.join(dir, "work/packages/ui-mac")
+  fs.mkdirSync(cwd, { recursive: true })
   git(cwd, "switch", "-c", "alpha")
   // The config's static load closure, including the bundled-runtime manifest and its pure Node leaves (#1882).
-  for (const file of ["electron-builder.config.ts", "scripts/target-arch.ts", "scripts/release-source.ts", "scripts/build-identity.ts", "src/shared/route-manifest.ts", "scripts/bundled-runtimes.manifest.ts", "scripts/bundled-runtimes.ts", "src/shared/connector-launchers-manifest.ts", "src/shared/binary-target.ts", "../ext/host/shared/document-build-paths.ts", "../ext/host/shared/computer-use-service.ts", "src/shared/asar-header.ts", "resources/connector-launchers/lock.json", "../util/src/codepuppy-office-layout.ts", "scripts/build-package-manager-helper.ts", "../ext/scripts/build-fence-addon.ts", "src/main/package-manager-helper.ts", "../ext/host/main/process-fence-apply.ts", "scripts/release-version.ts", "src/main/release-sbom.ts", "src/main/document-resources.ts", "../ext/host/shared/document-resources.ts", "src/main/connector-launcher-paths.ts", "../ext/host/main/user-data-layout.ts"]) {
+  for (const file of ["electron-builder.config.ts", "scripts/target-arch.ts", "scripts/release-source.ts", "scripts/build-identity.ts", "src/shared/route-manifest.ts", "scripts/bundled-runtimes.manifest.ts", "scripts/bundled-runtimes.ts", "src/shared/connector-launchers-manifest.ts", "src/shared/binary-target.ts", "../ext/host/shared/document-build-paths.ts", "../ext/host/shared/computer-use-service.ts", "src/shared/asar-header.ts", "resources/connector-launchers/lock.json", "../util/src/codepuppy-office-layout.ts", "scripts/build-package-manager-helper.ts", "../ext/scripts/build-fence-addon.ts", "src/main/package-manager-helper.ts", "../ext/host/main/process-fence-apply.ts", "scripts/release-version.ts", "src/main/release-sbom.ts", "src/main/document-resources.ts", "../ext/host/shared/document-resources.ts", "src/main/connector-launcher-paths.ts", "../ext/host/main/user-data-layout.ts", "../../scripts/native-package/identity.ts"]) {
     fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true })
     fs.copyFileSync(path.join(packageDir, file), path.join(cwd, file))
   }
   fs.writeFileSync(path.join(cwd, ".gitignore"), "node_modules\n")
-  git(cwd, "add", ".")
+  git(cwd, "add", ".", "../..")
   git(cwd, "commit", "-m", "release source snapshot")
   git(cwd, "push", "-u", "origin", "alpha")
   fs.symlinkSync(path.join(packageDir, "node_modules"), path.join(cwd, "node_modules"))
   return cwd
 }
 
+/** The folder the clone and its bare origin lie in. */
+const outside = (cwd: string) => path.resolve(cwd, "../../..")
+
 function advance(cwd: string) {
-  git(path.dirname(cwd), "clone", "--branch", "alpha", path.join(path.dirname(cwd), "origin.git"), "upstream")
-  const upstream = path.join(path.dirname(cwd), "upstream")
+  git(outside(cwd), "clone", "--branch", "alpha", path.join(outside(cwd), "origin.git"), "upstream")
+  const upstream = path.join(outside(cwd), "upstream")
   git(upstream, "commit", "--allow-empty", "-m", "trunk advanced during packaging")
   git(upstream, "push", "origin", "alpha")
   return git(upstream, "rev-parse", "HEAD")
@@ -82,8 +87,8 @@ describe("assertReleaseSource", () => {
   test("R-08:历史被改写、源不再可达 ⇒ release-source-not-ancestor", () => {
     const cwd = fixture()
     const frozen = git(cwd, "rev-parse", "HEAD")
-    const upstream = path.join(path.dirname(cwd), "rewrite")
-    git(path.dirname(cwd), "clone", "--branch", "alpha", path.join(path.dirname(cwd), "origin.git"), "rewrite")
+    const upstream = path.join(outside(cwd), "rewrite")
+    git(outside(cwd), "clone", "--branch", "alpha", path.join(outside(cwd), "origin.git"), "rewrite")
     git(upstream, "commit", "--amend", "--allow-empty", "-m", "rewritten trunk")
     git(upstream, "push", "--force", "origin", "alpha")
     expect(codeOf(() => assertReleaseSource(cwd, frozen))).toBe("release-source-not-ancestor")
@@ -93,7 +98,7 @@ describe("assertReleaseSource", () => {
       const cwd = fixture()
       const file = tracked ? ".gitignore" : "untracked.txt"
       fs.appendFileSync(path.join(cwd, file), "changed\n")
-      expect(() => assertReleaseSource(cwd, undefined)).toThrow(` ${file}`)
+      expect(() => assertReleaseSource(cwd, undefined)).toThrow(` packages/ui-mac/${file}`)
       expect(() => assertReleaseSource(cwd, undefined)).toThrow("同步到最新主线 origin/alpha 后重新打包")
       expect(codeOf(() => assertReleaseSource(cwd, undefined))).toBe("release-source-dirty")
     })
@@ -127,7 +132,7 @@ describe("#1631 manifest CLI", () => {
     test(`${channel}:源不在主线上,produce 拒绝且不产出 manifest`, () => {
       const cwd = fixture()
       git(cwd, "commit", "--allow-empty", "-m", "unmerged release change")
-      const dist = path.join(path.dirname(cwd), "dist")
+      const dist = path.join(outside(cwd), "dist")
       const result = spawnSync(process.execPath, [path.join(packageDir, "scripts/release-manifest.ts"), "produce", "--channel", channel, "--dist", dist], {
         cwd, encoding: "utf8", env: { ...process.env, CODEPUPPY_TARGET_ARCH: "arm64", CODEPUPPY_RELEASE_SOURCE_COMMIT: "" },
       })

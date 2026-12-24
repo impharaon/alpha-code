@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { createNetworkEgressActivity } from "./network-egress-activity"
+import { createNetworkEgressActivity } from "../../../ext/host/main/network-egress-activity"
 import { createNetworkEgressApproval } from "./network-egress-approval"
 import type { EgressApproval, EgressChange, NetworkActivity, NetworkOutbound, RememberedSite, SessionRef } from "../../../ext/host/shared/network-egress-wire"
 import type { LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"

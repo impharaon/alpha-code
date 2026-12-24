@@ -66,8 +66,7 @@ impl Snapshot {
             .iter()
             .filter(|(_, chat)| &chat.directory == directory)
             .filter_map(|(session, chat)| {
-                let named = || chat.listed.as_ref().and_then(|listed| title(listed.title.as_deref()?));
-                let title = self.chat_title(session).or_else(|| chat.sent.clone()).or_else(named);
+                let title = self.name_of(session, chat);
                 if title.is_none() && chat.listed.is_none() {
                     return None;
                 }
@@ -81,10 +80,20 @@ impl Snapshot {
         chats.into_iter().map(|(_, entry)| entry).collect()
     }
 
+    /// The name of the chat `session`; `None` for one that has none or that this host does not know.
+    pub fn chat_name(&self, session: &SessionId) -> Option<String> {
+        self.name_of(session, self.chats.get(session)?)
+    }
+
+    fn name_of(&self, session: &SessionId, chat: &KnownChat) -> Option<String> {
+        let named = || chat.listed.as_ref().and_then(|listed| title(listed.title.as_deref()?));
+        self.first_said(session).or_else(|| chat.sent.clone()).or_else(named)
+    }
+
     /// What the user said first in `session`, or the first file sent there without a word.
-    fn chat_title(&self, session: &SessionId) -> Option<String> {
-        let messages = self.timeline(session).map_or(&[][..], |timeline| timeline.messages());
-        let said = messages.iter().filter(|message| message.role == MessageRole::User).flat_map(|user| &user.parts);
+    fn first_said(&self, session: &SessionId) -> Option<String> {
+        let messages = self.timeline(session)?.from_the_first();
+        let said = messages.filter(|message| message.role == MessageRole::User).flat_map(|user| &user.parts);
         let of_part = |content: &PartContent| match content {
             PartContent::Text(text) => title(&text.text),
             PartContent::Attachment(file) => file.filename.as_deref().and_then(title),

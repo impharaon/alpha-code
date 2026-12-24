@@ -35,17 +35,19 @@ pub fn begin_each(names: &[&'static str], program: impl Fn(&str, &Path) -> Comma
     exit(ended.into_iter().max().unwrap_or_default())
 }
 
-fn is_locked() -> bool {
+/// Whether the screen is locked: it shows no window then, and the system has none drawn.
+pub fn is_screen_locked() -> bool {
     let console = Command::new("/usr/sbin/ioreg").args(["-n", "Root", "-d1"]).output().unwrap().stdout;
     String::from_utf8_lossy(&console).contains("\"IOConsoleLocked\" = Yes")
 }
 
 /// For cases that are about a window somebody can see: ends the run without having tried them while the
-/// screen is locked, and says so of each of `chosen`. Nothing counts them as passed.
-pub fn skip_out_of_sight(chosen: &[&'static str]) {
-    if !is_locked() {
+/// screen is locked, and says so of each of `names` it was asked for. Nothing counts them as passed.
+pub fn skip_out_of_sight(names: &[&'static str]) {
+    if !is_screen_locked() {
         return;
     }
+    let (chosen, _) = chosen(names);
     chosen.iter().for_each(|name| println!("test {name} ... ignored, the screen is locked and shows no window"));
     println!("test result: 0 passed; {} ignored", chosen.len());
     exit(0);
@@ -57,7 +59,7 @@ static LEFT_OUT: AtomicBool = AtomicBool::new(false);
 /// Whether the case that asks has to leave out what only a window on a screen shows: that is locked. The
 /// case goes on with the rest and does not count as passed.
 pub fn is_out_of_sight() -> bool {
-    let locked = is_locked();
+    let locked = is_screen_locked();
     LEFT_OUT.fetch_or(locked, Ordering::Relaxed);
     locked
 }
@@ -88,13 +90,18 @@ fn chosen(names: &[&'static str]) -> (Vec<&'static str>, Vec<String>) {
     (chosen, words)
 }
 
+/// Has `run` start in `home`, which is all the system's web view knows of the disk.
+pub fn at_home<'a>(run: &'a mut Command, home: &Path) -> &'a mut Command {
+    run.envs([(HOME, home), ("CFFIXED_USER_HOME", home)])
+}
+
 fn supervise(words: &[String], program: impl Fn(&Path) -> Command) -> i32 {
     static RUNS: AtomicU32 = AtomicU32::new(0);
     let run = RUNS.fetch_add(1, Ordering::Relaxed);
     let home = std::env::temp_dir().join(format!("codepuppy-web-views-{}-{run}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     let mut run = program(&home);
-    let mut run = run.args(words).envs([(HOME, &home), ("CFFIXED_USER_HOME", &home)]).spawn().unwrap();
+    let mut run = at_home(run.args(words), &home).spawn().unwrap();
     let until = Instant::now() + PATIENCE;
     let ended = loop {
         match run.try_wait().unwrap() {

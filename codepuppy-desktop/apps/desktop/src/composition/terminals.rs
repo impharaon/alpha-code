@@ -20,6 +20,7 @@ use codepuppy_platform::{
 };
 use codepuppy_storage::PolicyJsonStores;
 
+use super::account_link::AccountLink;
 use super::egress::{EngineEgress, WayOut};
 use super::local::data_root_fence;
 
@@ -63,32 +64,36 @@ fn terms(
     Ok(SessionTerms { fence: Some(fence), env })
 }
 
-/// The terminals of this data root. Nothing is looked at before the first one opens.
+/// The terminals of this data root, each with the folders of the account that is signed in as it opens.
+/// Nothing is looked at before the first one does.
 pub(super) fn terminals(
     layout: ResolvedDataLayout,
     policy: PolicyJsonStores,
+    account: Arc<AccountLink>,
     egress: Arc<EngineEgress>,
 ) -> SystemPtySupervisor {
     SystemPtySupervisor::new(move |folder| {
         let way_out = egress.terminals_way_out().map_err(|_| PtyError::Spawn(io::ErrorKind::NetworkUnreachable))?;
         let home = xdg_environment().ok().map(|user| user.home);
         terms(host_target(), home.as_deref(), folder, way_out.as_ref(), |scratch| {
-            data_root_fence(&layout, &policy, real(layout.root()).ok()?, scratch)
+            let folders = policy.folders_of(&account.policy_partition());
+            data_root_fence(&layout, &folders, real(layout.root()).ok()?, scratch)
         })
     })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(super) mod tests {
     use std::io::Read;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, EpochFence};
+    use codepuppy_contracts::entities::ApprovalScope;
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
     use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Redacted, ResourceLease};
-    use codepuppy_permissions::directory_fence::DirectoryApprovalPorts;
+    use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, folder_rule};
+    use codepuppy_permissions::rules::{AccountPartition, SavedAt};
     use codepuppy_platform::{ManagedChild, ProcessSpec, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 
     use super::super::PlatformWriteHardening;
@@ -131,7 +136,7 @@ mod tests {
 
     /// Runs one line of `sh` and returns what it printed. Only adapters touch files, so the system's
     /// own tools do it here.
-    fn sh(line: &str, at: &Path) -> String {
+    pub(in crate::composition) fn sh(line: &str, at: &Path) -> String {
         let spec = ProcessSpec::new("/bin/sh", "/").arg("-c").arg(line).arg("sh").arg(at);
         let mut child = ManagedChild::spawn(&spec.inherit_env(&["PATH"])).unwrap();
         let mut printed = String::new();
@@ -182,8 +187,8 @@ mod tests {
         let (own, stores) = (home.clone(), policy.clone());
         let terminals = SystemPtySupervisor::new(move |folder| {
             terms(HostTarget::MacOs, Some(&own), folder, None, |scratch| {
-                let root = real(layout.root()).ok()?;
-                data_root_fence_of(&layout, &stores, root, scratch, Some(&own), None, &[])
+                let (root, folders) = (real(layout.root()).ok()?, stores.folders_of(&AccountPartition::Anonymous));
+                data_root_fence_of(&layout, &folders, root, scratch, Some(&own), None)
             })
         });
         let open = |id: u64| {
@@ -220,12 +225,8 @@ mod tests {
         assert!(!writes(first, &granted.join("early")), "nobody granted that folder yet");
 
         let grant = LocalDirectoryApprovals { stores: &policy, account: None };
-        let fence = EpochFence {
-            account_epoch: AccountEpoch::new(1),
-            engine_generation: EngineGeneration::new(1),
-            workspace_id: None,
-        };
-        grant.grant_fence_directory(&real(&granted).unwrap(), &fence).unwrap();
+        let rule = folder_rule(&real(&granted).unwrap(), SavedAt::parse("2026-12-24").unwrap());
+        grant.persist_folder_rule(&ApprovalScope::User, &rule).unwrap();
         let second = open(2);
         assert!(writes(second, &granted.join("late")), "a terminal opened after the grant writes there");
         assert!(!writes(first, &granted.join("late")), "a running one keeps the scope it started with");

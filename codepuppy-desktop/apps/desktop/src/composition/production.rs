@@ -7,6 +7,7 @@
 
 use std::any::type_name;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -593,12 +594,22 @@ impl WalletPagePort for WalletSurface {
 
 // ── construction ─────────────────────────────────────────────────────────────────────────────
 
-/// The key store entry of `channel`: channels never share a key.
-fn key_label(channel: BuildChannel) -> Result<KeyStoreLabel, CompositionError> {
-    let account = match channel {
+/// The key store entry of the data root of `layout`: neither channels nor data roots share a key. The root a
+/// channel has by itself is named after the channel, any other also after its own path.
+fn key_label(layout: &DataRootLayout) -> Result<KeyStoreLabel, CompositionError> {
+    let channel = match layout.channel {
         BuildChannel::Dev => "dev",
         BuildChannel::Beta => "beta",
         BuildChannel::Prod => "prod",
+    };
+    let real = |root: &Path| root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = real(layout.root.as_path());
+    let own = codepuppy_platform::default_data_root(layout.channel).is_ok_and(|own| real(own.root.as_path()) == root);
+    let account = if own {
+        channel.to_owned()
+    } else {
+        let digest = codepuppy_platform::crypto::sha256(root.as_os_str().as_encoded_bytes()).to_hex();
+        format!("{channel}.{}", digest.get(..16).unwrap_or_default())
     };
     KeyStoreLabel::new("com.tide.codepuppy.desktop", account)
         .map_err(|_| CompositionError::MissingProvider { capability: "account.sign-in", port: "CredentialSealer" })
@@ -620,7 +631,7 @@ pub(super) fn credential_sealer(
     diagnostics: &Arc<RuntimeDiagnostics>,
 ) -> Result<Arc<PlatformCredentialSealer>, CompositionError> {
     let keys = Watched { seam: Arc::clone(&seams.key_store), diagnostics: Arc::clone(diagnostics) };
-    let label = key_label(layout.channel)?;
+    let label = key_label(layout)?;
     Ok(Arc::new(PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))))
 }
 
@@ -709,9 +720,14 @@ pub fn production_ports(
         web_surfaces: Arc::new(web_surfaces),
         browser,
         catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link) }),
-        account_link: link,
         uploads,
-        pty: Arc::new(terminals(composition.layout.clone(), composition.policy.clone(), Arc::clone(&egress))),
+        pty: Arc::new(terminals(
+            composition.layout.clone(),
+            composition.policy.clone(),
+            Arc::clone(&link),
+            Arc::clone(&egress),
+        )),
+        account_link: link,
         egress,
         customization,
         settings: composition.settings.clone(),
@@ -757,5 +773,37 @@ impl CompositionError {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::composition::terminals::tests::sh;
+
+    fn account(channel: BuildChannel, root: &Path) -> String {
+        let root = codepuppy_contracts::layout::DataRoot::new(root).unwrap();
+        key_label(&DataRootLayout { channel, root }).unwrap().account().to_owned()
+    }
+
+    #[test]
+    fn every_data_root_has_a_key_of_its_own_and_the_default_one_that_of_its_channel() {
+        for (channel, name) in [(BuildChannel::Dev, "dev"), (BuildChannel::Beta, "beta"), (BuildChannel::Prod, "prod")]
+        {
+            let default = codepuppy_platform::default_data_root(channel).unwrap();
+            assert_eq!(account(channel, default.root.as_path()), name);
+        }
+        let make = "cd \"$(mktemp -d \"$1/cp-key-label.XXXXXX\")\" && mkdir one other && ln -s one link && pwd -P";
+        let made = sh(make, &std::env::temp_dir());
+        let base = Path::new(made.trim_end());
+        let (one, other) = (base.join("one"), base.join("other"));
+        let labels = [&one, &other].map(|root| account(BuildChannel::Prod, root));
+        assert_ne!(labels[0], labels[1]);
+        assert!(labels.iter().all(|label| label.starts_with("prod.")), "{labels:?}");
+        // The same directory by another name is the same root, and another channel in it has another key.
+        assert_eq!(account(BuildChannel::Prod, &base.join("link")), labels[0]);
+        assert_ne!(account(BuildChannel::Beta, &one), labels[0]);
+        sh("rm -r \"$1\"", base);
     }
 }

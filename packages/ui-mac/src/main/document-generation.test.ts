@@ -29,12 +29,12 @@ afterEach(async () => {
 })
 // Our own manifest contract with a controlled file boundary, not a published release claim.
 const pin = { id: "libreoffice/darwin-arm64/test-version", family: "libreoffice", target: "darwin-arm64", version: "test-version", originUrl: "https://github.com/test/test/releases/download/test-version/fixture.dmg", provenanceUrl: "https://example.org/fixture", sha256: "a".repeat(64), bytes: 1 } as const
-const pdf = join(import.meta.dir, "fixtures/document-runtime/control.pdf")
+const pdf = join(import.meta.dir, "../../../ext/test-fixtures/document-runtime/control.pdf")
 
 test("one generation answers the ext host, shows its preparation as one launch row, and that row's retry restarts the real runtime", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "document-generation-"))); roots.push(root)
   const resourcesRoot = join(root, "resources")
-  cpSync(join(import.meta.dir, "fixtures/document-assets"), join(resourcesRoot, "document-assets"), { recursive: true })
+  cpSync(join(import.meta.dir, "../../../ext/test-fixtures/document-assets"), join(resourcesRoot, "document-assets"), { recursive: true })
   mkdirSync(join(resourcesRoot, "document-assets", "node_modules"), { recursive: true })
   mkdirSync(join(resourcesRoot, "office-runtime", "bin"), { recursive: true })
   cpSync(join(import.meta.dir, "fixtures/office-python-darwin-arm64.header.bin"), officePythonPath(join(resourcesRoot, "office-runtime"), "darwin"))
@@ -106,7 +106,7 @@ test("one generation answers the ext host, shows its preparation as one launch r
 test("an unpack failure gives the row's assistant entry the real diagnostic of this attempt", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "document-generation-"))); roots.push(root)
   const resourcesRoot = join(root, "resources")
-  cpSync(join(import.meta.dir, "fixtures/document-assets"), join(resourcesRoot, "document-assets"), { recursive: true })
+  cpSync(join(import.meta.dir, "../../../ext/test-fixtures/document-assets"), join(resourcesRoot, "document-assets"), { recursive: true })
   mkdirSync(join(resourcesRoot, "document-assets", "node_modules"), { recursive: true })
   mkdirSync(join(resourcesRoot, "office-runtime", "bin"), { recursive: true })
   cpSync(join(import.meta.dir, "fixtures/office-python-darwin-arm64.header.bin"), officePythonPath(join(resourcesRoot, "office-runtime"), "darwin"))
@@ -158,7 +158,7 @@ test("an unpack failure gives the row's assistant entry the real diagnostic of t
 test("the document environment names a missing or turned-off Office documents plugin instead of falling back", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "document-generation-"))); roots.push(root)
   const resourcesRoot = join(root, "resources")
-  cpSync(join(import.meta.dir, "fixtures/document-assets"), join(resourcesRoot, "document-assets"), { recursive: true })
+  cpSync(join(import.meta.dir, "../../../ext/test-fixtures/document-assets"), join(resourcesRoot, "document-assets"), { recursive: true })
   mkdirSync(join(resourcesRoot, "document-assets", "node_modules"), { recursive: true })
   mkdirSync(join(resourcesRoot, "office-runtime", "bin"), { recursive: true })
   cpSync(join(import.meta.dir, "fixtures/office-python-darwin-arm64.header.bin"), officePythonPath(join(resourcesRoot, "office-runtime"), "darwin"))

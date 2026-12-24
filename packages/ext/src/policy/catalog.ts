@@ -22,6 +22,7 @@ import type { PermissionRule } from "./managed"
 import { effectiveFor, evaluate } from "./gate"
 import { CODE_MODE_TOOL, type ToolFacts } from "./identity"
 import type { ToolPolicySnapshot } from "./resolver"
+import type { PermissionCache } from "../../../util/src/codepuppy-permission-timing"
 import { isComputerUseSpoof, isTierReadOnlyTool, namesBundledComputerUse } from "../hub-tools"
 import { packageToolRule } from "./identity"
 import type { Invocation } from "@codepuppy/kernel"
@@ -197,9 +198,9 @@ export function createCatalog(deps: CatalogDeps) {
     /**
      * Request hook body (`context`, `compaction`, `generate`): what it removes stays out of the request (`holdOut`). `denied`
      * judges each name against facts derived for the registry once for this request, by technical ID (#233: one derivation
-     * per request, not one per tool).
+     * per request, not one per tool). Says whether the rules the agents had still held (design §4.3 ⑥).
      */
-    async prune(event: { tools: Record<string, unknown> }, denied: (name: string, facts: ReadonlyMap<string, ToolFacts>) => Promise<boolean>) {
+    async prune(event: { tools: Record<string, unknown> }, denied: (name: string, facts: ReadonlyMap<string, ToolFacts>) => Promise<boolean>): Promise<PermissionCache> {
       const registeredNow = await ensureTail()
       // Tools registered after the first prompt (an MCP server that connected later) get their rules now (review R1 #1).
       const changed = registeredNow || (await refresh())
@@ -216,8 +217,10 @@ export function createCatalog(deps: CatalogDeps) {
       // this request (the patch tool's per-model choice), so a later hook could name it again.
       for (const facts of tools)
         if (deniedByIdentityOnly(facts) && !held.has(facts.technicalId) && (await denied(facts.technicalId, byId))) held.add(facts.technicalId)
-      if (registeredNow || tail !== "active") held.add(CODE_MODE_TOOL)
+      const inPlace = !registeredNow && tail === "active"
+      if (!inPlace) held.add(CODE_MODE_TOOL)
       holdOut(event, held)
+      return !inPlace ? "bypass" : changed ? "miss" : "hit"
     },
   }
 }

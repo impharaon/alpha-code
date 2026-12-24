@@ -1,4 +1,4 @@
-import { unattendedRuns } from "./codepuppy-unattended"
+import { unattendedRuns } from "../../../ext/host/main/codepuppy-unattended"
 import { parseUnattendedAck } from "../../../ext/host/main/codepuppy-sidecar-messages"
 // #1699 AC-01/02/07 红回归:从生产自动化入口进入沙箱真引擎,审批事件一旦出现就由测试拒掉,
 // 以便立即报告缺失行为而不等 300 秒。模型/MCP 报文由既有真实宿主和 SDK 产生。
@@ -8,7 +8,7 @@ import { afterAll, beforeAll, expect, mock, test } from "bun:test"
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import {
   codepuppyEngine,
   policyStore,

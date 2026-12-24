@@ -257,8 +257,8 @@ impl HostDomains {
 impl DelegatedAnswers for HostDomains {
     /// The engine hears whether it was installed when the user decides while it waits. Later than that it
     /// hears that the install was taken on, and the page goes on asking.
-    fn install(&self, _engine: &AskingEngine, request: &HubInstallRequest) -> Option<HubInstallReply> {
-        let asked = self.packages(|host| host.request_from_chat(request))?;
+    fn install(&self, engine: &AskingEngine, request: &HubInstallRequest) -> Option<HubInstallReply> {
+        let asked = self.packages(|host| host.request_from_chat(request, engine.account_epoch))?;
         let awaited = match asked {
             Ok(awaited) => awaited,
             Err(refusal) => return Some(HubInstallReply::refused(refusal)),

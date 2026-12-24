@@ -1,0 +1,199 @@
+//! Scenario (T05, T08, T24): the frame of a window and its places, on the size a window opens in. What the
+//! frame itself does — folding, scrolling, the arrow keys — is held in `codepuppy-ui`; here it stands over
+//! the real application.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/entrypoints.rs"]
+mod entrypoints;
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/packages.rs"]
+mod packages;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
+
+use codepuppy_desktop::bindings::sidebar::{CHATS_KEY, NEW_CHAT_KEY};
+use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
+use codepuppy_desktop::windows::WINDOW_SIZE;
+use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell};
+use codepuppy_ui::frame::{
+    ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_KEY, SIDEBAR_KEY, TITLE_BAR_KEY, TITLE_KEY,
+};
+use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::list_item_key;
+use entrypoints::*;
+use feature_conversation::COMPOSER;
+use feature_settings::SettingsSectionTab;
+use support::*;
+
+/// A window `width` points wide on `surface`.
+fn window(host: &DesktopHost, surface: Surface, width: f32) -> Runtime<WindowShell> {
+    opened(host.open_window(surface).headless((width, WINDOW_SIZE.1), Env::new(false, 2.0)))
+}
+
+/// Left, top, right and lower edge of `key` on the screen.
+#[track_caller]
+fn edges(rt: &Runtime<WindowShell>, key: &str) -> [f32; 4] {
+    let [x, y, width, height] = element(rt, key).unwrap_or_else(|| panic!("{key} is not drawn")).rect;
+    [x, y, x + width, y + height]
+}
+
+fn title(rt: &Runtime<WindowShell>) -> String {
+    text_of(rt, TITLE_KEY).unwrap()
+}
+
+/// The modes stand under one another at the left edge, the settings and the account at its foot; the
+/// sidebar shows where the mode leads and the page fills the rest up to the edge.
+#[test]
+fn a_window_has_its_modes_at_the_left_then_the_sidebar_and_the_page() {
+    let world = World::new("shell-frame");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    let bar = edges(&rt, TITLE_BAR_KEY);
+    let modes = [Surface::Conversation, Surface::Customization, Surface::Automations, Surface::Settings];
+    let mut below = bar[3];
+    for key in modes.map(Surface::tab_key).into_iter().chain([ACCOUNT_KEY]) {
+        let [left, top, right, bottom] = edges(&rt, key);
+        assert!(left >= 0.0 && right <= 48.0 && top >= below, "{key} at {left}, {top}");
+        below = bottom;
+    }
+    assert!(edges(&rt, Surface::Settings.tab_key())[1] > WINDOW_SIZE.1 / 2.0, "the settings are at the foot");
+    let (sidebar, page) = (edges(&rt, SIDEBAR_KEY), edges(&rt, BODY_KEY));
+    assert_eq!((sidebar[0], sidebar[2] - sidebar[0]), (48.0, 248.0));
+    assert_eq!((page[0], page[2]), (sidebar[2], WINDOW_SIZE.0 - 4.0));
+    assert!(element(&rt, RAIL_KEY).is_none(), "the rail is closed until it is asked for");
+
+    for (mode, name) in modes.into_iter().zip(["Chat", "Customize", "Automations", "Settings › General"]) {
+        press(&mut rt, mode.tab_key());
+        assert!(host.shows(id_of(&rt), mode));
+        assert_eq!(title(&rt), name);
+        let toggle = element(&rt, Surface::Workspace.tab_key());
+        assert_eq!(toggle.is_some(), mode == Surface::Conversation, "the rail belongs to the chat");
+    }
+    press(&mut rt, ACCOUNT_KEY);
+    assert_eq!(title(&rt), "Settings › Account and usage");
+}
+
+/// Every section of the settings, the account and the models are entries of one sidebar.
+#[test]
+fn the_sidebar_of_the_settings_leads_to_every_section_and_says_where_the_window_is() {
+    let world = World::new("shell-settings");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Settings, WINDOW_SIZE.0);
+    let mut ways: Vec<&str> = SettingsSectionTab::ALL.map(SettingsSectionTab::tab_key).to_vec();
+    ways.extend([Surface::Account.tab_key(), Surface::Models.tab_key()]);
+    for way in &ways {
+        press(&mut rt, way);
+        for other in &ways {
+            let is_shown = a11y_node(&rt, other).unwrap().is_selected() == Some(true);
+            assert_eq!(is_shown, other == way, "{other} after a press on {way}");
+        }
+        let name = label_of(&rt, way).unwrap();
+        assert_eq!(title(&rt), format!("Settings › {name}"));
+    }
+    press(&mut rt, SettingsSectionTab::Memory.tab_key());
+    assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::Memory));
+    assert!(host.shows(id_of(&rt), Surface::Settings), "a section is on the settings page");
+}
+
+/// The workspace opens beside the chat, and both take what is typed into them. A press on the same button
+/// closes it; going to another mode and back leaves it as it was.
+#[test]
+fn the_workspace_stands_beside_the_chat() {
+    let world = World::new("shell-rail");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    let toggle = Surface::Workspace.tab_key();
+    fill(&mut rt, COMPOSER, "beside");
+    press(&mut rt, toggle);
+    let (page, rail) = (edges(&rt, BODY_KEY), edges(&rt, RAIL_KEY));
+    assert_eq!((rail[0], rail[2] - rail[0]), (page[2], 400.0));
+    assert!(page[2] - page[0] >= 480.0, "the chat keeps its room");
+    assert_eq!(value(&rt, COMPOSER), "beside");
+    fill(&mut rt, COMPOSER, " the files");
+    press(&mut rt, "workspace/switch");
+    fill(&mut rt, feature_workspace::FOLDER_INPUT_KEY, "/typed");
+    assert_eq!(value(&rt, COMPOSER), "beside the files");
+    assert!(value(&rt, feature_workspace::FOLDER_INPUT_KEY).ends_with("/typed"));
+
+    press(&mut rt, Surface::Automations.tab_key());
+    assert!(element(&rt, RAIL_KEY).is_none(), "it belongs to the chat");
+    press(&mut rt, Surface::Conversation.tab_key());
+    assert!(element(&rt, RAIL_KEY).is_some(), "the chat is as it was left");
+    press(&mut rt, toggle);
+    assert!(element(&rt, RAIL_KEY).is_none());
+    assert!(!host.shows(id_of(&rt), Surface::Workspace));
+}
+
+/// A window without room for three columns gives the sidebar up for the rail that was just opened, and has
+/// it again when that closes.
+#[test]
+fn a_narrow_window_gives_one_column_up_for_the_other() {
+    let world = World::new("shell-narrow");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, 1000.0);
+    let columns = |rt: &Runtime<WindowShell>| [SIDEBAR_KEY, RAIL_KEY].map(|key| element(rt, key).is_some());
+    assert_eq!(columns(&rt), [true, false]);
+    press(&mut rt, Surface::Workspace.tab_key());
+    assert_eq!(columns(&rt), [false, true]);
+    press(&mut rt, Surface::Workspace.tab_key());
+    assert_eq!(columns(&rt), [true, false]);
+    press(&mut rt, Surface::Workspace.tab_key());
+    press(&mut rt, Surface::Settings.tab_key());
+    assert_eq!(columns(&rt), [true, false], "the settings have room for theirs");
+}
+
+/// A press that is refused says why in the corner, over whatever page is open, until it is closed. No page
+/// keeps a line of its own for it, and another window hears nothing of it.
+#[test]
+fn a_press_that_fails_says_so_in_the_corner_until_that_is_closed() {
+    let world = World::new("shell-notice");
+    let host = world.compose().desktop_host(world.config(None));
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    let mut other = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    assert!(element(&rt, NOTICES_KEY).is_none());
+    press(&mut rt, NEW_CHAT_KEY);
+    let [left, top, right, bottom] = edges(&rt, NOTICES_KEY);
+    assert!(left > WINDOW_SIZE.0 / 2.0 && top > WINDOW_SIZE.1 / 2.0, "{left}, {top}");
+    assert_eq!((right, bottom), (WINDOW_SIZE.0 - 24.0, WINDOW_SIZE.1 - 24.0));
+    assert!(element(&rt, WINDOW_ERROR_KEY).is_some());
+    press(&mut rt, Surface::Settings.tab_key());
+    assert!(element(&rt, WINDOW_ERROR_KEY).is_some(), "it stays while the user looks elsewhere");
+    refresh(&mut other);
+    assert!(element(&other, NOTICES_KEY).is_none());
+
+    press(&mut rt, NOTICE_CLOSE_KEY);
+    assert!(element(&rt, NOTICES_KEY).is_none());
+    refresh(&mut rt);
+    assert_eq!(host.place(id_of(&rt), Place::Notices), None, "it does not come back by itself");
+}
+
+/// The chats of the folder are in the sidebar; a press goes to one, the button starts another, and the
+/// entry of the chat the window is in is the one that is marked.
+#[test]
+fn the_sidebar_lists_the_chats_and_goes_back_to_one() {
+    let world = World::new("shell-chats");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    ready_to_chat(&world, &mut rt, "sam");
+    send(&world, &mut rt, "The first plan");
+    let first = host.chat(id_of(&rt)).unwrap().session;
+    assert_eq!(title(&rt), "The first plan");
+    press(&mut rt, NEW_CHAT_KEY);
+    assert_eq!(title(&rt), "Chat");
+    send(&world, &mut rt, "The second plan");
+
+    let entry = |index| list_item_key(CHATS_KEY, index);
+    assert_eq!([0, 1].map(|index| label_of(&rt, &entry(index)).unwrap()), ["The second plan", "The first plan"]);
+    let marked = |rt: &Runtime<WindowShell>| [0, 1].map(|index| a11y_node(rt, &entry(index)).unwrap().is_selected());
+    assert_eq!(marked(&rt), [Some(true), Some(false)]);
+    press(&mut rt, &entry(1));
+    assert_eq!(host.chat(id_of(&rt)).unwrap().session, first);
+    assert_eq!(title(&rt), "The first plan");
+    world.nothing_left_this_computer();
+}

@@ -532,7 +532,7 @@ fn a_transcript_request_is_refused_without_reaching_the_engine() {
 // ── questions ───────────────────────────────────────────────────────────────────────────────
 
 /// Two questions that wait, one of a session and one of none, as the in-tree engine stated them
-/// (`packages/ui-mac/src/main/unattended-run.messages.fixture.json`). What ends one is answered with `reply`.
+/// (`tests/samples/connector-questions.json`). What ends one is answered with `reply`.
 fn questioning(reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> LoopbackServer {
     let form = |id: &str, owner: &str| {
         json!({ "id": id, "sessionID": owner, "title": "elicitor is requesting input",

@@ -5,7 +5,7 @@ import { isConnectorAttemptLive } from "./connector-egress-attribution"
 import { admitUserEgressGrant, EGRESS_GRANT_PROMPT_TIMEOUT_MS, type EgressGrantOutcome, type EgressPassBasis } from "./network-egress-grants"
 import type { createEgressPassLog } from "./network-egress-passes"
 import { siteContains, siteForHost } from "./network-egress-sites"
-import type { createNetworkEgressActivity } from "./network-egress-activity"
+import type { createNetworkEgressActivity } from "../../../ext/host/main/network-egress-activity"
 import { canonicalEgressGrantRecord, type EgressGrantTruthRead } from "./egress-grant-truth"
 
 type ApprovalGroup = {

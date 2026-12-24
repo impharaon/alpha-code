@@ -1,0 +1,41 @@
+tools.json — a real sample of the bundled document/video tool declarations, kept for tests only (#1882 R-04).
+
+Produced by scripts/gen-office-mcp-tools.ts renderOfficeMcpTools(): server.py tools_for() for each Office format,
+the bundled command templates, and the video declaration (source + runtime digests). Last regenerated as the
+product copy at c2328c4638 (2026-11-30), then moved here from resources/office-mcp/tools.json.
+
+server.py — the bytes of packages/ui-mac/resources/office-mcp/server.py the declarations were made from; the same test keeps the two
+equal.
+
+Not a product resource: the product instance exists only in the ignored out/generated-inputs/office-mcp/tools.json
+(prebuild) and its staged copy under out/generated-resources/. Daily builds never write back to this file;
+office-mcp-tools-snapshot.test.ts checks it still matches a fresh render of server.py.
+
+2026-12-14 (#2010): the codepuppy-computer-use declaration was added by scripts/gen-office-mcp-tools.ts computerUseDeclaration()
+over the real build outputs (dist-cua-mcp from build-cua-mcp.ts, native/cua-driver/build/mac-arm64 from build-cua-runtime.ts);
+its tools are the classified packages/ui-mac/src/main/fixtures/cua-mcp/describe-darwin.json export.
+2026-12-14 (#2010 slice B): install_ffmpeg moved to the blocked set; dist-cua-mcp rebuilt with build-cua-mcp.ts and the
+codepuppy-computer-use declaration regenerated the same way (59 exposed tools; cua-driver digest unchanged).
+2026-12-14 (#2010 r3): resources/cua-mcp/server.ts now appends a `[code: …]` text line to a driver refusal whose structured code
+no text block carries; dist-cua-mcp rebuilt with build-cua-mcp.ts and the codepuppy-computer-use declaration regenerated the same
+way (only the cua-mcp/server.js digest changed; tools-schema.json and the cua-driver digest are unchanged).
+2026-12-15 (#2018): resources/cua-mcp/server.ts now hands the Code Mode entry instructions over in its handshake and returns the
+computer-use stop note when the host cannot be reached; dist-cua-mcp/server.js rebuilt with build-cua-mcp.ts bundleCuaMcpServer() and only
+the cua-mcp/server.js digest updated (tools-schema.json and the cua-driver digest are unchanged).
+2026-12-15 (#2018 r2): the handshake instructions' verify_state and run_steps examples now use only keys their inputSchemas declare;
+dist-cua-mcp/server.js rebuilt with bundleCuaMcpServer() and only the cua-mcp/server.js digest updated.
+2026-12-17 (#2021): resources/video-mcp/speech-worker.ts drops recognizer text for windows whose recorded samples are all digital zero,
+and resources/video-mcp/assets.ts moves the speech recipe to video-local-v2; dist-video rebuilt with build-video-mcp.ts buildVideoMcp() and
+only the video-mcp/server.js and video-mcp/speech-worker.js digests updated. The rows they replaced did not match a build of the 0.3.9
+sources either: that build is byte-identical to the shipped 0.3.9 server.js (9aa07404…) and speech-worker.js (1fd193e3…).
+2026-12-17 (#2023, #2028): resources/video-mcp/speech-worker.ts runs as a child process (diarization first with native progress, two-stage
+speaker clustering), resources/video-mcp/audio.ts spawns it over IPC and resources/video-mcp/assets.ts moves the speech recipe to
+video-local-v3; dist-video rebuilt with build-video-mcp.ts buildVideoMcp() and only the video-mcp/server.js and video-mcp/speech-worker.js
+digests updated.
+2026-12-17 (#2023, #2028 r2): review fixes in resources/video-mcp/audio.ts (spawn/IPC failure handling) and speech-worker.ts (speaker
+clustering stage 2 and overlap handling); dist-video rebuilt with buildVideoMcp() and only the video-mcp/server.js and
+video-mcp/speech-worker.js digests updated.
+2026-12-17 (#233 AC-09): resources/video-mcp/contracts.ts videoToolDefinitions() states in the info, transcript and search descriptions that
+transcript takes a file path directly, what the first call costs and that later calls hit the cache across conversations and restarts; dist-video
+rebuilt with build-video-mcp.ts buildVideoMcp() into a scratch directory and the video declaration's tools and the video-mcp/server.js digest taken from
+renderOfficeMcpTools() over it (speech-worker.js digest unchanged; Office and native rows untouched).

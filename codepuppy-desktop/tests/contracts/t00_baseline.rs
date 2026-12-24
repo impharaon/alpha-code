@@ -224,20 +224,39 @@ fn baseline_bundled_service_inventory_is_closed() {
     assert_eq!(names, BUNDLED_SERVICES);
 }
 
+/// The crates of Rune the dependencies of `manifest` name, each with what stands beside it.
+fn rune_crates(manifest: &str) -> BTreeMap<String, String> {
+    let named = manifest.lines().filter_map(|line| line.split_once('='));
+    let named = named.map(|(name, source)| (name.trim().to_owned(), source.trim().to_owned()));
+    named.filter(|(name, _)| name == "rune" || name.starts_with("rune-")).collect()
+}
+
+/// Every crate of Rune is of one commit, and is there because a package takes it that the baseline lets.
 #[test]
 fn baseline_pins_rune_and_rust() {
     let policy = architecture();
     let manifest = fs::read_to_string(workspace_root().join("Cargo.toml")).unwrap();
     let rune_rev = policy["pins"]["rune"].as_str().unwrap();
     let rune_git = policy["pins"]["runeGit"].as_str().unwrap();
-    let rune_lines: Vec<&str> = manifest
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#') && line.contains("anomalyco/rune"))
-        .collect();
-    assert_eq!(rune_lines.len(), 2, "rune and rune-headless share one pin");
-    for line in rune_lines {
-        assert!(line.contains(rune_git) && line.contains(rune_rev), "{line}");
+    let pinned = rune_crates(&manifest);
+    for (name, source) in &pinned {
+        assert!(source.contains(rune_git) && source.contains(rune_rev), "{name} = {source}");
     }
+    let from_rune = |line: &&str| !line.trim_start().starts_with('#') && line.contains("anomalyco/rune");
+    assert_eq!(manifest.lines().filter(from_rune).count(), pinned.len(), "each has its own name");
+
+    let mut taken = BTreeSet::new();
+    for (package, location) in workspace_packages() {
+        let allowed = policy["direct_external_candidates"].get(&package).map(strings).unwrap_or_default();
+        let manifest = fs::read_to_string(workspace_root().join(location).join("Cargo.toml")).unwrap();
+        for (name, source) in rune_crates(&manifest) {
+            assert!(allowed.contains(&name), "the baseline does not let {package} take {name}");
+            assert!(source.contains("workspace = true"), "{package} has a commit of its own for {name}: {source}");
+            taken.insert(name);
+        }
+    }
+    assert_eq!(pinned.into_keys().collect::<BTreeSet<_>>(), taken, "what is pinned is taken");
+
     let rust = policy["pins"]["rust"].as_str().unwrap();
     assert!(manifest.contains(&format!("rust-version = \"{rust}\"")));
 }

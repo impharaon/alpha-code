@@ -12,7 +12,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { publishTestBootstrap, unpublishTestBootstrap } from "../../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap } from "../../test-fixtures/codepuppy-bootstrap"
 import { tryCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 
 export const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-policy-host-"))
@@ -320,7 +320,7 @@ export const HostLayer = AppNodeBuilder.build(
     aiHttpClient,
   ]),
   [
-    // The channel Code Puppy's engine is built with (ui-mac/scripts/build-engine.ts). A source run is `local`, where OpenCode
+    // The channel Code Puppy's engine is built with (packages/ext/scripts/build-engine.ts). A source run is `local`, where OpenCode
     // turns its experimental flags on; one of them moves shell and the file tools into Code Mode.
     nodes.App.node.replace(nodes.App.layer({ channel: "latest" })),
     Location.node.replace(tempLocationLayer),

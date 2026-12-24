@@ -46,6 +46,7 @@ use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeInvariantReport, ZeroPerRun};
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_engine::sidecar_wire::PermissionOutcome;
 use codepuppy_engine::{ConnectorState, EngineTraffic, ManagedEngineProcess};
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::host::{Env, Runtime};
@@ -619,6 +620,15 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
         .map(|nanos| Duration::from_nanos(*nanos).as_secs_f64() * 1e3)
         .collect();
     let model = machine.gateway.turns();
+    // Said by the engine, by its own clock; a step it was not whole on is no measurement.
+    let steps = diagnostics.engine_permissions();
+    let whole = || steps.iter().map(|(_, step)| step).filter(|step| step.outcome == PermissionOutcome::Ok);
+    let engine_permission = json!({
+        "modelSteps": model.len(),
+        "contested": diagnostics.contested_engine_permissions(),
+        "stepsMs": whole().map(|step| Duration::from_micros(step.duration_us).as_secs_f64() * 1e3).collect::<Vec<_>>(),
+        "cacheResults": whole().map(|step| format!("{:?}", step.cache).to_lowercase()).collect::<Vec<_>>(),
+    });
     let measured = json!({
         "engine": { "source": machine.source, "entry": machine.install.entry },
         "population": { "plugins": order.plugins, "connectors": order.connectors, "providers": order.providers },
@@ -665,6 +675,7 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
             "repeatToolProcessToNextModelObservedMs": tools[1].1,
         },
         "permissionContextsMs": contexts,
+        "enginePermission": engine_permission,
         "resources": { "settled": settled, "working": working, "idle": reclaimed },
         "counters": {
             "snapshotHits": counters.snapshot_hits,
@@ -814,4 +825,9 @@ fn a_run_measures_every_duration_and_counts_every_invariant_as_zero() {
     assert_eq!(measured["found"], found);
     assert_eq!(measured["connections"]["engine"]["eventStreams"], json!(1));
     assert_eq!(measured["counters"]["manifestScans"], json!(5), "each package is read once");
+    let engine = &measured["enginePermission"];
+    println!("engine.permission.v1: {engine}; the host's own lookup: {}", measured["permissionContextsMs"]);
+    let steps = engine["stepsMs"].as_array().unwrap();
+    assert_eq!((json!(steps.len()), &engine["contested"]), (engine["modelSteps"].clone(), &json!(0)), "{engine}");
+    assert!(steps.iter().all(|took| took.as_f64().is_some_and(|took| took > 0.0)), "{engine}");
 }

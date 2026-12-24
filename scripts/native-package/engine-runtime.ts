@@ -5,7 +5,7 @@ import { createHash } from "node:crypto"
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { basename, dirname, join, relative, resolve } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import type { BuildId } from "./builds"
 import { ENGINE_FILES } from "./candidate"
 import { NODE_ARCHIVES, askNode, placeNode, type NodePlatform } from "./node-runtime"
@@ -148,8 +148,7 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
     installExtension(builtExt, at("codepuppy-ext"))
     const { buildFenceAddon } = await import("../../packages/ext/scripts/build-fence-addon")
     buildFenceAddon({ out: at(ENGINE_FILES.fence), buildId: input.marker })
-    // The linker names a module after the path it was written to; changing the name takes a new signature.
-    await run(["install_name_tool", "-id", `@rpath/${basename(ENGINE_FILES.fence)}`, at(ENGINE_FILES.fence)])
+    // The linker signs the half for Apple silicon only.
     await run(["codesign", "--force", "--sign", "-", at(ENGINE_FILES.fence)])
     await Promise.all([
       bundle(sidecar, input.out, "sidecar", node),

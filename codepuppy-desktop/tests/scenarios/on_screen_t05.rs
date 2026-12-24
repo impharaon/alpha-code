@@ -453,8 +453,8 @@ fn waits(root: &Path) {
     };
     let screen = Screen::reach();
     screen.is_alone(root.parent().unwrap(), root);
-    let opens = Box::new(|_, _| panic!("the first application still has its data root"));
-    let mut app = WaitingWindow::new(root.to_path_buf(), pending, opens).app("Code Puppy (test)");
+    let opens = Box::new(|_, _, _| panic!("the first application still has its data root"));
+    let mut app = WaitingWindow::new(root.to_path_buf(), launch, pending, opens).app("Code Puppy (test)");
     let handle = screen::in_the_background(&mut app);
     let used = move || {
         let window = Window { shown: screen.opened(&[]), screen, handle };

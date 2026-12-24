@@ -43,7 +43,7 @@ import { PersistentPty } from "@opencode/core/persistent-pty"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Project } from "@opencode/core/project"
 import { Shell } from "@opencode/core/shell"
-import { CrossSpawnSpawner } from ${JSON.stringify(join(packages, "ui-mac/engine/package-manager-spawner.ts"))}
+import { CrossSpawnSpawner } from ${JSON.stringify(join(packages, "ext/engine/package-manager-spawner.ts"))}
 const directory = mkdtempSync(join(${JSON.stringify(root)}, "run-"))
 const at = (name: string) => join(directory, name)
 const events: unknown[] = []

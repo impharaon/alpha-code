@@ -118,6 +118,10 @@ name = "sending"
 path = "../../tests/scenarios/sending.rs"
 
 [[test]]
+name = "shell"
+path = "../../tests/scenarios/shell.rs"
+
+[[test]]
 name = "staged_start"
 path = "../../tests/scenarios/staged_start.rs"
 
@@ -158,7 +162,7 @@ path = "../../tests/scenarios/on_screen_t05.rs"
 harness = false
 test = false
 
-# It draws one page into a file for `scripts/native-package/shot.ts`, which names it.
+# It draws one page into a file for `scripts/native-pages/shot.ts`, which names it.
 [[test]]
 name = "native_page"
 path = "../../tests/scenarios/native_page.rs"

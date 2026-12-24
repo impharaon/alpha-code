@@ -16,7 +16,7 @@ import { expect, spyOn, test } from "bun:test"
 import { linkSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, statSync, symlinkSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { basename, join } from "node:path"
-import { captureFixture, captureWholeFixture, captureStandardFixture, fixtureRoot } from "../../test-fixtures/plugin-helper/fixture"
+import { captureFixture, captureWholeFixture, captureStandardFixture, fixtureRoot } from "../../../ext/test-fixtures/plugin-helper/fixture"
 import { convertPluginTree } from "@codepuppy/kernel"
 import { setPackageStateV1 } from "./ext-install-planner"
 import { validateServer, readMcpLeafStrict } from "./ext-config"
@@ -27,7 +27,7 @@ import { packageEngineDocument } from "./packages-store/projections"
 import { createPluginSources } from "./plugin-sources"
 import { locateCommandSource } from "./plugin-command-source"
 import { locatedFiles } from "./plugin-command-fence"
-import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../../test-fixtures/source-fetch"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { parse } from "jsonc-parser"
 import { credentialsPublished } from "../../../ext/host/main/sidecar-credentials"
@@ -555,7 +555,7 @@ test("BC2a real local package captures install through the entry without replaci
 }))
 
 test("BC2a pinned marketplace prepares opaque choices and only the selected real subtree installs", () => installerHarness(async h => {
-  const { fixtureCommit } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { fixtureCommit } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const captured = await h.sources.captureGit("https://github.com/anthropics/claude-plugins-official", "refs/heads/main")
   expect(captured.source.commit).toBe(fixtureCommit)
   const prepared = await h.sources.prepareCapture(captured)
@@ -593,7 +593,7 @@ test("a Git source persists its address, requested ref and resolved commit in th
 
 test("BC2a captured local bytes remain usable after the original directory moves and source bytes stay unchanged", () => installerHarness(async h => {
   const { cpSync, renameSync } = await import("node:fs")
-  const { fixtureRoot } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { fixtureRoot } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const directory = join(h.temporary, "selected-source")
   cpSync(join(fixtureRoot, "plugins/frontend-design"), directory, { recursive: true })
   const captured = await h.sources.captureFolder(directory)
@@ -726,7 +726,7 @@ test("review C5 an existing user MCP keeps its name and bytes when a real same-n
 
 test("review AC11 local marketplace folder installs only the selected real plugin", () => installerHarness(async h => {
   const { mkdirSync } = await import("node:fs")
-  const provenance = await Bun.file(join(import.meta.dir, "../../test-fixtures/plugin-helper/provenance.json")).json()
+  const provenance = await Bun.file(join(import.meta.dir, "../../../ext/test-fixtures/plugin-helper/provenance.json")).json()
   const directory = join(h.temporary, "local-marketplace")
   for (const file of provenance.files as { path: string }[]) {
     const target = join(directory, file.path)
@@ -1780,7 +1780,7 @@ test("#2000 an approved card without a subject grants no port", () => installerH
 // package digest never commits.
 test("DESIGN-connector-local-reach: a container candidate's approved install commits the pinned package its card showed", () => installerHarness(async h => {
   const { createSourceInstaller } = await import("./install-from-source")
-  const spotdb = JSON.parse(readFileSync(join(import.meta.dir, "../../test-fixtures/plugin-helper/registry/spotdb-registry-version.json"), "utf8")) as { server: { name: string } }
+  const spotdb = JSON.parse(readFileSync(join(import.meta.dir, "../../../ext/test-fixtures/plugin-helper/registry/spotdb-registry-version.json"), "utf8")) as { server: { name: string } }
   const registry = "https://registry.modelcontextprotocol.io/v0.1/servers"
   const fetch = async (url: string) =>
     url.startsWith(registry + "?") ? Response.json({ servers: [spotdb], metadata: { count: 1 } })

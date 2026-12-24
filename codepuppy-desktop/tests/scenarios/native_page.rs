@@ -2,7 +2,7 @@
 //!
 //! `cargo test -p codepuppy-desktop --test native_page -- <page> <light|dark> <out.png>`
 //!
-//! `scripts/native-package/shot.ts` calls it. The Production composition runs over a real engine
+//! `scripts/native-pages/shot.ts` calls it. The Production composition runs over a real engine
 //! ([`candidate`]) and a model that costs nothing, and is used as a user would until the page is there. The
 //! account, the folder, the chat and the automations are those of the released side
 //! (`packages/ui-mac/test-visual/released/world.ts`), and so is the size. It needs no screen, and

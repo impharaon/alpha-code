@@ -850,7 +850,7 @@ fn an_engine_call_is_answered_for_the_account_and_an_unknown_outcome_is_never_se
 #[test]
 fn an_engine_asks_about_a_clip_over_the_pipe_and_is_told_what_is_said_in_it() {
     // A real clip of 40 ms (`platform-sample.provenance.json`).
-    const CLIP: &[u8] = include_bytes!("../../../packages/ui-mac/src/main/fixtures/video/platform-sample.mp4");
+    const CLIP: &[u8] = include_bytes!("../samples/platform-sample.mp4");
     let root = TempRoot::new("w1-clip", BuildChannel::Dev);
     let composition = sealed_composition(&root);
     let website = Arc::new(Website::default());

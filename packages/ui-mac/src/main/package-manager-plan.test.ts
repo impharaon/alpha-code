@@ -11,7 +11,7 @@ import type { PackageManagerCommand } from "../../../ext/engine/package-manager-
 const root = mkdtempSync(join(tmpdir(), "package-manager-plan-"))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 const build = await Bun.build({
-  entrypoints: [resolve(import.meta.dirname, "package-manager-plan.ts")], target: "bun", outdir: root,
+  entrypoints: [resolve(import.meta.dirname, "../../../ext/engine/package-manager-plan.ts")], target: "bun", outdir: root,
   plugins: [{ name: "actual-shell-scan", setup(build) {
     build.onResolve({ filter: /^virtual:codepuppy-shell-scan$/ }, () => ({ path: PACKAGE_MANAGER_SCANNER, namespace: "scanner" }))
     build.onLoad({ filter: /.*/, namespace: "scanner" }, () => ({ contents: packageManagerScannerCode(), loader: "ts" }))

@@ -784,8 +784,7 @@ mod tests {
     use crate::crypto::encode_base64;
 
     const TRUST: &str = include_str!("../../../../docs/contracts/desktop-release-manifest.trust.json");
-    const VECTOR: &str =
-        include_str!("../../../../packages/ui-mac/src/main/testvectors/desktop-release-manifest/manifest.valid.json");
+    const VECTOR: &str = include_str!("../../../tests/samples/desktop-release-manifest.json");
     const VECTOR_KEY_ID: &str = "eeec5ee91daa83cbd33c3d016da2ce72d7c247f5f7fd62831d6ae881e352ff42";
     const FAKE_KEY: &[u8] = b"test-only spki der bytes of the fake ed25519 key";
 

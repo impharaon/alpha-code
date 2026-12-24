@@ -36,8 +36,8 @@ use crate::client::{ClientTimeouts, EngineEndpoint, EngineInfo, HandshakeError};
 use crate::connection::{ConnectionIdentity, ConnectionSpec, EngineConnectionHandle, EngineConnections, OpenError};
 use crate::sidecar_wire::{
     BootstrapInput, CodePuppyBootstrap, CredentialsSnapshot, CredentialsTable, EngineHeartbeat, EngineLaunch,
-    FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment, StartCommand,
-    StartCommandInput, UnattendedSession, WireError,
+    EngineRuntime, FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment,
+    PermissionStep, StartCommand, StartCommandInput, UnattendedSession, WireError,
 };
 use crate::sse::EngineEventStream;
 
@@ -212,6 +212,9 @@ pub trait SidecarHost: Send + Sync {
     fn stream_opened(&self, stream: EngineStreamChannel) {
         drop(stream);
     }
+
+    /// The engine of `generation` measured a model step. An engine without that ability never does.
+    fn step_measured(&self, _generation: EngineGeneration, _step: PermissionStep) {}
 
     /// The engine ended or broke its pipe after it had been ready. Its connection is closed.
     fn engine_lost(&self, lost: EngineLost);
@@ -432,6 +435,11 @@ impl ManagedEngineProcess {
         self.running.connection.get()
     }
 
+    /// What it runs in and is, as it said itself when it got ready.
+    pub fn runtime(&self) -> Option<EngineRuntime> {
+        self.running.link.runtime()
+    }
+
     /// The last sign of life, which the engine gives only while it answers requests.
     pub fn heartbeat(&self) -> Option<EngineHeartbeat> {
         self.running.link.heartbeat()
@@ -644,18 +652,13 @@ impl ManagedEngineSupervisor {
             state: Mutex::new(RuntimeState::Starting),
             stopped: Mutex::new(None),
         });
-        let [host, stream_host, lost_host] = std::array::from_fn(|_| Arc::clone(&self.host));
+        let lost_host = Arc::clone(&self.host);
         let watched = Arc::downgrade(&running);
-        running.link.dispatch(
-            calls,
-            move |call| host.receive(call),
-            move |stream| stream_host.stream_opened(stream),
-            move || {
-                if let Some(running) = watched.upgrade() {
-                    running.pipe_closed(lost_host.as_ref());
-                }
-            },
-        );
+        running.link.dispatch(calls, Arc::clone(&self.host), move || {
+            if let Some(running) = watched.upgrade() {
+                running.pipe_closed(lost_host.as_ref());
+            }
+        });
         Ok(ManagedEngineProcess { running })
     }
 

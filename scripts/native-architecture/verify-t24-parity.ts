@@ -1845,7 +1845,7 @@ export const T24_MUTATIONS: Mutation[] = [
     change: (manifest) => {
       entryOf(manifest.commands, "sidebar.toggle").nativeOwnerCrate = "codepuppy-desktop"
     },
-    expects: "command sidebar.toggle has `NavTab` done by codepuppy-desktop, and no file it cites there defines it",
+    expects: "command sidebar.toggle has `Columns` done by codepuppy-desktop, and no file it cites there defines it",
   },
   // Each of these only takes the command and passes it on.
   ...["session.stop", "settings.open", "mode.chat", "native.approval"].map((id) => ({

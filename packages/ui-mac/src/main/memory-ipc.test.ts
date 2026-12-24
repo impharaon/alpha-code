@@ -15,7 +15,7 @@ mockElectron(() => ({
 }))
 const { registerMemoryIpc } = await import("./memory-ipc")
 const { registerSettingsIpcHandlers } = await import("./settings-ipc")
-const { memoryContextFileName } = await import("./codepuppy-memory")
+const { memoryContextFileName } = await import("../../../ext/host/main/codepuppy-memory")
 const { MEMORY_USER_PRIVATE_KEY } = await import("../../../ext/host/shared/memory-context")
 import type { MemoryItem } from "../shared/domain-services"
 

@@ -22,7 +22,7 @@ import { parseCloudInbound, type CloudCallReply } from "../../../ext/host/shared
 import { createCloudNativeTools, viaMainCloudHttp } from "./cloud-native-tools"
 import { downloadArtifactToFile } from "./codepuppy-artifact-download"
 import { createMainCloudHttpClient } from "./main-cloud-http-client"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
 
 const sandbox = engineSandbox()

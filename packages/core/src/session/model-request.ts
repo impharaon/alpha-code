@@ -28,9 +28,10 @@ import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
 import type { Project } from "@opencode/schema/project"
 import type { Content } from "@opencode/schema/tool"
-import { Cause, Context, Effect, Layer, Option, Result, Stream } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option, Result, Stream } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { permissionStep } from "@opencode/util/codepuppy-permission-timing" // codepuppy(T25)
 import { App } from "../app.js"
 import { Flag } from "../flag.js"
 import { Instructions } from "../instructions/index.js"
@@ -509,6 +510,11 @@ export const layer = Layer.effect(
       )
       // Hooks see messages in hook shape; with none to run, the history isn't converted at all.
       const converted = yield* hooks.has("session", kind === "primary" ? "context" : kind, model.ref.providerID)
+      // codepuppy(T25): a model step is known by the last stored message it answers.
+      const timed =
+        kind === "primary"
+          ? permissionStep(session.id, input.messages.findLast((message) => message.id !== undefined)?.id, input.tools)
+          : undefined
       // Hooks see the default output limit and may change or remove it. Titles and generate keep the provider default,
       // because their reasoning is hard to budget.
       const shaped = yield* shape(
@@ -525,6 +531,8 @@ export const layer = Layer.effect(
                 : {},
         },
         Object.fromEntries(Array.from(given, ([d, t]) => [t.name, d])),
+      ).pipe(
+        Effect.onExit((exit) => Effect.sync(() => timed?.(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)))),
       )
       // Match by identity first, then by key. Entries matching neither were invented by a
       // hook and are dropped. `t.name` stays the real name so execution can map renames back.

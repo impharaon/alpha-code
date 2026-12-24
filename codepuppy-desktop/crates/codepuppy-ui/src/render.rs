@@ -3,20 +3,25 @@
 //! caller's dispatcher, so pages stay free of Rune and of state mutation.
 
 use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
-use codepuppy_contracts::entities::RiskClassification;
-use rune::{El, FocusGroupAxis, Pixels, col, el, row, text};
+use rune::{El, FocusGroupAxis, Pixels, StateAccess, col, el, row, text};
 
 use crate::commands::Command;
+use crate::components::{
+    ApprovalDockCard, Button, Draw, Host, Ink, Item, Memory, Part, Switch, Tabs, Text, TextSize, Weight, Width,
+    listbox_option,
+};
+use crate::frame::{column_head, icon_button, nav_entry, nav_list};
 use crate::i18n::{I18nCatalog, Message};
 use crate::native_slot::NativeSlots;
-use crate::theme::{DesktopTheme, Tone, risk_tone};
+use crate::theme::{DesktopTheme, Tone};
 use crate::widgets::{
-    BannerRole, action_button, composer_box, control_label, info_banner, status_badge, switch_control, text_preview_box,
+    BannerRole, Dispatch, TextBox, composer_box, info_banner, status_badge, text_box, text_preview_box,
 };
-use crate::{Choice, ChoiceLabel, CodeFace, Node, Role};
+use crate::{Choice, ChoiceLabel, CodeFace, NavEntry, Node, Role};
 
 /// Key of the heading inside a [`Node::Section`] keyed `key`.
 pub fn section_title_key(key: &str) -> String {
@@ -73,7 +78,11 @@ pub struct RenderContext<'a> {
 
 /// The text a choice shows in `catalog`'s locale.
 pub fn choice_text(choice: &Choice, catalog: &I18nCatalog) -> String {
-    match &choice.label {
+    label_text(&choice.label, catalog)
+}
+
+fn label_text(label: &ChoiceLabel, catalog: &I18nCatalog) -> String {
+    match label {
         ChoiceLabel::Message(message) => catalog.text_or_key(message).to_owned(),
         ChoiceLabel::Text(text) => text.clone(),
     }
@@ -88,7 +97,7 @@ pub fn option_key(choices: &[Choice], index: usize) -> String {
 }
 
 /// Narrowest text box, in body font sizes, that still shares a [`Node::Row`] line.
-const TEXT_BOX_EMS: f32 = 8.0;
+pub(crate) const TEXT_BOX_EMS: f32 = 8.0;
 
 /// The choice Tab enters a list at: the chosen one, when it can be picked.
 fn entry_index(choices: &[Choice]) -> Option<usize> {
@@ -114,7 +123,7 @@ fn forget_unused_rasters() {
 }
 
 /// The bytes of a picture, as Rune draws them. Bytes that are not its pixels are an empty picture.
-fn raster_pixels(width: u32, height: u32, rgba: &Arc<[u8]>) -> Pixels {
+pub(crate) fn raster_pixels(width: u32, height: u32, rgba: &Arc<[u8]>) -> Pixels {
     if crate::rgba_bytes(width, height) != Some(rgba.len()) {
         return Pixels::new();
     }
@@ -156,7 +165,94 @@ where
     F: Fn(&mut S, UiIntent) + 'static,
 {
     forget_unused_rasters();
-    render_with(node, &context, parts, &Rc::new(dispatch))
+    // What changes on a page is there at once; what moves says so itself.
+    render_with(node, &context, parts, &Rc::new(dispatch)).instant_changes()
+}
+
+/// How wide `node` is among others.
+pub(crate) fn width_of(node: &Node) -> Width {
+    match node {
+        Node::Button { .. } | Node::Switch { .. } | Node::Badge { .. } => Width::Own,
+        Node::TextInput { .. } | Node::Textbox { .. } => Width::Rest,
+        Node::Component(component) => component.part().width(),
+        _ => Width::Full,
+    }
+}
+
+/// Whether `node` is as wide as what it says, and not as the column it is in.
+pub(crate) fn is_narrow(node: &Node) -> bool {
+    width_of(node) == Width::Own
+}
+
+/// What the components of the window remember.
+fn memory_of(parts: WindowParts<'_>) -> Memory {
+    parts.slots.map_or_else(Memory::loose, NativeSlots::memory)
+}
+
+/// What takes the intents of the nodes in a popup: one type for all of them, whatever takes those of the page.
+type PopupDispatch<S> = Box<dyn Fn(&mut S, UiIntent)>;
+
+/// The page a component is on.
+struct Page<'a, S, F> {
+    context: &'a RenderContext<'a>,
+    parts: WindowParts<'a>,
+    dispatch: &'a Rc<F>,
+    state: PhantomData<fn(&mut S)>,
+}
+
+impl<S, F> Host for Page<'_, S, F>
+where
+    S: 'static,
+    F: Fn(&mut S, UiIntent) + 'static,
+{
+    fn node(&self, node: &Node) -> El {
+        render_with(node, self.context, self.parts, self.dispatch)
+    }
+
+    fn node_in_popup(&self, node: &Node, popup: &str) -> El {
+        let (memory, popup, dispatch) = (memory_of(self.parts), popup.to_owned(), Rc::clone(self.dispatch));
+        let dispatch: PopupDispatch<S> = Box::new(move |state, intent| {
+            if !matches!(intent, UiIntent::Placed { .. }) {
+                memory.close(&popup);
+            }
+            dispatch(state, intent);
+        });
+        render_with(node, self.context, self.parts, &Rc::new(dispatch))
+    }
+
+    fn text_box(&self, shown: &TextBox<'_>) -> El {
+        let dispatch = Rc::clone(self.dispatch);
+        let send: Dispatch<S> = Rc::new(move |state, intent| dispatch(state, intent));
+        text_box(shown, Some(&send), self.context.theme)
+    }
+}
+
+/// What `drawn` makes of the page: its words, its colours, what a press sends.
+fn on_page<S, F>(
+    context: &RenderContext<'_>,
+    parts: WindowParts<'_>,
+    dispatch: &Rc<F>,
+    drawn: impl FnOnce(&Draw<'_>) -> El,
+) -> El
+where
+    S: 'static,
+    F: Fn(&mut S, UiIntent) + 'static,
+{
+    let page = Page { context, parts, dispatch, state: PhantomData };
+    let dispatch = Rc::clone(dispatch);
+    let send = Rc::new(move |state: StateAccess<'_>, intent| {
+        if let Some(state) = state.cast::<S>() {
+            dispatch(state, intent);
+        }
+    });
+    drawn(&Draw {
+        catalog: context.catalog,
+        theme: context.theme,
+        selected: parts.selected,
+        memory: memory_of(parts),
+        send,
+        host: &page,
+    })
 }
 
 fn render_with<S, F>(node: &Node, context: &RenderContext<'_>, parts: WindowParts<'_>, dispatch: &Rc<F>) -> El
@@ -173,17 +269,13 @@ where
             .key(*key)
             .w_full()
             .gap(theme.space(3))
-            .children(children.iter().map(|child| render_with(child, context, parts, dispatch))),
-        Node::Heading { key, message } => text(say(message))
-            .key(*key)
-            .role(Role::Heading.aria())
-            .font(type_scale.strong(type_scale.heading))
-            .color(palette.text_primary.color()),
-        Node::Text { key, text: content } => text(content.clone())
-            .key(*key)
-            .font(type_scale.regular(type_scale.body))
-            .color(palette.text_primary.color())
-            .wrap(),
+            .children(in_column(children, |child| render_with(child, context, parts, dispatch))),
+        Node::Heading { key, message } => on_page(context, parts, dispatch, |draw| {
+            draw.heading(&ChoiceLabel::Message(message), TextSize::Display, 1).key(*key)
+        }),
+        Node::Text { key, text: content } => on_page(context, parts, dispatch, |draw| {
+            draw.words(content.clone(), TextSize::Label, Weight::Regular, palette.text_primary).key(*key)
+        }),
         Node::Code { key, face, text: content } => text(content.clone())
             .key(*key)
             .font(match face {
@@ -216,21 +308,15 @@ where
                 dispatch(state, placed);
             })
         }
-        Node::Notice { key, message } => info_banner(key, BannerRole::Status, say(message), "", Tone::Info, theme),
-        Node::Alert { key, message } => info_banner(key, BannerRole::Alert, say(message), "", Tone::Warning, theme),
+        Node::Notice { key, message } => info_banner(key, BannerRole::Status, say(message), "", Tone::Neutral, theme),
+        Node::Alert { key, message } => info_banner(key, BannerRole::Alert, say(message), "", Tone::Danger, theme),
         Node::Button { key, message, command, enabled } => {
-            let dispatch = Rc::clone(dispatch);
-            let command = *command;
-            action_button(key, say(message), *enabled, true, theme, move |state: &mut S| {
-                dispatch(state, UiIntent::Command(command));
-            })
+            let button = Button::new(*key, ChoiceLabel::Message(message)).enabled(*enabled);
+            on_page(context, parts, dispatch, |draw| button.press(UiIntent::Command(command)).draw(draw))
         }
         Node::Switch { key, message, on, command } => {
-            let dispatch = Rc::clone(dispatch);
-            let command = *command;
-            switch_control(key, say(message), *on, theme, move |state: &mut S| {
-                dispatch(state, UiIntent::Command(command));
-            })
+            let switch = Switch::new(*key, ChoiceLabel::Message(message), *on);
+            on_page(context, parts, dispatch, |draw| switch.press(UiIntent::Command(command)).draw(draw))
         }
         Node::Listbox { key, message, choices } => {
             // One Tab stop, entered on the chosen option. Arrows, Home and End move between the
@@ -247,10 +333,12 @@ where
                 Some(index) => list.focus_group_active(option_key(choices, index)),
                 None => list,
             };
-            list.children(choices.iter().enumerate().map(|(index, choice)| {
-                let label = choice_text(choice, context.catalog);
-                listbox_option(key, &option_key(choices, index), index, choice, label, theme, dispatch)
-            }))
+            on_page(context, parts, dispatch, |draw| {
+                let options = choices.iter().enumerate().map(|(index, choice)| {
+                    listbox_option(draw, option_key(choices, index), choice, UiIntent::Choose { listbox: key, index })
+                });
+                list.children(options)
+            })
         }
         Node::Textbox { key, message, value, preedit } => {
             composer_box::<S>(key, say(message), value, preedit.as_deref(), "", parts.selected == Some(*key), theme)
@@ -258,15 +346,7 @@ where
         Node::Row { key, children } => {
             // What does not fit beside its neighbours, at a large font size say, goes on the next line.
             let line = row().key(*key).w_full().flex_wrap().items_center().gap(theme.space(2));
-            line.children(children.iter().map(|child| {
-                let drawn = render_with(child, context, parts, dispatch);
-                // A text box takes the width its neighbours leave, instead of pushing them out.
-                if matches!(child, Node::TextInput { .. } | Node::Textbox { .. }) {
-                    drawn.grow(1.0).flex_basis(type_scale.body * TEXT_BOX_EMS)
-                } else {
-                    drawn
-                }
-            }))
+            line.children(in_row(children, type_scale.body, |child| render_with(child, context, parts, dispatch)))
         }
         Node::Section { key, title_message, children } => col()
             .key(*key)
@@ -274,40 +354,40 @@ where
             .label(say(title_message))
             .w_full()
             .gap(theme.space(2))
-            .child(
-                text(say(title_message))
-                    .key(section_title_key(key))
-                    .role(Role::Heading.aria())
-                    .level(2)
-                    .font(type_scale.strong(type_scale.body))
-                    .color(palette.text_primary.color()),
-            )
-            .children(children.iter().map(|child| render_with(child, context, parts, dispatch))),
-        Node::Tabs { key, label_message, tabs } => {
-            let list = row()
-                .key(*key)
-                .role(Role::TabList.aria())
-                .label(say(label_message))
-                .focus_group()
-                .focus_group_axis(FocusGroupAxis::Horizontal)
-                .focus_group_wrap(true)
-                .flex_wrap()
-                .gap(theme.space(1));
-            let list = match entry_index(tabs) {
-                Some(index) => list.focus_group_active(option_key(tabs, index)),
-                None => list,
-            };
-            list.children(tabs.iter().enumerate().map(|(index, tab)| {
-                let label = choice_text(tab, context.catalog);
-                tab_item(key, &option_key(tabs, index), index, tab, label, theme, dispatch)
+            .child(on_page(context, parts, dispatch, |draw| {
+                draw.heading(&ChoiceLabel::Message(title_message), TextSize::Label, 2).key(section_title_key(key))
             }))
+            .children(in_column(children, |child| render_with(child, context, parts, dispatch))),
+        Node::Tabs { key, label_message, tabs } => {
+            let items = tabs.iter().enumerate().map(|(index, tab)| Item {
+                key: Some(option_key(tabs, index)),
+                ..Item::new(tab.label.clone()).enabled(tab.enabled)
+            });
+            let chosen = tabs.iter().position(|tab| tab.selected);
+            let tabs = Tabs::new(*key, ChoiceLabel::Message(label_message), items, chosen);
+            on_page(context, parts, dispatch, |draw| tabs.draw(draw))
         }
-        Node::Badge { key, tone, label } => {
-            let shown = match label {
-                ChoiceLabel::Message(message) => say(message).to_owned(),
-                ChoiceLabel::Text(text) => text.clone(),
-            };
-            status_badge(key, &shown, *tone, theme)
+        Node::Badge { key, tone, label } => status_badge(key, &label_text(label, context.catalog), *tone, theme),
+        Node::Head { key, title, buttons } => {
+            let buttons = buttons.iter().map(|button| {
+                let (dispatch, command) = (Rc::clone(dispatch), button.command);
+                icon_button(button.key, button.icon, say(button.message), theme, move |state: &mut S| {
+                    dispatch(state, UiIntent::Command(command));
+                })
+            });
+            column_head(key, &label_text(title, context.catalog), buttons.collect(), theme)
+        }
+        Node::NavList { key, label_message, is_titled, entries } => {
+            let row_key =
+                |index: usize, entry: &NavEntry| entry.key.map_or_else(|| list_item_key(key, index), str::to_owned);
+            let rows = entries.iter().enumerate().map(|(index, entry)| {
+                let (dispatch, listbox) = (Rc::clone(dispatch), *key);
+                let label = label_text(&entry.label, context.catalog);
+                nav_entry(&row_key(index, entry), &label, entry.icon, entry.is_selected, theme, move |state: &mut S| {
+                    dispatch(state, UiIntent::Choose { listbox, index });
+                })
+            });
+            nav_list(key, say(label_message), *is_titled, rows.collect(), theme)
         }
         Node::TextInput { key, label_message, value, placeholder_message, editable } => {
             if *editable {
@@ -318,26 +398,34 @@ where
             }
         }
         Node::ApprovalBanner { key, title, scope_detail, risk, allow_once_cmd, allow_always_cmd, deny_cmd } => {
-            approval_banner(
-                key,
-                ApprovalFacts { title, scope_detail, risk: *risk },
-                ApprovalCommands { allow_once: allow_once_cmd, allow_always: *allow_always_cmd, deny: deny_cmd },
-                context,
-                dispatch,
-            )
+            let detail = (!scope_detail.is_empty())
+                .then(|| Text::new(approval_part_key(key, "detail"), scope_detail.clone()).ink(Ink::Secondary).into());
+            let mut card = ApprovalDockCard::new(*key, title.clone())
+                .risk(*risk)
+                .children(detail.into_iter().collect())
+                .allow_once(UiIntent::Command(allow_once_cmd))
+                .deny(UiIntent::Command(deny_cmd));
+            if let Some(always) = allow_always_cmd {
+                card = card.allow_always(UiIntent::Command(always));
+            }
+            let card = on_page(context, parts, dispatch, |draw| card.draw(draw));
+            // No backdrop, no focus trap and nothing made inert, so everything around it stays usable. It
+            // reads as a group named for what it is.
+            card.role(Role::Group.aria()).label(context.catalog.text(Message::ApprovalBarLabel))
         }
         Node::ActionList { key, label_message, buttons, entries, enabled } => {
             let count = entries.len();
             let width = buttons.len();
-            col().key(*key).role(Role::List.aria()).label(say(label_message)).w_full().gap(theme.space(1)).children(
-                entries.iter().enumerate().map(|(entry, shown)| {
-                    let line = text(shown.clone())
-                        .key(action_list_key(key, entry, "text"))
-                        .font(type_scale.regular(type_scale.body))
-                        .color(palette.text_primary.color())
-                        .shrink()
-                        .wrap()
-                        .a11y_hidden();
+            let list = col().key(*key).role(Role::List.aria()).label(say(label_message)).w_full().gap(theme.space(1));
+            on_page(context, parts, dispatch, |draw| {
+                list.children(entries.iter().enumerate().map(|(entry, shown)| {
+                    let line = draw.label(shown.clone(), TextSize::Label, Weight::Regular, palette.text_primary);
+                    let buttons = buttons.iter().enumerate().map(|(index, button)| {
+                        let index = entry.saturating_mul(width).saturating_add(index);
+                        let part = action_list_key(key, entry, button.part);
+                        let button = Button::new(part, ChoiceLabel::Message(button.message)).sm().enabled(*enabled);
+                        button.press(UiIntent::Choose { listbox: key, index }).draw(draw)
+                    });
                     row()
                         .key(list_item_key(key, entry))
                         .role(Role::ListItem.aria())
@@ -347,22 +435,10 @@ where
                         .flex_wrap()
                         .items_center()
                         .gap(theme.space(2))
-                        .child(line)
-                        .children(buttons.iter().enumerate().map(|(index, button)| {
-                            let dispatch = Rc::clone(dispatch);
-                            let listbox = *key;
-                            let choice = entry.saturating_mul(width).saturating_add(index);
-                            action_button(
-                                &action_list_key(key, entry, button.part),
-                                say(button.message),
-                                *enabled,
-                                false,
-                                theme,
-                                move |state: &mut S| dispatch(state, UiIntent::Choose { listbox, index: choice }),
-                            )
-                        }))
-                }),
-            )
+                        .child(draw.beside_buttons(line.key(action_list_key(key, entry, "text"))))
+                        .children(buttons)
+                }))
+            })
         }
         Node::VirtualList { key, label_message, total_count, viewport_start, items } => {
             col().key(*key).role(Role::List.aria()).label(say(label_message)).w_full().gap(theme.space(1)).children(
@@ -377,167 +453,22 @@ where
                 }),
             )
         }
+        Node::Component(component) => on_page(context, parts, dispatch, |draw| component.part().draw(draw)),
     }
 }
 
-/// What an approval request says.
-struct ApprovalFacts<'a> {
-    title: &'a str,
-    scope_detail: &'a str,
-    risk: RiskClassification,
+/// The children of a column, drawn by `draw`: each as wide as the column, but a button or a badge.
+pub(crate) fn in_column<'n>(children: &'n [Node], draw: impl Fn(&'n Node) -> El) -> impl Iterator<Item = El> {
+    children.iter().map(move |child| if is_narrow(child) { draw(child).self_start() } else { draw(child) })
 }
 
-/// The commands an approval bar's buttons run.
-struct ApprovalCommands {
-    allow_once: &'static str,
-    allow_always: Option<&'static str>,
-    deny: &'static str,
-}
-
-/// The approval bar: no backdrop, no focus trap and nothing made inert, so everything around it
-/// stays usable. It reads as a group named for the request, with its risk badge, the request,
-/// what it reaches and the answer buttons.
-fn approval_banner<S, F>(
-    key: &'static str,
-    facts: ApprovalFacts<'_>,
-    commands: ApprovalCommands,
-    context: &RenderContext<'_>,
-    dispatch: &Rc<F>,
-) -> El
-where
-    S: 'static,
-    F: Fn(&mut S, UiIntent) + 'static,
-{
-    let theme = context.theme;
-    let type_scale = &theme.typography;
-    let say = |message: Message| context.catalog.text(message);
-    let tone = risk_tone(facts.risk);
-    let colors = theme.palette.tone(tone);
-    let button = |part: &str, message: Message, command: &'static str| {
-        let dispatch = Rc::clone(dispatch);
-        action_button(&approval_part_key(key, part), say(message), true, false, theme, move |state: &mut S| {
-            dispatch(state, UiIntent::Command(command));
-        })
-    };
-    let mut actions = row().key(approval_part_key(key, "actions")).flex_wrap().gap(theme.space(2)).child(button(
-        "allow-once",
-        Message::ApprovalAllowOnce,
-        commands.allow_once,
-    ));
-    if let Some(always) = commands.allow_always {
-        actions = actions.child(button("allow-always", Message::ApprovalAllowAlways, always));
-    }
-    actions = actions.child(button("deny", Message::ApprovalDeny, commands.deny));
-    let mut banner = col()
-        .key(key)
-        .role(Role::Group.aria())
-        .label(say(Message::ApprovalBarLabel))
-        .w_full()
-        .gap(theme.space(2))
-        .padding(theme.space(3))
-        .radius(theme.radius())
-        .fill(theme.palette.panel_background.color())
-        .border(1.0, colors.foreground.color())
-        .child(status_badge(&approval_part_key(key, "risk"), say(Message::risk(facts.risk)), tone, theme))
-        .child(
-            text(facts.title.to_owned())
-                .key(approval_part_key(key, "title"))
-                .font(type_scale.strong(type_scale.body))
-                .color(theme.palette.text_primary.color())
-                .wrap(),
-        );
-    if !facts.scope_detail.is_empty() {
-        banner = banner.child(
-            text(facts.scope_detail.to_owned())
-                .key(approval_part_key(key, "detail"))
-                .font(type_scale.regular(type_scale.label))
-                .color(theme.palette.text_secondary.color())
-                .wrap(),
-        );
-    }
-    banner.child(actions)
-}
-
-#[allow(clippy::too_many_arguments, reason = "one rendered tab is these facts together")]
-fn tab_item<S, F>(
-    tablist: &'static str,
-    key: &str,
-    index: usize,
-    tab: &Choice,
-    label: String,
-    theme: &DesktopTheme,
-    dispatch: &Rc<F>,
-) -> El
-where
-    S: 'static,
-    F: Fn(&mut S, UiIntent) + 'static,
-{
-    let palette = &theme.palette;
-    let type_scale = &theme.typography;
-    let (fill, ink, style) = match (tab.enabled, tab.selected) {
-        (false, _) => (palette.window_background, palette.text_disabled, type_scale.regular(type_scale.label)),
-        (true, true) => (palette.canvas, palette.text_primary, type_scale.strong(type_scale.label)),
-        (true, false) => (palette.window_background, palette.text_secondary, type_scale.regular(type_scale.label)),
-    };
-    let item = el()
-        .key(key)
-        .role(Role::Tab.aria())
-        .label(label.clone())
-        .focusable(true)
-        .a11y_selected(tab.selected)
-        .disabled(!tab.enabled)
-        .padding(theme.space(2))
-        .radius(theme.radius())
-        .fill(fill.color())
-        .max_w_full()
-        .child(control_label(&label, style, ink));
-    if tab.enabled {
-        let dispatch = Rc::clone(dispatch);
-        item.on_press(move |state: &mut S| dispatch(state, UiIntent::Choose { listbox: tablist, index }))
-    } else {
-        item
-    }
-}
-
-#[allow(clippy::too_many_arguments, reason = "one rendered option is these facts together")]
-fn listbox_option<S, F>(
-    listbox: &'static str,
-    key: &str,
-    index: usize,
-    choice: &Choice,
-    label: String,
-    theme: &DesktopTheme,
-    dispatch: &Rc<F>,
-) -> El
-where
-    S: 'static,
-    F: Fn(&mut S, UiIntent) + 'static,
-{
-    let palette = &theme.palette;
-    let type_scale = &theme.typography;
-    let (fill, ink) = match (choice.enabled, choice.selected) {
-        (false, _) => (palette.panel_background, palette.text_disabled),
-        (true, true) => (palette.accent_subtle, palette.accent),
-        (true, false) => (palette.panel_background, palette.text_primary),
-    };
-    let option = row()
-        .key(key)
-        .role(Role::Option.aria())
-        .label(label.clone())
-        .focusable(true)
-        .a11y_selected(choice.selected)
-        .disabled(!choice.enabled)
-        .w_full()
-        .padding(theme.space(2))
-        .radius(theme.radius())
-        .fill(fill.color())
-        .child(control_label(&label, type_scale.regular(type_scale.body), ink));
-    if choice.enabled {
-        let dispatch = Rc::clone(dispatch);
-        option.on_press(move |state: &mut S| dispatch(state, UiIntent::Choose { listbox, index }))
-    } else {
-        option
-    }
+/// The children of a row that wraps, drawn by `draw` for text of `body` points: one that takes text is as
+/// wide as the others leave it.
+pub(crate) fn in_row<'n>(children: &'n [Node], body: f32, draw: impl Fn(&'n Node) -> El) -> impl Iterator<Item = El> {
+    children.iter().map(move |child| {
+        let drawn = draw(child);
+        if width_of(child) == Width::Rest { drawn.grow(1.0).flex_basis(body * TEXT_BOX_EMS) } else { drawn }
+    })
 }
 
 #[cfg(test)]

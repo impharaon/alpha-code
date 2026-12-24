@@ -1,0 +1,414 @@
+//! `DataTable`: rows of facts under the heads of their columns.
+
+use std::cmp::Ordering;
+
+use rune::{El, TxHandler, col, row};
+
+use super::draw::{Draw, outlined, ringed, soft, wrapping_row};
+use super::item::item_key;
+use super::layout::{Ink, Text, TextSize, Weight};
+use super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Role, Stack};
+use crate::icons::{IconName, icon};
+use crate::tokens::radius;
+
+/// One column of a [`DataTable`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DataColumn {
+    pub label: ChoiceLabel,
+    pub is_end: bool,
+    pub is_sortable: bool,
+    pub is_muted: bool,
+}
+
+impl DataColumn {
+    /// The column of the buttons has no head: `String::new()`.
+    pub fn new(label: impl Into<ChoiceLabel>) -> DataColumn {
+        DataColumn { label: label.into(), is_end: false, is_sortable: false, is_muted: false }
+    }
+
+    with! {
+        /// Numbers and buttons: at the right end, each digit as wide as the others.
+        fn end() => is_end = true;
+        /// A press on its head sorts the rows by it: up, down, and as the page gave them.
+        fn sortable() => is_sortable = true;
+        /// What is seldom read: its words are quiet.
+        fn muted() => is_muted = true;
+    }
+}
+
+/// What the rows of a [`DataTable`] are sorted by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SortBy {
+    Number(i64),
+    Words(String),
+}
+
+impl From<i64> for SortBy {
+    fn from(number: i64) -> SortBy {
+        SortBy::Number(number)
+    }
+}
+
+impl From<String> for SortBy {
+    fn from(words: String) -> SortBy {
+        SortBy::Words(words)
+    }
+}
+
+impl SortBy {
+    fn compare(&self, other: &SortBy) -> Ordering {
+        match (self, other) {
+            (Self::Number(one), Self::Number(other)) => one.cmp(other),
+            (Self::Words(one), Self::Words(other)) => pieces(one).cmp(&pieces(other)),
+            (Self::Number(_), Self::Words(_)) => Ordering::Less,
+            (Self::Words(_), Self::Number(_)) => Ordering::Greater,
+        }
+    }
+}
+
+/// A piece of words as a person sorts them: 「第 2 章」 stands before 「第 10 章」, and capitals are letters
+/// like others.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Piece {
+    Number(u128),
+    Letter(char),
+}
+
+fn pieces(words: &str) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    for letter in words.chars().flat_map(char::to_lowercase) {
+        match (letter.to_digit(10), pieces.last_mut()) {
+            (Some(digit), Some(Piece::Number(number))) => {
+                *number = number.saturating_mul(10).saturating_add(digit.into());
+            }
+            (Some(digit), _) => pieces.push(Piece::Number(digit.into())),
+            (None, _) => pieces.push(Piece::Letter(letter)),
+        }
+    }
+    pieces
+}
+
+/// What stands in one place of a [`DataTable`]: made from words, or with [`DataCell::nodes`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DataCell {
+    pub words: Option<ChoiceLabel>,
+    pub nodes: Vec<Node>,
+    pub sort_by: Option<SortBy>,
+}
+
+impl DataCell {
+    pub fn new(words: impl Into<OptionalLabel>) -> DataCell {
+        DataCell { words: words.into().0, ..DataCell::default() }
+    }
+
+    /// Nodes of the page, without words of its own.
+    pub fn nodes(nodes: Vec<Node>) -> DataCell {
+        DataCell { nodes, ..DataCell::default() }
+    }
+
+    with! {
+        /// Nodes after the words.
+        fn then(nodes: Vec<Node>) => nodes = nodes;
+        /// What the rows are sorted by in place of the words: the number or the time behind them.
+        fn sort_by(value: impl Into<SortBy>) => sort_by = Some(value.into());
+    }
+}
+
+impl<T: Into<OptionalLabel>> From<T> for DataCell {
+    fn from(words: T) -> DataCell {
+        DataCell::new(words)
+    }
+}
+
+/// What a [`DataTable`] knows of a row beside its nodes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DataRow {
+    values: Vec<Option<SortBy>>,
+    is_group: bool,
+}
+
+/// Rows of facts under the heads of their columns. A column is as wide as its widest cell and gets its share
+/// of what is left; a table wider than its page scrolls sideways.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DataTable {
+    pub key: NodeKey,
+    pub label: ChoiceLabel,
+    pub columns: Vec<DataColumn>,
+    pub footer: Option<ChoiceLabel>,
+    pub is_dense: bool,
+    rows: Vec<DataRow>,
+    /// The nodes of its places, a [`Stack`] for each: [`TITLE`], [`ACTIONS`], [`FOOTER`], then the cells row
+    /// by row.
+    places: Vec<Node>,
+}
+
+const TITLE: usize = 0;
+const ACTIONS: usize = 1;
+const FOOTER: usize = 2;
+const CELLS: usize = 3;
+
+/// The room at both sides of a cell.
+const SIDE: f32 = 12.0;
+
+impl DataTable {
+    /// `label` is read.
+    pub fn new(
+        key: impl Into<NodeKey>,
+        label: impl Into<ChoiceLabel>,
+        columns: impl IntoIterator<Item = DataColumn>,
+    ) -> DataTable {
+        let key = key.into();
+        let places = (0..CELLS).map(|at| Stack::row(format!("{key}:place{at}")).into()).collect();
+        let columns = columns.into_iter().collect();
+        DataTable { key, label: label.into(), columns, footer: None, is_dense: false, rows: Vec::new(), places }
+    }
+
+    with! {
+        /// What is said under the rows, at the left.
+        fn footer(words: impl Into<OptionalLabel>) => footer = words.into().0;
+        /// Rows of 34 points instead of 40.
+        fn dense() => is_dense = true;
+    }
+
+    /// One more row: a cell for each column.
+    #[must_use]
+    pub fn row<T: Into<DataCell>>(self, cells: impl IntoIterator<Item = T>) -> DataTable {
+        self.with_row(cells, false)
+    }
+
+    /// A row that names the ones after it.
+    #[must_use]
+    pub fn group<T: Into<DataCell>>(self, cells: impl IntoIterator<Item = T>) -> DataTable {
+        self.with_row(cells, true)
+    }
+
+    fn with_row<T: Into<DataCell>>(mut self, cells: impl IntoIterator<Item = T>, is_group: bool) -> DataTable {
+        let line = item_key(&self.key, self.rows.len());
+        let mut cells = cells.into_iter().map(Into::into);
+        let mut values = Vec::with_capacity(self.columns.len());
+        for (at, column) in self.columns.iter().enumerate() {
+            let cell = cells.next().unwrap_or_default();
+            let ink = if column.is_muted { Ink::Muted } else { Ink::Primary };
+            let words =
+                cell.words.map(|words| Text::new(format!("{line}:words{at}"), words).ink(ink).one_line().into());
+            let nodes = words.into_iter().chain(cell.nodes).collect();
+            self.places.push(Stack::row(format!("{line}:cell{at}")).children(nodes).into());
+            values.push(cell.sort_by);
+        }
+        self.rows.push(DataRow { values, is_group });
+        self
+    }
+
+    fn put(mut self, at: usize, nodes: Vec<Node>) -> DataTable {
+        self.places[at] = Stack::row(format!("{}:place{at}", self.key)).children(nodes).into();
+        self
+    }
+
+    /// Before the rows: their name, a search field, a choice for all of them.
+    #[must_use]
+    pub fn title(self, nodes: Vec<Node>) -> DataTable {
+        self.put(TITLE, nodes)
+    }
+
+    /// The buttons at the right of the title.
+    #[must_use]
+    pub fn actions(self, nodes: Vec<Node>) -> DataTable {
+        self.put(ACTIONS, nodes)
+    }
+
+    /// The buttons at the right under the rows.
+    #[must_use]
+    pub fn footer_actions(self, nodes: Vec<Node>) -> DataTable {
+        self.put(FOOTER, nodes)
+    }
+
+    fn cell(&self, row: usize, column: usize) -> &Node {
+        &self.places[CELLS + row * self.columns.len() + column]
+    }
+
+    /// What the row is sorted by in a column: the value the page gave, or the words that are shown.
+    fn value(&self, draw: &Draw<'_>, row: usize, column: usize) -> Option<SortBy> {
+        self.rows[row].values[column].clone().or_else(|| {
+            let words = draw.say(&<&Text>::try_from(self.cell(row, column).children().first()?).ok()?.words);
+            (!words.is_empty()).then_some(SortBy::Words(words))
+        })
+    }
+
+    /// The rows as they are shown. One without a value is last, whichever way they are sorted.
+    fn order(&self, draw: &Draw<'_>, sorted: Option<(usize, bool)>) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.rows.len()).collect();
+        if let Some((column, is_down)) = sorted.filter(|(column, _)| *column < self.columns.len()) {
+            let values: Vec<_> = order.iter().map(|row| self.value(draw, *row, column)).collect();
+            order.sort_by(|one, other| match (&values[*one], &values[*other]) {
+                (Some(one), Some(other)) if is_down => other.compare(one),
+                (Some(one), Some(other)) => one.compare(other),
+                (one, other) => one.is_none().cmp(&other.is_none()),
+            });
+        }
+        order
+    }
+
+    /// How wide a column is without its sides: as its widest cell. What was laid out is known; words that
+    /// were not yet are measured, so that they stand at their place in the first frame.
+    fn natural_width(&self, draw: &Draw<'_>, column: usize) -> f32 {
+        let known = |key: &str, words: String, size, weight| match draw.memory.width_of(key) {
+            width if width > 0.0 => width,
+            _ => rune::text::measure(&words, &[], draw.style(size, weight), None).0,
+        };
+        let head =
+            known(&self.head_key(column), draw.say(&self.columns[column].label), TextSize::Caption, Weight::Medium);
+        let cells = (0..self.rows.len()).map(|row| {
+            let cell = self.cell(row, column);
+            let words = cell.children().first().and_then(|node| <&Text>::try_from(node).ok());
+            known(
+                cell.key(),
+                words.map(|text| draw.say(&text.words)).unwrap_or_default(),
+                TextSize::Label,
+                Weight::Regular,
+            )
+        });
+        cells.fold(head, f32::max).ceil() + 1.0
+    }
+
+    fn head_key(&self, column: usize) -> String {
+        format!("{}:head{column}", self.key)
+    }
+
+    /// The head of a column, a button where the rows can be sorted by it.
+    fn head(&self, draw: &Draw<'_>, column: usize, sorted: Option<(usize, bool)>) -> El {
+        let palette = draw.palette();
+        let facts = &self.columns[column];
+        let way = sorted.filter(|(sorted, _)| *sorted == column).map(|(_, is_down)| is_down);
+        let ink = if way.is_some() { palette.text_primary } else { palette.text_muted };
+        let name = draw.say(&facts.label);
+        let words = draw.line(name.clone(), TextSize::Caption, Weight::Medium, ink);
+        let head = row().key(self.head_key(column)).items_center().gap(2.0);
+        if !facts.is_sortable {
+            return head.child(words);
+        }
+        let mark = match way {
+            Some(false) => icon(IconName::ChevronUp, 12.0, ink),
+            Some(true) => icon(IconName::ChevronDown, 12.0, ink),
+            None => icon(IconName::ChevronsUpDown, 12.0, ink).opacity(0.5),
+        };
+        let next = match way {
+            None => Some((column, false)),
+            Some(false) => Some((column, true)),
+            Some(true) => None,
+        };
+        let (memory, key) = (draw.memory.clone(), self.key.to_string());
+        let turn = TxHandler::any(move |_| memory.sort(&key, next));
+        let head = head.role(Role::Button.aria()).label(name).focusable(true).radius(radius::XS).hover_group_pointer();
+        let [words, mark] = [words, mark].map(|part| part.group_color(palette.text_primary.color()));
+        let head = if facts.is_end { head.child(mark).child(words) } else { head.child(words).child(mark) };
+        ringed(head, palette).press_on_return().on_press(turn)
+    }
+
+    fn drawn_row(&self, draw: &Draw<'_>, index: usize, widths: &[f32]) -> El {
+        let palette = draw.palette();
+        let cells = self.columns.iter().enumerate().map(|(column, facts)| {
+            let cell = self.cell(index, column);
+            let nodes = draw.nodes(cell.children()).into_iter();
+            let nodes = nodes.map(|node| if facts.is_end { node.font_features([(*b"tnum", 1)]) } else { node });
+            let inner = row().items_center().gap(6.0).children(nodes);
+            placed(draw, cell.key(), inner, column, facts, widths).key(cell.key()).role("cell")
+        });
+        let line = row().key(item_key(&self.key, index)).role("row").w_full().items_center().children(cells);
+        let line = line.min_h(if self.is_dense { 34.0 } else { 40.0 });
+        if self.rows[index].is_group {
+            line.fill(palette.subtle_background.color())
+        } else {
+            soft(line).hover_fill(palette.overlay_hover.color())
+        }
+    }
+}
+
+/// `inner` in its column, as wide as the cells above and under it. How wide it is by itself is remembered.
+fn placed(draw: &Draw<'_>, key: &str, inner: El, column: usize, facts: &DataColumn, widths: &[f32]) -> El {
+    let (memory, key) = (draw.memory.clone(), key.to_owned());
+    let inner = inner.on_layout_any(move |[_, _, width, _], tx| {
+        if !memory.measure(&key, width) {
+            tx.live_only();
+        }
+    });
+    let width = widths[column];
+    let cell = row().column_index(column + 1).flex_basis(width + 2.0 * SIDE).grow(width).px(SIDE).py(3.0);
+    let cell = cell.items_center().child(inner);
+    if facts.is_end { cell.justify_end() } else { cell }
+}
+
+impl Part for DataTable {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::Table
+    }
+
+    fn nodes(&self) -> &[Node] {
+        &self.places
+    }
+
+    fn nodes_mut(&mut self) -> &mut [Node] {
+        &mut self.places
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(Some(&self.label)));
+        self.columns.iter().for_each(|column| tell(Fact::Words(Some(&column.label))));
+        tell(Fact::Words(self.footer.as_ref()));
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let faint = palette.border_faint.color();
+        let sorted = draw.memory.sorted(&self.key);
+        let widths: Vec<f32> = (0..self.columns.len()).map(|column| self.natural_width(draw, column)).collect();
+        let least = widths.iter().map(|width| width + 2.0 * SIDE).sum();
+
+        let heads = self.columns.iter().enumerate().map(|(column, facts)| {
+            let head = self.head(draw, column, sorted);
+            let head = placed(draw, &self.head_key(column), head, column, facts, &widths);
+            let way = sorted.filter(|(sorted, _)| *sorted == column).map(|(_, is_down)| !is_down);
+            head.role("columnheader").label(draw.say(&facts.label)).sorted(way)
+        });
+        let heads = row().role("row").row_index(1).w_full().items_center().min_h(32.0).children(heads);
+        let heads = heads.fill(palette.subtle_background.color()).border_sides([0.0, 0.0, 1.0, 0.0], faint);
+        let count = self.rows.len();
+        let rows = self.order(draw, sorted).into_iter().enumerate().map(|(at, index)| {
+            let line = self.drawn_row(draw, index, &widths).row_index(at + 2);
+            if at + 1 < count { line.border_sides([0.0, 0.0, 1.0, 0.0], faint) } else { line }
+        });
+        let table = col().role(Role::Table.aria()).label(draw.say(&self.label)).w_full().min_w(least);
+        let table = table.row_count(count + 1).column_count(self.columns.len()).child(heads).children(rows);
+
+        let places = [TITLE, ACTIONS, FOOTER].map(|at| self.places[at].children());
+        let buttons = |at: usize| {
+            (!places[at].is_empty()).then(|| row().items_center().gap(4.0).children(draw.nodes(places[at])))
+        };
+        let bar = (!places[TITLE].is_empty() || !places[ACTIONS].is_empty()).then(|| {
+            let title = draw.beside_buttons(row().items_center().gap(8.0)).children(draw.in_row(places[TITLE]));
+            let bar = wrapping_row().w_full().min_h(44.0).gap(8.0).pl(SIDE).pr(8.0).py(6.0);
+            bar.border_sides([0.0, 0.0, 1.0, 0.0], faint).child(title).children(buttons(ACTIONS))
+        });
+        let foot = (self.footer.is_some() || !places[FOOTER].is_empty()).then(|| {
+            let words = self.footer.as_ref().map(|words| {
+                let words = draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted);
+                words.font_features([(*b"tnum", 1)])
+            });
+            let foot = wrapping_row().w_full().min_h(40.0).gap(8.0).px(SIDE).py(4.0);
+            foot.border_sides([1.0, 0.0, 0.0, 0.0], faint)
+                .child(draw.beside_buttons(row()).children(words))
+                .children(buttons(FOOTER))
+        });
+        let card = col().key(&*self.key).w_full().radius(radius::LG).clip_rounded(radius::LG);
+        let card = outlined(card.fill(palette.panel_background.color()), palette.border);
+        // What scrolls sideways is at least as wide as its place unless it says how wide it is itself.
+        let rows = col().key(format!("{}:rows", self.key)).w_full().scroll_x().child(col().child(table));
+        card.children(bar).child(rows).children(foot)
+    }
+}

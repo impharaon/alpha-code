@@ -2,6 +2,7 @@
 // G10 gate read this one description (ADR-059#runtime, ADR-060#boundaries).
 import { createHash } from "node:crypto"
 import { basename, join } from "node:path"
+import { classes } from "../native-architecture/baseline/rust-workspaces.json"
 import { APP_IDS, PRODUCT_NAMES, RELEASE_FILE, URL_SCHEMES, type Channel } from "./identity"
 
 export { APP_IDS, CHANNELS, PRODUCT_NAMES, URL_SCHEMES, type Channel } from "./identity"
@@ -41,6 +42,11 @@ export const ENGINE_FILES = {
   office: "office-mcp/tools.json",
 } as const
 
+/** The one native module the Rust AI SDK comes in, by its place in a packaged engine: its loader opens it beside `engine.mjs`. */
+export const RUST_SDK_MODULE = `assets/${classes.engineNative.candidatePackage}.node`
+/** Any file that calls itself so, wherever it lies and however cargo or npm spelled it. */
+export const RUST_SDK = new RegExp(`(^|/)${classes.engineNative.candidatePackage.replaceAll("-", "[-_]")}[^/]*\\.node$`)
+
 export const engineDirectory = (bundle: string) => join(bundle, ENGINE_DIRECTORY)
 /**
  * The program of an application, which has the name of the application. When the two of an installed one are alike, as they are in the
@@ -61,6 +67,31 @@ export function bundleDigest(files: readonly BundleFile[]) {
 }
 
 const PROGRAM = new RegExp(`^Contents/MacOS/(${Object.values(PRODUCT_NAMES).join("|")})$`)
+/** What macOS has to run or load of a candidate. The rest is read by these. */
+const RUNS = [PROGRAM, new RegExp(`^${ENGINE_DIRECTORY}/(${[ENGINE_FILES.node, ENGINE_FILES.fence, RUST_SDK_MODULE].join("|").replaceAll(".", "\\.")})$`)]
+
+const ARM64 = 0x0100000c
+const PROCESSORS: Readonly<Record<number, string>> = { [ARM64]: "arm64", 0x01000007: "x86_64", 7: "i386" }
+/** The processors a Mach-O file is for (`mach-o/loader.h`, `mach-o/fat.h`). None for a file that is no such one. */
+export function processors(bytes: Buffer): string[] {
+  if (bytes.length < 8) return []
+  const name = (type: number) => PROCESSORS[type] ?? `processor ${type}`
+  if ([0xfeedface, 0xfeedfacf].includes(bytes.readUInt32LE(0))) return [name(bytes.readUInt32LE(4))]
+  // A file for several begins with a table that is written in the other byte order. A Java class begins with the same word, and its
+  // version, 45 or more, stands where the length of the table does.
+  const entry = { 0xcafebabe: 20, 0xcafebabf: 32 }[bytes.readUInt32BE(0)]
+  const count = bytes.readUInt32BE(4)
+  if (!entry || count > 40 || bytes.length < 8 + count * entry) return []
+  return Array.from({ length: count }, (_, at) => name(bytes.readUInt32BE(8 + at * entry)))
+}
+
+/** Why the programs among `files` do not run on a Mac with Apple silicon. */
+export const processorProblems = (files: Iterable<BundleFile>) =>
+  [...files].flatMap(({ path, bytes }) => {
+    const built = processors(bytes)
+    if (built.length === 0) return RUNS.some((name) => name.test(path)) ? [`${path}: is no program`] : []
+    return built.includes("arm64") ? [] : [`${path}: is for ${built.join(" and ")}, and not for arm64`]
+  })
 
 /** Everything a candidate may contain. A file outside of these places is refused, whatever it is. */
 const PLACES: readonly RegExp[] = [
@@ -93,7 +124,28 @@ const FORBIDDEN_CONTENTS: readonly { text: RegExp; why: string; only?: RegExp }[
   { text: /ELECTRON_RUN_AS_NODE["'\]]?\s*(=(?!=)|:\s*["'1])|<key>ELECTRON_RUN_AS_NODE/, why: "Electron run as Node" },
   { text: /(from|import|require\()\s*\(?["']electron(\/\w+)?["']/, why: "an import of Electron", only: /\.[cm]?js$/ },
 ]
-const ANY_HOME = /\/Users\/(?!Shared\b)[A-Za-z0-9._-]+\/|\/home\/runner\/|[A-Z]:\\Users\\[\w.-]+\\/
+const ANY_HOME = /\/Users\/(?!Shared\b)[A-Za-z0-9._-]+\/|\/home\/runner\/|\/var\/folders\/\w\w\/\w{20,}\/|[A-Z]:\\Users\\[\w.-]+\\/
+
+/** What lets whoever finds it in, by the form its issuer gave it. Only its kind is ever said. */
+const SECRETS: readonly { text: RegExp; why: string }[] = [
+  { text: /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----(?:\\r|\\n|\s)+[A-Za-z0-9+/=]{40}/, why: "a private key" },
+  { text: /\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59})\b/, why: "a token of GitHub" },
+  { text: /\bsk-(?:ant-|or-v1-|proj-)?[A-Za-z0-9_-]{40,}/, why: "a key of a model provider" },
+  { text: /\bAIza[0-9A-Za-z_-]{35}\b/, why: "a key of Google" },
+  { text: /\bAKIA[0-9A-Z]{16}\b/, why: "a key of Amazon" },
+  { text: /\bnpm_[A-Za-z0-9]{36}\b/, why: "a token of npm" },
+  { text: /\bxox[abeprs]-\d{8,}-[A-Za-z0-9-]{16,}/, why: "a token of Slack" },
+  { text: /[a-z][a-z0-9+.-]*:\/\/[^\s/:@"'`<>{}$\\()]+:[^\s/@"'`<>{}$\\()]+@[a-z0-9]/i, why: "an address with a password" },
+]
+
+/** What the text of `path` tells of the machines and accounts it comes from, which is nobody's business who gets it. */
+export function tellingProblems(path: string, text: string, machine: readonly string[]): string[] {
+  const own = machine.find((folder) => text.includes(folder)) ?? (PUBLISHED.test(path) ? undefined : text.match(ANY_HOME)?.[0])
+  return [
+    ...(own ? [`${path}: names a folder of a build machine, ${own}`] : []),
+    ...SECRETS.filter((secret) => secret.text.test(text)).map((secret) => `${path}: holds ${secret.why}`),
+  ]
+}
 
 /**
  * Why `files` are no candidate. `machine` are the folders of the machine it was built on (the checkout, the home, the caches):
@@ -104,10 +156,10 @@ export function forbiddenContents(files: Iterable<BundleFile>, machine: readonly
   for (const file of files) {
     const named = FORBIDDEN_NAMES.find((rule) => rule.name.test(file.path))
     if (named) problems.push(`${file.path}: ${named.why}`)
+    else if (RUST_SDK.test(file.path) && file.path !== `${ENGINE_DIRECTORY}/${RUST_SDK_MODULE}`) problems.push(`${file.path}: the Rust AI SDK has its place at ${RUST_SDK_MODULE}`)
     else if (!PLACES.some((place) => place.test(file.path))) problems.push(`${file.path}: has no place in a candidate`)
     const text = file.bytes.toString("latin1")
-    const own = machine.find((folder) => text.includes(folder)) ?? (PUBLISHED.test(file.path) ? undefined : text.match(ANY_HOME)?.[0])
-    if (own) problems.push(`${file.path}: names a folder of a build machine, ${own}`)
+    problems.push(...tellingProblems(file.path, text, machine))
     for (const rule of FORBIDDEN_CONTENTS) {
       if (rule.only && !rule.only.test(file.path)) continue
       if (rule.text.test(text)) problems.push(`${file.path}: ${rule.why}`)
@@ -165,10 +217,12 @@ export function versionProblems(version: string, said: SaidVersions): string[] {
   return found.filter(([, value, expected]) => value !== expected).map(([name, value, expected]) => `${name} says version ${value}, and the client is ${expected}`)
 }
 
-/** What a macOS candidate must contain. */
-export function missingContents(paths: ReadonlySet<string>): string[] {
-  const engine = [...Object.values(ENGINE_FILES), RUNTIME_MANIFEST].map((file) => `${ENGINE_DIRECTORY}/${file}`)
-  const missing = ["Contents/Info.plist", `Contents/Resources/${SBOM_FILE}`, "Contents/Resources/icon.icns", ...engine].filter((path) => !paths.has(path))
-  if (![...paths].some((path) => PROGRAM.test(path))) missing.push("Contents/MacOS")
+/** What a macOS candidate of `channel` must contain and `paths` does not name. */
+export function missingContents(paths: ReadonlySet<string>, channel: Channel): string[] {
+  const own = ["Info.plist", "PkgInfo", "_CodeSignature/CodeResources", `MacOS/${PRODUCT_NAMES[channel]}`, `Resources/${SBOM_FILE}`, "Resources/icon.icns"].map((file) => `Contents/${file}`)
+  const engine = [...Object.values(ENGINE_FILES), RUNTIME_MANIFEST, "node/LICENSE"].map((file) => `${ENGINE_DIRECTORY}/${file}`)
+  const missing = [...own, ...engine].filter((path) => !paths.has(path))
+  // What the packages of the engine load beside its code: the terminal, the search, the grammars.
+  if (![...paths].some((path) => path.startsWith(`${ENGINE_DIRECTORY}/assets/`))) missing.push(`${ENGINE_DIRECTORY}/assets`)
   return missing.map((path) => `${path}: missing`)
 }

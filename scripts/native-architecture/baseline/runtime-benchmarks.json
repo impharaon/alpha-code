@@ -20,6 +20,7 @@
     "repeatToolAcquire":["ToolRequested","LeaseAcquired"],
     "repeatTool":["ToolRequested","ToolCompleted"]
   },
+  "engineDurationsMs":{"enginePermission":["engine.permission.v1","durationUs"]},
   "metrics": ["treeMemoryBytes","cpuTimeMs","processCount","connectionCount","snapshotHits","manifestScans","releases","failures","timeouts"],
   "minimumRuns": 3,
   "percentileMinSamples": {"p50":3,"p95":20},

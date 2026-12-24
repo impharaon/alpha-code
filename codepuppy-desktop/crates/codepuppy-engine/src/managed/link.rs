@@ -26,10 +26,13 @@ use crate::multiplexer::{
     DiagnosticRing, InboundControl, MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome,
 };
 use crate::sidecar_wire::{
-    CredentialsReply, CredentialsSnapshot, EngineHeartbeat, FatalStartupError, FenceRevision, HostNotice, HostReply,
-    InboundRequestLedger, ReplyTicket, SidecarInbound, SidecarReady, StartCommand, UnattendedAckError,
-    UnattendedLedger, UnattendedSession, WireError, decode_inbound, send_reply,
+    CredentialsReply, CredentialsSnapshot, EngineHeartbeat, EngineRuntime, FatalStartupError, FenceRevision,
+    HostNotice, HostReply, InboundRequestLedger, PermissionStep, ReplyTicket, SidecarInbound, SidecarReady,
+    StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError, decode_inbound,
+    decode_permission_step, kind, send_reply,
 };
+
+use super::SidecarHost;
 
 use self::stream::Inbox;
 pub use self::stream::{EngineStreamChannel, StreamEnded};
@@ -323,6 +326,13 @@ impl Shared {
     }
 
     fn route(self: &Arc<Self>, state: &mut State, control: &InboundControl) {
+        if control.kind == kind::PERMISSION_STEP {
+            return match (decode_permission_step(control), &state.calls) {
+                (Ok(step), Some(calls)) => drop(calls.send(Arrival::Step(step))),
+                (Ok(_), None) => {}
+                (Err(error), _) => self.note(&format!("an engine diagnostic was not taken: {error}")),
+            };
+        }
         let inbound = match decode_inbound(control) {
             Ok(inbound) => inbound,
             // Its sender gives up on its own; nothing is guessed on its behalf.
@@ -480,6 +490,7 @@ enum Arrival {
     Call(Box<SidecarCall>),
     /// By its channel: a stream must not be dropped where the link is locked.
     Stream(u32),
+    Step(PermissionStep),
 }
 
 impl Link {
@@ -537,21 +548,16 @@ impl Link {
         Ok((link, Calls(received)))
     }
 
-    /// Hands the engine's calls and streams to the host, one at a time, until the link ended; then
+    /// Hands what the engine sends to the host, one at a time, until the link ended; then
     /// `ended`.
-    pub fn dispatch(
-        &self,
-        calls: Calls,
-        receive: impl Fn(SidecarCall) + Send + 'static,
-        stream_opened: impl Fn(EngineStreamChannel) + Send + 'static,
-        ended: impl FnOnce() + Send + 'static,
-    ) {
+    pub fn dispatch(&self, calls: Calls, host: Arc<dyn SidecarHost>, ended: impl FnOnce() + Send + 'static) {
         let shared = Arc::clone(&self.shared);
         let dispatching = spawn("engine-calls", move || {
             for arrival in calls.0 {
                 match arrival {
-                    Arrival::Call(call) => receive(*call),
-                    Arrival::Stream(channel_id) => stream_opened(EngineStreamChannel::new(&shared, channel_id)),
+                    Arrival::Call(call) => host.receive(*call),
+                    Arrival::Stream(channel_id) => host.stream_opened(EngineStreamChannel::new(&shared, channel_id)),
+                    Arrival::Step(step) => host.step_measured(shared.generation, step),
                 }
             }
             ended();
@@ -680,6 +686,14 @@ impl Link {
 
     pub fn heartbeats(&self) -> u64 {
         self.shared.state().heartbeats
+    }
+
+    /// What the engine said it runs in as it got ready.
+    pub fn runtime(&self) -> Option<EngineRuntime> {
+        match &self.shared.state().started {
+            Startup::Ready(ready) => Some(ready.runtime.clone()),
+            _ => None,
+        }
     }
 
     /// The last lines the engine printed, without credentials.

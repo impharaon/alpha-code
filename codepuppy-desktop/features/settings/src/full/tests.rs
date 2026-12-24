@@ -318,8 +318,6 @@ fn every_section_validates_resolves_and_renders_accessibly() {
             (rendered.role, rendered.label.as_deref()),
             ("group", Some(I18nCatalog::new(Locale::ZhCn).text(tab.message())))
         );
-        let selected = element(&rt, tab.tab_key());
-        assert_eq!(selected.role, "tab");
         let mut controls = 0;
         let mut keys = std::collections::BTreeSet::new();
         for info in rt.elements().into_iter().filter(|info| INTERACTIVE.contains(&info.role)) {
@@ -330,7 +328,7 @@ fn every_section_validates_resolves_and_renders_accessibly() {
             assert!(info.focusable || info.disabled, "{tab:?}: {key} not focusable");
             controls += 1;
         }
-        assert!(controls > SettingsSectionTab::ALL.len(), "{tab:?} renders only the tabs");
+        assert!(controls > 0, "{tab:?} has nothing to operate");
     }
 }
 
@@ -425,7 +423,9 @@ fn toggles_flip_the_committed_value_and_lists_pick_their_row() {
         intent_action(&notifications, UiIntent::Command("settings.notify.errors")),
         Some(FeatureAction::SetNotification(AlertKind::Errors, true))
     );
-    assert_eq!(choose(&props, "settings/tabs", 8), Some(FeatureAction::SelectSection(SettingsSectionTab::Endpoints)));
+    for section in SettingsSectionTab::ALL {
+        assert_eq!(intent_action(&props, section.intent()), Some(FeatureAction::SelectSection(section)));
+    }
     assert_eq!(choose(&props, "settings/tabs", 9), None);
     assert_eq!(choose(&props, "models/list-byok", 0), None);
     assert_eq!(intent_action(&props, UiIntent::Command("settings.repair")), None, "a healthy document is not repaired");
@@ -711,23 +711,6 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
 }
 
 #[test]
-fn arrow_keys_on_the_section_tabs_raise_select_section() {
-    let props = props(SettingsSectionTab::General);
-    let mut rt = runtime(view(&props), Locale::ZhCn);
-    for _ in 0..64 {
-        if rt.elements().into_iter().any(|info| info.focused && info.key.as_deref() == Some("settings/tab-general")) {
-            break;
-        }
-        rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
-        rt.frame(1.0 / 60.0);
-    }
-    rt.key(KeyEvent { key: Key::Right, mods: Mods::NONE });
-    rt.frame(1.0 / 60.0);
-    let intent = *rt.state.intents.last().expect("the arrow raised an intent");
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::SelectSection(SettingsSectionTab::Appearance)));
-}
-
-#[test]
 fn each_memory_candidate_can_be_confirmed_or_dismissed_by_its_own_buttons() {
     let mut props = props(SettingsSectionTab::Memory);
     props.memory.candidates = vec![
@@ -981,11 +964,16 @@ fn what_was_allowed_for_good_is_listed_in_the_users_words_and_each_can_be_taken_
     };
     assert_eq!(entries, &["cargo test", "/Users/a/图", "git", "edit", "webfetch · https://a.test/*"]);
     assert_eq!(buttons.len(), 1);
+    let hint = |props: &ViewProps| view(props).find(FOLDER_RULE_HINT).cloned();
+    let from_when = Node::Notice { key: FOLDER_RULE_HINT, message: Message::SettingsFolderRuleHint.key() };
+    assert_eq!(hint(&props), Some(from_when), "a folder is not closed to the turn that runs");
     let revoke = |props: &ViewProps, index| intent_action(props, UiIntent::Choose { listbox: SAVED_RULES, index });
     for (index, saved) in props.saved_rules.iter().enumerate() {
         assert_eq!(revoke(&props, index), Some(FeatureAction::RevokeRule(saved.clone())));
     }
     assert_eq!(revoke(&props, props.saved_rules.len()), None);
+    props.saved_rules.retain(|rule| rule.action != "external_directory");
+    assert_eq!(hint(&props), None, "anything else counts from the next call on");
     props.saved_rules.clear();
     assert!(view(&props).find(SAVED_RULES).is_none());
 }

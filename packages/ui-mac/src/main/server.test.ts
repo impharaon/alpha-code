@@ -1943,7 +1943,7 @@ test("automation spawn has its own bootstrap database and service and does not c
 
 // Integration: the automation owner uses the same spawn composition and fails without selecting interactive.
 test("primary interactive spawn publishes unattended registrations and accepts their acknowledgements", async () => {
-  const { unattendedRuns } = await import("./codepuppy-unattended")
+  const { unattendedRuns } = await import("../../../ext/host/main/codepuppy-unattended")
   const { parseUnattendedLive, buildUnattendedAck } = await import("../../../ext/host/main/codepuppy-sidecar-messages")
   class PrimaryChild extends FakeChild {
     override postMessage(message: { type: string }) {

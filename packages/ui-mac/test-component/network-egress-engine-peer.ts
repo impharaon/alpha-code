@@ -1,5 +1,5 @@
 // Headless process peer: real embedded engine/ext, production fence, Bun IPC instead of Electron's parent port.
-import { engineSandbox, assertEngineSandboxed } from "./engine-sandbox"
+import { engineSandbox, assertEngineSandboxed } from "../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, type Running } from "./codepuppy-engine"
 import { serveCredentialsFromOutside } from "./credential-table"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"

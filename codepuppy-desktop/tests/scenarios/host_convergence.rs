@@ -356,7 +356,7 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
     host.conversation_action(w1, ConversationAction::EditDraft(String::from("typed meanwhile"))).unwrap();
     let mut rt1 = runtime(chat, false);
     let mut rt2 = runtime(page, false);
-    let alert = |window| host.presented(window).unwrap().status.find("app/window-error").is_some();
+    let alert = |window| host.presented(window).unwrap().find("app/window-error").is_some();
     assert!(!alert(w1) && !alert(w2));
 
     // The first answer is on its way to the engine and every place behind it is taken.
@@ -767,14 +767,15 @@ fn two_windows_pick_their_own_model_and_each_sends_on_the_one_it_shows() {
         ]
     );
 
-    // A model window two cannot send on blocks window two, and only its status bar says so.
+    // A model window two cannot send on blocks window two, and only that one.
     host.picker_action(w2, PickerAction::Select(model_key(ModelSource::Byok, BYOK, "withdrawn"))).unwrap();
     for window in [w1, w2] {
         host.conversation_action(window, ConversationAction::EditDraft(String::from("again"))).unwrap();
     }
     refresh(&mut rt1);
     refresh(&mut rt2);
-    assert_ne!(host.presented(w1).unwrap().status, host.presented(w2).unwrap().status);
+    let blocked = [w1, w2].map(|window| host.window_models(window).send_block.is_some());
+    assert_eq!(blocked, [false, true]);
     press(&mut rt2, "models/send");
     assert_eq!(transport.submitted().len(), 2, "a window without a usable model sends nothing");
     press(&mut rt1, "models/send");

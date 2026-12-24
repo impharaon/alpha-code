@@ -6,7 +6,7 @@
 // Markdown stays out of the tree in readable form. The other files are written here for the forms no recorded one has.
 import { createHash } from "node:crypto"
 import { join } from "node:path"
-import { fixtureRoot } from "../../../../packages/ui-mac/test-fixtures/plugin-helper/fixture"
+import { fixtureRoot } from "../../../../packages/ext/test-fixtures/plugin-helper/fixture"
 import { canonicalJson, convertPluginTree, decodePluginPackageV2, sha256Hex } from "../../../../packages/codepuppy-kernel/src/index"
 import { parseMarkdown } from "../../../../packages/codepuppy-kernel/src/markdown"
 import { parseJsonc } from "../../../../packages/codepuppy-kernel/src/parsers"

@@ -883,12 +883,19 @@ fn family_one_sidecar_messages_decode_and_fatal_errors_are_scrubbed() {
         1,
         1,
         "ready",
-        json!({ "listenUrl": "http://127.0.0.1:4096", "engineVersion": "2.2.6" }),
+        json!({
+            "listenUrl": "http://127.0.0.1:4096",
+            "engineVersion": "2.2.6",
+            "runtime": { "node": "24.1.0", "program": "/app/node", "build": { "buildId": "native", "sdkMode": "ts" } },
+        }),
     ))
     .unwrap();
-    assert!(
-        matches!(ready.message, SidecarInbound::Ready(SidecarReady { ref engine_version, .. }) if engine_version == "2.2.6")
-    );
+    let SidecarInbound::Ready(SidecarReady { engine_version, runtime, .. }) = &ready.message else {
+        panic!("{ready:?}")
+    };
+    let build = EngineBuild { build_id: "native".into(), sdk_mode: "ts".into() };
+    let said = EngineRuntime { node: "24.1.0".into(), program: "/app/node".into(), build: Some(build) };
+    assert_eq!((engine_version.as_str(), runtime), ("2.2.6", &said));
     assert_eq!(ready.message.method(), None);
     let heartbeat =
         decode_inbound(&inbound(1, 2, "engine.heartbeat", json!({ "monotonicMs": 10, "activeTurns": 2 }))).unwrap();
@@ -1105,6 +1112,46 @@ fn hub_view_and_status_replies_use_the_typescript_shapes() {
         (sent["type"].as_str(), sent["error"].as_str()),
         (Some("codepuppy.hub.status.reply"), Some("unavailable"))
     );
+}
+
+/// `EnginePermission` of `packages/util/src/codepuppy-permission-timing.ts`.
+#[test]
+fn a_model_step_the_engine_measured_is_taken_by_its_bare_name_and_nothing_beside_it() {
+    let kind = "engine.permission.v1";
+    let whole = json!({
+        "type": kind, "id": 7, "stepId": "msg_1", "durationUs": 0, "cacheResult": "hit", "outcome": "ok",
+    });
+    let said = |member: &str, value: Value| {
+        let mut message = whole.clone();
+        message[member] = value;
+        decode_permission_step(&inbound(1, 7, kind, message))
+    };
+    let step =
+        |cache, outcome| PermissionStep { request_id: 7, step_id: "msg_1".into(), duration_us: 0, cache, outcome };
+    // A member nobody asked for is not kept.
+    assert_eq!(said("path", json!("/work/site")), Ok(step(PermissionCache::Hit, PermissionOutcome::Ok)));
+    assert_eq!(said("cacheResult", json!("miss")), Ok(step(PermissionCache::Miss, PermissionOutcome::Ok)));
+    assert_eq!(said("cacheResult", json!("bypass")), Ok(step(PermissionCache::Bypass, PermissionOutcome::Ok)));
+    assert_eq!(said("outcome", json!("cancelled")), Ok(step(PermissionCache::Hit, PermissionOutcome::Cancelled)));
+    assert_eq!(said("outcome", json!("failed")), Ok(step(PermissionCache::Hit, PermissionOutcome::Failed)));
+    for (member, value) in [
+        ("stepId", json!("")),
+        ("stepId", json!("/work/site")),
+        ("stepId", json!("read the letter")),
+        ("stepId", json!("m".repeat(129))),
+        ("durationUs", json!(-1)),
+        ("durationUs", json!(1.5)),
+        ("durationUs", json!(null)),
+        ("cacheResult", json!("warm")),
+        ("outcome", json!("denied")),
+        ("id", json!(8)),
+        ("type", json!("engine.heartbeat")),
+    ] {
+        assert!(said(member, value.clone()).is_err(), "{member} {value}");
+    }
+    // It is a message of none of the three families.
+    let unknown = Err(WireError::UnknownKind(kind.into()));
+    assert_eq!(decode_inbound(&inbound(1, 7, kind, whole)), unknown);
 }
 
 /// `buildPackageLocationReady` of `packages/ext/host/main/codepuppy-sidecar-messages.ts`.

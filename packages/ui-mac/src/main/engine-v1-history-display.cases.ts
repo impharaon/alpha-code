@@ -11,7 +11,7 @@
 //
 // 本文件由 engine-v1-history-display.test.ts 宿主起独立 `bun test` 子进程跑(沙箱改环境变量、插件改模块装载,都不出那个进程)。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 import { legacyAssistant, legacyUser, registerV1MigrationTransform, seedLegacyTables } from "../../test-component/v1-legacy-db"
 import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"

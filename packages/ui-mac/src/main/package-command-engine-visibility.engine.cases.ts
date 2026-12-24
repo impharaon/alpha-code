@@ -8,12 +8,12 @@ import { readCredentialTable, credentialLayout } from "../../../ext/host/main/co
 //   生产 `injectCodePuppyConfig`(显式文件由用户的 codepuppy.jsonc 合成,sidecar 交给 `start()` 的同一份)→ 嵌入式 OpenCode 2
 //   → `GET /api/command` 有没有这条命令;有的话再真跑一次:它是子任务(`subtask: true` ⇒ 父会话下出现一个子会话),子会话的
 //   用户回合逐字是签名模板、`$ARGUMENTS` 由引擎代入(v1 那几格 template / subtask / hints 在 2.x 的列表里不再给出,改由真跑判)。
-// `CP840_EXPECT=present|absent`。引擎跑在临时 HOME/XDG 沙箱里(test-component/engine-sandbox.ts),绝不碰 owner 的数据目录。
+// `CP840_EXPECT=present|absent`。引擎跑在临时 HOME/XDG 沙箱里(packages/ext/test-fixtures/engine-sandbox.ts),绝不碰 owner 的数据目录。
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
 import { injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"

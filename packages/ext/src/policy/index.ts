@@ -62,6 +62,7 @@ import { createSecretMask } from "../secret-mask"
 import { createSessionStagedAttachments } from "../attachment-reader-hooks"
 import { storesBesideMask } from "../../host/main/codepuppy-secret-files"
 import type { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
+import { permissionPolicy } from "../../../util/src/codepuppy-permission-timing"
 
 export interface PolicyRegistration {
   onPackagePermissionRequest(handler: (call: GateCall) => Promise<void>): () => void
@@ -462,19 +463,21 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   const pruneDenied = async (event: { sessionID: string; agent: string; tools: Record<string, unknown> }) => {
     const selected = await profile(event.sessionID, event.agent)
     let shared: Promise<[ToolPolicySnapshot, readonly PermissionRule[]]> | undefined
-    await catalog.prune(event, async (name, derived) => {
+    return catalog.prune(event, async (name, derived) => {
       const facts = name === CODE_MODE_TOOL ? codeModeFacts() : derived.get(modelToolAliases.get(name) ?? name)
       if (!facts) return true
       const [snapshot, rules] = await (shared ??= Promise.all([store.snapshot(), sessionRules(event.sessionID, event.agent, selected)]))
       return effectiveFor(facts, snapshot, [...rules, ...invocationRules(event.sessionID, facts, undefined)]).action === "deny"
     })
   }
-  await context.session.hook("compaction", pruneDenied)
-  await context.session.hook("generate", pruneDenied)
+  const pruned = async (event: Parameters<typeof pruneDenied>[0]) => void (await pruneDenied(event))
+  await context.session.hook("compaction", pruned)
+  await context.session.hook("generate", pruned)
 
   await context.session.hook("context", async (event) => {
     await approveBackgroundRefusedWrites(event as never)
-    await pruneDenied(event)
+    // The policy's part of the model step's `engine.permission.v1`: not what a person was asked above.
+    await permissionPolicy(event.sessionID, () => pruneDenied(event))
     const current = invocationScopes.get(event.sessionID)
     if (!current) return
     const facts = await allFacts()

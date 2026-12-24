@@ -20,6 +20,7 @@ import { FileMutation } from "../file-mutation.js"
 import { FileWrite } from "../file-write.js"
 import { Flag } from "../flag.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { toolsAssembled } from "@opencode/util/codepuppy-permission-timing" // codepuppy(T25)
 import { InstructionDiscovery } from "../instruction-discovery.js"
 import { Instructions } from "../instructions/index.js"
 import { AgentInstructions } from "../instructions/agent.js"
@@ -208,10 +209,12 @@ const layer = Layer.effect(
       yield* mcpTools.flush
       const agent = yield* selectAgent(session)
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
+      const reading = performance.now() // codepuppy(T25)
       const policy = Permission.Policy.fromRules(
         agent.info.permissions,
         (session.permissions ?? []).filter((rule) => rule.effect === "deny"), // codepuppy(I-13 L2): only the session row's deny entries narrow a request (DESIGN-engine-config-fence D16)
       )
+      const read = performance.now() - reading
       const [selected, hasWebSearch, fullCodeMode, replFlag, opencodeApi, agentsFlag, agentsImplementation] =
         yield* Effect.all(
           [
@@ -240,6 +243,9 @@ const layer = Layer.effect(
         !Permission.Policy.isActionDenied(policy, "subagent") &&
         (yield* SubagentDepth.reached(session, store, config)) === undefined
       if (!delegate) available.hidden.add("subagent")
+      // codepuppy(T25): the time the step's tools take is that of reading the rules and of applying them, without what is
+      // looked up in between.
+      const assembling = performance.now() - read
       const tools = yield* registry.snapshot(policy, {
         mode,
         services,
@@ -252,6 +258,7 @@ const layer = Layer.effect(
         // An agent that can't run `execute` keeps every tool direct, so give it the flag-off policy.
         tools: available,
       })
+      toolsAssembled(tools, assembling, tools.catalogBuilt ? "miss" : "hit")
       const cwd = yield* sessionCwd.current(session.id)
       const fixed = yield* Effect.all(
         {
@@ -263,16 +270,16 @@ const layer = Layer.effect(
           mcp: mcpInstructions.load(tools),
           machines: machineInstructions.load(),
           entries: entries.load(sessionID),
-          model: resolveModel(session, { kind: "primary", agent: agent.id }).pipe(Effect.option),
         },
         { concurrency: "unbounded" },
       )
-      // codepuppy(#1885): the skill index budget comes from this epoch's model window, fixed instructions and output
+      // codepuppy(#1885): the skill index budget comes from the selected model's window, fixed instructions and output
       // reserve only (§4.3, R-B); the date, environment and Session entries are left out so a new turn keeps it.
       // codepuppy(#1894): a window of 0 is an unknown window (Model.Info reports unknown limits as 0), not a zero-token one.
-      const budget = yield* Option.match(Option.filter(fixed.model, (model) => model.limit.context > 0), {
+      // Only `load` resolves the model: resolving runs a package's model hook and reads the credentials.
+      const budget = yield* Option.match(Option.fromUndefinedOr(selected?.info.limit).pipe(Option.filter((limit) => limit.context > 0)), {
         onNone: () => Effect.succeed(undefined),
-        onSome: (model) =>
+        onSome: (limit) =>
           fixedInstructionTokens([
             CodeModeInstructions.make(tools.codeModeCatalog),
             fixed.mcp,
@@ -280,9 +287,9 @@ const layer = Layer.effect(
             fixed.discovery,
           ]).pipe(
             Effect.map((tokens) => ({
-              contextWindowTokens: model.limit.context,
+              contextWindowTokens: limit.context,
               fixedInstructionTokens: tokens,
-              reservedOutputTokens: model.limit.output,
+              reservedOutputTokens: limit.output,
             })),
           ),
       })

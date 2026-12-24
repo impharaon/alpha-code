@@ -21,6 +21,7 @@ use crate::{DocumentHealth, FONT_SIZES, ModelOption};
 /// The memory projection's item limit the document accepts; the page offers every value in it.
 pub const MEMORY_MAX_ITEMS: std::ops::RangeInclusive<u32> = 1..=40;
 
+/// Names the sections in the intent of their entries ([`SettingsSectionTab::intent`]).
 const TABS_KEY: &str = "settings/tabs";
 const FOLLOWUP_KEY: &str = "settings/followup";
 const TITLEBAR_KEY: &str = "settings/titlebar";
@@ -43,6 +44,11 @@ const MEMORY_CANDIDATE_BUTTONS: [ActionListButton; 2] = [
 /// What the user allowed for good, each with its button to take it back.
 pub const SAVED_RULES: &str = "settings/saved-rules";
 const SAVED_RULES_SECTION: &str = "settings/saved-rules-section";
+/// Says from when a folder that is taken back is closed: the engine that runs keeps its fence for the turn
+/// it works on.
+const FOLDER_RULE_HINT: &str = "settings/folder-rule-hint";
+/// The action of the rule that opens a folder outside the project.
+const FOLDER_RULE: &str = "external_directory";
 const REVOKE_BUTTON: ActionListButton = ActionListButton { part: "revoke", message: Message::ModelsCustomRemove.key() };
 /// Says that this system has no sandbox, whatever tier a chat is in.
 pub const NO_OS_SANDBOX: &str = "settings/no-os-sandbox";
@@ -108,7 +114,13 @@ impl SettingsSectionTab {
         }
     }
 
-    /// Key of the tab in the tab list.
+    /// What a press on the entry of this section asks for. The sidebar of the window has the entries.
+    pub fn intent(self) -> UiIntent {
+        let index = Self::ALL.iter().position(|section| *section == self).unwrap_or_default();
+        UiIntent::Choose { listbox: TABS_KEY, index }
+    }
+
+    /// Key of the entry of this section.
     pub const fn tab_key(self) -> &'static str {
         match self {
             Self::General => "settings/tab-general",
@@ -655,7 +667,7 @@ impl SavedRuleView {
     fn label(&self) -> String {
         let resource = self.resource.as_str();
         match self.action.as_str() {
-            "external_directory" => resource.strip_suffix("/*").or_else(|| resource.strip_suffix("\\*")),
+            FOLDER_RULE => resource.strip_suffix("/*").or_else(|| resource.strip_suffix("\\*")),
             "shell" | "bash" => resource.strip_suffix(" *"),
             action if resource == "*" => Some(action),
             action => return format!("{action} · {resource}"),
@@ -1197,16 +1209,21 @@ fn permissions(props: &ViewProps) -> Vec<Node> {
         nodes.push(Node::Notice { key: NO_OS_SANDBOX, message: Message::PermissionNoOsSandbox.key() });
     }
     if !props.saved_rules.is_empty() {
+        let mut children = Vec::new();
+        if props.saved_rules.iter().any(|rule| rule.action == FOLDER_RULE) {
+            children.push(Node::Notice { key: FOLDER_RULE_HINT, message: Message::SettingsFolderRuleHint.key() });
+        }
+        children.push(Node::ActionList {
+            key: SAVED_RULES,
+            label_message: Message::ApprovalAllowAlways.key(),
+            buttons: vec![REVOKE_BUTTON],
+            entries: props.saved_rules.iter().map(SavedRuleView::label).collect(),
+            enabled: true,
+        });
         nodes.push(Node::Section {
             key: SAVED_RULES_SECTION,
             title_message: Message::ApprovalAllowAlways.key(),
-            children: vec![Node::ActionList {
-                key: SAVED_RULES,
-                label_message: Message::ApprovalAllowAlways.key(),
-                buttons: vec![REVOKE_BUTTON],
-                entries: props.saved_rules.iter().map(SavedRuleView::label).collect(),
-                enabled: true,
-            }],
+            children,
         });
     }
     nodes
@@ -1457,17 +1474,7 @@ fn section_body(props: &ViewProps) -> Vec<Node> {
 
 /// The settings page.
 pub fn view(props: &ViewProps) -> Node {
-    let mut children = vec![
-        Node::Heading { key: "settings/title", message: Message::SettingsTitle.key() },
-        Node::Tabs {
-            key: TABS_KEY,
-            label_message: Message::SettingsSectionsLabel.key(),
-            tabs: SettingsSectionTab::ALL
-                .into_iter()
-                .map(|tab| Choice::message(tab.tab_key(), tab.message().key(), tab == props.section, true))
-                .collect(),
-        },
-    ];
+    let mut children = vec![Node::Heading { key: "settings/title", message: Message::SettingsTitle.key() }];
     children.extend(crate::health_notice(props.health));
     // Right below why the document cannot be used, whatever the section; at the end while it can.
     let repair = Node::Button {

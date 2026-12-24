@@ -78,8 +78,9 @@ impl<S: UseCase> Own<'_, S> {
         self.windows.get(&window).is_some_and(|state| state.job_error.is_some())
     }
 
-    pub(super) fn surface(&self, window: WindowId) -> Option<Surface> {
-        self.windows.get(&window).map(|state| state.summary.surface)
+    /// Whether `window` shows the page `surface` now.
+    pub(super) fn shows(&self, window: WindowId, surface: Surface) -> bool {
+        self.windows.get(&window).is_some_and(|state| state.shows(surface))
     }
 
     pub(super) fn chat(&self, window: WindowId) -> Option<&ChatSlot> {

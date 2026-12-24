@@ -9,7 +9,7 @@
 // CodePuppyExt 之后,触发真实钩子链:命令 / shell / cwd / timeout 不变,子进程 env 只多 R33 的全局根输出,
 // 没有 wrapper 两键,global root 下不产出 bin/ 与 sandbox/。控制组真的改写 shell,同一个探针能检出。
 
-import { publishTestBootstrap, unpublishTestBootstrap } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap } from "../test-fixtures/codepuppy-bootstrap"
 import { afterEach, beforeEach, expect } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"

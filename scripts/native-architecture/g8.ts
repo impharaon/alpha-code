@@ -904,11 +904,14 @@ function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>
     for (; root.kind === "method"; root = root.receiver) steps.push(root)
     return { root, steps }
   }
-  const publishes = (one: Func, expr: Expr | undefined, seen: Func[]): boolean => {
+  /** The functions whose element is such a text box, found outwards from `text_input`: dozens share a name (`new`, `draw`),
+   *  and the paths of calls between them have no end. */
+  const published = new Set<Func>()
+  const publishes = (one: Func, expr: Expr | undefined): boolean => {
     if (!expr) return false
-    if (expr.kind === "if") return publishes(one, expr.then, seen) && publishes(one, expr.otherwise, seen)
-    if (expr.kind === "match") return expr.arms.length > 0 && expr.arms.every(arm => publishes(one, arm.body, seen))
-    if (expr.kind === "block" && (expr.tail?.kind === "if" || expr.tail?.kind === "match")) return publishes(one, expr.tail, seen)
+    if (expr.kind === "if") return publishes(one, expr.then) && publishes(one, expr.otherwise)
+    if (expr.kind === "match") return expr.arms.length > 0 && expr.arms.every(arm => publishes(one, arm.body))
+    if (expr.kind === "block" && (expr.tail?.kind === "if" || expr.tail?.kind === "match")) return publishes(one, expr.tail)
     const inner = new Set([...below(expr)].flatMap(part => part.kind === "method" ? [part.receiver] : []))
     return [...below(expr)].some(part => {
       if ((part.kind !== "method" && part.kind !== "call") || inner.has(part)) return false
@@ -917,8 +920,12 @@ function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>
       if (steps.some(step => step.name === "a11y_hidden" || step.name === "disabled" || (step.name === "role" && !isTextbox(step.args[0])))) return false
       const path = root.callee.segments
       if (resolve(one.node.file, root.offset, path)?.join("::") === "rune::text_input") return steps.some(step => step.name === "key")
-      return (byName.get(path.at(-1)!) ?? []).some(next => !seen.includes(next) && publishes(next, next.body, [...seen, next]))
+      return (byName.get(path.at(-1)!) ?? []).some(next => published.has(next))
     })
+  }
+  for (let known = -1; known < published.size;) {
+    known = published.size
+    for (const one of drawers) if (!published.has(one) && publishes(one, one.body)) published.add(one)
   }
   const answers = (one: Func, type: string) => {
     const head = one.node.tokens.slice(one.item.head, one.item.body![0])
@@ -931,7 +938,7 @@ function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>
     const drawing = drawers.filter(one => answers(one, "El")).flatMap(one => armsFor(one, kind).map(arm => ({ one, arm })))
     if (!drawing.length) gaps.push([kind, { message: "codepuppy-ui draws no Node::" + kind }])
     for (const { one, arm } of drawing) {
-      if (publishes(one, arm.body, [])) continue
+      if (publishes(one, arm.body)) continue
       gaps.push([kind, { one, offset: arm.body.offset, message: "Node::" + kind + " is drawn without a keyed text_input of Rune, so a screen reader finds a group and no text input" }])
     }
   }

@@ -571,8 +571,17 @@ pub fn type_text(rt: &mut Runtime<WindowShell>, text: &str) {
     key(rt, Key::Text(text.to_owned()), Mods::NONE);
 }
 
-/// Key of the part of the window a page is drawn in, between the tabs and the status strip.
-const PAGE: &str = "app/body";
+/// Keys of the parts of the window that scroll: the page, and the columns beside it.
+const PLACES: [&str; 3] = ["app/body", "app/rail", "app/sidebar"];
+
+/// Where the part of the window is that `key` is drawn in.
+fn place_of(rt: &Runtime<WindowShell>, key: &str) -> [f32; 4] {
+    let [x, _, width, _] = element(rt, key).unwrap_or_else(|| panic!("{key} not drawn")).rect;
+    let middle = x + width / 2.0;
+    let places = PLACES.into_iter().filter_map(|place| element(rt, place)).map(|place| place.rect);
+    let mut holding = places.filter(|[left, _, width, _]| (*left..=left + width).contains(&middle));
+    holding.next().unwrap_or_else(|| panic!("{key} is in no part of the window"))
+}
 
 /// Every control of the settings page's appearance section.
 pub const APPEARANCE_CONTROLS: [&str; 11] = [
@@ -589,19 +598,19 @@ pub const APPEARANCE_CONTROLS: [&str; 11] = [
     "settings/theme-option#2",
 ];
 
-/// The `keys` that are not wholly inside the part of the window the page is drawn in.
+/// The `keys` that are not wholly inside the part of the window they are drawn in.
 pub fn out_of_view<'a>(rt: &Runtime<WindowShell>, keys: &[&'a str]) -> Vec<&'a str> {
-    let [left, top, width, height] = element(rt, PAGE).unwrap().rect;
     let inside = |key: &str| {
+        let [left, top, width, height] = place_of(rt, key);
         let [x, y, w, h] = element(rt, key).unwrap_or_else(|| panic!("{key} not drawn")).rect;
         x >= left && y >= top && x + w <= left + width && y + h <= top + height
     };
     keys.iter().copied().filter(|key| !inside(key)).collect()
 }
 
-/// Turns the wheel over the page until `key` is wholly in view.
+/// Turns the wheel over the part of the window `key` is in until `key` is wholly in view.
 pub fn scroll_to(rt: &mut Runtime<WindowShell>, key: &str) {
-    let [left, top, width, height] = element(rt, PAGE).unwrap().rect;
+    let [left, top, width, height] = place_of(rt, key);
     for _ in 0..40 {
         if out_of_view(rt, &[key]).is_empty() {
             return;

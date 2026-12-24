@@ -5,7 +5,7 @@ import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugi
 // `startEngine`, options from packages/ext/host/main/engine-server-options.ts, the password wrapper from
 // engine-authorization.ts) and every request goes through its in-process dispatch app, as the sidecar does. The model
 // behind it is the scripted OpenAI-compatible mock the adapter fixtures were sampled with
-// (packages/ui-mac/test-fixtures/engine-samples/mock-model.ts), behind a local proxy that answers HTTP 400 to
+// (packages/ext/test-fixtures/mock-model.ts), behind a local proxy that answers HTTP 400 to
 // a prompt containing FAIL_PROMPT; the proxy keeps every request body (`bodies`). Every engine also loads a recorder package plugin (a directory plugin, the only
 // form 2.x loads) that records what plugins see: the four request hooks ext uses (`context`, `compaction`,
 // `generate`, `title`, with the request messages) and `model.request` — read them with `hookCalls()`.
@@ -20,11 +20,11 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { TEST_ROOT_KEY } from "../../../../scripts/test-isolation/env"
-import { assertEngineSandboxed } from "../../../ui-mac/test-component/engine-sandbox"
+import { assertEngineSandboxed } from "../../test-fixtures/engine-sandbox"
 import { startEngine } from "../../engine/engine-embed"
 import { buildEngineServerOptions, engineDesktopToggles } from "../../host/main/engine-server-options"
 import { withEngineAuthorization } from "../../host/main/engine-authorization"
-import { startMockModel } from "../../../ui-mac/test-fixtures/engine-samples/mock-model"
+import { startMockModel } from "../../test-fixtures/mock-model"
 
 /** A prompt containing this gets HTTP 400 from the model proxy (a non-retryable provider failure). */
 export const FAIL_PROMPT = "probe-fail-400"

@@ -1,7 +1,7 @@
 // 正式版一整个窗口的一张画面:生产入口 `src/renderer/index.html` 在隔离的无头 Chromium 里跑,窗口之外的一切由
 // world.ts 顶替。不碰装好的应用、它的数据、钥匙串或网络。
 // 运行:`bun test-visual/released/shot.ts <page> <light|dark> <out.png>`(在 packages/ui-mac 下;平时经
-// `bun scripts/native-package/shot.ts released …`)。旁边的 `.txt` 是画出来的每个控件与每段
+// `bun scripts/native-pages/shot.ts released …`)。旁边的 `.txt` 是画出来的每个控件与每段
 // 文字的尺寸与样式。`RELEASED_SHOT_DEBUG=1` 列出页面要而 world.ts 没有的数据。
 import { mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"

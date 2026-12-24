@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use codepuppy_account::Command as AccountCommand;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, AutomationId, EngineGeneration, EnginePurpose, InboxItemId, ServerOwner,
-    SessionId, WindowId,
+    AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId,
+    ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
@@ -41,8 +41,10 @@ use codepuppy_desktop::{
     HostError, HostSeams, LazyEngine, Surface, WindowShell, compose_for_profile,
 };
 use codepuppy_engine::{ConnectionPhase, EngineApproval, EngineLiveNotification, ManagedLimits, ManagedNodeRuntime};
+use codepuppy_permissions::directory_fence::folder_rule;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_permissions::fingerprint::{ApprovalAction, OutboundTransport};
+use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, SavedAt, WorkspacePartition};
 use codepuppy_platform::{HostTarget, ProcessSpec, RunningInstance, host_target};
 use codepuppy_session::SessionTimeline;
 use codepuppy_session::timeline::{
@@ -172,6 +174,41 @@ fn an_engine_that_does_not_start_leaves_nothing_sent_and_the_next_press_asks_aga
     host.flush_background();
     assert_eq!(outside.engine.prompts.submitted().len(), 1, "a failure is not permanent");
     assert!(!says_engine_offline(&host, window));
+}
+
+/// AC-21: whoever is told to connect again when a part of the application is gone tries that for ever.
+#[test]
+fn a_part_of_the_application_that_is_gone_is_named_in_the_window() {
+    let root = TempRoot::new("c4-part-gone", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = signed_in_host(&root, &outside);
+    let says = || match host.page(window).unwrap().find("models/send-blocked") {
+        Some(Node::Alert { message, .. }) => Some(*message),
+        _ => None,
+    };
+    let parts = [
+        ("engine-node-missing", Message::ConversationNodeMissing),
+        ("engine-files-missing", Message::ConversationEngineIncomplete),
+        ("engine-not-installed", Message::ConversationEngineIncomplete),
+    ];
+    // The engine was whole before, so it is known which models it has.
+    host.models_action(window, ModelsAction::TogglePicker).unwrap();
+    poll_until(&host, "the models", |host| host.models_snapshot().engine.facts != EngineModelFacts::NotReady);
+    host.models_action(window, ModelsAction::TogglePicker).unwrap();
+    poll_until(&host, "the idle stop", |_| {
+        outside.idle();
+        outside.engine.stop_count() == 1
+    });
+    for (starts, (code, message)) in (2..).zip(parts) {
+        outside.engine.fail_next_start(code);
+        press_send(&host, window, "keep me");
+        poll_until(&host, "the refusal", |host| {
+            outside.engine.start_count() == starts && host.pending_background_jobs() == 0
+        });
+        assert_eq!(says(), Some(message.key()), "{code}");
+        assert_eq!(host.draft(window), "keep me");
+    }
+    assert!(outside.engine.prompts.submitted().is_empty());
 }
 
 #[test]
@@ -926,10 +963,9 @@ fn an_engine_is_told_to_fence_itself_off_from_the_desktops_files_and_credentials
     let granted = folder.path.join("granted");
     std::fs::create_dir_all(&granted).unwrap();
     let granted = std::fs::canonicalize(granted).unwrap().to_str().unwrap().to_owned();
-    let grant = serde_json::json!({ "sourcePath": granted, "targetPath": granted, "kind": "directory" });
-    let grants = serde_json::json!({ "v": 1, "entries": [grant] }).to_string();
-    std::fs::create_dir_all(layout.path(LayoutKey::Fence)).unwrap();
-    std::fs::write(layout.path(LayoutKey::WriteLocations), grants).unwrap();
+    let user = PolicyPartition { account: AccountPartition::Anonymous, workspace: WorkspacePartition::UserGlobal };
+    let rule = folder_rule(&CanonicalDirectory::new(granted.as_str()).unwrap(), SavedAt::parse("2026-12-24").unwrap());
+    root.compose().policy.save_rules(&[user], &[rule]).unwrap();
     std::fs::write(layout.path(LayoutKey::Settings), "{}").unwrap();
 
     // Keeps what it was told, without the password, where it runs; it never becomes ready.
@@ -968,7 +1004,8 @@ fn an_engine_is_told_to_fence_itself_off_from_the_desktops_files_and_credentials
     for folder in [workspace, granted.as_str()] {
         assert!(profile.contains(&format!("(subpath \"{folder}\")")), "{folder} is not in {profile}");
     }
-    for desktop in [LayoutKey::Settings, LayoutKey::WriteLocations, LayoutKey::EngineModels, LayoutKey::Runtimes] {
+    let inputs = [LayoutKey::Settings, LayoutKey::PolicyCapabilityRules, LayoutKey::EngineModels, LayoutKey::Runtimes];
+    for desktop in inputs {
         assert!(!fenced("/usr/bin/touch", layout.path(desktop)).status.success(), "{desktop:?} is writable");
     }
     assert!(fenced("/bin/cat", layout.path(LayoutKey::Settings)).status.success(), "the engine reads its inputs");

@@ -86,7 +86,7 @@ function fixture() {
             if (fail) throw Error("actual capture failure")
             captures.push(rect)
             order.push("capture")
-            const fixtures = join(import.meta.dir, "fixtures/document-runtime")
+            const fixtures = join(import.meta.dir, "../../../ext/test-fixtures/document-runtime")
             const png = readFileSync(join(fixtures, `canvas-${rect.width}-${rect.height}.png`))
             return { toPNG: () => png, getSize: () => ({ width: rect.width, height: rect.height }) }
           },

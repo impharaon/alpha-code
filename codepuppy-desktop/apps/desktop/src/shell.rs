@@ -15,21 +15,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{AccountEpoch, SessionId, WindowId};
+use codepuppy_contracts::entities::{AccountEpoch, SessionId, SurfaceMode, WindowId};
 use codepuppy_platform::{HostTarget, host_target};
-use codepuppy_preview::NativeBounds;
 use codepuppy_session::DraftKey;
+use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Tx,
-    WindowSpec, open_window,
+    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime,
+    Titlebar, Tx, WindowSpec, col, open_window,
 };
 use codepuppy_ui::{
-    ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NativeSlots, NavTab, Node,
-    RenderContext, UiIntent, WindowParts, app_frame, name_menus, press_scope, render_node, render_node_in,
+    ApprovalEscapeOutcome, Column, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message, ModeButton,
+    NativeSlots, Node, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts, dress_app, name_menus,
+    press_scope, render_node, render_node_in, window_frame,
 };
 use feature_settings::SettingsTextField;
 
 use crate::application::background::TICK_EVERY;
+use crate::application::pages::Place;
 use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
 use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
@@ -410,7 +412,9 @@ impl WindowShell {
         let mut spec = AppSpec::without_init(title, WINDOW_SIZE, window_view);
         spec.poll = Some(window_poll);
         spec.on_key = Some(window_key);
-        spec.with_state(self)
+        let (x, y) = TRAFFIC_LIGHTS;
+        dress_app(spec.with_state(self))
+            .titlebar(Titlebar::new(TITLE_BAR_HEIGHT).traffic_lights(x, y))
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
                 // Every window hears that the application quits; the host they share ends once.
@@ -426,6 +430,23 @@ impl WindowShell {
         let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
         let registry = CommandRegistry::from_overrides(&self.menu_keybinds);
         DesktopMenu::items(&registry, KeyPlatform::current(), &I18nCatalog::new(locale), window_menu)
+    }
+
+    /// The buttons of the narrow bar while the window shows `surface`.
+    fn modes<'a>(&self, surface: Surface, catalog: &'a I18nCatalog) -> Vec<ModeButton<'a>> {
+        let registry = CommandRegistry::from_overrides(&self.host.keybinds());
+        let button =
+            |(mode, page, command, icon, label): (SurfaceMode, Surface, Command, IconName, Message)| ModeButton {
+                key: page.tab_key(),
+                icon,
+                label: catalog.text(label),
+                shortcut: Some(registry.shortcut_label(command, KeyPlatform::current()))
+                    .filter(|keys| !keys.is_empty()),
+                count: 0,
+                is_selected: surface.mode() == mode,
+                is_last: mode == SurfaceMode::Settings,
+            };
+        MODES.into_iter().map(button).collect()
     }
 
     /// Shows a shortcut the user changed in the menu.
@@ -552,85 +573,101 @@ fn window_closed(shell: &mut WindowShell, _tx: &mut Tx) {
 
 fn ignore(_: &mut WindowShell, _: UiIntent) {}
 
+/// The modes of the narrow bar with what leads to each: the first page of the mode, and the command whose
+/// shortcut the button shows.
+const MODES: [(SurfaceMode, Surface, Command, IconName, Message); 4] = [
+    (
+        SurfaceMode::Chat,
+        Surface::Conversation,
+        Command::SurfaceConversation,
+        IconName::Message,
+        Message::NavConversation,
+    ),
+    (
+        SurfaceMode::Extensions,
+        Surface::Customization,
+        Command::SurfaceCustomization,
+        IconName::Blocks,
+        Message::NavCustomization,
+    ),
+    (
+        SurfaceMode::Automations,
+        Surface::Automations,
+        Command::SurfaceAutomations,
+        IconName::Clock,
+        Message::NavAutomations,
+    ),
+    (SurfaceMode::Settings, Surface::Settings, Command::SurfaceSettings, IconName::Settings, Message::NavSettings),
+];
+
 /// The view function every window runs: the frame the application projected, drawn with the
 /// window's own locale and theme.
 pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     shell.full_screen.set(cx.is_full_screen());
     shell.drawn.set(true);
-    match shell.host.present(shell.window, cx.env()) {
+    match shell.host.present(shell.window, cx.env(), cx.window_size().0) {
         Frame::Closed { locale, theme } => {
             let catalog = I18nCatalog::new(locale);
             let closed = Node::Column { key: "app/closed", children: Vec::new() };
             render_node(&closed, RenderContext { catalog: &catalog, theme: &theme }, ignore)
         }
         Frame::Open(open) => {
-            let OpenFrame { summary, theme, page, status, account_epoch } = *open;
+            let OpenFrame { summary, theme, title, account, columns, places, account_epoch } = *open;
             let theme = match shell.host.settings_snapshot().ui {
                 Some(ui) => theme.with_fonts(&ui.value.appearance),
                 None => theme,
             };
+            theme.dress(cx);
             let catalog = I18nCatalog::new(summary.locale);
             let context = RenderContext { catalog: &catalog, theme: &theme };
             let parts = WindowParts { selected: shell.editing.selected_key(), slots: Some(&shell.slots) };
-            // A refused press leaves the domains as they were; its window says why.
-            let body = match summary.surface {
-                Surface::Models => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
-                    let taken = shell.host.models_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
-                Surface::Settings => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
-                    let taken = shell.host.settings_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
-                // The account page is drawn under its account epoch: a press on a frame of an
-                // earlier account never reaches the controls of the account that replaced it.
-                Surface::Account => press_scope(
-                    format!("account-epoch-{}", account_epoch.get()),
-                    render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
-                        if matches!(intent, UiIntent::Placed { .. }) {
-                            return;
-                        }
-                        let taken = shell.host.account_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    }),
-                ),
-                Surface::Conversation => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
-                    let taken = shell.host.conversation_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
-                Surface::Workspace => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
-                    if let UiIntent::Placed { x, y, width, height, .. } = intent {
-                        return shell.host.place_preview(shell.window, NativeBounds { x, y, width, height });
-                    }
-                    let taken = shell.host.workspace_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
-                Surface::Customization => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
-                    let taken = shell.host.customization_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
-                Surface::Automations => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
-                    let taken = shell.host.automation_intent(shell.window, intent);
-                    shell.host.record_intent_result(shell.window, taken);
-                }),
-            };
-            let status = render_node(&status, context, ignore);
-            let tabs: Vec<NavTab<'_>> = Surface::ALL
-                .into_iter()
-                .map(|surface| NavTab {
-                    key: surface.tab_key(),
-                    label: catalog.text(surface.label()),
-                    selected: summary.surface == surface,
+            let surface = summary.surface;
+            let in_chat = surface.mode() == SurfaceMode::Chat;
+            let mut drawn: BTreeMap<Place, El> = places
+                .iter()
+                .map(|(place, node)| {
+                    let place = *place;
+                    let take = move |shell: &mut WindowShell, intent| {
+                        shell.host.take(shell.window, place, surface, intent);
+                    };
+                    (place, render_node_in(node, context, parts, take))
                 })
                 .collect();
-            app_frame(
-                catalog.text(Message::NavLabel),
-                &tabs,
-                |shell: &mut WindowShell, key| shell.host.select_tab(shell.window, key),
-                body,
-                Some(status),
-                &theme,
-            )
+            // The account page is drawn under its account epoch: a press on a frame of an earlier account
+            // never reaches the controls of the account that replaced it.
+            let page = drawn.remove(&Place::Page).unwrap_or_else(col);
+            let page = match surface {
+                Surface::Account => press_scope(format!("account-epoch-{}", account_epoch.get()), page),
+                _ => page,
+            };
+            let rail_open = columns.shows(Column::Rail, in_chat);
+            let toggle = RailToggle {
+                key: Surface::Workspace.tab_key(),
+                label: catalog.text(if rail_open { Message::FrameRailHide } else { Message::FrameRailShow }),
+                is_open: rail_open,
+            };
+            let sidebar = drawn.remove(&Place::Sidebar).filter(|_| columns.shows(Column::Sidebar, in_chat));
+            let frame = WindowFrame {
+                modes_label: catalog.text(Message::NavLabel),
+                modes: &shell.modes(surface, &catalog),
+                account: (&account.0, &account.1),
+                controls_end: cx.chrome_insets().leading,
+                title: &title,
+                tools: drawn.remove(&Place::Tools),
+                rail_toggle: in_chat.then_some(toggle),
+                sidebar: sidebar.map(|sidebar| (sidebar, columns.width(Column::Sidebar, in_chat))),
+                page: PageSlot {
+                    key: surface.tab_key(),
+                    body: page,
+                    is_subtle: surface.mode() == SurfaceMode::Settings,
+                },
+                rail: drawn.remove(&Place::Rail).map(|rail| (rail, columns.width(Column::Rail, in_chat))),
+                notice: drawn.remove(&Place::Notices).map(|notice| (notice, catalog.text(Message::FrameNoticeClose))),
+                dialog: drawn.remove(&Place::Dialog),
+            };
+            window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
+                shell.host.frame_intent(shell.window, intent);
+            })
             .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| window_key(shell, event, tx))
             .on_paste(|shell: &mut WindowShell, text: &str, tx: &mut Tx| {
                 shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);

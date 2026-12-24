@@ -6,7 +6,7 @@
 // (启动文档进程内只发布一次,带清单的引擎不能与 composer-tier-matrix 的那台共用进程)。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { canonicalToolIdentity } from "../../../schema/src/tool-identity"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, fakeMainReceived, policyStore, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
 
 const sandbox = engineSandbox()

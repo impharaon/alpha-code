@@ -12,9 +12,10 @@
 // (codepuppy-protected-files 等)。运行期与否用 Bun 自己的转译器判(`scanImports` 丢掉只作类型用的 import,与引擎装载时一致)。
 //
 // 原生客户端 U30:引擎宿主(host/)、引擎包入口(engine/)、它们的构建脚本与 ext 自己都是原生候选包的产品输入,旧端是它们的
-// 使用者。生产代码(含只作类型用的 import)不得反过来引用 packages/ui-mac,否则没有旧端的树里就打不出引擎。
+// 使用者。这个包里的生产代码、用例和测试(含只作类型用的 import)都不读 packages/ui-mac,否则没有旧端的树里打不出引擎,也验不了它。
 import { expect, test } from "bun:test"
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { dirname, extname, join, resolve, sep } from "node:path"
 
 const V1_SCOPE = "@opencode" + "-ai/"
@@ -89,20 +90,72 @@ test("packages/ext/src 的生产代码没有会在引擎里载入第二份 schem
   expect(offenders).toEqual([])
 })
 
-const OLD_CLIENT = resolve(SRC, "../../ui-mac")
-const oldClientImports = (file: string, source: string) =>
-  [...source.matchAll(/(?:\bfrom|\bimport|\bimport\s*\()\s*["'](\.[^"'\n]+)["']/g)].map(([, spec]) => spec!).filter((spec) => resolve(dirname(file), spec).startsWith(OLD_CLIENT + sep))
+const EXT = resolve(SRC, "..")
+const PARTS = ["src", "host", "engine", "scripts", "test", "test-fixtures"]
+const TSGO = join(EXT, "node_modules/.bin/tsgo")
+/** 类型检查器对这些文件(含测试与用例)实际读到的每一个文件:经包名、动态 import 或第三个文件转手的都在内。 */
+function filesRead(ext: string) {
+  const list = Bun.spawnSync([TSGO, "-p", "tsconfig.all.json", "--listFilesOnly"], { cwd: ext })
+  const files = list.stdout.toString().split("\n").filter(Boolean)
+  if (list.exitCode !== 0 || files.length === 0) throw new Error(`${list.stdout}${list.stderr}`)
+  return files
+}
 
-test.each([
-  ["import type 也算", `import type { X } from "../../../ui-mac/src/shared/hub"`, 1],
-  ["动态 import", `const x = await import("../../../ui-mac/scripts/release-verify")`, 1],
-  ["宿主自己的模块不算", `import { x } from "../shared/hub"`, 0],
-] as const)("探针:%s", (_, source, found) => {
-  expect(oldClientImports(join(SRC, "../host/main/sidecar.ts"), source)).toHaveLength(found)
-})
+/** 去掉注释之后,哪些字符串把 `ui-mac` 当路径的一段或包名用(`join(…, "ui-mac")`、`require`、`import`)。说明文字不是路径。 */
+const oldClientPaths = (file: string, source = readFileSync(file, "utf8")) =>
+  [...new Bun.Transpiler({ loader: file.endsWith(".tsx") ? "tsx" : "ts" }).transformSync(source).matchAll(/(["'`])((?:\\.|(?!\1).)*)\1/g)]
+    .map(([, , text]) => text!)
+    .filter((text) => /^[^\s[\]]*$/.test(text) && /(?:^|[\\/])ui-mac(?:$|[\\/])/.test(text))
 
-test("packages/ext 的生产代码不引用旧端 packages/ui-mac", () => {
-  const production = ["src", "host", "engine", "scripts"].flatMap((dir) => sourceFiles(resolve(SRC, "..", dir))).filter((file) => !isTestFile(file))
-  expect(production.some((file) => file.endsWith(join("host", "main", "sidecar.ts")))).toBe(true)
-  expect(production.flatMap((file) => oldClientImports(file, readFileSync(file, "utf8")).map((spec) => `${file.slice(resolve(SRC, "..").length + 1)}: ${spec}`))).toEqual([])
-})
+/** packages/ext 里每一处读到旧端的地方。 */
+function oldClientReads(ext: string) {
+  const own = PARTS.map((part) => join(ext, part)).filter((dir) => existsSync(dir)).flatMap(sourceFiles)
+  const outside = realpathSync(resolve(ext, "..")) + sep
+  return [
+    ...filesRead(ext).map((file) => realpathSync(file)).filter((file) => file.startsWith(outside + "ui-mac" + sep)).map((file) => `读到 ${file.slice(outside.length)}`),
+    // 声明文件(`.d.ts`)里没有会运行的代码,它读到什么由类型检查器列出。
+    ...own.filter((file) => file !== import.meta.path && !file.endsWith(".d.ts")).flatMap((file) => oldClientPaths(file).map((text) => `${file.slice(ext.length + 1)}: ${text}`)),
+  ]
+}
+
+test("packages/ext 的生产代码、用例和测试都不读旧端 packages/ui-mac", () => {
+  expect(filesRead(EXT).some((file) => file.endsWith(join("host", "main", "sidecar.ts")))).toBe(true)
+  expect(filesRead(EXT).some((file) => file.endsWith(".test.ts"))).toBe(true)
+  expect(oldClientReads(EXT)).toEqual([])
+}, 60_000)
+
+test("探针:直接、类型、动态、经第三个文件转手、经包名、拼路径和 require 读旧端,各自被点名", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ext-imports-")))
+  const put = (file: string, text: string) => {
+    mkdirSync(dirname(join(root, file)), { recursive: true })
+    writeFileSync(join(root, file), text)
+  }
+  const ext = join(root, "packages/ext")
+  const read = (file: string, text: string) => {
+    put(`packages/ext/${file}`, text)
+    const found = oldClientReads(ext)
+    rmSync(join(ext, file))
+    return found
+  }
+  try {
+    put("packages/ui-mac/package.json", JSON.stringify({ name: "ui-mac", exports: { "./hub": "./src/hub.ts" } }))
+    put("packages/ui-mac/src/hub.ts", "export type Hub = 1\nexport const hub = 1\n")
+    put("packages/kernel/index.ts", `export * from "../ui-mac/src/hub"\n`)
+    put("packages/ext/tsconfig.all.json", JSON.stringify({ compilerOptions: { target: "ESNext", module: "ESNext", moduleResolution: "bundler", noEmit: true, types: [], allowJs: true }, include: PARTS }))
+    put("packages/ext/src/own.ts", "// ../../ui-mac/src/hub 是出处\nexport const own = '[packages/ui-mac/src/hub.ts] what the window shows'\n")
+    mkdirSync(join(ext, "node_modules"), { recursive: true })
+    symlinkSync(join(root, "packages/ui-mac"), join(ext, "node_modules/ui-mac"))
+    expect(oldClientReads(ext)).toEqual([])
+    const hub = "读到 ui-mac/src/hub.ts"
+    expect(read("host/a.ts", `import { hub } from "../../ui-mac/src/hub"\nexport const a = hub\n`)).toEqual([hub, "host/a.ts: ../../ui-mac/src/hub"])
+    expect(read("src/a.test.ts", `import type { Hub } from "../../ui-mac/src/hub"\nexport const a: Hub = 1\n`)).toEqual([hub])
+    expect(read("src/a.cases.ts", `export const a = () => import("../../ui-mac/src/hub")\n`)).toEqual([hub, "src/a.cases.ts: ../../ui-mac/src/hub"])
+    expect(read("engine/a.d.ts", `import type { Hub } from "../../ui-mac/src/hub"\nexport const a: Hub\n`)).toEqual([hub])
+    expect(read("src/b.ts", `export { hub } from "../../kernel/index"\n`)).toEqual([hub])
+    expect(read("src/c.ts", `import { hub } from "ui-mac/hub"\nexport const c = hub\n`)).toEqual([hub, "src/c.ts: ui-mac/hub"])
+    expect(read("scripts/d.ts", `export const d = join(root, "packages", "ui-mac", "resources")\ndeclare const root: string, join: (...parts: string[]) => string\n`)).toEqual(["scripts/d.ts: ui-mac"])
+    expect(read("scripts/e.mjs", `module.exports = require("../../ui-mac/src/hub")\n`)).toContain("scripts/e.mjs: ../../ui-mac/src/hub")
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}, 60_000)

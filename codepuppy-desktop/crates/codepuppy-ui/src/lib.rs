@@ -6,22 +6,31 @@
 //! follows Rune's headless WAI-ARIA primitives; rendering the tree with Rune is this crate's
 //! job alone (T02). Features never depend on Rune directly.
 //!
-//! - [`theme`]: the CodePuppy [`DesktopTheme`] (light and dark palettes, type scale).
+//! - [`tokens`]: the design tokens of the released client, held to its file by a test.
+//! - [`theme`]: the CodePuppy [`DesktopTheme`]: the tokens of one look and the type scale.
+//! - [`icons`]: the line icons and the marks of other products and of vendors.
 //! - [`i18n`]: the typed [`I18nCatalog`] over the closed [`Message`] set.
 //! - [`commands`]: the closed [`Command`] set and its keyboard shortcuts.
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
+//! - [`components`]: the components of the design system, which pages are made of.
 //! - [`widgets`]: accessible keyed Rune controls; [`render`] turns [`Node`] trees into them.
+//! - [`frame`]: the frame of a window with its named places; [`columns`]: which of them fit.
 //! - [`native_slot`]: where a window has the views the operating system draws.
 //! - [`system`]: starting at login, sleep and lock, and what else only Rune has of the system.
 #![forbid(unsafe_code)]
 
+pub mod columns;
 pub mod commands;
+pub mod components;
+pub mod frame;
 pub mod i18n;
+pub mod icons;
 pub mod native_slot;
 pub mod render;
 pub mod system;
 pub mod theme;
 pub mod timeline;
+pub mod tokens;
 pub mod widgets;
 
 /// Rune host surface for the composition root. The design system is the only crate that
@@ -42,27 +51,32 @@ pub mod host {
     pub use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
     // Dialogs, the share sheet and the events `system` puts into words.
     pub use rune::{FileDialogOptions, PowerEvent, Share};
+    // What the frame of a window is put together from.
+    pub use rune::{Titlebar, col};
 }
 
+pub use columns::{Column, Columns};
 pub use commands::{
     Command, CommandRegistry, DesktopMenu, EditChord, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow,
     name_menus,
 };
+pub use frame::{FrameIntent, ModeButton, PageSlot, RailToggle, WindowFrame, window_frame};
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
+pub use icons::{BrandName, IconName, ProviderMark};
 pub use native_slot::{NativeSlot, NativeSlots};
 pub use render::{
     RenderContext, UiIntent, WindowParts, action_list_key, approval_part_key, choice_text, list_item_key, option_key,
     render_node, render_node_in, section_title_key,
 };
-pub use theme::risk_tone;
-pub use theme::{ColorMode, DesktopTheme, Palette, Swatch, ThemeChoice, Tone, ToneColors, Typography};
+pub use theme::{ColorMode, DesktopTheme, Palette, Shadows, Swatch, ThemeChoice, Tone, ToneColors, Typography};
+pub use theme::{dress_app, risk_tone};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
 pub use widgets::{
-    BannerRole, NavTab, action_button, app_frame, choice_pill, info_banner, press_scope, status_badge, switch_control,
-    text_preview_box,
+    BannerRole, action_button, choice_pill, info_banner, press_scope, status_badge, switch_control, text_preview_box,
 };
 
 use codepuppy_contracts::entities::{A11yNodeKey, CommandId, I18nKey, IdError, RiskClassification};
+use components::{Component, Fact, NodeKey};
 use rune_headless::list_nav::{NavAction, NavPolicy};
 use rune_headless::{RovingFocus, RovingOutcome};
 
@@ -86,6 +100,25 @@ pub enum Role {
     List,
     ListItem,
     Img,
+    Checkbox,
+    RadioGroup,
+    Slider,
+    Combobox,
+    Menu,
+    MenuItem,
+    SpinButton,
+    Table,
+    Dialog,
+    AlertDialog,
+    Region,
+    Form,
+    /// The way to a page.
+    Navigation,
+    Meter,
+    Progressbar,
+    Separator,
+    /// Only room or a line: not read.
+    Presentation,
 }
 
 impl Role {
@@ -109,6 +142,23 @@ impl Role {
             Self::List => "list",
             Self::ListItem => "listitem",
             Self::Img => "img",
+            Self::Checkbox => "checkbox",
+            Self::RadioGroup => "radiogroup",
+            Self::Slider => "slider",
+            Self::Combobox => "combobox",
+            Self::Menu => "menu",
+            Self::MenuItem => "menuitem",
+            Self::SpinButton => "spinbutton",
+            Self::Table => "table",
+            Self::Dialog => "dialog",
+            Self::AlertDialog => "alertdialog",
+            Self::Region => "region",
+            Self::Form => "form",
+            Self::Navigation => "navigation",
+            Self::Meter => "meter",
+            Self::Progressbar => "progressbar",
+            Self::Separator => "separator",
+            Self::Presentation => "presentation",
         }
     }
 }
@@ -119,6 +169,16 @@ impl Role {
 pub enum ChoiceLabel {
     Message(&'static str),
     Text(String),
+}
+
+impl ChoiceLabel {
+    /// The message key of a translated label.
+    pub const fn message_key(&self) -> Option<&'static str> {
+        match self {
+            Self::Message(message) => Some(message),
+            Self::Text(_) => None,
+        }
+    }
 }
 
 /// One choice of a selection list.
@@ -143,10 +203,7 @@ impl Choice {
 
     /// The message key of a translated label.
     pub const fn message_key(&self) -> Option<&'static str> {
-        match self.label {
-            ChoiceLabel::Message(message) => Some(message),
-            ChoiceLabel::Text(_) => None,
-        }
+        self.label.message_key()
     }
 }
 
@@ -275,6 +332,21 @@ pub enum Node {
         /// Whether the buttons can be pressed now.
         enabled: bool,
     },
+    /// The head of a column: its name, and buttons with an icon at its right end.
+    Head {
+        key: &'static str,
+        title: ChoiceLabel,
+        buttons: Vec<HeadButton>,
+    },
+    /// Where a sidebar leads: entries one under another (`role="list"`), under the title of the list if it
+    /// has one. It is one Tab stop, and the arrow keys move between the entries. A press arrives as
+    /// [`UiIntent::Choose`] with this node's key and the index of the entry.
+    NavList {
+        key: &'static str,
+        label_message: &'static str,
+        is_titled: bool,
+        entries: Vec<NavEntry>,
+    },
     /// Code, a diff or terminal output, in the user's font for it, line breaks as they are.
     Code {
         key: &'static str,
@@ -296,6 +368,8 @@ pub enum Node {
     NativeRegion {
         key: &'static str,
     },
+    /// A component of the design system: `Button::new(..).into()`.
+    Component(Component),
 }
 
 /// Bytes of a `width` by `height` RGBA8 picture; `None` for one without pixels or too large to hold.
@@ -312,16 +386,36 @@ pub struct ActionListButton {
     pub message: &'static str,
 }
 
+/// One button of a [`Node::Head`]: an icon, read as `message`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadButton {
+    pub key: &'static str,
+    pub icon: IconName,
+    pub message: &'static str,
+    pub command: &'static str,
+}
+
+/// One entry of a [`Node::NavList`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavEntry {
+    /// The key of the entry. One of a list that changes has none and is keyed by its place in the list.
+    pub key: Option<&'static str>,
+    pub label: ChoiceLabel,
+    pub icon: Option<IconName>,
+    /// The window shows what the entry leads to.
+    pub is_selected: bool,
+}
+
 /// Which key of a node failed validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidKey {
-    pub key: &'static str,
+    pub key: NodeKey,
     pub error: IdError,
 }
 
 impl Node {
     /// Stable accessibility key of this node.
-    pub const fn key(&self) -> &'static str {
+    pub fn key(&self) -> &str {
         match self {
             Self::Column { key, .. }
             | Self::Heading { key, .. }
@@ -335,6 +429,8 @@ impl Node {
             | Self::Row { key, .. }
             | Self::Section { key, .. }
             | Self::Tabs { key, .. }
+            | Self::Head { key, .. }
+            | Self::NavList { key, .. }
             | Self::Badge { key, .. }
             | Self::TextInput { key, .. }
             | Self::ApprovalBanner { key, .. }
@@ -343,14 +439,16 @@ impl Node {
             | Self::Code { key, .. }
             | Self::RasterImage { key, .. }
             | Self::NativeRegion { key } => key,
+            Self::Component(component) => component.part().key(),
         }
     }
 
     /// Accessibility role of this node.
-    pub const fn role(&self) -> Role {
+    pub fn role(&self) -> Role {
         match self {
             Self::Column { .. } => Role::Group,
-            Self::Heading { .. } => Role::Heading,
+            Self::Heading { .. } | Self::Head { .. } => Role::Heading,
+            Self::NavList { .. } => Role::List,
             Self::Text { .. } | Self::Code { .. } => Role::Text,
             Self::Notice { .. } => Role::Status,
             Self::Alert { .. } => Role::Alert,
@@ -365,6 +463,7 @@ impl Node {
             Self::Badge { .. } => Role::Status,
             Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
             Self::RasterImage { .. } => Role::Img,
+            Self::Component(component) => component.part().role(),
         }
     }
 
@@ -373,7 +472,18 @@ impl Node {
         match self {
             Self::Column { children, .. } | Self::Row { children, .. } | Self::Section { children, .. } => children,
             Self::VirtualList { items, .. } => items,
+            Self::Component(component) => component.part().nodes(),
             _ => &[],
+        }
+    }
+
+    /// The nodes this node contains, in order, to change them.
+    pub fn children_mut(&mut self) -> &mut [Node] {
+        match self {
+            Self::Column { children, .. } | Self::Row { children, .. } | Self::Section { children, .. } => children,
+            Self::VirtualList { items, .. } => items,
+            Self::Component(component) => component.part_mut().nodes_mut(),
+            _ => &mut [],
         }
     }
 
@@ -385,6 +495,32 @@ impl Node {
         self.children().iter().find_map(|child| child.find(key))
     }
 
+    /// The component keyed `key`, if it is a `C`: `page.component::<Button>("settings/save")`.
+    pub fn component<'a, C>(&'a self, key: &str) -> Option<&'a C>
+    where
+        &'a C: TryFrom<&'a Node>,
+    {
+        self.find(key).and_then(|node| node.try_into().ok())
+    }
+
+    /// Shows what the input method is composing after the text of the editable field keyed `field`.
+    pub fn show_composition(&mut self, field: &str, composition: &str) {
+        if self.key() != field {
+            return self.children_mut().iter_mut().for_each(|child| child.show_composition(field, composition));
+        }
+        match self {
+            Self::Textbox { preedit, .. } => *preedit = Some(composition.to_owned()),
+            // A field that shows a placeholder has no place for a composition, so it is drawn as the text box
+            // it is while something is typed.
+            Self::TextInput { key, label_message, value, editable: true, .. } => {
+                let (key, message, value) = (*key, *label_message, std::mem::take(value));
+                *self = Self::Textbox { key, message, value, preedit: Some(composition.to_owned()) };
+            }
+            Self::Component(component) => component.part_mut().compose(composition),
+            _ => {}
+        }
+    }
+
     /// Checks every accessibility key, message key and command id in the tree, that accessibility
     /// keys are unique and that a picture has the bytes of its pixels.
     pub fn validate(&self) -> Result<(), InvalidKey> {
@@ -392,25 +528,25 @@ impl Node {
         self.validate_into(&mut seen)
     }
 
-    fn validate_into(&self, seen: &mut std::collections::BTreeSet<&'static str>) -> Result<(), InvalidKey> {
+    fn validate_into<'a>(&'a self, seen: &mut std::collections::BTreeSet<&'a str>) -> Result<(), InvalidKey> {
+        let invalid = |key: &str, error| InvalidKey { key: NodeKey::Owned(key.to_owned()), error };
         let key = self.key();
-        A11yNodeKey::new(key).map_err(|error| InvalidKey { key, error })?;
+        A11yNodeKey::new(key).map_err(|error| invalid(key, error))?;
         if !seen.insert(key) {
-            return Err(InvalidKey { key, error: IdError::Malformed });
+            return Err(invalid(key, IdError::Malformed));
         }
-        let check_message = |message: &'static str| {
-            I18nKey::new(message).map(|_| ()).map_err(|error| InvalidKey { key: message, error })
-        };
-        let check_command = |command: &'static str| {
-            CommandId::new(command).map(|_| ()).map_err(|error| InvalidKey { key: command, error })
-        };
+        let check_message =
+            |message: &'static str| I18nKey::new(message).map(|_| ()).map_err(|error| invalid(message, error));
+        let check_command =
+            |command: &'static str| CommandId::new(command).map(|_| ()).map_err(|error| invalid(command, error));
+        let check_label = |label: &ChoiceLabel| label.message_key().map_or(Ok(()), check_message);
         let check_choices = |choices: &[Choice]| {
             choices.iter().try_for_each(|choice| {
-                A11yNodeKey::new(choice.key).map_err(|error| InvalidKey { key: choice.key, error })?;
+                A11yNodeKey::new(choice.key).map_err(|error| invalid(choice.key, error))?;
                 choice.message_key().map_or(Ok(()), check_message)
             })
         };
-        let check_children = |children: &[Node], seen: &mut std::collections::BTreeSet<&'static str>| {
+        let check_children = |children: &'a [Node], seen: &mut std::collections::BTreeSet<&'a str>| {
             children.iter().try_for_each(|child| child.validate_into(seen))
         };
         match self {
@@ -436,10 +572,23 @@ impl Node {
                 check_message(label_message)?;
                 check_choices(tabs)
             }
-            Self::Badge { label, .. } => match label {
-                ChoiceLabel::Message(message) => check_message(message),
-                ChoiceLabel::Text(_) => Ok(()),
-            },
+            Self::Badge { label, .. } => check_label(label),
+            Self::Head { title, buttons, .. } => {
+                check_label(title)?;
+                buttons.iter().try_for_each(|button| {
+                    A11yNodeKey::new(button.key).map_err(|error| invalid(button.key, error))?;
+                    check_message(button.message)?;
+                    check_command(button.command)
+                })
+            }
+            Self::NavList { label_message, entries, .. } => {
+                check_message(label_message)?;
+                entries.iter().try_for_each(|entry| {
+                    let own = entry.key.map(|key| A11yNodeKey::new(key).map_err(|error| invalid(key, error)));
+                    own.transpose()?;
+                    check_label(&entry.label)
+                })
+            }
             Self::TextInput { label_message, placeholder_message, .. } => {
                 check_message(label_message)?;
                 check_message(placeholder_message)
@@ -454,7 +603,7 @@ impl Node {
                 // The mounted window must lie inside the list it claims to be part of.
                 let end = viewport_start.checked_add(items.len());
                 if end.is_none_or(|end| end > *total_count) {
-                    return Err(InvalidKey { key, error: IdError::Malformed });
+                    return Err(invalid(key, IdError::Malformed));
                 }
                 check_children(items, seen)
             }
@@ -464,9 +613,27 @@ impl Node {
             }
             Self::RasterImage { width, height, rgba, .. } => {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());
-                if fits { Ok(()) } else { Err(InvalidKey { key, error: IdError::Malformed }) }
+                if fits { Ok(()) } else { Err(invalid(key, IdError::Malformed)) }
             }
             Self::NativeRegion { .. } => Ok(()),
+            Self::Component(component) => {
+                let mut checked = Ok(());
+                component.part().facts(&mut |fact| {
+                    let next = match fact {
+                        Fact::Words(words) => words.and_then(ChoiceLabel::message_key).map_or(Ok(()), check_message),
+                        Fact::Sends(Some(UiIntent::Command(command))) => check_command(command),
+                        Fact::Sends(Some(UiIntent::Choose { listbox, .. })) => {
+                            A11yNodeKey::new(listbox).map(|_| ()).map_err(|error| invalid(listbox, error))
+                        }
+                        Fact::Sends(Some(UiIntent::Placed { .. }) | None) => Ok(()),
+                    };
+                    if checked.is_ok() {
+                        checked = next;
+                    }
+                });
+                checked?;
+                check_children(self.children(), seen)
+            }
         }
     }
 }
@@ -551,6 +718,11 @@ impl DesignTokens {
     }
 }
 
+/// The page in the README is one that compiles.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -596,6 +768,6 @@ mod tests {
                 Node::Text { key: "dup/a", text: String::new() },
             ],
         };
-        assert_eq!(duplicate.validate().unwrap_err(), InvalidKey { key: "dup/a", error: IdError::Malformed });
+        assert_eq!(duplicate.validate().unwrap_err(), InvalidKey { key: "dup/a".into(), error: IdError::Malformed });
     }
 }

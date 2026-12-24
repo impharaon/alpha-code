@@ -169,7 +169,7 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
     // #1994:主题由 main 核实,不依赖本进程的搜索缓存;核实不了就不写(时间线卡显示「来源待核实」)。#2000:与审批卡同一份安装计划。
     const subject = ref.kind === "created" && !ref.draft.name.trim() ? undefined
       : (await resolveHubInstallAsk({ tool: action, input: ref.kind === "created" ? { ...ref.draft, ...input, scope } : { ...input, id: ref.id, scope } }, true, bridge.resolveInstallSubject, directory))?.subject
-    // 进度更新原样成为工具状态的 metadata(core session/runner/publish-llm-event.ts progress),所以是扁平的键,时间线直接读。
+    // 进度更新原样成为工具状态的 metadata(core session/runner/publish-stream-event.ts progress),所以是扁平的键,时间线直接读。
     await ctx.progress({ ...(subject ? { install: subject } : {}), stage: "awaiting-approval" })
     // #2000 R2 #1:批准的那张卡(等审批期间换过内容就是换过之后的那张)才是要装的;时间线跟着写它,main 只装与它对得上的那份。
     const approved = (await askInstall({ sessionID: ctx.sessionID, messageID: ctx.messageID, id: ctx.id })) ?? undefined

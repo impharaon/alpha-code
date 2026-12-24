@@ -40,7 +40,8 @@ impl ComposedHost {
     /// Builds the host. It holds everything it needs of the composition.
     pub fn desktop_host(self, config: HostConfig) -> DesktopHost {
         let host = self.composition.desktop_host(config, self.environment);
-        host.answer_launches(self.instance);
+        // Refused only for another data root than the one this was composed for, and it was compared then.
+        host.answer_launches(self.instance).ok();
         host
     }
 }

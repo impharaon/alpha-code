@@ -414,7 +414,6 @@ fn installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing() {
     let root = TempRoot::new("g7-idle-packages", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     // The user's own key: no part of this run needs an account or the network.
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     outside.engine.registers(&[(BYOK, "deepseek-chat")]);
     let mut installed = 0;
     for count in [0, 10, 50, 100] {
@@ -681,7 +680,6 @@ fn kept(host: &DesktopHost, window: WindowId, package: &PackageKey) -> Kept {
 fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     let root = TempRoot::new("g7-idle-engine", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
@@ -733,7 +731,6 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
 fn a_chat_and_a_scheduled_run_share_one_engine_that_ends_when_both_are_done() {
     let root = TempRoot::new("g7-shared-engine", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
@@ -773,7 +770,6 @@ fn a_chat_and_a_scheduled_run_share_one_engine_that_ends_when_both_are_done() {
 fn an_end_of_an_earlier_engine_or_one_already_known_leaves_the_running_turn_its_engine() {
     let root = TempRoot::new("g7-turn-owner", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
@@ -886,7 +882,6 @@ fn a_stop_that_runs_out_of_time_is_quarantined_and_never_replaced_until_its_end_
 fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_confirmed() {
     let root = TempRoot::new("g7-wedged-quit", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     outside.engine.registers(&[(BYOK, "deepseek-chat")]);
     let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
     // A disk that never answers a commit. The watchdog only ends a test that hangs on it.
@@ -1380,7 +1375,7 @@ fn another_window_shares_the_host_and_either_may_close() {
     let shell = others(&host).remove(0);
     let second = shell.window();
     assert!(host.window(first).unwrap().theme.is_some());
-    assert_eq!(host.window(second).unwrap().theme, host.window(first).unwrap().theme);
+    assert_eq!(host.window(second).unwrap().theme, None, "the switch was of the first window only");
     let mut rt = shell.headless(VIEWPORT, Env::new(false, 2.0));
     rt.frame(0.0);
     host.flush_background();

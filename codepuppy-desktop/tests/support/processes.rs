@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use codepuppy_platform::{HostTarget, host_target};
 
 /// What a program started by a test may not reach on macOS: the window server, so that it never shows a
-/// window to whoever sits at this computer or takes the focus from them, and their key chain.
-pub const NO_SCREEN: &str = r#"(version 1)(allow default)(deny mach-lookup (global-name-regex #"(?i)windowserver|launchservices|coreservicesd|dock|appleevents|securityd|securityserver"))"#;
+/// window to whoever sits at this computer or takes the focus from them, and their key chain. It may ask the
+/// system what runs, as it does without this.
+pub const NO_SCREEN: &str = r#"(version 1)(allow default)(deny mach-lookup (global-name-regex #"(?i)windowserver|launchservices|coreservicesd|dock|appleevents|securityd|securityserver"))(allow process-exec (with no-sandbox) (literal "/bin/ps"))"#;
 
 /// How long a launch may take to end by itself. One that opened a second host does not.
 pub const ENDS_WITHIN: Duration = Duration::from_secs(20);

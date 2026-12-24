@@ -18,6 +18,7 @@ import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-com
 import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { engineAuthorization, withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
 import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
+import { pluginsLoaded } from "../shared/engine-plugins-loaded"
 
 const sandbox = engineSandbox()
 const PASSWORD = "cp-l5-engine-host"
@@ -161,16 +162,39 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     expect(raw.status).toBe(401)
   }, 30_000)
 
+  test("上游新带来、我们不用的推送与共享值接口不开放:监听端口与进程内 fetch 都是 404,换写法也一样;别的接口照常", async () => {
+    const { engine, published } = await start("closed-routes")
+    const { UPSTREAM_ROUTES } = await import("../../../ext/host/shared/upstream-routes")
+    const closed = UPSTREAM_ROUTES.filter((group) => group.state === "closed").flatMap((group) => group.routes)
+    expect(closed.length).toBeGreaterThan(0)
+    const ask = async (method: string, path: string) => {
+      const init = { method, headers: { "content-type": "application/json" }, ...(method === "GET" || method === "DELETE" ? {} : { body: "{}" }) }
+      const outside = await fetch(engine.url + path, { ...init, headers: { ...init.headers, authorization: engineAuthorization(PASSWORD) } })
+      return [outside.status, (await published(new Request("http://codepuppy-sidecar.invalid" + path, init))).status]
+    }
+    for (const route of closed) {
+      const [method, path] = route.split(" ") as [string, string]
+      expect({ route, status: await ask(method, path.replace(/:\w+/g, "x")) }).toEqual({ route, status: [404, 404] })
+    }
+    for (const path of ["/API/Experimental/Push", "/api//experimental/push/", "/api/experimental/%70ush?x=1"])
+      expect({ path, status: await ask("GET", path) }).toEqual({ path, status: [404, 404] })
+    expect(await ask("GET", "/api/experimental/flag")).toEqual([200, 200])
+  }, 30_000)
+
   test("配置只经选项对象进引擎:只设进环境变量 OPENCODE_CONFIG_CONTENT 的 agent 引擎看不见,放进 config.content 的看得见", async () => {
     const agent = (name: string) => JSON.stringify({ agents: { [name]: { description: name, mode: "primary" } } })
     process.env.OPENCODE_CONFIG_CONTENT = agent("cp-l5-env-only")
     try {
       const { published, slot } = await start("config-channel", agent("cp-l5-options"))
-      const response = await published(
-        new Request("http://codepuppy-sidecar.invalid/api/agent", {
-          headers: { "x-opencode-directory": encodeURIComponent(slot.projectDirectory) },
-        }),
-      )
+      const read = (path: string) =>
+        published(
+          new Request(`http://codepuppy-sidecar.invalid${path}`, {
+            headers: { "x-opencode-directory": encodeURIComponent(slot.projectDirectory) },
+          }),
+        )
+      // 2.6.7 起刚起来的引擎先答空清单,插件装完才有 agent;生产读一次的地方也先问这一句。
+      await pluginsLoaded(async () => (await read("/api/plugin")).json())
+      const response = await read("/api/agent")
       expect(response.status).toBe(200)
       const body = JSON.stringify(await response.json())
       expect(body).toContain("cp-l5-options")

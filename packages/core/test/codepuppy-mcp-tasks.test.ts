@@ -10,29 +10,29 @@ import { ConfigMCP } from "@opencode/schema/config/mcp"
 import { Document, Info } from "@opencode/schema/config"
 import { ID, type Payload } from "@opencode/schema/event"
 import { Session } from "@opencode/schema/session"
-import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
-import { LayerNode } from "@opencode/util/effect/layer-node"
 import { isRecord } from "@opencode/util/record"
 import { Effect, Layer, Schedule, Stream } from "effect"
-import { ChildProcessSpawner } from "effect/process/ChildProcessSpawner"
 import z from "zod"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { ConfigMcpPlugin } from "@opencode/core/config/plugin/mcp"
 import { Credential } from "@opencode/core/credential"
-import { Environment } from "@opencode/core/environment/index"
 import { Form } from "@opencode/core/form"
 import { Integration } from "@opencode/core/integration"
 import { Location } from "@opencode/core/location"
 import { Mcp } from "@opencode/core/mcp/index"
 import { Permission } from "@opencode/core/permission"
-import { McpPool } from "@opencode/core/mcp/pool"
 import { McpTasks } from "@opencode/core/mcp/tasks"
 import { mcpRuntimes, onMcpRuntimeEvent, type McpRuntimeEvent } from "@opencode/util/codepuppy-mcp-runtime"
 import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
 import { State } from "@opencode/core/state"
 import { registerIntegrationPolicy } from "./fixture/policy"
+import { hostedEngine } from "./fixture/codepuppy-bootstrap"
+import { mcpServices } from "./fixture/codepuppy-mcp-services"
+import { hostEnvironmentLayer } from "./fixture/environment"
+
+hostedEngine()
 
 const STAMP = "2026-12-02T00:00:00Z"
 const head = <S extends McpTasks.TaskStatus>(taskId: string, status: S) => ({ taskId, status, createdAt: STAMP, lastUpdatedAt: STAMP, ttlMs: null, pollIntervalMs: 5 })
@@ -118,14 +118,6 @@ const inScope =
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.flatMap(Layer.build(layer), (context) => Effect.provide(effect, context))
 
-const hostEnvironmentLayer = Layer.effect(
-  Environment.Service,
-  Effect.gen(function* () {
-    const driver = Environment.makeLocalDriver(yield* ChildProcessSpawner)
-    return Environment.Service.of({ files: Environment.makeFiles(driver), spawner: driver.spawner })
-  }),
-).pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)))
-
 type Published = { type: string; data: unknown }
 function mcpLayer(url: string, published: Published[], permission?: Layer.Layer<Permission.Service>) {
   const unused = () => Effect.die("unused integration service")
@@ -146,7 +138,7 @@ function mcpLayer(url: string, published: Published[], permission?: Layer.Layer<
     Layer.provideMerge(Form.layer),
     Layer.provide(
       Layer.mergeAll(
-        McpPool.layer.pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+        mcpServices,
         Config.testLayer([
           new Document({ type: "document", info: new Info({ policies: [], mcp: new ConfigMCP.Info({ servers: { worker: config } }) }) }),
         ]),
@@ -172,7 +164,7 @@ function mcpLayer(url: string, published: Published[], permission?: Layer.Layer<
         Layer.mock(Integration.Service, {
           revision: () => 0,
           transform: () => Effect.succeed({ dispose: Effect.void }),
-          connection: { active: unused, resolve: unused, key: unused, external: unused, activate: unused, update: unused, remove: unused, status: unused },
+          connection: { active: unused, resolve: unused, key: unused, external: unused, activate: unused, remove: unused, status: unused },
           oauth: { connect: unused, status: unused, complete: unused, cancel: unused },
           command: { connect: unused, status: unused, cancel: unused },
         }),

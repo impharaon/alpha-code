@@ -2,7 +2,7 @@
 // 模型流:读到完整的 `[DONE]` 事件之后连接回池,收尾不多等,续读有上限;`[DONE]` 之前放手照旧立刻断。
 // 其余调用方(远程 MCP 的两种传输、网页抓取)看到的必须与原生 fetch 一样:只靠中止信号收尾时读取立刻以中止原因失败,
 // 共用一条信号的请求读完正文后不留监听器,普通 SSE 里夹着的 `[DONE]` 行不算模型结束。
-// 模型请求路径照引擎原样拼:core 的 requestExecutor 节点 + `httpFetch.replace(fetchLayer(fetch))`(packages/server/src/routes.ts),
+// 模型请求路径照引擎原样拼:core 的 aiClient 节点(引擎跑一步时用的就是它)+ `httpFetch.replace(fetchLayer(fetch))`(packages/server/src/routes.ts),
 // 模型取 deepseek-byok 用的原生包 `@opencode/ai/providers/openai-compatible`;对端是真套接字上的桩,由用例决定何时结束响应体。
 // 每个底层响应体外面套一层只记结局的观察层(eof / cancel / error),续读上限由用例手动触发,不用睡眠排先后,不赛 2 s 计时器。
 import { afterAll, afterEach, beforeAll, describe, expect, jest, test } from "bun:test"
@@ -10,8 +10,10 @@ import * as http from "node:http"
 import type { AddressInfo, Socket } from "node:net"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { fetchLayer, httpFetch } from "@opencode/util/effect/app-node-platform"
-import { requestExecutor } from "@opencode/core/effect/app-node-platform"
-import { AI } from "../../../ai/src/index.ts"
+import { aiClient } from "@opencode/core/effect/app-node-platform"
+import { Effect, ManagedRuntime, Stream } from "effect"
+import { ai as calls } from "../../../ai/src/effect.ts"
+import { Message } from "../../../ai/src/schema/index.ts"
 import { model as openAICompatibleModel } from "../../../ai/src/providers/openai-compatible.ts"
 import { keepAliveFetch, STREAM_DRAIN_BOUND_MS, type DrainBound, type OutboundFetch } from "../../../ext/host/main/keepalive-fetch"
 import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
@@ -153,9 +155,16 @@ afterAll(async () => {
 const baseURL = () => `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`
 const model = () => openAICompatibleModel("deepseek-flash", { provider: "deepseek-byok", apiKey: "test-key-not-a-secret", baseURL: baseURL() })
 
-/** 引擎的请求路径:core 的 requestExecutor,fetch 由嵌入方选项给。 */
-const engineClient = (fetch: OutboundFetch) =>
-  AI.make({ layer: LayerNode.compile(requestExecutor, { replacements: [httpFetch.replace(fetchLayer(fetch))] }) })
+/** 引擎的请求路径:core 的 aiClient,fetch 由嵌入方选项给。取消与引擎一样是打断正在跑的那一步。 */
+function engineClient(fetch: OutboundFetch) {
+  const runtime = ManagedRuntime.make(LayerNode.compile(aiClient, { replacements: [httpFetch.replace(fetchLayer(fetch))] }))
+  return {
+    text: async (prompt: string) => Message.text((await runtime.runPromise(calls.generate({ model: model(), prompt }))).message),
+    stream: (prompt: string, onEvent: (type: string) => void, signal: AbortSignal) =>
+      runtime.runPromise(Stream.runForEach(calls.stream({ model: model(), prompt }), (event) => Effect.sync(() => onEvent(event.type))), { signal }),
+    dispose: () => runtime.dispose(),
+  }
+}
 
 /** 直接当 fetch 用(远程 MCP 的传输、网页抓取就是这么用的)。 */
 const post = (fetch: OutboundFetch, signal?: AbortSignal) => fetch(`${baseURL()}/endpoint`, { method: "POST", body: "{}", ...(signal ? { signal } : {}) })
@@ -178,14 +187,14 @@ describe("引擎的模型请求:读到 [DONE] 之后连接回池", () => {
     const drain = manualBound()
     const ai = engineClient(keepAliveFetch({ fetch: observed.fetch, drainBound: drain.bound }))
     try {
-      expect((await ai.generate({ model: model(), prompt: "step 1" })).text).toBe("ok")
+      expect(await ai.text("step 1")).toBe("ok")
       // 收尾已落到消费方,响应体还开着:后台在续读,没有取消
       expect(observed.bodies[0]!.outcome()).toBe("reading")
       expect(drain.armed).toHaveLength(1)
       ends.shift()!() // 服务端单独写分块终止符
       expect(await observed.bodies[0]!.settled).toBe("eof")
       await drain.disarmed[0] // 续读读到结尾自己撤销了计时
-      expect((await ai.generate({ model: model(), prompt: "step 2" })).text).toBe("ok")
+      expect(await ai.text("step 2")).toBe("ok")
       ends.shift()!()
       expect(await observed.bodies[1]!.settled).toBe("eof")
     } finally {
@@ -200,11 +209,11 @@ describe("引擎的模型请求:读到 [DONE] 之后连接回池", () => {
     const observed = observedFetch()
     const ai = engineClient(observed.fetch)
     try {
-      await ai.generate({ model: model(), prompt: "step 1" })
+      await ai.text("step 1")
       expect(await stateAfterTick(observed.bodies[0]!.settled)).toBe("fulfilled")
       expect(observed.bodies[0]!.outcome()).toBe("cancel")
       ends.shift()!()
-      await ai.generate({ model: model(), prompt: "step 2" })
+      await ai.text("step 2")
     } finally {
       await ai.dispose()
     }
@@ -217,7 +226,7 @@ describe("引擎的模型请求:读到 [DONE] 之后连接回池", () => {
     const drain = manualBound()
     const ai = engineClient(keepAliveFetch({ fetch: observed.fetch, drainBound: drain.bound }))
     try {
-      expect((await ai.generate({ model: model(), prompt: "hi" })).text).toBe("ok")
+      expect(await ai.text("hi")).toBe("ok")
       expect(observed.bodies[0]!.outcome()).toBe("reading")
       expect(drain.armed).toHaveLength(1)
       drain.armed[0]!() // 上限到点
@@ -236,13 +245,11 @@ describe("引擎的模型请求:读到 [DONE] 之后连接回池", () => {
     const abort = new AbortController()
     try {
       const events: string[] = []
-      const consume = async () => {
-        for await (const event of ai.stream({ model: model(), prompt: "hi" }, { signal: abort.signal })) {
-          events.push(event.type)
-          if (event.type === "text-delta") abort.abort()
-        }
-      }
-      await expect(consume()).rejects.toThrow()
+      const consumed = ai.stream("hi", (type) => {
+        events.push(type)
+        if (type === "text-delta") abort.abort()
+      }, abort.signal)
+      await expect(consumed).rejects.toThrow()
       expect(events).toContain("text-delta")
       expect(await observed.bodies[0]!.settled).toBe("cancel")
       expect(drain.armed).toHaveLength(0)

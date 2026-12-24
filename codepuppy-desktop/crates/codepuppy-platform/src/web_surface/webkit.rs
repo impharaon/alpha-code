@@ -4,7 +4,7 @@
 //! This is the only module of the crate that uses `unsafe`: the system's web view has no other interface.
 //! Three rules hold for all of it, and each block says what else it relies on.
 //! - **Main thread.** AppKit and WebKit are used there only. Orders come through the main queue, WebKit
-//!   calls its delegates on the main thread, and [`host`] looks where it is. Only [`draws`],
+//!   calls its delegates on the main thread, and [`host`] looks where it is. Only [`draws`], [`storage`],
 //!   [`application_runs`] and [`give`] run elsewhere, and they touch no view.
 //! - **Messages.** Every message goes to an object of the class that documents it, with the argument and
 //!   result types of the macOS 13.3 SDK or newer. What needs a newer system is asked for in [`draws`]
@@ -18,6 +18,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
@@ -60,6 +61,11 @@ const UNPLACED: NSSize = NSSize { width: 800.0, height: 480.0 };
 unsafe extern "C" {
     /// The application object, once the shell made it.
     static NSApp: *mut AnyObject;
+}
+
+#[link(name = "Foundation", kind = "framework")]
+unsafe extern "C" {
+    fn NSHomeDirectory() -> *mut AnyObject;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -262,6 +268,25 @@ fn is_removed(store: StoreId) -> bool {
             _ => return false,
         }
     }
+}
+
+/// The folder with every storage of this application: the system names it after the bundle or, for a program
+/// without one, after the process.
+pub(super) fn storage() -> Option<PathBuf> {
+    autoreleasepool(|| {
+        // SAFETY: what is asked is an object or null, messages to null answer null, and all of it may be
+        // asked on any thread. The strings are copied before the pool ends.
+        let (home, name) = unsafe {
+            let bundle: *mut AnyObject = msg_send![class(c"NSBundle")?, mainBundle];
+            let mut name = read(msg_send![bundle, bundleIdentifier]);
+            if name.is_empty() {
+                let process: *mut AnyObject = msg_send![class(c"NSProcessInfo")?, processInfo];
+                name = read(msg_send![process, processName]);
+            }
+            (read(NSHomeDirectory()), name)
+        };
+        (!home.is_empty() && !name.is_empty()).then(|| PathBuf::from(home).join("Library/WebKit").join(name))
+    })
 }
 
 fn remove(store: StoreId, done: mpsc::Sender<bool>) {

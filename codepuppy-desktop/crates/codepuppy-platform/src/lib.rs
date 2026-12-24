@@ -20,11 +20,13 @@ pub mod packaging;
 pub mod process;
 pub mod proxy;
 pub mod pty;
+pub mod redaction;
 pub mod release_manifest;
 pub mod repository;
 pub mod signature;
 pub mod single_instance;
 mod subprocess;
+pub mod system;
 pub mod wake;
 pub mod web_surface;
 
@@ -77,7 +79,8 @@ pub use release_manifest::{
 pub use repository::VersionControl;
 pub use signature::{CatalogSignatureVerifier, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES, ed25519_spki_der};
 pub use single_instance::{
-    HandedLaunch, InstanceClaim, PendingLaunch, RootOwnership, RunningInstance, claim_instance, claim_root,
+    ArrivedLaunch, HandedLaunch, InstanceClaim, LaunchReceipt, PendingLaunch, RootOwnership, RunningInstance,
+    claim_instance, claim_root,
 };
 pub use wake::{DEFAULT_WAKE_THRESHOLD, WakeDetector};
 pub use web_surface::{

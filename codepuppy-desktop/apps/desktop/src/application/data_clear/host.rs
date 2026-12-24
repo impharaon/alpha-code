@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 use codepuppy_workspace::WipeAuthorization;
 
 use super::steps::{ClearedDomains, ClearedRoot, Emptied, Running};
-use super::{
-    Around, CLEAR_FAILED, ClearDone, ClearEffect, ClearReceipt, ClearScope, ClearTicket, StepEnded, TERMINALS_WITHIN,
-};
+use super::{Around, ClearDone, ClearEffect, ClearReceipt, ClearScope, ClearTicket, Left, StepEnded, TERMINALS_WITHIN};
 use crate::application::*;
 use crate::runtime::ResourceKind;
 
@@ -25,19 +23,25 @@ impl HostCore {
     /// Starts the clear `window` pressed for and returns at once.
     pub(in crate::application) fn press_clear(&mut self, window: WindowId, level: ClearLevel) -> Result<(), HostError> {
         self.kernel.lanes.engine.has_room()?;
-        let data = level == ClearLevel::Data;
-        let running = Running {
-            engine: self.server.engine().cloned(),
-            pty: self.workspace.terminals().cloned().filter(|_| data),
-            answers: data.then(|| self.cloud.answering().shut()),
-        };
+        let answers = (level == ClearLevel::Data).then(|| self.cloud.answering().shut());
+        let running = Running { answers, ..self.running(level) };
         let step =
             self.data_clear.clear.press(window, level, running, (self.kernel.clock.monotonic(), Instant::now()))?;
-        // A prompt that waits for an engine is not sent: its draft stays, and no engine is held for it.
-        self.conversation.drop_starting();
+        // A message that waits is not sent: its draft stays, and no engine is held for it.
+        self.take_back_sends(|_| true);
         self.kernel.redraw();
         self.do_for_clear(vec![step]);
         Ok(())
+    }
+
+    /// What may write to the data root and has to end before a clear of `level` removes anything.
+    fn running(&self, level: ClearLevel) -> Running {
+        Running {
+            engine: self.server.engine().cloned(),
+            ownership: self.root_ownership(),
+            pty: self.workspace.terminals().cloned().filter(|_| level == ClearLevel::Data),
+            answers: None,
+        }
     }
 
     /// A step of a pressed clear ended, or its worker did.
@@ -53,6 +57,10 @@ impl HostCore {
         self.data_clear.clear.settle(receipt, &around, &mut effects);
         self.kernel.redraw();
         self.do_for_clear(effects);
+        if !self.data_clear.is_running() {
+            // What waited for the end of the clear goes on.
+            self.models_known();
+        }
     }
 
     fn do_for_clear(&mut self, effects: Vec<ClearEffect>) {
@@ -60,6 +68,7 @@ impl HostCore {
             match effect {
                 ClearEffect::Quiesce(step) => self.queue_clear(step.ticket, move || step.run()),
                 ClearEffect::Leave { again } => self.leave_data_root(again),
+                ClearEffect::Return => self.return_to_data_root(),
                 ClearEffect::Wipe(step) => {
                     let mut alone = true;
                     if step.level == ClearLevel::Data {
@@ -73,12 +82,19 @@ impl HostCore {
                     self.data_clear.clear.wipe_queued(ticket, alone.then_some(self.kernel.submitted));
                 }
                 ClearEffect::WipeHere { leave, running } => {
-                    // Whoever is still signed in goes with the files, and what other lanes did for them
-                    // is not shown any more once it arrives.
-                    if let Some(account) = self.account.service() {
-                        account.forget_all_credentials();
+                    if running.end(Instant::now()) {
+                        // Whoever is still signed in goes with the files, and what other lanes did for them
+                        // is not shown any more once it arrives.
+                        if let Some(account) = self.account.service() {
+                            account.forget_all_credentials();
+                        }
+                        self.clear_here(leave, false).ok();
+                    } else {
+                        // Part of it may be gone already, and the rest stays while something may write.
+                        self.data_clear.clear.finish(leave, false).ok();
+                        let left = self.cleared_root().read();
+                        self.show_what_is_left(Some(left));
                     }
-                    self.clear_here(leave, false, false).ok();
                     drop(running);
                 }
                 ClearEffect::Show { domains, running } => {
@@ -87,6 +103,7 @@ impl HostCore {
                 }
                 ClearEffect::Tell(window, error) => {
                     // Said whoever is signed in by now: the clear was asked for by the window.
+                    let error = error.unwrap_or_else(|| self.data_clear.clear.failure());
                     self.windows.tell(window, error);
                 }
             }
@@ -106,7 +123,7 @@ impl HostCore {
         let step = Job::on(LaneName::Engine, step).asked_in(ticket.window()).within(&[]).lost_untold();
         let queued = self.submit(step.if_lost(move |_, _, effects| effects.settle(ClearDone::Step(ticket.lost()))));
         if queued.is_err() {
-            self.clear_step_ended(ClearReceipt { ticket, ended: StepEnded::Lost(CLEAR_FAILED) });
+            self.clear_step_ended(ClearReceipt { ticket, ended: StepEnded::Lost(None) });
         }
     }
 
@@ -119,25 +136,18 @@ impl HostCore {
             || self.server.engine().is_some_and(|engine| !engine.registry().is_dormant(ResourceKind::Engine))
     }
 
-    /// Does on this thread what `leave` allows. `credentials_gone` is whether the credentials went,
-    /// `quiet` whether nothing could write any more; only then are terminals waited for. Off the frame
-    /// only, or without a worker to do it.
-    fn clear_here(
-        &mut self,
-        leave: WipeAuthorization,
-        credentials_gone: bool,
-        quiet: bool,
-    ) -> Result<ClearPhase, HostError> {
+    /// Does on this thread what `leave` allows, once nothing could write any more. `is_done` is whether the
+    /// clear is over with that: whether the credentials went, and nobody lost sight of it before. Off the
+    /// frame only, or without a worker to do it.
+    fn clear_here(&mut self, leave: WipeAuthorization, is_done: bool) -> Result<ClearPhase, HostError> {
         let (done, domains) = if leave.level() == ClearLevel::Credentials {
-            (credentials_gone, None)
+            (is_done, None)
         } else {
             // What was begun since the windows forgot the rest.
             self.leave_data_root(true);
-            let until = Instant::now() + if quiet { TERMINALS_WITHIN } else { Duration::ZERO };
-            let terminals_ended = self.workspace.terminals().is_none_or(|pty| pty.shutdown(until) == 0);
             self.reopen_extensions(self.extensions.source().unopened());
             let Emptied { removed, domains } = self.cleared_root().empty(&leave);
-            (removed && terminals_ended && quiet, Some(domains))
+            (removed && is_done, Some(domains))
         };
         let phase = self.data_clear.clear.finish(leave, done)?;
         self.show_what_is_left(domains);
@@ -147,6 +157,7 @@ impl HostCore {
     /// Shows every window what a clear left and tells every subscriber of the account. Reads and writes
     /// no file.
     fn show_what_is_left(&mut self, domains: Option<Box<ClearedDomains>>) {
+        self.data_clear.left = None;
         self.sign_in_cleared();
         if let Some(domains) = domains {
             self.show_cleared(*domains);
@@ -161,12 +172,27 @@ impl HostCore {
     /// what was written beside, the chats of that go with it and nothing that was typed.
     fn leave_data_root(&mut self, again: bool) {
         self.kernel.root_emptied();
-        self.conversation.cleared(again);
-        if again {
+        let chats = self.conversation.cleared(again);
+        self.data_clear.left = if again {
             self.windows.values_mut().for_each(WindowState::leave_session);
+            None
         } else {
             self.workspaces_cleared();
-            self.windows.values_mut().for_each(WindowState::reset_after_data_clear);
+            let ids = self.windows.ids();
+            let windows = self.windows.values_mut().map(WindowState::reset_for_data_clear);
+            Some(Left { chats, windows: ids.into_iter().zip(windows).collect() })
+        };
+        self.kernel.redraw();
+    }
+
+    /// Nothing of the data root was removed after [`Self::leave_data_root`]: its windows and chats go on.
+    fn return_to_data_root(&mut self) {
+        let Some(Left { chats, windows }) = self.data_clear.left.take() else { return };
+        self.conversation.returned(chats);
+        for (window, left) in windows {
+            if let Some(state) = self.windows.get_mut(&window) {
+                state.return_after_data_clear(left);
+            }
         }
         self.kernel.redraw();
     }
@@ -220,15 +246,13 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let generation = core.data_clear.clear.coordinator.begin(level, core.kernel.clock.monotonic(), deadline_ms)?;
-        if level == ClearLevel::Data {
-            let shut = core.cloud.answering().shut();
-            if !shut.drained(until) {
-                core.data_clear.clear.coordinator.report_failed(generation, ClearSubsystem::EngineSidecars)?;
-                core.kernel.redraw();
-                return Err(CLEAR_FAILED);
-            }
-            core.data_clear.clear.answers_shut = Some(shut);
+        let shut = (level == ClearLevel::Data).then(|| core.cloud.answering().shut());
+        if !shut.as_ref().is_none_or(|shut| shut.drained(until)) {
+            core.data_clear.clear.coordinator.report_failed(generation, ClearSubsystem::EngineSidecars)?;
+            core.kernel.redraw();
+            return Err(core.data_clear.clear.failure());
         }
+        core.data_clear.clear.answers_shut = shut;
         // Every queued settings, memory, policy, approval, automation, extensions and endpoint
         // write lands before the writers count as drained, and every accepted prompt has been
         // handed to the engine, which reports for itself.
@@ -271,7 +295,8 @@ impl DesktopHost {
     /// Wipes once every writer drained: the clear refuses before that. A credentials clear drops
     /// every credential in memory and on disk and starts a new account epoch. A data clear also
     /// removes everything inside the data root, and nothing outside it, then shows every window
-    /// the first-run state: default settings, no memory, no typed drafts.
+    /// the first-run state: default settings, no memory, no typed drafts. Nothing goes while an engine or a
+    /// terminal still runs.
     pub fn complete_clear(&self, generation: ClearGeneration) -> Result<ClearPhase, HostError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
@@ -280,17 +305,27 @@ impl DesktopHost {
         let authorized = core.data_clear.clear.coordinator.authorize_wipe(generation);
         core.data_clear.clear.answer_again();
         let authorization = authorized?;
-        let credentials_gone =
-            core.account.service().is_some_and(|account| account.forget_all_credentials().persisted.is_ok());
         if authorization.level() == ClearLevel::Data {
             // Nothing the windows queued since the clear began may land after the wipe.
             core.finish_settings();
             core.finish_all();
+        }
+        // Whatever runs by now ends first, or nothing goes.
+        if !core.running(authorization.level()).end(Instant::now() + TERMINALS_WITHIN) {
+            let stopped = core.data_clear.clear.coordinator.stopped(authorization, ClearSubsystem::EngineSidecars);
+            let phase = stopped.cloned();
+            core.data_clear.clear.answer_again();
+            core.kernel.redraw();
+            return Ok(phase?);
+        }
+        let credentials_gone =
+            core.account.service().is_some_and(|account| account.forget_all_credentials().persisted.is_ok());
+        if authorization.level() == ClearLevel::Data {
             if let Some(shut) = &core.data_clear.clear.answers_shut {
                 shut.data_root_emptied();
             }
             core.leave_data_root(false);
         }
-        core.clear_here(authorization, credentials_gone, true)
+        core.clear_here(authorization, credentials_gone)
     }
 }

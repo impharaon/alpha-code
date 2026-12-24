@@ -4,6 +4,7 @@
 // `POST /api/rpc/codepuppy.document-preview/convertPdf`,请求体 `{ input }`、成功体 `{ output }`。
 // 回执原样交回调用方(rail-preview-host 的 cacheConverted)再校验 —— 这里不信任,也不解释。
 import { DOCUMENT_PREVIEW_RPC, type ConvertPdfInput } from "../../../util/src/codepuppy-document"
+import { fetchPluginRpc } from "../shared/engine-plugins-loaded"
 
 export type DocumentPreviewServerInfo = { url: string; username: string | null; password: string | null }
 
@@ -23,7 +24,7 @@ export function createDocumentPreviewClient(deps: {
   return async (input: ConvertPdfInput, directory: string, signal: AbortSignal): Promise<unknown> => {
     const server = await deps.awaitServer()
     if (!server?.url) throw new Error("engine unavailable")
-    const response = await doFetch(new URL(documentPreviewRpcRoute, server.url), {
+    const response = await fetchPluginRpc(doFetch, new URL(documentPreviewRpcRoute, server.url), {
       method: "POST",
       headers: {
         ...authorization(server),

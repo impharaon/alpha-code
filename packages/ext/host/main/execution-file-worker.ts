@@ -1,19 +1,16 @@
 import { Effect, Layer, ManagedRuntime, Result, Stream } from "effect"
 import { layer } from "@effect/platform-node/NodeFileSystem"
 import { FSUtil } from "@opencode/util/fs-util"
-import { makeLocalDriver } from "@opencode/core/environment/local"
-import { makeFiles } from "@opencode/core/environment/exec-defaults"
-import { make } from "effect/process/ChildProcessSpawner"
+import { localFiles } from "../../engine/execution-local-files.js"
 import { encodeFileError, encodeFileValue, fileMessageReader, frameFileMessage } from "./execution-file-protocol"
 
 // This entry runs under sandbox-exec. It imports the original implementations, never the L1 adapter.
 const runtime = ManagedRuntime.make(FSUtil.layer.pipe(Layer.provide(layer)))
 const fsUtil = await runtime.runPromise(FSUtil.Service)
-const files = makeFiles(makeLocalDriver(make(() => Effect.die("file worker does not spawn processes"))))
 const receive = fileMessageReader((value) => {
   if (!("port" in value)) return
   const request = value
-  const methods = request.port === "files" ? files : fsUtil
+  const methods = request.port === "files" ? localFiles : fsUtil
   const method = methods[request.method as keyof typeof methods] as unknown as (
     ...args: unknown[]
   ) => Effect.Effect<unknown, unknown>

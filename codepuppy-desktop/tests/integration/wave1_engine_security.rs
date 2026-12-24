@@ -667,7 +667,6 @@ mod conversation {
     #[test]
     fn a_chat_opened_again_reads_its_history_once_and_starts_the_engine_that_holds_it() {
         let root = TempRoot::new("c5-reopen", BuildChannel::Dev);
-        write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
         let outside = Outside::new(CountingEngine::managed());
         let host = outside.start(&root);
         let mut rt = runtime(host.open_window(Surface::Conversation), false);
@@ -1825,7 +1824,8 @@ mod launch_inputs {
         let below = |key| root.join(below(&layout, layout.path(key)));
         assert!(!writes(&storage.join("codepuppy-tool-policy/x.json")), "the tool policy in that storage");
         assert!(!writes(&below(LayoutKey::EngineGlobal).join("opencode.json")));
-        for store in [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad].map(below) {
+        let stores = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+        for store in stores.map(below) {
             std::fs::create_dir_all(&store).unwrap();
             std::fs::write(store.join("token"), "c5-secret").unwrap();
             assert!(!run(format!("echo x > '{}/new'", store.display())).status.success(), "{store:?}");

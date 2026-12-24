@@ -27,7 +27,13 @@ import { emptyMcp } from "./fixture/mcp"
 import { tempGlobalLayer } from "./fixture/global"
 import { imagePassthrough } from "./lib/image"
 import { testEffect } from "./lib/effect"
+import { hostedEngine } from "./fixture/codepuppy-bootstrap"
+import { permissionLayer } from "./lib/permission"
+import { toolIdentity } from "./lib/tool"
+import { Session } from "@opencode/core/session"
 import { MCP_PROGRESS_KEY, VIDEO_PROGRESS_KEY } from "@opencode/schema/codepuppy-video-progress"
+
+hostedEngine()
 
 const mcpTool = (server: string, name: string) =>
   ({ server: Mcp.ServerName.make(server), name, description: name, codemode: true, inputSchema: { type: "object", properties: {} } }) satisfies Mcp.Tool
@@ -36,17 +42,20 @@ const DELETE = { ...mcpTool("files", "delete"), title: "Delete file", annotation
 const CATALOG = [mcpTool("video", "progress"), mcpTool("opencode", "session_rename"), mcpTool("opencode", "session_renamed"), mcpTool("experimental", "image_generate"), DELETE]
 
 let gate = Deferred.makeUnsafe<void>()
+/** What the registry handed the MCP service for each call. */
+const sent: Array<Parameters<Mcp.Interface["callTool"]>[0]> = []
 // The catalog is held until the test opens the gate, so the test decides whether the builtins register first.
 const mcp = Layer.succeed(
   Mcp.Service,
   Mcp.Service.of({
     ...emptyMcp,
     tools: () => Deferred.await(gate).pipe(Effect.as(CATALOG)),
-    callTool: (_input, progress, preparation) => Effect.promise(async () => {
+    callTool: (input, progress, preparation) => Effect.promise(async () => {
+      sent.push(input)
       await progress?.({ [VIDEO_PROGRESS_KEY]: { phase: "transcribing", completed: 1000, total: 2000, unit: "ms" } })
       await progress?.({ [MCP_PROGRESS_KEY]: { progress: 1, total: 4 } }) // I-02: standard progress from any server
       await preparation?.report({ id: "speech-model/any/owned-fixture", phase: "download", sequence: 1, receivedBytes: 10, totalBytes: 20 })
-      return { isError: false, content: [{ type: "text" as const, text: "answer" }] }
+      return { isError: false, content: [{ type: "text" as const, text: "answer" }], blocks: [] }
     }),
   }),
 )
@@ -54,7 +63,7 @@ const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([Tool.node, McpTool.node, Global.node]), [
     Location.node.replace(tempLocationLayer),
     Mcp.node.replace(mcp),
-    Permission.node.replace(Layer.mock(Permission.Service, { assert: () => Effect.void })),
+    Permission.node.replace(permissionLayer({ assert: () => Effect.void })),
     Bus.node.replace(Layer.mock(Bus.Service, { subscribe: () => Stream.never })),
     Image.node.replace(imagePassthrough),
     // Every Global root (data, log, repos, cache, ...) in a temp folder, not only data (review R1 #10).
@@ -129,6 +138,30 @@ describe("I-02: the registration keeps the server's title and annotations", () =
   )
 })
 
+// #1885: red if mcp.ts stops naming the TaskOwner, so a background task's result could not return to the call that began it.
+describe("#1885: a call names the message and tool call that own it", () => {
+  it.live("directly and through Code Mode", () =>
+    Effect.gen(function* () {
+      const registry = yield* Tool.Service
+      yield* Deferred.succeed(gate, undefined)
+      yield* (yield* McpTool.Service).flush
+      const tools = yield* registry.snapshot()
+      sent.length = 0
+      const call = (id: string, name: string, input: unknown) =>
+        tools.execute({ sessionID: Session.ID.make("ses_owner"), ...toolIdentity, call: { type: "tool-call", id, name, input } })
+      yield* call("call_direct", "files_delete", {})
+      yield* call("call_codemode", "execute", { code: "return await tools.files.delete({})" })
+      expect(sent).toEqual(
+        ["call_direct", "call_codemode"].map((toolCallID) => ({
+          server: "files", name: "delete", args: {}, sessionID: Session.ID.make("ses_owner"),
+          owner: { messageID: toolIdentity.messageID, toolCallID },
+        })) as never,
+      )
+      gate = Deferred.makeUnsafe<void>()
+    }),
+  )
+})
+
 // Review R1 #10: no root of the engine's Global (data, log, repos, cache, config, state) is the real user directory.
 describe("test isolation", () => {
   it.live("every Global root is under the temp folder", () =>
@@ -152,7 +185,7 @@ it.live("video and pinned progress bind the whole current invocation context ins
     const tool = (yield* registry.list()).find((tool) => tool.id === "video_progress")!
     const received: unknown[] = []
     for (const location of ["first", "second"]) yield* tool.execute({}, {
-      id: "call" as never, sessionID: "session" as never, messageID: "message" as never, agent: "build" as never,
+      id: "call" as never, tool: "video_progress" as never, sessionID: "session" as never, messageID: "message" as never, agent: "build" as never,
       progress: (update) => Effect.gen(function* () { received.push({ location: Option.getOrThrow(yield* Effect.serviceOption(ProgressContext)).location, update }) }),
     }).pipe(Effect.provideService(ProgressContext, { location }))
     expect(received).toEqual(["first", "second"].flatMap((location) => [

@@ -12,7 +12,7 @@ use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_session::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, classify_attachment};
 use codepuppy_ui::Message;
 
-use self::sending::{HeldSend, StartingSend};
+use self::sending::WaitingSend;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
 use super::*;
@@ -30,10 +30,8 @@ pub(super) struct ConversationScope {
     trusted: Option<TrustedBindingSet>,
     /// What the engine was asked about running turns, with what it answered.
     controls: Vec<(EngineControl, Result<(), ControlFailure>)>,
-    /// Sends pressed before it was known which models there are, one per draft.
-    held: Vec<HeldSend>,
-    /// Prompts that wait for the engine to start, in the order they were sent.
-    starting: Vec<StartingSend>,
+    /// The messages that wait for an engine or for what is not known yet, in the order they were sent.
+    waiting: Vec<WaitingSend>,
 }
 
 /// What a window keeps of the conversation page.
@@ -120,23 +118,21 @@ impl ConversationScope {
         self.session.snapshot()
     }
 
-    /// Whether a prompt waits for the engine to start.
+    /// Whether a message waits for the engine to start.
     pub(super) fn is_starting(&self) -> bool {
-        !self.starting.is_empty()
+        self.waiting.iter().any(WaitingSend::waits_for_engine)
     }
 
-    pub(super) fn starting(&self) -> usize {
-        self.starting.len()
-    }
-
-    /// Lets go of the prompts that wait for an engine: they were never sent, and their drafts stay.
-    pub(super) fn drop_starting(&mut self) {
-        self.starting.clear();
+    /// How many messages wait, for whatever it is.
+    pub(super) fn waiting(&self) -> usize {
+        self.waiting.len()
     }
 
     /// The data root is emptied: drafts, timelines, submissions and scroll positions all go. What was
-    /// written for new chats stays when it was `written_since`: it is of no chat that goes.
-    pub(super) fn cleared(&mut self, written_since: bool) {
+    /// written for new chats stays when it was `written_since`: it is of no chat that goes. Returns all there
+    /// was.
+    pub(super) fn cleared(&mut self, written_since: bool) -> SessionService {
+        self.waiting.retain(|send| written_since && send.key().session.is_none());
         let before = std::mem::replace(&mut self.session, SessionService::new());
         if let Some(bindings) = self.trusted.clone() {
             self.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
@@ -158,6 +154,20 @@ impl ConversationScope {
         }
         for (key, tier) in chosen_tiers {
             keep(&key, codepuppy_session::Command::SelectTier { key: key.clone(), tier });
+        }
+        before
+    }
+
+    /// The data root was not emptied after all: the chats are those of `before` again, and what was written
+    /// since is in their drafts behind what they had.
+    pub(super) fn returned(&mut self, before: SessionService) {
+        let since = std::mem::replace(&mut self.session, before);
+        for (key, draft) in &since.snapshot().drafts {
+            let had = self.session.snapshot().drafts.get(key).map_or("", |draft| draft.text.trim());
+            let text = if had.is_empty() { draft.text.clone() } else { format!("{had}\n\n{}", draft.text) };
+            if !draft.text.trim().is_empty() {
+                self.session.apply(codepuppy_session::Command::EditDraft { key: key.clone(), text }).ok();
+            }
         }
     }
 
@@ -239,9 +249,9 @@ impl Own<'_, ConversationScope> {
                 // The chip says when nobody makes its transcript.
                 effects.look_again(ConversationEffect::Drain);
             }
-            Err(_) => {
+            Err(error) => {
                 if self.attachment_refused(file, effects) {
-                    let error = HostError::OperationRefused(Message::AutomationRunFailed);
+                    let error = HostError::OperationRefused(conversation_binding::not_attached(error));
                     effects.raise(HostEffect::Tell { window: file.window, error });
                 }
             }
@@ -386,7 +396,7 @@ impl HostCore {
 
     /// Applies one event of the engine's live stream.
     pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
-        self.kernel.redraw();
+        self.windows.redraw_chat(&session);
         let turn = TurnChange::of(&event);
         let outcome = self.conversation.session.apply_live_event(session.clone(), event);
         // Only what the timeline took is news: a repeated or late event says nothing about the turn
@@ -409,7 +419,7 @@ impl HostCore {
         session: SessionId,
         snapshot: HistorySnapshot,
     ) -> Result<MergeReport, HostError> {
-        self.kernel.redraw();
+        self.windows.redraw_chat(&session);
         let generation = snapshot.generation;
         let report = self.conversation.session.apply_history(session.clone(), snapshot)?;
         let timeline = self.conversation.snapshot().timelines.get(&session);
@@ -636,6 +646,9 @@ impl HostCore {
         let show_reasoning = general.show_reasoning_summaries;
         let mut props =
             conversation_binding::props(snapshot, key.as_ref(), approval, part.preedit.clone(), show_reasoning);
+        if self.waits_to_send(window) {
+            props.submission = feature_conversation::SubmissionState::Held;
+        }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
         if let Some(card) = props.approval.as_mut()
@@ -659,15 +672,19 @@ impl HostCore {
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
             let viewport = ViewportKey { window, session: session.clone() };
-            props.anchor = conversation_binding::page_anchor(snapshot, session, &snapshot.scroll_anchor(&viewport));
             let folds = conversation_binding::ToolCardFolds {
                 shell_expanded: general.shell_tool_parts_expanded,
                 edit_expanded: general.edit_tool_parts_expanded,
                 turned: &part.turned_cards,
             };
-            conversation_binding::fold_cards(&mut props, snapshot, session, folds);
+            conversation_binding::show_rows(&mut props, snapshot, &viewport, folds);
         }
         props
+    }
+
+    /// Whether a message of the chat `window` shows waits to be sent.
+    pub(super) fn waits_to_send(&self, window: WindowId) -> bool {
+        self.draft_key(window).is_some_and(|key| self.conversation.waiting.iter().any(|send| send.key() == &key))
     }
 
     /// The past chats of the folder of a window that match what it searches for; `None` while it lists none.
@@ -793,11 +810,11 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
         let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let page = core.conversation_props(window, state).scrolled(scroll);
-        let anchor = conversation_binding::session_anchor(core.conversation.snapshot(), &session, page);
+        let page = core.conversation_props(window, state);
+        let anchor = conversation_binding::anchor_after(&page, core.conversation.snapshot(), &session, scroll);
         let viewport = ViewportKey { window, session };
         core.conversation.session.apply(codepuppy_session::Command::SetScrollAnchor { viewport, anchor })?;
-        core.kernel.redraw();
+        core.windows.redraw(window);
         Ok(())
     }
 
@@ -808,7 +825,7 @@ impl DesktopHost {
             ConversationAction::EditDraft(text) => {
                 let mut core = self.core.borrow_mut();
                 let key = core.draft_key(window).ok_or(HostError::NoWorkspace)?;
-                core.kernel.redraw();
+                core.windows.redraw(window);
                 return core.write_draft(key, text);
             }
             ConversationAction::Send => ModelsAction::Send,
@@ -816,7 +833,17 @@ impl DesktopHost {
             ConversationAction::ReconcileNow => ModelsAction::Reconcile,
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();
-                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                let key = core.draft_key(window);
+                let is_taken_back = core.take_back_sends(|of| Some(of) == key.as_ref());
+                let running = |session: &SessionId| {
+                    let held = core.conversation.snapshot().timeline(session);
+                    held.is_some_and(|held| matches!(held.status(), ExecutionStatus::Running { .. }))
+                };
+                let session = core.chat_session(window);
+                if is_taken_back && !session.as_ref().is_some_and(running) {
+                    return Ok(());
+                }
+                let session = session.ok_or(HostError::NoChatSession)?;
                 // Whether or not an engine still answers.
                 core.stop_computer_use();
                 core.control_ready(true)?;
@@ -853,7 +880,7 @@ impl DesktopHost {
                 let mut own = core.own::<ConversationScope>();
                 let part = own.window(window).ok_or(HostError::UnknownWindow)?;
                 part.choosing_tier = !part.choosing_tier;
-                core.kernel.redraw();
+                core.windows.redraw(window);
                 return Ok(());
             }
             ConversationAction::SelectTier(tier) => return self.select_tier(window, tier),
@@ -863,7 +890,7 @@ impl DesktopHost {
                 let part = own.window(window).ok_or(HostError::UnknownWindow)?;
                 let opens = part.chat_search.is_none();
                 part.chat_search = opens.then(String::new);
-                core.kernel.redraw();
+                core.windows.redraw(window);
                 return if opens { core.look_for_chats(window) } else { Ok(()) };
             }
             ConversationAction::NewChat => return self.go_to_chat(window, None),
@@ -878,19 +905,14 @@ impl DesktopHost {
             ConversationAction::CancelElicitation => {
                 return self.core.borrow_mut().settle_elicitation(window, ElicitationVerdict::Cancel);
             }
-            ConversationAction::ToggleToolCard(item) => {
+            ConversationAction::ToggleToolCard(card) => {
                 let mut core = self.core.borrow_mut();
-                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
-                let Some(card) = conversation_binding::tool_call_at(core.conversation.snapshot(), &session, item)
-                else {
-                    return Ok(());
-                };
                 let mut own = core.own::<ConversationScope>();
                 let part = own.window(window).ok_or(HostError::UnknownWindow)?;
                 if !part.turned_cards.remove(&card) {
                     part.turned_cards.insert(card);
                 }
-                core.kernel.redraw();
+                core.windows.redraw(window);
                 return Ok(());
             }
         };
@@ -907,7 +929,7 @@ impl DesktopHost {
         if let Some(part) = core.own::<ConversationScope>().window(window) {
             part.choosing_tier = false;
         }
-        core.kernel.redraw();
+        core.windows.redraw(window);
         Ok(())
     }
 

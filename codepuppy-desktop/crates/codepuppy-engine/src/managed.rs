@@ -99,6 +99,8 @@ pub struct ManagedEngineSpec {
     pub runtime: ManagedNodeRuntime,
     /// The sidecar script that hosts the engine.
     pub entry: PathBuf,
+    /// What the command line of the process carries, for whoever looks for the engines of its data root.
+    pub root_mark: String,
     /// The user's home directory.
     pub home: PathBuf,
     /// Where the process runs. It must exist and, under a fence, be writable: the entry proves its

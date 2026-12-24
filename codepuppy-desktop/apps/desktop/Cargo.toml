@@ -102,12 +102,20 @@ name = "data_clear"
 path = "../../tests/scenarios/data_clear.rs"
 
 [[test]]
+name = "failure_reasons"
+path = "../../tests/scenarios/failure_reasons.rs"
+
+[[test]]
 name = "model_choice"
 path = "../../tests/scenarios/model_choice.rs"
 
 [[test]]
 name = "engine_on_demand"
 path = "../../tests/scenarios/engine_on_demand.rs"
+
+[[test]]
+name = "sending"
+path = "../../tests/scenarios/sending.rs"
 
 [[test]]
 name = "staged_start"
@@ -156,6 +164,16 @@ name = "native_page"
 path = "../../tests/scenarios/native_page.rs"
 harness = false
 test = false
+
+# It is the application that replaces itself as well, so its `main` decides which of the two it is.
+[[test]]
+name = "native_app_update"
+path = "../../tests/integration/native_app_update.rs"
+harness = false
+
+[[test]]
+name = "native_system"
+path = "../../tests/integration/native_system.rs"
 
 [[test]]
 name = "candidate_packaging_and_backup"

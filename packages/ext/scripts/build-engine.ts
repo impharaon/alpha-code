@@ -22,6 +22,7 @@ import { mainConfig } from "../../cli/vite.node.config"
 import { nodeTarget } from "../../cli/src/node/target"
 import { collectNodeAssets, hashNodeAssets } from "../../cli/script/node-assets"
 import { projectDirectoryAccessSource } from "../engine/file-access-transform"
+import { certificateThroughProxy, keepHostDispatcher } from "../engine/undici-dispatcher-transform"
 import { transformV1MigrationSource } from "../engine/v1-migration-transform"
 import { BUILD_MARK, BUILDS, type BuildId } from "../../../scripts/native-package/builds"
 import { packageManagerScannerPlugin } from "./package-manager-build"
@@ -65,12 +66,15 @@ const config = mainConfig({
   version,
   channel: "latest",
   // I-46(INT-upstream-upgrade-readiness,owner U-21):不随包带 models.dev 目录(上游默认带 6,132 条)。空目录要显式给 ——
-  // 不给或给空串,上游的 raw-text 插件就读仓库里那份完整快照(cli/vite.node.config.ts 的 rawTextPlugin)。
+  // 不给或给空串,上游的 raw-text 插件就读仓库里那份完整快照(cli/vite.node.config.ts 的 rawTextPlugin)。2.6.7 起它是
+  // `core/src/models-dev/bundled.ts` 的模块源码:导出原始目录文本,`"{}"` 解码为零条(对象形态是压缩目录,`{}` 解码即崩)。
   // 引擎里读它的插件 opencode.models.dev 也已由注入的移除指令关掉(codepuppy-config-injection.ts 的 UPSTREAM_ONLY_PLUGINS)。
-  modelsSnapshot: "{}",
+  modelsSnapshot: 'export const bundled = "{}"\n',
   assetHash: await hashNodeAssets(assets),
   target,
 })
+let undiciCopies = 0
+let certificateSenders = 0
 config.plugins = [
   packageManagerScannerPlugin(),
   {
@@ -87,6 +91,16 @@ config.plugins = [
       if (id === "bun:sqlite") return bunSqliteShim
     },
     transform(code: string, id: string) {
+      const undici = keepHostDispatcher(code, id)
+      if (undici !== undefined) {
+        undiciCopies++
+        return undici
+      }
+      const certificate = certificateThroughProxy(code, id)
+      if (certificate !== undefined) {
+        certificateSenders++
+        return certificate
+      }
       const delegated = packageManagerShellSource(code, path.resolve(id))
       const directoryAccess = projectDirectoryAccessSource(delegated ?? code, path.resolve(id))
       if (directoryAccess !== undefined) return directoryAccess
@@ -140,4 +154,5 @@ config.build = {
   },
 }
 await build(config)
+if (undiciCopies === 0 || certificateSenders === 0) throw new Error("the engine no longer bundles undici for client certificates: read engine/undici-dispatcher-transform.ts again")
 console.log(`built ${path.relative(process.cwd(), path.join(ENGINE_OUT_DIR, ENGINE_BUNDLE))} (OpenCode ${version}, node24, ${assets.length} native assets)`)

@@ -24,6 +24,7 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Credential } from "@opencode/core/credential"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Bus } from "@opencode/core/bus"
+import { Identity } from "@opencode/core/identity"
 import { Global } from "@opencode/util/global"
 import { Location } from "@opencode/core/location"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -40,13 +41,13 @@ const it = testEffect(Layer.empty)
 afterEach(() => CodePuppyProjectGate.resetForTest())
 
 /** 与上游 test/config/config.test.ts 的 testLayer 同一种搭法:真 Config.layer,全局目录与 HOME 都在临时目录里。 */
-function configLayer(directory: string, globalDirectory: string, home: string, system: string | false = false) {
+function configLayer(directory: string, globalDirectory: string, home: string, system: string | false = false, content?: string) {
   const locationLayer = Layer.succeed(
     Location.Service,
     Location.Service.of(location({ directory: AbsolutePath.make(directory) }, { projectDirectory: AbsolutePath.make(directory) })),
   )
   const built = AppNodeBuilder.build(LayerNode.group([Config.node, Bus.node]), [
-    Config.node.replace(Config.configured({ system })),
+    Config.node.replace(Config.configured({ system, content })),
     Location.node.replace(locationLayer),
     Global.node.replace(Global.layerWith({ config: globalDirectory, home })),
     Credential.node.replace(emptyCredentialNode),
@@ -73,11 +74,11 @@ async function fixture(files: Record<string, unknown>, layout: "under-home" | "o
   return { root: tmp.path, global, home, project, [Symbol.asyncDispose]: () => tmp[Symbol.asyncDispose]() }
 }
 
-const entriesOf = (f: Fixture) =>
+const entriesOf = (f: Fixture, content?: string) =>
   Effect.gen(function* () {
     const config = yield* Config.Service
     return yield* config.entries()
-  }).pipe(Effect.provide(configLayer(f.project, f.global, f.home)))
+  }).pipe(Effect.provide(configLayer(f.project, f.global, f.home, false, content)))
 
 const documentAt = (entries: Entry[], file: string) =>
   entries.find((entry): entry is Document => entry.type === "document" && entry.path === file)
@@ -102,6 +103,19 @@ it.live("审查4:文档 v1 / v2 的 subagent 保留且不列,primary / all 与 m
   expect(allowed.agents?.native?.mode).toBe("subagent")
   expect(allowed.agents?.wide?.mode).toBe("all")
   expect(allowed.agents?.namespaced?.mode).toBe("primary")
+}))
+
+// 2.6.7 的 `identity`:平台自己的 Key 在内联注入里,用户或项目文件给同一个供应商写的另一种登录方式不能让它发不出去。
+it.live("内联注入给出 Key 的供应商只按这把 Key 登录;没有给 Key 的供应商,用户写的 identity 照常", () => run(async () => {
+  const users = (id: string) => ({ providers: { [id]: { identity: "company", settings: { ofTheUser: true } }, theirs: { identity: "company" } } })
+  await using f = await fixture({ "global/opencode.json": users("codepuppy"), "home/work/project/opencode.json": users("byok") })
+  const content = JSON.stringify({ providers: { codepuppy: { settings: { apiKey: "K" } }, byok: { settings: { apiKey: "B" } }, theirs: { settings: { baseURL: "https://gateway.test/v1" } } } })
+  const named = async () => [...Identity.providers(await Effect.runPromise(entriesOf(f, content))).keys()].sort()
+  expect(await named()).toEqual(["byok", "codepuppy", "theirs"])
+  CodePuppyProjectGate.install({ trusted: () => true })
+  expect(await named()).toEqual(["theirs"])
+  const user = documentAt(await Effect.runPromise(entriesOf(f, content)), path.join(f.global, "opencode.json"))!.info
+  expect(user.providers?.codepuppy?.settings).toEqual({ ofTheUser: true })
 }))
 
 it.live("审查11:没有文件头的 md 在四个项目读取点逐字节交出", () => run(async () => {

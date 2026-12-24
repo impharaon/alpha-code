@@ -1,13 +1,13 @@
 //! The door of a data root on systems with sockets in the file system.
 
-use std::fs::{DirBuilder, File};
+use std::fs::{DirBuilder, File, TryLockError};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::Door;
+use super::{Door, LOOK_AGAIN_AT_MOST};
 use crate::hardening::restrict_directory_to_owner;
 
 /// Where the sockets of every user are. A socket's path has about a hundred bytes, which the temporary
@@ -60,9 +60,20 @@ impl Door for UnixSocketDoor {
         File::open(&self.root).map(Some)
     }
 
+    /// The lock is on the folder, for as long as this takes.
+    fn alone(&self) -> Option<File> {
+        self.ready().ok()?;
+        let folder = File::open(&self.folder).ok()?;
+        let deadline = Instant::now() + LOOK_AGAIN_AT_MOST;
+        while matches!(folder.try_lock(), Err(TryLockError::WouldBlock)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Some(folder)
+    }
+
     fn open(&self) -> io::Result<(UnixListener, Vec<u8>)> {
         self.ready()?;
-        // The lock is held: whoever bound this socket is gone.
+        // The place is this process's: whoever bound this socket is gone.
         self.remove();
         Ok((UnixListener::bind(&self.socket)?, Vec::new()))
     }
@@ -80,6 +91,10 @@ impl Door for UnixSocketDoor {
     fn limit(stream: &UnixStream, within: Duration) -> io::Result<()> {
         stream.set_read_timeout(Some(within))?;
         stream.set_write_timeout(Some(within))
+    }
+
+    fn never_wait(stream: &UnixStream) -> io::Result<()> {
+        stream.set_nonblocking(true)
     }
 
     fn remove(&self) {

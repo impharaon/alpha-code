@@ -814,8 +814,10 @@ test("plugin CONNECT capabilities never authorize a different target or ordinary
 test("plugin loopback refused upstream is a named TCP failure with local service copy", async () => {
   const { publishPluginMcpProxies, pluginMcpFetch } = await import("@opencode/util/codepuppy-plugin-mcp")
   const { McpClient } = await import("../../../core/src/mcp/client")
+  const { McpTarget } = await import("../../../core/src/mcp/target")
+  const { namedStartFailure } = await import("../../../core/src/mcp/codepuppy-startup")
   const { hostEnvironmentLayer } = await import("../../../core/test/fixture/environment")
-  const { Effect } = await import("effect")
+  const { Effect, Result } = await import("effect")
   const { FetchHttpClient } = await import("effect/http")
   const { withFailureCode } = await import("@opencode/schema/codepuppy-net-failure")
   const { mcpFailureReason } = await import("../renderer/extensions/ext-presentation")
@@ -826,15 +828,17 @@ test("plugin loopback refused upstream is a named TCP failure with local service
   const binding = proxy.bindPluginMcp({ packageId: "claude:rill", entryId: "mcp:rill-developer", generation: "gen-000001-abcdef", definitionDigest: ("sha256:" + "d".repeat(64)) as `sha256:${string}`, serverUrl: url })
   publishPluginMcpProxies({ rill: [binding] })
   cleanups.push(async () => { publishPluginMcpProxies({}) })
-  const error = await Effect.runPromise(McpClient.connect({ server: "rill", config: { type: "remote", url, oauth: false, codemode: false }, directory: import.meta.dir }).pipe(
+  const error = await Effect.runPromise(McpClient.connect({ server: "rill", target: Result.getOrThrow(McpTarget.parse("rill", { type: "remote", url, oauth: false, codemode: false })), directory: import.meta.dir }).pipe(
     Effect.provide(hostEnvironmentLayer),
     Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch("rill", url, fetch)),
     Effect.scoped,
     Effect.flip,
   ))
   if (!(error instanceof McpClient.ConnectError)) throw error
-  expect(error).toMatchObject({ code: "tcp" })
-  expect(mcpFailureReason(error.code, withFailureCode(error.code!, error.message))).toBe("本机地址上没有服务在运行")
+  // The cause travels beside upstream's error (codepuppy-startup.ts); the failed status the desktop reads back is built from it.
+  const code = namedStartFailure(error)?.code
+  expect(code).toBe("tcp")
+  expect(mcpFailureReason(code, withFailureCode(code!, error.message))).toBe("本机地址上没有服务在运行")
   expect(mcpFailureReason("http", "HTTP 502")).not.toBe("本机地址上没有服务在运行")
 })
 

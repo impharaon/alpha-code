@@ -1469,6 +1469,19 @@ pub fn view(props: &ViewProps) -> Node {
         },
     ];
     children.extend(crate::health_notice(props.health));
+    // Right below why the document cannot be used, whatever the section; at the end while it can.
+    let repair = Node::Button {
+        key: "settings/repair",
+        message: Message::SettingsRepair.key(),
+        command: Command::SettingsRepair.id_str(),
+        enabled: repairable(props.health),
+    };
+    let at_the_end = if repairable(props.health) {
+        children.push(repair);
+        None
+    } else {
+        Some(repair)
+    };
     children.push(Node::Section {
         key: props.section.section_key(),
         title_message: props.section.message().key(),
@@ -1478,14 +1491,14 @@ pub fn view(props: &ViewProps) -> Node {
         children.push(Node::Text { key: "settings/revision", text: revision.clone() });
     }
     if let Some(error) = props.last_error {
-        children.push(Node::Alert { key: "settings/error", message: Message::settings_error(error).key() });
+        // Trying again later does not help a document that has to be repaired first.
+        let message = match error {
+            SettingsWriteError::ReadFailed if repairable(props.health) => Message::SettingsErrorNeedsRepair,
+            error => Message::settings_error(error),
+        };
+        children.push(Node::Alert { key: "settings/error", message: message.key() });
     }
-    children.push(Node::Button {
-        key: "settings/repair",
-        message: Message::SettingsRepair.key(),
-        command: Command::SettingsRepair.id_str(),
-        enabled: repairable(props.health),
-    });
+    children.extend(at_the_end);
     Node::Column { key: "settings/root", children }
 }
 

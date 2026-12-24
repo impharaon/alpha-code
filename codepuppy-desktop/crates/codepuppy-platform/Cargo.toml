@@ -21,8 +21,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+rune-notify = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 rune-objc = { workspace = true, features = ["foundation", "app-kit", "core-graphics"] }
+rune-update = { workspace = true }
 
 # It draws in a real window, which the main thread of a process does.
 [[test]]

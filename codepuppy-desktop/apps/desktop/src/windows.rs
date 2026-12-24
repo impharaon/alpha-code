@@ -153,7 +153,10 @@ pub(crate) struct WindowState {
     /// is drawn, and so presented, before the frame hands on the press that waits: the press was
     /// made on this page and finds its row by position.
     pub(crate) workspace_on_screen: Option<Arc<PresentedWorkspace>>,
+    /// The shared generation of the host its last frame showed.
     pub(crate) rendered_generation: u64,
+    /// Something this window shows and not every window does changed since its last frame.
+    pub(crate) is_changed: bool,
     /// Why the window's last press, or the background work it queued, failed; until a later press
     /// is accepted.
     pub(crate) job_error: Option<HostError>,
@@ -173,6 +176,7 @@ impl WindowState {
             presented: None,
             workspace_on_screen: None,
             rendered_generation: 0,
+            is_changed: false,
             job_error: None,
             parts: WindowParts::default(),
         }
@@ -212,15 +216,27 @@ impl WindowState {
         self.summary.theme = Some(self.scheme(saved).toggled(system_dark));
     }
 
-    /// Forgets everything the window typed, selected or was told after the data root was emptied;
-    /// the page it shows and its theme stay, and its chat returns to the new-chat slot.
-    pub(crate) fn reset_after_data_clear(&mut self) {
-        self.parts.forget();
+    /// Forgets everything the window typed, selected or was told as the data root is emptied; the page it
+    /// shows and its theme stay, and its chat returns to the new-chat slot. Returns what it had.
+    pub(crate) fn reset_for_data_clear(&mut self) -> LeftInWindow {
+        let left = LeftInWindow {
+            parts: self.parts.forget(),
+            session: self.chat.as_ref().and_then(|chat| chat.session.clone()),
+        };
         self.page_composing = None;
         self.presented = None;
         self.workspace_on_screen = None;
         self.job_error = None;
         self.leave_session();
+        left
+    }
+
+    /// The data root was not emptied after all: the window has what [`Self::reset_for_data_clear`] took.
+    pub(crate) fn return_after_data_clear(&mut self, left: LeftInWindow) {
+        self.parts = left.parts;
+        if let Some(chat) = self.chat.as_mut().filter(|chat| chat.session.is_none()) {
+            chat.session = left.session;
+        }
     }
 
     /// The chat of the window returns to the new-chat slot.
@@ -231,10 +247,18 @@ impl WindowState {
     }
 }
 
+/// What a window had of the data root as a clear began to empty it.
+pub(crate) struct LeftInWindow {
+    parts: WindowParts,
+    session: Option<SessionId>,
+}
+
 /// The open windows.
 #[derive(Default)]
 pub(crate) struct WindowManager {
     windows: BTreeMap<WindowId, WindowState>,
+    /// How often something changed that not every window shows.
+    changes: u64,
 }
 
 impl WindowManager {
@@ -262,6 +286,26 @@ impl WindowManager {
         self.windows.keys().copied().collect()
     }
 
+    /// Something changed that `window` alone shows: its page and look, where it is scrolled, what is typed in it.
+    pub(crate) fn redraw(&mut self, window: WindowId) {
+        self.changes += 1;
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.is_changed = true;
+        }
+    }
+
+    /// The chat `session` went on: the windows that are in it show that, whatever page they are on.
+    pub(crate) fn redraw_chat(&mut self, session: &SessionId) {
+        self.changes += 1;
+        for state in self.windows.values_mut() {
+            state.is_changed |= state.chat.as_ref().is_some_and(|chat| chat.session.as_ref() == Some(session));
+        }
+    }
+
+    pub(crate) const fn changes(&self) -> u64 {
+        self.changes
+    }
+
     /// The window opened last.
     pub(crate) fn newest(&self) -> Option<WindowId> {
         self.windows.keys().last().copied()
@@ -275,6 +319,7 @@ impl WindowManager {
     pub(crate) fn tell(&mut self, window: WindowId, error: HostError) {
         if let Some(state) = self.windows.get_mut(&window) {
             state.job_error = Some(error);
+            self.redraw(window);
         }
     }
 
@@ -285,6 +330,7 @@ impl WindowManager {
             && state.job_error == told
         {
             state.job_error = None;
+            self.redraw(window);
         }
     }
 

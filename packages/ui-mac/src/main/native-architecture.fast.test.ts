@@ -13,6 +13,7 @@ import runtimeTransitions from "../../../../scripts/native-architecture/baseline
 import older from "../../../../scripts/native-architecture/records-before-native.json"
 import rustWorkspaces from "../../../../scripts/native-architecture/baseline/rust-workspaces.json"
 import lock from "../../../../scripts/native-architecture/baseline/source.lock.json"
+import { readNativeModule, type NativeModule } from "../../../../scripts/native-architecture/engine-native"
 import { checkFoundation, type FoundationInputs } from "../../../../scripts/native-architecture/foundation"
 import { checkG6, collectG6Violations } from "../../../../scripts/native-architecture/g6"
 import { checkG7, collectG7Violations, type RuntimeInputs } from "../../../../scripts/native-architecture/g7"
@@ -746,14 +747,22 @@ function upstreamManifest(entry: UpstreamInventory["manifests"][number]) {
   return { file: entry.path, raw: entry.package ? `[package]\nname = "${entry.package}"\nversion = "0.0.0"` : "[workspace]\nmembers = []" }
 }
 
-function classify(entries: Array<{ file: string; raw: string }>, workspaces = rustWorkspaces) {
-  return () => checkRepoManifestLocations(entries, architecture.workspace, rules.layers, { inventory, rustWorkspaces: workspaces })
+/** The table with the engine-native module registered or not, whatever it says today. */
+function withModule(registered: boolean) {
+  const table = structuredClone(rustWorkspaces)
+  table.classes.engineNative.registered = registered
+  return table
+}
+const nativeModule = readNativeModule(repoRoot, architecture.workspace)
+
+function classify(entries: Array<{ file: string; raw: string }>, workspaces = withModule(true), native: NativeModule | undefined = nativeModule) {
+  return () => checkRepoManifestLocations(entries, architecture.workspace, rules.layers, { inventory, rustWorkspaces: workspaces, native })
 }
 
 const pkg = (file: string, name: string) => [{ file, raw: `[package]\nname = "${name}"\nversion = "0.0.0"` }]
 
 // One or more fixtures per rust-workspaces.json negative case; each names the manifest and the package.
-const manifestNegatives: Record<string, Array<[Array<{ file: string; raw: string }>, string]>> = {
+const manifestNegatives: Record<string, Array<[Array<{ file: string; raw: string }>, string, RustWorkspaces?]>> = {
   "unknown-manifest": [
     [pkg("rogue-rust/Cargo.toml", "innocent-helper"),
       "G4 unregistered Cargo manifest outside codepuppy-desktop: rogue-rust/Cargo.toml (package innocent-helper) is not in the pinned upstream inventory " + pinned],
@@ -779,29 +788,33 @@ const manifestNegatives: Record<string, Array<[Array<{ file: string; raw: string
   ],
   "native-name-wrong-path": [
     [pkg("crates/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"),
-      "G4 engine-native candidate crates/codepuppy-engine-native/Cargo.toml (package codepuppy-engine-native) is not registered"],
+      "G4 engine-native candidate crates/codepuppy-engine-native/Cargo.toml (package codepuppy-engine-native) does not match the registered pair codepuppy-engine-native @ packages/codepuppy-engine-native/Cargo.toml"],
+    [pkg("packages/codepuppy-engine-native/Cargo.toml", "engine-loader"),
+      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package engine-loader) does not match the registered pair"],
   ],
   "unregistered-loader": [
     [pkg("packages/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"),
-      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package codepuppy-engine-native) is not registered: rust-workspaces.json engineNative.registered=false"],
+      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package codepuppy-engine-native) is not registered: rust-workspaces.json engineNative.registered=false", withModule(false)],
     [pkg("packages/codepuppy-engine-native/Cargo.toml", "engine-loader"),
-      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package engine-loader) is not registered"],
+      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package engine-loader) is not registered", withModule(false)],
   ],
 }
 
 test("HC-03 / ADR-061: pinned upstream manifests pass; unknown, impersonated, escaped and engine-native manifests fail by name", () => {
   expect(classify(inventory.manifests.map(upstreamManifest))).not.toThrow()
   for (const [name, fixtures] of Object.entries(manifestNegatives)) {
-    for (const [entries, expected] of fixtures) expect(classify(entries), name).toThrow(expected)
+    for (const [entries, expected, workspaces] of fixtures) expect(classify(entries, workspaces), name).toThrow(expected)
   }
-  // Registration alone is not an exemption: the pair must match and the loader/ownership checks must exist.
-  const registered = structuredClone(rustWorkspaces)
-  registered.classes.engineNative.registered = true
-  expect(classify(pkg("packages/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"), registered)).toThrow(
-    "registration also requires the managed-engine loader and north-star-guard self-ownership checks",
+  // The registered pair passes, and registration alone is no exemption: its loader and its owner are looked at as well.
+  const own = pkg("packages/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native")
+  expect(classify(own)).not.toThrow()
+  expect(() => checkRepoManifestLocations(own, architecture.workspace, rules.layers, { inventory, rustWorkspaces: withModule(true) })).toThrow(
+    "registration also requires the managed-engine loader and north-star-guard self-ownership checks, and nothing was read for them",
   )
-  expect(classify(pkg("crates/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"), registered)).toThrow(
-    "does not match the registered pair codepuppy-engine-native @ packages/codepuppy-engine-native/Cargo.toml",
+  expect(classify(own, undefined, { ...nativeModule, owned: [] })).toThrow("scripts/north-star-guard.sh does not list codepuppy-engine-native as a package of ours")
+  expect(classify(own, undefined, { ...nativeModule, sources: new Map() })).toThrow("so the managed engine has no loader for it")
+  expect(classify(own, undefined, { ...nativeModule, sources: new Map(nativeModule.sources).set("packages/ui-mac/src/main/index.ts", '"codepuppy-engine-native"') })).toThrow(
+    "packages/ui-mac/src/main/index.ts names codepuppy-engine-native: only the build of the managed engine takes it in",
   )
 })
 
@@ -1450,8 +1463,8 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real convers
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
   const fixed = edit("apps/desktop/src/application/conversation.rs", "part.preedit.clone(), show_reasoning)", "part.preedit.clone(), false)")(tree)
   expect(collectG5Violations(fixed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
-  const decided = edit("apps/desktop/src/application/conversation/sending.rs", "(SendCheck::Ready { .. }, None) => Some(SendNotice::EngineOffline)",
-    "(SendCheck::Ready { .. }, None) => Some(SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
+  const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back(send, SendNotice::EngineOffline)",
+    "self.come_back(send, SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
 })
 
@@ -2018,7 +2031,7 @@ test.if(hasRealWorkspace)("G6: the window of the application runs Production and
 
 test.if(hasRealWorkspace)("G6: building the Production host is not enough, the window has to run on it", () => {
   const built = "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;"
-  const shown = "Ok(host.open_window(Surface::Models).app(WINDOW_TITLE))"
+  const shown = "let mut window = host.open_window(Surface::Models);"
   const other = "desktop_host(&run()?, None)?"
   const cases: Array<[string, Mutation]> = [
     ["built and dropped", edit(BOOTSTRAP, built, `let _ = ${built.slice("let host = ".length)}\n    let host = ${other};`)],
@@ -2030,7 +2043,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
     ["another host beside it", edit(BOOTSTRAP, shown, `let _second = ${other};\n    ${shown}`)],
     ["a host of the composition beside it", edit(BOOTSTRAP, shown, `let _second = run()?.desktop_host(launch_config(None)?, HostEnvironment::default());\n    ${shown}`)],
     ["opened and never run", edit(BOOTSTRAP, "application(options, &[], instance)?.run(),", "drop(application(options, &[], instance)?),")],
-    ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n    Ok(${other}.open_window(Surface::Models).app(WINDOW_TITLE))`)],
+    ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n    let mut window = ${other}.open_window(Surface::Models);`)],
     ["a host the gate cannot follow", edit(BOOTSTRAP, built, "let host = choose_host!(options);")],
     ["a window beside it the gate cannot follow", edit(BOOTSTRAP, shown, `choose_host!(options).open_window(Surface::Models);\n    ${shown}`)],
     ["no window at all", edit(BOOTSTRAP, "        LaunchMode::Window => {", "        LaunchMode::Window => headless_smoke(options).map(|_| ()),\n        _ if false => {")],
@@ -2042,7 +2055,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
   }
   const renamed = chain(
     edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;\n    let kept = app;`),
-    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    " + shown, "hand_over_links(&kept, &options.deep_links);\n    let window = kept.open_window(Surface::Models);\n    Ok(window.app(WINDOW_TITLE))"))
+    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    " + shown, "hand_over_links(&kept, &options.deep_links);\n    let mut window = kept.open_window(Surface::Models);"))
   expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
 }, 20_000)
 

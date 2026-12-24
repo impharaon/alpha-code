@@ -12,12 +12,14 @@
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
 //! - [`widgets`]: accessible keyed Rune controls; [`render`] turns [`Node`] trees into them.
 //! - [`native_slot`]: where a window has the views the operating system draws.
+//! - [`system`]: starting at login, sleep and lock, and what else only Rune has of the system.
 #![forbid(unsafe_code)]
 
 pub mod commands;
 pub mod i18n;
 pub mod native_slot;
 pub mod render;
+pub mod system;
 pub mod theme;
 pub mod timeline;
 pub mod widgets;
@@ -29,12 +31,17 @@ pub mod host {
     pub use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
     pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
     // Windows, links, later launches and menus of the operating system.
+    /// The first statement of a `main` that may run a window: the helper of an update that opened this
+    /// process hears that it runs, and with its first frame that it is up.
+    pub use rune::handoff::init as announce_start;
     pub use rune::{
         AppHandle, CloseResponse, LaunchArgs, MenuItem, MenuItemAction, MenuLocation, NativeView, StandardEditAction,
         WindowHandle, WindowSpec, open_window, run_windows, single_instance, url_schemes,
     };
     // Draws a runtime without a window into a picture, for the tools that compare pages.
     pub use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    // Dialogs, the share sheet and the events `system` puts into words.
+    pub use rune::{FileDialogOptions, PowerEvent, Share};
 }
 
 pub use commands::{

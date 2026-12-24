@@ -1003,7 +1003,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "能浏览、预览、编辑和保存工作区文件。不能用其他应用打开、在访达里显示或另存副本，对话里的链接也打不开。`open_files_with` 只保存，没有功能读取。预览读取上限 16 MiB，不显示文件摘要。编辑和保存只在宿主替身上验过（③）。",
+      "gap": "能浏览、预览、编辑和保存工作区文件。不能用其他应用打开、在访达里显示或另存副本：`system/files.rs` 已能做，没有页面调用。对话里的链接也打不开。`open_files_with` 只保存，没有功能读取。预览读取上限 16 MiB，不显示文件摘要。编辑和保存只在宿主替身上验过（③）。",
       "absentInNative": ["NSWorkspace", "installed_editors", "reveal_file"]
     },
     {
@@ -1616,9 +1616,9 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the_chat_asks",
       "evidenceLevel": "⑤",
       "status": "partial-with-gap",
-      "gap": "定时任务只在应用运行时触发。没有向 `launchd` 或任务计划程序登记，退出应用后不会运行，错过的时间默认跳过。`run_background_schedule` 只有用例在调用。",
+      "gap": "定时任务只在应用运行时触发。`system/scheduled_wake.rs` 能向 `launchd` 登记到点启动，但还没有页面或服务使用，退出应用后仍不会运行，错过的时间默认跳过。任务计划程序没有接。`run_background_schedule` 只有用例在调用。",
       "justification": "对话和自动化共用一个引擎，由宿主持有，没有另外的连接要交给页面。",
-      "absentInNative": ["SMAppService", "schtasks", "launchctl"]
+      "absentInNative": ["SMAppService", "schtasks", "LaunchdWakes::new"]
     },
     {
       "id": "ipc.settings",
@@ -1749,7 +1749,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "设置读写、修复、深链和菜单可用。没有检查更新、版本号、缩放、契约不兼容提示和启动恢复窗口：签名清单校验 `release_manifest.rs` 只有平台层代码，没有接到页面。字号能从 8 调到 72，可以代替一部分缩放。候选包上只走过字号。",
+      "gap": "设置读写、修复、深链和菜单可用。没有检查更新、版本号、缩放、契约不兼容提示和启动恢复窗口：检查和安装更新只有平台层代码 `system/app_update.rs`，没有接到页面。字号能从 8 调到 72，可以代替一部分缩放。候选包上只走过字号。",
       "justification": "原生只有一个进程：引擎由宿主按需启停，窗口由宿主直接管理，没有渲染进程和键值桥。渠道在编译时固定。",
       "absentInNative": ["check_for_updates", "zoom_factor"]
     },
@@ -1796,7 +1796,7 @@
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "没有反馈入口，也不能导出日志。引用的脱敏诊断只在内存里，只有用例读取它，是以后做反馈时最近的接缝。旧端的反馈请求本身没有签名，也没有页面调用。",
+      "gap": "没有反馈入口，也不能导出日志：`system/logs.rs` 能脱敏打包，没有页面调用。引用的脱敏诊断只在内存里，只有用例读取它，是以后做反馈时最近的接缝。旧端的反馈请求本身没有签名，也没有页面调用。",
       "nativeCounterpart": "none",
       "absentInNative": ["feedback", "submit_feedback", "export_debug_logs"]
     },
@@ -1815,7 +1815,7 @@
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "不能把命令行工具装到 `PATH`。原生只解析自己的启动参数：`--workspace`、`--data-root`、`--headless-smoke`、`--engine-smoke` 和链接。",
+      "gap": "不能把命令行工具装到 `PATH`：`system/command_line.rs` 能安装、修复和移除，没有页面调用。原生只解析自己的启动参数：`--workspace`、`--data-root`、`--headless-smoke`、`--engine-smoke` 和链接。",
       "nativeCounterpart": "none",
       "absentInNative": ["install_cli", "cli_installer"]
     }
@@ -2133,7 +2133,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::a_release_is_accepted_only_as_it_was_signed_and_today_s_client_can_update_to_it",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "没有检查更新的菜单项。签名清单的校验和准入有平台层代码与用例，没有接到应用。",
+      "gap": "没有检查更新的菜单项。检查、下载和安装有平台层代码与用例，没有接到应用。",
       "absentInNative": ["check_for_updates", "CheckForUpdates"]
     },
     {
@@ -2148,7 +2148,7 @@
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "没有导出日志的入口。脱敏诊断只在内存里。",
+      "gap": "没有导出日志的入口。`system/logs.rs` 能把日志脱敏后打成一个包，没有页面调用。脱敏诊断只在内存里。",
       "nativeCounterpart": "none",
       "absentInNative": ["export_debug_logs", "export_logs"]
     },
@@ -2452,7 +2452,7 @@
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "没有命令行工具安装器。旧端的 `install-cli` 会把命令装到 `PATH`，原生没有对应代码、菜单或页面。",
+      "gap": "没有命令行工具安装器。旧端的 `install-cli` 会把命令装到 `PATH`，原生有平台层代码 `system/command_line.rs`，没有菜单或页面。",
       "nativeCounterpart": "none",
       "absentInNative": ["install_cli", "cli_installer"]
     },
@@ -2510,8 +2510,8 @@
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_sleep_is_noticed_by_the_poll_alone_and_looks_a_run_up_at_once",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "靠时钟跳变发现睡眠，不接收系统的睡眠通知，也没有让真实机器睡眠后验过。定时只在应用运行时有效，退出后没有 `launchd` 或任务计划程序唤醒。",
-      "absentInNative": ["SMAppService", "schtasks", "launchctl"]
+      "gap": "靠时钟跳变发现睡眠，还不接收系统的睡眠通知：`codepuppy-ui` 的 `system.rs` 能认出系统的睡眠、唤醒和锁屏事件，也能让电脑在工作时不睡，都没有接上，也没有让真实机器睡眠后验过。定时只在应用运行时有效：`launchd` 的登记已有实现，还没有接上，任务计划程序没有接。",
+      "absentInNative": ["SMAppService", "schtasks", "LaunchdWakes::new"]
     },
     {
       "id": "shutdown-drain",
@@ -2586,7 +2586,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::every_built_in_sound_is_offered_and_choosing_one_saves_it",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "不发系统通知，也不播放提示音。通知开关和声音能保存，但没有功能读取。旧端在自动化、云端任务和备份完成时会通知。",
+      "gap": "不发系统通知，也不播放提示音。`system/notifications.rs` 能发出、撤回并认出点了哪一条，没有功能调用它。通知开关和声音能保存，但没有功能读取。旧端在自动化、云端任务和备份完成时会通知。",
       "absentInNative": ["UNUserNotificationCenter", "NSUserNotification", "show_notification"]
     },
     {
@@ -2604,8 +2604,8 @@
       "provenBy": "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind_it",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "不能设置登录时启动，所以重启电脑后要先打开应用，定时任务才会继续。",
-      "absentInNative": ["SMAppService", "login_item"]
+      "gap": "不能设置登录时启动，所以重启电脑后要先打开应用，定时任务才会继续。`codepuppy-ui` 的 `system.rs` 能读取、打开和关闭，设置页没有这个开关。",
+      "absentInNative": ["SMAppService", "dyn LoginItemPort"]
     },
     {
       "id": "updater",
@@ -2620,7 +2620,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::a_release_is_accepted_only_as_it_was_signed_and_today_s_client_can_update_to_it",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "不会检查、下载或安装更新。清单的签名、渠道和降级检查有平台层代码，没有接到应用。",
+      "gap": "不会检查、下载或安装更新。检查、续传、验签、退出后替换和自动重开在 `system/app_update.rs`，用应用副本走过，没有接到应用。",
       "absentInNative": ["check_for_updates"]
     }
   ],
@@ -2757,7 +2757,7 @@
       ],
       "facts": [
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/ac03Status",
           "equals": "isolated-verified-pending-adr037-production-switch"
         },
@@ -2767,7 +2767,7 @@
           "equals": "2.2.5"
         }
       ],
-      "hold": "生产在 2.2.5 引擎里使用 TypeScript AI SDK。Rust AI SDK 只在隔离的 T07、T12 探针里验过三条路由，没有进入生产。",
+      "hold": "生产在 2.2.5 引擎里使用 TypeScript AI SDK。Rust AI SDK 在 2.6.7 受管引擎里对本机端点验过三条路由，没有进入生产。",
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-engine/src/sse/projector.rs",
@@ -2840,7 +2840,8 @@
         { "file": "packages/core/src/tool/plugin/write.ts", "contains": ["export const name = \"write\""] },
         { "file": "packages/core/src/tool/plugin/glob.ts", "contains": ["export const name = \"glob\""] },
         { "file": "packages/core/src/tool/plugin/grep.ts", "contains": ["export const name = \"grep\""] },
-        { "file": "packages/ext/host/main/execution-file-worker.ts", "contains": ["makeFiles"] },
+        { "file": "packages/ext/host/main/execution-file-worker.ts", "contains": ["localFiles"] },
+        { "file": "packages/ext/engine/execution-local-files.js", "contains": ["localFiles"] },
         { "file": "packages/ext/host/main/execution-host.ts", "contains": ["createExecutionFileClient"] }
       ],
       "probes": [{ "file": "packages/ui-mac/src/main/process-fence-engine.test.ts", "contains": ["fence"] }],
@@ -3148,7 +3149,7 @@
       "planComponents": ["ai"],
       "consumers": [
         { "file": "scripts/native-sdk-probe/verify-t12.ts", "contains": ["switchAxes"] },
-        { "file": "scripts/native-sdk-probe/t12-client.rs", "contains": ["opencode_ai"] }
+        { "file": "packages/codepuppy-engine-native/src/call.rs", "contains": ["opencode_ai"] }
       ],
       "probes": [
         { "file": "scripts/native-sdk-probe/switch-axes.ts", "contains": ["credentials", "approvals"] },
@@ -3159,42 +3160,42 @@
       ],
       "facts": [
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/capabilityInventory/rule",
           "equals": "ADR-037#switch"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/capabilityInventory/switchAllowed",
           "equals": false
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/credentials/isolatedProof",
           "equals": "passed"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/toolRuntime/isolatedProof",
           "equals": "passed"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/pluginHooks/isolatedProof",
           "equals": "passed"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/events/isolatedProof",
           "equals": "passed"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/persistence/isolatedProof",
           "equals": "passed"
         },
         {
-          "file": "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json",
+          "file": "docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json",
           "pointer": "/switchAxes/approvals/isolatedProof",
           "equals": "passed"
         },
@@ -3206,10 +3207,10 @@
         {
           "file": "scripts/native-architecture/baseline/rust-workspaces.json",
           "pointer": "/classes/engineNative/registered",
-          "equals": false
+          "equals": true
         }
       ],
-      "hold": "T07 和 T12 在隔离环境里走通了平台、自带密钥和自定义端点三条路由，六个切换轴的隔离证明都通过。2.6.7 没有从 TypeScript 引擎调用它的官方接口，要另写构建期适配。生产切换由 `ADR-037#switch` 拦住，需要单独的议题、决策、PR 和行为门禁。桌面不链接 `opencode-ai`。",
+      "hold": "2.6.7 受管引擎可以在构建时换成 Rust AI SDK，平台、自带密钥和自定义端点三条路由在本机端点上与 TypeScript 版逐回合一致，六个切换轴的隔离证明都通过。生产切换由 `ADR-037#switch` 拦住，需要单独的议题、决策、PR 和行为门禁。桌面不链接 `opencode-ai`。",
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": ["codepuppy-desktop/crates/codepuppy-engine/src/model_stream.rs"],
       "requiredSymbols": ["LocalModelStream", "RouteCredentials"],
@@ -3220,7 +3221,7 @@
       "provenBy": "codepuppy-desktop/crates/codepuppy-engine/src/model_stream/tests.rs::a_missing_byok_key_fails_the_call_and_never_asks_the_platform_route",
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "没有进入生产。真实网关和供应商还没有接受过它发出的凭据。"
+      "gap": "没有进入生产。真实网关和供应商还没有接受过它发出的请求。"
     }
   ],
   "authorities": [

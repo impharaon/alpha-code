@@ -1,7 +1,7 @@
 //! The door of a data root on systems without sockets in the file system: a port on the loopback
-//! interface, and a note in this user's temporary directory that says which one. Any program on this
-//! computer can reach the port, so the note also holds a secret a launch has to repeat. Nothing here
-//! belongs to one system, and its tests run on every one.
+//! interface, and a note in a folder of this user that says which one. Any program on this computer can
+//! reach the port, so the note also holds a secret a launch has to repeat. Nothing here belongs to one
+//! system, and its tests run on every one.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use super::Door;
 use crate::crypto::{OsSecretSource, mint_token};
+use crate::data_root::local_data_dir;
 use crate::hardening::{restrict_directory_to_owner, restrict_file_to_owner};
 
 pub(super) struct LoopbackDoor {
@@ -19,11 +20,12 @@ pub(super) struct LoopbackDoor {
 }
 
 impl LoopbackDoor {
-    /// The door called `name`. The temporary directory of a Windows user is their own.
-    #[cfg(not(unix))]
+    /// The door called `name`. Every process of this user looks for it in the one folder, whatever its shell
+    /// calls the temporary directory. Without such a folder that one is better than no door.
     #[allow(clippy::unnecessary_wraps)]
     pub(super) fn of(_root: &Path, name: &str) -> io::Result<Self> {
-        Ok(Self::within(&std::env::temp_dir().join("codepuppy-instances"), name))
+        let folder = local_data_dir().unwrap_or_else(std::env::temp_dir);
+        Ok(Self::within(&folder.join("codepuppy-instances"), name))
     }
 
     pub(super) fn within(folder: &Path, name: &str) -> Self {
@@ -85,6 +87,10 @@ impl Door for LoopbackDoor {
     fn limit(stream: &TcpStream, within: Duration) -> io::Result<()> {
         stream.set_read_timeout(Some(within))?;
         stream.set_write_timeout(Some(within))
+    }
+
+    fn never_wait(stream: &TcpStream) -> io::Result<()> {
+        stream.set_nonblocking(true)
     }
 
     fn remove(&self) {

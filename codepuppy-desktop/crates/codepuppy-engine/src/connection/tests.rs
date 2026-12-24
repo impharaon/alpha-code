@@ -485,6 +485,7 @@ fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
         let (path, folder) = line.split_once("?location%5Bdirectory%5D=").unwrap_or((&line, ""));
         match (path, folder) {
             ("GET /api/debug/location", _) => Reply::Json(200, json!([{ "directory": "/a" }, { "directory": "/b b" }])),
+            ("GET /api/plugin", _) => Reply::Json(200, json!({ "data": [{ "id": "codepuppy.ext" }] })),
             ("GET /api/mcp", "%2Fa") => Reply::Json(200, json!({ "data": [server("disabled")] })),
             ("GET /api/mcp", "%2Fb%20b") => {
                 let mut owned = server("needs_auth");

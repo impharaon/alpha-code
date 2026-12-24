@@ -5,6 +5,7 @@
 //! when the lane is drained. A window without a folder stays without one: nothing here ever names
 //! the data root, or any other folder, in its place.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use codepuppy_workspace::{
 };
 use feature_workspace::{ChangeAction, WorkspaceTab};
 
-use super::receipts::nothing;
+use super::receipts::{Scope, nothing};
 use super::*;
 use crate::composition::local::protected_for_user;
 use crate::runtime::LeaseBook;
@@ -114,8 +115,9 @@ pub(crate) struct WorkspacePart {
 
 impl WindowPart for WorkspacePart {
     /// The layout stays as it is.
-    fn forget(&mut self) {
-        *self = Self { region: self.region, ..Self::default() };
+    fn forget(&mut self) -> Self {
+        let region = self.region;
+        std::mem::replace(self, Self { region, ..Self::default() })
     }
 }
 
@@ -354,7 +356,7 @@ impl WorkspaceScope {
         &mut self,
         workspace: &WorkspaceId,
         lease: &ResourceLease,
-        opened: Result<PtySessionHandle, PtyError>,
+        opened: Result<PtySessionHandle, DomainError>,
     ) -> Option<HostError> {
         let open = self.service.snapshot().open;
         let held = open.iter().any(|open| open.terminals.contains(lease));
@@ -368,9 +370,9 @@ impl WorkspaceScope {
                 self.pty.as_ref().map(|pty| pty.release(session, TERMINAL_GRACE));
                 None
             }
-            (Err(_), true) => {
+            (Err(error), true) => {
                 self.release_terminal(workspace, lease).ok();
-                Some(DomainError::TerminalNotStarted.into())
+                Some(error.into())
             }
             (Err(_), false) => None,
         }
@@ -569,6 +571,11 @@ fn lookup_job(work: impl FnOnce() -> Settle<WorkspaceScope> + Send + 'static) ->
     Job::on(LaneName::Folder, work).within(&[])
 }
 
+/// The clock by which an open folder is due to be named to its engine again.
+fn now_ms(clock: &dyn ClockPort) -> u64 {
+    clock.monotonic().nanos() / 1_000_000
+}
+
 impl HostCore {
     pub(super) fn workspace_effect(&mut self, effect: WorkspaceEffect) -> Result<(), HostError> {
         match effect {
@@ -615,6 +622,33 @@ impl HostCore {
         }
     }
 
+    /// Tells the engine that runs which folders the windows have open, each when its turn comes, so that it
+    /// does not take them for idle. None is started or kept for it.
+    pub(super) fn report_viewed_folders(&mut self, engine: &Arc<LazyEngine>) {
+        let generation = self.server.generation();
+        if engine.running_generation() != Some(generation) {
+            return;
+        }
+        let due = self.workspace.service.viewed_folders_due(now_ms(self.kernel.clock.as_ref()));
+        if due.is_empty() {
+            return;
+        }
+        let (engine, clock) = (Arc::clone(engine), Arc::clone(&self.kernel.clock));
+        let tell = move || -> Settle<WorkspaceScope> {
+            let left = engine.folders_viewed(generation, due);
+            Box::new(move |own, standing, _| {
+                // Another engine is told of every folder.
+                if standing.is_current() {
+                    own.service.views_not_taken(&left, now_ms(clock.as_ref()));
+                }
+                None
+            })
+        };
+        if self.submit(Job::on(LaneName::Engine, tell).within(&[Scope::Engine])).is_err() {
+            self.workspace.service.views_unknown();
+        }
+    }
+
     /// Gives back the terminals of every window, each ending what runs in it.
     pub(super) fn release_terminals(&mut self) {
         for window in self.windows.ids() {
@@ -658,9 +692,12 @@ impl HostCore {
         request: codepuppy_preview::PreviewRequestId,
         read: Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError>,
     ) {
-        let Ok(chunks) = read else {
-            self.preview(codepuppy_preview::Command::FetchFailed { window, request }).ok();
-            return;
+        let chunks = match read {
+            Ok(chunks) => chunks,
+            Err(error) => {
+                self.preview(codepuppy_preview::Command::ReadFailed { window, request, error }).ok();
+                return;
+            }
         };
         for (index, bytes) in chunks.into_iter().enumerate() {
             let Ok(index) = u32::try_from(index) else { break };
@@ -830,6 +867,7 @@ impl HostCore {
         &mut self,
         command: codepuppy_preview::Command,
     ) -> Result<codepuppy_preview::Outcome, HostError> {
+        let concerns = command.window();
         let outcome = self.apply_preview(command)?;
         let mut failed = Vec::new();
         let mut texts = Vec::new();
@@ -893,7 +931,7 @@ impl HostCore {
         }
         // A file that is not shown any more is not typed in either.
         self.windows.ids().into_iter().for_each(|window| self.own::<WorkspaceScope>().follow_preview(window));
-        self.kernel.redraw();
+        concerns.map_or_else(|| self.kernel.redraw(), |window| self.windows.redraw(window));
         Ok(outcome)
     }
 
@@ -1432,7 +1470,9 @@ impl HostCore {
         let (unstarted, started) = ((chat.workspace.clone(), lease.clone()), (chat.workspace.clone(), lease.clone()));
         let open = move || -> Settle<WorkspaceScope> {
             let (workspace, lease) = started;
-            let opened = pty.open(&lease, &interactive_shell(Path::new(chat.directory.as_str()), TERMINAL_SIZE));
+            let folder = Path::new(chat.directory.as_str());
+            let opened = pty.open(&lease, &interactive_shell(folder, TERMINAL_SIZE));
+            let opened = opened.map_err(|error| terminal_not_started(folder, error));
             Box::new(move |own, _, _| own.terminal_opened(&workspace, &lease, opened))
         };
         let open = Job::on(LaneName::Folder, open).asked_in(window).if_lost(move |own, _, _| {
@@ -1470,8 +1510,11 @@ impl HostCore {
         for state in self.windows.values_mut() {
             state.workspace_on_screen = state.presented.as_ref().and_then(|presented| presented.workspace.clone());
         }
-        self.restore_last_folder();
-        self.store_last_folder();
+        // While a clear removes what is stored this waits: nobody asked for it.
+        if !self.data_clear.is_running() {
+            self.restore_last_folder();
+            self.store_last_folder();
+        }
         for window in self.windows.ids() {
             self.own::<WorkspaceScope>().follow_preview(window);
             self.follow_region(window);
@@ -1610,6 +1653,20 @@ impl codepuppy_preview::Ports for MessageTexts<'_> {
                 },
             })
         })
+    }
+}
+
+/// Why no shell runs in `folder`: a folder that is gone or closed to the user has to be seen to first,
+/// anything else can be tried again. Looks at the disk.
+fn terminal_not_started(folder: &Path, error: PtyError) -> DomainError {
+    let unusable = |failure| DomainError::Identity(IdentityError::Unresolvable(failure));
+    match error {
+        PtyError::Spawn(ErrorKind::PermissionDenied) => unusable(StorageFailure::PermissionDenied),
+        // It says the same of a shell that is missing.
+        PtyError::Spawn(ErrorKind::NotFound) if directory_identity(folder).is_err() => {
+            unusable(StorageFailure::NotAFile)
+        }
+        _ => DomainError::TerminalNotStarted,
     }
 }
 
@@ -1818,7 +1875,7 @@ impl DesktopHost {
     /// them for idle. Asked again and again; each folder is named when its turn comes.
     pub fn viewed_folders_due(&self) -> Vec<CanonicalDirectory> {
         let core = self.core.borrow();
-        core.workspace.service.viewed_folders_due(core.kernel.clock.monotonic().nanos() / 1_000_000)
+        core.workspace.service.viewed_folders_due(now_ms(core.kernel.clock.as_ref()))
     }
 
     /// What the engine adapter reported about a workspace's files and changes.
@@ -2741,7 +2798,7 @@ mod tests {
         {
             let mut core = host.core.borrow_mut();
             core.preview(codepuppy_preview::Command::Close { window }).unwrap();
-            core.windows.get_mut(&window).unwrap().reset_after_data_clear();
+            let _ = core.windows.get_mut(&window).unwrap().reset_for_data_clear();
         }
         settle(&host);
         act(WorkspaceAction::OpenFile { path: String::from("a.txt") });
@@ -2824,10 +2881,11 @@ mod tests {
             &self,
             root: &CanonicalDirectory,
             place: &str,
+            expected: Option<&[u8]>,
             bytes: &[u8],
         ) -> Result<(), MutationFailure<FileFailure>> {
             self.writes.fetch_add(1, Ordering::SeqCst);
-            let written = || self.disk.store.replace(root, place, bytes);
+            let written = || self.disk.store.replace(root, place, expected, bytes);
             let fault = self.write.lock().unwrap().take();
             match fault {
                 None => written(),
@@ -4000,7 +4058,7 @@ mod tests {
             host.flush_background();
         };
         open("deck.pptx");
-        assert_eq!(page_state(&host, window), PreviewPaneState::Failed);
+        assert_eq!(page_state(&host, window), PreviewPaneState::NotConverted);
         let digest = codepuppy_platform::crypto::sha256(b"<h1>page</h1>");
         assert_eq!(host.preview_document(&digest), None);
         open("page.html");

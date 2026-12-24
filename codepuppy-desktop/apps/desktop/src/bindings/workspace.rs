@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef};
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_ui::Message;
@@ -27,7 +27,9 @@ pub const fn error_message(error: &DomainError) -> Message {
         | DomainError::Identity(IdentityError::Unresolvable(StorageFailure::PermissionDenied)) => {
             Message::WorkspaceAuthorizationRequired
         }
-        DomainError::NotListed(FileFailure::Full | FileFailure::Device) => Message::WorkspaceDiskFailed,
+        DomainError::NotListed(FileFailure::Full | FileFailure::Device | FileFailure::Changed) => {
+            Message::WorkspaceDiskFailed
+        }
         DomainError::NotListed(FileFailure::Missing | FileFailure::Outside | FileFailure::NotAFile)
         | DomainError::Identity(_) => Message::WorkspaceFolderMissing,
         DomainError::Git(GitError::Missing) => Message::WorkspaceGitMissing,
@@ -69,7 +71,8 @@ const fn draft_problem(error: FileError) -> DraftProblemView {
         FileRecoveryAction::CompareVersions => DraftStep::Overwrite,
         FileRecoveryAction::WriteAnew => DraftStep::Recreate,
         FileRecoveryAction::LookUpSave => DraftStep::LookUp,
-        FileRecoveryAction::RetryKeepEdit | FileRecoveryAction::ChooseAnotherFile => DraftStep::Save,
+        FileRecoveryAction::RetryKeepEdit => DraftStep::Save,
+        FileRecoveryAction::ChooseAnotherFile => DraftStep::Elsewhere,
     };
     DraftProblemView { message: file_message(error), step }
 }
@@ -123,6 +126,10 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
     use codepuppy_preview::{IntegrityStatus, PreviewBody, PreviewFailure, PreviewStatus};
     use feature_workspace::{IntegrityBadge, PreviewBodyView, PreviewPaneState, PreviewPaneView};
     let Some(pane) = pane else { return PreviewPaneView::default() };
+    let file = pane.current().and_then(|entry| match &entry.resource {
+        PreviewResourceRef::WorkspaceFile { relative_path, .. } => Some(relative_path.clone()),
+        _ => None,
+    });
     let state = match &pane.status {
         PreviewStatus::Empty => PreviewPaneState::Empty,
         PreviewStatus::Loading { kind, progress, .. } => {
@@ -156,11 +163,12 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         PreviewStatus::IntegrityMismatch => PreviewPaneState::IntegrityMismatch,
         PreviewStatus::Unsupported => PreviewPaneState::Unsupported,
         PreviewStatus::Failed(PreviewFailure::TooLarge) => PreviewPaneState::TooLarge,
-        PreviewStatus::Failed(
-            PreviewFailure::FetchFailed | PreviewFailure::ConversionFailed | PreviewFailure::Cancelled,
-        ) => PreviewPaneState::Failed,
+        PreviewStatus::Failed(PreviewFailure::Gone) => PreviewPaneState::Gone,
+        PreviewStatus::Failed(PreviewFailure::NoPermission) => PreviewPaneState::NoPermission,
+        PreviewStatus::Failed(PreviewFailure::ConversionFailed) => PreviewPaneState::NotConverted,
+        PreviewStatus::Failed(PreviewFailure::FetchFailed | PreviewFailure::Cancelled) => PreviewPaneState::Failed,
     };
-    PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), state }
+    PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), file, state }
 }
 
 /// The rows a listing found, as the page holds them, with the paths of those that are `protected`.

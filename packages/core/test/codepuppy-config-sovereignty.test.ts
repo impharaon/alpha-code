@@ -41,7 +41,7 @@ it.effect("hosted config ignores integrated documents and remote refresh loops; 
         layer: Layer.succeed(WellKnown.Service, WellKnown.Service.of({
           entries: () => Effect.sync(() => { reads.push(1); return [entry] }), snapshot: () => [entry],
           refresh: () => Effect.sync(() => { refreshes.push(1); return false }), resolve: () => Effect.succeed([]), cached: () => Effect.succeed([]),
-          add: () => Effect.die("unused"), remove: () => Effect.die("unused"),
+          add: () => Effect.die("unused"), remove: () => Effect.die("unused"), clearCached: () => Effect.die("unused"),
         })),
       })
       try {

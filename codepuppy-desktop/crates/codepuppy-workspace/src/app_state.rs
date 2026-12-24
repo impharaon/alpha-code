@@ -353,6 +353,21 @@ impl DataClearCoordinator {
         Ok(WipeAuthorization { generation, level })
     }
 
+    /// `subsystem` writes again and the authorized wipe removed nothing over it.
+    pub fn stopped(
+        &mut self,
+        authorization: WipeAuthorization,
+        subsystem: ClearSubsystem,
+    ) -> Result<&ClearPhase, ClearError> {
+        let WipeAuthorization { generation, .. } = authorization;
+        self.fenced(generation)?;
+        if !matches!(self.phase, ClearPhase::Wiping { .. }) {
+            return Err(ClearError::WrongPhase);
+        }
+        self.phase = ClearPhase::Aborted { generation, reason: ClearAbortReason::SubsystemFailedToQuiesce(subsystem) };
+        Ok(&self.phase)
+    }
+
     /// The storage adapter finished the authorized wipe.
     pub fn finish(&mut self, authorization: WipeAuthorization, wiped: bool) -> Result<&ClearPhase, ClearError> {
         self.fenced(authorization.generation)?;
@@ -471,6 +486,20 @@ mod tests {
             Err(ClearError::WrongPhase),
             "a late drain does not revive an aborted clear"
         );
+    }
+
+    #[test]
+    fn a_wipe_that_found_a_writer_removed_nothing_and_the_clear_can_be_asked_for_again() {
+        let clock = ManualClock::starting_at(UtcTimestamp::UNIX_EPOCH);
+        let mut coordinator = DataClearCoordinator::default();
+        let generation = coordinator.begin(ClearLevel::Data, clock.monotonic(), 1_000).unwrap();
+        drain_all(&mut coordinator, generation, clock.monotonic());
+        let authorization = coordinator.authorize_wipe(generation).unwrap();
+        coordinator.stopped(authorization, ClearSubsystem::EngineSidecars).unwrap();
+        let reason = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
+        assert_eq!(coordinator.phase(), &ClearPhase::Aborted { generation, reason });
+        assert_eq!(coordinator.authorize_wipe(generation), Err(ClearError::WrongPhase));
+        assert!(coordinator.begin(ClearLevel::Data, clock.monotonic(), 1_000).is_ok());
     }
 
     #[test]

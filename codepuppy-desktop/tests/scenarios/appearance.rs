@@ -123,6 +123,26 @@ fn a_scheme_picked_in_the_settings_is_saved_and_the_shortcut_switches_one_window
     assert_eq!(looks(&mut rt), ColorMode::Dark);
 }
 
+/// The shortcut is for the window it was pressed in: one opened from there looks like what is saved.
+#[test]
+fn a_window_opened_from_a_switched_one_follows_what_is_saved() {
+    let world = World::new("look-new-window");
+    let host = world.start();
+    let mut switched = window(&host);
+    press(&mut switched, DARK);
+    toggle(&mut switched);
+    assert_eq!(looks(&mut switched), ColorMode::Light);
+
+    host.run_command(id_of(&switched), Command::WindowNew).unwrap();
+    let mut new = opened(host.open_windows().pop().unwrap().headless(VIEWPORT, Env::new(false, 2.0)));
+    assert_ne!(id_of(&new), id_of(&switched));
+    assert_eq!((looks(&mut new), looks(&mut switched)), (ColorMode::Dark, ColorMode::Light));
+    // It follows the next choice as well, which nobody made in it.
+    go(&mut new, Surface::Settings);
+    press(&mut switched, LIGHT);
+    assert_eq!(looks(&mut new), ColorMode::Light);
+}
+
 /// A scheme that could not be saved is not shown: the page says why and every window looks as before, the
 /// switched one too. The same press works once the disk takes it.
 #[cfg(unix)]
@@ -216,4 +236,27 @@ fn a_scheme_picked_while_the_settings_cannot_be_read_holds_for_its_window_until_
             (ColorMode::Dark, json!("dark"))
         );
     }
+}
+
+/// A scheme that was not saved is over once one was: it does not come back, nor what its line says, when the
+/// settings cannot be read another time.
+#[test]
+fn a_scheme_that_was_not_saved_does_not_come_back_after_one_that_was() {
+    let foreign: &[u8] = br#"{"v":1,"ui":{"appearance":{"fontSize":17,"colorScheme":"sepia"}}}"#;
+    let world = World::new("look-over");
+    let path = world.root.compose().layout.path(LayoutKey::Settings).to_owned();
+    write(&path, foreign);
+    let host = world.start();
+    let mut rt = window(&host);
+    press(&mut rt, DARK);
+    assert_eq!((looks(&mut rt), is_unsaved(&rt)), (ColorMode::Dark, true));
+    press(&mut rt, REPAIR);
+    until(&mut rt, "the repair", |rt| host_of(rt).settings_snapshot().ui.is_some());
+    press(&mut rt, LIGHT);
+    until(&mut rt, "the save", |_| stored(&world).is_some_and(|look| look["colorScheme"] == "light"));
+
+    write(&path, foreign);
+    press(&mut rt, "settings/font-size-increase");
+    until(&mut rt, "the settings that cannot be read", |rt| host_of(rt).settings_snapshot().ui.is_none());
+    assert_eq!((looks(&mut rt), is_unsaved(&rt)), (ColorMode::Light, false), "nobody picked anything since");
 }

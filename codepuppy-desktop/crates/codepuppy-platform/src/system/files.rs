@@ -1,0 +1,168 @@
+//! Files and folders in the hands of the system: opened with another application, shown in their folder,
+//! copied to where the user wants them. What the user chooses in a dialog, shares or copies as a picture
+//! belongs to a window and is in `codepuppy_ui::system`.
+//!
+//! Whether a file may be opened at all is decided before: this hands on whatever path it is given.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf, absolute};
+use std::time::Duration;
+
+use super::SystemFailure;
+use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
+use crate::{HostTarget, host_target};
+
+/// The system is asked to open it and answers; it does not wait for the application.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(15);
+
+/// Files and folders in the hands of the system. Used on a lane.
+pub trait SystemFilesPort: Send + Sync {
+    /// Opens `path` with the application of the identifier `with`, or with the one the system has for it.
+    /// `Gone`: the file or that application is not there. `Unsupported`: no application opens such a file.
+    fn open(&self, path: &Path, with: Option<&str>) -> Result<(), SystemFailure>;
+    /// Shows `path` selected in its folder.
+    fn reveal(&self, path: &Path) -> Result<(), SystemFailure>;
+    /// Copies the file `from` to `to`, in the place of what is there: the dialog of the system has asked.
+    fn save_copy(&self, from: &Path, to: &Path) -> Result<(), SystemFailure>;
+}
+
+/// The file manager and the applications of this system. The Windows side has not run yet.
+#[derive(Clone, Debug)]
+pub struct SystemFiles {
+    /// `None`: this system has none.
+    opener: Option<PathBuf>,
+}
+
+impl Default for SystemFiles {
+    fn default() -> Self {
+        let opener = match host_target() {
+            HostTarget::MacOs => Some(PathBuf::from("/usr/bin/open")),
+            HostTarget::Windows => Some(windows_system_tool("..\\explorer.exe")),
+            HostTarget::Linux | HostTarget::Other => None,
+        };
+        Self { opener }
+    }
+}
+
+impl SystemFiles {
+    /// Whether the system took `path`, which is there, with `option` before it.
+    fn hand_over(&self, path: &Path, option: &[&str]) -> Result<bool, SystemFailure> {
+        fs::symlink_metadata(path)?;
+        let opener = self.opener.as_deref().ok_or(SystemFailure::Unsupported)?;
+        // One that begins with a line would be read as an option.
+        let path = absolute(path)?.into_os_string();
+        let mut args: Vec<OsString> = option.iter().map(OsString::from).collect();
+        match args.last_mut() {
+            // Windows wants it in one word.
+            Some(select) if host_target() == HostTarget::Windows => select.push(path),
+            _ => args.push(path),
+        }
+        match run(ToolRun { program: opener, args, stdin: Vec::new(), timeout: ANSWERS_WITHIN, stdout_cap: 0 }) {
+            // `explorer` ends with 1 when it did.
+            Ok(said) => Ok(said.status.success() || host_target() == HostTarget::Windows),
+            Err(RunError::Spawn(kind)) => Err(io::Error::from(kind).into()),
+            Err(RunError::TimedOut | RunError::Wait(_)) => Err(SystemFailure::Unknown),
+        }
+    }
+}
+
+impl SystemFilesPort for SystemFiles {
+    fn open(&self, path: &Path, with: Option<&str>) -> Result<(), SystemFailure> {
+        let taken = match with {
+            None => self.hand_over(path, &[])?,
+            // No other system names an application by an identifier.
+            Some(_) if host_target() != HostTarget::MacOs => return Err(SystemFailure::Unsupported),
+            Some(application) if self.hand_over(path, &["-b", application])? => true,
+            Some(_) => return Err(SystemFailure::Gone),
+        };
+        if taken { Ok(()) } else { Err(SystemFailure::Unsupported) }
+    }
+
+    fn reveal(&self, path: &Path) -> Result<(), SystemFailure> {
+        let option = if host_target() == HostTarget::Windows { "/select," } else { "-R" };
+        if self.hand_over(path, &[option])? { Ok(()) } else { Err(SystemFailure::Unknown) }
+    }
+
+    fn save_copy(&self, from: &Path, to: &Path) -> Result<(), SystemFailure> {
+        Ok(copy_to(from, to)?)
+    }
+}
+
+/// Written straight to `to`: beside it the system may let us write nothing, because the user chose this one
+/// place. What was begun there and could not be finished is taken away again.
+pub(super) fn copy_to(from: &Path, to: &Path) -> io::Result<()> {
+    let source = fs::canonicalize(from)?;
+    let there = fs::canonicalize(to).ok();
+    if there.as_ref() == Some(&source) {
+        return Ok(());
+    }
+    let copied = fs::copy(&source, to).map(drop);
+    if copied.is_err() && there.is_none() {
+        fs::remove_file(to).ok();
+    }
+    copied
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("codepuppy-files-{name}-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_copy_takes_the_place_the_user_chose_and_says_why_it_cannot() {
+        let folder = folder("copy");
+        let files = SystemFiles::default();
+        let (from, to) = (folder.join("报告.md"), folder.join("copy.md"));
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "older and longer").unwrap();
+        files.save_copy(&from, &to).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "new");
+        files.save_copy(&from, &from).unwrap();
+        assert_eq!(fs::read_to_string(&from).unwrap(), "new", "a file saved over itself is still there");
+        assert_eq!(files.save_copy(&folder.join("missing"), &to), Err(SystemFailure::Gone));
+        assert_eq!(files.save_copy(&from, &folder.join("missing/copy.md")), Err(SystemFailure::Gone));
+        assert_eq!(fs::read_to_string(&to).unwrap(), "new", "a copy that fails leaves what there was");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let closed = folder.join("closed");
+            fs::create_dir(&closed).unwrap();
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o500)).unwrap();
+            assert_eq!(files.save_copy(&from, &closed.join("copy.md")), Err(SystemFailure::NotPermitted));
+        }
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// `native_system` lets an application of its own open a file; what the file manager shows would come
+    /// before the windows of whoever sits here.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_says_what_is_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = folder("open");
+        let files = SystemFiles::default();
+        let file = folder.join("a.codepuppy-opened-by-nothing");
+        fs::write(&file, "x").unwrap();
+        assert_eq!(files.open(&file, None), Err(SystemFailure::Unsupported), "no application opens it");
+        assert_eq!(files.open(&file, Some("com.tide.codepuppy.adapter-check.none")), Err(SystemFailure::Gone));
+        assert_eq!(files.open(&folder.join("missing"), None), Err(SystemFailure::Gone));
+        assert_eq!(files.reveal(&folder.join("missing")), Err(SystemFailure::Gone));
+        assert_eq!(SystemFiles { opener: None }.reveal(&file), Err(SystemFailure::Unsupported));
+
+        let said = folder.join("said");
+        let opener = folder.join("open");
+        fs::write(&opener, format!("#!/bin/sh\nprintf '%s ' \"$@\" > '{}'\n", said.display())).unwrap();
+        fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
+        SystemFiles { opener: Some(opener) }.reveal(&file).unwrap();
+        assert_eq!(fs::read_to_string(&said).unwrap(), format!("-R {} ", file.display()));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+}

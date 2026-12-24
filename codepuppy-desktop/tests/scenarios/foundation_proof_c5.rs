@@ -586,11 +586,9 @@ impl Machine {
         (composed.desktop_host(config), activator)
     }
 
-    /// What earlier runs left in the data root: the models the engine registered and the catalog the
-    /// platform sent.
+    /// What earlier runs left in the data root: the catalog the platform sent.
     fn ran_before(&self) {
         let composition = self.root.compose();
-        write_engine_models(&composition, &[(PLATFORM, "fable")]);
         let mut catalog = serde_json::from_str::<Value>(MODEL_CATALOG).unwrap()["value"].take();
         let mut model = catalog["data"][0].take();
         model["id"] = json!("fable");
@@ -598,6 +596,26 @@ impl Machine {
         catalog["pricing_basis_model_id"] = json!("fable");
         catalog["data"] = json!([model]);
         write(composition.layout.path(LayoutKey::LiveModels), catalog.to_string().as_bytes());
+    }
+
+    /// The same, and the last of them had an engine for the account that signs in here: which models it has
+    /// is known before the next one starts.
+    fn ran_before_with_an_engine(&mut self) {
+        self.ran_before();
+        let (host, activator) = self.start();
+        let mut desk = Desk::new(host, self);
+        let window = desk.open(Surface::Models);
+        desk.settle();
+        desk.begin_chat(self, window);
+        desk.until("the models of the engine", |desk| {
+            desk.host.models_snapshot().engine.facts != EngineModelFacts::NotReady
+                && desk.host.pending_background_jobs() == 0
+        });
+        sign_out(&desk.host, desk.id(window));
+        let (report, _) = desk.end(PATIENCE);
+        assert_eq!(report.owned_children_remaining, 0);
+        drop((desk, activator));
+        self.traffic = Arc::default();
     }
 
     /// How many processes of this machine run this engine.
@@ -742,7 +760,7 @@ impl Desk {
     }
 
     /// Signs in, waits for the folder, picks the platform's model in `window` and turns it to its
-    /// conversation. Nothing of this needs an engine.
+    /// conversation. Nothing of this needs an engine where it is known which models one has.
     fn begin_chat(&mut self, machine: &Machine, window: usize) {
         sign_in(&self.host, &machine.outside, self.id(window), SUBJECT);
         self.until("the folder", |desk| desk.windows.iter().all(|(id, _)| desk.host.chat(*id).is_some()));
@@ -919,8 +937,8 @@ const UNTOUCHED: &str = "window 2 untouched";
 
 #[test]
 fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back() {
-    let machine = Machine::new("c5-conversation");
-    machine.ran_before();
+    let mut machine = Machine::new("c5-conversation");
+    machine.ran_before_with_an_engine();
     let traffic = Arc::clone(&machine.traffic);
     let (host, activator) = machine.start();
     let mut desk = Desk::new(host, &machine);

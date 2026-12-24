@@ -343,8 +343,9 @@ export const CodePuppyExt: Plugin.Plugin = {
       await context.tool.hook("execute.after", async (event) => {
         if (event.status !== "completed" || !["read", "edit", "write", "patch"].includes(event.tool)) return
         const input = event.input as { path?: unknown } | undefined
-        const applied = (event.result.output as { applied?: Array<{ target?: unknown }> } | undefined)?.applied
-        const files = event.tool === "patch" ? (applied ?? []).flatMap(item => typeof item.target === "string" ? [item.target] : []) : typeof input?.path === "string" ? [input.path] : []
+        // `patch` names its files on the result's metadata only (OpenCode 2.6.7); a deleted file has nothing left to check.
+        const patched = (event.result.metadata as { files?: Array<{ file?: unknown; status?: unknown }> } | undefined)?.files
+        const files = event.tool === "patch" ? (patched ?? []).flatMap(item => typeof item.file === "string" && item.status !== "deleted" ? [item.file] : []) : typeof input?.path === "string" ? [input.path] : []
         try {
           const blocks = (await Promise.all(files.map(file => languages.sync(file)))).flat().map(result => renderWrapper(PACKAGE_LANGUAGE_RESULT_ID, languageResultText(result)))
           if (!blocks.length) return

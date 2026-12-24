@@ -45,7 +45,7 @@ test("#2000 item 21: a bundled declaration decoded by one evaluation is reused b
   writeFileSync(file, text)
   const parse = JSON.parse
   let parses = 0
-  JSON.parse = ((value: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+  JSON.parse = ((value: string, reviver?: (this: any, key: string, value: any) => any) => {
     if (value === text) parses += 1
     return parse(value, reviver)
   }) as typeof JSON.parse

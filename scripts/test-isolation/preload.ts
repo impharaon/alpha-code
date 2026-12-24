@@ -1,5 +1,5 @@
 // I-08(由 `#1665` 审计 R1 的 ext 版升格):测试不许读写开发机真实的 HOME / XDG 目录 / 引擎库。
-// packages/{ext,ui-mac,core,schema,ai,plugin}/bunfig.toml 的 `[test] preload` 在任何测试文件求值之前装本文件 —— 必须是预载:
+// 各包 bunfig.toml 的 `[test] preload` 在任何测试文件求值之前装本文件(哪些包必须有,check-packages.ts 逐个查)—— 必须是预载:
 // `bun test` 把一个包的很多文件跑在同一个进程里,而上游 `util/src/global-roots.ts` 在**模块求值时**就把全局路径算死,
 // 测试文件里再改环境变量已经晚了;逐文件函数在混跑时会被别的文件抢先或还原(ui-mac `#1667` 实测)。
 //

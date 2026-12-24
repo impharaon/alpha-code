@@ -32,11 +32,14 @@ use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::CapabilityRule;
 use codepuppy_platform::fence::real_path;
+use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
     FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, restat_directory,
     xdg_environment,
 };
-use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
+use codepuppy_preview::{
+    AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
+};
 use codepuppy_settings::SettingsService;
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, write_durable};
 use codepuppy_workspace::{
@@ -101,8 +104,9 @@ impl LocalPreviewAuthority {
         if !stays_below(relative) {
             return Err(refused);
         }
-        let contained = codepuppy_platform::contained_file(Path::new(root.as_str()), Path::new(relative))
-            .map_err(|_| refused.clone())?;
+        // A file that is gone or closed to the user is not one this application refuses.
+        let contained = codepuppy_platform::resolve_contained_file(Path::new(root.as_str()), Path::new(relative))
+            .map_err(PreviewReadError::from)?;
         let (real_root, real) = (contained.root, contained.file);
         let root = CanonicalDirectory::new(real_root.to_string_lossy().into_owned()).map_err(|_| refused.clone())?;
         let real_path = real.to_string_lossy().into_owned();
@@ -175,6 +179,10 @@ impl EngineProjects {
 /// and W12 of `packages/ext/host/main/process-fence-profile.ts`).
 const TEMPORARY_ROOTS: [&str; 2] = ["/private/tmp", "/private/var/folders"];
 
+/// The folders of a data root nobody a fence holds may read.
+const CREDENTIAL_STORES: [LayoutKey; 4] =
+    [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+
 /// `protected` with what the home of the user who runs this process keeps. It looks at the disk, so
 /// never from a frame.
 pub fn protected_for_user(protected: ProtectedRoots) -> ProtectedRoots {
@@ -182,16 +190,17 @@ pub fn protected_for_user(protected: ProtectedRoots) -> ProtectedRoots {
     protected_for(protected, home.as_deref())
 }
 
-/// `protected` with what its data roots and `home` keep, each location also under the path it really has:
-/// a fence knows no other, and a folder of settings is often a link into a repository.
+/// `protected` with what its data roots, `home` and the pages of the wallet keep, each location also under the
+/// path it really has: a fence knows no other, and a folder of settings is often a link into a repository.
 fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoots {
     // The configuration every managed engine starts from, and the tool policy its extension goes by.
     let policy = format!("{}/data/opencode/{TOOL_POLICY_FOLDER}", relative_path(LayoutKey::Opencode));
     let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
-    let credentials = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad].map(relative_path);
+    let credentials = CREDENTIAL_STORES.map(relative_path);
     let home = home.and_then(|home| Some(restat_directory(home.to_str()?).ok()?.canonical_dir));
     let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), ProtectedRoots::with_home);
-    listed.followed(real_path)
+    let pages = web_view_storage().and_then(|folder| CanonicalDirectory::new(folder.to_str()?).ok());
+    pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(real_path)
 }
 
 /// The fence everything that works for the user in this data root starts from: it writes `scratch`,
@@ -413,6 +422,10 @@ impl RegistrationSource for SharedRegistration {
     fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
         self.0.snapshot()
     }
+
+    fn keep(&self) -> Result<(), CatalogError> {
+        self.0.keep()
+    }
 }
 
 /// The host clock handed to services that take a clock by value.
@@ -603,8 +616,15 @@ mod tests {
             listed.sort_unstable();
             listed
         };
-        let stores = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad];
-        assert_eq!(listed.credentials(), sorted(stores.map(|key| at(layout.path(key))).to_vec()));
+        let stores = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+        let pages = web_view_storage();
+        assert_eq!(pages.is_some(), codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs);
+        let mut closed: Vec<_> =
+            stores.iter().map(|key| at(layout.path(*key))).chain(pages.as_deref().map(at)).collect();
+        closed.extend(pages.and_then(|folder| real_path(folder.to_str()?)).map(ProtectedLocation::Subtree));
+        closed.sort_unstable();
+        closed.dedup();
+        assert_eq!(listed.credentials(), closed);
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let storage = codepuppy_engine::resolve_engine_storage(&layout, &roots, None).unwrap();
         let configuration = sorted(vec![at(&storage.config), at(&storage.data.join(TOOL_POLICY_FOLDER))]);

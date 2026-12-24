@@ -216,11 +216,12 @@ const facts = (identity: { source: string; origin: string; name: string }, bundl
     location: { kind: "local" },
   }) as unknown as ToolFacts
 const builtin = (name: string) => facts({ source: "builtin", origin: "", name })
-const shellDone = (output: Record<string, unknown>) => ({
+/** The 2.6.7 shell result (`toolResult`, core `tool/plugin/shell.ts`): how the run ended is in the metadata. */
+const shellDone = ({ output = "make: *** [all] Error 2", ...metadata }: { output?: string; status?: string; exit?: number; signal?: string; timeout?: boolean; shellID?: string }) => ({
   tool: "shell",
   input: { command: "make" },
   status: "completed" as const,
-  result: { output: { output: "make: *** [all] Error 2", truncated: false, status: "completed", ...output }, content: [{ type: "text", text: "make: *** [all] Error 2" }], metadata: { status: "completed" } },
+  result: { output: { output, exitCode: metadata.exit ?? null, truncated: false, wallTimeSeconds: 1 }, content: [{ type: "text", text: "make: *** [all] Error 2" }], metadata: { status: "completed", truncated: false, ...metadata } },
 })
 
 test("#1961 a failed write, document tool, shell or subagent call is told nothing was produced, once", () => {

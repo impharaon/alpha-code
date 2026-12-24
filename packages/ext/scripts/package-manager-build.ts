@@ -8,7 +8,7 @@ export const PACKAGE_MANAGER_SCANNER_SOURCE = resolve(dirname(fileURLToPath(impo
 
 export function packageManagerScannerCode() {
   const select = readFileSync(resolve(dirname(PACKAGE_MANAGER_SCANNER_SOURCE), "select.ts"), "utf8")
-  const name = /export function name\(file: string\) \{\n  if \(process.platform === "win32"\)[^\n]*\n(  return [^\n]+)\n\}/.exec(select)
+  const name = /export function name\(file: string\) \{\n(?:  \/\/[^\n]*\n)?  if \(process\.platform === "win32"[^\n]*\n    return path\.win32[^\n]*\n(  return [^\n]+)\n\}/.exec(select)
   if (!name) throw new Error("ShellSelect.name POSIX projection moved")
   // The permission authority's shell classes (ShellSelect META/ps), projected rather than restated.
   const meta = /\nconst META: Record<string, \{[^}]*\}> = \{\n[\s\S]*?\n\}\n/.exec(select)

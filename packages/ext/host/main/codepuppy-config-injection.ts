@@ -103,6 +103,7 @@ type EngineConfig = {
   $schema: string
   plugins: string[]
   experimental: Record<string, boolean>
+  automations: false
   instructions?: string[]
   model?: string
   providers?: Record<string, unknown>
@@ -118,19 +119,45 @@ export const ECOSYSTEM_COMPATIBILITY_PLUGIN = "opencode.config.compatibility"
 /**
  * I-46(INT-upstream-upgrade-readiness,owner U-21 批准的 Scope 14 主权策略):OpenCode 自带的模型来源与只服务上游产品的插件,
  * Code Puppy 的引擎一个都不装 —— 模型与服务商只来自 Code Puppy 的目录与 BYOK 目录(codepuppy-models.ts 的投影)。
- *   · 29 个服务商插件 = 上游 `ProviderPlugins`(core/src/plugin/provider.ts)除 `opencode.provider.opencode` 外的全部。平台节点、
+ *   · 36 个服务商插件 = 上游 `ProviderPlugins`(core/src/plugin/provider.ts)除 `opencode.provider.opencode` 外的全部,外加 2.6.7 新增的
+ *     `opencode.provider.discovery`(向网关类服务商查询并加入模型)。平台节点、
  *     BYOK 与自定义节点都写成 `aisdk:` 包,由 `opencode.provider.dynamic` 装载,不用其中任何一个。
  *   · `opencode.models.dev`:把 models.dev 目录(随包快照、远程拉取或 `models.file`)变成服务商与登录方式的唯一插件。
  *   · `opencode.wellknown`:well-known 远程配置来源(ADR-047 决策 4:Code Puppy 不用)。
  *   · `opencode.browser`:上游桌面界面的浏览器附着。
  *   · `opencode.skill`:上游自带的 `skill://opencode` / `skill://report` 两份技能(#1994 §4.1.3:蒸馏进 Code Puppy 第一方技能,
  *     闭集账本 upstream-perception-dispositions.ts 记为 retire)。
+ *   · HELD_UPSTREAM_PLUGINS:见下。
  * `opencode.provider.opencode` 不在表里:上游把它列为 guarded,移除指令对它不生效(core/src/plugin/internal.ts 的 `guarded`)。
  * 表与上游清单逐条相同由 codepuppy-config-injection.test.ts 判,上游加减一个服务商插件即红。
  */
+/**
+ * 2.6.7 新增、暂不装的内置插件。暂不装不是产品限制:每个的结论(与哪条现行决策冲突 / 哪一处还没试过 / 可以用、等负责人开)
+ * 和理由逐条写在闭集账本 upstream-perception-dispositions.ts,理由消失就从这里拿掉;两处一致由该账本的测试判。
+ */
+export const HELD_UPSTREAM_PLUGINS = [
+  "opencode.home-memory",
+  "opencode.tool.env-secret",
+  "opencode.tool.video-generate",
+  "opencode.tool.classify",
+  "opencode.tools.mcp-events",
+  "opencode.tool.automation",
+  "opencode.tool.cancel",
+  "opencode.tool.wait",
+  "opencode.tool.cd",
+  "opencode.tool.machine",
+  "opencode.tool.cross-session",
+  "opencode.tool.session-interrupt",
+  "opencode.tool.session-search",
+  "opencode.tool.codemode-agents",
+  "opencode.config.session-search",
+  "opencode.config.identity",
+] as const
+
 export const UPSTREAM_ONLY_PLUGINS = [
   "opencode.provider.amazon.bedrock",
   "opencode.provider.azure",
+  "opencode.provider.bifrost",
   "opencode.provider.cerebras",
   "opencode.provider.chatgpt",
   "opencode.provider.cloudflare.ai.gateway",
@@ -139,8 +166,11 @@ export const UPSTREAM_ONLY_PLUGINS = [
   "opencode.provider.digitalocean",
   "opencode.provider.github.copilot",
   "opencode.provider.gitlab",
+  "opencode.provider.google-ai-plan",
   "opencode.provider.google.vertex",
   "opencode.provider.kilo",
+  "opencode.provider.kong",
+  "opencode.provider.litellm",
   "opencode.provider.llmgateway",
   "opencode.provider.lmstudio",
   "opencode.provider.modal",
@@ -149,32 +179,62 @@ export const UPSTREAM_ONLY_PLUGINS = [
   "opencode.provider.ollama",
   "opencode.provider.snowflake.cortex",
   "opencode.provider.openai",
+  "opencode.provider.openai.persistent-reminders",
   "opencode.provider.openai-context-caps",
   "opencode.provider.openrouter",
   "opencode.provider.poe",
+  "opencode.provider.portkey",
   "opencode.provider.prompt-cache-key",
   "opencode.provider.sap.ai.core",
   "opencode.provider.vllm",
   "opencode.provider.xai",
   "opencode.provider.zenmux",
+  "opencode.provider.claude-context-caps",
   "opencode.provider.claude-agent",
   "opencode.models.dev",
   "opencode.wellknown",
   "opencode.browser",
   "opencode.skill",
+  "opencode.provider.discovery",
+  ...HELD_UPSTREAM_PLUGINS,
 ] as const
 
 /**
- * 正式渠道下 Code Puppy 对 2.x 五个实验开关的显式取值(裁决书 OOR-1:注入层压在项目与全局之上,显式值压过用户
+ * 正式渠道下 Code Puppy 对引擎全部实验开关(`@opencode/schema/config/flag` 的 registry,逐个由测试对齐)的显式取值(裁决书 OOR-1:注入层压在项目与全局之上,显式值压过用户
  * `opencode.json` 的 `experimental.*` / `all_flags`)。`todo` 打开:会话页的任务清单卡要它(编排器 2026-11-09 裁决 U1,
- * #1668 评论 6736872128,可撤回);其余四个固定关。
+ * #1668 评论 6736872128,可撤回);其余全部固定关,每个的结论与理由见 upstream-perception-dispositions.ts 的 `ENGINE_FLAG_HOLDS`,
+ * 开哪一项由负责人定(ADR-048 决定 2)。
  */
 export const ENGINE_EXPERIMENTAL_FLAGS = {
   todo: true,
-  schedules: false,
   media_blob: false,
+  session_asset: false,
   artifacts: false,
-  background_compaction: false,
+  console_watches: false,
+  model_promotions: false,
+  model_speeds: false,
+  full_codemode: false,
+  codemode_wait: false,
+  subagent_join: false,
+  codemode_repl: false,
+  codemode_shell_timeout: false,
+  codemode_agents: false,
+  machines: false,
+  home_memory: false,
+  project_overlay: false,
+  opencode_api: false,
+  idle_compaction: false,
+  compaction_jobs: false,
+  sqlite_fts: false,
+  portkey: false,
+  bifrost: false,
+  identity_status: false,
+  browser_stream_tunnel: false,
+  rich_media: false,
+  mcp_apps: false,
+  no_project: false,
+  sidebar_multi_select: false,
+  env_secrets: false,
 } as const
 
 /**
@@ -183,9 +243,10 @@ export const ENGINE_EXPERIMENTAL_FLAGS = {
  *     —— S6 的唯一机制(裁决书 N3):不继承用户的 `~/.claude` / `~/.agents` / 项目 `.agents` 技能。逃生开关
  *     `CODEPUPPY_ECOSYSTEM_INHERIT=1`(启动文档 `switches.ecosystemInherit`)置位时不写移除指令(ADR-024 §5,整机恢复上游继承)。
  *     再加 UPSTREAM_ONLY_PLUGINS 的移除指令(I-46),无逃生开关;注入失败时也写,上游目录不因失败回来。
- *   · `experimental`:五个实验开关的显式值(见上)。
+ *   · `experimental`:全部实验开关的显式值(见上)。
+ *   · `automations: false`:2.6.7 的内置定时任务默认**开**(顶层键,缺省为 true);定时只由桌面拥有,引擎不另起一份(ADR-022)。
  */
-function governanceFloor(extPluginPath: string | undefined, ecosystemInherit: boolean): Pick<EngineConfig, "plugins" | "experimental"> {
+function governanceFloor(extPluginPath: string | undefined, ecosystemInherit: boolean): Pick<EngineConfig, "plugins" | "experimental" | "automations"> {
   return {
     plugins: [
       ...(extPluginPath ? [extPluginPath] : []),
@@ -193,6 +254,7 @@ function governanceFloor(extPluginPath: string | undefined, ecosystemInherit: bo
       ...UPSTREAM_ONLY_PLUGINS.map((id) => `-${id}`),
     ],
     experimental: { ...ENGINE_EXPERIMENTAL_FLAGS },
+    automations: false,
   }
 }
 

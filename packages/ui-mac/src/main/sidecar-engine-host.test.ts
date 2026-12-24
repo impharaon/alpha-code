@@ -11,7 +11,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 
-test("I1:真引擎上的进程内 fetch 交接、口令包装、配置通道、库路径与关闭;`#1698` 引擎入口读启动文档(sidecar-engine-host.cases.ts,8 条;含 #1713 信任钩子必填)", () => {
+test("I1:真引擎上的进程内 fetch 交接、口令包装、配置通道、库路径与关闭;`#1698` 引擎入口读启动文档(sidecar-engine-host.cases.ts,9 条;含 #1713 信任钩子必填)", () => {
   const result = Bun.spawnSync({
     cmd: [process.execPath, "test", "--timeout", "90000", join(import.meta.dir, "sidecar-engine-host.cases.ts")],
     cwd: join(import.meta.dir, "../.."),
@@ -20,5 +20,5 @@ test("I1:真引擎上的进程内 fetch 交接、口令包装、配置通道、�
   const output = `${result.stdout.toString()}${result.stderr.toString()}`
   if (result.exitCode !== 0) throw new Error(output)
   expect(output.match(/(\d+) fail\b/)?.[1], output).toBe("0")
-  expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("8")
+  expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("9")
 }, 300_000)

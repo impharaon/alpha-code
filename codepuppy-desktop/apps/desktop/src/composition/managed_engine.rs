@@ -487,6 +487,12 @@ impl KnownEngine {
     }
 }
 
+/// Ends the engines a process that died left on the data root of `ownership`. `false` when one may still run.
+/// It takes as long as they have to end.
+pub(crate) fn end_engines_left_behind(ownership: &RootOwnership) -> bool {
+    ownership.end_left_behind(ManagedLimits::DEFAULT.drain)
+}
+
 /// Answers what a running engine asks its host: the host's own state through [`SidecarAnswers`], the
 /// pinned files from the installation and the credentials from their owners. A question nobody can
 /// answer (before the host took over, or once it is gone) is told so in its own words at once, so the
@@ -1321,6 +1327,7 @@ impl ManagedEngineActivator {
         let spec = ManagedEngineSpec {
             runtime: install.runtime.clone(),
             entry: install.entry.clone(),
+            root_mark: self.desk.ownership.mark(),
             working_directory: prepared.scratch.as_str().into(),
             generation: start.generation,
             account_epoch: start.account_epoch,
@@ -1518,9 +1525,13 @@ impl EngineActivatorPort for ManagedEngineActivator {
             clock,
         };
         let connection = Arc::new(connection);
-        let registration =
-            LiveEngineRegistrationSource::new(connection.as_ref().clone(), spec.default_directory.clone())
-                .with_models_file(&self.layout);
+        let mut registration =
+            LiveEngineRegistrationSource::new(connection.as_ref().clone(), spec.default_directory.clone());
+        if let Some(account) = self.desk.credentials.account.get().cloned() {
+            let layout = self.layout.clone();
+            registration =
+                registration.with_models_file(&self.layout, Arc::new(move || account.registers_for(&layout)));
+        }
         let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
         lock(&self.running).insert(instance, Running { purpose: start.purpose, known: Arc::clone(&known) });
         Ok(EngineRuntimePorts {

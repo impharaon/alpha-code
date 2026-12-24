@@ -48,10 +48,14 @@ pub struct ModelRow {
 /// Why the last send did not go out, or what became of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendNotice {
+    /// It waits to be sent: for the engine, or until it is known which models there are.
+    Held,
     /// The send was stopped before the transport: the models domain has no executable target.
     Blocked(SendBlockReason),
     /// No engine is connected; nothing was sent.
     EngineOffline,
+    /// One that ran before may still run, and none starts beside it; nothing was sent.
+    EngineStuck,
     /// The engine definitely refused it; the draft is kept.
     Rejected(DefiniteSendError),
     /// The outcome is unknown and is checked read-only; it is never resent automatically.
@@ -109,11 +113,15 @@ fn drawn_picker(props: &ViewProps) -> Option<&PickerProps> {
 
 fn notice_node(notice: SendNotice) -> Node {
     match notice {
+        SendNotice::Held => Node::Notice { key: "models/send-held", message: Message::ConversationHeld.key() },
         SendNotice::Blocked(reason) => {
             Node::Alert { key: "models/send-blocked", message: Message::send_block(reason).key() }
         }
         SendNotice::EngineOffline => {
             Node::Alert { key: "models/send-blocked", message: Message::ConversationEngineOffline.key() }
+        }
+        SendNotice::EngineStuck => {
+            Node::Alert { key: "models/send-blocked", message: Message::ConversationEngineStuck.key() }
         }
         SendNotice::Rejected(error) => {
             Node::Alert { key: "models/send-rejected", message: Message::send_rejected(error).key() }

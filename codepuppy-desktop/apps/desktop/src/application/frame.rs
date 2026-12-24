@@ -10,7 +10,8 @@ fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
     match stopped {
         SendNotice::Blocked(reason) => Some(HostError::OperationRefused(codepuppy_ui::Message::send_block(reason))),
         SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
-        SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
+        SendNotice::EngineStuck => Some(HostError::OperationRefused(codepuppy_ui::Message::ConversationEngineStuck)),
+        SendNotice::Held | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
     }
 }
 
@@ -71,7 +72,7 @@ impl DesktopHost {
     pub fn page(&self, window: WindowId) -> Option<Node> {
         let core = self.core.borrow();
         let settings = core.settings.shared_snapshot();
-        core.page(window, &settings, &core.window_models(window)).map(|(page, _)| page)
+        core.page(window, &settings, &core.window_models(window, &settings)).map(|(page, _)| page)
     }
 }
 
@@ -114,7 +115,7 @@ impl DesktopHost {
         }
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);
-        let models = core.window_models(window);
+        let models = core.window_models(window, &settings);
         let state = core.windows.get(&window);
         let failure = state.and_then(|state| state.job_error.clone().or_else(|| unsent(state, &models)));
         let status = status_binding::view(&status_binding::summary(&models, &settings), failure.as_ref());
@@ -154,41 +155,10 @@ impl DesktopHost {
             workspace: workspace.flatten().map(Arc::new),
         });
         state.rendered_generation = generation;
+        state.is_changed = false;
         Frame::Open(Box::new(OpenFrame { summary, theme, page, status, account_epoch }))
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-    use feature_settings::FontSlot;
-
-    use super::*;
-
-    #[test]
-    fn a_window_is_drawn_in_the_fonts_of_the_settings_and_remembers_that_it_was() {
-        let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
-        let root = std::env::temp_dir().join(format!("cp-frame-fonts-{started}"));
-        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
-        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
-        let host = crate::desktop_host(&composition, None).unwrap();
-        let window = host.open_window(Surface::Settings).window();
-        let env = Env::new(false, 1.0);
-        for (slot, family) in [(FontSlot::Sans, "Georgia"), (FontSlot::Mono, "Menlo"), (FontSlot::Terminal, "Monaco")] {
-            host.settings_action(window, SettingsAction::SetFont(slot, family.to_owned())).unwrap();
-            host.flush_background();
-        }
-        let chosen = host.settings_snapshot().ui.unwrap().value.appearance;
-        let plain = DesktopTheme::for_env(ThemeChoice::System, env, chosen.font_size);
-        assert_ne!(plain.with_fonts(&chosen), plain);
-
-        let Frame::Open(frame) = host.present(window, env) else { panic!("the window is open") };
-        assert_eq!(frame.theme, plain.with_fonts(&chosen));
-        let shown = host.core.borrow().windows.get(&window).unwrap().presented.as_ref().unwrap().theme;
-        assert_eq!(shown, frame.theme);
-        host.close_window(window);
-        let Frame::Closed { theme, .. } = host.present(window, env) else { panic!("the window was closed") };
-        assert_eq!(theme, plain.with_fonts(&chosen));
-    }
-}
+mod tests;

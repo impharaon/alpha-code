@@ -181,7 +181,7 @@ impl DesktopHost {
             return None;
         }
         let settings = core.settings.shared_snapshot();
-        let props = core.settings_props(state, &settings, &core.window_models(window));
+        let props = core.settings_props(state, &settings, &core.window_models(window, &settings));
         if !props.editable(field) {
             return None;
         }
@@ -230,7 +230,7 @@ impl DesktopHost {
             PageTextField::Import => core.type_import(window, text),
             PageTextField::Option { field, .. } => core.type_option(window, field, text),
         }
-        core.kernel.redraw();
+        core.windows.redraw(window);
     }
 
     /// Keeps the composition the input method has open in the page text field or picker search keyed
@@ -247,7 +247,7 @@ impl DesktopHost {
         if let Some(state) = core.windows.get_mut(&window) {
             state.page_composing = (!shown.is_empty()).then_some((field, shown));
         }
-        core.kernel.redraw();
+        core.windows.redraw(window);
         true
     }
 
@@ -277,8 +277,9 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let Some(state) = core.windows.get(&window) else { return };
+            let models = core.window_models(window, &core.settings.shared_snapshot());
             feature_models::edit_search(
-                &models_binding::picker_props(&core.window_models(window), state.parts.models().picker_query()),
+                &models_binding::picker_props(&models, state.parts.models().picker_query()),
                 edit,
             )
         };
@@ -329,7 +330,7 @@ impl DesktopHost {
         {
             let mut core = self.core.borrow_mut();
             core.compose_draft(window, preedit);
-            core.kernel.redraw();
+            core.windows.redraw(window);
         }
         if let Ime::Commit(text) = event {
             // A refused edit leaves the draft as it was; the commit is still consumed.

@@ -55,6 +55,7 @@ fn props() -> PickerProps {
         custom_providers: vec![custom("lab", "实验室网关", true), custom("home-lab", "家里的节点", false)],
         byok_providers: vec![byok("deepseek", true), byok("zhipuai", false), byok("minimax", false)],
         form: None,
+        is_custom_damaged: false,
     }
 }
 
@@ -118,6 +119,11 @@ fn every_state_validates_and_every_key_resolves_in_both_locales() {
             form: Some(CustomProviderForm { problem: Some(FormProblem::NotSaved), ..editing_lab() }),
             ..props()
         },
+        PickerProps {
+            form: Some(CustomProviderForm { problem: Some(FormProblem::Unconfirmed), ..editing_lab() }),
+            ..props()
+        },
+        PickerProps { is_custom_damaged: true, custom_providers: Vec::new(), ..props() },
         PickerProps { form: Some(key_of("zhipuai")), ..props() },
         PickerProps {
             form: Some(CustomProviderForm { problem: Some(FormProblem::NotSaved), ..key_of("deepseek") }),
@@ -669,7 +675,8 @@ fn the_key_form_takes_one_key_shows_it_as_dots_and_asks_for_its_own_save() {
     let saving = PickerProps { form: Some(CustomProviderForm { saving: Some(1), ..form.clone() }), ..props() };
     assert_eq!(picker_intent_action(&saving, save), None, "it is on its way");
     assert!(matches!(view_picker(&saving).find("models/byok-save"), Some(Node::Button { enabled: false, .. })));
-    for problem in [FormProblem::Refused(CustomProviderField::ApiKey), FormProblem::NotSaved] {
+    for problem in [FormProblem::Refused(CustomProviderField::ApiKey), FormProblem::NotSaved, FormProblem::Unconfirmed]
+    {
         let mut refused = CustomProviderForm { problem: Some(problem), ..form.clone() };
         assert!(view_form(&refused).find("models/custom-problem").is_some(), "{problem:?}");
         refused.set_text(CustomProviderField::ApiKey, String::from("sk-2"));
@@ -724,4 +731,37 @@ fn the_composer_page_embeds_one_picker_under_its_toggle_in_place_of_the_plain_li
     let plain = crate::ViewProps { picker: None, ..page };
     let tree = crate::view(&plain);
     assert!(tree.find("models/picker-root").is_none(), "without a picker the plain lists are drawn");
+}
+
+/// A save nobody confirmed is not a save that failed: only the second can simply be pressed again.
+#[test]
+fn a_form_tells_a_save_that_failed_from_one_nobody_confirmed() {
+    let said = |form: CustomProviderForm, problem| {
+        let form = CustomProviderForm { problem: Some(problem), ..form };
+        match view_form(&form).find("models/custom-problem") {
+            Some(Node::Alert { message, .. }) => *message,
+            other => panic!("{other:?}"),
+        }
+    };
+    for form in [editing_lab(), key_of("deepseek")] {
+        let [failed, unconfirmed] =
+            [FormProblem::NotSaved, FormProblem::Unconfirmed].map(|problem| said(form.clone(), problem));
+        assert_eq!(failed, Message::SettingsErrorWriteFailed.key());
+        assert_ne!(unconfirmed, failed);
+    }
+    assert_eq!(said(editing_lab(), FormProblem::Unconfirmed), Message::ModelsCustomUnconfirmed.key());
+}
+
+/// Only the repair helps a damaged endpoint file. It is offered beside the reason, also under an open form.
+#[test]
+fn a_damaged_endpoint_file_is_named_with_its_repair_beside_it() {
+    let sound = view_picker(&props());
+    assert!(sound.find("models/custom-damaged").is_none() && sound.find("models/custom-repair").is_none());
+    for form in [None, Some(CustomProviderForm::default())] {
+        let props = PickerProps { is_custom_damaged: true, form, ..props() };
+        let mut rt = runtime(&props, Locale::ZhCn);
+        assert_eq!(element(&rt, "models/custom-damaged").role, "alert");
+        let intent = press(&mut rt, "models/custom-repair").unwrap();
+        assert_eq!(picker_intent_action(&props, intent), Some(PickerAction::RepairCustomProviders));
+    }
 }

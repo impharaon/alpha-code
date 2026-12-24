@@ -488,11 +488,14 @@ pub struct CurlHttpsClient {
     response_cap: usize,
 }
 
+/// The operating system's own `curl`.
+pub(crate) fn system_curl() -> PathBuf {
+    if cfg!(target_os = "windows") { windows_system_tool("curl.exe") } else { PathBuf::from("/usr/bin/curl") }
+}
+
 impl Default for CurlHttpsClient {
     fn default() -> Self {
-        let program =
-            if cfg!(target_os = "windows") { windows_system_tool("curl.exe") } else { PathBuf::from("/usr/bin/curl") };
-        Self { program, response_cap: DEFAULT_RESPONSE_CAP }
+        Self { program: system_curl(), response_cap: DEFAULT_RESPONSE_CAP }
     }
 }
 
@@ -504,7 +507,7 @@ impl CurlHttpsClient {
 }
 
 /// A quoted value of a curl configuration file; `None` for a character it cannot carry.
-fn config_value(value: &str) -> Option<String> {
+pub(crate) fn config_value(value: &str) -> Option<String> {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {
@@ -592,7 +595,7 @@ fn curl_config(request: &HttpRequest, file: Option<&BodyFile>) -> Result<String,
 }
 
 /// Maps a curl exit status (curl's `libcurl-errors`) to a transport failure.
-fn curl_failure(code: Option<i32>) -> TransportFailure {
+pub(crate) fn curl_failure(code: Option<i32>) -> TransportFailure {
     match code {
         Some(28) => TransportFailure::Timeout,
         Some(5..=7) => TransportFailure::Unreachable,

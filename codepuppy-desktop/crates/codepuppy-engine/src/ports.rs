@@ -20,11 +20,11 @@ use codepuppy_session::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::catalog::LiveModelsFileAdapter;
+use crate::catalog::{LiveModelsFileAdapter, RegistersFor};
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, EngineResponse, ExchangeFailure, NotSentReason};
 use crate::connection::directories::same_directory;
-use crate::connection::history::{EngineReadError, read, read_inbox};
+use crate::connection::history::{EngineReadError, find_in_folder, read, read_inbox};
 use crate::connection::{ConnectionPhase, EngineConnectionHandle};
 use crate::session_shapes::{delivery_name, text};
 
@@ -217,9 +217,11 @@ impl EngineConnectionHandle {
             Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(cause))) => {
                 return Err(SessionRefusal::Unanswered(cause));
             }
-            Err(EngineReadError::Unavailable(ExchangeFailure::NotSent(_)) | EngineReadError::Malformed) => {
-                return Err(SessionRefusal::Unavailable);
-            }
+            Err(
+                EngineReadError::Unavailable(ExchangeFailure::NotSent(_))
+                | EngineReadError::Malformed
+                | EngineReadError::Opening,
+            ) => return Err(SessionRefusal::Unavailable),
         };
         // Sessions of an earlier version may carry no directory.
         let works_in = info.get("location").and_then(|location| text(location, "directory"));
@@ -530,10 +532,11 @@ impl LiveEngineRegistrationSource {
         Self { connection, directory, models_file: None }
     }
 
-    /// Falls back to the governed models file of the engine's data root when a running engine does
-    /// not answer.
-    pub fn with_models_file(self, layout: &ResolvedDataLayout) -> Self {
-        Self { models_file: Some(LiveModelsFileAdapter::new(layout, self.connection.generation())), ..self }
+    /// Falls back to the record an earlier engine left in the data root when a running engine does not
+    /// answer, as long as that one registered its models for what `now` says.
+    pub fn with_models_file(self, layout: &ResolvedDataLayout, now: RegistersFor) -> Self {
+        let record = LiveModelsFileAdapter::new(layout, self.connection.generation()).fitting(now);
+        Self { models_file: Some(record), ..self }
     }
 
     fn read_registered(&self) -> Result<Vec<EngineModelRef>, EngineReadError> {
@@ -547,13 +550,13 @@ impl LiveEngineRegistrationSource {
             #[serde(rename = "providerID")]
             provider_id: String,
         }
-        let mut request = EngineRequest::get(&["api", "model"]);
-        if let Some(directory) = &self.directory {
-            let directory = self.connection.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
-            request = request.query("location[directory]", &directory);
-        }
-        let listing =
-            Listing::deserialize(read(&self.connection, &request)?).map_err(|_| EngineReadError::Malformed)?;
+        let folder = self.directory.as_ref().map(|directory| self.connection.directories().to_engine(directory));
+        let folder = folder.transpose().map_err(|_| EngineReadError::Refused)?;
+        let models = EngineRequest::get(&["api", "model"]);
+        let rows = find_in_folder(&self.connection, models, folder.as_deref(), |answer| {
+            let listing = Listing::deserialize(answer).map_err(|_| EngineReadError::Malformed)?;
+            Ok(Some(listing.data).filter(|rows| !rows.is_empty()))
+        })?;
         let row = |row: Row| {
             Some(EngineModelRef {
                 provider_id: ProviderId::new(row.provider_id).ok()?,
@@ -561,7 +564,7 @@ impl LiveEngineRegistrationSource {
             })
         };
         let mut models: Vec<_> =
-            listing.data.into_iter().map(row).collect::<Option<_>>().ok_or(EngineReadError::Malformed)?;
+            rows.unwrap_or_default().into_iter().map(row).collect::<Option<_>>().ok_or(EngineReadError::Malformed)?;
         models.sort_unstable_by(|left, right| {
             (&left.provider_id, &left.model_id).cmp(&(&right.provider_id, &right.model_id))
         });

@@ -1,6 +1,8 @@
 //! Workspace page states rendered headlessly, their accessibility tree and their intents.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
@@ -109,6 +111,7 @@ fn page() -> ViewProps {
         ],
         selected_terminal: Some(LeaseId::new(7)),
         preview: PreviewPaneView {
+            file: Some(String::from("src/main.rs")),
             can_back: true,
             can_forward: false,
             state: PreviewPaneState::Ready {
@@ -163,6 +166,9 @@ fn preview_states() -> Vec<PreviewPaneState> {
         PreviewPaneState::IntegrityMismatch,
         PreviewPaneState::Unsupported,
         PreviewPaneState::TooLarge,
+        PreviewPaneState::Gone,
+        PreviewPaneState::NoPermission,
+        PreviewPaneState::NotConverted,
         PreviewPaneState::Failed,
     ]
 }
@@ -402,6 +408,41 @@ fn a_refused_or_mismatched_preview_alerts_and_shows_no_body() {
         assert!(!has(&rt, "workspace/preview-text") && !has(&rt, PREVIEW_SURFACE_KEY), "{state:?}");
         assert!(!has(&rt, "workspace/preview-format") && !has(&rt, "workspace/preview-integrity"), "{state:?}");
     }
+}
+
+/// Each reason has words of its own. The button loads the entry that failed, not the file chosen in the
+/// tree; what is no file of the folder has none.
+#[test]
+fn a_preview_that_did_not_load_says_why_and_loads_the_same_file_again() {
+    let mut said = BTreeSet::new();
+    for state in preview_states() {
+        let failed = matches!(
+            state,
+            PreviewPaneState::Gone
+                | PreviewPaneState::NoPermission
+                | PreviewPaneState::NotConverted
+                | PreviewPaneState::Failed
+        );
+        let mut props = page();
+        props.preview =
+            PreviewPaneView { file: Some(String::from("docs/plan.md")), state, ..PreviewPaneView::default() };
+        let mut rt = runtime(view(&props), Locale::ZhCn);
+        assert_eq!(has(&rt, "workspace/preview-reload"), failed, "{:?}", props.preview.state);
+        let reload = UiIntent::Command(PREVIEW_RELOAD_COMMAND);
+        if !failed {
+            assert_eq!(intent_action(&props, reload), None);
+            continue;
+        }
+        let alert = a11y(&rt, "workspace/preview-failed");
+        assert_eq!(alert.role(), A11yRole::Alert);
+        said.insert(alert.label().unwrap().to_owned());
+        let again = Some(FeatureAction::OpenFile { path: String::from("docs/plan.md") });
+        assert_eq!(press(&mut rt, "workspace/preview-reload").and_then(|intent| intent_action(&props, intent)), again);
+        props.preview.file = None;
+        assert_eq!(intent_action(&props, reload), None);
+        assert!(!has(&runtime(view(&props), Locale::ZhCn), "workspace/preview-reload"));
+    }
+    assert_eq!(said.len(), 4, "{said:?}");
 }
 
 #[test]
@@ -677,6 +718,25 @@ fn an_edit_that_is_not_in_its_file_says_why_and_offers_the_one_way_out() {
         let saving = ViewProps { draft: Some(DraftView { saving: true, ..draft }), ..props };
         assert_eq!(intent_action(&saving, intent), None, "one at a time");
     }
+}
+
+/// No save is offered where every one would be refused again, and nothing else asks for one.
+#[test]
+fn an_edit_of_a_file_that_takes_none_offers_to_give_it_up_or_to_go_elsewhere() {
+    let problem = DraftProblemView { message: Message::WorkspaceFileOutside, step: DraftStep::Elsewhere };
+    let draft = DraftView { changed: true, line_count: 1, problem: Some(problem), ..DraftView::default() };
+    let props = ViewProps { draft: Some(draft), ..page() };
+    let tree = view(&props);
+    assert_eq!((tree.validate(), I18nCatalog::new(Locale::EnUs).missing_keys(&tree)), (Ok(()), Vec::new()));
+    let mut rt = runtime(tree, Locale::ZhCn);
+    assert!(!has(&rt, "workspace/file-save") && !has(&rt, "workspace/file-overwrite"));
+    for save in [SAVE_FILE_COMMAND, OVERWRITE_FILE_COMMAND] {
+        assert_eq!(intent_action(&props, UiIntent::Command(save)), None);
+    }
+    assert_eq!(a11y(&rt, "workspace/draft-elsewhere").label(), Some("修改还在，可以放弃修改或选择其他文件"));
+    assert_eq!(a11y(&rt, "workspace/file-discard").label(), Some("放弃修改"));
+    let discard = press(&mut rt, "workspace/file-discard").unwrap();
+    assert_eq!(intent_action(&props, discard), Some(FeatureAction::DiscardFile));
 }
 
 #[test]

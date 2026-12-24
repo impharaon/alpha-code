@@ -172,6 +172,7 @@ pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::Pic
         // Which of them have a key, and what the window typed; the shell adds both.
         byok_providers: Vec::new(),
         form: None,
+        is_custom_damaged: false,
     }
 }
 
@@ -216,7 +217,9 @@ const fn refused_field(error: &CustomProviderError) -> CustomProviderField {
         | CustomProviderError::ReservedId(_)
         | CustomProviderError::DuplicateProvider(_)
         | CustomProviderError::UnknownProvider(_)
-        | CustomProviderError::NotLoaded => CustomProviderField::Id,
+        | CustomProviderError::NotLoaded
+        | CustomProviderError::Unreadable
+        | CustomProviderError::Damaged => CustomProviderField::Id,
         CustomProviderError::MissingName => CustomProviderField::Name,
         CustomProviderError::BaseUrl(_) => CustomProviderField::BaseUrl,
         CustomProviderError::NoModels | CustomProviderError::DuplicateModel(_) => CustomProviderField::Model,

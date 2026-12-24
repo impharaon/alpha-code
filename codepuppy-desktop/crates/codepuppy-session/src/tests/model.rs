@@ -1,6 +1,8 @@
 //! The model of a chat: a pick is for the draft or the session it was made in, a session goes on with the
 //! model of its last message, and a new chat that becomes a session takes along all it had.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::{EngineGeneration, MessageId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::{PermissionTier, READONLY_AGENT};
@@ -13,7 +15,9 @@ use crate::media_prefetch::PrefetchEffect;
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome, send_prepared};
 use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
-use crate::{AttachmentRef, Command, DraftKey, LastModel, ModelPick, ReconcileOutcome, SessionEffect, StartedChat};
+use crate::{
+    AttachmentRef, Command, DomainError, DraftKey, LastModel, ModelPick, ReconcileOutcome, SessionEffect, StartedChat,
+};
 
 const FLASH: &str = "flash";
 const PRO: &str = "pro";
@@ -229,5 +233,59 @@ fn an_unknown_outcome_binds_the_model_and_a_refusal_does_not() {
         sessions.settle_prompt_submission(&sent.message_id, send_prepared(&engine, &sent)).unwrap();
         assert_eq!(sessions.snapshot().bound_model(&slot).map(|(model, _)| model.clone()), bound);
         assert_eq!(sessions.snapshot().drafts[&slot].text, "one");
+    }
+}
+
+/// While it is not known which models there are, a message is prepared and waits. The model it goes out on is
+/// told to it then, and the draft it was written in is still the one its admission clears.
+#[test]
+fn a_message_that_waits_is_given_its_model_and_leaves_the_draft_it_came_from() {
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let new = key(1, None);
+    let type_text = |sessions: &mut SessionService, text: &str| {
+        sessions.apply(Command::EditDraft { key: new.clone(), text: text.to_owned() }).unwrap();
+    };
+    type_text(&mut sessions, "early");
+    let mut first = sessions.prepare_prompt_submission(&new, dir(), PromptOrigin::Composer, &ids).unwrap();
+    // Pressed again while it waits it is the same message, and with another text one more in the same chat.
+    let again = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids);
+    assert_eq!(again.err(), Some(DomainError::SubmissionInFlight));
+    type_text(&mut sessions, "and later");
+    let later = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids).unwrap();
+    assert_ne!(later.submission().message_id, first.submission().message_id);
+
+    type_text(&mut sessions, "early");
+    sessions.decide_model(&mut first, Some(reference(PRO)), variant("high"));
+    let sent = begin(&mut sessions, first);
+    assert_eq!((sent.model, sent.variant), (Some(reference(PRO)), variant("high")));
+    sessions.settle_prompt_submission(&sent.message_id, admitted()).unwrap();
+    let left = sessions.snapshot().drafts.get(&new).map_or("", |draft| &draft.text);
+    assert_eq!(left, "", "what was sent is no draft any more");
+}
+
+/// What is not sent after all is a draft again and nothing written since is lost over it.
+#[test]
+fn a_message_that_comes_back_is_in_the_draft_before_what_was_written_since() {
+    let file = |name: &str| AttachmentRef { mime: String::new(), url: format!("file:///{name}"), filename: None };
+    for (since, left) in [
+        ("", "as pressed"),
+        ("as pressed", "as pressed"),
+        ("as pressed, and more", "as pressed, and more"),
+        ("something else", "as pressed\n\nsomething else"),
+    ] {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        let new = key(1, None);
+        let put = |sessions: &mut SessionService, text: &str, attachments: Vec<AttachmentRef>| {
+            sessions.apply(Command::EditDraft { key: new.clone(), text: text.to_owned() }).unwrap();
+            sessions.apply(Command::SetDraftAttachments { key: new.clone(), attachments }).unwrap();
+        };
+        put(&mut sessions, "as pressed", vec![file("a")]);
+        let waits = sessions.prepare_prompt_submission(&new, dir(), PromptOrigin::Composer, &ids).unwrap();
+        put(&mut sessions, since, vec![file("b")]);
+        sessions.give_back(waits);
+        let draft = &sessions.snapshot().drafts[&new];
+        assert_eq!(draft.text, left);
+        let files: BTreeSet<_> = draft.attachments.iter().map(|kept| kept.url.as_str()).collect();
+        assert_eq!(files, ["file:///a", "file:///b"].into());
     }
 }

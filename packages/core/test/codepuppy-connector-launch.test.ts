@@ -51,6 +51,8 @@ import {
   prepareConnectorLaunch,
 } from "@opencode/core/mcp/codepuppy-connector-launch"
 import { hostEnvironmentLayer, recordingEnvironmentLayer, transformEnvironmentFiles } from "./fixture/environment"
+import { mcpTarget } from "./fixture/codepuppy-mcp-services"
+import { KeyedMutex } from "@opencode/core/effect/keyed-mutex"
 import { observeConnectorLaunch } from "@opencode/core/mcp/codepuppy-connector-diagnostic"
 import { McpClient } from "@opencode/core/mcp/client"
 import { McpConnection } from "@opencode/core/mcp/connection"
@@ -81,12 +83,12 @@ test("prepared MCP launch directly executes the entry with current argv cwd and 
     server: "prepared",
     directory: tmpdir(),
     prepared,
-    config: new ConfigMCP.Local({
+    target: mcpTarget(new ConfigMCP.Local({
       type: "local",
       protocol: "legacy",
       command: ["must-not-run-npx"],
       environment: { CODEPUPPY_MCP_EXIT_STDERR: "wrong environment" },
-    }),
+    })),
   }
   await Effect.runPromise(
     Effect.scoped(
@@ -506,11 +508,11 @@ test("connector diagnostics retain the full crash and mask the bytes production 
         const failure = yield* McpClient.connect({
           server: input.identity.server,
           directory: input.cwd,
-          config: new ConfigMCP.Local({
+          target: mcpTarget(new ConfigMCP.Local({
             type: "local",
             command: [process.execPath, new URL("./fixture/codepuppy-mcp-startup-stdio.ts", import.meta.url).pathname],
             environment: { CODEPUPPY_MCP_EXIT_STDERR: stderr },
-          }),
+          })),
         }).pipe(Effect.provideService(Environment.Service, stdioEnvironment), Effect.exit)
         expect(failure._tag).toBe("Failure")
         return yield* observed.diagnostic
@@ -532,7 +534,8 @@ test("connector diagnostics retain the full crash and mask the bytes production 
     stage: "handshake",
     exitCode: 3,
     signal: null,
-    stderr: stderr.replace("known-secret", "[redacted]") + "\n",
+    // OpenCode 2.6.7 launches a server that exits on its version probe once more for a legacy `initialize`: one crash per launch.
+    stderr: (stderr.replace("known-secret", "[redacted]") + "\n").repeat(2),
   })
   expect(result.stderr.length).toBeGreaterThan(1000)
   expect(chunks.join("")).toBe(result.stderr)
@@ -605,12 +608,12 @@ test("connector diagnostics continue observing a real MCP process after connecti
         const connection = yield* McpClient.connect({
           server: input.identity.server,
           directory: input.cwd,
-          config: new ConfigMCP.Local({
+          target: mcpTarget(new ConfigMCP.Local({
             type: "local",
             protocol: "legacy",
             command: [process.execPath, new URL("./fixture/codepuppy-mcp-startup-stdio.ts", import.meta.url).pathname],
             environment: { CODEPUPPY_MCP_PID_FILE: pidFile },
-          }),
+          })),
         }).pipe(Effect.provideService(Environment.Service, observed.environment))
         expect((yield* connection.tools()).map((tool) => tool.name)).toEqual(["echo"])
         observed.stage("running")
@@ -693,18 +696,21 @@ function launchConnection(input: {
       prepareFiles: unused,
     }
     const connection = McpConnection.make({
-      name: "attempt-service",
-      directory: input.root,
-      config: new ConfigMCP.Local({
-        type: "local",
-        protocol: "legacy",
-        command: input.command ?? [
-          process.execPath,
-          new URL("./fixture/codepuppy-mcp-startup-stdio.ts", import.meta.url).pathname,
-        ],
-        environment: input.environment,
-        cwd: input.cwd,
-      }),
+      spec: {
+        name: "attempt-service",
+        directory: input.root,
+        target: mcpTarget(new ConfigMCP.Local({
+          type: "local",
+          protocol: "legacy",
+          command: input.command ?? [
+            process.execPath,
+            new URL("./fixture/codepuppy-mcp-startup-stdio.ts", import.meta.url).pathname,
+          ],
+          environment: input.environment,
+          cwd: input.cwd,
+        })),
+      },
+      endpointLoads: KeyedMutex.makeUnsafe<string>(),
       authProvider: Effect.succeed(undefined),
       elicitation: { create: () => Effect.die("unused elicitation"), complete: () => Effect.void },
       environment: {
@@ -1026,9 +1032,9 @@ function npmDeclarationFixture() {
   const root = connectionRoot()
   const npm = path.join(root, "npm")
   for (const dir of ["bin", "lib/utils", "node_modules/@npmcli"]) mkdirSync(path.join(npm, dir), { recursive: true })
-  copyFileSync(new URL("./fixture/npm-launch/npx-cli.js", import.meta.url), path.join(npm, "bin/npx-cli.js"))
-  copyFileSync(new URL("./fixture/npm-launch/npm-cli.js", import.meta.url), path.join(npm, "bin/npm-cli.js"))
-  copyFileSync(new URL("./fixture/npm-launch/cmd-list.js", import.meta.url), path.join(npm, "lib/utils/cmd-list.js"))
+  copyFileSync(new URL("./fixture/npm-launch/codepuppy-npx-cli.js", import.meta.url), path.join(npm, "bin/npx-cli.js"))
+  copyFileSync(new URL("./fixture/npm-launch/codepuppy-npm-cli.js", import.meta.url), path.join(npm, "bin/npm-cli.js"))
+  copyFileSync(new URL("./fixture/npm-launch/codepuppy-cmd-list.js", import.meta.url), path.join(npm, "lib/utils/cmd-list.js"))
   const util = createRequire(new URL("../../util/package.json", import.meta.url))
   const config = util.resolve("@npmcli/config/package.json")
   symlinkSync(path.dirname(config), path.join(npm, "node_modules/@npmcli/config"), "dir")
@@ -1397,7 +1403,7 @@ test("official npm resolution facts preserve relative release age without a cloc
   const configModule = path.join(path.dirname(path.dirname(input.launchers.npmCli)), "node_modules/@npmcli/config")
   rmSync(configModule) // Only the symlink created by npmDeclarationFixture.
   const sources: Record<string, string> = JSON.parse(
-    gunzipSync(readFileSync(new URL("./fixture/npm-launch/npm-config-source.json.gz", import.meta.url))).toString(),
+    gunzipSync(readFileSync(new URL("./fixture/npm-launch/codepuppy-npm-config-source.json.gz", import.meta.url))).toString(),
   )
   for (const [file, source] of Object.entries(sources)) {
     const target = path.join(configModule, file)
@@ -1450,21 +1456,21 @@ function npmCaptureFixture() {
   const prefix = path.join(f.launchers.runtimeRoot, "prepared", key)
   mkdirSync(path.join(prefix, "node_modules/.bin"), { recursive: true })
   copyFileSync(
-    new URL("./fixture/npm-launch/installed-package.json", import.meta.url),
+    new URL("./fixture/npm-launch/codepuppy-installed-package.json", import.meta.url),
     path.join(prefix, "package.json"),
   )
   copyFileSync(
-    new URL("./fixture/npm-launch/installed-package-lock.json", import.meta.url),
+    new URL("./fixture/npm-launch/codepuppy-installed-package-lock.json", import.meta.url),
     path.join(prefix, "package-lock.json"),
   )
   const npm = path.dirname(path.dirname(f.launchers.npmCli))
   mkdirSync(path.join(npm, "node_modules/libnpmexec/lib"), { recursive: true })
   copyFileSync(
-    new URL("./fixture/npm-launch/libnpmexec-package.json", import.meta.url),
+    new URL("./fixture/npm-launch/codepuppy-libnpmexec-package.json", import.meta.url),
     path.join(npm, "node_modules/libnpmexec/package.json"),
   )
   copyFileSync(
-    new URL("./fixture/npm-launch/get-bin-from-manifest.js", import.meta.url),
+    new URL("./fixture/npm-launch/codepuppy-get-bin-from-manifest.js", import.meta.url),
     path.join(npm, "node_modules/libnpmexec/lib/get-bin-from-manifest.js"),
   )
   const util = createRequire(new URL("../../util/package.json", import.meta.url))
@@ -1514,7 +1520,7 @@ test("npm capture records actual package bins and its receipt survives an offlin
 
 test("npm capture uses the official package-name default among distinct bins", async () => {
   const f = npmCaptureFixture()
-  const manifest = JSON.parse(readFileSync(new URL("./fixture/npm-launch/npm-package.json", import.meta.url), "utf8"))
+  const manifest = JSON.parse(readFileSync(new URL("./fixture/npm-launch/codepuppy-npm-package.json", import.meta.url), "utf8"))
   // Counterfactual ordering of the actual npm manifest: first-key selection would choose npx.
   manifest.bin = { npx: manifest.bin.npx, npm: manifest.bin.npm }
   const root = JSON.parse(readFileSync(path.join(f.prefix, "package.json"), "utf8"))
@@ -1585,7 +1591,7 @@ function npmSourceFixture() {
     mkdirSync(path.dirname(target), { recursive: true })
     symlinkSync(directory, target, "dir")
   }
-  const sources: Record<string, string> = JSON.parse(gunzipSync(readFileSync(new URL("./fixture/npm-launch/npm-source-helpers.json.gz", import.meta.url))).toString())
+  const sources: Record<string, string> = JSON.parse(gunzipSync(readFileSync(new URL("./fixture/npm-launch/codepuppy-npm-source-helpers.json.gz", import.meta.url))).toString())
   for (const [file, source] of Object.entries(sources)) {
     const target = path.join(npm, "node_modules", file)
     mkdirSync(path.dirname(target), { recursive: true })
@@ -1735,7 +1741,7 @@ test("uv content facts retain requirements config and editable contents across L
     root: string; declaration: ReturnType<typeof parseUvToolSettings>;
     replies: { input: string; output: string }[];
     sourceFiles: Record<string, string>; requirementsFiles: Record<string, string>;
-  } = JSON.parse(readFileSync(new URL("./fixture/uv-requirements.json", import.meta.url), "utf8"))
+  } = JSON.parse(readFileSync(new URL("./fixture/codepuppy-uv-requirements.json", import.meta.url), "utf8"))
   const prepare = async (root: string, business: string) => {
     const input = npmSourceFixture()
     const declaration: typeof capture.declaration = JSON.parse(JSON.stringify(capture.declaration).replaceAll(capture.root, root))
@@ -1843,7 +1849,7 @@ test("bound package entries use current argv cwd environment and real npm script
   expect(bound.environment.CONNECTOR_CURRENT_KEY).toBe("current-business-value")
   expect(bound.environment.PATH!.split(path.delimiter)[0]).toBe(path.join(input.prefix, "node_modules/.bin"))
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const client = yield* McpClient.connect({ server: "current-input", config: new ConfigMCP.Local({ type: "local", protocol: "legacy", command: ["must-not-run-npx"] }), directory: other, prepared: bound })
+    const client = yield* McpClient.connect({ server: "current-input", target: mcpTarget(new ConfigMCP.Local({ type: "local", protocol: "legacy", command: ["must-not-run-npx"] })), directory: other, prepared: bound })
     expect((yield* client.tools()).map(tool => tool.name)).toEqual(["echo"])
   })).pipe(Effect.provide(hostEnvironmentLayer)))
   const observed = JSON.parse(readFileSync(file, "utf8"))
@@ -1871,7 +1877,7 @@ test("npm call binding keeps shell syntax and current business values out of the
 // Component layer: real local source bytes from the r8 setuptools/uv probe.
 test("Python source identity excludes dotenv business credentials", async () => {
   const input = npmSourceFixture()
-  const capture = JSON.parse(readFileSync(new URL("./fixture/uv-requirements.json", import.meta.url), "utf8")) as { sourceFiles: Record<string, string> }
+  const capture = JSON.parse(readFileSync(new URL("./fixture/codepuppy-uv-requirements.json", import.meta.url), "utf8")) as { sourceFiles: Record<string, string> }
   const source = path.join(input.root, "source")
   mkdirSync(source)
   writeFileSync(path.join(source, "module.py"), capture.sourceFiles["src/owned_editable/__init__.py"]!)
@@ -1931,7 +1937,7 @@ test("connector preparation repairs missing Python and a damaged standard librar
 // and pinned packaging/pip JSON replies. No invented external-format fixture.
 test("uv remote requirements keep credential rotation offline and detect changed source contents", async () => {
   const input = npmSourceFixture()
-  const capture = JSON.parse(readFileSync(new URL("./fixture/uv-requirements.json", import.meta.url), "utf8")) as { remoteSettings: string; remoteOfflineSettings: string; remoteOrigin: string; remoteArguments: string[]; replies: { input: string; output: string }[] }
+  const capture = JSON.parse(readFileSync(new URL("./fixture/codepuppy-uv-requirements.json", import.meta.url), "utf8")) as { remoteSettings: string; remoteOfflineSettings: string; remoteOrigin: string; remoteArguments: string[]; replies: { input: string; output: string }[] }
   let requests = 0, status = 200, body = "packaging<25\n"
   const authorizations: string[] = []
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) { requests++; authorizations.push(request.headers.get("authorization") ?? ""); return new Response(body, { status, headers: { "cache-control": "max-age=0, must-revalidate" } }) } })

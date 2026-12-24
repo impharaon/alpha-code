@@ -1,4 +1,5 @@
-import { projectDirectoryAccessSource } from "../../ext/engine/file-access-transform"
+import { projectDirectoryAccessSource, sources } from "../../ext/engine/file-access-transform"
+import { withEngineFiles } from "./engine-fenced-files"
 import { packageManagerShellSource } from "../../ext/engine/package-manager-shell-transform"
 
 let installed = false
@@ -16,8 +17,9 @@ export function installEngineBuildRewrites() {
   Bun.plugin({
     name: "engine-build-rewrites",
     setup(build) {
-      build.onLoad({ filter: /\/packages\/(?:core\/src\/(?:shell|plugin\/hooks|plugin\/host|file-access|file-write|tool\/plugin\/(?:shell|patch|grep|glob|opencode|image-generate))|plugin\/src\/(?:effect\/shell|promise\/shell|promise\/adapter))\.ts$/ }, async (args) => {
-        const code = await Bun.file(args.path).text()
+      const core = ["shell", "plugin/hooks", "plugin/host", ...sources].join("|")
+      build.onLoad({ filter: new RegExp(`/packages/(?:core/src/(?:${core})|plugin/src/(?:effect/shell|promise/shell|promise/adapter))\\.ts$`) }, async (args) => {
+        const code = withEngineFiles(await Bun.file(args.path).text())
         const delegated = packageManagerShellSource(code, args.path)
         return { contents: projectDirectoryAccessSource(delegated ?? code, args.path) ?? delegated ?? code, loader: "ts" }
       })

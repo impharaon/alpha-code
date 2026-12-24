@@ -141,15 +141,30 @@ fn the_first_frame_waits_for_nothing_and_each_part_is_restored_once_after_it() {
     drop(rt);
 }
 
-/// A data root with registered models and a stored custom endpoint, and the engine that registers
-/// the same models again.
-fn stored_models(root: &TempRoot) -> Outside {
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
-    let outside = Outside::new(CountingEngine::managed());
-    outside.engine.registers(&[(PLATFORM, "fable")]);
-    let first = outside.start(root);
-    first.edit_custom_providers(CustomProviderEdit::Add(endpoint("acme", "https://api.acme.test/v1"))).unwrap();
+/// What an application that ran on `root` before leaves: what `did` stored, and the models its engine
+/// registered after that. The engine of the next run is a new one that registers the same.
+fn left_by_a_run(root: &TempRoot, models: &[(&str, &str)], did: impl Fn(&DesktopHost)) -> Outside {
+    let mut outside = Outside::new(CountingEngine::managed());
+    outside.engine.registers(models);
+    let host = outside.start(root);
+    let (window, rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", settled);
+    did(&host);
+    host.models_action(window, feature_models::FeatureAction::TogglePicker).unwrap();
+    poll_until(&host, "the models of the engine", |host| {
+        host.models_snapshot().engine.facts != EngineModelFacts::NotReady && settled(host)
+    });
+    drop((rt, host));
+    outside.engine = CountingEngine::managed();
+    outside.engine.registers(models);
     outside
+}
+
+/// A data root with registered models and a stored custom endpoint.
+fn stored_models(root: &TempRoot) -> Outside {
+    left_by_a_run(root, &[(PLATFORM, "fable")], |host| {
+        host.edit_custom_providers(CustomProviderEdit::Add(endpoint("acme", "https://api.acme.test/v1"))).unwrap();
+    })
 }
 
 fn encoded(directory: &CanonicalDirectory) -> String {
@@ -310,15 +325,7 @@ fn asking_for_models_before_the_stored_ones_are_read_starts_no_engine_for_what_i
 #[test]
 fn a_send_pressed_before_the_stored_models_are_read_goes_out_once_they_are() {
     let root = TempRoot::new("c4-early-send", BuildChannel::Dev);
-    let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
-    outside.engine.registers(&[(BYOK, "deepseek-chat")]);
-    // The run before saved the user's own key.
-    let earlier = outside.start(&root);
-    let (_, rt) = open_drawn(&earlier, Surface::Models);
-    poll_until(&earlier, "the restore", settled);
-    save_own_key(&earlier);
-    drop((rt, earlier));
+    let outside = left_by_a_run(&root, &[(BYOK, "deepseek-chat")], save_own_key);
     // The disk keeps what the last run registered to itself for a while.
     let gate = Arc::new(StepGate::default());
     let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
@@ -330,7 +337,7 @@ fn a_send_pressed_before_the_stored_models_are_read_goes_out_once_they_are() {
     host.models_action(window, feature_models::FeatureAction::Select(model)).unwrap();
     press_send(&host, window, "early");
     host.models_action(window, feature_models::FeatureAction::Send).unwrap();
-    gate.wait_entered(1);
+    poll_until(&host, "the read of the models", |_| gate.entered() == 1);
     assert_eq!(host.draft(window), "early", "nothing is lost meanwhile");
     assert_eq!(outside.engine.start_count(), 0, "and no engine is asked for what is on disk");
 

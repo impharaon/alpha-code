@@ -14,8 +14,9 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_platform::{
-    DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, RootOwnership, RunningInstance, claim_instance,
-    claim_root, directory_identity, host_target, native_data_dir, prepare_channel_root,
+    ArrivedLaunch, DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, LaunchReceipt, RootOwnership,
+    RootPreparationError, RunningInstance, claim_instance, claim_root, directory_identity, host_target,
+    native_data_dir, prepare_channel_root,
 };
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{App, Env, single_instance, url_schemes};
@@ -23,7 +24,7 @@ use feature_settings::SettingsSectionTab;
 
 use crate::application::DesktopHost;
 use crate::composition::engine::{EngineActivatorPort, EngineStart};
-use crate::composition::managed_engine::ManagedEngineActivator;
+use crate::composition::managed_engine::{ManagedEngineActivator, end_engines_left_behind};
 use crate::composition::production::HostSeams;
 use crate::composition::profiles::{CompositionProfile, compose_for_profile};
 use crate::composition::{Composition, CompositionError, HostConfig, HostEnvironment, compose};
@@ -220,17 +221,25 @@ pub fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<La
 }
 
 /// What a later launch of this application asks of the process that runs already.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct LaterLaunch {
     pub(crate) workspace: Option<CanonicalDirectory>,
     pub(crate) links: Vec<String>,
+    /// For whoever acts on it, once that is done.
+    pub(crate) receipt: Option<LaunchReceipt>,
+}
+
+impl From<ArrivedLaunch> for LaterLaunch {
+    fn from(ArrivedLaunch { launch, receipt }: ArrivedLaunch) -> Self {
+        Self { receipt: Some(receipt), ..Self::from(launch) }
+    }
 }
 
 impl From<HandedLaunch> for LaterLaunch {
     /// A folder that cannot be opened here is not asked for.
     fn from(launch: HandedLaunch) -> Self {
         let workspace = launch.workspace.and_then(|path| chosen_folder(Path::new(&path)).ok());
-        Self { workspace, links: launch.deep_links }
+        Self { workspace, links: launch.deep_links, receipt: None }
     }
 }
 
@@ -267,9 +276,13 @@ pub fn claim_data_root(options: &LaunchOptions) -> Result<InstanceClaim, LaunchE
     Ok(claim)
 }
 
-/// Runs `claim` on the data root of `layout`, which is there from now on where it can be.
+/// Runs `claim` on the data root of `layout`, which is there from now on where it can be. One of the released
+/// client is refused before anybody claims it. Whatever else is wrong with a root shows when it is used.
 fn on_prepared_root<T>(layout: &DataRootLayout, claim: impl FnOnce(&Path) -> io::Result<T>) -> Result<T, LaunchError> {
     let prepared = prepare_channel_root(layout);
+    if let Err(released @ RootPreparationError::ElectronRoot(_)) = prepared {
+        return Err(LaunchError::DataRoot(released.to_string()));
+    }
     claim(layout.root.as_path()).map_err(|error| {
         let reason = prepared.map_or_else(|refused| refused.to_string(), |()| error.to_string());
         LaunchError::DataRoot(reason)
@@ -350,12 +363,18 @@ pub(crate) fn application(
 ) -> Result<App<WindowShell>, LaunchError> {
     // Quitting leaves behind what does not end in time, and that may still write. The place is free when
     // this process has ended, not before.
-    std::mem::forget(instance.ownership().clone());
+    let ownership = instance.ownership().clone();
+    std::mem::forget(ownership.clone());
     let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;
     // A refused link changes nothing; the window still opens.
     hand_over_links(&host, &options.deep_links);
     hand_over_links(&host, later);
-    Ok(host.open_window(Surface::Models).app(WINDOW_TITLE))
+    let mut window = host.open_window(Surface::Models);
+    // Nobody waits for it: a start of an engine tries again.
+    window.once_drawn(move || {
+        end_engines_left_behind(&ownership);
+    });
+    Ok(window.app(WINDOW_TITLE))
 }
 
 /// The facts this build starts with: the chosen workspace (none unless `workspace` names one; the
@@ -498,9 +517,15 @@ pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
                 InstanceClaim::HandedOver => {}
                 InstanceClaim::Unanswered(pending) => {
                     let data_root = channel_layout(options.data_root.as_deref())?.root.as_path().to_path_buf();
-                    let options = options.clone();
-                    let opens = move |instance, later: Vec<String>| application(&options, &later, instance);
-                    WaitingWindow::new(data_root, pending, Box::new(opens)).run(WINDOW_TITLE)?;
+                    let started = options.clone();
+                    let opens = move |instance, launch: HandedLaunch, later: Vec<String>| {
+                        // What another process took of the options is not asked for again.
+                        let workspace = launch.workspace.map(PathBuf::from);
+                        let options = LaunchOptions { workspace, deep_links: launch.deep_links, ..started };
+                        application(&options, &later, instance)
+                    };
+                    let launch = handed_launch(options);
+                    WaitingWindow::new(data_root, launch, pending, Box::new(opens)).run(WINDOW_TITLE)?;
                 }
             }
             Ok(())
@@ -575,16 +600,17 @@ mod tests {
     fn a_later_launch_asks_for_its_folder_and_links_and_an_unusable_folder_for_nothing() {
         let folder = std::env::temp_dir().join("cp-later-folder");
         let text = folder.to_string_lossy().into_owned();
-        let asked = |arguments: &[&str]| LaterLaunch::from(handed_launch(&parse(arguments).unwrap()));
+        let asks = |launch| {
+            let LaterLaunch { workspace, links, .. } = LaterLaunch::from(launch);
+            (workspace, links)
+        };
+        let asked = |arguments: &[&str]| asks(handed_launch(&parse(arguments).unwrap()));
         let links = vec![String::from("codepuppy://chat?prompt=hi")];
-        assert_eq!(
-            asked(&["--workspace", &text, &links[0]]),
-            LaterLaunch { workspace: Some(chosen_folder(&folder).unwrap()), links: links.clone() }
-        );
-        assert_eq!(asked(&[&links[0]]), LaterLaunch { workspace: None, links });
-        assert_eq!(asked(&[]), LaterLaunch::default());
+        assert_eq!(asked(&["--workspace", &text, &links[0]]), (Some(chosen_folder(&folder).unwrap()), links.clone()));
+        assert_eq!(asked(&[&links[0]]), (None, links));
+        assert_eq!(asked(&[]), (None, Vec::new()));
         let unusable = HandedLaunch { workspace: Some(String::from("beside/me")), deep_links: Vec::new() };
-        assert_eq!(LaterLaunch::from(unusable), LaterLaunch::default());
+        assert_eq!(asks(unusable), (None, Vec::new()));
     }
 
     #[test]

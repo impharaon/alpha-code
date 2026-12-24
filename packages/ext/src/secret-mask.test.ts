@@ -406,10 +406,10 @@ test("a protected notice read settles in an engine with its own Effect", async (
   const key = path.join(roots.home, ".ssh", "fixture")
   await copyFile(new URL("./fixtures/secret-files/private-key.txt", import.meta.url), key)
   const engine = await separatelyBundledEngine()
-  const { FileContent, TextPage, ListPage } = engine.ReadToolFileSystem
+  const { Output } = engine.ReadToolFileSystem
   let inner = 0
   // The engine's read tool as it registers (core tool/plugin/read.ts `Output`), built by the engine's Effect.
-  const tool = { id: "read", name: "read", description: "read", input: { type: "object", properties: {} }, output: engine.Schema.Union([FileContent, TextPage, ListPage]), execute: async () => (inner++, { content: "unmasked" }) }
+  const tool = { id: "read", name: "read", description: "read", input: { type: "object", properties: {} }, output: Output, execute: async () => (inner++, { content: "unmasked" }) }
   mask.wrap({ list: () => [tool], update: (_id: string, update: (draft: typeof tool) => void) => update(tool) } as never, {
     facts: async () => ({ identity: { source: "builtin", name: "read" } }) as never,
     protect: () => {},
@@ -418,7 +418,7 @@ test("a protected notice read settles in an engine with its own Effect", async (
   const engineTool = { ...tool, execute: (input: unknown, context: object) => engine.Effect.promise((signal) => tool.execute(input as never, { ...context, signal, progress: async () => {} } as never)) }
   const exit = await engine.Effect.runPromiseExit(engine.execute(engineTool as never, { path: key }, { ...call, agent: "build", progress: () => engine.Effect.void } as never))
   expect(exit._tag === "Success" ? "settled" : String(exit.cause)).toBe("settled")
-  expect(exit._tag === "Success" && exit.value).toMatchObject({ content: [{ type: "text", text: ProtectedFiles.PROTECTED_FILE_TEXT }], output: { type: "text-page", content: ProtectedFiles.PROTECTED_FILE_TEXT } })
+  expect(exit._tag === "Success" && exit.value).toMatchObject({ content: [{ type: "text", text: ProtectedFiles.PROTECTED_FILE_TEXT }], output: { type: "text", content: ProtectedFiles.PROTECTED_FILE_TEXT } })
   expect(inner).toBe(0)
 })
 

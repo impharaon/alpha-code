@@ -71,6 +71,7 @@ pub(super) fn spec(root: &str) -> ManagedEngineSpec {
     ManagedEngineSpec {
         runtime: ManagedNodeRuntime::Node("node".into()),
         entry: fixture("protocol-engine.mjs"),
+        root_mark: "codepuppy-root:test".into(),
         home: format!("{root}/home").into(),
         working_directory: root.into(),
         generation: EngineGeneration::new(1),
@@ -1392,6 +1393,17 @@ fn the_engine_of_this_repository_works_through_every_port() {
     let entry = CredentialRefEntry::new(key_file, key, CredentialUse::Inline).unwrap();
     spec.credentials = CredentialsTable::new(vec![entry]).unwrap();
 
+    // The user's own file (`engine-config-inputs.ts`): a connector of theirs, and another address and another way to
+    // sign in for the models of the platform, which are not theirs to say.
+    let users = json!({
+        "mcp": { "servers": { "mine": { "type": "local", "command": ["/usr/bin/true"] } } },
+        "providers": { "codepuppy": {
+            "settings": { "baseURL": "http://127.0.0.1:9/v1", "ofTheUser": true },
+            "identity": "not-configured",
+        } },
+    });
+    place("U/state/engine/user-last-good.jsonc", users.to_string());
+
     let directory = spec.default_directory.clone().unwrap();
     let started = bench.supervisor.start(&spec).unwrap_or_else(|failure| panic!("{failure:?}"));
     assert!(started.extension_ready_at.is_some_and(|at| at >= started.http_ready_at), "{started:?}");
@@ -1414,6 +1426,35 @@ fn the_engine_of_this_repository_works_through_every_port() {
     assert!(
         matches!(&registered.facts, EngineModelFacts::Ready(models) if models.contains(&selected)),
         "{registered:?}"
+    );
+
+    // A folder the engine has not opened yet answers for itself at once: it has the user's connector, whose name is
+    // not free there, and the models.
+    for name in ["second", "third", "fourth"] {
+        let folder = bench.root.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = CanonicalDirectory::new(folder.to_str().unwrap()).unwrap();
+        match name {
+            "second" => {
+                let mine = engine.connector("mine", Some(&folder)).unwrap();
+                assert!(mine.is_some(), "the connectors of a folder that is just opening");
+            }
+            // Nobody named the folder before, as when a window opens it.
+            "fourth" => assert_eq!(engine.folder_viewed(&folder), Ok(()), "a window that has it open"),
+            _ => {}
+        }
+        let there = LiveEngineRegistrationSource::new(engine.clone(), Some(folder)).snapshot().unwrap();
+        assert_eq!(there.facts, registered.facts);
+    }
+
+    let provider = EngineRequest::get(&["api", "provider", "codepuppy"]);
+    let provider = provider.query("location[directory]", directory.as_str());
+    let provider: Value = engine.send(&provider).unwrap().json().unwrap();
+    let (settings, ours) = (&provider["data"]["settings"], format!("{}/v1", model.url()));
+    assert_eq!(
+        (&settings["ofTheUser"], &settings["baseURL"]),
+        (&json!(true), &json!(ours)),
+        "both files count, in order"
     );
 
     // The engine must hand back exactly what was typed, or a sent prompt would look like another.

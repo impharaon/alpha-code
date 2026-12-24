@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::EngineConnectionHandle;
-use super::history::{EngineReadError, read};
+use super::history::{EngineReadError, at, find_in_folder, read};
 use crate::client::EngineRequest;
 use crate::session_shapes::text;
 
@@ -108,13 +108,6 @@ impl EngineConnector {
     }
 }
 
-fn at(request: EngineRequest, folder: Option<&str>) -> EngineRequest {
-    match folder {
-        Some(folder) => request.query("location[directory]", folder),
-        None => request,
-    }
-}
-
 fn listed(name: &str, folder: Option<&str>, answer: &Value) -> Result<Option<EngineConnector>, EngineReadError> {
     let servers = answer.get("data").and_then(Value::as_array).ok_or(EngineReadError::Malformed)?;
     let Some(server) = servers.iter().find(|server| text(server, "name") == Some(name)) else { return Ok(None) };
@@ -147,7 +140,7 @@ impl EngineConnectionHandle {
 
     /// The connector called `name` in `directory`, or in whichever folder of this engine has it. A
     /// folder a package does not apply in may still list its connector, switched off; that one
-    /// answers only when no other does.
+    /// answers only when no other does, and none does while a folder that may have it is still opening.
     pub fn connector(
         &self,
         name: &str,
@@ -159,18 +152,20 @@ impl EngineConnectionHandle {
             }
             None => self.open_folders()?,
         };
-        let mut placeholder = None;
+        let mut placeholder = Ok(None);
         for folder in &folders {
-            let answer = read(self, &at(EngineRequest::get(&["api", "mcp"]), folder.as_deref()))?;
-            match listed(name, folder.as_deref(), &answer)? {
-                Some(found) if found.integration.is_none() && found.state == ConnectorState::Disabled => {
-                    placeholder = placeholder.or(Some(found));
+            let folder = folder.as_deref();
+            let connectors = EngineRequest::get(&["api", "mcp"]);
+            match find_in_folder(self, connectors, folder, |answer| listed(name, folder, &answer)) {
+                Ok(Some(found)) if found.integration.is_none() && found.state == ConnectorState::Disabled => {
+                    placeholder = placeholder.map(|before| before.or(Some(found)));
                 }
-                Some(found) => return Ok(Some(found)),
-                None => {}
+                Ok(None) => {}
+                Err(EngineReadError::Opening) => placeholder = Err(EngineReadError::Opening),
+                found => return found,
             }
         }
-        Ok(placeholder)
+        placeholder
     }
 
     /// Has the engine take the remote connector `name` at `url` as it runs, and connect it. It lasts

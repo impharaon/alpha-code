@@ -17,8 +17,8 @@ use crate::recovery::ModelRecoveryAction;
 use crate::resolve::send_verdict;
 use crate::service::{AccountFacts, CatalogFacts, StoredModels};
 use crate::{
-    CatalogError, ChoiceSource, Command, DomainError, EngineModelsSnapshot, Ports, RegistrationSource, SessionBinding,
-    Snapshot,
+    CatalogError, ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, Ports, RegistrationSource,
+    SavedDefault, SessionBinding, Snapshot,
 };
 
 /// Registration source whose recorded answer the test can change between reads.
@@ -566,6 +566,27 @@ fn ep06_the_automatic_default_runs_only_on_a_provider_whose_key_is_there() {
     models.refresh().unwrap();
     let snapshot = models.apply(keys(&["minimax"])).unwrap();
     assert_eq!(snapshot.send_block, Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady)));
+}
+
+/// Who asks brings the default of the settings it goes by. The one that was published last counts for nobody
+/// else.
+#[test]
+fn a_choice_is_resolved_by_the_default_it_brings() {
+    let registered = vec![mref("deepseek-byok", "deepseek-chat"), mref("zhipuai-byok", "glm-4.5-air")];
+    let (mut models, _) = service(Ok(facts(1, registered)));
+    models.refresh().unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    models.apply(keys(&["deepseek", "zhipuai"])).unwrap();
+    models.apply(Command::PreferenceChanged(Some(mref("deepseek-byok", "deepseek-chat")))).unwrap();
+    let on = |saved: Option<SavedDefault>| {
+        let resolved = models.models.snapshot_for(&ChatChoice { saved, ..ChatChoice::default() });
+        (default_id(&resolved).map(str::to_owned), resolved.source)
+    };
+    let saved = |model: &str| (Some(model.to_owned()), Some(ChoiceSource::SavedDefault));
+    assert_eq!(on(None), saved("deepseek-chat"));
+    assert_eq!(on(Some(Some(mref("zhipuai-byok", "glm-4.5-air")))), saved("glm-4.5-air"));
+    assert_eq!(on(Some(None)), (Some(String::from("deepseek-chat")), Some(ChoiceSource::PlatformDefault)));
 }
 
 // ── a start without an engine (RT-01, AC-07) ────────────────────────────────────────────────

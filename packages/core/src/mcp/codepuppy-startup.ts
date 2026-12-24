@@ -38,6 +38,16 @@ export interface StartFailure {
   readonly failure?: ConnectorLaunchFailure
 }
 
+// The cause travels beside upstream's error classes rather than on them, so `errors.ts` stays upstream's.
+const startFailures = new WeakMap<object, StartFailure>()
+/** Records why a connection attempt failed on the error that reports it, and returns that error. */
+export const nameStartFailure = <E extends object>(error: E, cause: StartFailure): E => {
+  startFailures.set(error, cause)
+  return error
+}
+export const namedStartFailure = (error: unknown): StartFailure | undefined =>
+  typeof error === "object" && error !== null ? startFailures.get(error) : undefined
+
 const RECONNECT_CODES = new Set([
   "transport",
   "dns",

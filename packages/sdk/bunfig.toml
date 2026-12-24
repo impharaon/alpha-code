@@ -1,0 +1,5 @@
+# north-star:codepuppy-owned —— Code Puppy 自有文件(上游镜像里没有这个路径;ADR-043)。
+[test]
+# I-08:任何测试文件求值之前,HOME / 全部 XDG_* / OPENCODE_DB / TMPDIR 已指进新建的临时根:本包的测试会装载引擎的全局目录,
+# 不隔离就写进开发机的 ~/.local/share/opencode。实现在 scripts/test-isolation/preload.ts,判据 scripts/test-isolation/check-packages.ts。
+preload = ["../../scripts/test-isolation/preload.ts"]

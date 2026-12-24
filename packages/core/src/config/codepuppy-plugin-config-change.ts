@@ -7,6 +7,8 @@ export function createPluginConfigRevisionReader(location: RuntimeLocation) {
   let ready = false
   return {
     ready() { ready = true },
+    /** A package hook turned a revision down and still holds it back; every config rescan asks it again. */
+    held: () => [...revisions.values()].some((revision) => revision.observed !== revision.accepted),
     select: Effect.fn("PluginConfig.selectRevision")(function* (filePath: string, source: ConfigSource, text: string | undefined) {
       const previous = revisions.get(filePath)
       if (previous && previous.observed === text && previous.accepted === text) return text

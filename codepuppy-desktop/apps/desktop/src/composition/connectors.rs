@@ -401,18 +401,25 @@ impl EngineConnectors {
     }
 
     /// Has `engine` run in each of `folders` those of `on` that [count](counts) there and are `wanted` there.
-    /// Returns those it did not take somewhere; they say nothing about the others.
+    /// Returns those it did not take somewhere, and why; they say nothing about the others.
     fn run<'a>(
         &self,
         engine: &EngineConnectionHandle,
         folders: &[CanonicalDirectory],
         on: &'a [ConnectorLaunch],
         wanted: impl Fn(&ConnectorLaunch, &CanonicalDirectory) -> bool,
-    ) -> Vec<&'a ConnectorLaunch> {
+    ) -> Vec<(&'a ConnectorLaunch, EngineReadError)> {
         let mut refused = Vec::new();
         for folder in folders {
-            let here = on.iter().filter(|launch| counts(launch, folder, on) && wanted(launch, folder));
-            refused.extend(here.filter(|launch| self.add(engine, launch, folder).is_err()));
+            let mut is_opening = false;
+            for launch in on.iter().filter(|launch| counts(launch, folder, on) && wanted(launch, folder)) {
+                // Who waited for the folder once need not wait for each connector.
+                let added = if is_opening { Err(EngineReadError::Opening) } else { self.add(engine, launch, folder) };
+                if let Err(error) = added {
+                    is_opening |= error == EngineReadError::Opening;
+                    refused.push((launch, error));
+                }
+            }
         }
         refused
     }
@@ -476,13 +483,16 @@ impl EngineConnectors {
                 is_there && (!runs || turn.is_on && is_of(turn, launch))
             })
         });
+        let is_unknown =
+            |turn: &ConnectorTurn| refused.iter().any(|(launch, error)| is_of(turn, launch) && unknown(*error));
         let is_left = |turn: &&ConnectorTurn| {
             // Told of it, the engine has it as it was in the folders where it did not follow.
             let as_it_was = folders.iter().any(|folder| {
                 let held = self.held_at(&Place::new(engine, &turn.name, folder));
                 held.is_some_and(|held| held.project == turn.project && held.is_off == turn.is_on)
             });
-            as_it_was && (!turn.is_on || refused.iter().any(|launch| is_of(turn, launch)))
+            let is_refused = || refused.iter().any(|(launch, _)| is_of(turn, launch));
+            turn.is_on && is_unknown(turn) || as_it_was && (!turn.is_on || is_refused())
         };
         turned.iter().filter(is_left).cloned().collect()
     }
@@ -531,7 +541,7 @@ impl EngineConnectors {
         turn: u64,
     ) -> Result<(), AuthorizationFailure> {
         let page = HttpUrl::parse(&sign_in.page).map_err(|_| AuthorizationFailure::Refused)?;
-        self.browser.open(&page).map_err(|_| AuthorizationFailure::Unreachable)?;
+        self.browser.open(&page).map_err(|_| AuthorizationFailure::BrowserFailed)?;
         let until = Instant::now() + SIGN_IN_LIMIT;
         while Instant::now() < until && self.is_turn(turn) {
             match engine.sign_in_state(sign_in).map_err(unanswered)? {
@@ -545,10 +555,17 @@ impl EngineConnectors {
     }
 }
 
+/// Whether the engine did not say what it has, as against that it would not take what it was told.
+const fn unknown(error: EngineReadError) -> bool {
+    matches!(error, EngineReadError::Opening | EngineReadError::Unavailable(_))
+}
+
 const fn unanswered(error: EngineReadError) -> AuthorizationFailure {
     match error {
         EngineReadError::Refused | EngineReadError::SessionNotFound => AuthorizationFailure::Refused,
-        EngineReadError::Unavailable(_) | EngineReadError::Malformed => AuthorizationFailure::Unreachable,
+        EngineReadError::Unavailable(_) | EngineReadError::Malformed | EngineReadError::Opening => {
+            AuthorizationFailure::Unreachable
+        }
     }
 }
 
@@ -684,10 +701,10 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         })
     }
 
-    fn opened(&self, folders: &[CanonicalDirectory], on: &[ConnectorLaunch]) {
-        self.0.on_running(|engine| {
-            self.0.run(engine, folders, on, |_, _| true);
-        });
+    fn opened(&self, folders: &[CanonicalDirectory], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
+        let refused = self.0.on_running(|engine| self.0.run(engine, folders, on, |_, _| true));
+        let left = refused.unwrap_or_default().into_iter().filter(|(_, error)| unknown(*error));
+        left.filter_map(|(launch, _)| launch.turned_on()).collect()
     }
 }
 

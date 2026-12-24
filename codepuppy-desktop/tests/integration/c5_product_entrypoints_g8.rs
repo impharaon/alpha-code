@@ -32,7 +32,6 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use codepuppy_account::PlatformPurposeScope;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec};
@@ -43,7 +42,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, SelectedInvalidReason, SendBlockReason};
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::{EpochFence, ResourceLease, Sha256Digest};
+use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::application::approval_desk::EngineControl;
 use codepuppy_desktop::application::extensions_host::{
@@ -63,7 +62,6 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_engine::{HostReply, ManagedLimits, ManagedNodeRuntime, ProjectionOutcome, SidecarInbound};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
-use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key};
@@ -431,36 +429,6 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
 }
 
 // ── 4. workspace and preview ────────────────────────────────────────────────────────────────
-
-/// The terminals of Production with a plain shell: the user's own would read and write their files.
-struct PlainShells(Arc<dyn PtySupervisor>);
-
-impl PtySupervisor for PlainShells {
-    fn open(&self, lease: &ResourceLease, spec: &PtySessionSpec) -> Result<PtySessionHandle, PtyError> {
-        let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
-        self.0.open(lease, &PtySessionSpec { program: "/bin/sh".into(), args: Vec::new(), env, ..spec.clone() })
-    }
-
-    fn write(&self, session: PtySessionHandle, input: &[u8]) -> Result<(), PtyError> {
-        self.0.write(session, input)
-    }
-
-    fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
-        self.0.resize(session, size)
-    }
-
-    fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
-        self.0.take_output(session)
-    }
-
-    fn release(&self, session: PtySessionHandle, grace: Duration) -> Result<(), PtyError> {
-        self.0.release(session, grace)
-    }
-
-    fn shutdown(&self, deadline: Instant) -> usize {
-        self.0.shutdown(deadline)
-    }
-}
 
 /// Opens a terminal in the window and returns the process of its shell.
 fn terminal(rt: &mut Runtime<WindowShell>) -> u32 {
@@ -1275,7 +1243,6 @@ fn an_engine_process_that_asks_for_one_kind_of_item_gets_no_other() {
     let node = std::env::split_paths(&path).map(|folder| folder.join("node")).find(|file| file.is_file());
     let node = node.expect("the live test needs `node` on PATH");
     let world = World::new("g8-kinds");
-    write_engine_models(&world.root.compose(), &[(BYOK, "deepseek-chat")]);
     let folder = std::fs::canonicalize(&world.folder.path).unwrap();
     let guard = host_code("guard");
     let ask = |id: u32, kind: &str| json!({ "type": "codepuppy.hub.status.request", "id": id, "directory": folder, "kind": kind });
@@ -1319,15 +1286,8 @@ fn an_engine_process_that_asks_for_one_kind_of_item_gets_no_other() {
     let host = world.compose_on(activator.clone(), instance).desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Models);
     install_plugin(&world, &host, &guard);
+    // Nobody knows yet which models there are: the engine is asked.
     press(&mut rt, "models/picker");
-    // The user's own key of the provider, which is the first one listed.
-    press(&mut rt, "models/byok-missing#0:edit");
-    fill(&mut rt, "models/custom-key", "sk-own");
-    press(&mut rt, "models/byok-save");
-    until(&mut rt, "the key", |rt| rt.find("models/byok-configured#0:edit").is_some());
-    press(&mut rt, "models/picker-option-byok");
-    fill(&mut rt, "models/draft", "hello engine");
-    press(&mut rt, "models/send");
     until(&mut rt, "the engine", |_| activator.process(EnginePurpose::Interactive).is_some());
     let told = || -> Vec<Value> {
         let output = activator.process(EnginePurpose::Interactive).unwrap().output();

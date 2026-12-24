@@ -80,7 +80,7 @@ impl HostCore {
         self.finish_folders();
         // Sends that wait for the stored models go out before the ones on their way are waited for.
         self.finish_models().ok();
-        self.finish_starting_sends();
+        self.finish_waiting_sends();
         for lane in [LaneName::Prompt, LaneName::Control] {
             let ended = self.lane(lane).finish();
             self.absorb_jobs(ended);
@@ -93,8 +93,8 @@ impl HostCore {
         // What an account change handed to the lanes above.
         self.finish_jobs();
         self.show_answered();
-        // The cloud lane, and what a job that ended handed to another lane.
-        while self.has_work() {
+        // The cloud lane, what a job that ended handed to another lane, and what a message waited for.
+        while self.finish_waiting_sends() || self.has_work() {
             for lane in LaneName::ALL {
                 let ended = self.lane(lane).finish();
                 self.absorb_jobs(ended);
@@ -152,13 +152,16 @@ impl DesktopHost {
     /// finished. A window's poll calls it every frame.
     pub fn poll_background(&self) -> bool {
         let mut core = self.core.borrow_mut();
-        core.restore_after_frame();
-        // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
-        core.submit_due_fence();
-        core.wipe_ended_epochs();
-        for window in core.windows.ids() {
-            if core.windows.get(&window).is_some_and(|state| state.links_ready) {
-                core.open_waiting(window);
+        // What nobody asks for just now waits while a clear removes what is stored: it may write there.
+        if !core.data_clear.is_running() {
+            core.restore_after_frame();
+            // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
+            core.submit_due_fence();
+            core.wipe_ended_epochs();
+            for window in core.windows.ids() {
+                if core.windows.get(&window).is_some_and(|state| state.links_ready) {
+                    core.open_waiting(window);
+                }
             }
         }
         let mut changed = core.absorb_settings();
@@ -167,7 +170,7 @@ impl DesktopHost {
             changed |= core.absorb_jobs(ended);
         }
         changed |= core.poll_workspaces();
-        changed |= core.sweep_connectors();
+        changed |= !core.data_clear.is_running() && core.sweep_connectors();
         changed |= core.show_answered();
         changed |= core.follow_engine();
         core.follow_preview_views();
@@ -234,7 +237,7 @@ impl DesktopHost {
             &core.kernel.lanes.extension_io,
         ];
         let queued: usize = kept.into_iter().chain(engine).chain(outside).map(SerialLane::pending).sum();
-        queued + core.conversation.starting() + core.server.waiting()
+        queued + core.conversation.waiting() + core.server.waiting()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it
@@ -246,7 +249,7 @@ impl DesktopHost {
         let error = result.err();
         if state.job_error != error {
             state.job_error = error;
-            core.kernel.redraw();
+            core.windows.redraw(window);
         }
     }
 

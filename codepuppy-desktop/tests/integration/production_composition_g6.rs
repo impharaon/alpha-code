@@ -139,8 +139,6 @@ impl Run {
     fn new(setup: Setup) -> Run {
         let root = TempRoot::new("g6", BuildChannel::Dev);
         let outside = Outside::new(CountingEngine::managed());
-        // What the last engine run registered, so a prompt can be sent without discovering it.
-        write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
         outside.engine.registers(&[(BYOK, "deepseek-chat")]);
         if let Some(prepare) = setup.root {
             prepare(&root);
@@ -511,7 +509,12 @@ fn a_defective_composition_is_named_by_the_capability_it_cannot_serve() {
             // A cloud run is paid by the account that is signed in.
             &["account.sign-in", "automation.cloud"],
         ),
-        ("no RegistrationSource", environment(|environment| environment.registration = None), &["models.custom"]),
+        (
+            "no RegistrationSource",
+            environment(|environment| environment.registration = None),
+            // Nobody hears which models the engine has, so no message goes out on one.
+            &["models.custom", "conversation.send"],
+        ),
         (
             "no engine activator",
             environment(|environment| {
@@ -1097,7 +1100,6 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
     for runtime in nodes {
         let root = TempRoot::new("g6-live", BuildChannel::Dev);
         let outside = Outside::new(CountingEngine::managed());
-        write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
         let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
         let entry = folder.join("engine.mjs");
         let install = EngineInstall {
@@ -1218,7 +1220,6 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     let runtime = nodes().into_iter().next().expect("the live test needs `node` on PATH or this checkout's Electron");
     let root = TempRoot::new("g6-asks", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
     let workspace = folder.join("home").join("code-puppy");
     let (inside, elsewhere) = (workspace.join("out.txt"), Path::new("/usr/share/out.txt"));
@@ -1418,7 +1419,6 @@ function finish(session) {{
 fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
     let runtime = nodes().into_iter().next().expect("the live test needs `node` on PATH or this checkout's Electron");
     let (root, outside) = (TempRoot::new("g6-rotate", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
     let (entry, go) = (folder.join("engine.mjs"), folder.join("go"));
     std::fs::write(&entry, patient_engine(&go)).unwrap();
@@ -1832,7 +1832,6 @@ fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
 #[test]
 fn a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws() {
     let (root, outside) = (TempRoot::new("g6-clear", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     let host = outside.start(&root);
     let (window, rt) = open_drawn(&host, Surface::Settings);
     let rt = RefCell::new(rt);

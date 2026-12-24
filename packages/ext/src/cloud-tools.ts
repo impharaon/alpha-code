@@ -20,6 +20,7 @@ import type { CloudToolFailureV1 } from "../../schema/src/codepuppy-cloud-tools"
 import type { CloudCallTool, CloudRunAdmissionStatus } from "../host/shared/cloud-native-bridge"
 import { CLOUD_RUN_RETURN_ID, renderWrapper, TOOL_TEXT } from "./context-injection"
 import type { HubBridge } from "./hub-bridge"
+import { sessionNotFound } from "./session-not-found"
 
 /** 桥上的超时 = main 侧超时(cloud-native-tools.ts)+ 余量;生图、视频不用桥的默认 20 秒(计划风险 3)。 */
 export const BRIDGE_TIMEOUT_MS: Record<Exclude<CloudCallTool, "cloud_vision">, number> = {
@@ -198,8 +199,6 @@ export function createCloudTools(
 /** 回流消息上的标记:同一个 run 在本会话里只投一条(重推、重启后都靠它认出已投过)。 */
 export const CLOUD_RUN_METADATA_KEY = "codepuppyCloudRun"
 
-const notFound = (error: unknown) => !!error && typeof error === "object" && "_tag" in error && error._tag === "Session.NotFoundError"
-
 /**
  * #1897(AC-02 N5):main 把核验落盘的云任务产物推来,这里投进发起会话 —— 精确 ID 的 synthetic 消息、排队投递并续跑
  * (先例 document-check.ts subscribeDocumentChecks)。答复:`admitted` 已投(或此前已投过);`missing` 本 Location 的
@@ -216,7 +215,7 @@ export function subscribeCloudRuns(
     try {
       stored = (await context.session.context({ sessionID: run.sessionID as never })) as unknown as ReadonlyArray<{ metadata?: Record<string, unknown> }>
     } catch (error) {
-      if (notFound(error)) return "missing"
+      if (sessionNotFound(error)) return "missing"
       throw error
     }
     const already = stored.some((message) => {
@@ -241,7 +240,7 @@ export function subscribeCloudRuns(
         resume: true,
       })
     } catch (error) {
-      if (notFound(error)) return "missing"
+      if (sessionNotFound(error)) return "missing"
       throw error
     }
     notifications.delete(key)

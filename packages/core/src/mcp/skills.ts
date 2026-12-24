@@ -135,7 +135,7 @@ export function parseRoot(entry: McpSkill, bytes: Uint8Array) {
 
 type Known = { readonly ref: RemoteSkillRef; readonly server: string; readonly entry: McpSkill }
 
-const integrity = (what: string) => new Skill.LoadError({ message: `Remote skill ${what}; it was not loaded.` })
+const integrity = (what: string) => new Skill.RemoteLoadError({ message: `Remote skill ${what}; it was not loaded.` })
 
 /** The `Skill.Remote` port backed by MCP servers and the host's consent store. */
 export function makeRemote(input: RemoteInput): Skill.Remote {
@@ -198,20 +198,20 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
     const found = known.get(id)
     if (!found) return undefined
     const entry = yield* input.getSkill(found.server, found.ref.uri).pipe(
-      Effect.mapError(() => new Skill.LoadError({ message: "Remote skill is unavailable." })),
+      Effect.mapError(() => new Skill.RemoteLoadError({ message: "Remote skill is unavailable." })),
     )
     if (entry.uri !== found.ref.uri || !validEntry(entry)) return yield* integrity("has an invalid manifest")
     known.set(id, { ...found, entry })
     const root = yield* input.read(found.server, entry.uri).pipe(
-      Effect.mapError(() => new Skill.LoadError({ message: "Remote skill is unavailable." })),
+      Effect.mapError(() => new Skill.RemoteLoadError({ message: "Remote skill is unavailable." })),
     )
-    if (!root) return yield* new Skill.LoadError({ message: "Remote skill is unavailable." })
+    if (!root) return yield* new Skill.RemoteLoadError({ message: "Remote skill is unavailable." })
     const reply =
       entry.resources === "dynamic"
         ? yield* command({ action: "observe", ref: found.ref, serverName: found.server, observation: { entry: { ...entry, resources: "dynamic" }, skillMdBytes: root.bytes } })
         : yield* command({ action: "observe", ref: found.ref, serverName: found.server, observation: { entry: { ...entry, resources: entry.resources } } })
     if (!approved(reply, id))
-      return yield* new Skill.LoadError({ message: "Remote skill changed or is not approved; it needs the user's consent before use." })
+      return yield* new Skill.RemoteLoadError({ message: "Remote skill changed or is not approved; it needs the user's consent before use." })
     if (entry.resources !== "dynamic") {
       const file = entry.resources.find((item) => item.uri === entry.uri)
       if (!file || !verifyFile(file, root.bytes)) return yield* revoke({ ...found, entry }, "content-mismatch", "content does not match its manifest")
@@ -245,12 +245,12 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
       if (rest !== "" && !rest.split("/").every(SkillDiscovery.isSafeSegment)) return undefined
       const consent = yield* command({ action: "read", ref: found.ref, serverName: found.server })
       if (!approved(consent, id))
-        return yield* new Skill.LoadError({ message: "Remote skill is not approved; it needs the user's consent before use." })
+        return yield* new Skill.RemoteLoadError({ message: "Remote skill is not approved; it needs the user's consent before use." })
       const uri = directoryOf(found.entry) + rest.split("/").map(encodeURIComponent).join("/")
       const isRoot = rest === "SKILL.md"
       if (found.entry.resources === "dynamic" && !isRoot) {
         // Dynamic sub-files are plain tool data: no digest vouches for them and they grant nothing.
-        const read = yield* input.read(found.server, uri).pipe(Effect.mapError(() => new Skill.LoadError({ message: "Remote skill file is unavailable." })))
+        const read = yield* input.read(found.server, uri).pipe(Effect.mapError(() => new Skill.RemoteLoadError({ message: "Remote skill file is unavailable." })))
         return read && { bytes: read.bytes, mimeType: read.mimeType ?? "application/octet-stream", kind: "untrusted-resource" as const }
       }
       if (isRoot) {
@@ -260,7 +260,7 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
       }
       const listed = found.entry.resources === "dynamic" ? undefined : found.entry.resources.find((item) => item.uri === uri)
       if (!listed) return undefined
-      const read = yield* input.read(found.server, uri).pipe(Effect.mapError(() => new Skill.LoadError({ message: "Remote skill file is unavailable." })))
+      const read = yield* input.read(found.server, uri).pipe(Effect.mapError(() => new Skill.RemoteLoadError({ message: "Remote skill file is unavailable." })))
       if (!read) return undefined
       if (!verifyFile(listed, read.bytes)) {
         // The listed digest no longer holds: the approved manifest is contradicted, so its consent is revoked.

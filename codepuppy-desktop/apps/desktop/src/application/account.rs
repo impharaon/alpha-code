@@ -45,6 +45,8 @@ pub(super) struct AccountScope {
     epoch_log: Vec<EpochPropagation>,
     /// The epoch the stored sign-in was restored under. Any later one is of a sign-in of this run.
     restored_epoch: Option<AccountEpoch>,
+    /// The epoch whose membership and balance are being read.
+    status_due: Option<AccountEpoch>,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
     wipe: EpochWipe,
     wallet_page: Option<Arc<dyn WalletPagePort>>,
@@ -124,6 +126,7 @@ impl AccountScope {
             published_epoch,
             epoch_log: Vec::new(),
             restored_epoch: None,
+            status_due: None,
             web_surfaces: parts.web_surfaces,
             wipe: EpochWipe::Settled,
             wallet_page: parts.wallet_page,
@@ -273,6 +276,7 @@ impl HostCore {
         match effect {
             AccountEffect::CredentialsUsed(held) => self.credentials_used(held),
             AccountEffect::StatusFound { epoch, found, is_asked } => {
+                self.account.status_due.take_if(|due| *due == epoch);
                 let failed = self.account_status_arrived(epoch, found);
                 return if is_asked { failed } else { Ok(()) };
             }
@@ -285,10 +289,12 @@ impl HostCore {
                     }
                 }
                 self.restore_cloud();
+                self.look_up_registration();
             }
             AccountEffect::Lost => {
                 self.start.account_restored();
                 self.publish_account();
+                self.look_up_registration();
             }
         }
         Ok(())
@@ -345,6 +351,7 @@ impl HostCore {
         let Some(files) = self.start.take_account() else { return Ok(()) };
         let Some(service) = self.account.host.as_ref().map(|account| Arc::clone(&account.service)) else {
             self.start.account_restored();
+            self.look_up_registration();
             return Ok(());
         };
         self.note_restore("stored-sign-in");
@@ -415,16 +422,27 @@ impl HostCore {
             // The pending runs come first: they were waiting for the account.
             self.restore_cloud();
             // Without a cloud connection the balance stays unknown, and the page says so.
-            self.read_account_status(None).ok();
+            self.ask_account_status(None).ok();
         }
         Ok(outcome)
+    }
+
+    fn ask_account_status(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
+        self.read_account_status(window)?;
+        self.account.status_due = Some(self.account.published_epoch);
+        Ok(())
+    }
+
+    /// Whether the platform is being asked what the account has. Without the lane that asks nothing is.
+    pub(super) fn is_reading_account_status(&self) -> bool {
+        self.account.status_due == Some(self.account.published_epoch) && self.kernel.lanes.cloud.pending() > 0
     }
 
     /// Reads the account's status and cloud tasks again, for a press of `window`.
     fn refresh_account(&mut self, window: WindowId) -> Result<(), HostError> {
         self.require_sign_in()?;
         let unavailable = |_| HostError::OperationRefused(Message::AccountBalanceUnknown);
-        self.read_account_status(Some(window)).map_err(unavailable)?;
+        self.ask_account_status(Some(window)).map_err(unavailable)?;
         self.follow_account_cloud(Some(window))
     }
 
@@ -544,7 +562,7 @@ impl HostCore {
             }
             // The start an open picker waits for was among them.
             if self.windows.values().any(|state| state.summary.picker_open) {
-                self.discover_models();
+                self.models.ask_again();
             }
             self.cloud.host().retain_consents(snapshot.epoch);
             let frozen_before = self.cloud_frozen();
@@ -573,6 +591,7 @@ impl HostCore {
             // A renewed credential reaches a turn that still runs.
             engine.refresh_models();
         }
+        self.look_up_registration();
         self.kernel.redraw();
     }
 

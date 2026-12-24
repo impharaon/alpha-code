@@ -18,6 +18,7 @@
 //! Each session has a partition name of its own, so the next one never waits for that.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_contracts::entities::{
@@ -120,6 +121,13 @@ impl WebSurfaceCarrier for UnavailableWebSurfaces {
     fn close(&self, _handle: WebSurfaceHandle) -> Result<(), WebSurfaceError> {
         Err(WebSurfaceError::AlreadyClosed)
     }
+}
+
+/// The folder the system keeps the cookies, storage and cache of the wallet's pages in, as they are. It lies
+/// outside of the data root, and nobody who works for the user may read it. `None` where the system has no
+/// web view of ours.
+pub fn web_view_storage() -> Option<PathBuf> {
+    native::storage()
 }
 
 /// Registered scheme of MCP App shells and app documents.

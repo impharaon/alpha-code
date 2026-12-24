@@ -256,7 +256,7 @@ pub fn encode_settings_document(ui: UiPayload<'_>, sections: &Sections) -> Resul
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use codepuppy_contracts::session::PromptDelivery;
     use codepuppy_contracts::settings::WslServerConfigV1;
 
@@ -266,7 +266,7 @@ mod tests {
     const EXAMPLE: &str = include_str!("../../../../scripts/native-architecture/baseline/settings.example.json");
 
     /// The sample, with the scheme a document without one means as long as the sample itself has none.
-    fn example() -> String {
+    pub(crate) fn example() -> String {
         if EXAMPLE.contains("colorScheme") {
             return EXAMPLE.to_owned();
         }

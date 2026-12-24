@@ -973,6 +973,10 @@ messages! {
         zh: "引擎正在启动，就绪后自动发送",
         en: "The engine is starting. Your message goes out once it’s ready."
     }
+    ConversationFollows = "conversation.follows" {
+        zh: "命令还在运行，结束后自动发送",
+        en: "A command is still running. Your message goes out when it ends."
+    }
     ConversationRejected = "conversation.rejected" {
         zh: "这条消息没有发送，草稿已保留，可以修改后重新发送",
         en: "This message wasn’t sent. Your draft is kept; edit it or send it again."

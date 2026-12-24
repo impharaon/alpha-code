@@ -402,6 +402,19 @@ pub fn props(
             })
             .collect();
     }
+    // What a message calls is at work before the engine says anything of a turn. What was written since goes out
+    // after it.
+    if let Some(key) = key
+        && let Some(call) = session.session_of(key).and_then(|id| session.call_in(&id))
+    {
+        if !matches!(props.execution, ExecutionView::Running | ExecutionView::Stopping) {
+            props.execution = if call.is_stopped { ExecutionView::Stopping } else { ExecutionView::Running };
+        }
+        let is_shown = session.drafts.get(key).is_none_or(|draft| *draft == call.confirmed);
+        if props.submission == SubmissionState::Sending && !is_shown {
+            props.submission = SubmissionState::Idle;
+        }
+    }
     props.approval = approval.map(|pending| InlineApprovalView {
         title: pending.title.clone(),
         scope_detail: pending

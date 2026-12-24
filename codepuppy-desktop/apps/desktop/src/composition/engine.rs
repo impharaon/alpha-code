@@ -1770,6 +1770,7 @@ impl EngineControlPort for LazyEngine {
             }
             EngineControl::Compact { .. } => self.with_engine(EngineDemand::user("conversation.compact"), ask).ok(),
             EngineControl::Interrupt { .. }
+            | EngineControl::StopCommand { .. }
             | EngineControl::SetDelivery { .. }
             | EngineControl::CancelQueued { .. }
             | EngineControl::CancelTranscript { .. } => {

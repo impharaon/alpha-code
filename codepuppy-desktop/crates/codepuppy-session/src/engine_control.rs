@@ -12,6 +12,8 @@ use crate::{DockEffect, ElicitationReply, MediaKind, PrefetchEffect, PrefetchKey
 pub enum EngineControl {
     /// Stop the running turn.
     Interrupt { session: SessionId, turn: Option<TurnId> },
+    /// Stop the command that went out as `message`, whatever it waits for, and the turn it began.
+    StopCommand { session: SessionId, message: MessageId },
     /// Let a queued follow-up steer the running turn.
     SetDelivery { session: SessionId, item: InboxItemId, delivery: PromptDelivery },
     /// Withdraw a queued follow-up before it is delivered.

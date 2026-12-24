@@ -964,7 +964,9 @@ impl HostCore {
     /// Whether the engine has work of the user it must not lose.
     fn engine_at_work(&self) -> bool {
         let turns = self.server.engine().is_some_and(|engine| !engine.running_turns().is_empty());
-        turns || self.kernel.lanes.prompt.pending() > 0 || self.conversation.is_starting()
+        let lanes = &self.kernel.lanes;
+        let sends = std::iter::once(&lanes.prompt).chain(&lanes.command).any(|lane| lane.pending() > 0);
+        turns || sends || self.conversation.is_starting()
     }
 
     /// Stops the engine when it still has the models as they were before the user changed the custom
@@ -1226,7 +1228,11 @@ impl HostCore {
             followup(settings),
             state.summary.picker_open,
             state.parts.conversation().preedit(key.as_ref()).map(str::to_owned),
-            if self.waits_to_send(window) { Some(SendNotice::Held) } else { self.stopped_send(window, models) },
+            match self.waiting_send(window) {
+                Some(true) => Some(SendNotice::Follows),
+                Some(false) => Some(SendNotice::Held),
+                None => self.stopped_send(window, models),
+            },
         );
         // The picker searches with the window's query.
         let keyed = self.start.account_known().then_some(&self.models.catalog.local_keyed_byok_providers);

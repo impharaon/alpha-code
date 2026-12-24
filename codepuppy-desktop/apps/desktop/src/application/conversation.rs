@@ -13,7 +13,7 @@ use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_session::{
     Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, StartedChat,
-    UnsentTexts, classify_attachment,
+    SubmissionRecord, UnsentTexts, classify_attachment,
 };
 use codepuppy_ui::Message;
 
@@ -305,6 +305,7 @@ impl ConversationScope {
         if let (
             Err(_),
             EngineControl::Interrupt { session, .. }
+            | EngineControl::StopCommand { session, .. }
             | EngineControl::SetDelivery { session, .. }
             | EngineControl::CancelQueued { session, .. }
             | EngineControl::Revert { session, .. }
@@ -585,7 +586,40 @@ impl HostCore {
                 self.show_unsent(window);
             }
         }
+        // Nobody can answer what a command of it waits for.
+        if let Some(stop) = self.conversation.session.stop_call(&session) {
+            self.send_control(None, stop).ok();
+        }
         self.conversation.session.apply(codepuppy_session::Command::ChatGone { session, is_deleted }).ok();
+    }
+
+    /// Ends what a message of the chat `window` shows calls, if one is on its way.
+    fn stop_call(&mut self, window: WindowId) -> Result<(), HostError> {
+        let session = self.call_of(window).and_then(|call| call.submission.session_id.clone());
+        let Some(stop) = session.and_then(|session| self.conversation.session.stop_call(&session)) else {
+            return Ok(());
+        };
+        self.stop_computer_use();
+        self.kernel.redraw();
+        self.send_control(Some(window), stop)
+    }
+
+    /// Ends every command that is on its way: what waits for them would wait for the user.
+    pub(super) fn stop_calls(&mut self) {
+        let sent = self.conversation.snapshot().submissions.values();
+        let chats: BTreeSet<_> = sent.filter_map(|record| record.submission.session_id.clone()).collect();
+        for session in chats {
+            if let Some(stop) = self.conversation.session.stop_call(&session) {
+                self.send_control(None, stop).ok();
+            }
+        }
+    }
+
+    /// The engine says something of `session`: a chat whose first message is still on its way is there from now
+    /// on, and its window shows it.
+    pub(super) fn chat_has_begun(&mut self, session: &SessionId) {
+        self.conversation.session.chat_has_begun(session);
+        self.follow_started_chats();
     }
 
     /// The engine that runs asks the user something.
@@ -618,6 +652,7 @@ impl HostCore {
             if matches!(turn, TurnChange::Ended(_)) {
                 self.archive_turns(&session);
                 self.usage_due(&session);
+                self.server.requests_are_due(&session, self.approvals.view());
             }
         }
         // No press waits for these; the control log says what became of them.
@@ -910,8 +945,10 @@ impl HostCore {
         let show_reasoning = general.show_reasoning_summaries;
         let preedit = part.preedit(key.as_ref()).map(str::to_owned);
         let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit, show_reasoning);
-        if self.waits_to_send(window) {
-            props.submission = feature_conversation::SubmissionState::Held;
+        match self.waiting_send(window) {
+            Some(true) => props.submission = feature_conversation::SubmissionState::Follows,
+            Some(false) => props.submission = feature_conversation::SubmissionState::Held,
+            None => {}
         }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
@@ -958,18 +995,29 @@ impl HostCore {
         props
     }
 
-    /// Whether the chat on the page of `window` has an answer on its way, or a message that waits to be sent.
+    /// Whether the chat on the page of `window` has an answer on its way, a command that runs or a message that
+    /// waits to be sent.
     pub(super) fn has_to_stop(&self, window: WindowId) -> bool {
         let is_shown = |state: &WindowState| state.summary.surface == Surface::Conversation;
         let session = self.chat_session(window);
         let timeline = session.and_then(|session| self.conversation.snapshot().timeline(&session));
         self.windows.get(&window).is_some_and(is_shown)
-            && (self.waits_to_send(window) || timeline.is_some_and(SessionTimeline::is_running))
+            && (self.waiting_send(window).is_some()
+                || timeline.is_some_and(SessionTimeline::is_running)
+                || self.call_of(window).is_some_and(|call| !call.is_stopped))
     }
 
-    /// Whether a message of the chat `window` shows waits to be sent.
-    pub(super) fn waits_to_send(&self, window: WindowId) -> bool {
-        self.draft_key(window).is_some_and(|key| self.conversation.waiting.iter().any(|send| send.key() == &key))
+    /// What a message of the chat `window` shows calls while it is on its way.
+    fn call_of(&self, window: WindowId) -> Option<&SubmissionRecord> {
+        let snapshot = self.conversation.snapshot();
+        snapshot.call_in(&snapshot.session_of(&self.draft_key(window)?)?)
+    }
+
+    /// Whether the first message of the chat `window` shows that waits to be sent waits for a command. `None`
+    /// when none waits.
+    pub(super) fn waiting_send(&self, window: WindowId) -> Option<bool> {
+        let key = self.draft_key(window)?;
+        self.conversation.waiting.iter().find(|send| send.key() == &key).map(WaitingSend::waits_for_command)
     }
 
     /// The past chats of the folder of a window that match what it searches for; `None` while it lists none.
@@ -1104,7 +1152,7 @@ fn control_job(engine: Arc<LazyEngine>, window: Option<WindowId>, control: Engin
         EngineControl::Revert { .. } | EngineControl::Unrevert { .. } | EngineControl::Compact { .. } => {
             (LaneName::Prompt, false)
         }
-        EngineControl::Interrupt { .. } => (LaneName::Control, true),
+        EngineControl::Interrupt { .. } | EngineControl::StopCommand { .. } => (LaneName::Control, true),
         EngineControl::SetDelivery { .. } | EngineControl::CancelQueued { .. } => (LaneName::Control, false),
         // They may start the engine first, which no stop waits for.
         EngineControl::Rename { .. } | EngineControl::Delete { .. } => (LaneName::Engine, false),
@@ -1197,7 +1245,16 @@ impl DesktopHost {
                     core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running)
                 };
                 let session = core.chat_session(window);
-                if is_taken_back && !session.as_ref().is_some_and(running) {
+                let is_running = session.as_ref().is_some_and(running);
+                if core.call_of(window).is_some() {
+                    core.control_ready(true)?;
+                    core.mark(StartupMilestone::InputReady);
+                    core.stop_call(window)?;
+                    if !is_running {
+                        return Ok(());
+                    }
+                }
+                if is_taken_back && !is_running {
                     return Ok(());
                 }
                 let session = session.ok_or(HostError::NoChatSession)?;
@@ -1310,6 +1367,9 @@ impl DesktopHost {
             |session| core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running);
         let stops = key.session.as_ref().is_some_and(is_running);
         let Some(control) = core.conversation.session.edit_message(&key, message) else { return Ok(()) };
+        // What a command would still say has no place after a message that is taken back. Where it cannot be stopped
+        // the edit is refused for the same reason.
+        core.stop_call(window).ok();
         if stops {
             core.stop_computer_use();
         }

@@ -30,7 +30,7 @@ use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_conversation::{
     ATTACH, ATTACHED_FILES, ATTACHMENT_INPUT, CHOOSE_FILES, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON,
-    CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_JSON, EXPORT_MARKDOWN, EXPORTED, INFO_BUTTON, INFO_FIGURES, NEW_CHAT,
+    CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_JSON, EXPORT_MARKDOWN, EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, NEW_CHAT,
     OFFERS, OFFERS_MARKED, OFFERS_NONE, REVERTED, REVERTED_DETAIL, STOP, TIER_BADGE, UNDO_EDIT, elicitation_page,
     offer_lines,
 };
@@ -546,6 +546,8 @@ fn a_command_whose_answer_is_lost_runs_once() {
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
 
     world.engine.state().falls_silent = true;
+    // Nor does it say that the message is there, which would be as good as its answer.
+    world.engine.cut_streams();
     give(&mut rt, "to production");
     until(&mut rt, "nobody knows", |rt| node(rt, "conversation/reconcile").is_some());
     assert_eq!(
@@ -573,6 +575,179 @@ fn a_command_whose_answer_is_lost_runs_once() {
     press(&mut rt, "conversation/send");
     until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: nowhere"));
     assert_eq!((runs("nowhere"), value(&rt, COMPOSER)), (1, String::new()));
+    quit(host, vec![rt]);
+}
+
+/// The window of `rt` shows a turn that runs and can be stopped, and says nothing of a message nobody confirmed.
+fn is_at_work(rt: &Runtime<WindowShell>) -> bool {
+    let can_stop = matches!(node(rt, STOP), Some(Node::Button { enabled: true, .. }));
+    can_stop && node(rt, "conversation/streaming").is_some() && node(rt, "conversation/reconcile").is_none()
+}
+
+/// The engine answers a command once all it does before its message is done. One that waits for the user there is
+/// at work: the card is in the window it was written in, although its chat has no message yet, it can be stopped,
+/// and it holds up no other chat. Stopped it did nothing, and its text is in the composer.
+#[test]
+fn a_command_that_waits_for_the_user_is_at_work_until_it_is_stopped_or_allowed() {
+    let world = World::new("chat-commands-wait");
+    furnish(&world);
+    let host = world.start();
+    let (mut rt, mut other) = (window(&host), window(&host));
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let runs = || world.engine.state().commanded.len();
+
+    world.engine.state().asks_first = Some("per_first");
+    fill(&mut rt, COMPOSER, "/deploy to staging");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
+    assert!(is_at_work(&rt), "{:?}", drawn(&rt));
+    let session = host.chat(id_of(&rt)).unwrap().session.expect("the chat is there");
+    sent(&world, &mut other, "hello from the other window");
+    refresh(&mut rt);
+    assert!(is_at_work(&rt) && runs() == 0);
+
+    press(&mut rt, STOP);
+    until(&mut rt, "the end of the command", |rt| node(rt, STOP).is_none());
+    until(&mut rt, "that nothing is asked any more", |rt| element(rt, &card("allow-once")).is_none());
+    assert_eq!(value(&rt, COMPOSER), "/deploy to staging");
+    assert_eq!((says(&rt, "conversation/rejected"), says(&rt, "conversation/reconciling")), (None, None));
+    assert!(element(&rt, WINDOW_ERROR_KEY).is_none() && runs() == 0);
+
+    world.engine.state().asks_first = Some("per_second");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the next card", |rt| element(rt, &card("allow-once")).is_some());
+    press(&mut rt, &card("allow-once"));
+    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    until(&mut rt, "the empty composer", |rt| value(rt, COMPOSER).is_empty());
+    assert_eq!((runs(), host.chat(id_of(&rt)).unwrap().session), (1, Some(session)));
+    assert_eq!(world.engine.answers_to("per_first"), []);
+    quit(host, vec![rt, other]);
+}
+
+/// What is written while a command is at work waits for it, and goes out behind it by itself. The stop of the
+/// command takes it back.
+#[test]
+fn a_message_behind_a_command_goes_out_after_it() {
+    let world = World::new("chat-commands-behind");
+    furnish(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "hello");
+    let follow = |rt: &mut Runtime<WindowShell>, request: &'static str| {
+        world.engine.state().asks_first = Some(request);
+        fill(rt, COMPOSER, "/deploy to staging");
+        press(rt, "conversation/send");
+        until(rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
+        let is_open = |rt: &_| matches!(node(rt, "conversation/send"), Some(Node::Button { enabled: true, .. }));
+        assert!(!is_open(rt), "it is on its way");
+        empty(rt, COMPOSER);
+        fill(rt, COMPOSER, "and tell me");
+        press(rt, "conversation/send");
+        until(rt, "that it waits", |rt| node(rt, HELD).is_some());
+        let waits = Some(Message::ConversationFollows.key());
+        assert_eq!((says(rt, HELD), world.engine.prompts_of("and tell me")), (waits, 0));
+        assert!(is_at_work(rt));
+    };
+
+    follow(&mut rt, "per_stopped");
+    press(&mut rt, STOP);
+    until(&mut rt, "the end of the command", |rt| node(rt, STOP).is_none());
+    assert_eq!((node(&rt, HELD).is_none(), value(&rt, COMPOSER).contains("and tell me")), (true, true));
+    empty(&mut rt, COMPOSER);
+    until(&mut rt, "that nothing is asked any more", |rt| element(rt, &card("allow-once")).is_none());
+
+    follow(&mut rt, "per_allowed");
+    press(&mut rt, &card("allow-once"));
+    until(&mut rt, "the message behind it", |_| world.engine.prompts_of("and tell me") == 1);
+    let said: Vec<String> = {
+        let state = world.engine.state();
+        let chat = &state.chats[&session];
+        let of = |item: &Value| item["text"].as_str().or(item["payload"]["text"].as_str()).map(str::to_owned);
+        chat.messages.iter().chain(&chat.inbox).filter_map(of).collect()
+    };
+    assert_eq!(said, ["hello", "Deploy the site: to staging", "and tell me"]);
+    quit(host, vec![rt]);
+}
+
+/// A command that waits for the user holds up neither the end of the application, which keeps its text, nor a data
+/// clear, which leaves nothing of it.
+#[test]
+fn a_command_at_work_holds_up_neither_the_end_nor_a_clear() {
+    for (name, is_cleared) in [("chat-commands-end", false), ("chat-commands-clear", true)] {
+        let world = World::new(name);
+        furnish(&world);
+        let host = world.start();
+        let mut rt = window(&host);
+        ready_to_chat(&world, &mut rt, "acct_a");
+        world.engine.state().asks_first = Some("per_1");
+        fill(&mut rt, COMPOSER, "/deploy to staging");
+        press(&mut rt, "conversation/send");
+        until(&mut rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
+        let session = host.chat(id_of(&rt)).unwrap().session.unwrap();
+        if is_cleared {
+            host.settings_action(id_of(&rt), SettingsAction::ClearData).unwrap();
+            poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
+        }
+        let report = host.shutdown(PATIENCE);
+        assert_eq!((report.unconfirmed_work, report.work_not_begun), (0, 0), "{name}: {report:?}");
+        drop((rt, host));
+
+        let host = world.start();
+        let mut rt = window(&host);
+        go_back_to(&host, &mut rt, session.as_str());
+        assert_eq!(value(&rt, COMPOSER), if is_cleared { "" } else { "/deploy to staging" });
+        assert_eq!(world.engine.state().commanded.len(), 0);
+        quit(host, vec![rt]);
+    }
+}
+
+/// The message of a command proves that it went out, before its answer and without one: as the engine tells of
+/// it, and in the history of the chat once the engine is heard again.
+#[test]
+fn the_message_of_a_command_confirms_it() {
+    let world = World::new("chat-commands-seen");
+    furnish(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "hello");
+    world.engine.state().holds_answer = true;
+    fill(&mut rt, COMPOSER, "/deploy to staging");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    until(&mut rt, "the empty composer", |rt| value(rt, COMPOSER).is_empty());
+    assert!(is_at_work(&rt) && world.engine.state().held.len() == 1);
+    world.engine.state().held.clear();
+    world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+
+    world.engine.state().falls_silent = true;
+    world.engine.cut_streams();
+    fill(&mut rt, COMPOSER, "/deploy to production");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "nobody knows", |rt| node(rt, "conversation/reconcile").is_some());
+    world.engine.state().mute = false;
+    world.engine.cut_streams();
+    until(&mut rt, "that it ran", |rt| value(rt, COMPOSER).is_empty());
+    assert!(node(&rt, "conversation/reconcile").is_none());
+    assert_eq!(world.engine.state().commanded.len(), 2);
+    quit(host, vec![rt]);
+}
+
+/// A turn that is stopped while it waits for the user asks nothing any more, which the engine does not say.
+#[test]
+fn the_card_of_a_stopped_turn_goes() {
+    let world = World::new("chat-stopped-card");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "list the folder");
+    world.engine.ask(&session, "per_turn", "bash", &["ls"]);
+    until(&mut rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
+    press(&mut rt, STOP);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    until(&mut rt, "that nothing is asked any more", |rt| element(rt, &card("allow-once")).is_none());
     quit(host, vec![rt]);
 }
 

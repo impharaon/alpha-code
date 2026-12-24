@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -110,6 +111,8 @@ pub enum Reply {
     Raw(u16, Vec<(&'static str, String)>, Vec<u8>),
     /// The connection ends without an answer.
     Lost,
+    /// The answer comes when it is sent, unless the client is gone before, which is said then.
+    Later(Receiver<Reply>, Arc<AtomicBool>),
     /// Server-sent events until the sender is gone.
     Events(Receiver<String>),
 }
@@ -154,11 +157,26 @@ pub fn exchange(stream: &TcpStream, answer: &dyn Fn(&Asked) -> Reply) -> std::io
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let asked = Asked { line: line.to_owned(), query: query.to_owned(), headers, bearer, body, bytes };
     let mut stream = stream;
-    let (status, headers, body) = match answer(&asked) {
+    let mut reply = answer(&asked);
+    while let Reply::Later(comes, is_gone) = &reply {
+        match comes.recv_timeout(Duration::from_millis(5)) {
+            Ok(answer) => reply = answer,
+            Err(_) => {
+                stream.set_read_timeout(Some(Duration::from_millis(1)))?;
+                if matches!(stream.peek(&mut [0]), Ok(0)) {
+                    // Whoever asks the engine at once still hears of what it was at.
+                    thread::sleep(Duration::from_millis(100));
+                    is_gone.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let (status, headers, body) = match reply {
         Reply::Json(status, Value::Null) => (status, Vec::new(), Vec::new()),
         Reply::Json(status, body) => (status, Vec::new(), body.to_string().into_bytes()),
         Reply::Raw(status, headers, body) => (status, headers, body),
-        Reply::Lost => return Ok(()),
+        Reply::Lost | Reply::Later(..) => return Ok(()),
         Reply::Events(events) => {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")?;
             for event in events {
@@ -487,6 +505,16 @@ pub struct Chat {
     pub agent: Value,
 }
 
+/// A command that waits for the answer to `request` before it does anything. Once whoever called it is gone it is
+/// over, and nothing is said of its request.
+pub struct WaitingCommand {
+    pub request: String,
+    pub session: String,
+    pub body: Value,
+    pub answer: Sender<Reply>,
+    pub is_gone: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 pub struct EngineState {
     pub starts: Vec<EngineStart>,
@@ -534,6 +562,13 @@ pub struct EngineState {
     pub hides_commands: bool,
     /// The next command is lost on its way: nothing is run.
     pub lose_next_command: bool,
+    /// The next command asks for this permission before it does anything (`packages/core/src/config/plugin/command.ts`).
+    pub asks_first: Option<&'static str>,
+    /// Those that wait for it.
+    pub waiting: Vec<WaitingCommand>,
+    /// The next command is not answered once its message is there. The answer stays with the test.
+    pub holds_answer: bool,
+    pub held: Vec<Sender<Reply>>,
     /// It cannot say what a turn changed.
     pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
@@ -602,6 +637,42 @@ impl EngineState {
         chat.changed.clear();
         self.publish("session.inbox.delivered", &json!({ "sessionID": session, "inboxID": item["id"] }), session);
         self.publish("session.execution.started", &json!({ "sessionID": session }), session);
+    }
+
+    pub fn ask(&mut self, session: &str, request: &str, action: &str, resources: &[&str]) {
+        let asked = json!({ "id": request, "sessionID": session, "action": action, "resources": resources });
+        self.asking.push(asked.clone());
+        self.publish("permission.asked", &asked, session);
+    }
+
+    /// Runs the command `body` names in the chat `id`: what it makes is a message.
+    fn run(&mut self, id: &str, body: &Value) -> Reply {
+        self.commanded.push(body.clone());
+        let known = self.has.get("command").and_then(Value::as_array).cloned().unwrap_or_default();
+        let is_there = self.vanishing.take().is_none_or(|gone| body["name"] != gone);
+        let Some(command) = known.iter().find(|known| is_there && known["name"] == body["name"]) else {
+            return Reply::Json(404, json!({ "_tag": "CommandNotFoundError", "message": "said by the engine" }));
+        };
+        let said = body["text"].as_str().unwrap();
+        let text = format!("{} {said}", command["template"].as_str().unwrap());
+        let item = json!({
+            "id": self.mint("msg"), "sessionID": id, "time": { "created": NOW }, "type": "user",
+            "payload": { "text": text }, "delivery": body["delivery"],
+        });
+        let queued = json!({ "sessionID": id, "inboxID": item["id"], "item": item });
+        self.chats.get_mut(id).unwrap().inbox.push(item.clone());
+        self.publish("session.inbox.enqueued", &queued, id);
+        self.deliver(id, &item);
+        self.mute |= self.falls_silent;
+        if std::mem::take(&mut self.lose_next_answer) | std::mem::take(&mut self.falls_silent) {
+            return Reply::Lost;
+        }
+        if std::mem::take(&mut self.holds_answer) {
+            let (answer, comes) = channel();
+            self.held.push(answer);
+            return Reply::Later(comes, Arc::default());
+        }
+        Reply::Json(204, Value::Null)
     }
 
     pub fn end_turn(&mut self, session: &str, outcome: &str) {
@@ -804,27 +875,22 @@ impl Engine {
                 done()
             }
             ("POST", ["command"]) if std::mem::take(&mut state.lose_next_command) => Reply::Lost,
-            ("POST", ["command"]) => {
-                state.commanded.push(asked.body.clone());
-                let known = state.has.get("command").and_then(Value::as_array).cloned().unwrap_or_default();
-                let is_there = state.vanishing.take().is_none_or(|gone| asked.body["name"] != gone);
-                let Some(command) = known.iter().find(|known| is_there && known["name"] == asked.body["name"]) else {
-                    return refused(404, "CommandNotFoundError");
-                };
-                let said = asked.body["text"].as_str().unwrap();
-                let text = format!("{} {said}", command["template"].as_str().unwrap());
-                let item = json!({
-                    "id": state.mint("msg"), "sessionID": id, "time": { "created": NOW }, "type": "user",
-                    "payload": { "text": text }, "delivery": asked.body["delivery"],
-                });
-                let queued = json!({ "sessionID": id, "inboxID": item["id"], "item": item });
-                state.chats.get_mut(id).unwrap().inbox.push(item.clone());
-                state.publish("session.inbox.enqueued", &queued, id);
-                state.deliver(id, &item);
-                state.mute |= state.falls_silent;
-                let is_lost = std::mem::take(&mut state.lose_next_answer) | std::mem::take(&mut state.falls_silent);
-                if is_lost { Reply::Lost } else { done() }
-            }
+            ("POST", ["command"]) => match state.asks_first.take() {
+                Some(request) => {
+                    let (answer, comes) = channel();
+                    let is_gone = Arc::<AtomicBool>::default();
+                    state.waiting.push(WaitingCommand {
+                        request: request.to_owned(),
+                        session: id.to_owned(),
+                        body: asked.body.clone(),
+                        answer,
+                        is_gone: Arc::clone(&is_gone),
+                    });
+                    state.ask(id, request, "bash", &["make deploy"]);
+                    Reply::Later(comes, is_gone)
+                }
+                None => state.run(id, &asked.body),
+            },
             (_, ["revert", ..]) if chat.running => refused(409, "SessionBusyError"),
             ("POST", ["revert", "stage"]) => {
                 let to = asked.body["messageID"].clone();
@@ -907,6 +973,11 @@ impl Engine {
                 found.map_or_else(|| refused(404, "MessageNotFoundError"), data)
             }
             ("GET", ["permission"]) => {
+                let is_over = |asked: &Value| {
+                    let of = state.waiting.iter().find(|waits| asked["id"] == waits.request);
+                    of.is_some_and(|waits| waits.is_gone.load(Ordering::SeqCst))
+                };
+                state.asking.retain(|asked| !is_over(asked));
                 data(state.asking.iter().filter(|asked| asked["sessionID"] == id).cloned().collect())
             }
             ("POST", ["permission", request, "reply"]) => {
@@ -918,6 +989,12 @@ impl Engine {
                 let rules = std::fs::read_to_string(&state.rules).unwrap_or_default();
                 state.decided.push(((*request).to_owned(), decision, rules));
                 state.publish("permission.replied", &json!({ "sessionID": id, "requestID": request }), id);
+                let waits = state.waiting.iter().position(|waits| waits.request == *request);
+                if let Some(WaitingCommand { session, body, answer, .. }) = waits.map(|at| state.waiting.remove(at)) {
+                    let is_allowed = asked.body["decision"] == "once";
+                    let failed = || refused(500, "CommandExecutionError");
+                    answer.send(if is_allowed { state.run(&session, &body) } else { failed() }).ok();
+                }
                 done()
             }
             _ => refused(404, "RouteNotFound"),
@@ -974,10 +1051,7 @@ impl Engine {
 
     /// The turn of `session` waits until somebody answers `request`.
     pub fn ask(&self, session: &str, request: &str, action: &str, resources: &[&str]) {
-        let asked = json!({ "id": request, "sessionID": session, "action": action, "resources": resources });
-        let mut state = self.state();
-        state.asking.push(asked.clone());
-        state.publish("permission.asked", &asked, session);
+        self.state().ask(session, request, action, resources);
     }
 
     pub fn end_turn(&self, session: &str) {

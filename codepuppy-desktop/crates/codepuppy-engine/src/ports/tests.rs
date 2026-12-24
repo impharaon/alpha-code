@@ -1258,13 +1258,12 @@ fn a_call_tells_the_engine_the_name_and_what_was_said() {
 fn only_what_the_engine_says_of_a_command_is_a_refusal() {
     let unknown = |cause| SendFailure::Ambiguous { correlation_id: String::from("msg_1"), cause };
     let invalid = SendFailure::definite(DefiniteSendError::InvalidRequest);
-    let answers: [(fn() -> Reply, SendFailure); 6] = [
+    let answers: [(fn() -> Reply, SendFailure); 5] = [
         (|| error(400, "InvalidRequestError"), invalid.clone()),
         (|| error(404, "CommandNotFoundError"), invalid.clone()),
         (|| error(500, "CommandExecutionError"), invalid),
         (|| error(500, "UnknownError"), unknown(AmbiguousCause::ServerError)),
         (|| Reply::Drop, unknown(AmbiguousCause::Transport)),
-        (|| Reply::Hang, unknown(AmbiguousCause::Timeout)),
     ];
     for (answer, failure) in answers {
         let server = LoopbackServer::start(move |request| match request.line().as_str() {
@@ -1275,6 +1274,43 @@ fn only_what_the_engine_says_of_a_command_is_a_refusal() {
         assert_eq!(external(&server).call(&submission(), &call), PromptAdmission::Rejected { failure });
         assert_eq!(count(&server, "POST /api/session/ses_1/command"), 1);
     }
+}
+
+/// The engine answers a command when it is done with it: that it takes longer than any other answer may says
+/// nothing about it. Stopped it ends at once, and one that was not sent yet is not sent.
+#[test]
+fn a_command_is_waited_for_until_it_is_done_or_stopped() {
+    let call = SlashCall { kind: CallKind::Command, name: "review", said: "" };
+    let slow = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session/ses_1/command" => {
+            std::thread::sleep(3 * QUICK.answer);
+            Reply::Json(204, Value::Null)
+        }
+        _ => folder(request),
+    });
+    assert_eq!(external(&slow).call(&submission(), &call), PromptAdmission::Admitted);
+
+    let endless = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session/ses_1/command" => Reply::Hang,
+        "POST /api/session/ses_1/interrupt" => Reply::Json(200, json!({ "interrupted": false })),
+        _ => folder(request),
+    });
+    let engine = external(&endless);
+    let (sent, commands) = (submission(), || count(&endless, "POST /api/session/ses_1/command"));
+    let stop =
+        EngineControl::StopCommand { session: SessionId::new("ses_1").unwrap(), message: sent.message_id.clone() };
+    std::thread::scope(|threads| {
+        let ended = threads.spawn(|| engine.call(&sent, &call));
+        crate::test_support::eventually("the command arrived", || commands() == 1);
+        assert_eq!(engine.control(&stop), Ok(()));
+        let cause = AmbiguousCause::Transport;
+        let failure = SendFailure::Ambiguous { correlation_id: String::from("msg_1"), cause };
+        assert_eq!(ended.join().unwrap(), PromptAdmission::Rejected { failure });
+    });
+    assert_eq!(count(&endless, "POST /api/session/ses_1/interrupt"), 1, "its turn may have begun");
+    assert_eq!(engine.control(&stop), Ok(()));
+    assert!(matches!(engine.call(&sent, &call), PromptAdmission::Rejected { failure: SendFailure::Definite { .. } }));
+    assert_eq!(commands(), 1);
 }
 
 /// A chat `ses_1` in a folder with the command `review`, as a test says what is in it.

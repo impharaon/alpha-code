@@ -35,7 +35,7 @@ use codepuppy_contracts::session::{
 };
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
-pub use composer::{CallKind, SentCommand, SlashCall};
+pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
@@ -125,6 +125,8 @@ pub struct SubmissionRecord {
     pub command: Option<SentCommand>,
     /// Which text of the chat it was sent from.
     typed: Option<u64>,
+    /// The user stopped it while it was on its way.
+    pub is_stopped: bool,
 }
 
 impl SubmissionRecord {
@@ -222,6 +224,21 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn latest_submission(&self, key: &DraftKey) -> Option<&SubmissionRecord> {
         self.latest.get(key).and_then(|message_id| self.submissions.get(message_id))
+    }
+
+    /// The session of the chat `key`: a new one has it once its first message is on its way.
+    pub fn session_of(&self, key: &DraftKey) -> Option<SessionId> {
+        key.session.clone().or_else(|| self.latest_submission(key)?.submission.session_id.clone())
+    }
+
+    /// The message that is on its way to `session` for what it calls. The engine answers one when that is done,
+    /// which may take long and wait for the user; until then its chat is at work.
+    pub fn call_in(&self, session: &SessionId) -> Option<&SubmissionRecord> {
+        self.submissions.values().find(|record| {
+            record.state == SubmissionState::Sending
+                && record.submission.session_id.as_ref() == Some(session)
+                && slash_call(&record.submission.text).is_some()
+        })
     }
 
     /// Submissions that ended without a known outcome.

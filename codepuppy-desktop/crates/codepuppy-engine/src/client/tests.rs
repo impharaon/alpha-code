@@ -247,6 +247,42 @@ fn draining_awaits_answers_due_then_ends_the_rest_as_unconfirmed() {
     assert_eq!(sent.join().unwrap().unwrap().status, 200);
 }
 
+/// Over both transports: its answer comes when it does, and until then its name or the end of the connection ends
+/// it, however long the other answers would be awaited.
+#[test]
+fn a_request_that_lasts_ends_with_its_answer_its_name_or_its_connection() {
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "GET /slow" => {
+            thread::sleep(QUICK.write + 2 * QUICK.answer);
+            Reply::Json(200, json!({}))
+        }
+        _ => Reply::Hang,
+    });
+    let cut = Err(ExchangeFailure::Unconfirmed(AmbiguousCause::Transport));
+    for client in [client(&server), curl_client(&server.url())] {
+        let slow = client.send(&EngineRequest::get(&["slow"]).lasting("a"));
+        assert_eq!(slow.map(|answer| answer.status), Ok(200));
+        let arrived = || server.requests().iter().filter(|request| request.line() == "GET /endless").count();
+        let endless = |name: &'static str| {
+            let (sender, before) = (client.clone(), arrived());
+            let sent = thread::spawn(move || sender.send(&EngineRequest::get(&["endless"]).lasting(name)));
+            eventually("the request arrived", || arrived() > before);
+            sent
+        };
+        let (first, second) = (endless("b"), endless("c"));
+        client.end("b");
+        assert_eq!(first.join().unwrap(), cut);
+        client.end("d");
+        let before = arrived();
+        let ended = client.send(&EngineRequest::get(&["endless"]).lasting("d"));
+        assert_eq!((ended, arrived()), (Err(ExchangeFailure::NotSent(NotSentReason::Ended)), before));
+        let started = Instant::now();
+        assert_eq!(client.drain(Duration::from_secs(20)), 1);
+        assert_eq!(second.join().unwrap(), cut);
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+}
+
 #[test]
 fn the_event_stream_opens_over_both_transports_and_resumes_after_its_cursor() {
     let (feed, events) = mpsc::channel();

@@ -378,14 +378,16 @@ impl EngineConnectionHandle {
 }
 
 impl EngineConnectionHandle {
-    /// Has the engine run a command, once. It answers without a word of the message it made of it.
+    /// Has the engine run a command, once. It answers without a word of the message it made of it, and only once
+    /// that is made: what the command runs before may take long, or wait for the user.
     fn run_command(
         &self,
         session: &SessionId,
         submission: &PromptSubmissionSnapshot,
         body: &Value,
     ) -> Result<(), MutationFailure<PromptRefusal>> {
-        match self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "command"], body)) {
+        let request = EngineRequest::post(&["api", "session", session.as_str(), "command"], body);
+        match self.effect(&request.lasting(submission.message_id.as_str())) {
             Effect::Done(_) => Ok(()),
             Effect::Refused { status, tag } if Effect::session_missing(status, tag.as_deref()) => {
                 Err(MutationFailure::definite(PromptRefusal::SessionNotFound))
@@ -557,6 +559,13 @@ impl EngineConnectionHandle {
         self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "interrupt"], &json!({})))
     }
 
+    /// Ends the command that went out as `message`. The engine drops what one works on, or waits for, as its
+    /// connection ends, and is told to stop the turn it may have begun by then.
+    fn stop_command(&self, session: &SessionId, message: &MessageId) -> Effect {
+        self.end(message.as_str());
+        gone_is_done(self.interrupt(session))
+    }
+
     /// Takes the session back to before `message`. One that works is stopped for it and asked again until its
     /// turn is over: the engine's answer to a stop is that it heard of it.
     fn revert(&self, session: &SessionId, message: &MessageId) -> Effect {
@@ -611,6 +620,7 @@ impl EngineControlPort for EngineConnectionHandle {
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
         let effect = match request {
             EngineControl::Interrupt { session, .. } => self.interrupt(session),
+            EngineControl::StopCommand { session, message } => self.stop_command(session, message),
             EngineControl::SetDelivery { session, item, delivery } => {
                 self.set_delivery(session, InboxItemId::as_str(item), *delivery)
             }

@@ -761,11 +761,12 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
         directory: Ok(outside.config().workspace.unwrap()),
         event: LiveEvent { generation: start.generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle },
     });
+    let waits = asked("per_2", "edit", "notes.md");
     *live.approvals.lock().unwrap() =
-        vec![asked("per_1", "webfetch", "https://example.com/a"), asked("per_3", "read", ".env")];
-    let history = HistorySnapshot {
+        vec![asked("per_1", "webfetch", "https://example.com/a"), waits, asked("per_3", "read", ".env")];
+    let history = |seq| HistorySnapshot {
         generation: start.generation,
-        seq: EventSeq::new(9),
+        seq: EventSeq::new(seq),
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
@@ -773,12 +774,18 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
         last_agent: None,
         last_model: None,
     };
-    live.histories.lock().unwrap().insert(session.clone(), history);
+    live.histories.lock().unwrap().insert(session.clone(), history(9));
     live.report(EngineLiveNotification::GapDetected { cursor: None });
     poll_until(&host, "the missed card", |host| host.pending_background_jobs() == 0 && cards(host).len() == 2);
     assert_eq!(cards(&host), ["per_2", "per_3"], "an answered request does not come back from an older read");
     assert_eq!(*live.read.lock().unwrap(), std::slice::from_ref(&session), "one read for one gap");
     assert_eq!(shown(&host, &session).1, Some(ExecutionStatus::Idle));
+
+    // One that the engine does not name any more is over, although nobody said so.
+    *live.approvals.lock().unwrap() = vec![asked("per_3", "read", ".env")];
+    live.histories.lock().unwrap().insert(session.clone(), history(10));
+    live.report(EngineLiveNotification::GapDetected { cursor: None });
+    poll_until(&host, "the end of the other", |host| host.pending_background_jobs() == 0 && cards(host) == ["per_3"]);
 
     // The engine offers another model now.
     let offered = |host: &DesktopHost| match host.models_snapshot().engine.facts {

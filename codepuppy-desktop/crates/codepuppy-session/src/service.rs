@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use codepuppy_contracts::entities::{CanonicalDirectory, ElicitationRequestId, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::ports::IdMintPort;
+use codepuppy_contracts::ports::{IdMintPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
     AmbiguousSendCause, DefiniteSendError, ElicitationOwner, PromptAdmission, PromptPartSnapshotV1,
@@ -389,12 +389,17 @@ impl SessionService {
             TimelineEvent::MessageStarted { message_id, role: MessageRole::User, .. } => Some(message_id.clone()),
             _ => None,
         };
-        let timeline = self.snapshot.timelines.entry(session.clone()).or_insert_with(|| SessionTimeline::new(session));
+        let held = || SessionTimeline::new(session.clone());
+        let timeline = self.snapshot.timelines.entry(session.clone()).or_insert_with(held);
+        let is_known = user_message.as_ref().is_some_and(|message_id| timeline.message(message_id).is_some());
         let outcome = timeline.apply_live(event, &self.trusted);
         if outcome == LiveOutcome::Applied
             && let Some(message_id) = user_message
         {
             self.settle_seen(&message_id);
+            if !is_known && !self.snapshot.is_admitted(&message_id) {
+                self.settle_command(&session, &[message_id], true);
+            }
         }
         outcome
     }
@@ -421,6 +426,7 @@ impl SessionService {
         for message_id in &report.user_messages {
             self.settle_seen(message_id);
         }
+        self.settle_command(&session, &report.user_messages, false);
         Ok(report)
     }
 
@@ -558,7 +564,8 @@ impl SessionService {
         });
         let state = SubmissionState::Sending;
         let chat = key.session.clone();
-        let record = SubmissionRecord { key, submission, confirmed, state, unconfirmed, command, typed };
+        let is_stopped = false;
+        let record = SubmissionRecord { key, submission, confirmed, state, unconfirmed, command, typed, is_stopped };
         self.snapshot.submissions.insert(message_id, record);
         self.snapshot.keep_text(&chat, typed, "", &mut self.typed);
     }
@@ -591,6 +598,29 @@ impl SessionService {
             }
         }
         self.keep_unsent_again(&key, &text, typed);
+    }
+
+    /// The user stops what a message on its way to `session` calls. `None` when there is none, or it was stopped
+    /// already.
+    pub fn stop_call(&mut self, session: &SessionId) -> Option<EngineControl> {
+        let message = self.snapshot.call_in(session).filter(|call| !call.is_stopped)?.submission.message_id.clone();
+        self.snapshot.submissions.get_mut(&message)?.is_stopped = true;
+        Some(EngineControl::StopCommand { session: session.clone(), message })
+    }
+
+    /// Whether the user stopped the message `message_id` before it did anything, by what its send came back with.
+    /// It was not sent then, and its draft is as it was.
+    pub fn settle_stopped(&mut self, message_id: &MessageId, receipt: &PromptReceipt) -> bool {
+        let left_nothing = receipt.command.is_some() && receipt.probed == Some(ReconcileOutcome::Absent);
+        let stopped = self.snapshot.submissions.get_mut(message_id).filter(|record| {
+            record.is_stopped
+                && record.state == SubmissionState::Sending
+                && (left_nothing || receipt.definitely_refused())
+        });
+        let Some(record) = stopped else { return false };
+        record.unconfirmed = None;
+        self.prompt_not_sent(message_id);
+        true
     }
 
     /// Applies what a send came back with to the submission it was for. The event stream may have
@@ -680,6 +710,18 @@ impl SessionService {
         let session = unanswered.and_then(|record| record.submission.session_id.clone())?;
         self.bind_chat(slot, &session);
         Some(session)
+    }
+
+    /// The engine says something of `session` while the message that starts that chat has no answer yet: the new
+    /// chat it was written in is that session from now on.
+    pub fn chat_has_begun(&mut self, session: &SessionId) {
+        let of_session = |sent: &&SubmissionRecord| sent.submission.session_id.as_ref() == Some(session);
+        let is_slot = |slot: &&DraftKey| slot.session.is_none();
+        let slot = self.snapshot.submissions.values().filter(of_session).map(|sent| &sent.key).find(is_slot).cloned();
+        if let Some(slot) = slot {
+            self.bind_chat(&slot, session);
+            self.started.push(StartedChat { slot, session: session.clone() });
+        }
     }
 
     /// [`Self::leave_unanswered_chat`] for a first prompt that was not handed to the engine yet.
@@ -960,6 +1002,29 @@ impl SessionService {
         }
         if let Some(record) = self.snapshot.submissions.remove(message_id) {
             self.record_admitted(&record);
+        }
+    }
+
+    /// The engine shows `messages` of the user in `session`, in their order. One that nobody wrote here was made
+    /// by a command, for the engine takes no id with one: the command that is on its way there when it comes in
+    /// (`is_live`), or whose answer never came and that did not find it in the chat, was admitted.
+    fn settle_command(&mut self, session: &SessionId, messages: &[MessageId], is_live: bool) {
+        let is_made_in =
+            |messages: &[MessageId]| messages.iter().any(|id| !TimestampedIdMint::is_formed_here(id.as_str()));
+        let made_one = |record: &&SubmissionRecord| match (&record.state, &record.command) {
+            (SubmissionState::Sending, _) => {
+                is_live && is_made_in(messages) && slash_call(&record.submission.text).is_some()
+            }
+            (SubmissionState::Unconfirmed { .. }, Some(command)) => {
+                let known = messages.iter().rposition(|id| command.messages.contains(id.as_str()));
+                is_made_in(messages.get(known.map_or(0, |at| at + 1)..).unwrap_or_default())
+            }
+            (SubmissionState::Unconfirmed { .. } | SubmissionState::Rejected { .. }, _) => false,
+        };
+        let of_session = |record: &&SubmissionRecord| record.submission.session_id.as_ref() == Some(session);
+        let made = self.snapshot.submissions.values().filter(of_session).find(made_one);
+        if let Some(sent) = made.map(|record| record.submission.message_id.clone()) {
+            self.settle_seen(&sent);
         }
     }
 

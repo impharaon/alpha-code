@@ -271,6 +271,7 @@ impl DesktopHost {
         // write lands before the writers count as drained, and every accepted prompt has been
         // handed to the engine, which reports for itself.
         core.finish_settings();
+        core.stop_calls();
         core.finish_all();
         let now = core.kernel.clock.monotonic();
         let reported = core
@@ -322,6 +323,7 @@ impl DesktopHost {
         if authorization.level() == ClearLevel::Data {
             // Nothing the windows queued since the clear began may land after the wipe.
             core.finish_settings();
+            core.stop_calls();
             core.finish_all();
         }
         // Whatever runs by now ends first, or nothing goes.

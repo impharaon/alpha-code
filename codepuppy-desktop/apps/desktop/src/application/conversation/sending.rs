@@ -10,13 +10,17 @@
 //! then. A prompt nobody heard of is looked for and never sent again by itself. Sent again by the user it is the
 //! same message to the engine; a command, which is none, is looked for first.
 
+use std::sync::mpsc::{self, Receiver, Sender};
+
 use codepuppy_contracts::models::{PreflightBlockReason, SendBlockReason};
 use codepuppy_contracts::session::PromptSubmissionSnapshot;
 use codepuppy_models::{ChatChoice, SessionBinding};
 use codepuppy_session::{HeldBack, PreparedPrompt, SentCommand, StartedChat};
 
 use super::*;
+use crate::application::engine_events::EngineEffect;
 use crate::application::models::DISCOVERY;
+use crate::application::receipts::nothing;
 use crate::composition::engine::{EngineAnswer, EnginePoll, StartingEngine};
 use crate::composition::managed_engine::{MissingEngine, predecessor_may_run};
 use crate::runtime::AcquireError;
@@ -35,6 +39,8 @@ pub(super) struct WaitingSend {
     starting: Option<StartingEngine>,
     /// An engine answered it already, so another one would know no better which models there are.
     is_answered: bool,
+    /// It waits for the end of a command.
+    follows: bool,
 }
 
 impl WaitingSend {
@@ -45,6 +51,15 @@ impl WaitingSend {
     pub(super) const fn waits_for_engine(&self) -> bool {
         self.starting.is_some()
     }
+
+    pub(super) const fn waits_for_command(&self) -> bool {
+        self.follows
+    }
+}
+
+/// Whether the message `submission` may be a command: the engine says what it is once it is asked.
+fn may_call(submission: &PromptSubmissionSnapshot) -> bool {
+    codepuppy_session::slash_call(&submission.text).is_some()
 }
 
 /// Whether an engine started now could offer what stops a send. One that runs may have started before the
@@ -71,6 +86,12 @@ impl Own<'_, ConversationScope> {
         effects: &mut Effects,
     ) {
         let sent_in = self.session.snapshot().submissions.get(message_id).map(|record| record.key.clone());
+        let called = self.session.snapshot().submissions.get(message_id).filter(|record| may_call(&record.submission));
+        let called = called.and_then(|record| record.submission.session_id.clone());
+        if self.session.settle_stopped(message_id, &receipt) {
+            called.into_iter().for_each(|session| effects.raise(EngineEffect::CallStopped(session)));
+            return;
+        }
         if let Some(why) = receipt.held_back {
             self.session.prompt_not_sent(message_id);
             if let Some(key) = sent_in {
@@ -90,6 +111,11 @@ impl Own<'_, ConversationScope> {
         let receipt = if taken { receipt } else { PromptReceipt { command, ..PromptReceipt::unanswered() } };
         // A submission the session domain no longer holds went with a data clear.
         let Ok(outcome) = self.session.settle_prompt_submission(message_id, receipt) else { return };
+        if let (Some(session), SubmitOutcome::Rejected { .. } | SubmitOutcome::Unconfirmed { .. }) = (called, &outcome)
+        {
+            // What it asked may be over, and the message it made may be there.
+            effects.raise(EngineEffect::ReadAgain(session));
+        }
         match outcome {
             SubmitOutcome::Admitted { .. } => effects.look_again(ConversationEffect::Admitted),
             SubmitOutcome::Rejected { error, .. } => {
@@ -109,9 +135,10 @@ impl Own<'_, ConversationScope> {
     }
 }
 
-/// The send of the prompt `message_id` from `window`, for the prompt lane. One whose worker ended may have
+/// The send of the prompt `message_id` from `window`, for `lane`. One whose worker ended may have
 /// reached the engine: the composer offers the read-only check.
 fn send_job(
+    lane: LaneName,
     window: WindowId,
     message_id: MessageId,
     send: impl FnOnce() -> PromptReceipt + Send + 'static,
@@ -124,7 +151,7 @@ fn send_job(
             None
         })
     };
-    let send = Job::on(LaneName::Prompt, send).asked_in(window).within(&[Scope::Account]).lost_untold();
+    let send = Job::on(lane, send).asked_in(window).within(&[Scope::Account]).lost_untold();
     let unsent = message_id.clone();
     let send = send.if_lost(move |own, standing, effects| {
         own.prompt_ended(window, &message_id, PromptReceipt::unanswered(), standing, effects);
@@ -224,7 +251,8 @@ impl HostCore {
             Err(error) => return Err(error.into()),
         };
         let epoch = self.account.epoch();
-        let send = WaitingSend { window, epoch, prepared, asked, is_decided, starting: None, is_answered: false };
+        let (starting, is_answered, follows) = (None, false, false);
+        let send = WaitingSend { window, epoch, prepared, asked, is_decided, starting, is_answered, follows };
         self.go_on_with(send, None)
     }
 
@@ -320,6 +348,10 @@ impl HostCore {
     fn go_on_with(&mut self, mut send: WaitingSend, heard: Option<EnginePoll>) -> Result<(), HostError> {
         let engine = self.server.engine().cloned();
         let mut hold = None;
+        if heard.is_none() && self.has_to_follow(&mut send) {
+            self.conversation.waiting.push(send);
+            return Ok(());
+        }
         match (heard, &engine) {
             (Some(EnginePoll::Starting), _) => {
                 self.conversation.waiting.push(send);
@@ -374,6 +406,10 @@ impl HostCore {
                 }
             }
             if let (Some(hold), true) = (hold.take(), send.is_decided) {
+                if self.has_to_follow(&mut send) {
+                    self.conversation.waiting.push(send);
+                    return Ok(());
+                }
                 return self.hand_over(send, move |submission, earlier| hold.send(submission, earlier));
             }
             let Some(engine) = &engine else {
@@ -408,7 +444,39 @@ impl HostCore {
         }
     }
 
-    /// Hands the message of `send` to the prompt lane, which looks at its files and has `call` send it. What the
+    /// Whether `send` waits for a command to end: one that is on its way in its chat, whose message comes first, or
+    /// any at all while there is no lane left for the one it may be.
+    fn has_to_follow(&self, send: &mut WaitingSend) -> bool {
+        let submission = send.prepared.submission();
+        let before = submission.session_id.as_ref().and_then(|chat| self.conversation.snapshot().call_in(chat));
+        send.follows = before.is_some() || may_call(submission) && self.free_command_lane().is_none();
+        send.follows
+    }
+
+    fn free_command_lane(&self) -> Option<LaneName> {
+        let lanes = LaneName::COMMANDS.into_iter().zip(&self.kernel.lanes.command);
+        lanes.into_iter().find(|(_, lane)| lane.pending() == 0).map(|(name, _)| name)
+    }
+
+    /// The lane `submission` goes out on, and what one that may be a command waits for there: what the prompt lane
+    /// was given before it, for its chat may be of that.
+    fn way_out(
+        &mut self,
+        submission: &PromptSubmissionSnapshot,
+    ) -> Result<(LaneName, Option<Receiver<()>>), HostError> {
+        let Some(lane) = self.free_command_lane().filter(|_| may_call(submission)) else {
+            return Ok((LaneName::Prompt, None));
+        };
+        let (passed, turn) = mpsc::channel();
+        let pass = move || -> Settle<ConversationScope> {
+            drop::<Sender<()>>(passed);
+            nothing()
+        };
+        self.submit(Job::on(LaneName::Prompt, pass).within(&[Scope::Account]).lost_untold())?;
+        Ok((lane, Some(turn)))
+    }
+
+    /// Hands the message of `send` to its lane, which looks at its files and has `call` send it. What the
     /// lane refuses is in the draft as it was.
     fn hand_over(
         &mut self,
@@ -420,11 +488,19 @@ impl HostCore {
         let (submission, earlier) = (prepared.submission().clone(), prepared.command().cloned());
         let message = submission.message_id.clone();
         let check = self.file_check();
-        let job = send_job(window, message.clone(), move || match check.holds_back(&submission) {
-            Some(why) => PromptReceipt::held_back(why),
-            None => call(&submission, earlier.as_ref()),
+        let queued = self.way_out(&submission).and_then(|(lane, turn)| {
+            let job = send_job(lane, window, message.clone(), move || {
+                // Its turn is there once the lane let go of the other end.
+                if let Some(turn) = turn {
+                    turn.recv().ok();
+                }
+                match check.holds_back(&submission) {
+                    Some(why) => PromptReceipt::held_back(why),
+                    None => call(&submission, earlier.as_ref()),
+                }
+            });
+            Ok(self.submit(job)?)
         });
-        let queued = self.submit(job);
         match queued {
             Ok(()) => {
                 self.conversation.session.begin_prompt_submission(prepared);
@@ -433,7 +509,7 @@ impl HostCore {
             }
             Err(_) => self.give_back(window, prepared),
         }
-        Ok(queued?)
+        queued
     }
 
     /// The message of `send` does not go out: its chat says `why`, and nothing of it is lost.

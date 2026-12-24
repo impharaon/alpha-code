@@ -138,13 +138,14 @@ async function main() {
   const of = <T extends { population: Population; start: Start }>(all: T[], population: Population, begins: Start) =>
     all.filter((one) => one.population === population && one.start === begins)
   const each = POPULATIONS.flatMap((population) => (contract.startup as Start[]).map((begins) => ({ population, begins })))
+  const subject = subjectOf(candidate, runtime, productTrees(candidate.sourceCommit))
   const report = {
     schemaVersion: 2,
     contract: "scripts/native-architecture/baseline/runtime-benchmarks.json",
     measuredAt: new Date(began).toISOString(),
     tookSeconds: Math.round((Date.now() - began) / 1_000),
     machine: { ...machine, loadAverageAtTheEnd: machineFacts().loadAverage },
-    candidate: { ...subjectOf(candidate, runtime, productTrees(candidate.sourceCommit)), build: "release", testProgramSha256: driver },
+    candidate: { ...subject, build: "release", testProgramSha256: driver },
     minimumRuns: contract.minimumRuns,
     runsPerCell: runs,
     timingGate: contract.timingGate,
@@ -153,7 +154,11 @@ async function main() {
     /** Suggested, not agreed on: a comparison and no verdict. */
     candidateTargetsMs: contract.candidateMs,
     /** The other builds the contract lists. Nothing here stands in for them. */
-    notMeasured: { builds: contract.builds, platforms: ["Windows-x64"], reason: "only this candidate, with engine 2.2.5, was built and run" },
+    notMeasured: {
+      builds: contract.builds.filter((build) => build !== subject.buildId),
+      platforms: ["Windows-x64"],
+      reason: `only this candidate, with engine ${subject.engine}, was built and run`,
+    },
     cold: { restarted: false, droppedFromMemory: evicted },
     /** From the start of a program to its end. The candidate draws two frames, the test program lists its tests. */
     programFileMs: Object.fromEntries(

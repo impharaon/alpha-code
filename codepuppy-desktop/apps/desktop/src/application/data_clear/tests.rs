@@ -3,7 +3,6 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_workspace::ClearAbortReason;
 
 use super::*;
-use crate::application::extensions_host::ExtensionsLook;
 
 const PRESSED_IN: WindowId = WindowId::new(1);
 
@@ -38,8 +37,12 @@ impl Clearing {
     }
 
     fn press(&mut self) -> ClearTicket {
+        self.press_for(ClearLevel::Data)
+    }
+
+    fn press_for(&mut self, level: ClearLevel) -> ClearTicket {
         let now = (self.around.now, self.around.at);
-        match self.clear.press(PRESSED_IN, ClearLevel::Data, Running::default(), now).unwrap() {
+        match self.clear.press(PRESSED_IN, level, Running::default(), now).unwrap() {
             ClearEffect::Quiesce(step) => step.ticket,
             _ => panic!("what runs is ended first"),
         }
@@ -94,7 +97,7 @@ fn first_run() -> Box<ClearedDomains> {
 }
 
 fn wiped() -> StepEnded {
-    StepEnded::Wiped { credentials_gone: true, emptied: Some(Emptied { removed: true, domains: first_run() }) }
+    StepEnded::Wiped { credentials_gone: true, emptied: Emptied { removed: true, domains: first_run() } }
 }
 
 /// Whether the last of `effects` tells the window that pressed: `error`, or what the clear stopped at.
@@ -210,10 +213,34 @@ fn a_credential_that_may_be_left_behind_is_told_with_the_data_root_emptied() {
     let mut clearing = Clearing::new();
     let ticket = clearing.press();
     clearing.begin_wipe(ticket);
-    let emptied = Some(Emptied { removed: true, domains: first_run() });
+    let emptied = Emptied { removed: true, domains: first_run() };
     let effects = clearing.settle(ticket, StepEnded::Wiped { credentials_gone: false, emptied });
     assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
     assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
+}
+
+/// What is left of the credentials is named, those of the connectors apart from those of the account; the
+/// packages are shown as they are now either way.
+#[test]
+fn a_clear_of_the_credentials_names_what_stays() {
+    let mut clearing = Clearing::new();
+    let of_connectors = codepuppy_ui::Message::SettingsClearConnectorsStay;
+    let any = codepuppy_ui::Message::SettingsClearIncomplete;
+    for (account, connectors, stays) in
+        [(true, false, Some(of_connectors)), (false, true, Some(any)), (false, false, Some(any)), (true, true, None)]
+    {
+        let ticket = clearing.press_for(ClearLevel::Credentials);
+        let effects = clearing.settle(ticket, StepEnded::Quiesced { quiet: true });
+        assert!(matches!(&effects[..], [ClearEffect::Wipe(_)]), "no window forgets anything it shows");
+        let forgotten = Forgotten { account, connectors, extensions: ExtensionsLook::default() };
+        let effects = clearing.settle(ticket, StepEnded::Forgotten(forgotten));
+        assert!(matches!(&effects[..2], [ClearEffect::ShowExtensions(_), ClearEffect::Show { domains: None, .. }]));
+        match stays.map(HostError::OperationRefused) {
+            Some(stays) => assert!(effects.len() == 3 && is_told(&effects, Some(&stays))),
+            None => assert_eq!(effects.len(), 2),
+        }
+        assert_eq!(clearing.aborted(), stays.map(|_| &ClearAbortReason::WipeFailed));
+    }
 }
 
 /// Something runs again as the wipe begins. The first time nothing was removed, and the windows go on with what

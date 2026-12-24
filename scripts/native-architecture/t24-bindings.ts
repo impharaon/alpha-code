@@ -733,7 +733,7 @@ export const IPC: Record<string, Binding> = {
         "assert!(!composition.layout.path(LayoutKey::Settings).exists());",
       ],
     },
-    seen: ["ClearLevel", "ClearData", "settings/clear-data"],
+    seen: ["ClearLevel", "ClearData", "settings/clear-data", "settings/clear-credentials"],
     absent: ["storage_usage"],
     says: { gap: "清空数据根" },
     published: /^storage-usage$|\/data-clear(-boot)?\.ts$/,
@@ -973,7 +973,7 @@ export const COMMANDS: Record<string, Binding> = {
       ],
     },
     seen: ["ClearData", "begin_clear", "settings/clear-data"],
-    says: { gap: "连接器的密钥和登录" },
+    says: { gap: "清完应用不退出" },
     published: /^label:清除数据/,
   },
   "help.static": {

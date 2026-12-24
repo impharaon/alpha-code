@@ -337,6 +337,7 @@ impl DesktopHost {
             memory,
             app_state,
             wiper,
+            engine_database,
             web_surfaces,
             wallet_page,
             catalog_feed,
@@ -475,7 +476,7 @@ impl DesktopHost {
             workspace: WorkspaceScope::start(workspace, &fence),
             shell,
             palette: PaletteScope::default(),
-            data_clear: ClearScope::start(wiper),
+            data_clear: ClearScope::start(wiper, engine_database),
         };
         if !is_staged {
             core.load_custom_providers();

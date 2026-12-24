@@ -28,7 +28,8 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
@@ -57,7 +58,7 @@ use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{StartContext, StartFailure, StopReport};
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{
     CloudCallReply, CloudCallTool, HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError,
     HostCodeRequestId,
@@ -68,9 +69,10 @@ use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key, list_item_key};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearAbortReason, ClearPhase};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
+use feature_customization::{OPTIONS_SAVE, option_input};
 use packages::{PLUGIN_ENTRY, host_code, install, pid};
 use production::account_of;
 use serde_json::{Value, json};
@@ -735,6 +737,96 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     world.nothing_left_this_computer();
 }
 
+/// A clear of the credentials takes what the user gave the connectors too: the keys they typed, and the
+/// sign-ins the engine keeps, which only an engine removes. What stays is said to stay, and the clear can be
+/// asked for again. The next start knows of none of it, and the packages and chats are as they were.
+#[test]
+fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
+    const KEY: &str = "FAKE-typed-key";
+    let world = World::new("g8-clear-credentials");
+    let payload = publish_catalog(&world.platform);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization);
+    let (keyed, signed) = (pid("package:github"), pid("package:supabase"));
+    for connector in [&keyed, &signed] {
+        host.install_package(&connector_of(&payload, connector)).unwrap();
+    }
+    world.engine.keeps("ses_kept", world.directory().as_str(), "Pricing", 5);
+    let state_of = |host: &DesktopHost, id: &PackageId| host.package_state(id, &InstallScope::Global);
+    let waits = |host: &DesktopHost| {
+        [&keyed, &signed].map(|id| matches!(state_of(host, id), Some(PackageRuntimeState::NeedsAuth)))
+    };
+    press(&mut rt, "customization/tab-connectors");
+    assert_eq!(waits(&host), [true, true]);
+
+    choose(&mut rt, "customization/installed-item", keyed.as_str());
+    fill(&mut rt, option_input(0), KEY);
+    press(&mut rt, OPTIONS_SAVE);
+    choose(&mut rt, "customization/installed-item", signed.as_str());
+    press(&mut rt, "customization/detail-authorize");
+    assert_eq!((host.job_error(id_of(&rt)), waits(&host)), (None, [false, false]));
+    // Every file below the data root, with what is in it.
+    let holds = |what: &str| files(&world.root.path).into_values().any(|bytes| contains(&bytes, what.as_bytes()));
+    let sign_ins = || world.engine.state().sign_ins.len();
+    // The ledger has a note of every sign-in, behind the packages.
+    let is_noted = || !world.agreed().ends_with(" []");
+    assert!(holds(KEY) && sign_ins() == 1 && is_noted(), "{}", world.agreed());
+
+    go(&mut rt, Surface::Settings);
+    press(&mut rt, "settings/section-general");
+    let clear = |rt: &mut Runtime<WindowShell>| {
+        scroll_to(rt, "settings/clear-credentials");
+        press_only(rt, "settings/clear-credentials");
+        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        press_only(rt, "app/clear-dialog:confirm");
+        until(rt, "the end of the clear", |rt| {
+            let phase = host_of(rt).clear_phase();
+            matches!(phase, ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+        });
+    };
+    // The engine does not let go of what it keeps, or there is none to ask: the rest goes, and the window says
+    // what did not.
+    let stays = Some(HostError::OperationRefused(Message::SettingsClearConnectorsStay));
+    let refusals: [fn(&mut EngineState); 2] = [|engine| engine.clings = true, |engine| engine.broken = true];
+    for refuses in refusals {
+        refuses(&mut world.engine.state());
+        clear(&mut rt);
+        assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds(KEY)), (stays.clone(), 1, false));
+        assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }));
+        let mut engine = world.engine.state();
+        (engine.clings, engine.broken) = (false, false);
+    }
+    clear(&mut rt);
+    assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds(KEY), is_noted()), (None, 0, false, false));
+    assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }));
+    assert_eq!(waits(&host), [true, true], "and the page says so");
+    assert!(world.engine.state().chats.contains_key("ses_kept"));
+    assert_eq!(host.shutdown(PATIENCE).owned_children_remaining, 0);
+    drop((rt, host));
+
+    let host = world.start();
+    let _rt = window(&host, Surface::Customization);
+    assert_eq!((waits(&host), sign_ins(), holds(KEY)), ([true, true], 0, false), "nor after the next start");
+    world.nothing_left_this_computer();
+}
+
+/// Every file below `folder` with what is in it.
+fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match std::fs::read_dir(&path) {
+            Ok(_) => found.extend(files(&path)),
+            Err(_) => drop(found.insert(path.clone(), std::fs::read(&path).unwrap_or_default())),
+        }
+    }
+    found
+}
+
+fn contains(bytes: &[u8], what: &[u8]) -> bool {
+    bytes.windows(what.len()).any(|found| found == what)
+}
+
 /// Installs `plugin` with the user's consent, and its runtime where the published snapshot has an
 /// engine load it from.
 fn install_plugin(world: &World, host: &DesktopHost, plugin: &Value) {
@@ -805,6 +897,7 @@ fn connector_of(payload: &Value, id: &PackageId) -> PackageInstall {
     connector["sourcePath"] = json!("README.md");
     let mut definition = packages::bare("supabase");
     definition["id"] = json!(id.as_str());
+    definition["secrets"] = published["manifest"]["secrets"].clone();
     definition["tree"].as_array_mut().unwrap().push(packages::file_node("README.md", b"supabase"));
     packages::reseal(&mut definition);
     let mut installed = install(&definition, false, false);

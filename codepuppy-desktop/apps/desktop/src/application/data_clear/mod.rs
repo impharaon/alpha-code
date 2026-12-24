@@ -5,6 +5,10 @@
 //! back with is a [`ClearReceipt`]. It reaches [`DataClear`] and nothing else of the host, and names as
 //! [`ClearEffect`]s what the host is to do next ([`host`]). A receipt of a clear that is over does nothing.
 //!
+//! A clear of the credentials takes those of the account and what the user gave the connectors. The keys are in
+//! the data root. The sign-ins are the engine's, which alone removes them, so one is started for that once
+//! everything else has ended.
+//!
 //! What this use case works with stays where it belongs: the workspace domain keeps the state machine and
 //! hands out the leave to wipe, the runtime ends what runs, the storage removes and the composition reads
 //! every domain again.
@@ -15,18 +19,20 @@ mod steps;
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests;
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_workspace::{ClearAbortReason, ClearError, WipeAuthorization};
 
+use super::extensions_host::ExtensionsLook;
 use super::sidecar_answers::ShutAnswers;
 use super::use_cases::WindowPart;
 use super::*;
 use crate::bindings::dialog::ClearQuestion;
 use crate::bindings::status::clear_error;
 use crate::windows::LeftInWindow;
-use steps::{ClearedDomains, Emptied, Quiesce, Running};
+use steps::{ClearedDomains, Emptied, Forgotten, Quiesce, Running};
 
 /// How long a pressed clear waits for what still writes before it gives up with nothing removed, and
 /// again for what was started while it removed.
@@ -42,6 +48,8 @@ type HeldWipe = Arc<Mutex<Option<WipeAuthorization>>>;
 /// The one-click data clear of the data root.
 pub(super) struct ClearScope {
     wiper: DataRootWiper,
+    /// Not there as long as no engine ran on the data root: then there is no sign-in either.
+    engine_database: PathBuf,
     clear: DataClear,
     /// What the windows held of the data root as its removal began, until some of it was removed.
     left: Option<Left>,
@@ -72,8 +80,8 @@ struct Left {
 }
 
 impl ClearScope {
-    pub(super) fn start(wiper: DataRootWiper) -> Self {
-        Self { wiper, clear: DataClear::default(), left: None }
+    pub(super) fn start(wiper: DataRootWiper, engine_database: PathBuf) -> Self {
+        Self { wiper, engine_database, clear: DataClear::default(), left: None }
     }
 
     /// The folder a clear empties.
@@ -140,8 +148,10 @@ enum StepEnded {
     /// Something ran again as the wipe began, so it removed nothing: what is named by `subsystem`. `domains` is
     /// what the data root holds if an earlier wipe of this clear had emptied it.
     Kept { subsystem: ClearSubsystem, domains: Option<Box<ClearedDomains>> },
-    /// The credentials went, or did not; `emptied` is what became of the data root, if it was to go.
-    Wiped { credentials_gone: bool, emptied: Option<Emptied> },
+    /// The credentials were to go and nothing else.
+    Forgotten(Forgotten),
+    /// The credentials went, or did not; `emptied` is what became of the data root.
+    Wiped { credentials_gone: bool, emptied: Emptied },
     /// The step was not done, for this reason if it is not that of the clear, or nobody heard its end.
     Lost(Option<HostError>),
 }
@@ -172,6 +182,8 @@ enum ClearEffect {
     Wipe(Wipe),
     /// The step that wipes was lost, and the lane takes no other: do here what the leave still allows.
     WipeHere { leave: WipeAuthorization, running: Arc<Running> },
+    /// The installed packages have no credential any more, or have those that stayed.
+    ShowExtensions(ExtensionsLook),
     /// Show every window what is left. No engine asks anything before that.
     Show { domains: Option<Box<ClearedDomains>>, running: Arc<Running> },
     /// Tell the window that pressed why its clear did not finish; `None` is what the clear stopped at.
@@ -263,17 +275,21 @@ impl DataClear {
         // Put back by whatever goes on with the clear; without that it is over.
         match ended {
             StepEnded::Quiesced { quiet } => self.quiesced(pressed, quiet, around, effects),
-            StepEnded::Kept { domains, .. } if pressed.is_emptied => self.end(pressed, false, domains, effects),
+            StepEnded::Kept { domains, .. } if pressed.is_emptied => {
+                self.end(pressed, Some(Message::SettingsClearIncomplete), domains, effects);
+            }
             StepEnded::Kept { subsystem, .. } => {
                 if let Some(leave) = take(&pressed.held) {
                     self.coordinator.stopped(leave, subsystem).ok();
                 }
                 effects.extend([ClearEffect::Return, ClearEffect::Tell(ticket.window, None)]);
             }
-            StepEnded::Wiped { credentials_gone, emptied: None } => {
-                self.end(pressed, credentials_gone, None, effects);
+            StepEnded::Forgotten(forgotten) => {
+                let stays = forgotten.stays();
+                effects.push(ClearEffect::ShowExtensions(forgotten.extensions));
+                self.end(pressed, stays, None, effects);
             }
-            StepEnded::Wiped { credentials_gone, emptied: Some(emptied) } => {
+            StepEnded::Wiped { credentials_gone, emptied } => {
                 self.emptied(pressed, credentials_gone, emptied, around, effects);
             }
             StepEnded::Lost(error) => {
@@ -344,21 +360,24 @@ impl DataClear {
             return;
         }
         let Emptied { removed, domains } = emptied;
-        self.end(pressed, credentials_gone && removed && alone, Some(domains), effects);
+        let stays = (!(credentials_gone && removed && alone)).then_some(Message::SettingsClearIncomplete);
+        self.end(pressed, stays, Some(domains), effects);
     }
 
-    /// Ends `pressed`, `done` or not, and has every window show what is left.
+    /// Ends `pressed` and has every window show what is left. It is done unless something `stays`, which the
+    /// window that pressed says.
     fn end(
         &mut self,
         pressed: PressedClear,
-        done: bool,
+        stays: Option<Message>,
         domains: Option<Box<ClearedDomains>>,
         effects: &mut Vec<ClearEffect>,
     ) {
+        let done = stays.is_none();
         let done = take(&pressed.held).is_some_and(|leave| self.finish(leave, done).is_ok()) && done;
         effects.push(ClearEffect::Show { domains, running: pressed.running });
         if !done {
-            effects.push(ClearEffect::Tell(pressed.window, None));
+            effects.push(ClearEffect::Tell(pressed.window, stays.map(HostError::OperationRefused)));
         }
     }
 

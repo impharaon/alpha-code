@@ -1902,12 +1902,13 @@
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs::a_pressed_data_clear_ends_engines_and_terminals_and_empties_the_data_root_without_holding_the_caller",
         "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::a_data_clear_empties_the_data_root_and_nothing_outside_it",
-        "codepuppy-desktop/apps/desktop/src/application/settings.rs::a_pressed_clear_that_cannot_end_the_terminals_removes_nothing_and_says_so"
+        "codepuppy-desktop/apps/desktop/src/application/settings.rs::a_pressed_clear_that_cannot_end_the_terminals_removes_nothing_and_says_so",
+        "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "先问一次并说明约多大，确认后停引擎和终端，再清空数据根，不动根以外的文件。平时看不到占用大小。清除凭证时，连接器的密钥和登录还在，正式版会一并删除。",
+      "gap": "先问一次并说明约多大，确认后停引擎和终端，再清空数据根，不动根以外的文件。平时看不到占用大小。",
       "absentInNative": ["storage_usage"]
     },
     {
@@ -2387,7 +2388,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "入口从菜单移到设置页，问过才清除，清完应用不退出。清除凭证时，连接器的密钥和登录还在，正式版会一并删除。"
+      "gap": "入口从菜单移到设置页，问过才清除，清完应用不退出。"
     },
     {
       "id": "help.static",
@@ -2629,7 +2630,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/production_composition_g6.rs::a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "写入方全部停下后才清空，停不下来就什么都不删。清除凭证时，连接器的密钥和登录还在，正式版会一并删除。"
+      "gap": "清空数据前写入方要全部停下，停不下来就什么都不删。"
     },
     {
       "id": "sleep-wake",

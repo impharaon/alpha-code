@@ -201,9 +201,7 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>, homebrew: &[&st
     let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
     let credentials = CREDENTIAL_STORES.map(relative_path);
     let home = home.and_then(|home| Some(restat_directory(home.to_str()?).ok()?.canonical_dir));
-    let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), |listed, home| {
-        listed.with_home(home).with_command(home, is_there)
-    });
+    let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), ProtectedRoots::with_home);
     let listed = homebrew.iter().fold(listed, |listed, prefix| match real_path(&format!("{prefix}/bin/brew")) {
         Some(launcher) => listed.with_homebrew(prefix, &launcher, is_there),
         None => listed,

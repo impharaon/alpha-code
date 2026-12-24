@@ -50,20 +50,22 @@ impl ProtectedLocation {
 type Kind = fn(String) -> ProtectedLocation;
 
 /// What a home keeps that runs, or is read as configuration, outside the fence: an OpenCode the user
-/// installed themselves (CF-8 to CF-10 of `process-fence-profile.ts`), and what zsh runs as it starts
-/// (W10 and W19). The history file of zsh is not among them: a terminal writes it.
-const CONFIGURATION_IN_HOME: [(Kind, &str); 6] = [
+/// installed themselves (CF-8 to CF-10 of `process-fence-profile.ts`), what zsh runs as it starts
+/// (W10 and W19) and the command of this application, installed or not. The history file of zsh is not
+/// among them: a terminal writes it.
+const CONFIGURATION_IN_HOME: [(Kind, &str); 7] = [
     (ProtectedLocation::Subtree, ".config/opencode"),
     (ProtectedLocation::Subtree, ".opencode"),
     (ProtectedLocation::Entry, "opencode.json"),
     (ProtectedLocation::Entry, "opencode.jsonc"),
     (ProtectedLocation::Subtree, ".zsh_sessions"),
     (ProtectedLocation::NamePrefix, ".zcompdump"),
+    (ProtectedLocation::Entry, ".local/bin/codepuppy"),
 ];
 
-/// The command that opens this application from a terminal, where the application installs it: the user runs
-/// it outside of every fence.
-const COMMAND_IN_HOME: &str = ".local/bin/codepuppy";
+/// The folder in a home the command that opens this application from a terminal is installed in, beside the
+/// programs of the user.
+pub const COMMAND_FOLDER_IN_HOME: &str = ".local/bin";
 
 /// The folder of an engine's data the extension reads the tool policy from (`defaultPolicyBaseDir`).
 pub const TOOL_POLICY_FOLDER: &str = "codepuppy-tool-policy";
@@ -112,16 +114,6 @@ impl ProtectedRoots {
     #[must_use]
     pub fn with_credentials(mut self, folder: &CanonicalDirectory) -> Self {
         self.credentials.push(ProtectedLocation::Subtree(folder.as_str().to_owned()));
-        self
-    }
-
-    /// The same with the command of this application in the user's `home`, where it `is_there`. A fence keeps
-    /// the folders above what it protects from being made as well, and other programs of the user are
-    /// installed in this one.
-    #[must_use]
-    pub fn with_command(mut self, home: &CanonicalDirectory, is_there: impl FnOnce(&str) -> bool) -> Self {
-        self.configuration
-            .extend(Some(below(home, COMMAND_IN_HOME)).filter(|path| is_there(path)).map(ProtectedLocation::Entry));
         self
     }
 

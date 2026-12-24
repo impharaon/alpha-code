@@ -32,12 +32,14 @@ impl PlacesSought {
     /// Looks beside the caller where the places of `list` are for the user whose home is `home`. A link that
     /// leads nowhere is no place, nor is a file where a folder is listed or the other way round.
     ///
-    /// `config`, the folder of their settings, is made where there is none: it lies above what a fence protects,
-    /// and those folders nothing in the fence can make.
-    pub fn begin(home: &str, config: String, list: Vec<FreeWrite>) -> Self {
+    /// The folders `above` what a fence protects in there, which their tools write beside it, are made where
+    /// there are none: nothing in the fence can make them.
+    pub fn begin(home: &str, above: [String; 2], list: Vec<FreeWrite>) -> Self {
         static UNDER_WAY: Looks<Vec<FoundPlace>> = Looks(Mutex::new(BTreeMap::new()));
         Self(UNDER_WAY.begin(home, move || {
-            fs::create_dir_all(config).ok();
+            for folder in above {
+                fs::create_dir_all(folder).ok();
+            }
             list.iter().flat_map(places_of).collect()
         }))
     }

@@ -76,13 +76,12 @@ fn a_folder_around_a_protected_location_opens_without_it() {
 }
 
 #[test]
-fn the_command_of_the_application_is_protected_where_it_is_installed() {
-    for installed in [true, false] {
-        let protected = ProtectedRoots::default().with_command(&dir("/Users/a"), |_| installed);
-        let standing = |name: &str| protected.standing(&format!("/Users/a/.local/bin/{name}"), &[dir("/Users/a")]);
-        assert_eq!(standing("codepuppy") == WriteStanding::Protected, installed);
-        assert_eq!(standing("uv"), WriteStanding::Writable);
-    }
+fn the_command_of_the_application_is_protected_and_what_is_installed_beside_it_is_not() {
+    let protected = ProtectedRoots::default().with_home(&dir("/Users/a"));
+    let standing =
+        |name: &str| protected.standing(&format!("/Users/a/{COMMAND_FOLDER_IN_HOME}/{name}"), &[dir("/Users/a")]);
+    assert_eq!(standing("codepuppy"), WriteStanding::Protected);
+    assert_eq!(standing("uv"), WriteStanding::Writable);
 }
 
 /// The engine's storage lies in the data root and is open; the tool policy lies in that storage.

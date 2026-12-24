@@ -1837,18 +1837,18 @@ mod launch_inputs {
             ".zsh_sessions/x.session",
             ".zcompdump",
             ".zcompdump-mac-5.9.zwc",
+            ".local/bin/codepuppy",
         ];
         for closed in in_home {
             assert!(!writes(&home.join(closed)), "{closed}");
         }
-        // The command of the application is not there yet, and whoever has the home may make its folder.
+        // The command of the application is not there yet, and its folder is the user's.
         for open in [".zshrc", ".local/bin/other"] {
             assert!(writes(&home.join(open)), "{open}");
         }
-        std::fs::write(home.join(".local/bin/codepuppy"), "kept").unwrap();
         let attempts = repository().join("codepuppy-desktop/tests/support/attempts.sh");
         for (exists, profile) in [(false, before.clone()), (true, profile())] {
-            for closed in in_home.into_iter().chain(exists.then_some(".local/bin/codepuppy")) {
+            for closed in in_home {
                 let file = home.join(closed);
                 if exists {
                     std::fs::create_dir_all(file.parent().unwrap()).unwrap();

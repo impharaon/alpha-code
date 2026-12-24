@@ -15,7 +15,7 @@ use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_permissions::free_writes::{
     FreeWrite, OpenPlace, ToolHomes, cargo_caches, free_writes, package_manager_variables,
 };
-use codepuppy_permissions::protected::ProtectedRoots;
+use codepuppy_permissions::protected::{COMMAND_FOLDER_IN_HOME, ProtectedRoots};
 use codepuppy_platform::fence::real_path;
 use codepuppy_platform::{FoundPlace, PlacesSought, user_folders};
 use codepuppy_storage::{read_raw, relative_path, write_durable};
@@ -71,7 +71,8 @@ impl ToolPlaces {
     pub fn seek(homes: ToolHomes) -> Self {
         let looked_at = cargo_caches(&homes.home).into_iter().chain(kept_by_cargo(&homes.home));
         let list = free_writes(&homes).into_iter().chain(looked_at.map(FreeWrite::Place)).collect();
-        Self { sought: PlacesSought::begin(&homes.home, homes.config.clone(), list), homes }
+        let above = [homes.config.clone(), format!("{}/{COMMAND_FOLDER_IN_HOME}", homes.home)];
+        Self { sought: PlacesSought::begin(&homes.home, above, list), homes }
     }
 
     /// Those that are open around what is `listed` as protected. Where a drive has not answered `limit` after

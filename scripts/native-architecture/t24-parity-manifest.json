@@ -1715,9 +1715,6 @@
         "build-identity",
         "codepuppy-contract-health",
         "codepuppy-contract-failure",
-        "get-zoom-factor",
-        "set-zoom-factor",
-        "zoom-factor-changed",
         "get-pinch-zoom-enabled",
         "set-pinch-zoom-enabled",
         "pinch-zoom-enabled-changed"
@@ -1737,6 +1734,9 @@
         "store-clear",
         "store-keys",
         "store-length",
+        "get-zoom-factor",
+        "set-zoom-factor",
+        "zoom-factor-changed",
         "get-window-count",
         "get-window-focused",
         "set-window-focus",
@@ -1773,9 +1773,9 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "设置读写、修复、深链和菜单可用。没有检查更新、版本号、缩放、契约不兼容提示和启动恢复窗口：检查和安装更新只有平台层代码 `system/app_update.rs`，没有接到页面。字号能从 8 调到 72，可以代替一部分缩放。候选包上只走过字号。",
+      "gap": "设置读写、修复、深链和菜单可用。没有检查更新、版本号、契约不兼容提示和启动恢复窗口，触控板双指缩放也没有：检查和安装更新只有平台层代码 `system/app_update.rs`，没有接到页面。候选包上只走过字号。",
       "justification": "原生只有一个进程：引擎由宿主按需启停，窗口由宿主直接管理，没有渲染进程和键值桥。渠道在编译时固定。",
-      "absentInNative": ["check_for_updates", "zoom_factor"]
+      "absentInNative": ["check_for_updates", "pinch_zoom"]
     },
     {
       "id": "ipc.wipe",
@@ -1960,37 +1960,41 @@
     {
       "id": "view.zoom",
       "legacyIds": ["view.resetZoom", "view.zoomIn", "view.zoomOut"],
-      "nativeCommands": [],
-      "nativeOwnerCrate": "feature-settings",
+      "nativeCommands": ["ZoomReset", "ZoomIn", "ZoomOut"],
+      "nativeOwnerCrate": "codepuppy-workspace",
       "nativeSourceFiles": [
-        "codepuppy-desktop/features/settings/src/full.rs",
-        "codepuppy-desktop/crates/codepuppy-ui/src/theme.rs"
+        "codepuppy-desktop/crates/codepuppy-workspace/src/layout.rs",
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/application/shell.rs"
       ],
-      "requiredSymbols": ["font_size_control", "for_font_size"],
+      "requiredSymbols": ["ZoomStep", "zoom_percent", "ZoomReset", "ZoomIn", "ZoomOut"],
       "verificationTests": [
-        "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
-        "codepuppy-desktop/crates/codepuppy-ui/src/widgets/tests.rs::larger_font_sizes_scale_rendered_text"
+        "codepuppy-desktop/tests/scenarios/shell.rs::every_window_is_drawn_larger_and_one_goes_full_screen",
+        "codepuppy-desktop/crates/codepuppy-workspace/src/layout.rs::the_size_goes_in_steps_between_its_bounds_and_is_kept"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::every_window_is_drawn_larger_and_one_goes_full_screen",
       "evidenceLevel": "④",
-      "status": "partial-with-gap",
-      "gap": "没有放大、缩小和重置的菜单项与快捷键。只能在设置里把字号从 8 调到 72。",
-      "absentInNative": ["zoom_in", "ZoomIn"]
+      "status": "verified"
     },
     {
       "id": "view.toggleFullscreen",
       "legacyIds": ["view.toggleFullscreen"],
-      "nativeCommands": [],
+      "nativeCommands": ["FullScreen"],
       "nativeOwnerCrate": "codepuppy-desktop",
-      "nativeSourceFiles": ["codepuppy-desktop/apps/desktop/src/shell.rs"],
-      "requiredSymbols": ["standard_menus", "hide_when_due"],
+      "nativeSourceFiles": [
+        "codepuppy-desktop/apps/desktop/src/shell.rs",
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs"
+      ],
+      "requiredSymbols": ["SystemAsk", "FullScreen", "hide_when_due"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/shell.rs::every_window_is_drawn_larger_and_one_goes_full_screen",
         "codepuppy-desktop/apps/desktop/src/shell.rs::a_window_reopened_while_it_leaves_full_screen_is_not_hidden_afterwards"
       ],
-      "provenBy": "codepuppy-desktop/apps/desktop/src/shell.rs::a_window_reopened_while_it_leaves_full_screen_is_not_hidden_afterwards",
-      "evidenceLevel": "③",
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::every_window_is_drawn_larger_and_one_goes_full_screen",
+      "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "全屏由系统窗口按钮和 Rune 的标准菜单提供。没有用例从菜单进入全屏。"
+      "gap": "菜单项和快捷键会让窗口进入或退出全屏，用例核对到交给系统为止。没有在真实窗口上看过。"
     },
     {
       "id": "window.standard",
@@ -2021,15 +2025,16 @@
         "codepuppy-desktop/apps/desktop/src/application/startup.rs",
         "codepuppy-desktop/apps/desktop/src/runtime/resource_registry.rs"
       ],
-      "requiredSymbols": ["ShutdownReport", "standard_menus", "name_menus", "on_quit_cleanup", "shutdown"],
+      "requiredSymbols": ["ShutdownReport", "standard_menus", "name_menus", "about_panel", "on_quit_cleanup", "shutdown"],
       "verificationTests": [
         "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs::the_menus_and_their_standard_entries_are_named_in_chinese",
+        "codepuppy-desktop/apps/desktop/src/shell.rs::the_about_panel_names_the_version_and_the_engine",
         "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_confirmed"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_confirmed",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "退出时的收尾有用例。「关于」和隐藏由 Rune 的标准菜单提供，没有在真实菜单栏上点过，也没有显示构建信息的「关于」页。"
+      "gap": "退出时的收尾有用例。「关于」面板写明版本和来源，隐藏、全部显示和退出由 Rune 的标准菜单提供，名称都是中文。没有在真实菜单栏上点过。"
     },
     {
       "id": "sidebar.toggle",
@@ -2054,17 +2059,18 @@
     {
       "id": "command.palette",
       "legacyIds": ["command.palette"],
-      "nativeCommands": ["ChatSearch"],
+      "nativeCommands": ["ChatSearch", "GoBack", "GoForward"],
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
         "codepuppy-desktop/apps/desktop/src/commands.rs",
         "codepuppy-desktop/apps/desktop/src/application/palette.rs"
       ],
-      "requiredSymbols": ["ChatSearch", "PALETTE", "open_palette"],
+      "requiredSymbols": ["ChatSearch", "PALETTE", "open_palette", "GoBack", "GoForward"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/shell.rs::the_search_goes_anywhere_from_every_page",
-        "codepuppy-desktop/tests/scenarios/shell.rs::the_search_opens_a_file_beside_the_chat"
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_search_opens_a_file_beside_the_chat",
+        "codepuppy-desktop/tests/scenarios/shell.rs::back_and_forward_lead_through_the_chats_of_the_window"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_search_goes_anywhere_from_every_page",
       "evidenceLevel": "④",

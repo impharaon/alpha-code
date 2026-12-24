@@ -20,8 +20,8 @@ use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
 use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime,
-    Titlebar, Tx, WindowSpec, col, open_window,
+    AboutPanel, App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods,
+    Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message,
@@ -311,6 +311,8 @@ pub(crate) enum SystemAsk {
     Focus(&'static str),
     /// Brings what has this key into view.
     Reveal(String),
+    /// Takes the window full screen, or brings it back.
+    FullScreen,
 }
 
 /// Rune state of one window: the shared host, this window's id and the text it edits.
@@ -451,7 +453,7 @@ impl WindowShell {
     fn menu(&self) -> Vec<MenuItem<WindowShell>> {
         let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
         let registry = CommandRegistry::from_overrides(&self.menu_keybinds);
-        DesktopMenu::items(&registry, KeyPlatform::current(), &I18nCatalog::new(locale), window_menu)
+        DesktopMenu::items(&registry, KeyPlatform::current(), &I18nCatalog::new(locale), window_menu, window_about)
     }
 
     /// The buttons of the narrow bar while the window shows `surface`.
@@ -560,6 +562,21 @@ fn window_menu(shell: &mut WindowShell, command: Command, _tx: &mut Tx) {
     shell.take_menu(command);
 }
 
+/// What this application is, in the panel of the operating system.
+fn about_panel() -> AboutPanel {
+    AboutPanel::new()
+        .name("Code Puppy")
+        .version(env!("CARGO_PKG_VERSION"))
+        .build("")
+        .copyright("© 2025 opencode (MIT). Code Puppy fork build.")
+        .credits("Built on OpenCode (MIT) — https://github.com/anomalyco/opencode")
+}
+
+fn window_about(_: &mut WindowShell, _: &mut Tx) {
+    // Only a platform that has no such panel, and there is no such entry, refuses.
+    about_panel().show().ok();
+}
+
 /// The Dock icon was clicked, or the application opened again. Rune brings the window forward itself; one
 /// that is on its way out stays.
 fn window_reopen(shell: &mut WindowShell, _shows_a_window: bool, _tx: &mut Tx) -> bool {
@@ -625,6 +642,7 @@ const MODES: [(SurfaceMode, Surface, Command, IconName, Message); 4] = [
 /// The view function every window runs: the frame the application projected, drawn with the
 /// window's own locale and theme.
 pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
+    cx.zoom(shell.host.zoom());
     shell.full_screen.set(cx.is_full_screen());
     shell.drawn.set(true);
     match shell.host.present(shell.window, cx.env(), cx.window_size().0) {
@@ -634,7 +652,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             render_node(&closed, RenderContext { catalog: &catalog, theme: &theme }, ignore)
         }
         Frame::Open(open) => {
-            let OpenFrame { summary, theme, title, account, columns, places, account_epoch } = *open;
+            let OpenFrame { summary, theme, title, is_whole, account, columns, places, account_epoch } = *open;
             let theme = match shell.host.settings_snapshot().ui {
                 Some(ui) => theme.with_fonts(&ui.value.appearance),
                 None => theme,
@@ -696,6 +714,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     key: surface.tab_key(),
                     body: page,
                     is_subtle: surface.mode() == SurfaceMode::Settings,
+                    is_whole,
                 },
                 rail,
                 notice: drawn.remove(&Place::Notices).map(|body| NoticeSlot {
@@ -743,6 +762,7 @@ impl WindowShell {
             }),
             SystemAsk::Focus(key) => tx.focus_when_shown(key, true),
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
+            SystemAsk::FullScreen => tx.toggle_full_screen(),
         }
     }
 }
@@ -890,6 +910,17 @@ mod tests {
         assert_eq!(gone, [], "a window that was brought back stays");
         let hidden = (host_target() == HostTarget::MacOs).then(|| String::from("Hide"));
         assert_eq!(tick(&mut left_closed), hidden, "one nobody brought back is hidden");
+    }
+
+    /// The panel says which version this is and whose work it is built on, as the released one does.
+    #[test]
+    fn the_about_panel_names_the_version_and_the_engine() {
+        let shown = about_panel();
+        assert_eq!(shown.name.as_deref(), Some("Code Puppy"));
+        assert_eq!(shown.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(shown.build.as_deref(), Some(""), "no second number beside it");
+        assert!(shown.copyright.unwrap().contains("opencode (MIT)"));
+        assert!(shown.credits.unwrap().contains("https://github.com/anomalyco/opencode"));
     }
 
     /// What waits for the first frame holds nobody up: it runs after that, once and on a thread of its own.

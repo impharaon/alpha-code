@@ -34,11 +34,13 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, Schedul
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
+use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
+use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_ui::Locale;
 use codepuppy_ui::components::palette_row_key;
 use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
+use codepuppy_ui::{Command, Locale};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
@@ -46,7 +48,7 @@ use production::CountingKeys;
 use serde_json::json;
 use support::*;
 
-const PAGES: [&str; 14] = [
+const PAGES: [&str; 16] = [
     "home",
     "chat",
     "composer",
@@ -61,6 +63,8 @@ const PAGES: [&str; 14] = [
     "delete",
     "search",
     "search-found",
+    "gone",
+    "zoomed",
 ];
 
 /// The size of a new window of the released client.
@@ -197,6 +201,11 @@ impl App<'_> {
             "chat-menu" => self.chat_menu(None),
             "rename" => self.chat_menu(Some("重命名")),
             "delete" => self.chat_menu(Some("删除")),
+            "gone" => self.goes_back_to_a_deleted_chat(),
+            "zoomed" => {
+                self.chats();
+                key(&mut self.rt, Key::Command('='), Mods::CMD);
+            }
             _ => {
                 self.chats();
                 key(&mut self.rt, Key::Command('k'), Mods::CMD);
@@ -212,6 +221,10 @@ impl App<'_> {
     /// Opens the menu of the chat in the sidebar, and presses the entry `words` in it.
     fn chat_menu(&mut self, words: Option<&str>) {
         self.chats();
+        self.opens_chat_menu(words);
+    }
+
+    fn opens_chat_menu(&mut self, words: Option<&str>) {
         let named = |rt: &Runtime<WindowShell>, words: &str| {
             let named = |info: &ElementInfo| info.accessible_name.as_deref() == Some(words);
             rt.elements().into_iter().find(named).and_then(|info| info.key)
@@ -225,6 +238,17 @@ impl App<'_> {
             press_only(&mut self.rt, &entry);
             refresh(&mut self.rt);
         }
+    }
+
+    /// The chat is deleted from another one, and the window goes back to it.
+    fn goes_back_to_a_deleted_chat(&mut self) {
+        self.chats();
+        key(&mut self.rt, Key::Command('n'), Mods::CMD);
+        self.opens_chat_menu(Some("删除"));
+        self.press(CONFIRM_KEY);
+        self.until("the dialog is gone", |rt| element(rt, CONFIRM_KEY).is_none());
+        self.host().run_command(id_of(&self.rt), Command::GoBack).unwrap();
+        self.until("the page of a chat that is gone", |rt| element(rt, GONE_KEY).is_some());
     }
 
     /// The question of the user, for which the model wants to run a command first.

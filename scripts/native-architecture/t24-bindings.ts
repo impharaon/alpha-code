@@ -718,10 +718,10 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.settings": {
     action: "SettingsService",
-    unserved: 18,
+    unserved: 15,
     proof: { in: "a_larger_font", says: ["type_font_size(&mut run.rt, FONT_SIZE);", ".font_size == FONT_SIZE);"] },
     seen: ["settings/tab-", "patch_updater", "codepuppy://settings"],
-    absent: ["check_for_updates", "zoom_factor"],
+    absent: ["check_for_updates", "pinch_zoom"],
     says: { gap: "设置读写", justification: "键值桥" },
     published:
       /^(settings-.+|consume-initial-deep-links|deep-link|acknowledge-deep-links|menu-command|popup-app-menu|run-desktop-menu-action|recovery-.+|STARTUP_TIMELINE_CHANNEL|kill-sidecar|sidecar-generation.*|await-initialization|[gs]et-(default-server-url|display-backend|zoom-factor|pinch-zoom-enabled)|store-.+|get-window-.+|set-window-focus|show-window|set-(titlebar|background-color)|relaunch|codepuppy-(environment|surface-failure|recovery-incident|contract-.+)|record-fatal-renderer-error|updater-.+|app-version|build-identity|(pinch-)?zoom-.+-changed|zoom-factor-changed)$/,
@@ -814,23 +814,37 @@ export const COMMANDS: Record<string, Binding> = {
     published: /^edit\./,
   },
   "view.zoom": {
-    action: "font_size_control",
+    action: "ZoomStep",
     proof: {
-      says: ["type_font_size(&mut other, 17);", "assert_eq!(host.presented(id_of(rt)).unwrap().font_size, 17);"],
+      says: [
+        "key(&mut windows[0], Key::Command(pressed), mods);",
+        "assert!(drawn.iter().all(|drawn| (drawn - width).abs() < 0.6)",
+        'until(&mut windows[1], "the size it had"',
+      ],
     },
-    seen: ["font_size"],
-    absent: ["zoom_in", "ZoomIn"],
-    says: { gap: "缩小" },
+    seen: ["layout.zoomed("],
+    native: /^view\.(resetZoom|zoomIn|zoomOut)$/,
     published: /^view\.(resetZoom|zoomIn|zoomOut)$/,
   },
   "view.toggleFullscreen": {
-    action: "hide_when_due",
-    proof: { says: ["left_closed.close_in_full_screen();", '"one nobody brought back is hidden"'] },
+    action: "SystemAsk",
+    proof: {
+      says: [
+        "key(&mut windows[0], Key::Command('f'), Mods::CMD.union(Mods::CTRL));",
+        'assert_eq!(windows.each_mut().map(asked), [Some(String::from("Toggle")), None]);',
+      ],
+    },
+    seen: ["close_in_full_screen();"],
     says: { gap: "全屏" },
   },
   "window.standard": {
     action: "menu_label",
-    proof: { says: ['[Label::Minimize, Label::Close].map(named), [Some("最小化"), Some("关闭窗口")]'] },
+    proof: {
+      says: [
+        "[Label::Minimize, Label::Zoom, Label::BringAllToFront, Label::Close].map(named);",
+        'assert_eq!(window, [Some("最小化"), Some("最大化"), Some("前置全部窗口"), Some("关闭窗口")]);',
+      ],
+    },
     says: { gap: "最小化" },
     published: /^(window\.(minimize|toggleMaximize)|role:windowMenu)$/,
   },
@@ -843,7 +857,7 @@ export const COMMANDS: Record<string, Binding> = {
         "assert_eq!((report.unconfirmed_work, report.work_not_begun), (2, 1),",
       ],
     },
-    seen: [...MENUS],
+    seen: [...MENUS, "about_panel()"],
     says: { gap: "隐藏" },
     published: /^role:(about|hide|hideOthers|unhide|quit)$/,
   },
@@ -869,6 +883,7 @@ export const COMMANDS: Record<string, Binding> = {
       ],
     },
     seen: ["search("],
+    native: /^(command\.palette|common\.go(Back|Forward))$/,
   },
   "session.stop": {
     action: "ConversationStop",

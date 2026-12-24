@@ -7,6 +7,7 @@ use codepuppy_workspace::LayoutChange;
 use super::shell::arrange_columns;
 use super::*;
 use crate::navigation::FIRST_PAGE;
+use crate::shell::SystemAsk;
 
 impl HostCore {
     /// Switches `window` to `surface`; a native preview view follows its mode. The workspace opens beside
@@ -284,10 +285,10 @@ impl DesktopHost {
                 let opened = self.open_window_with(FIRST_PAGE, locale, None).window();
                 self.core.borrow_mut().keep_unsaved_scheme(window, opened);
             }
-            CommandRoute::NewChat => {
-                self.set_surface(window, Surface::Conversation);
-                return self.go_to_chat_in(window, None, None);
-            }
+            CommandRoute::NewChat => return self.go_to_new_chat(window),
+            CommandRoute::Trail(step) => return self.go_along(window, step),
+            CommandRoute::Zoom(step) => self.core.borrow_mut().zoom(step),
+            CommandRoute::FullScreen => self.core.borrow_mut().windows.ask_system(window, SystemAsk::FullScreen),
         }
         Ok(())
     }

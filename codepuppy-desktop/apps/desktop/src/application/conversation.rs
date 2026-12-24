@@ -398,12 +398,15 @@ impl HostCore {
     pub(super) fn chat_gone(&mut self, session: SessionId) {
         self.kernel.redraw();
         for window in self.windows.ids() {
-            if let Some(chat) = self.windows.get_mut(&window).and_then(|state| state.chat.as_mut())
-                && chat.session.as_ref() == Some(&session)
-            {
-                chat.session = None;
+            if self.chat_session(window).as_ref() == Some(&session) {
+                self.chat_becomes(window, None);
             }
         }
+        self.unlist_chat(session);
+    }
+
+    /// Takes the chat `session` off the list of the chats.
+    pub(super) fn unlist_chat(&mut self, session: SessionId) {
         self.conversation.session.apply(codepuppy_session::Command::ChatGone { session }).ok();
     }
 
@@ -637,8 +640,8 @@ impl HostCore {
         Ok(())
     }
 
-    /// Asks for the history of `session` when this host shows nothing of it yet, or could not read it
-    /// before. The engine holds it: one that does not run is started for it, off the frame. `window`
+    /// Asks for the history of `session` when this host shows nothing of it yet, could not read it before, or
+    /// heard that the chat is gone. The engine holds it: one that does not run is started for it, off the frame. `window`
     /// is told when it cannot be read.
     pub(super) fn open_history(&mut self, window: WindowId, session: &SessionId) -> Result<(), HostError> {
         if let Some(chat) = self.windows.get(&window).and_then(|state| state.chat.as_ref()) {
@@ -647,12 +650,9 @@ impl HostCore {
             // Opening a chat cannot fail.
             self.conversation.session.apply(opened).ok();
         }
-        let shown = self
-            .conversation
-            .session
-            .snapshot()
-            .timeline(session)
-            .is_some_and(|timeline| !timeline.awaiting_snapshot())
+        let snapshot = self.conversation.session.snapshot();
+        let shown = snapshot.timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot())
+            && !snapshot.is_gone(session)
             && !self.server.is_awaited(session);
         if shown || self.server.engine().is_none() {
             return Ok(());

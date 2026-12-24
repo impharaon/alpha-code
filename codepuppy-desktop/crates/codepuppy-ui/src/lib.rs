@@ -51,7 +51,7 @@ pub mod host {
     // Draws a runtime without a window into a picture, for the tools that compare pages.
     pub use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
     // Dialogs, the share sheet and the events `system` puts into words.
-    pub use rune::{FileDialogOptions, PowerEvent, Share};
+    pub use rune::{AboutPanel, FileDialogOptions, PowerEvent, Share};
     // What the frame of a window is put together from.
     pub use rune::{Titlebar, col};
 }

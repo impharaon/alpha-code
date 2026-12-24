@@ -4,7 +4,9 @@ use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{CommandRegistry, I18nCatalog};
 
 use super::*;
+use crate::bindings::gone;
 use crate::bindings::sidebar::{CHATS_SHOWN, ChatList, Projects};
+use crate::navigation::TrailStep;
 
 impl HostCore {
     /// What stands left of the page of `state`.
@@ -100,6 +102,27 @@ impl DesktopHost {
             SidebarTarget::Retry => return self.core.borrow_mut().retry_chats(window),
         }
         Ok(())
+    }
+
+    /// Shows a new chat in `window`, in the folder it is in.
+    pub(super) fn go_to_new_chat(&self, window: WindowId) -> Result<(), HostError> {
+        self.set_surface(window, Surface::Conversation);
+        self.go_to_chat_in(window, None, None)
+    }
+
+    /// Shows the chat `window` was in before the one it is in, or after it. Without any it stays.
+    pub(super) fn go_along(&self, window: WindowId, step: TrailStep) -> Result<(), HostError> {
+        let Some((folder, session)) = self.core.borrow_mut().stop_beside(window, step) else { return Ok(()) };
+        self.set_surface(window, Surface::Conversation);
+        self.go_to_chat_in(window, Some(folder), session)
+    }
+
+    /// Takes a press on the page that stands for a chat that is gone.
+    pub(super) fn gone_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
+        match intent {
+            UiIntent::Command(gone::HOME | gone::NEW_CHAT) => self.go_to_new_chat(window),
+            _ => Ok(()),
+        }
     }
 
     /// Shows the chat `session` in `window`, or a new one, in `folder`: the one the window is in without any.

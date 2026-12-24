@@ -641,10 +641,11 @@ impl HostCore {
             return self.history_unread(&session, ControlFailure::EngineOffline.into());
         };
         let merged = match history {
-            Ok(snapshot) => self.history_arrived(session.clone(), snapshot).map_err(|_| ControlFailure::Refused.into()),
-            Err(EngineReadError::SessionNotFound) => {
-                Err(HostError::OperationRefused(codepuppy_ui::Message::ConversationRejectedSessionGone))
+            Ok(snapshot) => {
+                let merged = self.history_arrived(session.clone(), snapshot);
+                merged.map(Some).map_err(|_| ControlFailure::Refused.into())
             }
+            Err(EngineReadError::SessionNotFound) => Ok(None),
             Err(EngineReadError::Unavailable(_) | EngineReadError::Opening) => {
                 Err(ControlFailure::EngineOffline.into())
             }
@@ -652,10 +653,14 @@ impl HostCore {
         };
         match merged {
             Ok(report) => {
-                if report.needs_another_snapshot {
+                if report.as_ref().is_some_and(|report| report.needs_another_snapshot) {
                     self.server.news.wanted.insert(session.clone());
                 }
-                self.history_read(&session);
+                if report.is_none() {
+                    // Opening it put it into the list.
+                    self.unlist_chat(session.clone());
+                }
+                self.chat_answered(&session, report.is_some());
             }
             Err(failure) => self.history_unread(&session, failure),
         }
@@ -675,10 +680,12 @@ impl HostCore {
         self.server.news.wanted.insert(session);
     }
 
-    /// The history of `session` is here. A window that was told it is not shows no failure any more.
-    fn history_read(&mut self, session: &SessionId) {
+    /// The engine answered for `session`: its history is here, or there is no such chat, and then the page of
+    /// the windows that went there says so. One that was told of a failed read shows no failure any more.
+    fn chat_answered(&mut self, session: &SessionId, is_there: bool) {
         for (window, told) in self.server.news.opened.remove(session).unwrap_or_default() {
             self.windows.take_back(window, told);
+            self.chat_is_there(window, session, is_there);
         }
     }
 
@@ -1282,21 +1289,21 @@ mod tests {
                 let core = host.core.borrow();
                 core.conversation.snapshot().timeline(&session(id)).map_or(0, |timeline| timeline.messages().len())
             };
+            let misses = |window| host.core.borrow().windows.get(&window).unwrap().misses_chat();
             for (answer, said) in [
-                (
-                    Err(EngineReadError::SessionNotFound),
-                    HostError::OperationRefused(codepuppy_ui::Message::ConversationRejectedSessionGone),
-                ),
-                (Err(EngineReadError::Malformed), ControlFailure::Refused.into()),
+                // The page itself says that the chat is gone.
+                (Err(EngineReadError::SessionNotFound), None),
+                (Err(EngineReadError::Malformed), Some(ControlFailure::Refused.into())),
                 (
                     Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(AmbiguousCause::Timeout))),
-                    ControlFailure::EngineOffline.into(),
+                    Some(ControlFailure::EngineOffline.into()),
                 ),
             ] {
                 engine.histories.lock().unwrap().push_back(answer);
                 open(&host, window, id);
                 settle(&host);
-                assert_eq!((shown(), host.job_error(window)), (0, Some(said)), "{id}");
+                assert_eq!((shown(), host.job_error(window)), (0, said), "{id}");
+                assert_eq!([window, other].map(misses), [true, false], "{id}: until it is there, it is gone");
                 assert_eq!(host.job_error(other), None, "{id}: nobody asked for it there");
                 assert!(engine.histories.lock().unwrap().is_empty(), "{id}: it was read again");
             }

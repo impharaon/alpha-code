@@ -138,6 +138,8 @@ pub struct PageSlot<'a> {
     pub body: El,
     /// It is drawn on the grey of the settings.
     pub is_subtle: bool,
+    /// It has the whole place and sets its margins itself.
+    pub is_whole: bool,
 }
 
 /// A column beside the page.
@@ -425,6 +427,8 @@ where
 fn page(page: PageSlot<'_>, theme: &DesktopTheme) -> El {
     let place = col().key(BODY_KEY).role("main").grow(1.0).min_w(0.0).h_full();
     let place = if page.is_subtle { place.fill(colours(theme).subtle.color()) } else { place };
+    let body = col().w_full();
+    let body = if page.is_whole { body } else { body.max_w(PAGE_WIDTH).px(40.0).pt(32.0).pb(48.0) };
     place.child(
         col()
             .key(viewport_key(BODY_KEY, page.key))
@@ -433,7 +437,7 @@ fn page(page: PageSlot<'_>, theme: &DesktopTheme) -> El {
             .min_h(0.0)
             .items_center()
             .scroll(ScrollSpec::default())
-            .child(col().w_full().max_w(PAGE_WIDTH).px(40.0).pt(32.0).pb(48.0).child(page.body)),
+            .child(body.child(page.body)),
     )
 }
 

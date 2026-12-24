@@ -286,6 +286,11 @@ impl WindowState {
         }
     }
 
+    /// Whether the window went to a chat the engine does not have.
+    pub(crate) fn misses_chat(&self) -> bool {
+        self.parts.shell().misses(self.chat.as_ref().and_then(|chat| chat.session.as_ref()))
+    }
+
     /// The chat of the window returns to the new-chat slot.
     pub(crate) fn leave_session(&mut self) {
         if let Some(chat) = self.chat.as_mut() {

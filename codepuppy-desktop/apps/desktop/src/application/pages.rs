@@ -6,6 +6,7 @@ use super::*;
 use feature_conversation::SubmissionState;
 
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
+use crate::bindings::gone;
 use crate::windows::PresentedWorkspace;
 
 /// A place of the window frame.
@@ -81,6 +82,7 @@ impl HostCore {
     fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>) -> Option<Node> {
         let Drawing { window, state, settings, models, .. } = *drawing;
         Some(match surface {
+            Surface::Conversation if state.misses_chat() => gone::view(),
             Surface::Conversation => {
                 let props = self.conversation_props(window, state);
                 let is_home = props.session.is_none()
@@ -128,6 +130,7 @@ impl DesktopHost {
     /// Takes a press on the page `surface`.
     fn take_on_page(&self, window: WindowId, surface: Surface, intent: UiIntent) -> Result<(), HostError> {
         match surface {
+            Surface::Conversation if gone::is_of(&intent) => self.gone_intent(window, intent),
             Surface::Conversation => self.conversation_intent(window, intent),
             Surface::Models => self.models_intent(window, intent),
             Surface::Workspace => self.workspace_intent(window, intent),

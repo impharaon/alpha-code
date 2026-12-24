@@ -5,13 +5,14 @@
 use codepuppy_storage::AppStateFileStore;
 use codepuppy_ui::Columns;
 use codepuppy_workspace::LayoutChange::{self, ResizeSidebar};
-use codepuppy_workspace::SidebarLayoutV1;
+use codepuppy_workspace::{SidebarLayoutV1, ZoomStep};
 
 use super::workspace::store_app_state;
 use super::*;
 use crate::bindings::dialog::{ChatDialog, ChatQuestion};
 use crate::bindings::sidebar::{CHATS_SHOWN, chat_key};
 use crate::bindings::status::done;
+use crate::navigation::{Trail, TrailStep};
 use crate::shell::SystemAsk;
 
 /// How long the clock on the wall is taken to stay as far ahead of UTC as it was.
@@ -35,6 +36,9 @@ pub(super) struct ShellScope {
     minute: i64,
 }
 
+/// Where a chat is, or a new one.
+type Stop = (CanonicalDirectory, Option<SessionId>);
+
 /// What one window has open in its frame.
 #[derive(Default)]
 pub(crate) struct ShellWindow {
@@ -47,6 +51,10 @@ pub(crate) struct ShellWindow {
     toast: Option<(Message, MonotonicInstant)>,
     /// Where the window was before it went to the settings.
     before_settings: Option<Surface>,
+    /// The chats it was in.
+    trail: Trail<Stop>,
+    /// The chat it went to last that the engine does not have.
+    missing: Option<SessionId>,
 }
 
 impl WindowPart for ShellWindow {}
@@ -58,6 +66,11 @@ impl ShellWindow {
 
     pub(crate) const fn dialog(&self) -> Option<&ChatDialog> {
         self.dialog.as_ref()
+    }
+
+    /// Whether the engine does not have the chat `session` the window went to.
+    pub(crate) fn misses(&self, session: Option<&SessionId>) -> bool {
+        self.missing.is_some() && self.missing.as_ref() == session
     }
 
     pub(crate) fn toast(&self) -> Option<Message> {
@@ -131,6 +144,11 @@ pub(super) fn arrange_columns(layout: &SidebarLayoutV1, columns: &mut Columns) {
 }
 
 impl DesktopHost {
+    /// How large every window is drawn: 1 is as it was made.
+    pub(crate) fn zoom(&self) -> f32 {
+        f32::from(self.core.borrow().shell.layout.zoom_percent()) / 100.0
+    }
+
     /// The clipboard took what was said in a chat, or not.
     pub(crate) fn chat_copied(&self, window: WindowId, is_copied: bool) {
         let mut core = self.core.borrow_mut();
@@ -164,9 +182,14 @@ impl HostCore {
         Ok(())
     }
 
-    /// The data root was emptied, and with it how the windows were arranged.
+    /// The data root was emptied, and with it how the windows were arranged and the chats they were in.
     pub(super) fn arrangement_cleared(&mut self) {
         self.shell.cleared();
+        for window in self.windows.ids() {
+            if let Some(part) = self.own::<ShellScope>().window(window) {
+                part.trail = Trail::default();
+            }
+        }
         self.shell_effect(ShellEffect::Arranged).ok();
     }
 
@@ -187,6 +210,57 @@ impl HostCore {
         self.shell.unwritten.push(change);
         self.write_arrangement();
         self.kernel.redraw();
+    }
+
+    /// Draws every window one step larger or smaller.
+    pub(super) fn zoom(&mut self, step: ZoomStep) {
+        let percent = self.shell.layout.zoomed(step);
+        if percent != self.shell.layout.zoom_percent() {
+            self.arrange(LayoutChange::Zoom(percent));
+        }
+    }
+
+    /// Where the chat of `window` is.
+    fn stop_of(&self, window: WindowId) -> Option<Stop> {
+        let chat = self.windows.get(&window)?.chat.as_ref()?;
+        Some((chat.directory.clone(), chat.session.clone()))
+    }
+
+    /// Keeps where `window` is.
+    fn follow_trail(&mut self, window: WindowId) {
+        let Some(here) = self.stop_of(window) else { return };
+        if let Some(part) = self.own::<ShellScope>().window(window) {
+            part.trail.follow(here);
+        }
+    }
+
+    /// The chat `window` was in before the one it is in, or after it.
+    pub(super) fn stop_beside(&mut self, window: WindowId, step: TrailStep) -> Option<Stop> {
+        self.follow_trail(window);
+        self.own::<ShellScope>().window(window)?.trail.step(step)
+    }
+
+    /// The chat `window` is in became `session` without anybody going there: a new chat has begun, or the one
+    /// it showed was deleted. The way back leads past that.
+    pub(super) fn chat_becomes(&mut self, window: WindowId, session: Option<SessionId>) {
+        self.follow_trail(window);
+        if let Some(chat) = self.windows.get_mut(&window).and_then(|state| state.chat.as_mut()) {
+            chat.session = session;
+        }
+        let Some(here) = self.stop_of(window) else { return };
+        if let Some(part) = self.own::<ShellScope>().window(window) {
+            part.trail.stay(here);
+        }
+    }
+
+    /// The engine has the chat `session` that `window` went to, or does not.
+    pub(super) fn chat_is_there(&mut self, window: WindowId, session: &SessionId, is_there: bool) {
+        let mut own = self.own::<ShellScope>();
+        let Some(part) = own.window(window) else { return };
+        if part.misses(Some(session)) == is_there {
+            part.missing = (!is_there).then(|| session.clone());
+            self.windows.redraw(window);
+        }
     }
 
     /// Hands the changes of the arrangement to the lane that writes them; what it does not take is offered
@@ -243,6 +317,7 @@ impl HostCore {
         }
         self.write_arrangement();
         for window in self.windows.ids() {
+            self.follow_trail(window);
             self.reveal_chat(window);
             self.take_toast_away(window);
         }

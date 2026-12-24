@@ -3,13 +3,14 @@
 
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_ui::{Column, Command};
+use codepuppy_workspace::ZoomStep;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{FeatureAction as ModelsAction, PickerAction};
 use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::FeatureAction as WorkspaceAction;
 
-use crate::navigation::Surface;
+use crate::navigation::{Surface, TrailStep};
 
 /// Where a command goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +41,12 @@ pub enum CommandRoute {
     NewWindow,
     /// Go to a new chat in the folder the window is in.
     NewChat,
+    /// Go along the chats the window was in.
+    Trail(TrailStep),
+    /// Draw every window larger or smaller.
+    Zoom(ZoomStep),
+    /// Take the window full screen, or bring it back.
+    FullScreen,
 }
 
 /// The route of `command`.
@@ -78,6 +85,12 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::ApprovalDismiss => CommandRoute::CollapseApproval,
         Command::WindowNew => CommandRoute::NewWindow,
         Command::SessionNew => CommandRoute::NewChat,
+        Command::GoBack => CommandRoute::Trail(TrailStep::Back),
+        Command::GoForward => CommandRoute::Trail(TrailStep::Forward),
+        Command::ZoomReset => CommandRoute::Zoom(ZoomStep::Reset),
+        Command::ZoomIn => CommandRoute::Zoom(ZoomStep::In),
+        Command::ZoomOut => CommandRoute::Zoom(ZoomStep::Out),
+        Command::FullScreen => CommandRoute::FullScreen,
     }
 }
 

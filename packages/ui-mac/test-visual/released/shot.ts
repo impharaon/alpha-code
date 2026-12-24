@@ -65,6 +65,8 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   delete: { go: inChatMenu("删除"), sees: ["删除这个对话?"] },
   search: { go: search(""), sees: ["快捷操作"] },
   "search-found": { go: search("notes"), sees: ["项目文件"] },
+  gone: { go: (view) => view.getByText("把周报改成三段", { exact: true }).first().click(), sees: ["这个对话已不存在", "新建对话"] },
+  zoomed: { go: openChat, sees: ["输入法可以组字", "DeepSeek V4 Flash"] },
 }
 
 const wanted = PAGES[page ?? ""]
@@ -75,6 +77,9 @@ if (!wanted || (look !== "light" && look !== "dark") || !out || rest.length) {
 
 /** 与正式版窗口的出厂尺寸相同(src/main/windows.ts createMainWindow),原生端截图用同一个。 */
 const SIZE = { width: 1280, height: 800 }
+/** 放大一档就是主进程的 setZoomFactor(1.2):窗口里的点数变少、像素变密,图片大小不变。 */
+const ZOOM = page === "zoomed" ? 1.2 : 1
+const VIEWPORT = { width: Math.round(SIZE.width / ZOOM), height: Math.round(SIZE.height / ZOOM) }
 
 // 按发布构建来:开发才有的浮层(MAP)不进画面。
 process.env.NODE_ENV = "production"
@@ -93,7 +98,7 @@ const server = await createServer({
 await server.listen()
 const browser = await launch()
 try {
-  const context = await browser.newContext({ viewport: SIZE, deviceScaleFactor: 2, locale: "zh-CN", timezoneId: "Asia/Shanghai", colorScheme: look })
+  const context = await browser.newContext({ viewport: VIEWPORT, deviceScaleFactor: 2 * ZOOM, locale: "zh-CN", timezoneId: "Asia/Shanghai", colorScheme: look })
   // 产品自己的请求都由 world.ts 接住;漏网的一律不出这台机器。
   await context.route((url) => url.hostname !== "127.0.0.1", (route) => route.abort())
   // 钟停在原生端测试用的同一刻(codepuppy-desktop/tests/support/entrypoints.rs 的 NOW),画面不随运行的日子变。
@@ -129,7 +134,7 @@ try {
     await wanted.go?.(view)
     for (const text of wanted.sees) await view.getByText(text).or(view.getByPlaceholder(text)).filter({ visible: true }).first().waitFor({ timeout: 15_000 })
     // 指针移到窗口边上:画面不带悬停态。
-    await view.mouse.move(SIZE.width / 2, 2)
+    await view.mouse.move(VIEWPORT.width / 2, 2)
     await view.waitForTimeout(800)
   } catch (error) {
     await report()

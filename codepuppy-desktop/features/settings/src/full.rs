@@ -1194,6 +1194,12 @@ const fn shortcut_row_key(command: Command) -> &'static str {
         Command::ModelsCustomAdd => "settings/keybind-models-custom-add",
         Command::WindowNew => "settings/keybind-window-new",
         Command::SessionNew => "settings/keybind-session-new",
+        Command::GoBack => "settings/keybind-go-back",
+        Command::GoForward => "settings/keybind-go-forward",
+        Command::ZoomReset => "settings/keybind-zoom-reset",
+        Command::ZoomIn => "settings/keybind-zoom-in",
+        Command::ZoomOut => "settings/keybind-zoom-out",
+        Command::FullScreen => "settings/keybind-full-screen",
     }
 }
 

@@ -842,6 +842,12 @@ messages! {
     ShellSave = "shell.save" { zh: "保存", en: "Save" }
     ShellBack = "shell.back" { zh: "返回", en: "Back" }
     ShellSearch = "shell.search" { zh: "搜索…", en: "Search…" }
+    ShellGoneTitle = "shell.gone.title" { zh: "这个对话已不存在", en: "This chat no longer exists" }
+    ShellGoneDetail = "shell.gone.detail" {
+        zh: "它可能已被删除,或在另一台引擎上。",
+        en: "It may have been deleted, or it is on another engine."
+    }
+    ShellGoneHome = "shell.gone.home" { zh: "回到首页", en: "Go to home" }
     PaletteTitle = "palette.title" { zh: "搜索与命令", en: "Search and commands" }
     PaletteHint = "palette.hint" {
         zh: "搜索对话、文件、扩展、设置与操作",
@@ -947,12 +953,24 @@ messages! {
     CommandWindowNew = "command.window.new" { zh: "新建窗口", en: "New Window" }
     CommandSidebarToggle = "command.sidebar.toggle" { zh: "显示或隐藏左栏", en: "Show or hide the left sidebar" }
     CommandRailToggle = "command.rail.toggle" { zh: "显示或隐藏右栏", en: "Show or hide the right sidebar" }
+    CommandGoBack = "command.go.back" { zh: "后退", en: "Back" }
+    CommandGoForward = "command.go.forward" { zh: "前进", en: "Forward" }
+    CommandZoomReset = "command.zoom.reset" { zh: "实际大小", en: "Actual Size" }
+    CommandZoomIn = "command.zoom.in" { zh: "放大", en: "Zoom In" }
+    CommandZoomOut = "command.zoom.out" { zh: "缩小", en: "Zoom Out" }
+    CommandFullScreen = "command.full-screen" { zh: "切换全屏显示", en: "Toggle Full Screen" }
 
     // ── native menus ────────────────────────────────────────────────────────────────────
     MenuFile = "menu.file" { zh: "文件", en: "File" }
     MenuEdit = "menu.edit" { zh: "编辑", en: "Edit" }
     MenuView = "menu.view" { zh: "视图", en: "View" }
     MenuWindow = "menu.window" { zh: "窗口", en: "Window" }
+    MenuAbout = "menu.app.about" { zh: "关于 Code Puppy", en: "About Code Puppy" }
+    MenuServices = "menu.app.services" { zh: "服务", en: "Services" }
+    MenuHide = "menu.app.hide" { zh: "隐藏 Code Puppy", en: "Hide Code Puppy" }
+    MenuHideOthers = "menu.app.hide-others" { zh: "隐藏其他", en: "Hide Others" }
+    MenuShowAll = "menu.app.show-all" { zh: "全部显示", en: "Show All" }
+    MenuQuit = "menu.app.quit" { zh: "退出 Code Puppy", en: "Quit Code Puppy" }
     EditUndo = "menu.edit.undo" { zh: "撤销", en: "Undo" }
     EditRedo = "menu.edit.redo" { zh: "重做", en: "Redo" }
     EditCut = "menu.edit.cut" { zh: "剪切", en: "Cut" }
@@ -960,6 +978,8 @@ messages! {
     EditPaste = "menu.edit.paste" { zh: "粘贴", en: "Paste" }
     EditSelectAll = "menu.edit.select-all" { zh: "全选", en: "Select All" }
     WindowMinimize = "menu.window.minimize" { zh: "最小化", en: "Minimize" }
+    WindowMaximize = "menu.window.maximize" { zh: "最大化", en: "Maximize" }
+    WindowAllToFront = "menu.window.all-to-front" { zh: "前置全部窗口", en: "Bring All to Front" }
     WindowClose = "menu.window.close" { zh: "关闭窗口", en: "Close Window" }
 
     // ── words of the components ─────────────────────────────────────────────────────────

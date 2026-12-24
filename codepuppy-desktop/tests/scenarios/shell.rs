@@ -22,6 +22,7 @@ mod wave2;
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_desktop::bindings::dialog::{CANCEL_KEY, CONFIRM_KEY, NAME_KEY};
+use codepuppy_desktop::bindings::gone::{GONE_KEY, HOME_KEY, NEW_KEY};
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::sidebar::{
     ARCHIVED_KEY, NEW_CHAT_KEY, RETRY_KEY, SEARCH_KEY, chat_key, chat_part_key, project_key, project_part_key,
@@ -30,13 +31,13 @@ use codepuppy_desktop::bindings::status::{GREETING_KEY, WINDOW_ERROR_KEY};
 use codepuppy_desktop::navigation::FIRST_PAGE;
 use codepuppy_desktop::windows::WINDOW_SIZE;
 use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell, headless_smoke, parse_arguments};
-use codepuppy_ui::Locale;
 use codepuppy_ui::components::{menu_item_key, palette_row_key};
 use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_EDGE_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY,
     TITLE_BAR_KEY, TITLE_KEY,
 };
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::{Command, Locale};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
 use feature_settings::SettingsSectionTab;
@@ -427,6 +428,140 @@ fn the_search_opens_a_file_beside_the_chat() {
     key(&mut rt, Key::Enter, Mods::NONE);
     until(&mut rt, "the file beside the chat", |rt| shows_words(rt, "Everything of this week"));
     assert!(element(&rt, RAIL_KEY).is_some() && host.shows(id_of(&rt), Surface::Conversation));
+}
+
+/// Back and forward lead through the chats the window was in, whatever folder each is in. A chat that was
+/// deleted meanwhile says so on its page, with a way on.
+#[test]
+fn back_and_forward_lead_through_the_chats_of_the_window() {
+    let (world, (shop, notes), _roots) = world_with_projects("shell-trail", 2);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
+    let start = world.directory();
+    let is_in = |rt: &Runtime<WindowShell>, folder: &CanonicalDirectory, id: Option<&str>| {
+        let shown = host.chat(id_of(rt)).unwrap();
+        (&shown.directory, shown.session.as_ref().map(SessionId::as_str)) == (folder, id)
+    };
+    for (id, words) in [("ses_shop0", "About Shop 0"), ("ses_notes", "About Minutes of Monday")] {
+        press(&mut rt, &chat(id));
+        until(&mut rt, words, |rt| shows(rt, words));
+    }
+    let go = |rt: &mut Runtime<WindowShell>, command| {
+        host.run_command(id_of(rt), command).unwrap();
+        refresh(rt);
+    };
+
+    // They are commands of the search, on every page.
+    press(&mut rt, Surface::Settings.tab_key());
+    search(&mut rt, "back");
+    let back = found(&rt).iter().position(|name| name == "Back").expect("the way back");
+    press(&mut rt, &found_row(back));
+    until(&mut rt, "the chat before", |rt| is_in(rt, &shop, Some("ses_shop0")));
+    assert!(host.shows(id_of(&rt), Surface::Conversation));
+    for _ in 0..2 {
+        go(&mut rt, Command::GoBack);
+        until(&mut rt, "where it began, and no further", |rt| is_in(rt, &start, None));
+    }
+    for (folder, id) in [(&shop, "ses_shop0"), (&notes, "ses_notes"), (&notes, "ses_notes")] {
+        go(&mut rt, Command::GoForward);
+        until(&mut rt, id, |rt| is_in(rt, folder, Some(id)));
+    }
+
+    // Another chat ends what was ahead.
+    go(&mut rt, Command::GoBack);
+    until(&mut rt, "the chat before", |rt| is_in(rt, &shop, Some("ses_shop0")));
+    press(&mut rt, &chat("ses_shop1"));
+    go(&mut rt, Command::GoForward);
+    assert!(is_in(&rt, &shop, Some("ses_shop1")));
+    go(&mut rt, Command::GoBack);
+    assert!(is_in(&rt, &shop, Some("ses_shop0")));
+
+    choose(&mut rt, &actions("ses_shop1"), "Delete");
+    press(&mut rt, CONFIRM_KEY);
+    go(&mut rt, Command::GoForward);
+    until(&mut rt, "the page of a chat that is gone", |rt| element(rt, GONE_KEY).is_some());
+    assert!(shows_words(&rt, "This chat no longer exists") && !shows(&rt, "About Shop 1"));
+    assert!(element(&rt, COMPOSER).is_none() && element(&rt, WINDOW_ERROR_KEY).is_none());
+    assert!(element(&rt, &chat("ses_shop1")).is_none(), "going back to it does not list it again");
+    assert_eq!(text_of(&rt, TITLE_KEY).as_deref(), Some(""), "there is nothing to name");
+    press(&mut rt, HOME_KEY);
+    assert!(element(&rt, GREETING_KEY).is_some() && element(&rt, GONE_KEY).is_none());
+    go(&mut rt, Command::GoBack);
+    until(&mut rt, "it is still gone", |rt| element(rt, GONE_KEY).is_some());
+    press(&mut rt, NEW_KEY);
+    assert!(is_in(&rt, &shop, None) && element(&rt, GREETING_KEY).is_some());
+    press(&mut rt, &chat("ses_shop0"));
+    until(&mut rt, "a chat that is there", |rt| shows(rt, "About Shop 0"));
+    world.nothing_left_this_computer();
+}
+
+/// A new chat and what it became are one place, and a chat that is deleted while it is shown is none.
+#[test]
+fn a_chat_that_begins_or_ends_is_no_step_of_the_way_back() {
+    let world = World::new("shell-trail-new");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    ready_to_chat(&world, &mut rt, "sam");
+    let session = |rt: &Runtime<WindowShell>| host.chat(id_of(rt)).unwrap().session;
+    let go = |rt: &mut Runtime<WindowShell>, command| {
+        host.run_command(id_of(rt), command).unwrap();
+        refresh(rt);
+    };
+    let mut plans = Vec::new();
+    for text in ["The first plan", "The second plan"] {
+        go(&mut rt, Command::SessionNew);
+        send(&world, &mut rt, text);
+        plans.push(session(&rt).expect("it has begun"));
+    }
+    go(&mut rt, Command::GoBack);
+    assert_eq!(session(&rt).as_ref(), Some(&plans[0]));
+    go(&mut rt, Command::GoBack);
+    assert_eq!(session(&rt).as_ref(), Some(&plans[0]), "the new chat it was is no place of its own");
+    go(&mut rt, Command::GoForward);
+    choose(&mut rt, &chat_part_key(&plans[1], "menu"), "Delete");
+    press(&mut rt, CONFIRM_KEY);
+    assert_eq!(session(&rt), None);
+    go(&mut rt, Command::GoBack);
+    assert_eq!(session(&rt).as_ref(), Some(&plans[0]), "the deleted one is not on the way");
+}
+
+/// The size goes in steps for every window and stays over a restart; the window goes full screen and comes back.
+#[test]
+fn every_window_is_drawn_larger_and_one_goes_full_screen() {
+    let world = World::new("shell-zoom");
+    let host = world.start();
+    let two = |host: &DesktopHost| [Surface::Conversation, Surface::Settings].map(|page| window(host, page, 1200.0));
+    let right = |rt: &mut Runtime<WindowShell>| {
+        refresh(rt);
+        edges(rt, BODY_KEY)[2] + 4.0
+    };
+    let mut windows = two(&host);
+    let shift = Mods::CMD.union(Mods::SHIFT);
+    for (pressed, mods, width) in [
+        ('=', Mods::CMD, 1000.0),
+        ('+', shift, 1200.0 / 1.4),
+        ('-', Mods::CMD, 1000.0),
+        ('0', Mods::CMD, 1200.0),
+        ('-', Mods::CMD, 1500.0),
+        ('0', Mods::CMD, 1200.0),
+        ('=', Mods::CMD, 1000.0),
+    ] {
+        key(&mut windows[0], Key::Command(pressed), mods);
+        let drawn = windows.each_mut().map(right);
+        assert!(drawn.iter().all(|drawn| (drawn - width).abs() < 0.6), "{pressed}: {drawn:?} instead of {width}");
+    }
+    let asked = |rt: &mut Runtime<WindowShell>| rt.take_full_screen_request().map(|asked| format!("{asked:?}"));
+    key(&mut windows[0], Key::Command('f'), Mods::CMD.union(Mods::CTRL));
+    refresh(&mut windows[0]);
+    assert_eq!(windows.each_mut().map(asked), [Some(String::from("Toggle")), None]);
+    drop(windows);
+    host.shutdown(END);
+    drop(host);
+
+    let host = world.start();
+    let mut windows = two(&host);
+    until(&mut windows[1], "the size it had", |rt| (edges(rt, BODY_KEY)[2] - 996.0).abs() < 0.6);
 }
 
 /// A text takes the keys that write in it, the space bar and Return as well, before they press anything. What

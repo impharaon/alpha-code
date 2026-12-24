@@ -23,6 +23,7 @@ struct Window {
     sidebar: Option<f32>,
     rail: Option<f32>,
     has_notice: bool,
+    is_whole: bool,
     intents: Vec<FrameIntent>,
 }
 
@@ -34,6 +35,7 @@ impl Window {
             sidebar: Some(248.0),
             rail: None,
             has_notice: false,
+            is_whole: false,
             intents: Vec::new(),
         }
     }
@@ -67,7 +69,7 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         rail_toggle: Some(RailToggle { key: "nav/workspace", label: "Rail", is_open: window.rail.is_some() }),
         // A sidebar scrolls by itself, between its head and its foot.
         sidebar: window.sidebar.map(|width| column(sidebar(rows("sidebar")), width, "Left", "Resize left")),
-        page: PageSlot { key: window.mode, body: rows("page"), is_subtle: false },
+        page: PageSlot { key: window.mode, body: rows("page"), is_subtle: false, is_whole: window.is_whole },
         rail: window.rail.map(|width| column(rows("rail"), width, "Right", "Resize right")),
         notice: window.has_notice.then(|| NoticeSlot {
             body: text("It failed").key("notice/text"),
@@ -249,4 +251,17 @@ fn a_notice_stands_in_the_corner_until_it_is_closed() {
     assert!(shown(&rt, "notice/text").is_some());
     press(&mut rt, NOTICE_CLOSE_KEY);
     assert_eq!(rt.state.intents, [FrameIntent::NoticeClosed]);
+}
+
+/// A page stands within the margins of all pages; one that has the whole place begins where that does.
+#[test]
+fn a_page_has_the_margins_of_all_pages_or_its_own() {
+    let first_row = |is_whole| {
+        let rt = runtime(Window { is_whole, ..Window::new() });
+        let ([left, top, ..], [x, y, ..]) = (rect(&rt, BODY_KEY), rect(&rt, "page/row-0"));
+        (x - left, y - top)
+    };
+    assert_eq!(first_row(true), (0.0, 0.0));
+    let (left, top) = first_row(false);
+    assert!(left >= 40.0 && top == 32.0, "{left} {top}");
 }

@@ -157,7 +157,7 @@ pub fn extensions<'a>(installed: impl Iterator<Item = &'a LedgerPackage>, catalo
 }
 
 /// The commands the search offers, by the names it has for them.
-const COMMANDS: [(Command, Message); 9] = [
+const COMMANDS: [(Command, Message); 11] = [
     (Command::ConversationStop, Message::ConversationStop),
     (Command::SessionNew, Message::ConversationNew),
     (Command::WorkspaceChoose, Message::PaletteOpenProject),
@@ -167,6 +167,8 @@ const COMMANDS: [(Command, Message); 9] = [
     (Command::SurfaceConversation, Message::PaletteToChat),
     (Command::SurfaceCustomization, Message::PaletteToExtensions),
     (Command::SurfaceAutomations, Message::PaletteToAutomations),
+    (Command::GoBack, Message::CommandGoBack),
+    (Command::GoForward, Message::CommandGoForward),
 ];
 
 /// The commands that `can_run` now, each with its shortcut.

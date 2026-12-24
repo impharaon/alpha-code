@@ -47,11 +47,17 @@ impl HostCore {
             surface => surface.label(),
         });
         match surface.mode() {
+            SurfaceMode::Chat if shows_no_chat(state) => String::new(),
             SurfaceMode::Settings => format!("{} › {page}", catalog.text(Message::SettingsTitle)),
             SurfaceMode::Chat => self.chat_title(state).unwrap_or_else(|| page.to_owned()),
             SurfaceMode::Extensions | SurfaceMode::Automations => page.to_owned(),
         }
     }
+}
+
+/// Whether the page of `state` stands for a chat that is gone.
+fn shows_no_chat(state: &WindowState) -> bool {
+    state.summary.surface == Surface::Conversation && state.misses_chat()
 }
 
 /// The trees of one window by the place each stands in.
@@ -94,6 +100,8 @@ pub(crate) struct OpenFrame {
     pub(crate) summary: WindowSummary,
     pub(crate) theme: DesktopTheme,
     pub(crate) title: String,
+    /// The page has the whole place beside the columns.
+    pub(crate) is_whole: bool,
     /// What the avatar shows and is read as.
     pub(crate) account: (String, String),
     pub(crate) columns: Columns,
@@ -125,6 +133,7 @@ impl DesktopHost {
         let ui = ui_value(&settings);
         let places = core.places(window);
         let title = core.windows.get(&window).map(|state| core.title(state));
+        let is_whole = core.windows.get(&window).is_some_and(shows_no_chat);
         let locale = core.windows.get(&window).map_or(core.kernel.locale, |state| state.summary.locale);
         let account = core.avatar(locale);
         let generation = core.kernel.generation;
@@ -163,7 +172,7 @@ impl DesktopHost {
         state.rendered_generation = generation;
         state.is_changed = false;
         let (title, columns, places) = (title.unwrap_or_default(), state.columns, places.nodes);
-        Frame::Open(Box::new(OpenFrame { summary, theme, title, account, columns, places, account_epoch }))
+        Frame::Open(Box::new(OpenFrame { summary, theme, title, is_whole, account, columns, places, account_epoch }))
     }
 }
 

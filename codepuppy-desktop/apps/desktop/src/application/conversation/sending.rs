@@ -120,10 +120,8 @@ impl HostCore {
             self.kernel.redraw();
             self.conversation.waiting.iter_mut().for_each(|send| send.prepared.follow(&started));
             let StartedChat { slot, session } = started;
-            if self.draft_key(slot.window).as_ref() == Some(&slot)
-                && let Some(chat) = self.windows.get_mut(&slot.window).and_then(|state| state.chat.as_mut())
-            {
-                chat.session = Some(session);
+            if self.draft_key(slot.window).as_ref() == Some(&slot) {
+                self.chat_becomes(slot.window, Some(session));
             }
         }
     }

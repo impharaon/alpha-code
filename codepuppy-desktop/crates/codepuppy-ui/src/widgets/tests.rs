@@ -169,7 +169,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         tools: None,
         rail_toggle: None,
         sidebar: None,
-        page: PageSlot { key: shell.surface.key(), body, is_subtle: false },
+        page: PageSlot { key: shell.surface.key(), body, is_subtle: false, is_whole: false },
         rail: None,
         notice: None,
         over: Vec::new(),

@@ -115,9 +115,9 @@ impl Command {
     }
 
     /// Default chord text; empty binds nothing. Repairing settings rewrites the document, so it
-    /// is never one keystroke away unless the user binds it. Stopping an answer and answering an
-    /// approval are buttons: Escape already returns focus or collapses the approval bar, and an
-    /// answer is never one stray keystroke away.
+    /// is never one keystroke away unless the user binds it. Answering an approval is a button: Escape
+    /// already returns focus or collapses the approval bar, and an answer is never one stray keystroke
+    /// away.
     pub const fn default_keybind(self) -> &'static str {
         match self {
             Self::SurfaceConversation => "mod+1",
@@ -125,6 +125,7 @@ impl Command {
             Self::SurfaceSettings => "mod+comma",
             Self::ModelPickerToggle => "mod+shift+m",
             Self::ConversationSend => "mod+enter",
+            Self::ConversationStop => "mod+period",
             // The explicit deliveries and the read-only check are buttons; `mod+enter` follows the
             // user's follow-up preference.
             Self::ConversationSendQueue | Self::ConversationSendSteer | Self::ConversationReconcile => "",
@@ -137,7 +138,6 @@ impl Command {
             Self::WindowNew => "mod+n",
             Self::AccountSignIn
             | Self::SurfaceAccount
-            | Self::ConversationStop
             | Self::ApprovalAllowOnce
             | Self::ApprovalAllowAlways
             | Self::ApprovalDeny
@@ -541,9 +541,11 @@ mod tests {
         let five = press(Key::Command('5'), Mods::CMD);
         assert_eq!(CommandRegistry::default().lookup(&five, KeyPlatform::Linux), Some(Command::SurfaceWorkspace));
         // Answers and sign-out stay buttons.
-        for command in [Command::ApprovalAllowAlways, Command::ConversationStop, Command::AccountSignOut] {
+        for command in [Command::ApprovalAllowAlways, Command::AccountSignOut] {
             assert_eq!(command.default_keybind(), "", "{command:?}");
         }
+        let period = press(Key::Command('.'), Mods::CMD);
+        assert_eq!(CommandRegistry::default().lookup(&period, KeyPlatform::Mac), Some(Command::ConversationStop));
     }
 
     #[test]

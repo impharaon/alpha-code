@@ -153,6 +153,15 @@ pub struct StartedChat {
     pub session: SessionId,
 }
 
+/// A chat that goes back to one of its messages, or to its end again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovingChat {
+    /// The draft of the window that asked for it.
+    pub key: DraftKey,
+    /// What takes the place of that draft once the engine did it; `None` leaves it.
+    pub text: Option<String>,
+}
+
 /// Immutable view published to windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -185,6 +194,8 @@ pub struct Snapshot {
     pub chats: BTreeMap<SessionId, KnownChat>,
     /// The questions that wait for the user, oldest first, and those that waited too long.
     pub elicitations: BTreeMap<ElicitationRequestId, Elicitation>,
+    /// The chats the engine is being asked to take back or forward again.
+    pub moving: BTreeMap<SessionId, MovingChat>,
 }
 
 impl Snapshot {
@@ -353,6 +364,11 @@ pub enum Command {
     /// Stops the running turn; a second request while stopping sends nothing.
     RequestStop {
         session: SessionId,
+    },
+    /// What became of a control of [`SessionService::edit_message`] or [`SessionService::undo_edit`].
+    CheckpointAnswered {
+        session: SessionId,
+        result: Result<(), ControlFailure>,
     },
     /// These are all the chats the engine keeps in `directory`.
     ChatsListed {

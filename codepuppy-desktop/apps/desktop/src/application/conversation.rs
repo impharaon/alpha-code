@@ -182,6 +182,11 @@ impl ConversationScope {
 
     /// Keeps the outcome of `control`. A transcript nobody makes has failed: its file is sent as it is.
     fn keep_control(&mut self, control: EngineControl, result: Result<(), ControlFailure>) {
+        if let EngineControl::Revert { session, .. } | EngineControl::Unrevert { session } = &control {
+            let answered = codepuppy_session::Command::CheckpointAnswered { session: session.clone(), result };
+            // Hearing back cannot fail.
+            self.session.apply(answered).ok();
+        }
         if let (EngineControl::StartTranscript { key, .. }, Err(failure)) = (&control, result) {
             let state = TranscriptPrefetchState::Failed { reason: failure.to_string() };
             // Progress of a transcript no draft holds any more changes nothing.
@@ -202,16 +207,23 @@ impl ConversationScope {
             Err(_),
             EngineControl::Interrupt { session, .. }
             | EngineControl::SetDelivery { session, .. }
-            | EngineControl::CancelQueued { session, .. },
+            | EngineControl::CancelQueued { session, .. }
+            | EngineControl::Revert { session, .. }
+            | EngineControl::Unrevert { session },
         ) = (result, &control)
         {
             effects.raise(EngineEffect::ReadAgain(session.clone()));
         }
-        // The attachment itself says that it has no transcript; it can be sent all the same.
-        let of_transcript =
-            matches!(control, EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. });
+        let told = match (&control, result) {
+            // The attachment itself says that it has no transcript; it can be sent all the same.
+            (EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. }, _) => None,
+            (EngineControl::Revert { .. }, Err(ControlFailure::Refused | ControlFailure::Unconfirmed)) => {
+                Some(HostError::OperationRefused(Message::ConversationEditFailed))
+            }
+            _ => result.err().map(HostError::from),
+        };
         self.keep_control(control, result);
-        result.err().filter(|_| !of_transcript).map(HostError::from)
+        told
     }
 
     /// What became of `reply`. The card says itself that an answer was not taken; that there was no engine
@@ -675,6 +687,11 @@ impl HostCore {
             // What the engine waits for comes first.
             props.approval = self.upload_card(window).map(|(_, card)| card);
         }
+        if let Some(checkpoint) = props.checkpoint.as_mut() {
+            let discards = checkpoint.discards.filter(|discards| *discards > 0);
+            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
+            checkpoint.detail = discards.map(|discards| catalog.discarded_messages(discards));
+        }
         props.attachment_input.clone_from(&part.attachment_input);
         props.chats = self.past_chats(state);
         props.chats_loading = state.chat.as_ref().is_some_and(|chat| self.server.lists_chats_of(&chat.directory));
@@ -690,6 +707,15 @@ impl HostCore {
             conversation_binding::show_rows(&mut props, snapshot, &viewport, folds);
         }
         props
+    }
+
+    /// Whether the chat on the page of `window` has an answer on its way, or a message that waits to be sent.
+    pub(super) fn has_to_stop(&self, window: WindowId) -> bool {
+        let is_shown = |state: &WindowState| state.summary.surface == Surface::Conversation;
+        let session = self.chat_session(window);
+        let timeline = session.and_then(|session| self.conversation.snapshot().timeline(&session));
+        self.windows.get(&window).is_some_and(is_shown)
+            && (self.waits_to_send(window) || timeline.is_some_and(SessionTimeline::is_running))
     }
 
     /// Whether a message of the chat `window` shows waits to be sent.
@@ -776,6 +802,8 @@ impl HostCore {
 fn control_job(engine: Arc<LazyEngine>, window: Option<WindowId>, control: EngineControl) -> Job<ConversationScope> {
     let (lane, stops) = match control {
         EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. } => (LaneName::Prompt, false),
+        // The next prompt of the chat goes out behind it.
+        EngineControl::Revert { .. } | EngineControl::Unrevert { .. } => (LaneName::Prompt, false),
         EngineControl::Interrupt { .. } => (LaneName::Control, true),
         EngineControl::SetDelivery { .. } | EngineControl::CancelQueued { .. } => (LaneName::Control, false),
     };
@@ -846,8 +874,7 @@ impl DesktopHost {
                 let key = core.draft_key(window);
                 let is_taken_back = core.take_back_sends(|of| Some(of) == key.as_ref());
                 let running = |session: &SessionId| {
-                    let held = core.conversation.snapshot().timeline(session);
-                    held.is_some_and(|held| matches!(held.status(), ExecutionStatus::Running { .. }))
+                    core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running)
                 };
                 let session = core.chat_session(window);
                 if is_taken_back && !session.as_ref().is_some_and(running) {
@@ -877,6 +904,8 @@ impl DesktopHost {
                 core.kernel.redraw();
                 return core.send_control(Some(window), EngineControl::CancelQueued { session, item });
             }
+            ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
+            ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
             // A press queues the decision; its policy rule, journal and reply are written off the
             // frame and the card leaves at once.
@@ -927,6 +956,30 @@ impl DesktopHost {
             }
         };
         self.models_action(window, models_action)
+    }
+
+    /// Takes the chat of `window` back to before its message `message`, whose text the composer has then.
+    fn edit_message(&self, window: WindowId, message: &MessageId) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
+        let is_running =
+            |session| core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running);
+        let stops = key.session.as_ref().is_some_and(is_running);
+        let Some(control) = core.conversation.session.edit_message(&key, message) else { return Ok(()) };
+        if stops {
+            core.stop_computer_use();
+        }
+        core.kernel.redraw();
+        core.send_control(Some(window), control)
+    }
+
+    /// Leaves the chat of `window` as it was before one of its messages was edited.
+    fn undo_edit(&self, window: WindowId) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
+        let Some(control) = core.conversation.session.undo_edit(&key) else { return Ok(()) };
+        core.kernel.redraw();
+        core.send_control(Some(window), control)
     }
 
     /// The next prompts of the chat `window` shows go out in `tier`. A prompt that was sent keeps the one

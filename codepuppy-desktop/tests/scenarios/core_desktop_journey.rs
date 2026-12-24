@@ -518,6 +518,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         ],
         execution: HistoryExecution::Running { turn_id: Some(turn.clone()) },
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };

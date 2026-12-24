@@ -514,6 +514,48 @@ fn controls_reach_their_routes_and_report_what_became_of_them() {
     assert_eq!(outcome(&interrupt(), || error(503, "Busy")), Err(ControlFailure::Unconfirmed));
 }
 
+/// The statuses are those of `packages/server/src/handlers/session.ts`.
+#[test]
+fn a_chat_is_taken_back_once_its_turn_has_ended_and_forward_again() {
+    let session = SessionId::new("ses_1").unwrap();
+    let revert = EngineControl::Revert { session: session.clone(), message: MessageId::new("msg_1").unwrap() };
+    let unrevert = EngineControl::Unrevert { session };
+    let (stage, interrupt) = ("POST /api/session/ses_1/revert/stage", "POST /api/session/ses_1/interrupt");
+    let staged = || ok(json!({ "messageID": "msg_1", "files": [] }));
+
+    let server = LoopbackServer::start(move |request| match request.line().as_str() {
+        "DELETE /api/session/ses_1/revert" => no_content(),
+        _ => staged(),
+    });
+    let engine = external(&server);
+    assert_eq!((engine.control(&revert), engine.control(&unrevert)), (Ok(()), Ok(())));
+    assert_eq!(server.lines(), [stage, "DELETE /api/session/ses_1/revert"], "one that rests is not stopped");
+    assert_eq!(server.requests()[0].json(), json!({ "messageID": "msg_1" }));
+
+    // It works, and goes on for a while after it was told to stop.
+    let busy = Mutex::new(3);
+    let server = LoopbackServer::start(move |request| {
+        let mut busy = busy.lock().unwrap();
+        match request.line().as_str() {
+            line if line.ends_with("/interrupt") => no_content(),
+            _ if *busy > 0 => {
+                *busy -= 1;
+                error(409, "SessionBusyError")
+            }
+            _ => staged(),
+        }
+    });
+    assert_eq!(external(&server).control(&revert), Ok(()));
+    assert_eq!(server.lines(), [stage, interrupt, stage, stage, stage], "stopped once");
+
+    let outcome = |reply: fn() -> Reply| {
+        let server = LoopbackServer::start(move |_| reply());
+        (external(&server).control(&revert), server.lines().len())
+    };
+    assert_eq!(outcome(|| error(404, "MessageNotFoundError")), (Err(ControlFailure::Refused), 1));
+    assert_eq!(outcome(|| Reply::Drop), (Err(ControlFailure::Unconfirmed), 1), "asked once");
+}
+
 #[test]
 fn a_transcript_request_is_refused_without_reaching_the_engine() {
     let server = LoopbackServer::start(|_| no_content());

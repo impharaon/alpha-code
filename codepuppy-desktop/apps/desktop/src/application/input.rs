@@ -427,6 +427,7 @@ impl DesktopHost {
             }
         }
         match registry.lookup(event, KeyPlatform::current()) {
+            Some(Command::ConversationStop) if !self.core.borrow().has_to_stop(window) => false,
             Some(command) => {
                 // A bound command is a press: a refused one leaves every domain as it was and the
                 // window says why.

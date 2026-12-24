@@ -404,6 +404,7 @@ fn a_message_into_a_chat_whose_history_is_on_its_way_is_judged_by_the_model_of_t
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: model.map(|model| LastModel { message_id: MessageId::new("msg_1").unwrap(), model, variant: None }),
     };

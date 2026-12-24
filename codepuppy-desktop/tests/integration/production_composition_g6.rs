@@ -306,6 +306,7 @@ fn conversation_approval(run: &Run) -> Acquired {
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };

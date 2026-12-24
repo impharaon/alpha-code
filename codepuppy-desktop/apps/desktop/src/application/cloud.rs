@@ -3222,6 +3222,7 @@ mod tests {
             messages: vec![message("msg_1", MessageRole::User), message("msg_2", MessageRole::Assistant)],
             execution: HistoryExecution::Idle,
             inbox: Vec::new(),
+            checkpoint: None,
             last_agent: None,
             last_model: None,
         };

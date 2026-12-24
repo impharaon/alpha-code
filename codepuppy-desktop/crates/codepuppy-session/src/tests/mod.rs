@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod chats;
+mod checkpoint;
 mod dock;
 mod elicitation;
 mod media_prefetch;

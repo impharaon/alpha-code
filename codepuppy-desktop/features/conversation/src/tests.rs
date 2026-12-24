@@ -52,10 +52,14 @@ fn command_card(call: &str, expanded: Option<bool>) -> TimelineItemView {
     })
 }
 
+fn said(message: &str, text: &str) -> TimelineItemView {
+    TimelineItemView::UserText { message: MessageId::new(message).unwrap(), text: text.to_owned() }
+}
+
 /// The rows of a short conversation; the host leaves its reasoning out unless it is shown.
 fn timeline(reasoning: bool) -> Vec<TimelineItemView> {
     let mut rows = vec![
-        TimelineItemView::UserText { text: String::from("帮我总结这段会议录像") },
+        said("msg_user", "帮我总结这段会议录像"),
         TimelineItemView::Attachment(AttachmentChipView {
             name: String::from("会议.mp4"),
             status: ChipStatus::TranscriptReady,
@@ -461,7 +465,7 @@ fn an_unconfirmed_send_is_only_reconciled_while_the_draft_stays_editable() {
 #[test]
 fn history_controls_reach_the_first_message_and_return_to_the_latest() {
     let many: Vec<TimelineItemView> =
-        (1..=40).map(|number| TimelineItemView::UserText { text: format!("消息 {number}") }).collect();
+        (1..=40).map(|number| said(&format!("msg_{number}"), &format!("消息 {number}"))).collect();
     let mut props = page(many.clone(), TimelineAnchor::FollowTail);
     assert_eq!((props.viewport_start(), props.following_tail()), (16, true));
     let mut rt = runtime(&props, Locale::ZhCn);

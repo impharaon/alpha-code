@@ -21,9 +21,9 @@ use codepuppy_session::{
 };
 use codepuppy_ui::Message;
 use feature_conversation::{
-    AttachmentChipView, ChatView, ChipStatus, ElicitationControl, ElicitationFieldView, ElicitationStatus,
-    ElicitationView, ExecutionView, InlineApprovalView, ProvenanceView, QueuedPromptView, SubmissionState,
-    TimelineAnchor, TimelineItemView, TimelineScroll, ToolCardView, ToolStatusView, ViewProps,
+    AttachmentChipView, ChatView, CheckpointView, ChipStatus, ElicitationControl, ElicitationFieldView,
+    ElicitationStatus, ElicitationView, ExecutionView, InlineApprovalView, ProvenanceView, QueuedPromptView,
+    SubmissionState, TimelineAnchor, TimelineItemView, TimelineScroll, ToolCardView, ToolStatusView, ViewProps,
 };
 
 use crate::application::approval_desk::PendingApproval;
@@ -123,7 +123,9 @@ impl ToolCardFolds<'_> {
 fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>) -> TimelineItemView {
     match &row.part.content {
         PartContent::Text(text) => match row.message.role {
-            MessageRole::User => TimelineItemView::UserText { text: text.text.clone() },
+            MessageRole::User => {
+                TimelineItemView::UserText { message: row.message.id.clone(), text: text.text.clone() }
+            }
             MessageRole::Assistant => TimelineItemView::AssistantText { text: text.text.clone() },
         },
         PartContent::Reasoning(reasoning) => TimelineItemView::Reasoning { summary: reasoning.summary.clone() },
@@ -285,6 +287,9 @@ pub fn props(
                 ExecutionView::Disconnected { pending_reconcile: *pending_reconcile }
             }
         };
+        props.checkpoint =
+            timeline.checkpoint().map(|_| CheckpointView { discards: timeline.discards(), detail: None });
+        props.moving = session.moving.contains_key(timeline.session_id());
         props.queued = timeline
             .dock()
             .queue()

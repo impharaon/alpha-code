@@ -465,6 +465,8 @@ pub struct Chat {
     pub inbox: Vec<Value>,
     pub messages: Vec<Value>,
     pub running: bool,
+    /// Where it was taken back to, as the engine says it.
+    pub revert: Value,
 }
 
 #[derive(Default)]
@@ -657,6 +659,9 @@ impl Engine {
                 if !chat.model.is_null() {
                     info["model"] = chat.model.clone();
                 }
+                if !chat.revert.is_null() {
+                    info["revert"] = chat.revert.clone();
+                }
                 data(info)
             }
             ("POST", ["model"]) => {
@@ -664,7 +669,29 @@ impl Engine {
                 done()
             }
             ("POST", ["agent"]) => done(),
+            (_, ["revert", ..]) if chat.running => refused(409, "SessionBusyError"),
+            ("POST", ["revert", "stage"]) => {
+                let to = asked.body["messageID"].clone();
+                if !chat.messages.iter().any(|known| known["id"] == to) {
+                    return refused(404, "MessageNotFoundError");
+                }
+                chat.revert = json!({ "messageID": to, "files": [] });
+                let staged = chat.revert.clone();
+                state.publish("session.revert.staged", &json!({ "sessionID": id, "revert": staged }), id);
+                data(staged)
+            }
+            ("DELETE", ["revert"]) => {
+                chat.revert = Value::Null;
+                state.publish("session.revert.cleared", &json!({ "sessionID": id }), id);
+                done()
+            }
             ("POST", ["prompt"]) => {
+                if let Some(to) = chat.revert.take().get("messageID") {
+                    let from = chat.messages.iter().position(|known| known["id"] == *to).unwrap();
+                    chat.messages.truncate(from);
+                    state.publish("session.revert.committed", &json!({ "sessionID": id, "to": to }), id);
+                }
+                let chat = state.chats.get_mut(id).unwrap();
                 let (message, text) = (asked.body["id"].as_str().unwrap(), asked.body["text"].as_str().unwrap());
                 state.prompts.push((id.to_owned(), message.to_owned(), text.to_owned()));
                 state.posted.push(asked.body.clone());

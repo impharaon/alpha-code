@@ -754,6 +754,13 @@ messages! {
         en: "Queued. It sends when the current answer finishes."
     }
     ConversationSteered = "conversation.steered" { zh: "已插入当前回答", en: "Added to the current answer" }
+    ConversationEditResend = "conversation.edit" { zh: "编辑重发", en: "Edit and resend" }
+    ConversationEditFailed = "conversation.edit.failed" {
+        zh: "无法载入这条消息进行编辑",
+        en: "Couldn’t prepare this message for editing"
+    }
+    ConversationReverted = "conversation.reverted" { zh: "已回退到检查点", en: "Reverted to a checkpoint" }
+    ConversationRevertedUndo = "conversation.reverted.undo" { zh: "撤销回退", en: "Undo" }
     ConversationStop = "conversation.stop" { zh: "停止回答", en: "Stop answering" }
     ConversationEngineStuck = "conversation.engine-stuck" {
         zh: "上一个引擎还没有退出，没有发送，请重新打开应用，文字会保留",
@@ -1074,6 +1081,14 @@ impl I18nCatalog {
         match self.locale {
             Locale::ZhCn => format!("{font_size} 磅"),
             Locale::EnUs => format!("{font_size} pt"),
+        }
+    }
+
+    /// What the next prompt of a chat that was taken back does to the `count` messages after that point.
+    pub fn discarded_messages(&self, count: usize) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("发送后将丢弃此后 {count} 条消息。"),
+            Locale::EnUs => format!("{count} later message(s) will be discarded when you send."),
         }
     }
 

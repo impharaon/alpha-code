@@ -2,7 +2,7 @@
 //! session domain decides which controls its effects ask for; `codepuppy-engine` carries them out
 //! and the composition root injects the port.
 
-use codepuppy_contracts::entities::{CloudJobId, InboxItemId, SessionId, TurnId};
+use codepuppy_contracts::entities::{CloudJobId, InboxItemId, MessageId, SessionId, TurnId};
 use codepuppy_contracts::session::PromptDelivery;
 
 use crate::{DockEffect, ElicitationReply, MediaKind, PrefetchEffect, PrefetchKey, SessionEffect};
@@ -16,6 +16,11 @@ pub enum EngineControl {
     SetDelivery { session: SessionId, item: InboxItemId, delivery: PromptDelivery },
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued { session: SessionId, item: InboxItemId },
+    /// Take the chat back to before `message`, and the files with it. A running turn is stopped first. The next
+    /// prompt discards what came after.
+    Revert { session: SessionId, message: MessageId },
+    /// Let a chat that was taken back go on from its end again.
+    Unrevert { session: SessionId },
     /// Start transcribing an attached audio or video file (#233).
     StartTranscript { key: PrefetchKey, kind: MediaKind, url: String },
     /// Stop the transcript of a file no draft holds any more.

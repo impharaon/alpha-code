@@ -32,6 +32,12 @@ pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
+/// The message a session was taken back to, as `value` names it: what the engine says of a session, or that it
+/// was taken back.
+pub(crate) fn checkpoint(value: &Value) -> Option<MessageId> {
+    MessageId::new(text(value.get("revert")?, "messageID")?).ok()
+}
+
 pub(crate) fn delivery_of(value: &Value) -> Option<PromptDelivery> {
     match text(value, "delivery")? {
         "queue" => Some(PromptDelivery::Queue),

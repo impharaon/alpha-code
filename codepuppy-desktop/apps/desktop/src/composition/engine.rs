@@ -1594,7 +1594,7 @@ impl PromptReconcilePort for LazyEngine {
 }
 
 impl EngineControlPort for LazyEngine {
-    /// A transcript of an attached file starts the engine. Everything else addresses work of an
+    /// A transcript of an attached file starts the engine, and so does an edit. Everything else addresses work of an
     /// engine that already runs: with none running there is nothing to stop or steer, and none is
     /// started for it.
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
@@ -1607,6 +1607,10 @@ impl EngineControlPort for LazyEngine {
                     ..EngineDemand::user("conversation.attachment")
                 };
                 self.with_engine(demand, ask).ok()
+            }
+            // The chat is on screen whether or not its engine still runs.
+            EngineControl::Revert { .. } | EngineControl::Unrevert { .. } => {
+                self.with_engine(EngineDemand::user("conversation.edit"), ask).ok()
             }
             EngineControl::Interrupt { .. }
             | EngineControl::SetDelivery { .. }

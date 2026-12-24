@@ -28,6 +28,7 @@ use codepuppy_contracts::session::{
 
 use crate::dock::{CancelQueuedRequest, request_stop};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
+use crate::engine_control::{ControlFailure, EngineControl};
 use crate::media_prefetch::classify_attachment;
 use crate::prompt::{PromptInput, PromptOrigin, prepare_submission};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
@@ -37,7 +38,7 @@ use crate::timeline::{
 use crate::tool_display::TrustedBindingSet;
 use crate::unsent::ShownChats;
 use crate::{
-    AttachmentRef, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, Ports, PromptReconcilePort,
+    AttachmentRef, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, MovingChat, Ports, PromptReconcilePort,
     ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
 };
 
@@ -191,6 +192,7 @@ impl SessionService {
                     self.edit_draft(key, |draft| draft.text = text);
                 }
             }
+            Command::CheckpointAnswered { session, result } => self.checkpoint_answered(&session, result),
             Command::AdmissionSettled { message_id, admission } => self.settle(&message_id, admission)?,
             Command::AttachToDraft { key, attachment, content } => self.attach(key, attachment, content),
             Command::AttachUnread { key, attachment } => {
@@ -562,6 +564,37 @@ impl SessionService {
         }
         self.snapshot.keep_unsent(slot);
         self.snapshot.keep_unsent(&bound);
+    }
+
+    /// The user edits the message `message` of the chat of `key` to send it again. The chat goes back to before
+    /// it, which is the engine's to do; the composer gets its text then. `None` when there is nothing to edit,
+    /// or this chat already moves.
+    pub fn edit_message(&mut self, key: &DraftKey, message: &MessageId) -> Option<EngineControl> {
+        let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
+        let text = self.snapshot.timeline(session)?.written_in(message)?;
+        self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), text: Some(text) });
+        Some(EngineControl::Revert { session: session.clone(), message: message.clone() })
+    }
+
+    /// The user leaves the chat of `key` as it was before it was taken back. `None` when it was not, or already
+    /// moves.
+    pub fn undo_edit(&mut self, key: &DraftKey) -> Option<EngineControl> {
+        let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
+        self.snapshot.timeline(session)?.checkpoint()?;
+        self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), text: None });
+        Some(EngineControl::Unrevert { session: session.clone() })
+    }
+
+    /// The text of the edited message takes the place of the draft, with its files. A chat that was not taken
+    /// back leaves both as they are.
+    fn checkpoint_answered(&mut self, session: &SessionId, result: Result<(), ControlFailure>) {
+        let Some(MovingChat { key, text }) = self.snapshot.moving.remove(session) else { return };
+        if let Some(text) = text.filter(|_| result.is_ok()) {
+            self.edit_draft(key, |draft| {
+                draft.text = text;
+                draft.attachments.clear();
+            });
+        }
     }
 
     fn edit_draft(&mut self, key: DraftKey, edit: impl FnOnce(&mut Draft)) {

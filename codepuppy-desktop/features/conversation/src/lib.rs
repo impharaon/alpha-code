@@ -14,7 +14,9 @@ mod elicitation;
 
 use std::ops::Range;
 
-use codepuppy_contracts::entities::{InboxItemId, PartId, PreviewResourceRef, RiskClassification, SessionId};
+use codepuppy_contracts::entities::{
+    InboxItemId, MessageId, PartId, PreviewResourceRef, RiskClassification, SessionId,
+};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
@@ -57,6 +59,14 @@ const DOCK: &str = "conversation/dock";
 pub const HELD: &str = "conversation/held";
 /// The button that ends the running answer, or takes a message back that still waits.
 pub const STOP: &str = "conversation/stop";
+const REVERTED_BAR: &str = "conversation/reverted-bar";
+/// Says that the chat goes on from before one of its messages.
+pub const REVERTED: &str = "conversation/reverted";
+/// How much of the chat the next message discards.
+pub const REVERTED_DETAIL: &str = "conversation/reverted-detail";
+/// The button that leaves the chat as it was before it was taken back.
+pub const UNDO_EDIT: &str = "conversation/reverted-undo";
+const UNDO_EDIT_COMMAND: &str = "conversation.reverted.undo";
 const TIER_BAR: &str = "conversation/tier-bar";
 /// The button next to the chat's tier; it opens and closes the selector.
 pub const TIER_BUTTON: &str = "conversation/tier-button";
@@ -217,6 +227,7 @@ pub struct AttachmentChipView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimelineItemView {
     UserText {
+        message: MessageId,
         text: String,
     },
     AssistantText {
@@ -269,6 +280,15 @@ pub struct QueuedPromptView {
     pub delivery: PromptDelivery,
 }
 
+/// The chat was taken back to one of its messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointView {
+    /// How many messages of the user the next prompt discards, as far as it is known here.
+    pub discards: Option<usize>,
+    /// The words for that; `None` when there is nothing to say.
+    pub detail: Option<String>,
+}
+
 /// The approval request shown in the non-modal bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineApprovalView {
@@ -297,6 +317,10 @@ pub struct ViewProps {
     pub show_reasoning_summaries: bool,
     pub execution: ExecutionView,
     pub queued: Vec<QueuedPromptView>,
+    /// Where the chat goes on from when that is not its end.
+    pub checkpoint: Option<CheckpointView>,
+    /// Whether the engine is being asked to take the chat back or forward again.
+    pub moving: bool,
     pub approval: Option<InlineApprovalView>,
     pub draft: String,
     /// The input method's open composition, shown after the draft and not part of it.
@@ -332,6 +356,8 @@ impl ViewProps {
             show_reasoning_summaries: false,
             execution: ExecutionView::Idle,
             queued: Vec::new(),
+            checkpoint: None,
+            moving: false,
             approval: None,
             draft: String::new(),
             preedit: None,
@@ -464,6 +490,10 @@ pub enum FeatureAction {
     SteerQueued(InboxItemId),
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued(InboxItemId),
+    /// Take the chat back to before this message and put its text into the composer.
+    EditMessage(MessageId),
+    /// Leave the chat as it was before it was taken back.
+    UndoEdit,
     OpenPreview(PreviewResourceRef),
     AnswerApproval(ApprovalAnswer),
     /// Attach the file the path field names.
@@ -503,6 +533,8 @@ struct SlotKeys {
     body: &'static str,
     detail: &'static str,
     actions: &'static str,
+    /// The button that edits the message, and the command only it has.
+    edit: &'static str,
 }
 
 macro_rules! slot_keys {
@@ -516,6 +548,7 @@ macro_rules! slot_keys {
             body: concat!("conversation/item-", $slot, ":body"),
             detail: concat!("conversation/item-", $slot, ":detail"),
             actions: concat!("conversation/item-", $slot, ":actions"),
+            edit: concat!("conversation/item-", $slot, ":edit"),
         },)+]
     };
 }
@@ -594,11 +627,19 @@ const fn chip_tone(status: ChipStatus) -> Tone {
     }
 }
 
-fn row_node(keys: &'static SlotKeys, item: &TimelineItemView) -> Node {
+fn row_node(keys: &'static SlotKeys, item: &TimelineItemView, moving: bool) -> Node {
     let text = |content: &str| Node::Text { key: keys.body, text: content.to_owned() };
     let children = match item {
-        TimelineItemView::UserText { text: content }
-        | TimelineItemView::AssistantText { text: content }
+        TimelineItemView::UserText { text: content, .. } => vec![
+            text(content),
+            Node::Button {
+                key: keys.edit,
+                message: Message::ConversationEditResend.key(),
+                command: keys.edit,
+                enabled: !moving,
+            },
+        ],
+        TimelineItemView::AssistantText { text: content }
         | TimelineItemView::Reasoning { summary: content }
         | TimelineItemView::CompactionSummary { summary: content } => vec![text(content)],
         TimelineItemView::ToolCard(card) => {
@@ -646,7 +687,8 @@ fn row_node(keys: &'static SlotKeys, item: &TimelineItemView) -> Node {
 
 fn timeline_node(props: &ViewProps) -> Node {
     let start = props.viewport_start();
-    let items = props.timeline.iter().enumerate().map(|(offset, item)| row_node(slot(start + offset), item)).collect();
+    let rows = props.timeline.iter().enumerate();
+    let items = rows.map(|(offset, item)| row_node(slot(start + offset), item, props.moving)).collect();
     Node::VirtualList {
         key: TIMELINE,
         label_message: Message::ConversationTimelineLabel.key(),
@@ -731,6 +773,20 @@ fn dock_node(props: &ViewProps) -> Node {
         children.push(button(Command::ConversationReconcile, true, "conversation/reconcile"));
     }
     Node::Row { key: DOCK, children }
+}
+
+/// Says that the chat was taken back, what the next prompt does to the rest, and the way back to its end.
+fn checkpoint_node(props: &ViewProps) -> Option<Node> {
+    let checkpoint = props.checkpoint.as_ref()?;
+    let mut children = vec![Node::Notice { key: REVERTED, message: Message::ConversationReverted.key() }];
+    children.extend(checkpoint.detail.iter().map(|detail| Node::Text { key: REVERTED_DETAIL, text: detail.clone() }));
+    children.push(Node::Button {
+        key: UNDO_EDIT,
+        message: Message::ConversationRevertedUndo.key(),
+        command: UNDO_EDIT_COMMAND,
+        enabled: !props.moving,
+    });
+    Some(Node::Row { key: REVERTED_BAR, children })
 }
 
 /// The keys of one tier in the open selector.
@@ -858,6 +914,7 @@ pub fn view(props: &ViewProps) -> Node {
             enabled: true,
         });
     }
+    children.extend(checkpoint_node(props));
     if let Some(approval) = &props.approval {
         children.push(Node::ApprovalBanner {
             key: APPROVAL,
@@ -895,6 +952,12 @@ pub fn view(props: &ViewProps) -> Node {
     Node::Column { key: ROOT, children }
 }
 
+/// The row in view whose keys `are` the ones looked for.
+fn mounted(props: &ViewProps, are: impl Fn(&SlotKeys) -> bool) -> Option<&TimelineItemView> {
+    let start = props.viewport_start();
+    props.timeline.iter().enumerate().find(|(offset, _)| are(slot(start + offset))).map(|(_, item)| item)
+}
+
 /// The page action a press asks for, judged against the props it was drawn from. A press the
 /// page would not offer now (a disabled control, a gone row) asks for nothing.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
@@ -906,6 +969,17 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(TIER_COMMAND) => Some(FeatureAction::ToggleTiers),
         UiIntent::Command(NEW_CHAT_COMMAND) => props.session.as_ref().map(|_| FeatureAction::NewChat),
         UiIntent::Command(CHATS_COMMAND) => Some(FeatureAction::ToggleChats),
+        UiIntent::Command(UNDO_EDIT_COMMAND) => {
+            (props.checkpoint.is_some() && !props.moving).then_some(FeatureAction::UndoEdit)
+        }
+        UiIntent::Command(command) if SLOTS.iter().any(|keys| keys.edit == command) => {
+            match mounted(props, |keys| keys.edit == command)? {
+                TimelineItemView::UserText { message, .. } if !props.moving => {
+                    Some(FeatureAction::EditMessage(message.clone()))
+                }
+                _ => None,
+            }
+        }
         UiIntent::Command(_) => match intent.command()? {
             Command::ConversationSend => props.can_send().then_some(FeatureAction::Send),
             Command::ConversationSendQueue => {
@@ -952,17 +1026,11 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         }
         // History controls move the window, which is not a page action (see `scroll_intent`).
         UiIntent::Choose { listbox, .. } if listbox == HISTORY => None,
-        UiIntent::Choose { listbox, index: 0 } => {
-            let start = props.viewport_start();
-            let mut mounted = props.timeline.iter().enumerate();
-            match mounted.find(|(offset, _)| slot(start + offset).actions == listbox)?.1 {
-                TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),
-                TimelineItemView::ToolCard(card) => {
-                    card.fold().map(|_| FeatureAction::ToggleToolCard(card.part.clone()))
-                }
-                _ => None,
-            }
-        }
+        UiIntent::Choose { listbox, index: 0 } => match mounted(props, |keys| keys.actions == listbox)? {
+            TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),
+            TimelineItemView::ToolCard(card) => card.fold().map(|_| FeatureAction::ToggleToolCard(card.part.clone())),
+            _ => None,
+        },
         UiIntent::Choose { .. } | UiIntent::Placed { .. } => None,
     }
 }

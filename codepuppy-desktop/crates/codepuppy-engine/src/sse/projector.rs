@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use super::{ApprovalSource, EngineApproval, EngineElicitation, EngineLiveNotification};
 use crate::connection::{DirectoryRefusal, DirectoryTranslator};
 use crate::session_shapes::{
-    ToolDisplay, ToolDisplays, TurnTracker, delivered_message, delivery_of, error_part_id, error_payload,
+    ToolDisplay, ToolDisplays, TurnTracker, checkpoint, delivered_message, delivery_of, error_part_id, error_payload,
     message_id_of_event, project_message, queued_prompt, reasoning_payload, text, text_payload, tool_part_id,
     tool_payload,
 };
@@ -265,8 +265,14 @@ impl EventProjector {
                     inbox_event(id, |id| InboxEvent::Delivered { id }).into_iter().collect()
                 }
             }
-            "message.content.updated" | "revert.committed" => {
+            "message.content.updated" => {
                 return vec![history_required()];
+            }
+            "revert.committed" => {
+                // What waited in the inbox since then is gone with it.
+                notifications.push(history_required());
+                let from = text(data, "to").and_then(|id| MessageId::new(id).ok());
+                from.map(|message_id| TimelineEvent::HistoryCut { message_id }).into_iter().collect()
             }
             "deleted" => {
                 self.sessions.remove(session.as_str());
@@ -392,6 +398,12 @@ impl SessionState {
                 }
                 Some(vec![TimelineEvent::ExecutionInterrupted])
             }
+
+            "revert.staged" => {
+                let message_id = Some(checkpoint(data)?);
+                Some(vec![TimelineEvent::CheckpointMoved { message_id }])
+            }
+            "revert.cleared" => Some(vec![TimelineEvent::CheckpointMoved { message_id: None }]),
 
             // ── the assistant's steps ──
             "step.started" => {

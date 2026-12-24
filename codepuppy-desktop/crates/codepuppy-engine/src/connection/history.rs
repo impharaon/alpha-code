@@ -18,7 +18,7 @@ use super::EngineConnectionHandle;
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, ExchangeFailure};
 use crate::ports::RUN_METADATA_KEY;
-use crate::session_shapes::{last_prompt, project_history, queued_prompt, text};
+use crate::session_shapes::{checkpoint, last_prompt, project_history, queued_prompt, text};
 use crate::sse::{EngineApproval, EngineElicitation};
 
 /// Entries read per request; the engine allows no more messages.
@@ -243,6 +243,7 @@ pub(super) fn fetch(
     let last = last_prompt(&stored, &inbox);
     // What the messages do not say the session does. Unread, it is unknown, and the history stays good.
     let info = last.as_ref().and_then(|_| read_info(connection, session).ok());
+    let checkpoint = info.as_ref().and_then(checkpoint);
     let last_model = last.as_ref().zip(info.as_ref()).and_then(|((message_id, _), info)| model_of(message_id, info));
     let last_agent = last.and_then(|(message_id, agent)| {
         let agent = match agent {
@@ -264,7 +265,8 @@ pub(super) fn fetch(
         .filter(|item| !delivered(item.id.as_str()))
         .collect();
     let execution = if running { HistoryExecution::Running { turn_id } } else { HistoryExecution::Idle };
-    Ok(HistorySnapshot { generation: connection.generation(), seq, messages, execution, inbox, last_agent, last_model })
+    let generation = connection.generation();
+    Ok(HistorySnapshot { generation, seq, messages, execution, inbox, checkpoint, last_agent, last_model })
 }
 
 /// The questions that wait for an answer in `directory`, those of its sessions and those of none.

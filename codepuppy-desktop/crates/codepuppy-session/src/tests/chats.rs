@@ -35,6 +35,7 @@ fn open(sessions: &mut SessionService, id: &str, directory: CanonicalDirectory, 
         }],
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };

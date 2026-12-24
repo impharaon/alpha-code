@@ -99,6 +99,13 @@ impl Messages {
         &self.list
     }
 
+    /// The message at `place` and those after it.
+    pub(super) fn since(&self, place: usize) -> &[TimelineMessage] {
+        let messages = self.list.get(place..).unwrap_or_default();
+        self.visits.count(messages.len());
+        messages
+    }
+
     pub(super) fn place(&self, id: &MessageId) -> Option<usize> {
         self.visits.count(1);
         self.places.get(id).copied()

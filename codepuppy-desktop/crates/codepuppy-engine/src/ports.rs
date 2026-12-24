@@ -2,6 +2,9 @@
 //! an effect: it is written at most once. A refusal the engine stated is definite, as is a request
 //! that never left; anything else is ambiguous and is only ever looked up, never sent again.
 
+use std::thread;
+use std::time::{Duration, Instant};
+
 use codepuppy_automation::AUTOMATIC_AGENT;
 use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalDirectory, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::layout::ResolvedDataLayout;
@@ -29,6 +32,10 @@ use crate::connection::{ConnectionPhase, EngineConnectionHandle};
 use crate::session_shapes::{delivery_name, text};
 
 mod automation;
+
+/// How long a turn that was stopped may take to end.
+const ENDS_WITHIN: Duration = Duration::from_secs(10);
+const ENDS_POLL: Duration = Duration::from_millis(25);
 
 pub(crate) use self::automation::RUN_METADATA_KEY;
 
@@ -397,6 +404,26 @@ impl EngineConnectionHandle {
         self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "interrupt"], &json!({})))
     }
 
+    /// Takes the session back to before `message`. One that works is stopped for it and asked again until its
+    /// turn is over: the engine's answer to a stop is that it heard of it.
+    fn revert(&self, session: &SessionId, message: &MessageId) -> Effect {
+        let route = ["api", "session", session.as_str(), "revert", "stage"];
+        let stage = EngineRequest::post(&route, &json!({ "messageID": message.as_str() }));
+        let is_busy =
+            |effect: &Effect| matches!(effect, Effect::Refused { tag: Some(tag), .. } if tag == "SessionBusyError");
+        let mut effect = self.effect(&stage);
+        if is_busy(&effect) {
+            // Whether it was heard shows in what the session does.
+            self.interrupt(session);
+            let until = Instant::now() + ENDS_WITHIN;
+            while is_busy(&effect) && Instant::now() < until {
+                thread::sleep(ENDS_POLL);
+                effect = self.effect(&stage);
+            }
+        }
+        effect
+    }
+
     fn set_delivery(&self, session: &SessionId, item: &str, delivery: PromptDelivery) -> Effect {
         let body = json!({ "delivery": delivery_name(delivery) });
         self.effect(&EngineRequest::patch(&["api", "session", session.as_str(), "inbox", item], &body))
@@ -421,6 +448,10 @@ impl EngineControlPort for EngineConnectionHandle {
                 self.set_delivery(session, InboxItemId::as_str(item), *delivery)
             }
             EngineControl::CancelQueued { session, item } => self.cancel_item(session, item.as_str()),
+            EngineControl::Revert { session, message } => self.revert(session, message),
+            EngineControl::Unrevert { session } => {
+                self.effect(&EngineRequest::delete(&["api", "session", session.as_str(), "revert"]))
+            }
             // Neither the engine's routes nor the control pipe carries a transcript request: the
             // host has the cloud make transcripts (`application/cloud.rs`) and asks no engine for one.
             EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. } => {

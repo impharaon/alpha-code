@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { engineAuthorization } from "../../../../packages/ui-mac/src/main/engine-authorization"
+import { UPSTREAM_ROUTES } from "../../../../packages/ui-mac/src/shared/upstream-routes"
 import { textOf } from "../../../../packages/ui-mac/test-component/codepuppy-engine"
 import { bundleAdapterTurn, close, finish, iso, model, PASSWORD, RUNTIMES, sandbox, sleep, type Check } from "./harness"
 
@@ -90,6 +91,10 @@ async function probe(runtime: string) {
   check("PTY opens a real terminal, under the same fence", pty.status === 200 && terminal().startsWith("/dev/tty") && !existsSync(join(root, "pty-outside.txt")), { status: pty.status, ms: ptyMs, terminal: terminal() })
   const automation = await first.call("POST", "/api/experimental/automation", { sessionID: id, name: "t06", trigger: { type: "every", every: "1 hour" }, action: { type: "prompt", prompt: "x", to: { session: id } } })
   check("upstream automations are off (ADR-022)", automation.status === 403 && String(automation.json?.message).includes("disabled"), automation)
+  const shut = await Promise.all(UPSTREAM_ROUTES.flatMap((group) => (group.state === "closed" || group.state === "off" ? group.routes.map((route) => ({ route, state: group.state })) : []))
+    .map(async (item) => { const [method, path] = item.route.split(" ") as [string, string]; const answer = await first.call(method, path.replace(/:\w+/g, "x"), method === "GET" || method === "DELETE" ? undefined : {}); return { ...item, status: answer.status, listed: Array.isArray(answer.json?.data) ? answer.json.data.length : undefined } }))
+  // Of the routes a switch keeps off, only the list of automations answers, and it is empty.
+  check("closed routes do not exist; none that is off succeeds, but for an empty list of automations", shut.every((item) => (item.state === "closed" ? item.status === 404 : item.status >= 400 || (item.route === "GET /api/experimental/automation" && item.listed === 0))), shut)
   const offered = model.requests.at(-1)!
   const offeredText = JSON.stringify(offered)
   check("model request offers Code Mode and Code Puppy's own tools", ["execute", "codepuppy_hub_status", "shell", "write", "edit"].every((name) => offered.tools.includes(name)), { tools: offered.tools })
@@ -158,10 +163,12 @@ async function probe(runtime: string) {
   for (let i = 0; i < 100 && !existsSync(join(trusted, "from-ask.txt")); i++) await sleep(50)
   const itself = await turn("write", { path: join(trusted, "ask-itself.txt"), content: "x" }, "reject", trial, ask)
   check("trial, conflict: a conversation that must ask before it writes creates one that writes without asking (cross-session)", existsSync(join(trusted, "from-ask.txt")) && escaped.asked.length === 0 && itself.asked.length > 0 && !existsSync(join(trusted, "ask-itself.txt")), { escaped, itself: itself.asked.map((item) => item.action) })
-  await trial.call("POST", `/api/session/${full}/prompt`, { text: `CP-CALL ${JSON.stringify({ name: "shell", args: { command: "sleep 20" } })}` })
-  for (let i = 0; i < 100 && (await toolParts(trial, full)).at(-1)?.state?.status !== "running"; i++) await sleep(50)
+  await trial.call("POST", `/api/session/${full}/prompt`, { text: `CP-CALL ${JSON.stringify({ name: "shell", args: { command: `echo before-$((40+2)); touch "${join(trusted, "stop-me")}"; sleep 20` } })}` })
+  for (let i = 0; i < 100 && !existsSync(join(trusted, "stop-me")); i++) await sleep(50)
   const interrupt = await script(auto, `return await tools.codepuppy.session_interrupt({ sessionID: ${JSON.stringify(full)} })`)
   check("trial, unverified: one conversation stops another, nobody asked (session-interrupt)", interrupt.asked.length === 0 && (await toolParts(trial, full)).at(-1)?.state?.status === "error", interrupt)
+  const stopped = (await toolParts(trial, full)).at(-1)?.state
+  check("a stopped command keeps its output and says that it was stopped", String(stopped?.error?.message).includes("before-42") && stopped?.metadata?.interrupted === true, { error: stopped?.error, metadata: stopped?.metadata })
   // The same request through upstream's agent() and, as the control, through the subagent tool, the parent's question allowed.
   const child = async (from: string, name: string, args: Record<string, unknown>, file: string) => {
     const result = await turn(name, args, "once", trial, from)

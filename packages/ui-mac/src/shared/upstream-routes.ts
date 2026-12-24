@@ -27,7 +27,7 @@ export const UPSTREAM_ROUTES: readonly UpstreamRoutes[] = [
     "POST /api/experimental/space/reset", "POST /api/experimental/space/subscribe", "POST /api/experimental/space/sync",
     "POST /api/experimental/space/unsubscribe", "POST /api/experimental/space/write",
   ] },
-  { ...off("ADR-022: Code Puppy's own scheduler is the only one; the engine answers that automations are disabled."), routes: [
+  { ...off("ADR-022: Code Puppy's own scheduler is the only one; the engine answers that automations are disabled, and lists none."), routes: [
     "DELETE /api/experimental/automation/:automationID", "GET /api/experimental/automation", "GET /api/experimental/automation/:automationID",
     "PATCH /api/experimental/automation/:automationID", "POST /api/experimental/automation", "POST /api/experimental/automation/:automationID/pause",
     "POST /api/experimental/automation/:automationID/resume", "POST /api/experimental/automation/:automationID/run",

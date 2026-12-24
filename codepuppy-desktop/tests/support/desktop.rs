@@ -16,7 +16,9 @@ use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, WindowShell};
+use codepuppy_desktop::{
+    Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, Surface, WindowShell,
+};
 use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{
     AccountFacts, ByokCatalogProvider, ByokModelMeta, CatalogError, CatalogFacts, CatalogModel, EngineModelsSnapshot,
@@ -25,8 +27,10 @@ use codepuppy_models::{
 use codepuppy_permissions::directory_fence::{DirectoryTargets, ProtectedRoots};
 use codepuppy_platform::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
 use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
-use codepuppy_ui::Locale;
+use codepuppy_ui::components::Component;
+use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
+use codepuppy_ui::{ChoiceLabel, Command, Locale, Node};
 
 /// Tall enough that every settings section, with its full option lists, is drawn without scrolling.
 pub const VIEWPORT: (f32, f32) = (960.0, 4000.0);
@@ -522,6 +526,55 @@ pub fn settle_writes(rt: &mut Runtime<WindowShell>) {
 
 pub fn press(rt: &mut Runtime<WindowShell>, key: &str) {
     press_only(rt, key);
+    settle_writes(rt);
+}
+
+/// Not a button of the page: signing in as somebody else goes by its command while an account is signed in.
+pub const OTHER_ACCOUNT: &str = "command:account.sign-in";
+
+/// Starts a sign-in with `button` of the page, or as somebody else ([`OTHER_ACCOUNT`]).
+pub fn start_sign_in(rt: &mut Runtime<WindowShell>, button: &str) {
+    if button != OTHER_ACCOUNT {
+        return press_only(rt, button);
+    }
+    let window = rt.state.window();
+    rt.state.host().run_command(window, Command::AccountSignIn).unwrap();
+    rt.invalidate();
+    rt.frame(0.0);
+}
+
+/// Signs out the way a user does: at the end of the menu of the picture.
+pub fn sign_out_by_menu(rt: &mut Runtime<WindowShell>) {
+    press_only(rt, ACCOUNT_KEY);
+    press(rt, "account/sign-out");
+}
+
+/// The balance the page of the account shows; empty while it is not read.
+pub fn balance(rt: &Runtime<WindowShell>) -> String {
+    let page = rt.state.host().page(rt.state.window()).unwrap();
+    match page.find("account/balance") {
+        Some(Node::Component(Component::Figure(balance))) => match &balance.value {
+            ChoiceLabel::Text(shown) => shown.clone(),
+            other => panic!("{other:?}"),
+        },
+        None => String::new(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Leaves the page of the account and opens it again, which has everything asked for anew. Waits for no answer.
+pub fn reopen_account(rt: &mut Runtime<WindowShell>) {
+    let window = rt.state.window();
+    for surface in [Surface::Conversation, Surface::Account] {
+        rt.state.host().set_surface(window, surface);
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+}
+
+/// The same, and waits for the answers.
+pub fn look_at_account_again(rt: &mut Runtime<WindowShell>) {
+    reopen_account(rt);
     settle_writes(rt);
 }
 

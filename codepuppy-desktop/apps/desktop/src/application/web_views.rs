@@ -24,8 +24,9 @@ impl HostCore {
     }
 
     /// The account page of `window`: an open wallet is shown in the window that opened it, and nowhere else.
-    pub(super) fn account_page(&self, window: WindowId, settings: &SettingsSnapshot) -> feature_account::ViewProps {
-        let mut props = self.account_props(settings);
+    pub(super) fn account_page(&self, window: WindowId) -> feature_account::ViewProps {
+        let locale = self.windows.get(&window).map_or(self.kernel.locale, |state| state.summary.locale);
+        let mut props = self.account_props(locale);
         let shown = self.account.wallet_page().is_some_and(|page| page.is_shown_in(window));
         props.wallet = props.wallet.filter(|_| shown);
         props
@@ -92,8 +93,8 @@ impl DesktopHost {
             _ => None,
         });
         if wallet.draw_in(window, place) {
-            // Nobody pressed for it, so what fails is no news of this window.
-            self.core.borrow_mut().read_account_status(None).ok();
+            // Something may have been paid for there.
+            self.core.borrow_mut().look_at_account();
         }
         // The button that opened it loads it again.
         if wallet.take_failure_in(window) {

@@ -661,7 +661,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     refresh(&mut rt);
     assert_eq!(host_of(&rt).take_preview_effects(), [Effect::HideNative { window }], "leaving chat mode hides it");
     world.gateway.will_grant(grant("b", Edition::Cn, None));
-    browser_sign_in(&mut rt, &world.gateway, "account/switch", "code-b");
+    browser_sign_in(&mut rt, &world.gateway, OTHER_ACCOUNT, "code-b");
     let host = host_of(&rt);
     let second_epoch = host.account_snapshot().unwrap().epoch;
     assert!(second_epoch > first_epoch);

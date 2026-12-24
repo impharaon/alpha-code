@@ -112,6 +112,7 @@ pub struct Text {
     pub ink: Ink,
     pub is_code: bool,
     pub is_one_line: bool,
+    pub is_tabular: bool,
     pub heading: Option<u8>,
 }
 
@@ -125,6 +126,7 @@ impl Text {
             ink: Ink::default(),
             is_code: false,
             is_one_line: false,
+            is_tabular: false,
             heading: None,
         }
     }
@@ -142,6 +144,8 @@ impl Text {
         fn code() => is_code = true;
         /// On one line that ends in "…" where the room does; the whole of it is the tooltip then.
         fn one_line() => is_one_line = true;
+        /// Each digit as wide as the others, so that numbers and times stand under one another.
+        fn digits() => is_tabular = true;
         /// Read as a heading of this level, 1 for the page.
         fn heading(level: u8) => heading = Some(level);
     }
@@ -176,6 +180,13 @@ impl Part for Text {
             .font(style.lh(style.size * line))
             .color(self.ink.swatch(draw.palette()).color())
             .shrink();
+        let words = if self.is_tabular {
+            // Only the digits: the marks between them stay as they are.
+            let digits = shown.match_indices(|letter: char| letter.is_ascii_digit()).map(|(at, _)| at);
+            digits.fold(words, |words, at| words.span_feature(at..at + 1, *b"tnum", 1))
+        } else {
+            words
+        };
         let words = if self.is_one_line { words.truncate().help_when_truncated(shown) } else { words.wrap() };
         match self.heading {
             Some(level) => words.role(Role::Heading.aria()).level(u32::from(level.max(1))),

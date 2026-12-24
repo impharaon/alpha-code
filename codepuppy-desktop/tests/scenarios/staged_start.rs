@@ -400,9 +400,11 @@ fn a_callback_of_a_cold_start_waits_for_the_stored_challenge_it_answers() {
     let (exchanges, after): (Vec<_>, Vec<_>) = sent.iter().partition(|one| one.url.ends_with("/auth/token"));
     assert_eq!(exchanges.len(), 1, "one code, one exchange: {sent:?}");
     assert!(!exchanges[0].bearer && sent[0].url == exchanges[0].url, "the exchange comes first: {sent:?}");
-    // What follows is the signed-in account's own status, asked for once.
-    assert_eq!(after.len(), 1, "{sent:?}");
-    assert!(after[0].bearer && after[0].url.ends_with("/v1/cloud/account-status"), "{sent:?}");
+    // What follows is what its page shows of the signed-in account, each asked for once.
+    let shown =
+        ["/v1/cloud/account-status", "/v1/account/summary", "/v1/billing/transactions?view=statement&limit=200"];
+    assert_eq!(after.len(), shown.len(), "{sent:?}");
+    assert!(after.iter().zip(shown).all(|(one, path)| one.bearer && one.url.ends_with(path)), "{sent:?}");
 }
 
 #[test]

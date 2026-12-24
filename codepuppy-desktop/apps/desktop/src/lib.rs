@@ -34,6 +34,7 @@ pub mod bindings {
     pub mod settings;
     pub mod sidebar;
     pub mod status;
+    pub(crate) mod wall_time;
     pub mod workspace;
 }
 

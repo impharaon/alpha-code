@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use super::kernel::HostLane;
 use super::*;
+use crate::shell::SystemAsk;
 
 /// How often a live application looks at its schedule and its background work while no window draws.
 /// A slot starts on time to the second, and two looks a second are nothing to a computer at rest.
@@ -172,9 +173,16 @@ impl DesktopHost {
         changed |= core.poll_workspaces();
         changed |= !core.data_clear.is_running() && core.sweep_connectors();
         changed |= core.show_answered();
+        changed |= core.forget_copied();
         changed |= core.follow_engine();
         core.follow_preview_views();
         changed
+    }
+
+    /// What `window` has the system do now.
+    pub(crate) fn take_asks(&self, window: WindowId) -> Vec<SystemAsk> {
+        let mut core = self.core.borrow_mut();
+        core.windows.get_mut(&window).map(|state| std::mem::take(&mut state.asks)).unwrap_or_default()
     }
 
     /// Keeps the host going without a window: every `every`, until [`Self::shutdown`], `wake` is called

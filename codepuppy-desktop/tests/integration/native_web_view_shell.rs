@@ -44,7 +44,7 @@ use codepuppy_preview::Command as PreviewCommand;
 use codepuppy_ui::host::{App, AppHandle, Env};
 use codepuppy_ui::{Message, UiIntent};
 use entrypoints::{LOST_PAGE, PATIENCE, World, opened, sign_in};
-use feature_account::{CLOSE_WALLET_COMMAND, FeatureAction, OPEN_WALLET_COMMAND};
+use feature_account::{CLOSE_WALLET_COMMAND, FeatureAction, WebPage};
 use supervised::is_screen_locked;
 use support::VIEWPORT;
 
@@ -176,7 +176,7 @@ fn signs_out_and_quits(home: &Path) {
     let Started { world, app, window, .. } = Started::now();
     let home = home.to_path_buf();
     run_while(app, move || {
-        window.press(OPEN_WALLET_COMMAND);
+        window.press(WebPage::TopUp.command());
         until("the page was loaded", || !beats(&world).is_empty());
         until("and keeps something on the disk", || files_with(&home.join("Library"), KEPT) > 0);
         window.0.update(|shell, tx| {
@@ -196,13 +196,13 @@ fn opens_a_wallet_twice() {
     run_while(app, move || {
         let said = || window.ask(|shell| shell.host().job_error(shell.window()));
         world.platform.state().wallet_page = LOST_PAGE.to_owned();
-        window.press(OPEN_WALLET_COMMAND);
+        window.press(WebPage::TopUp.command());
         until("the window says that the page did not come", || {
             said() == Some(HostError::OperationRefused(Message::AccountUnreachable))
         });
-        assert!(window.page_has("account/wallet"), "the button is still there");
+        assert!(window.page_has("account/top-up"), "the button is still there");
         world.platform.state().wallet_page = PAGE.to_owned();
-        window.press(OPEN_WALLET_COMMAND);
+        window.press(WebPage::TopUp.command());
         until("the page is there", || !beats(&world).is_empty());
         std::process::exit(0);
     });
@@ -400,7 +400,7 @@ fn the_wallet(
     let last = || beats(world).pop().unwrap_or_default();
     let status = || world.platform.count("GET /v1/cloud/account-status");
     let read_before = status();
-    window.press(OPEN_WALLET_COMMAND);
+    window.press(WebPage::TopUp.command());
     let mut seen = shows("the page is as large as its place", || last().size.1 == 480 && last().size.0 != 800);
     if seen {
         assert!((600..984).contains(&last().size.0), "it is as wide as the page of the window: {:?}", last());
@@ -429,7 +429,7 @@ fn the_wallet(
     until("the balance is read again after the wallet", || status() > read_before);
     is_silent(world);
 
-    window.press(OPEN_WALLET_COMMAND);
+    window.press(WebPage::TopUp.command());
     until("it opens again", || world.platform.count("GET /wallet") == 2);
     window.ask(|shell| shell.host().close_window(shell.window()));
     is_silent(world);

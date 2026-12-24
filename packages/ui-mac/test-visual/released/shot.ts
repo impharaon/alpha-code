@@ -31,6 +31,14 @@ const section = (name: string) => async (view: Page) => {
   await view.getByRole("button", { name, exact: true }).first().click()
 }
 
+/** 设置里的一节,滚到最下面。 */
+const toTheEnd = (name: string) => async (view: Page) => {
+  await section(name)(view)
+  await view.getByRole("row").last().scrollIntoViewIfNeeded({ timeout: 15_000 })
+  await view.mouse.move(800, 500)
+  await view.mouse.wheel(0, 4000)
+}
+
 /** 每一页怎么从刚启动的窗口走过去,和到了那里必须都看得见的文字(没全到就还在读取)。 */
 const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: string[] }> = {
   home: { sees: ["我们要处理什么", "整理上周的会议记录", "DeepSeek V4 Flash"] },
@@ -40,6 +48,12 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   approval: { go: openChat, sees: ["ls -la", "始终允许"] },
   settings: { go: button("设置"), sees: ["语言"] },
   account: { go: section("账户与用量"), sees: ["账单", "¥1,000.00"] },
+  "account-signed-out": { go: section("账户与用量"), sees: ["登录后可以查看账户与用量"] },
+  "account-used-up": { go: section("账户与用量"), sees: ["账单", "17:00"] },
+  "account-bills": { go: toTheEnd("账户与用量"), sees: ["12-16 11:49"] },
+  "account-loading": { go: section("账户与用量"), sees: ["最近 7 日花费"] },
+  "account-failed": { go: section("账户与用量"), sees: ["最近 7 日花费", "重试"] },
+  "account-menu": { go: button("账户与偏好"), sees: ["退出登录", "今日用量"] },
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
 }

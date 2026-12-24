@@ -322,7 +322,7 @@ pub(super) struct CloudDesk {
     limits: codepuppy_cloud::CheckedLimits,
     consents: codepuppy_cloud::UploadConsentLedger,
     ids: Arc<dyn IdMintPort>,
-    clock: Arc<dyn ClockPort>,
+    pub(super) clock: Arc<dyn ClockPort>,
     live: LiveEpoch,
     /// The credentials held when the desk was taken.
     credentials: Option<CredentialGeneration>,
@@ -330,7 +330,7 @@ pub(super) struct CloudDesk {
 
 impl CloudDesk {
     /// Runs `work` for the account the desk was taken under, unless that one is gone.
-    fn run<T>(
+    pub(super) fn run<T>(
         &self,
         work: impl FnOnce(&CloudJobService, &CloudRequestPlanner<'_>, &CloudContext<'_>) -> Result<T, CloudError>,
     ) -> Result<T, CloudError> {
@@ -991,6 +991,23 @@ impl codepuppy_cloud::CloudTransportPort for NoCloud {
     }
 }
 
+/// `work` for the cloud lane, after which the use case that asked settles what it found.
+pub(super) fn cloud_job<S: UseCase, T: Send + 'static>(
+    window: Option<WindowId>,
+    desk: CloudDesk,
+    work: impl FnOnce(&CloudDesk) -> T + Send + 'static,
+    settle: impl FnOnce(&mut Own<'_, S>, &mut Effects, T) -> Option<HostError> + Send + 'static,
+) -> Job<S> {
+    let work = move || -> Settle<S> {
+        let found = work(&desk);
+        Box::new(move |own, _, effects| {
+            effects.look_again(AccountEffect::CredentialsUsed(desk.credentials));
+            settle(own, effects, found)
+        })
+    };
+    Job::on(LaneName::Cloud, work).asked_in(window)
+}
+
 impl HostCore {
     pub(super) fn cloud_frozen(&self) -> usize {
         self.cloud.host.read().map_or(0, |service| service.runs().iter().filter(|run| run.is_frozen()).count())
@@ -1025,7 +1042,7 @@ impl HostCore {
     pub(super) fn cloud_effect(&mut self, effect: CloudEffect) -> Result<(), HostError> {
         match effect {
             CloudEffect::FollowAccount => {
-                self.follow_account_cloud(None).ok();
+                self.follow_account_cloud().ok();
             }
             CloudEffect::TranscriptRead { key, call } => self.transcript_file_read(&key, call),
             CloudEffect::TranscriptHeard { key, news } => self.transcript_heard(&key, news),
@@ -1054,13 +1071,13 @@ impl HostCore {
         }))
     }
 
-    /// What the current account runs or ran in the cloud, for its page.
-    pub(super) fn cloud_activity(&self) -> Vec<codepuppy_cloud::RunActivity> {
-        self.cloud.host.read().map(|jobs| jobs.activity(self.account.epoch())).unwrap_or_default()
-    }
-
     pub(super) fn cloud_desk(&self) -> Result<CloudDesk, HostError> {
         self.cloud.host.desk(self.account.epoch())
+    }
+
+    /// The desk for what is only asked and not ledgered: it is there even when the runs are not.
+    pub(super) fn account_desk(&self) -> Result<CloudDesk, HostError> {
+        self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), self.account.epoch())
     }
 
     /// Runs `work` on the cloud lane, and has the use case that asked settle what it found.
@@ -1071,41 +1088,25 @@ impl HostCore {
         work: impl FnOnce(&CloudDesk) -> T + Send + 'static,
         settle: impl FnOnce(&mut Own<'_, S>, &mut Effects, T) -> Option<HostError> + Send + 'static,
     ) -> Result<(), HostError> {
-        let work = move || -> Settle<S> {
-            let found = work(&desk);
-            Box::new(move |own, _, effects| {
-                effects.look_again(AccountEffect::CredentialsUsed(desk.credentials));
-                settle(own, effects, found)
-            })
-        };
-        Ok(self.submit(Job::on(LaneName::Cloud, work).asked_in(window))?)
+        Ok(self.submit(cloud_job(window, desk, work, settle))?)
     }
 
-    /// Reads membership and balance of the signed-in account. Asked for by a press of `window`, a
-    /// failure shows there; read by itself after a sign-in or a restore, it leaves the balance
-    /// unknown, which the page says.
-    pub(super) fn read_account_status(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
+    /// Reads what the signed-in account may use, then follows its runs. No failure of that shows: the page
+    /// says of the balance and the plan itself what it could not get.
+    pub(super) fn read_account_status(&mut self) -> Result<(), HostError> {
         let epoch = self.account.epoch();
-        // The status is free and not ledgered, so it is read even when the runs are not.
-        let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch)?;
-        self.submit_cloud(
-            window,
-            desk,
-            CloudDesk::account_status,
-            move |_: &mut Own<'_, CloudScope>, effects, found| {
-                let reached = found != Err(CloudError::Unreachable);
-                effects.settle(AccountEffect::StatusFound { epoch, found, is_asked: window.is_some() });
-                if window.is_none() {
-                    // The runs were read before this on the same lane.
-                    effects.look_again(CloudEffect::FollowAccount);
-                }
-                if reached {
-                    // A network that just gave no answer is not asked for more; the next status asks again.
-                    effects.look_again(ModelsEffect::FetchCatalog);
-                }
-                None
-            },
-        )
+        let desk = self.account_desk()?;
+        self.submit_cloud(None, desk, CloudDesk::account_status, move |_: &mut Own<'_, CloudScope>, effects, found| {
+            let reached = found != Err(CloudError::Unreachable);
+            effects.settle(AccountEffect::StatusFound { epoch, found });
+            // The runs were read before this on the same lane.
+            effects.look_again(CloudEffect::FollowAccount);
+            if reached {
+                // A network that just gave no answer is not asked for more; the next status asks again.
+                effects.look_again(ModelsEffect::FetchCatalog);
+            }
+            None
+        })
     }
 
     /// Whether the keywords read for the current account let the draft of `key` be sent; without a
@@ -1383,13 +1384,14 @@ impl HostCore {
     }
 
     /// Follows the account's unfinished runs and reads its moderation keywords.
-    pub(super) fn follow_account_cloud(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
+    pub(super) fn follow_account_cloud(&mut self) -> Result<(), HostError> {
         let desk = self.cloud_desk()?;
         self.submit_cloud(
-            window,
+            None,
             desk,
             |desk| {
-                let followed = desk.follow_runs();
+                // A run nobody could ask about is asked about again with the next look.
+                let (_, heard) = desk.follow_runs();
                 // Without a list nothing is blocked, and the next sync asks again (fail-open).
                 desk.run(CloudJobService::sync_keywords).ok();
                 if let Some(account) = desk.line.archive_account() {
@@ -1397,20 +1399,12 @@ impl HostCore {
                     // the first turn ends.
                     ChatArchiveCoordinator::open(desk.storage.as_ref(), Some(&account), desk.clock.as_ref()).ok();
                 }
-                followed
+                heard
             },
-            move |own: &mut Own<'_, CloudScope>, effects, (followed, heard)| {
+            |_: &mut Own<'_, CloudScope>, effects, heard| {
                 // A job that ended leaves the pending runs; a run that waits for it learns of it here.
                 effects.look_again(AutomationEffect::JobsHeard(heard));
-                match followed {
-                    // A failure to read the balance, asked for by the same press, says more.
-                    Err(error)
-                        if error != CloudError::StaleEpoch && !window.is_some_and(|window| own.is_told(window)) =>
-                    {
-                        Some(HostError::Cloud(error))
-                    }
-                    _ => None,
-                }
+                None
             },
         )
     }
@@ -3065,7 +3059,7 @@ mod tests {
         send(&host, window, "前一个合成词后").unwrap();
         assert_eq!(sent(), ["前一个合成词后"]);
 
-        host.core.borrow_mut().follow_account_cloud(None).unwrap();
+        host.core.borrow_mut().follow_account_cloud().unwrap();
         host.flush_background();
         let blocked = Err(HostError::OperationRefused(Message::AutomationRunBlocked));
         assert_eq!(send(&host, window, "前一个合成词后"), blocked);
@@ -3138,7 +3132,7 @@ mod tests {
         let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
         let (host, engine) = application("archived", connected);
         let window = host.open_window(Surface::Conversation).window();
-        host.core.borrow_mut().follow_account_cloud(None).unwrap();
+        host.core.borrow_mut().follow_account_cloud().unwrap();
         host.flush_background();
         clock.advance_millis(1_000);
 
@@ -3201,7 +3195,7 @@ mod tests {
         let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
         let (host, engine) = application("not-archived", connected);
         let window = host.open_window(Surface::Conversation).window();
-        host.core.borrow_mut().follow_account_cloud(None).unwrap();
+        host.core.borrow_mut().follow_account_cloud().unwrap();
         host.flush_background();
         clock.advance_millis(1_000);
 

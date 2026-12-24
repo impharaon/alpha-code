@@ -358,14 +358,19 @@ impl Part for KeyValueCard {
 pub struct KeyValueList {
     pub key: NodeKey,
     pub items: KeyValues,
+    pub is_framed: bool,
 }
 
 impl KeyValueList {
     pub fn new(key: impl Into<NodeKey>) -> KeyValueList {
-        KeyValueList { key: key.into(), items: KeyValues::default() }
+        KeyValueList { key: key.into(), items: KeyValues::default(), is_framed: false }
     }
 
     key_values!();
+    with! {
+        /// In a frame of its own with the values at the right: in a panel.
+        fn framed() => is_framed = true;
+    }
 }
 
 impl Part for KeyValueList {
@@ -391,21 +396,31 @@ impl Part for KeyValueList {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
-        let words = |words: String, ink: Swatch| {
-            let style = draw.style(TextSize::Label, Weight::Regular);
-            draw.words(words, TextSize::Label, Weight::Regular, ink).font(style.lh(style.size * leading::NORMAL))
+        let (size, strong) =
+            if self.is_framed { (TextSize::Small, Weight::Medium) } else { (TextSize::Label, Weight::Regular) };
+        let words = |words: String, weight: Weight, ink: Swatch| {
+            let style = draw.style(size, weight);
+            draw.words(words, size, weight, ink).font(style.lh(style.size * leading::NORMAL))
         };
-        let items = self.items.drawn(draw, |value| words(value, palette.text_primary));
+        let items = self.items.drawn(draw, |value| words(value, strong, palette.text_primary));
         let cells = items.into_iter().flat_map(|(label, value)| {
             let value = row().items_center().gap(6.0).flex_wrap().children(value);
-            [words(label, palette.text_muted), value]
+            let value = if self.is_framed { value.justify_end() } else { value };
+            [words(label, Weight::Regular, palette.text_muted), value]
         });
         let list = col().key(&*self.key);
+        let list = if self.is_framed {
+            let list = list.w_full().px(12.0).py(10.0).radius(radius::MD).fill(palette.panel_background.color());
+            outlined(list, palette.border).items_center()
+        } else {
+            list
+        };
         if !draw.has_room_for_columns() {
             return list.gap(8.0).children(cells);
         }
         // The names are as wide as the longest of them, up to a third of a page.
         let names = GridTrack::fit_content(draw.theme.typography.body * 20.0);
-        list.grid_columns(&[names, GridTrack::new(0.0, 1.0)]).gaps(8.0, 24.0).children(cells)
+        let between = if self.is_framed { 12.0 } else { 24.0 };
+        list.grid_columns(&[names, GridTrack::new(0.0, 1.0)]).gaps(8.0, between).children(cells)
     }
 }

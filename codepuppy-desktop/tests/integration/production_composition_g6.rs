@@ -755,6 +755,7 @@ fn the_wallet_is_where_its_window_draws_it_and_closes_with_its_button_or_its_win
     let root = TempRoot::new("g6-wallet-page", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    has_an_account(&outside);
     sign_in(&host, &outside, window, SUBJECT);
     let (_, mut other) = open_drawn(&host, Surface::Account);
     poll_until(&host, "what a sign-in reads", |host| host.pending_background_jobs() == 0);
@@ -771,7 +772,7 @@ fn the_wallet_is_where_its_window_draws_it_and_closes_with_its_button_or_its_win
         let expires_at = outside.clock.now_utc().epoch_millis() + 600_000;
         let body = json!({ "expiresAt": expires_at }).to_string().into_bytes();
         outside.http.answer_with(HttpResponse { status: 200, headers: vec![cookie], body });
-        press(rt, "account/wallet");
+        press(rt, "account/top-up");
         poll_until(&host, "the wallet", |_| carrier.backend().surface(wallet).is_some());
         step(rt);
     };
@@ -786,7 +787,7 @@ fn the_wallet_is_where_its_window_draws_it_and_closes_with_its_button_or_its_win
     let bounds = SurfaceBounds { x: x as i32, y: y as i32, width: width as u32, height: height as u32 };
     let placed = Some(SurfacePlacement::Attached { bounds, focused: false });
     assert_eq!(carrier.placement(first), placed);
-    assert!(address(&rt).is_some_and(|address| address.ends_with("/wallet")));
+    assert!(address(&rt).is_some_and(|address| address.ends_with("/wallet?tab=recharge")));
     assert_eq!(address(&other), None, "the other window shows no wallet");
 
     host.set_surface(window, Surface::Settings);
@@ -815,6 +816,7 @@ fn a_wallet_that_comes_after_its_window_closed_is_not_opened_and_takes_none_away
     let root = TempRoot::new("g6-wallet-late", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    has_an_account(&outside);
     sign_in(&host, &outside, window, SUBJECT);
     let (kept, mut other) = open_drawn(&host, Surface::Account);
     poll_until(&host, "what a sign-in reads", |host| host.pending_background_jobs() == 0);
@@ -838,7 +840,7 @@ fn a_wallet_that_comes_after_its_window_closed_is_not_opened_and_takes_none_away
     rest(&mut rt);
     answers("late");
     let website = outside.http.hold();
-    press_only(&mut rt, "account/wallet");
+    press_only(&mut rt, "account/top-up");
     website.wait_entered(1);
     host.close_window(window);
     website.open();
@@ -847,7 +849,7 @@ fn a_wallet_that_comes_after_its_window_closed_is_not_opened_and_takes_none_away
 
     // Another window asks and gets it.
     answers("kept");
-    press(&mut other, "account/wallet");
+    press(&mut other, "account/top-up");
     rest(&mut other);
     let shown = surfaces();
     assert_eq!(shown.len(), 1);
@@ -858,7 +860,7 @@ fn a_wallet_that_comes_after_its_window_closed_is_not_opened_and_takes_none_away
     rest(&mut asking);
     answers("late again");
     let again = outside.http.hold();
-    press_only(&mut asking, "account/wallet");
+    press_only(&mut asking, "account/top-up");
     again.wait_entered(1);
     host.close_window(third);
     again.open();
@@ -904,6 +906,15 @@ fn restored_host(
     let (window, rt) = open_drawn(&host, Surface::Account);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     (host, carrier, window, rt)
+}
+
+/// The account service says what somebody has, so that the page offers to pay more in.
+fn has_an_account(outside: &Outside) {
+    const SUMMARY: &str = include_str!(
+        "../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-account/fixtures/consumers/alpha-code/account-summary.json"
+    );
+    let sample: Value = serde_json::from_str(SUMMARY).unwrap();
+    outside.http.always("/v1/account/summary", &sample["value"]);
 }
 
 /// AC-08, RT-13, R5: signing out ends the wallet session in the frame that says so without using the

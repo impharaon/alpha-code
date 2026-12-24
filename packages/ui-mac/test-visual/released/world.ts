@@ -68,17 +68,48 @@ const catalog = {
   applied: { platformFetchedAt: new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
   downloaded: { platformFetchedAt: new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
 }
-const auth = { status: "logged-in", mode: "platform", platformStatus: "ready", identityEpoch: 1, account: { email: "acct_screen@example.test" } }
+const auth =
+  page === "account-signed-out"
+    ? { status: "logged-out", mode: "platform", identityEpoch: 1 }
+    : { status: "logged-in", mode: "platform", platformStatus: "ready", identityEpoch: 1, account: { email: "acct_screen@example.test" } }
 const day = (ago: number) => new Date(NOW - ago * 86_400_000).toISOString().slice(0, 10)
 const window5h = { usedCredits: 62, limitCredits: 100, resetsInMin: 140 }
-const window7d = { usedCredits: 38, limitCredits: 100, resetsInMin: 5000 }
+/** 这一周的额度用完了,五小时后重置。`account-bills` 是同一个账户往下滚到账单。 */
+const usedUp = page === "account-used-up" || page === "account-bills"
+const window7d = usedUp ? { usedCredits: 100, limitCredits: 100, resetsInMin: 300 } : { usedCredits: 38, limitCredits: 100, resetsInMin: 5000 }
 const summary = {
   balanceFen: 100_000,
   walletUsedFen: 0,
   plan: { id: "pro", name: "专业版", status: "active", window5h, window7d, renewsAt: "", daysLeft: 20 },
-  usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 },
-  usageSeries: [],
+  usage: { todayTokens: page === "account-menu" ? 1_900_000 : 0, weekTokens: 0, tasksThisMonth: 0 },
+  usageSeries: page === "account-menu" ? [3, 5, 4, 8, 6, 2, 1, 7, 9, 6, 5, 8, 4, 2].map((tokens, at) => ({ date: day(13 - at), tokens: tokens * 1_000_000 })) : [],
 }
+/** 用掉的每一笔:几天前、种类、来源、分(额度那一笔是点数)。原生端截图(native_page.rs 的 SPENT)用同一份。 */
+const SPENT = [
+  [0, "usage_settled", "chat", -1250],
+  [0, "usage_settled", "generate", -320],
+  [0, "allowance_consumed", "chat", -8],
+  [1, "usage_settled", "chat", -460],
+  [1, "usage_settled", "web", -30],
+  [2, "usage_settled", "chat", -2100],
+  [3, "usage_settled", "vision", -540],
+  [4, "usage_settled", "chat", -980],
+  [4, "refund_applied", undefined, 200],
+  [5, "usage_settled", "web", -75],
+  [6, "usage_settled", "chat", -1310],
+  [6, "payment_credited", undefined, 10_000],
+] as const
+const transactions = usedUp
+  ? SPENT.map(([ago, kind, source, amount], at) => ({ seq: SPENT.length - at, opId: `o${at}`, kind, domain: kind === "allowance_consumed" ? "allowance" : "wallet", amount, source, createdAt: NOW - minutes(60 * 24 * ago + at) }))
+  : [{ seq: 1, opId: "o1", kind: "payment_credited", domain: "wallet", amount: 100_000, createdAt: NOW - minutes(60 * 24) }]
+const spentOn = (ago: number) => {
+  const spendBySource: Record<string, number> = {}
+  for (const [then, kind, source, amount] of usedUp ? SPENT : []) if (then === ago && kind === "usage_settled") spendBySource[source!] = (spendBySource[source!] ?? 0) - amount
+  return { date: day(ago), tokens: 0, spendFen: Object.values(spendBySource).reduce((sum, fen) => sum + fen, 0), spendBySource }
+}
+/** 账户服务的一次回答:`account-loading` 一直没有回,`account-failed` 连不上。 */
+const accountSays = <T>(value: T): Promise<T | { error: string }> =>
+  page === "account-loading" ? new Promise(() => {}) : Promise.resolve(page === "account-failed" ? { error: "network" } : value)
 
 let settings = structuredClone(CODEPUPPY_SETTINGS_DEFAULTS)
 let revision = 0
@@ -154,9 +185,9 @@ const api = {
   auth: { getState: async () => auth, subscribe: (cb: (state: typeof auth) => void) => (queueMicrotask(() => cb(auth)), () => {}), onError: listen },
   account: {
     onRefresh: listen,
-    summary: async () => summary,
-    dailyUsage: async () => ({ days: [6, 5, 4, 3, 2, 1, 0].map((ago) => ({ date: day(ago), tokens: 0, spendFen: 0, spendBySource: {} })) }),
-    transactions: async () => ({ transactions: [{ seq: 1, opId: "o1", kind: "payment_credited", domain: "wallet", amount: 100_000, createdAt: NOW - minutes(60 * 24) }] }),
+    summary: () => accountSays(summary),
+    dailyUsage: () => accountSays({ days: [6, 5, 4, 3, 2, 1, 0].map(spentOn) }),
+    transactions: () => accountSays({ transactions }),
   },
   models: { catalog: async () => catalog, subscribeCatalog: listen, refreshHealth: async () => ({ platform: null, byok: null }), subscribeRefreshHealth: listen, refresh: async () => {} },
   providers: { keyStatus: async () => Object.fromEntries(catalog.byokProviders.map((provider) => [provider.id, { configured: false, source: "none" }])), listCustom: async () => [] },

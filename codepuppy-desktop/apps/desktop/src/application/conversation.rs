@@ -11,6 +11,7 @@ use codepuppy_platform::release_manifest::observe_file;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_session::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, classify_attachment};
 use codepuppy_ui::Message;
+use feature_account::AccountRead;
 
 use self::sending::WaitingSend;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
@@ -410,6 +411,8 @@ impl HostCore {
             self.follow_turn(&session, turn);
             if matches!(turn, TurnChange::Ended(_)) {
                 self.archive_turns(&session);
+                // It cost something, however it ended.
+                self.read_account(AccountRead::Overview);
             }
         }
         // No press waits for these; the control log says what became of them.

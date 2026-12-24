@@ -1,7 +1,6 @@
 //! Window use cases: opening and closing windows, switching pages and running closed commands.
 
 use codepuppy_ui::FrameIntent;
-use codepuppy_ui::frame::ACCOUNT_KEY;
 
 use super::*;
 
@@ -21,6 +20,9 @@ impl HostCore {
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
+        }
+        if surface == Surface::Account && before != surface {
+            self.account_page_opened();
         }
         self.windows.redraw(window);
         if before.mode() != surface.mode() {
@@ -152,11 +154,9 @@ impl DesktopHost {
         state.is_changed || state.rendered_generation != core.kernel.generation || shown != Some(&published.ui)
     }
 
-    /// Takes a press on the frame of `window` itself: a mode, the avatar, the toggle of the rail or the edge
-    /// of a column.
+    /// Takes a press on the frame of `window` itself: a mode, the toggle of the rail or the edge of a column.
     pub(crate) fn frame_intent(&self, window: WindowId, intent: FrameIntent) {
         match intent {
-            FrameIntent::Pressed(ACCOUNT_KEY) => self.set_surface(window, Surface::Account),
             FrameIntent::Pressed(key) => match Surface::from_tab_key(key) {
                 Some(Surface::Workspace) => {
                     self.show_column(window, Column::Rail, !self.shows(window, Surface::Workspace))

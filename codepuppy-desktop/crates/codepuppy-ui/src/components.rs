@@ -79,9 +79,11 @@ pub(crate) mod keys;
 pub(crate) mod memory;
 
 mod approval;
+mod avatar;
 mod badge;
 mod button;
 mod catalog;
+mod chart;
 mod dialog;
 mod field;
 mod form;
@@ -102,9 +104,11 @@ mod toast;
 mod toggle;
 
 pub use approval::{ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Decision, Pending};
+pub use avatar::Avatar;
 pub use badge::{Badge, BadgeLook, Risk, RiskTag};
 pub use button::{Button, ButtonLook, IconButton, Pressable, Size};
 pub use catalog::{CatalogCard, DirectoryRow, EntityDetailHeader, KeyValueCard, KeyValueList, KeyValues, open_key};
+pub use chart::{BarChart, BarSeries, Sparkline};
 pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, Sheet};
 pub use draw::{Mark, Picture, overlay_layer};
 pub use field::{InlineEdit, SearchField, TextArea, TextField, clear_key};
@@ -331,12 +335,12 @@ macro_rules! components {
 pub struct OtherNode;
 
 components! {
-    AlertDialog, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Badge, Banner, Breadcrumb, Button, CatalogCard,
+    AlertDialog, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Avatar, Badge, BarChart, Banner, Breadcrumb, Button, CatalogCard,
     Checkbox, CollapsibleGroup, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow, Divider, EmptyState,
     EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, InlineEdit,
     InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Menu, Meter, NumberStepper, PageScaffold, Popover,
     Pressable, RadioGroup, RiskTag, SearchField, Segmented, Select, SettingGroup, SettingRow, Sheet, ShortcutField,
-    Skeleton, Slider, Spacer, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, Tabs, Text, TextArea, TextField,
+    Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, Tabs, Text, TextArea, TextField,
     Toasts, Tooltip, UploadRing,
 }
 

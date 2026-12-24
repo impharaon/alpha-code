@@ -424,9 +424,6 @@ impl PreviewViewsPort for PaneViews {
 
 // ── the wallet ───────────────────────────────────────────────────────────────────────────────
 
-/// Path of the wallet page below the website.
-const WALLET_PATH: &str = "/wallet";
-
 /// The wallet of the account that is signed in: an isolated surface with a partition of its own, signed
 /// in with the session the website answered with for that very account. The user's browser takes no part
 /// in that: it may be signed in as somebody else.
@@ -497,11 +494,11 @@ impl PageEvents for WalletPages {
 }
 
 impl WalletSurface {
-    /// Opens the wallet of `epoch` with `session`. One that comes after its account is gone opens nothing
+    /// Opens the page `session` asks for in the wallet of `epoch`. One that comes after its account is gone opens nothing
     /// and is no failure.
     fn open_with(&self, epoch: AccountEpoch, session: WebsiteSession) -> EpochWipeReport {
         let website = self.website.endpoints(None).map(|endpoints| endpoints.web.to_string());
-        let url = website.map(|web| format!("{}{WALLET_PATH}", web.trim_end_matches('/'))).unwrap_or_default();
+        let url = website.map(|web| format!("{}{}", web.trim_end_matches('/'), session.page)).unwrap_or_default();
         // What became of the page before is no news of this one.
         self.pages.failed_last().take();
         let opened = self.carrier.open_wallet(epoch, &url, session);

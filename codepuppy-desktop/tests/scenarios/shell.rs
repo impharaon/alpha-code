@@ -75,8 +75,11 @@ fn a_window_has_its_modes_at_the_left_then_the_sidebar_and_the_page() {
         let toggle = element(&rt, Surface::Workspace.tab_key());
         assert_eq!(toggle.is_some(), mode == Surface::Conversation, "the rail belongs to the chat");
     }
+    // The picture at the foot opens a menu over the page and leaves the page where it is.
     press(&mut rt, ACCOUNT_KEY);
-    assert_eq!(title(&rt), "Settings › Account and usage");
+    assert_eq!(title(&rt), "Settings › General");
+    press(&mut rt, "account/menu-settings");
+    assert!(element(&rt, "account/menu-settings").is_none(), "it closes with what was asked for");
 }
 
 /// Every section of the settings, the account and the models are entries of one sidebar.

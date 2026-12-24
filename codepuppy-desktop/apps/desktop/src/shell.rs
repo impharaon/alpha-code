@@ -20,8 +20,8 @@ use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
 use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime,
-    Titlebar, Tx, WindowSpec, col, open_window,
+    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent, KeyPlatform, MenuItem,
+    Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Column, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message, ModeButton,
@@ -320,6 +320,8 @@ pub struct WindowShell {
     drawn: Cell<bool>,
     /// What runs beside it from then on, and since when it waits.
     once_drawn: Option<(Instant, Arc<dyn Fn() + Send + Sync>)>,
+    /// A dialog of the system is open that asks for a file or a place.
+    has_dialog: bool,
 }
 
 impl WindowShell {
@@ -335,6 +337,7 @@ impl WindowShell {
             slots: NativeSlots::default(),
             drawn: Cell::new(false),
             once_drawn: None,
+            has_dialog: false,
         }
     }
 
@@ -612,7 +615,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             render_node(&closed, RenderContext { catalog: &catalog, theme: &theme }, ignore)
         }
         Frame::Open(open) => {
-            let OpenFrame { summary, theme, title, account, columns, places, account_epoch } = *open;
+            let OpenFrame { summary, theme, title, columns, places, account_epoch } = *open;
             let theme = match shell.host.settings_snapshot().ui {
                 Some(ui) => theme.with_fonts(&ui.value.appearance),
                 None => theme,
@@ -633,13 +636,11 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     (place, render_node_in(node, context, parts, take))
                 })
                 .collect();
-            // The account page is drawn under its account epoch: a press on a frame of an earlier account
-            // never reaches the controls of the account that replaced it.
+            // What is about the account is drawn under its account epoch: a press on a frame of an earlier
+            // account never reaches the controls of the account that replaced it.
+            let of_account = |part: El| press_scope(format!("account-epoch-{}", account_epoch.get()), part);
             let page = drawn.remove(&Place::Page).unwrap_or_else(col);
-            let page = match surface {
-                Surface::Account => press_scope(format!("account-epoch-{}", account_epoch.get()), page),
-                _ => page,
-            };
+            let page = if surface == Surface::Account { of_account(page) } else { page };
             let rail_open = columns.shows(Column::Rail, in_chat);
             let toggle = RailToggle {
                 key: Surface::Workspace.tab_key(),
@@ -650,7 +651,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             let frame = WindowFrame {
                 modes_label: catalog.text(Message::NavLabel),
                 modes: &shell.modes(surface, &catalog),
-                account: (&account.0, &account.1),
+                account: drawn.remove(&Place::Account).map(of_account),
                 controls_end: cx.chrome_insets().leading,
                 title: &title,
                 tools: drawn.remove(&Place::Tools),
@@ -675,15 +676,58 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
                 shell.host.drop_paths(shell.window, paths, &shell.dropped);
             })
+            .on_window_focus(|shell: &mut WindowShell, is_focused, _: &mut Tx| {
+                if is_focused {
+                    shell.host.window_focused();
+                }
+            })
             // Runs before what the press does: a press puts the caret back, whatever it is on.
             .on_any_press(|shell: &mut WindowShell, _, _, _| shell.editing.deselect())
         }
     }
 }
 
+/// What only the window itself can have the system do. The host leaves it here for the window's next poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SystemAsk {
+    /// Puts the version of this build on the clipboard; the menu of the account says so.
+    CopyVersion(String),
+    /// Opens the address in the browser.
+    OpenLink(String),
+    /// Asks where a file called `name` goes and puts `text` there.
+    SaveText { name: String, text: String },
+}
+
+impl WindowShell {
+    fn have_done(&mut self, ask: SystemAsk, tx: &mut Tx) {
+        match ask {
+            SystemAsk::CopyVersion(text) => tx.copy_then(text, |shell: &mut Self, copied, _| {
+                shell.host.version_copied(shell.window, copied.is_ok());
+            }),
+            // An address the system may not be given is none.
+            SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
+            // The first press is what the open dialog answers.
+            SystemAsk::SaveText { .. } if self.has_dialog => {}
+            SystemAsk::SaveText { name, text } => {
+                self.has_dialog = true;
+                let options = FileDialogOptions { file_name: Some(name), ..FileDialogOptions::default() };
+                tx.save_file(options, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    match place {
+                        Ok(Some(place)) => shell.host.save_text(shell.window, place, text),
+                        // Closed without a place.
+                        Ok(None) => {}
+                        Err(_) => shell.host.text_not_saved(shell.window),
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// Redraws a window when another window, a background write or a memory read changed what it
 /// shows. The automations are due whatever page is open, so every window keeps them going.
-fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
+fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     let is_due = |(since, _): &mut (Instant, _)| shell.drawn.get() || since.elapsed() > DRAWN_WITHIN;
     if let Some((_, work)) = shell.once_drawn.take_if(is_due) {
         std::thread::Builder::new().name(String::from("once-drawn")).spawn(move || work()).ok();
@@ -692,6 +736,9 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
         shell.take_launch(launch);
     }
     shell.host.run_due_work();
+    for ask in shell.host.take_asks(shell.window) {
+        shell.have_done(ask, tx);
+    }
     shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();

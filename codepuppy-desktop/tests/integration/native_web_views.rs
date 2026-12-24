@@ -514,6 +514,7 @@ mod macos {
                 account: AccountId::new(account).unwrap(),
                 ticket: Redacted::new(format!("{TICKET}-{account}")),
                 expires_at: UtcTimestamp::from_epoch_millis(4_000_000_000_000),
+                page: "/wallet",
             };
             self.carrier.open_wallet(epoch, url, session).unwrap()
         }

@@ -1,26 +1,31 @@
-//! Account page: the sign-in state, the account's region, connection, membership, balance and
-//! cloud tasks, and the sign-in, sign-out, switch, refresh and wallet intents. It never sees
-//! credentials; the account domain signs in, refreshes and signs out.
+//! The account: the page "账户与用量" and the menu of its picture ([`menu`]). The page shows who is signed in,
+//! what is left of the plan and the balance, what the last days cost and the bills; the application gives it
+//! every word and number. It never sees credentials; the account domain signs in, renews and signs out.
 #![forbid(unsafe_code)]
 
-use codepuppy_contracts::entities::{AccountEpoch, AccountId};
-use codepuppy_contracts::primitives::MoneyMinor;
-use codepuppy_ui::{Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, format_money};
+pub mod menu;
 
-const EDITION_KEY: &str = "account/edition";
-/// Command id of the cancel button while the browser sign-in is open.
+use codepuppy_contracts::entities::AccountEpoch;
+use codepuppy_ui::components::{
+    Avatar, Badge, BadgeLook, BarChart, Button, DataCell, DataColumn, DataTable, EmptyState, Figure, Ink, InlineNotice,
+    Meter, PageScaffold, Phase, SettingGroup, SettingRow, Skeleton, Spacer, Stack, Text, async_boundary,
+};
+use codepuppy_ui::csv::{CsvField, csv_file};
+use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Message, Node, Tone, UiIntent, nodes};
+
+/// Command id of the button that gives up the sign-in that is open in the browser.
 pub const CANCEL_SIGN_IN_COMMAND: &str = "account.sign-in.cancel";
-/// Command id of the switch-account button.
-pub const SWITCH_ACCOUNT_COMMAND: &str = "account.switch";
-/// Command id of the sign-in-again button shown when the sign-in has expired.
+/// Command id of the button that signs in again once the sign-in has expired.
 pub const REAUTH_COMMAND: &str = "account.reauth";
-/// Command id of the button that reads the account's status and cloud tasks again.
-pub const REFRESH_COMMAND: &str = "account.refresh";
-/// Command id of the button that opens the wallet.
-pub const OPEN_WALLET_COMMAND: &str = "account.wallet.open";
-/// Command id of the button that closes it.
+/// Command id of the button that asks for the balance and the plan once more.
+pub const READ_OVERVIEW_COMMAND: &str = "account.overview.read";
+/// Command id of the buttons that ask for the bills, and what they say of the last days, once more.
+pub const READ_LEDGER_COMMAND: &str = "account.ledger.read";
+/// Command id of the button that saves the bills as a table.
+pub const EXPORT_BILLS_COMMAND: &str = "account.bills.export";
+/// Command id of the button that closes the page of the website.
 pub const CLOSE_WALLET_COMMAND: &str = "account.wallet.close";
-/// Key of the place the page of the open wallet is drawn in.
+/// Key of the place the page of the website is drawn in.
 pub const WALLET_VIEW_KEY: &str = "account/wallet-view";
 
 /// The service region an account belongs to.
@@ -31,404 +36,399 @@ pub enum AccountEditionChoice {
     Intl,
 }
 
-impl AccountEditionChoice {
-    pub const ALL: [AccountEditionChoice; 2] = [AccountEditionChoice::Cn, AccountEditionChoice::Intl];
-
-    pub const fn message(self) -> Message {
-        match self {
-            Self::Cn => Message::AccountEditionCn,
-            Self::Intl => Message::AccountEditionIntl,
-        }
-    }
-
-    const fn option_key(self) -> &'static str {
-        match self {
-            Self::Cn => "account/edition-cn",
-            Self::Intl => "account/edition-intl",
-        }
-    }
-}
-
-/// How model requests reach the provider for this account.
+/// A page of the website that is about the account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AccountRouteChoice {
-    PlatformRelay,
-    Direct,
+pub enum WebPage {
+    /// The account itself: names, sign-ins, invoices.
+    Account,
+    /// The plans there are, and the one that runs.
+    Plans,
+    TopUp,
 }
 
-impl AccountRouteChoice {
-    pub const fn message(self) -> Message {
+impl WebPage {
+    pub const ALL: [WebPage; 3] = [WebPage::Account, WebPage::Plans, WebPage::TopUp];
+
+    /// Command id of the buttons that open it.
+    pub const fn command(self) -> &'static str {
         match self {
-            Self::PlatformRelay => Message::AccountRouteRelay,
-            Self::Direct => Message::AccountRouteDirect,
-        }
-    }
-}
-
-/// The membership state the account service reports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AccountMembershipBadge {
-    Active,
-    /// Lapsed but still honoured for a grace period.
-    Grace,
-    Suspended,
-    None,
-}
-
-impl AccountMembershipBadge {
-    pub const fn message(self) -> Message {
-        match self {
-            Self::Active => Message::AccountMembershipActive,
-            Self::Grace => Message::AccountMembershipGrace,
-            Self::Suspended => Message::AccountMembershipSuspended,
-            Self::None => Message::AccountMembershipNone,
+            Self::Account => "account.web.account",
+            Self::Plans => "account.web.plans",
+            Self::TopUp => "account.web.top-up",
         }
     }
 
-    pub const fn tone(self) -> Tone {
-        match self {
-            Self::Active => Tone::Success,
-            Self::Grace => Tone::Warning,
-            Self::Suspended => Tone::Danger,
-            Self::None => Tone::Neutral,
-        }
+    pub(crate) fn of_command(id: &str) -> Option<WebPage> {
+        Self::ALL.into_iter().find(|page| page.command() == id)
     }
+}
+
+/// Something the account service is asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Loaded<T> {
+    Loading,
+    /// Why it is not there, and the page can ask once more.
+    Failed(ChoiceLabel),
+    Ready(T),
+}
+
+/// What the account has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverviewView {
+    pub balance: String,
+    /// The plan that runs, if one does.
+    pub plan: Option<PlanView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanView {
+    pub name: String,
+    pub week: QuotaView,
+}
+
+/// How much of what seven days allow is used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotaView {
+    pub used: u64,
+    pub limit: u64,
+    /// 「剩余 5,600 额度」
+    pub left: String,
+    /// 「12 月 25 日重置」
+    pub reset: String,
+}
+
+/// What the last days cost: for each what every source took, in fen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpendView {
+    pub days: Vec<ChoiceLabel>,
+    pub sources: Vec<(Message, Vec<u64>)>,
+}
+
+/// An amount of a bill, as it is shown and as it counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AmountView {
+    pub shown: String,
+    /// What the bills are sorted by: hundredths of its unit.
+    pub hundredths: i64,
+    /// Money or allowance the account got.
+    pub is_gain: bool,
+}
+
+/// One line of the bills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BillView {
+    /// When, in milliseconds.
+    pub at: i64,
+    /// 「12-22 12:00」, and with the year and the seconds for the file.
+    pub time: String,
+    pub full_time: String,
+    pub content: Message,
+    /// `None` when the content says it already.
+    pub kind: Option<Message>,
+    pub amount: AmountView,
+}
+
+/// What the page shows of whoever is signed in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedInView {
+    /// The account epoch this view shows; actions carry it so a stale press is dropped.
+    pub epoch: AccountEpoch,
+    /// The mail address or the masked phone number; an account may have neither.
+    pub name: Option<String>,
+    /// The sign-in has expired and must be renewed in the browser.
+    pub reauth_required: bool,
+    pub overview: Loaded<OverviewView>,
+    pub spend: Loaded<SpendView>,
+    pub bills: Loaded<Vec<BillView>>,
 }
 
 /// What the account domain reports about the sign-in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountViewState {
+    /// Who is signed in is still being read.
+    Reading,
     SignedOut,
     /// The browser sign-in is open; `state_hint` is the short code the browser page shows, so the
     /// user can tell it is their sign-in.
     SigningInPkce {
         state_hint: String,
     },
-    SignedIn {
-        account_id: AccountId,
-        /// The account epoch this view shows; actions carry it so a stale press is dropped.
-        epoch: AccountEpoch,
-        display_name: String,
-        /// The contact as the account service masks it (`j***@example.com`); shown as is.
-        masked_contact: String,
-        edition_label: AccountEditionChoice,
-        route_mode: AccountRouteChoice,
-        membership: AccountMembershipBadge,
-        /// `None` while the balance is unknown.
-        balance: Option<MoneyMinor>,
-        /// The sign-in has expired and must be renewed in the browser.
-        reauth_required: bool,
-    },
-}
-
-/// Where a cloud task of the account stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CloudRunBadge {
-    /// Sent, queued or held up in the cloud; it does not run now, as far as is known.
-    Pending,
-    Running,
-    Succeeded,
-    Failed,
-    Cancelled,
-}
-
-impl CloudRunBadge {
-    pub const fn message(self) -> Message {
-        match self {
-            Self::Pending => Message::AutomationRunPending,
-            Self::Running => Message::AutomationRunRunning,
-            Self::Succeeded => Message::AutomationRunSucceeded,
-            Self::Failed => Message::AutomationRunFailed,
-            Self::Cancelled => Message::AutomationRunCancelled,
-        }
-    }
-
-    pub const fn tone(self) -> Tone {
-        match self {
-            Self::Pending | Self::Cancelled => Tone::Neutral,
-            Self::Running => Tone::Info,
-            Self::Succeeded => Tone::Success,
-            Self::Failed => Tone::Danger,
-        }
-    }
-}
-
-/// One cloud task of the account shown. Tasks of an earlier account are never among them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CloudRunSummary {
-    /// The number the cloud knows the task by.
-    pub reference: String,
-    pub badge: CloudRunBadge,
+    SignedIn(Box<SignedInView>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub state: AccountViewState,
-    /// Cloud tasks of the signed-in account, newest first.
-    pub cloud_runs: Vec<CloudRunSummary>,
-    /// The address of the wallet that is open and signed in for this account.
+    /// The address of the page of the website that is open and signed in for this account.
     pub wallet: Option<String>,
     /// The region the next sign-in uses.
     pub edition: AccountEditionChoice,
-    /// Manual service endpoints are in effect.
-    pub manual_endpoints: bool,
+}
+
+/// What the page asks the account service for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AccountRead {
+    Overview,
+    Ledger,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeatureAction {
-    ChooseEdition(AccountEditionChoice),
-    /// Open the browser sign-in for `edition`.
+    /// Open the browser sign-in for `edition`. Whoever is signed in stays so until another account is.
     SignIn(AccountEditionChoice),
     CancelSignIn,
-    /// Close the wallet the window shows.
+    /// Close the page of the website the window shows.
     CloseWallet,
     SignOut {
-        epoch: AccountEpoch,
-    },
-    SwitchAccount {
         epoch: AccountEpoch,
     },
     Reauthenticate {
         epoch: AccountEpoch,
     },
-    /// Read membership, balance and cloud tasks again.
-    RefreshAccount {
+    /// Ask the account service for `what` once more.
+    Read {
+        what: AccountRead,
         epoch: AccountEpoch,
     },
-    OpenWallet {
+    /// Save the bills as a table where the user says.
+    ExportBills {
+        epoch: AccountEpoch,
+    },
+    OpenWeb {
+        page: WebPage,
         epoch: AccountEpoch,
     },
 }
 
-/// The keys of one cloud task row.
-struct CloudSlot {
-    row: &'static str,
-    reference: &'static str,
-    status: &'static str,
+/// The picture of an account and its name, as the page, the menu and the frame of a window show them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Who {
+    pub letter: ChoiceLabel,
+    pub name: ChoiceLabel,
 }
 
-macro_rules! cloud_slots {
-    ($count:literal: $($n:literal)*) => {
-        const CLOUD_SLOTS: [CloudSlot; $count] = [$(CloudSlot {
-            row: concat!("account/cloud-run-", $n),
-            reference: concat!("account/cloud-run-", $n, "-reference"),
-            status: concat!("account/cloud-run-", $n, "-status"),
-        },)*];
-    };
-}
-
-cloud_slots!(20: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19);
-
-fn endpoints_status(manual: bool) -> Node {
-    if manual {
-        Node::Alert { key: "account/endpoints", message: Message::SettingsEndpointsManual.key() }
-    } else {
-        Node::Notice { key: "account/endpoints", message: Message::SettingsEndpointsDefault.key() }
-    }
-}
-
-fn button(key: &'static str, message: Message, command: &'static str) -> Node {
-    Node::Button { key, message: message.key(), command, enabled: true }
-}
-
-fn signed_out(edition: AccountEditionChoice) -> Vec<Node> {
-    vec![
-        Node::Notice { key: "account/signed-out", message: Message::AccountSignedOutPrompt.key() },
-        Node::Listbox {
-            key: EDITION_KEY,
-            message: Message::AccountEditionLabel.key(),
-            choices: AccountEditionChoice::ALL
-                .into_iter()
-                .map(|choice| Choice::message(choice.option_key(), choice.message().key(), choice == edition, true))
-                .collect(),
-        },
-        button("account/sign-in", Message::AccountSignIn, Command::AccountSignIn.id_str()),
-    ]
-}
-
-fn signing_in(state_hint: &str) -> Vec<Node> {
-    let mut nodes = vec![Node::Notice { key: "account/pkce-waiting", message: Message::AccountPkceWaiting.key() }];
-    if !state_hint.trim().is_empty() {
-        nodes.push(Node::TextInput {
-            key: "account/pkce-hint",
-            label_message: Message::AccountPkceHint.key(),
-            value: state_hint.to_owned(),
-            placeholder_message: Message::AccountPkceHint.key(),
-            editable: false,
-        });
-    }
-    nodes.push(button("account/pkce-cancel", Message::AccountPkceCancel, CANCEL_SIGN_IN_COMMAND));
-    nodes
-}
-
-/// The account's cloud tasks. The list says how many there are when it shows only the newest.
-fn cloud_tasks(runs: &[CloudRunSummary]) -> Node {
-    let title_message = Message::AccountCloudTasksLabel.key();
-    let rows = runs.iter().zip(CLOUD_SLOTS.iter()).map(|(run, slot)| Node::Row {
-        key: slot.row,
-        children: vec![
-            Node::Text { key: slot.reference, text: run.reference.clone() },
-            Node::Badge {
-                key: slot.status,
-                tone: run.badge.tone(),
-                label: ChoiceLabel::Message(run.badge.message().key()),
-            },
-        ],
-    });
-    let content = if runs.is_empty() {
-        Node::Notice { key: "account/cloud-empty", message: Message::AccountCloudEmpty.key() }
-    } else {
-        Node::VirtualList {
-            key: "account/cloud-runs",
-            label_message: title_message,
-            total_count: runs.len(),
-            viewport_start: 0,
-            items: rows.collect(),
+impl Who {
+    /// The account called `name`; one without a name is called `nameless`.
+    pub fn new(name: Option<&str>, nameless: Message) -> Who {
+        let name = name.map(str::trim).filter(|name| !name.is_empty());
+        let first = |name: &str| name.chars().take(1).flat_map(char::to_uppercase).collect::<String>();
+        Who {
+            letter: name.map_or_else(|| Message::FrameAvatarSignedOut.into(), |name| first(name).into()),
+            name: name.map_or_else(|| nameless.into(), |name| name.to_owned().into()),
         }
+    }
+}
+
+/// The badge of a plan, or of an account without one.
+pub(crate) fn plan_badge(key: &'static str, plan: Option<&str>) -> Node {
+    match plan {
+        Some(plan) => Badge::new(key, plan.to_owned()).look(BadgeLook::Ink).into(),
+        None => Badge::new(key, Message::AccountMembershipNone).into(),
+    }
+}
+
+/// Seven days of a plan as a meter.
+pub(crate) fn week_meter(key: &'static str, week: &QuotaView) -> Meter {
+    Meter::new(key, Message::AccountWeekQuota, week.used, week.limit)
+}
+
+fn web_button(key: &'static str, message: Message, icon: IconName, page: WebPage) -> Button {
+    Button::new(key, message).sm().icon(icon).press(page.command())
+}
+
+fn signed_out() -> Node {
+    let sign_in = Button::primary("account/sign-in", Message::AccountSignInShort).icon(IconName::User);
+    EmptyState::new("account/signed-out", Message::AccountSignedOutTitle)
+        .icon(IconName::User)
+        .actions(nodes![sign_in.press(Command::AccountSignIn)])
+        .into()
+}
+
+fn signing_in(state_hint: &str) -> Node {
+    let cancel = Button::new("account/pkce-cancel", Message::AccountPkceCancel).press(CANCEL_SIGN_IN_COMMAND);
+    let waiting = EmptyState::new("account/pkce-waiting", Message::AccountPkceWaiting).icon(IconName::User);
+    let hint = (!state_hint.trim().is_empty()).then(|| {
+        let label = Text::new("account/pkce-hint-label", Message::AccountPkceHint).muted();
+        let code = Text::new("account/pkce-hint", state_hint.to_owned()).code();
+        Stack::row("account/pkce-code").children(nodes![label, code]).into()
+    });
+    waiting.actions(hint.into_iter().chain([cancel.into()]).collect()).into()
+}
+
+/// The place of what was asked for.
+fn place<T>(key: &'static str, loaded: &Loaded<T>, retry: &'static str, ready: impl FnOnce(&T) -> Node) -> Node {
+    match loaded {
+        Loaded::Loading => async_boundary(key, Phase::Loading, Vec::new),
+        Loaded::Failed(why) => async_boundary(key, Phase::Failed(why.clone(), Some(retry.into())), Vec::new),
+        Loaded::Ready(found) => ready(found),
+    }
+}
+
+/// Who it is and what they have.
+fn overview(view: &SignedInView, found: &OverviewView) -> Node {
+    let who = Who::new(view.name.as_deref(), Message::AccountNameless);
+    let plan = found.plan.as_ref();
+    let see_plans = plan
+        .is_none()
+        .then(|| web_button("account/plans", Message::AccountPlans, IconName::ArrowUpRight, WebPage::Plans).into());
+    let manage = web_button("account/manage", Message::AccountManage, IconName::External, WebPage::Account);
+    let identity = SettingRow::new("account/identity", who.name.clone())
+        .lead(nodes![Avatar::new("account/picture", who.letter, who.name)])
+        .badge(vec![plan_badge("account/plan", plan.map(|plan| plan.name.as_str()))])
+        .description(plan.is_none().then_some(Message::AccountFreeAllowance))
+        .control(see_plans.into_iter().chain([manage.into()]).collect());
+
+    let top_up = Button::primary("account/top-up", Message::AccountTopUp).sm().icon(IconName::Plus);
+    let balance = Stack::row("account/balance-row").gap(16).padding([16; 4]).children(nodes![
+        Figure::new("account/balance", Message::AccountBalanceLabel, found.balance.clone()),
+        Spacer::new("account/balance-rest"),
+        top_up.press(WebPage::TopUp.command()),
+    ]);
+    let week = plan.map(|plan| {
+        let meter = week_meter("account/week", &plan.week);
+        let meter = meter.note(format!("· {}", plan.week.reset)).foot(plan.week.left.clone());
+        Stack::column("account/week-row").padding([14, 16, 16, 16]).child(meter).into()
+    });
+    let wallet = SettingGroup::new("account/wallet-card", None::<Message>);
+    let wallet = wallet.children(std::iter::once(balance.into()).chain(week).collect());
+    let card = SettingGroup::new("account/identity-card", None::<Message>).children(nodes![identity]);
+    Stack::column("account/overview").gap(12).children(nodes![card, wallet]).into()
+}
+
+/// What the last days cost, by what it went to.
+fn spend_chart(found: &SpendView) -> Node {
+    let chart = BarChart::new("account/spend-chart", Message::AccountSpend, found.days.clone())
+        .height(170)
+        .total(Message::AccountSpendTotal);
+    let chart = if found.sources.is_empty() {
+        chart.series(Message::AccountSpendNothing, vec![0; found.days.len()])
+    } else {
+        found.sources.iter().fold(chart, |chart, (source, fen)| chart.series(*source, fen.clone()))
     };
-    Node::Section { key: "account/cloud", title_message, children: vec![content] }
+    chart.into()
 }
 
-#[allow(clippy::too_many_arguments, reason = "one signed-in card is these facts together")]
-fn signed_in(
-    display_name: &str,
-    masked_contact: &str,
-    edition: AccountEditionChoice,
-    route: AccountRouteChoice,
-    membership: AccountMembershipBadge,
-    balance: Option<&MoneyMinor>,
-    reauth_required: bool,
-) -> Vec<Node> {
-    let mut nodes = Vec::new();
-    if reauth_required {
-        nodes.push(Node::Alert { key: "account/reauth-required", message: Message::AccountReauthRequired.key() });
-        nodes.push(button("account/reauth", Message::AccountReauth, REAUTH_COMMAND));
+const BILL_HEADS: [Message; 4] =
+    [Message::AccountBillTime, Message::AccountBillContent, Message::AccountBillKind, Message::AccountBillAmount];
+
+/// Instead of the kind of a bill whose content says it already.
+const NO_KIND: &str = "—";
+
+fn bills(found: &[BillView]) -> Node {
+    if found.is_empty() {
+        return InlineNotice::new("account/bills-empty", Tone::Neutral, Message::AccountBillsEmpty).into();
     }
-    nodes.push(Node::Section {
-        key: "account/identity",
-        title_message: Message::AccountIdentityLabel.key(),
-        children: vec![
-            Node::Text { key: "account/display-name", text: display_name.to_owned() },
-            Node::Text { key: "account/contact", text: masked_contact.to_owned() },
-        ],
+    let [time, content, kind, amount] = BILL_HEADS.map(DataColumn::new);
+    let heads = [time.sortable().muted().digits(), content, kind.muted(), amount.end().sortable()];
+    let table = DataTable::new("account/bills", Message::AccountBills, heads).dense();
+    let table = found.iter().enumerate().fold(table, |table, (row, bill)| {
+        let amount = Text::new(format!("account/bill-{row}-amount"), bill.amount.shown.clone()).one_line();
+        let amount = if bill.amount.is_gain { amount.ink(Ink::Tone(Tone::Success)) } else { amount };
+        table.row([
+            DataCell::new(bill.time.clone()).sort_by(bill.at),
+            DataCell::new(bill.content),
+            bill.kind.map_or_else(|| DataCell::new(NO_KIND.to_owned()), DataCell::new),
+            DataCell::nodes(nodes![amount]).sort_by(bill.amount.hundredths),
+        ])
     });
-    nodes.push(Node::Row {
-        key: "account/pills",
-        children: vec![
-            Node::Badge {
-                key: "account/edition-badge",
-                tone: Tone::Info,
-                label: ChoiceLabel::Message(edition.message().key()),
-            },
-            Node::Badge {
-                key: "account/route-badge",
-                tone: Tone::Neutral,
-                label: ChoiceLabel::Message(route.message().key()),
-            },
-            Node::Badge {
-                key: "account/membership",
-                tone: membership.tone(),
-                label: ChoiceLabel::Message(membership.message().key()),
-            },
-        ],
-    });
-    nodes.push(Node::TextInput {
-        key: "account/balance",
-        label_message: Message::AccountBalanceLabel.key(),
-        value: balance.map(format_money).unwrap_or_default(),
-        placeholder_message: Message::AccountBalanceUnknown.key(),
-        editable: false,
-    });
-    nodes.push(Node::Row {
-        key: "account/actions",
-        children: vec![
-            button("account/refresh", Message::AccountRefresh, REFRESH_COMMAND),
-            button("account/wallet", Message::AccountWalletOpen, OPEN_WALLET_COMMAND),
-            button("account/switch", Message::AccountSwitch, SWITCH_ACCOUNT_COMMAND),
-            button("account/sign-out", Message::AccountSignOut, Command::AccountSignOut.id_str()),
-        ],
-    });
-    nodes
+    let export = Button::ghost("account/bills-export", Message::AccountBillsExport).xs().icon(IconName::Download);
+    SettingGroup::new("account/bills-card", Message::AccountBills)
+        .bare()
+        .actions(nodes![export.press(EXPORT_BILLS_COMMAND)])
+        .children(nodes![table])
+        .into()
 }
 
-/// The open wallet: where it is, and the place for its page.
+/// The bills as a file a spreadsheet opens, in the order the account service gave them.
+pub fn bills_file(found: &[BillView], catalog: &I18nCatalog) -> String {
+    let words = |message: Message| CsvField::Words(catalog.text(message).to_owned());
+    let rows = found.iter().map(|bill| {
+        let kind = bill.kind.map_or_else(|| CsvField::Words(NO_KIND.to_owned()), words);
+        let amount = CsvField::Number(hundredths(bill.amount.hundredths));
+        vec![CsvField::Words(bill.full_time.clone()), words(bill.content), kind, amount]
+    });
+    csv_file(BILL_HEADS.map(|head| catalog.text(head).to_owned()), rows)
+}
+
+/// `amount` hundredths as a decimal number without zeros at its end: `-12.5`.
+fn hundredths(amount: i64) -> String {
+    let (sign, amount) = (if amount < 0 { "-" } else { "" }, amount.unsigned_abs());
+    let number = format!("{sign}{}.{:02}", amount / 100, amount % 100);
+    number.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// The page of the website that is open: where it is, and the place it is drawn in.
 fn open_wallet(address: &str) -> Node {
-    Node::Section {
-        key: "account/wallet-session",
-        title_message: Message::AccountWalletOpen.key(),
-        children: vec![
-            Node::Row {
-                key: "account/wallet-actions",
-                children: vec![
-                    Node::Text { key: "account/wallet-address", text: address.to_owned() },
-                    button("account/wallet-close", Message::AccountWalletClose, CLOSE_WALLET_COMMAND),
-                ],
-            },
-            Node::NativeRegion { key: WALLET_VIEW_KEY },
-        ],
+    let close = Button::new("account/wallet-close", Message::AccountWalletClose).sm().press(CLOSE_WALLET_COMMAND);
+    let address = Text::new("account/wallet-address", address.to_owned()).muted().one_line();
+    let head =
+        Stack::row("account/wallet-actions").children(nodes![address, Spacer::new("account/wallet-rest"), close]);
+    let place = Node::NativeRegion { key: WALLET_VIEW_KEY };
+    Stack::column("account/wallet-session").children(nodes![head, place]).into()
+}
+
+fn signed_in(view: &SignedInView, wallet: Option<&str>) -> Vec<Node> {
+    let expired = view.reauth_required.then(|| {
+        let again = Button::new("account/reauth", Message::AccountReauth).sm().press(REAUTH_COMMAND);
+        InlineNotice::new("account/reauth-required", Tone::Danger, Message::AccountReauthRequired)
+            .actions(nodes![again])
+            .into()
+    });
+    // A sign-in that is over gets nothing more: what is not there is no failure of its own.
+    fn is_shown<T>(view: &SignedInView, part: &Loaded<T>) -> bool {
+        !view.reauth_required || matches!(part, Loaded::Ready(_))
     }
+    let overview = is_shown(view, &view.overview)
+        .then(|| place("account/overview", &view.overview, READ_OVERVIEW_COMMAND, |found| overview(view, found)));
+    let spend = is_shown(view, &view.spend).then(|| {
+        let spend = place("account/spend", &view.spend, READ_LEDGER_COMMAND, spend_chart);
+        SettingGroup::new("account/spend-card", Message::AccountSpend).padded().children(vec![spend]).into()
+    });
+    let has_bills = matches!(&view.bills, Loaded::Ready(found) if !found.is_empty());
+    let bills = is_shown(view, &view.bills)
+        .then(|| place("account/bills", &view.bills, READ_LEDGER_COMMAND, |found| bills(found)));
+    // What is said in the place of the bills follows the card above it at once.
+    let ledger: Vec<Node> = spend.into_iter().chain(bills).collect();
+    let ledger = (!ledger.is_empty())
+        .then(|| Stack::column("account/ledger").gap(if has_bills { 24 } else { 0 }).children(ledger).into());
+    expired.into_iter().chain(wallet.map(open_wallet)).chain(overview).chain(ledger).collect()
 }
 
 pub fn view(props: &ViewProps) -> Node {
-    let mut children = vec![Node::Heading { key: "account/title", message: Message::AccountTitle.key() }];
-    children.extend(match &props.state {
-        AccountViewState::SignedOut => signed_out(props.edition),
-        AccountViewState::SigningInPkce { state_hint } => signing_in(state_hint),
-        AccountViewState::SignedIn {
-            display_name,
-            masked_contact,
-            edition_label,
-            route_mode,
-            membership,
-            balance,
-            reauth_required,
-            ..
-        } => signed_in(
-            display_name,
-            masked_contact,
-            *edition_label,
-            *route_mode,
-            *membership,
-            balance.as_ref(),
-            *reauth_required,
-        ),
-    });
-    if matches!(props.state, AccountViewState::SignedIn { .. }) {
-        children.extend(props.wallet.as_deref().map(open_wallet));
-        children.push(cloud_tasks(&props.cloud_runs));
-    }
-    children.push(endpoints_status(props.manual_endpoints));
-    Node::Column { key: "account/root", children }
+    let parts = match &props.state {
+        AccountViewState::Reading => nodes![Skeleton::new("account/reading")],
+        AccountViewState::SignedOut => vec![signed_out()],
+        AccountViewState::SigningInPkce { state_hint } => vec![signing_in(state_hint)],
+        AccountViewState::SignedIn(view) => signed_in(view, props.wallet.as_deref()),
+    };
+    let parts = Stack::column("account/parts").gap(24).children(parts);
+    PageScaffold::new("account/page", Message::NavAccount).centered().children(nodes![parts]).into()
 }
 
 /// The page action a rendered control asks for, or `None` when the intent is not this page's
 /// or does not apply to the state shown.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
-    match (&props.state, intent) {
-        (AccountViewState::SignedOut, UiIntent::Choose { listbox: EDITION_KEY, index }) => {
-            AccountEditionChoice::ALL.get(index).copied().map(FeatureAction::ChooseEdition)
+    let UiIntent::Command(id) = intent else { return None };
+    match &props.state {
+        AccountViewState::Reading => None,
+        AccountViewState::SignedOut => {
+            (Command::from_id_str(id) == Some(Command::AccountSignIn)).then_some(FeatureAction::SignIn(props.edition))
         }
-        (AccountViewState::SignedOut, UiIntent::Command(id))
-            if Command::from_id_str(id) == Some(Command::AccountSignIn) =>
-        {
-            Some(FeatureAction::SignIn(props.edition))
-        }
-        (AccountViewState::SigningInPkce { .. }, UiIntent::Command(CANCEL_SIGN_IN_COMMAND)) => {
-            Some(FeatureAction::CancelSignIn)
-        }
-        (AccountViewState::SignedIn { epoch, reauth_required, .. }, UiIntent::Command(id)) => {
-            let epoch = *epoch;
+        AccountViewState::SigningInPkce { .. } => (id == CANCEL_SIGN_IN_COMMAND).then_some(FeatureAction::CancelSignIn),
+        AccountViewState::SignedIn(view) => {
+            let epoch = view.epoch;
             match id {
-                SWITCH_ACCOUNT_COMMAND => Some(FeatureAction::SwitchAccount { epoch }),
-                REFRESH_COMMAND => Some(FeatureAction::RefreshAccount { epoch }),
-                OPEN_WALLET_COMMAND => Some(FeatureAction::OpenWallet { epoch }),
                 CLOSE_WALLET_COMMAND => props.wallet.is_some().then_some(FeatureAction::CloseWallet),
-                REAUTH_COMMAND => reauth_required.then_some(FeatureAction::Reauthenticate { epoch }),
-                _ => (Command::from_id_str(id) == Some(Command::AccountSignOut))
-                    .then_some(FeatureAction::SignOut { epoch }),
+                REAUTH_COMMAND => view.reauth_required.then_some(FeatureAction::Reauthenticate { epoch }),
+                READ_OVERVIEW_COMMAND => Some(FeatureAction::Read { what: AccountRead::Overview, epoch }),
+                READ_LEDGER_COMMAND => Some(FeatureAction::Read { what: AccountRead::Ledger, epoch }),
+                EXPORT_BILLS_COMMAND => {
+                    let has_bills = matches!(&view.bills, Loaded::Ready(bills) if !bills.is_empty());
+                    has_bills.then_some(FeatureAction::ExportBills { epoch })
+                }
+                _ => WebPage::of_command(id).map(|page| FeatureAction::OpenWeb { page, epoch }),
             }
         }
-        _ => None,
     }
 }
 

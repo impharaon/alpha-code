@@ -1553,7 +1553,8 @@ fn a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the
     };
     desk.until("the run went on without an answer", |desk| {
         assert_eq!(desk.host.pending_approvals(), [], "the run asks a user who does not attend it");
-        machine.model.turns().len() == 3
+        // The engine can be this far before the host heard that the run began.
+        machine.model.turns().len() == 3 && !desk.host.automation_snapshot().unwrap().runs.is_empty()
     });
     let of_run = run(&desk).staged;
     assert!(matches!(run(&desk).phase, RunPhase::Running { .. }), "{:?}", run(&desk));

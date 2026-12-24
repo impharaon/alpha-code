@@ -205,12 +205,12 @@ test("#1565 / #1698: fork 的启动文档带 paths.officeMcpManifest,引擎据�
   const { declaredFirstPartyTools } = await import("../../../core/src/mcp/codepuppy-first-party-mcp")
   const { applyMcpWritePolicy } = await import("./ext-mcp-policy")
   const { CODEPUPPY_OFFICE_CONNECTORS } = await import("../../../ext/host/shared/office-advisories")
-  // #1882 R-04:产品 tools.json 只在组装树里;这里用一棵 development-build 树,装进真实样本(fixtures/office-mcp)与真 server.py,
+  // #1882 R-04:产品 tools.json 只在组装树里;这里用一棵 development-build 树,装进真实样本(packages/ext/test-fixtures/office-mcp)与真 server.py,
   // 写策略与 fork 拿同一个显式资源根。
   const packageDir = mkdtempSync(join(tmpdir(), "codepuppy-sidecar-resources-"))
   const assembled = join(packageDir, "out", "generated-resources")
   mkdirSync(join(assembled, "office-mcp"), { recursive: true })
-  copyFileSync(join(import.meta.dir, "fixtures", "office-mcp", "tools.json"), join(assembled, "office-mcp", "tools.json"))
+  copyFileSync(join(import.meta.dir, "../../../ext/test-fixtures/office-mcp/tools.json"), join(assembled, "office-mcp", "tools.json"))
   copyFileSync(join(import.meta.dir, "..", "..", "resources", "office-mcp", "server.py"), join(assembled, "office-mcp", "server.py"))
   const child = new RecordingChild()
   creditDanglingSweepForSpawn()
@@ -243,7 +243,7 @@ test.skipIf(!hostLauncherPlatform())("#1891: a tampered bundled Node in required
   const resourcesRoot = mkdtempSync(join(tmpdir(), "codepuppy-sidecar-launchers-"))
   await writeLauncherFixture(resourcesRoot, hostLauncherPlatform()!)
   mkdirSync(join(resourcesRoot, "office-mcp"), { recursive: true })
-  copyFileSync(join(import.meta.dir, "fixtures", "office-mcp", "tools.json"), join(resourcesRoot, "office-mcp", "tools.json"))
+  copyFileSync(join(import.meta.dir, "../../../ext/test-fixtures/office-mcp/tools.json"), join(resourcesRoot, "office-mcp", "tools.json"))
   const node = join(resourcesRoot, "connector-launchers", launcherEntries(hostLauncherPlatform()!).node)
   const spawn = (child: RecordingChild, forks: { count: number }) => {
     creditDanglingSweepForSpawn()

@@ -18,7 +18,7 @@ import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { mockElectron } from "../../test-component/electron-mock"
 
 const sandbox = engineSandbox()

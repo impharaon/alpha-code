@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { convertPluginTree, pluginTreeDigest, sha256Hex } from "@codepuppy/kernel"
-import { captureFixture } from "../../test-fixtures/plugin-helper/fixture"
+import { captureFixture } from "../../../ext/test-fixtures/plugin-helper/fixture"
 import { prepareHostCode } from "./host-code-prepare"
 
 const roots: string[] = []
@@ -74,7 +74,7 @@ async function captureWithDependency(files: Record<string, string>, owned: Recor
   const root = stage()
   const source = join(root, "dependency")
   mkdirSync(source)
-  const archive = join(import.meta.dir, "../../test-fixtures/plugin-helper/opencode/npm/package.tgz")
+  const archive = join(import.meta.dir, "../../../ext/test-fixtures/plugin-helper/opencode/npm/package.tgz")
   expect(Bun.spawnSync(["tar", "-xzf", archive, "--strip-components=1", "-C", source]).exitCode).toBe(0)
   for (const [file, text] of Object.entries(files)) {
     mkdirSync(dirname(join(source, file)), { recursive: true })

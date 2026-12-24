@@ -4,9 +4,9 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { createDocumentRenderer } from "./document-render"
 import { createDocumentInspection } from "./document-check"
-import { createDocumentChecks } from "../../ui-mac/src/main/document-checks"
+import { createDocumentChecks } from "../host/main/document-checks"
 import { documentCheckRoot, writeDocumentRecord } from "../host/shared/document-check-records"
-import { createDocumentPythonProjections } from "../../ui-mac/src/main/document-python"
+import { createDocumentPythonProjections } from "../host/main/document-python"
 import { documentSha256 } from "../host/shared/document-check-records"
 import type {
   DocumentCaller,
@@ -24,7 +24,7 @@ async function fixture() {
   roots.push(root)
   const caller = { location: { directory: root }, sessionID: "ses_document" } as DocumentCaller
   const source = join(root, "report.pdf")
-  copyFileSync(join(import.meta.dir, "../../ui-mac/src/main/fixtures/document-runtime/control.pdf"), source)
+  copyFileSync(join(import.meta.dir, "../test-fixtures/document-runtime/control.pdf"), source)
   mkdirSync(join(root, ".document-output"))
   const runtime = { subscribe: () => () => {}, query: () => ({ phase: "preparing", stage: "download" } as const), pythonEnvironment: async () => ({ CODEPUPPY_DOCUMENT_HOST: join(root, "host.json") }) }
   const stored = createDocumentChecks({ root: join(root, "runtime"), runtime })
@@ -38,13 +38,13 @@ async function fixture() {
   } as unknown as DocumentHost
   const input = {
     host,
-    assets: join(import.meta.dir, "../../ui-mac/src/main/fixtures/document-assets"),
+    assets: join(import.meta.dir, "../test-fixtures/document-assets"),
     documentRuntimeRoot: join(root, "runtime"),
     renderScript: "unused",
     recalculateScript: "unused",
     chromium: host.chromiumRender,
     execute: async (job: string) => {
-      const png = readFileSync(join(import.meta.dir, "../../ui-mac/src/main/fixtures/document-runtime/canvas-2-3.png"))
+      const png = readFileSync(join(import.meta.dir, "../test-fixtures/document-runtime/canvas-2-3.png"))
       mkdirSync(join(job, "pages"))
       const pages = [1, 2].map((number) => {
         const path = join(job, "pages", number + ".png")
@@ -157,12 +157,15 @@ test("one correction persists across renderer recreation, and old screenshots ca
 
 test("formula report consumes the owning live projection's calculation receipt and cannot hide its errors", async () => {
   const f = await fixture()
-  const projections = createDocumentPythonProjections({ root: join(f.root, "runtime"), generation: 1, pin: { id: "libreoffice/darwin-arm64/fixture", family: "libreoffice", target: "darwin-arm64", version: "fixture", originUrl: "https://example.org/fixture.dmg", provenanceUrl: "https://example.org/source", sha256: "a".repeat(64), bytes: 1 }, assets: f.input.assets, resources: join(import.meta.dir, "../../ui-mac/resources"), platform: "darwin" })
+  const resources = join(f.root, "resources")
+  mkdirSync(join(resources, "document-runtime"), { recursive: true })
+  writeFileSync(join(resources, "document-runtime/recalculate.xba"), "the macro only LibreOffice reads")
+  const projections = createDocumentPythonProjections({ root: join(f.root, "runtime"), generation: 1, pin: { id: "libreoffice/darwin-arm64/fixture", family: "libreoffice", target: "darwin-arm64", version: "fixture", originUrl: "https://example.org/fixture.dmg", provenanceUrl: "https://example.org/source", sha256: "a".repeat(64), bytes: 1 }, assets: f.input.assets, resources, platform: "darwin" })
   const environment = projections.environment(f.caller.location, "calculation", { phase: "ready", executable: "/owned/soffice", version: "fixture" })
   f.runtime.pythonEnvironment = async () => environment
   const projection = JSON.parse(readFileSync(environment.CODEPUPPY_DOCUMENT_HOST, "utf8"))
   const source = join(f.root, "sales.xlsx")
-  copyFileSync(join(import.meta.dir, "../../ui-mac/src/main/fixtures/office-excel/cache-calculated.xlsx"), source)
+  copyFileSync(join(import.meta.dir, "../test-fixtures/office-excel/cache-calculated.xlsx"), source)
   const sha256 = documentSha256(readFileSync(source))
   const receipt = { ...f.first, kind: "xlsx" as const, sourcePath: source, artifactPath: source, sourceSha256: sha256, artifactSha256: sha256 }
   const archive = await documentCheckRoot(f.caller, receipt.checkId)

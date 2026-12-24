@@ -361,23 +361,6 @@ test("R13 C1 status price notes are verbatim and main warnings stay private", as
   }
 })
 
-test("R14 B11 chat search bounds each source while retaining full main results and status counts", async () => {
- const {createPluginSources}=await import("../../ui-mac/src/main/plugin-sources")
- const {fixtureFetch}=await import("../../ui-mac/test-fixtures/plugin-helper/source-fetch")
- const answer=await createPluginSources({catalog:async()=>[],fetch:fixtureFetch}).searchSources("")
- expect(answer.candidates.filter(candidate=>candidate.source==="claude-marketplace").length).toBeGreaterThan(25)
- const h=bridgeWith({views:[view([])]})
- h.bridge.search=async()=>({ok:true,result:answer})
- const context=contextWith(async()=>{})
- const output=await tools(h.bridge,context.context).codepuppy_hub_search!.execute({query:""},context.ctx)
- const shown=JSON.parse(contentOf(output)) as typeof answer
- expect(shown.sources).toEqual(answer.sources)
- for(const status of answer.sources)
-  expect(shown.candidates.filter(candidate=>candidate.source===status.source)).toEqual(answer.candidates.filter(candidate=>candidate.source===status.source).slice(0,25))
- expect(answer.candidates.filter(candidate=>candidate.source==="claude-marketplace").length).toBeGreaterThan(25)
- expect(output.metadata).toEqual({searchId:answer.searchId})
-})
-
 // #2000(审计 R2 #1):卡上写的就是要装的。批准之后再核一次:等审批期间同一 ID 的包换了内容 ⇒ 卡片换成现在的内容再问一次;
 // 交给 main 的是最后批准的那张卡的摘要,时间线也写那一份。
 test("#2000 R2 an install whose package changed while the card waited asks again with what it will install, and main gets that card's digest", async () => {

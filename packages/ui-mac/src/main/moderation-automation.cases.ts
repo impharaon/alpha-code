@@ -218,7 +218,7 @@ setRecheckRetryForTests([3_600_000])
 /** 「停止本次」按此刻在跑的那一次的 runId 停(界面拿到的是同一个)。 */
 const stopActive = (id: string) => stopAutomationRun(id, automationActiveRun(id)?.runId ?? "none")
 const { initAutomationLlm, llmParseAutomation } = await import("./automation-llm")
-const { unattendedRuns } = await import("./codepuppy-unattended")
+const { unattendedRuns } = await import("../../../ext/host/main/codepuppy-unattended")
 const { buildUnattendedAck } = await import("../../../ext/host/main/codepuppy-sidecar-messages")
 unattendedRuns.attach((message) => unattendedRuns.acknowledge(buildUnattendedAck(message.seq, message.nonce)))
 

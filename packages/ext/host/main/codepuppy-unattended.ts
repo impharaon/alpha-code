@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { buildUnattendedLive, type UnattendedAck, type UnattendedLive } from "../../../ext/host/main/codepuppy-sidecar-messages"
+import { buildUnattendedLive, type UnattendedAck, type UnattendedLive } from "./codepuppy-sidecar-messages"
 
 /** main 唯一名单。生产只由 executeTask / llmParseAutomation 登记和注销。 */
 export function createUnattendedRuns() {

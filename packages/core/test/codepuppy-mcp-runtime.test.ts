@@ -1095,14 +1095,14 @@ describe("#1653: a server waiting out its backoff", () => {
 // Red if the template comparison stops accepting the substituted folder (the engine would see no declaration), or if
 // the shipped server.py stops listing exactly what the shipped manifest declares.
 describe("#1565: the shipped Office manifest and server", () => {
-  const shipped = path.resolve(import.meta.dir, "../../ui-mac/resources/office-mcp")
+  const shipped = path.resolve(import.meta.dir, "../../ext/test-fixtures/office-mcp")
   const resources = path.join(ROOT, `Resources-${crypto.randomUUID()}`)
   fs.mkdirSync(path.join(resources, "office-mcp"), { recursive: true })
   fs.mkdirSync(path.join(resources, "office-runtime", "bin"), { recursive: true })
   fs.copyFileSync(path.join(shipped, "server.py"), path.join(resources, "office-mcp", "server.py"))
   // tools.json is a build output since #1882 (gen-office-mcp-tools.ts); the committed sample is its byte-exact source here.
   fs.copyFileSync(
-    path.resolve(import.meta.dir, "../../ui-mac/src/main/fixtures/office-mcp/tools.json"),
+    path.resolve(import.meta.dir, "../../ext/test-fixtures/office-mcp/tools.json"),
     path.join(resources, "office-mcp", "tools.json"),
   )
   // The bundled interpreter: this machine's python3 runs the real server.py.

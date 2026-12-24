@@ -1190,7 +1190,7 @@ test("connector declarations fill missing Hub copy and raise destructive risk wi
 // Integration: use the recorded MCP Registry package with two connectors in the canonical ledger.
 test("enabled multi-connector packages retain missing-key readiness", async () => {
   const { convertMcpServerDefinition } = await import("@codepuppy/kernel")
-  const { default: registry } = await import("../../test-fixtures/plugin-helper/registry/github-registry-version.json")
+  const { default: registry } = await import("../../../ext/test-fixtures/plugin-helper/registry/github-registry-version.json")
   let componentId = ""
   const w = await world("multi-key", { packageAuthorization: async packageId => ({ ok: true, packageId, items: [{ kind: "secret", componentId, prerequisiteId: "TOKEN", serviceName: "second", label: "Token", saved: false }] }) })
   const converted = convertMcpServerDefinition(registry.server, { kind: "mcp-registry", locator: "https://registry.modelcontextprotocol.io" }, { id: "package:multi-key", ownership: { authored: "recorded registry fixture", curated: false, distributed: "third-party", supportTier: "community" } })
@@ -1205,7 +1205,7 @@ test("enabled multi-connector packages retain missing-key readiness", async () =
 // Integration: KR7 Markdown remains the source of agent/command descriptions in both host read models.
 test("instruction descriptions reach installed capabilities and status without copied display metadata", async () => {
   const { convertPluginTree, pluginInstructionDefinition } = await import("@codepuppy/kernel")
-  const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { captureStandardFixture } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const { installedPackageCapabilities } = await import("./packages-store/queries")
   const w = await world("instruction-copy")
   const capture = await captureStandardFixture("claude:feature-dev")

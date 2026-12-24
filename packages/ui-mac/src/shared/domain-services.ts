@@ -34,21 +34,7 @@ export type SpendSource = "chat" | "web" | "vision" | "generate" | "decide" | "o
 export type DailyUsageDay = { date: string; tokens: number; spendFen: number; spendBySource: Partial<Record<SpendSource, number>> }
 
 // ── memory ────────────────────────────────────────────────────────────────
-export type MemoryScope = { kind: "project"; projectKey: string } | { kind: "user-private" } | { kind: "unassigned" }
-export type MemoryItem = {
-  id: string
-  title: string
-  scope: MemoryScope
-  revision: string
-  relPath: string
-  updatedAt: number
-  state: "active" | "candidate"
-}
-export type MemoryError = { ok: false; code: "not-found" | "conflict" | "invalid" | "io"; message: string }
-export type MemoryReadResult = { ok: true; item: MemoryItem; body: string } | MemoryError
-export type MemoryUpsertInput = { id?: string; title: string; body: string; scope: MemoryScope; baseRevision?: string }
-export type MemoryItemResult = { ok: true; item: MemoryItem } | MemoryError
-export type MemoryDeleteResult = { ok: true; deleted: string[] } | MemoryError
+export type { MemoryScope, MemoryItem, MemoryError, MemoryReadResult, MemoryUpsertInput, MemoryItemResult, MemoryDeleteResult } from "../../../ext/host/shared/memory-types"
 
 // ── sessionInspector ──────────────────────────────────────────────────────
 /** `tokens` 是粗估(shared/token-estimate.ts),给人看大小用;连接器(`mcp`)的工具定义量不出大小,没有 `tokens`。 */

@@ -14,7 +14,7 @@ import { NotFoundError } from "../../../core/src/session/error"
 import { createDocumentRenderer } from "../../../ext/src/document-render"
 import { subscribeDocumentChecks } from "../../../ext/src/document-check"
 import { createDocumentRuntime } from "./document-runtime"
-import { createDocumentChecks } from "./document-checks"
+import { createDocumentChecks } from "../../../ext/host/main/document-checks"
 import { SessionMessage } from "../../../schema/src/session-message"
 import { createDocumentHost } from "./document-host"
 import { e9EngineWrites } from "../../test-component/e9-engine-writes.fixture"
@@ -335,11 +335,11 @@ async function pendingFixture() {
   }
   const options = { authorize: () => {}, resources: async () => f.resources, runtime: runtime as never, chromium: async (): Promise<RenderResult> => { throw Error("not an HTML case") }, writes: () => true, documentRuntimeRoot: join(f.root, "runtime") }
   const main = createDocumentHost(options)
-  const source = join(import.meta.dir, "fixtures/document-assets/templates/chinese-report.docx")
+  const source = join(import.meta.dir, "../../../ext/test-fixtures/document-assets/templates/chinese-report.docx")
   const target = join(f.root, "report.docx")
   const fs = await import("node:fs/promises")
   await fs.copyFile(source, target)
-  const render = createDocumentRenderer({ host: main.host, chromium: main.host.chromiumRender, assets: join(import.meta.dir, "fixtures/document-assets"), documentRuntimeRoot: options.documentRuntimeRoot, renderScript: "unused", recalculateScript: "unused" })
+  const render = createDocumentRenderer({ host: main.host, chromium: main.host.chromiumRender, assets: join(import.meta.dir, "../../../ext/test-fixtures/document-assets"), documentRuntimeRoot: options.documentRuntimeRoot, renderScript: "unused", recalculateScript: "unused" })
   const result = await render(f.caller, { kind: "docx", path: target })
   if (result.status !== "pending") throw Error(JSON.stringify(result))
   const path = join(options.documentRuntimeRoot, "checks", result.checkId + ".json")
@@ -476,8 +476,8 @@ test("restored pending checks start the real runtime on startup and Location sub
   await fs.copyFile(join(f.options.documentRuntimeRoot, "checks", f.saved().id + ".json"), join(root, "checks", f.saved().id + ".json"))
   const pin = { id: "libreoffice/darwin-arm64/fixture", family: "libreoffice", target: "darwin-arm64", version: "fixture", sha256: "a".repeat(64), bytes: 1, originUrl: "https://example.org/fixture.dmg", provenanceUrl: "https://example.org/source" } as const
   let acquired = 0
-  const runtime = createDocumentRuntime({ manifest: { schemaVersion: 1, files: [pin] }, platform: "darwin-arm64", userData: f.root, assets: join(import.meta.dir, "fixtures/document-assets"), resources: join(import.meta.dir, "../../resources"), python: process.execPath, sidecarGeneration: 1, ensureFile: async () => { acquired++; return { result: { ok: true, path: "/controlled/fixture.dmg", via: "cache" } } }, classifyFailure: () => ({ kind: "unknown", detail: "fixture" }), extract: async ({ destination }) => { await fs.mkdir(join(destination, "LibreOffice/Contents/MacOS"), { recursive: true }); await fs.writeFile(join(destination, "LibreOffice/Contents/MacOS/soffice"), "fixture") } })
-  runtime.subscribeRuntimeVerify(f.caller.location, async (task) => { const pdfPath = join(task.jobRoot, "control.pdf"); const bytes = await fs.readFile(join(import.meta.dir, "fixtures/document-runtime/control.pdf")); await fs.writeFile(pdfPath, bytes); return { ...task, status: "completed", version: pin.version, pdfPath, pdfSha256: (await import("../../../ext/host/shared/document-check-records")).documentSha256(bytes), pageCount: 1 } })
+  const runtime = createDocumentRuntime({ manifest: { schemaVersion: 1, files: [pin] }, platform: "darwin-arm64", userData: f.root, assets: join(import.meta.dir, "../../../ext/test-fixtures/document-assets"), resources: join(import.meta.dir, "../../resources"), python: process.execPath, sidecarGeneration: 1, ensureFile: async () => { acquired++; return { result: { ok: true, path: "/controlled/fixture.dmg", via: "cache" } } }, classifyFailure: () => ({ kind: "unknown", detail: "fixture" }), extract: async ({ destination }) => { await fs.mkdir(join(destination, "LibreOffice/Contents/MacOS"), { recursive: true }); await fs.writeFile(join(destination, "LibreOffice/Contents/MacOS/soffice"), "fixture") } })
+  runtime.subscribeRuntimeVerify(f.caller.location, async (task) => { const pdfPath = join(task.jobRoot, "control.pdf"); const bytes = await fs.readFile(join(import.meta.dir, "../../../ext/test-fixtures/document-runtime/control.pdf")); await fs.writeFile(pdfPath, bytes); return { ...task, status: "completed", version: pin.version, pdfPath, pdfSha256: (await import("../../../ext/host/shared/document-check-records")).documentSha256(bytes), pageCount: 1 } })
   const query = spyOn(runtime, "query")
   const host = createDocumentHost({ ...f.options, runtime, documentRuntimeRoot: root })
   try {

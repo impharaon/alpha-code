@@ -17,7 +17,7 @@ import { PACKAGES_DB_VERSION } from "./packages-store/schema"
 import { installPackage } from "./packages-store/packages"
 import { writeRuntimeSnapshot } from "./packages-store/snapshot"
 import { convertMcpServerDefinition } from "@codepuppy/kernel"
-import registryFixture from "../../test-fixtures/plugin-helper/registry/github-registry-version.json"
+import registryFixture from "../../../ext/test-fixtures/plugin-helper/registry/github-registry-version.json"
 import { DatabaseSync } from "node:sqlite"
 
 

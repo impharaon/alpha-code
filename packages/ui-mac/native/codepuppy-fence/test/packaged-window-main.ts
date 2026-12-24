@@ -54,7 +54,7 @@ import {
 } from "../../../src/main/codepuppy-automations"
 import { getPlannedFireAt, isAutomationRunning, startAutomationScheduler } from "../../../src/main/automation-scheduler"
 import { createDeepLinkQueue, trackRendererLifecycle } from "../../../src/main/deep-link-queue"
-import { unattendedRuns } from "../../../src/main/codepuppy-unattended"
+import { unattendedRuns } from "../../../../ext/host/main/codepuppy-unattended"
 import { buildNativeFileSyncReply, parseNativeFileSync, parseUnattendedAck } from "../../../../ext/host/main/codepuppy-sidecar-messages"
 import type { WriteApprovalKind } from "../../../../ext/host/shared/directory-write-approval"
 // R-06:wire 形状只认 sidecar 的协议属主 —— 修订字段改了而这里没跟,PR typecheck 即红。

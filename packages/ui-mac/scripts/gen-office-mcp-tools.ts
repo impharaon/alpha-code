@@ -7,7 +7,7 @@ import { officeRuntimeDir } from "./build-office-runtime"
 // server.py 的 tools_for()。本脚本以模块方式载入 server.py(它的 `__main__` 守卫不让 stdio 循环跑起来;`-B` 不写
 // 字节码,server.py 所在目录一个字节都不动),逐格式取 tools_for(),连同每个格式的随包命令模板
 // (office-advisories.ts 的 codepuppyOfficeInstallCommand,`{codepuppyResources}` 槽原样保留)与 server.py 的 sha256 写成
-// `{formats}`,写入忽略输出(不入库;测试样本见 src/main/fixtures/office-mcp/,带 PROVENANCE)。引擎只对命令与模板逐 token 相等、且随包 server.py 摘要仍与清单一致的条目使用它
+// `{formats}`,写入忽略输出(不入库;测试样本见 packages/ext/test-fixtures/office-mcp/,带 PROVENANCE)。引擎只对命令与模板逐 token 相等、且随包 server.py 摘要仍与清单一致的条目使用它
 // (packages/opencode/src/mcp/codepuppy-first-party-mcp.ts)。
 //
 // 改了 server.py 的工具 schema 或命令模板之后重跑:`bun scripts/gen-office-mcp-tools.ts`。
@@ -29,7 +29,7 @@ const OFFICE_MCP_DIR = join(import.meta.dir, "..", "resources", "office-mcp")
 export const OFFICE_MCP_SERVER = join(OFFICE_MCP_DIR, "server.py")
 /** #1882 R-04: the product instance exists only in the ignored generated inputs; the tracked copy is a test fixture. */
 export const OFFICE_MCP_MANIFEST = join(import.meta.dir, "..", GENERATED_INPUTS_DIR, "office-mcp", "tools.json")
-export const OFFICE_MCP_TOOLS_FIXTURE = join(import.meta.dir, "..", "src", "main", "fixtures", "office-mcp", "tools.json")
+export const OFFICE_MCP_TOOLS_FIXTURE = join(import.meta.dir, "../../ext/test-fixtures/office-mcp/tools.json")
 
 // argv: <server.py> <format>...;server.py 的 FORMATS 与传入的格式集合不同 ⇒ 失败(新增格式必须先进 office-advisories)。
 const EXPORT_TOOLS = `

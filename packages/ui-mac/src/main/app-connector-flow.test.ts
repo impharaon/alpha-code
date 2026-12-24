@@ -27,7 +27,7 @@ import { buildPackageManagerHelper } from "../../scripts/build-package-manager-h
 import { PACKAGE_MANAGER_SCANNER, packageManagerScannerCode } from "../../../ext/scripts/package-manager-build"
 import { configureMainEngineStorage, publishTestBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { writeLauncherFixture } from "../../test-component/connector-launcher-fixture"
-import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../../test-fixtures/source-fetch"
 import { addonCommandText } from "../../../ext/host/shared/extension-runtime-snapshot"
 import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { packageMcpDefinition } from "../../../ext/host/shared/plugin-mcp-config"

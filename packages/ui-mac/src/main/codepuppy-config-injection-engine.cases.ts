@@ -27,7 +27,7 @@ import { readCredentialTable, credentialLayout } from "../../../ext/host/main/co
 //      显式文件里没有这一条)⇒ A 导入的技能不可用。不看 consent(与 v1 同:ext 的信任门只管 mcp 与 agent 控制字段)。
 //      与 v1 的三处差别(已裁决接受):① 目录在、项目 codepuppy.jsonc 里没写注册,也会加载;② 项目在 skills.paths 里写的其它条目
 //      不生效;③ ext 的项目身份检查不适用 —— 软链照跟,会话位置是 HOME 时读 `~/.codepuppy/skills`。
-// 引擎跑在临时 HOME/XDG 沙箱里(test-component/engine-sandbox.ts),绝不碰 owner 的数据目录。
+// 引擎跑在临时 HOME/XDG 沙箱里(packages/ext/test-fixtures/engine-sandbox.ts),绝不碰 owner 的数据目录。
 //
 // 本文件由同名 `.test.ts` 宿主起一个独立的 `bun test` 子进程来跑(仓内 `*.cases.ts` 惯例):沙箱要把 HOME / XDG_* / TMPDIR
 // 改指临时目录,而上游在模块装载时就按它们算全局根目录 —— 放在独立进程里,既不会被同进程里先装载的上游模块抢先,
@@ -36,7 +36,7 @@ import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 import { buildEngineServerOptions, ENGINE_RELEASE_CHANNEL } from "../../../ext/host/main/engine-server-options"
 import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
 import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"

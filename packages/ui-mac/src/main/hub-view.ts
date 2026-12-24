@@ -2,11 +2,11 @@ import { buildPackageManagerControlReply, buildWriteScopeReply, type PackageMana
 import type { VideoBridgeRequest, VideoBridgeReply } from "../../../ext/host/shared/video-understanding"
 import type { CloudAccessStateV1, CloudCallReply, CloudCallRequest, CloudRunReady } from "../../../ext/host/shared/cloud-native-bridge"
 import { linkedPluginSourceGap } from "./plugin-package-config"
-import { networkEgressActivity, type NetworkInspection } from "./network-egress-activity"
+import { networkEgressActivity, type NetworkInspection } from "../../../ext/host/main/network-egress-activity"
 import { accountSignInNeeded, type PackageAuthorizationResultV1 } from "../shared/package-admission"
 import type { InstallOutcomeV1 } from "../../../ext/host/shared/plugin-install"
 import type { InstallSubjectV1, SourceSearchResultV1 } from "./plugin-sources"
-import { unattendedRuns } from "./codepuppy-unattended"
+import { unattendedRuns } from "../../../ext/host/main/codepuppy-unattended"
 // REQ-234 `#1529`(基线 §2.2 / §2.5,不变量 I4)—— 「已安装 / 待重载 / 可用」的**唯一权威**。
 //
 // 定制中心(经 IPC `ext-hub-view`)与 agent 工具(经 parentPort `codepuppy.hub.view.request`)读的都是本模块对同一个

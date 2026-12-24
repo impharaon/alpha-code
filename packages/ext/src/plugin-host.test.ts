@@ -10,13 +10,13 @@ import { publishDocumentPythonEnvironment } from "../../util/src/codepuppy-docum
 // `#1665`:ext 在 OpenCode 2 真插件宿主里(plugin-host.harness.ts)—— 每条用例装的是生产的默认导出 `CodePuppyExt`,
 // 经上游真的钩子链 / 工具注册表 / transform 服务判结果。「权威保持」类用例都带反向臂:同一个输入在**不装 ext** 的宿主里
 // 走上游默认,结论必须相反 —— 去掉我们的钩子 ⇒ 这条用例红。
-import { publishTestBootstrap, testLaunchers, unpublishTestBootstrap, type TestBootstrapInput } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, testLaunchers, unpublishTestBootstrap, type TestBootstrapInput } from "../test-fixtures/codepuppy-bootstrap"
 import { declaredFirstPartyTools, listedFirstPartyTools } from "../../core/src/mcp/codepuppy-first-party-mcp"
 import { startsOnFirstUse } from "../../core/src/mcp/codepuppy-first-use"
 import { allInstalledPluginSkills } from "./plugin-package-skills"
 import { skillGenerationLiveDirs } from "./gen-skill-paths"
 import { convertPluginTree } from "@codepuppy/kernel"
-import { fixtureRoot, captureWholeFixture, captureStandardFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
+import { fixtureRoot, captureWholeFixture, captureStandardFixture } from "../test-fixtures/plugin-helper/fixture"
 import { afterEach, beforeAll, expect } from "bun:test"
 import { createHash } from "node:crypto"
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
@@ -50,7 +50,7 @@ import { codepuppyOfficeInstallCommand } from "../host/shared/office-advisories"
 import CodePuppyExt, { PROCESS_STATE_KEY, processState } from "./plugin"
 import { codePuppyWebSearchFailureOf } from "./exa-websearch"
 import { buildUnattendedLive, buildHubInstallReply, buildHubInstallSubjectReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../host/main/codepuppy-sidecar-messages"
-import type { InstallSubjectV1 } from "../../ui-mac/src/main/plugin-sources"
+import type { InstallSubjectV1 } from "../host/shared/plugin-source-wire"
 import { activate, it, packageIt, recordingMcp } from "./plugin-host.harness"
 import { testEffect } from "../../core/test/lib/effect.ts"
 import { emptyMcp } from "../../core/test/fixture/mcp.ts"
@@ -1634,7 +1634,7 @@ it.live("scope · parsed managed skills use positive membership before and after
     env({})
     const root = join(scratch, "codepuppy-state", "env", "dev")
     const directory = realpathSync((yield* Location.Service).directory)
-    const capture = yield* Effect.promise(() => import("../../ui-mac/test-fixtures/plugin-helper/fixture").then(module => module.captureFixture("plugins/frontend-design")))
+    const capture = yield* Effect.promise(() => import("../test-fixtures/plugin-helper/fixture").then(module => module.captureFixture("plugins/frontend-design")))
     const converted = yield* Effect.promise(() => convertPluginTree(capture))
     const entry = converted.package.entries.find(entry => entry.kind === "skill")!
     const packageRoot = join(layoutPaths(join(root, "test-userdata")).packages, "frontend-design")
@@ -1816,7 +1816,7 @@ itWithPermission.live("#2000 the user's own plugin declares a local port: the in
 it.live("long plugin MCP names are aliased by the awaited context hook without copying definitions", () => Effect.gen(function* () {
   const account = "acct:" + createHash("sha256").update("long-alias").digest("hex")
   env({}, { policyAccount: account })
-  const { captureStandardFixture } = yield* Effect.promise(() => import("../../ui-mac/test-fixtures/plugin-helper/fixture"))
+  const { captureStandardFixture } = yield* Effect.promise(() => import("../test-fixtures/plugin-helper/fixture"))
   const { mcpToolMark } = yield* Effect.promise(() => import("../../core/src/tool/codepuppy-mcp-tool-mint"))
   const converted = yield* Effect.promise(() => captureStandardFixture("claude:cloudinary").then(convertPluginTree))
   const root = join(scratch, "codepuppy-state/env/dev")
@@ -4355,8 +4355,8 @@ it.live("the document host is published and each Location registers its fixed ve
 }))
 
 it.live("an unavailable document projection leaves the merged project Office MCP and the web search gate intact", () => Effect.gen(function* () {
-  const resources = realpathSync(join(import.meta.dir, "../../ui-mac/resources"))
-  env({}, { killSwitch: true, officeMcpManifest: join(resources, "../src/main/fixtures/office-mcp/tools.json") })
+  const resources = realpathSync(join(import.meta.dir, "../test-fixtures"))
+  env({}, { killSwitch: true, officeMcpManifest: join(resources, "office-mcp/tools.json") })
   const location = yield* Location.Service
   mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })
   const command = codepuppyOfficeInstallCommand("word").map((value) => value.replaceAll("{codepuppyResources}", resources).replaceAll("{workspace}", location.directory))
@@ -4373,8 +4373,8 @@ it.live("an unavailable document projection leaves the merged project Office MCP
 // DESIGN-v033 §4.9.3 point 3 (#1963): red if the transform stops recording, records a definition value (the merged
 // command carries the workspace and resource paths), or misses the server it redefined.
 it.live("#1963 mcp.transform records only the redefined server names and its duration", () => Effect.gen(function* () {
-  const resources = realpathSync(join(import.meta.dir, "../../ui-mac/resources"))
-  env({}, { officeMcpManifest: join(resources, "../src/main/fixtures/office-mcp/tools.json") })
+  const resources = realpathSync(join(import.meta.dir, "../test-fixtures"))
+  env({}, { officeMcpManifest: join(resources, "office-mcp/tools.json") })
   const location = yield* Location.Service
   mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })
   const command = codepuppyOfficeInstallCommand("word").map((value) => value.replaceAll("{codepuppyResources}", resources).replaceAll("{workspace}", location.directory))
@@ -4409,8 +4409,8 @@ it.live("#1963 mcp.transform records only the redefined server names and its dur
 // bundled declaration file again (the shipped office-mcp/tools.json is ~298 KB) although the file had not changed. The rebuilds
 // here are the host re-running the transform; the declaration is parsed once per file version.
 it.live("#2000 rebuilding the MCP state parses the bundled declaration file once per file version, not once per rebuild", () => Effect.gen(function* () {
-  const resources = realpathSync(join(import.meta.dir, "../../ui-mac/resources"))
-  const manifest = join(resources, "../src/main/fixtures/office-mcp/tools.json")
+  const resources = realpathSync(join(import.meta.dir, "../test-fixtures"))
+  const manifest = join(resources, "office-mcp/tools.json")
   env({}, { officeMcpManifest: manifest })
   const location = yield* Location.Service
   mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })

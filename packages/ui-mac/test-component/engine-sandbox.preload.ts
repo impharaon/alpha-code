@@ -1,6 +1,6 @@
 // Freeze the engine's module-captured HOME/XDG before importing any Core-dependent test fixture.
 import { resolveEngineStoragePaths } from "../src/main/engine-paths"
-import { engineSandbox } from "./engine-sandbox"
+import { engineSandbox } from "../../ext/test-fixtures/engine-sandbox"
 const sandbox = engineSandbox()
 const storage = resolveEngineStoragePaths({ packaged: false, channel: "dev", env: process.env, home: sandbox.home, userDataPath: sandbox.root })
 // Match sidecar.prepareSidecarEnv before either Global captures its module defaults.

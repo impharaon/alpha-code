@@ -18,7 +18,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
 import type { EngineFetch } from "../../../ext/host/main/in-process-engine"

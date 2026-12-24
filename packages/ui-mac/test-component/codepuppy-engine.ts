@@ -13,7 +13,7 @@ import { readCredentialTable, credentialLayout } from "../../ext/host/main/codep
 // 调用方必须先 `engineSandbox()` 并在 beforeAll 里 `assertEngineSandboxed()`;本模块不碰沙箱之外的任何目录。
 import fs from "node:fs"
 import path from "node:path"
-import { engineSlot, type EngineSandbox } from "./engine-sandbox"
+import { engineSlot, type EngineSandbox } from "../../ext/test-fixtures/engine-sandbox"
 import { createHash } from "node:crypto"
 import { tryCodePuppyBootstrap, codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { publishTestBootstrap, type TestBootstrapInput } from "./codepuppy-bootstrap-fixture"

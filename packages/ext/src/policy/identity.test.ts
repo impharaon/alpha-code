@@ -222,14 +222,14 @@ describe("authority minting (ADR-041 §5)", () => {
     expect(authorityForMcp("codepuppy-word", { type: "local", command } as never, undefined, path.join(tampered, "office-mcp", "tools.json"))).toEqual({ kind: "not-asserted" })
   })
 
-  // #1666 Unit E: the shipped server.py (packages/ui-mac/resources/office-mcp) with its build-exported manifest and the
+  // #1666 Unit E: the shipped server.py (its copy in test-fixtures/office-mcp) with its build-exported manifest and the
   // command main writes, after this extension's mcp.transform replaced the {workspace} marker with the folder — what
   // the identity actually sees. #1882: the product tools.json is an ignored build output; the committed sample
-  // (packages/ui-mac/src/main/fixtures/office-mcp/tools.json) is checked against today's server.py by
+  // (packages/ext/test-fixtures/office-mcp/tools.json) is checked against today's server.py by
   // office-mcp-tools-snapshot.test.ts.
   test("the shipped Office command, with {workspace} already replaced by the folder, mints codepuppy-bundled", () => {
-    const shipped = path.resolve(import.meta.dir, "../../../ui-mac/resources/office-mcp/server.py")
-    const sample = path.resolve(import.meta.dir, "../../../ui-mac/src/main/fixtures/office-mcp/tools.json")
+    const shipped = path.resolve(import.meta.dir, "../../test-fixtures/office-mcp/server.py")
+    const sample = path.resolve(import.meta.dir, "../../test-fixtures/office-mcp/tools.json")
     const resources = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-office-shipped-"))
     fs.mkdirSync(path.join(resources, "office-mcp"))
     fs.copyFileSync(shipped, path.join(resources, "office-mcp", "server.py"))

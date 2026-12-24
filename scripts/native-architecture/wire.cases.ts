@@ -6,7 +6,7 @@
 import { expect, test } from "bun:test"
 import { join, resolve } from "node:path"
 import { parseUnattendedAck, type UnattendedLive } from "../../packages/ext/host/main/codepuppy-sidecar-messages"
-import { createUnattendedRuns } from "../../packages/ui-mac/src/main/codepuppy-unattended"
+import { createUnattendedRuns } from "../../packages/ext/host/main/codepuppy-unattended"
 import { checkSelectedModel, preflightBlockReason, preferredModelRef } from "../../packages/ui-mac/src/renderer/codepuppy-ui/model-default-core"
 import { createEngineClient } from "../../packages/ui-mac/src/renderer/services/engine-client"
 import { readWorkspaceSources } from "./rules"

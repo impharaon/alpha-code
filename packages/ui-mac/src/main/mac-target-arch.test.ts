@@ -448,7 +448,7 @@ async function packagedResources(opts: { arch: TargetArch; unpack: boolean; mode
   }
   const resources = path.join(dir, "app", "Code Puppy.app", "Contents", "Resources")
   fs.mkdirSync(resources, { recursive: true })
-  fs.cpSync(path.join(import.meta.dir, "fixtures/document-assets"), path.join(resources, "document-assets"), { recursive: true })
+  fs.cpSync(path.join(import.meta.dir, "../../../ext/test-fixtures/document-assets"), path.join(resources, "document-assets"), { recursive: true })
   await writeLauncherFixture(resources, "darwin-arm64")
   const { createPackageWithOptions } = await import(createRequire(require.resolve("electron-builder")).resolve("@electron/asar"))
   await createPackageWithOptions(path.join(dir, "source"), path.join(resources, "app.asar"), opts.unpack ? { unpackDir: ENGINE_ASSETS_DIR } : {})

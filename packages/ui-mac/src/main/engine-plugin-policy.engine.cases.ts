@@ -12,7 +12,7 @@ import { readCredentialTable, credentialLayout } from "../../../ext/host/main/co
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 import { allowProject } from "../../test-component/codepuppy-engine"
 import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"

@@ -34,7 +34,7 @@ import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
 import fs from "node:fs"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { mockElectron } from "../../test-component/electron-mock"
 
 const sandbox = engineSandbox()

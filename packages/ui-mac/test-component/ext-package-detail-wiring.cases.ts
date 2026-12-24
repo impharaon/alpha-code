@@ -25,7 +25,7 @@ import { evaluatePackageForHost, resolveVerifiedPackageV1 } from "../src/main/pa
 import { createPackageAdmissionCoordinator, installDesktopPackageV1, savePackageSecretsV1, readPackageAuthorizationV1, splitPackageCredentialValues } from "../src/main/package-admission"
 import { installCatalog, setPackageStateV1 } from "../src/main/ext-install-planner"
 import { createPluginSources, type SourceSearchResultV1 } from "../src/main/plugin-sources"
-import { fixtureFetch } from "../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../test-fixtures/source-fetch"
 import { packageStoreFixture } from "./package-store-fixture"
 import { readPackageLedgerStateV1, installedPackages } from "../src/main/packages-store/queries"
 import * as ledgerQueries from "../src/main/packages-store/queries"

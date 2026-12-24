@@ -11,7 +11,7 @@ import { afterAll, beforeAll, expect, mock, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { mixedBundleFixture } from "../../test-component/package-mixed-bundle.fixture"
-import { engineSandbox, assertEngineSandboxed } from "../../test-component/engine-sandbox"
+import { engineSandbox, assertEngineSandboxed } from "../../../ext/test-fixtures/engine-sandbox"
 import { hubPackageFixture } from "../../test-component/hub-package.fixture"
 import type { Running } from "../../test-component/codepuppy-engine"
 import type { ReloadRequestMessage, ReloadReportMessage } from "../../../ext/host/main/codepuppy-sidecar-messages"
@@ -566,7 +566,7 @@ test("a failed enable never publishes an intermediate state to existing or later
 
 // Real pinned Grafana declarations/options; only its Docker executable is replaced with our local echo process.
 test("cold engine generations bind plugin MCP ROOT options secrets and DATA only after ready", async () => {
-  const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { captureStandardFixture } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const { convertPluginTree } = await import("@codepuppy/kernel")
   const { pluginRuntimeIdentity } = await import("./plugin-sources")
   const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
@@ -624,7 +624,7 @@ test("cold engine generations bind plugin MCP ROOT options secrets and DATA only
 async function installLocationPluginFixture(requestId: string, environment: Record<string, string> = {}) {
   const { publishPluginDataHome } = await import("./plugin-package-data")
   publishPluginDataHome(sandbox.data)
-  const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { captureStandardFixture } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const { convertPluginTree } = await import("@codepuppy/kernel")
   const { pluginRuntimeIdentity } = await import("./plugin-sources")
   const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
@@ -673,7 +673,7 @@ test("plugin MCP remains connected after a skills-only package reload", async ()
   const plugin = await installLocationPluginFixture("skills_reload_plugin")
   let skills: string | undefined
   try {
-    const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+    const { captureStandardFixture } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
     const { convertPluginTree } = await import("@codepuppy/kernel")
     const { pluginRuntimeIdentity } = await import("./plugin-sources")
     const capture = await captureStandardFixture("codex:temporal")

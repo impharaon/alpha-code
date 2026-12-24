@@ -21,8 +21,8 @@ import {
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { ConfigVariable } from "@opencode/core/config/variable"
 import { installExecutionHost } from "../../../ext/host/main/execution-host"
-import { createNetworkEgressActivity } from "../../src/main/network-egress-activity"
-import { unattendedRuns } from "../../src/main/codepuppy-unattended"
+import { createNetworkEgressActivity } from "../../../ext/host/main/network-egress-activity"
+import { unattendedRuns } from "../../../ext/host/main/codepuppy-unattended"
 
 const input = JSON.parse(readFileSync(0, "utf8"))
 const activity = createNetworkEgressActivity()

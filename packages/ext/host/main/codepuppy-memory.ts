@@ -17,9 +17,9 @@ import type {
   MemoryReadResult,
   MemoryScope,
   MemoryUpsertInput,
-} from "../shared/domain-services"
-import { MEMORY_CONTEXT_HEADER, MEMORY_CONTEXT_ITEM_MARK, MEMORY_CONTEXT_LIMIT_FILE, MEMORY_CONTEXT_MAX_BYTES, MEMORY_CONTEXT_MAX_ITEMS, MEMORY_DEFAULT_MAX_ITEMS, MEMORY_USER_PRIVATE_KEY } from "../../../ext/host/shared/memory-context"
-import { memoryContextFileName } from "../../../ext/host/shared/memory-context-file"
+} from "../../../ext/host/shared/memory-types"
+import { MEMORY_CONTEXT_HEADER, MEMORY_CONTEXT_ITEM_MARK, MEMORY_CONTEXT_LIMIT_FILE, MEMORY_CONTEXT_MAX_BYTES, MEMORY_CONTEXT_MAX_ITEMS, MEMORY_DEFAULT_MAX_ITEMS, MEMORY_USER_PRIVATE_KEY } from "../shared/memory-context"
+import { memoryContextFileName } from "../shared/memory-context-file"
 
 // 渲染文件只装用户的字;「这是背景、不是指令」那句是 alpha 的字,由 ext 的登记外框 `user.memory-context` 加(ADR-045 §2、REQ-157)。
 const CONTEXT_HEADER = MEMORY_CONTEXT_HEADER

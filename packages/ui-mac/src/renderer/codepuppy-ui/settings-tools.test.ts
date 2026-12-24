@@ -1,4 +1,4 @@
-import { createNetworkEgressActivity } from "../../main/network-egress-activity"
+import { createNetworkEgressActivity } from "../../../../ext/host/main/network-egress-activity"
 import { createNetworkEgressApproval } from "../../main/network-egress-approval"
 // REQ-131 / #1130 —— Settings「工具」节的行为闸(真 Solid 渲染,happy-dom;vite 运行时构建模式,挂生产
 // CodePuppySettingsTools —— features/settings 的「工具」节挂的就是它)。判据来自已批设计稿 docs/design/2026-08-25-req131-settings-tool-policy §3/§4:

@@ -4,7 +4,7 @@ import { ClientApi } from "../../../protocol/src/client"
 import { test, expect } from 'bun:test'
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../test-component/engine-sandbox"
+import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 import { publishPluginDataHome } from "./plugin-package-data"
 import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { engineClient } from "./engine-client"
@@ -21,7 +21,7 @@ import { pluginHostName } from "./packages-store/names"
 // c6197943ad: a source tree's MCP is installed under the product's package-scoped host name, not its source name.
 const PLAYWRIGHT = pluginHostName({ kind: "mcp", sourceName: "playwright", sourcePath: "" }, "claude:playwright", new Set(), () => true)
 import { createPluginSources } from "./plugin-sources"
-import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../../test-fixtures/source-fetch"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
@@ -160,7 +160,7 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
 
 // A controlled command-path change to the real pinned Playwright definition exercises engine failure.
 test('A2 real engine startup failure keeps the enabled package and exposes failed status', async () => {
- const {captureFixture}=await import('../../test-fixtures/plugin-helper/fixture')
+ const {captureFixture}=await import('../../../ext/test-fixtures/plugin-helper/fixture')
  const {convertPluginTree}=await import("@codepuppy/kernel")
  const slot=engineSlot(sandbox,'a2-failed-startup')
  const fixture=packageStoreFixture(sandbox.root)

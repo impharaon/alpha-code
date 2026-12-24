@@ -26,7 +26,7 @@
 //      skills.paths 里写的其它条目不生效;③ ext 的项目身份检查不适用 —— 软链照跟,会话位置是 HOME 时读 `~/.codepuppy/skills`。
 //   ⑨ I-46(owner U-21):29 个上游服务商插件与 models.dev / wellknown / browser 不在 `GET /api/plugin` 里,平台与 BYOK 节点、BYOK 模型
 //      照常在;反向臂:去掉注入的这些移除指令 ⇒ 它们都回来。
-// 引擎跑在临时 HOME/XDG 沙箱里(test-component/engine-sandbox.ts),绝不碰 owner 的数据目录。
+// 引擎跑在临时 HOME/XDG 沙箱里(packages/ext/test-fixtures/engine-sandbox.ts),绝不碰 owner 的数据目录。
 //
 // 宿主:真判据在 codepuppy-config-injection-engine.cases.ts(独立的 `bun test` 子进程 —— 引擎沙箱改的环境变量不出那个进程)。
 import { expect, test } from "bun:test"

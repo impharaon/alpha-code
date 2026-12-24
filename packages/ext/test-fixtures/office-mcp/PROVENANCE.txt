@@ -4,13 +4,16 @@ Produced by scripts/gen-office-mcp-tools.ts renderOfficeMcpTools(): server.py to
 the bundled command templates, and the video declaration (source + runtime digests). Last regenerated as the
 product copy at c2328c4638 (2026-11-30), then moved here from resources/office-mcp/tools.json.
 
+server.py — the bytes of packages/ui-mac/resources/office-mcp/server.py the declarations were made from; the same test keeps the two
+equal.
+
 Not a product resource: the product instance exists only in the ignored out/generated-inputs/office-mcp/tools.json
 (prebuild) and its staged copy under out/generated-resources/. Daily builds never write back to this file;
 office-mcp-tools-snapshot.test.ts checks it still matches a fresh render of server.py.
 
 2026-12-14 (#2010): the codepuppy-computer-use declaration was added by scripts/gen-office-mcp-tools.ts computerUseDeclaration()
 over the real build outputs (dist-cua-mcp from build-cua-mcp.ts, native/cua-driver/build/mac-arm64 from build-cua-runtime.ts);
-its tools are the classified src/main/fixtures/cua-mcp/describe-darwin.json export.
+its tools are the classified packages/ui-mac/src/main/fixtures/cua-mcp/describe-darwin.json export.
 2026-12-14 (#2010 slice B): install_ffmpeg moved to the blocked set; dist-cua-mcp rebuilt with build-cua-mcp.ts and the
 codepuppy-computer-use declaration regenerated the same way (59 exposed tools; cua-driver digest unchanged).
 2026-12-14 (#2010 r3): resources/cua-mcp/server.ts now appends a `[code: …]` text line to a driver refusal whose structured code

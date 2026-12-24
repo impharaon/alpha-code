@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::primitives::Redacted;
 
+use super::percent_decode;
 use super::proxy_script::ProxyScripts;
 use crate::proxy::{EgressHost, EgressTarget};
 use crate::subprocess::{ToolRun, run};
@@ -109,10 +110,28 @@ pub(crate) struct ProxyServer {
     /// A name or an address, that of IPv6 without its brackets.
     pub host: String,
     pub port: u16,
+    pub login: Option<ProxyLogin>,
+}
+
+/// What the user signs in to a proxy with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProxyLogin {
+    pub name: Redacted<String>,
+    pub password: Redacted<String>,
+}
+
+impl ProxyLogin {
+    /// `name:password` as an address holds it, or the name alone.
+    fn of(written: &str) -> Self {
+        let (name, password) = written.split_once(':').unwrap_or((written, ""));
+        let read = |text: &str| Redacted::new(percent_decode(text).unwrap_or_else(|| text.to_owned()));
+        Self { name: read(name), password: read(password) }
+    }
 }
 
 impl ProxyServer {
-    /// The server at `place`, which is `host:port` or `host`.
+    /// The server at `place`, which is `host:port` or `host`. One nobody can reach is not left out: a name with
+    /// a space in it, or the port 0.
     fn at(kind: ProxyKind, place: &str) -> Option<Self> {
         let (host, port) = match place.strip_prefix('[') {
             Some(rest) => {
@@ -122,7 +141,7 @@ impl ProxyServer {
             }
             None => {
                 let (host, port) = place.split_at(place.find(':').unwrap_or(place.len()));
-                let is_name = !host.is_empty() && !host.contains(|c: char| "/@]".contains(c) || c.is_whitespace());
+                let is_name = !host.is_empty() && !host.contains(['/', '@', ']']);
                 (is_name.then_some(host)?, port)
             }
         };
@@ -130,26 +149,29 @@ impl ProxyServer {
             ("", ProxyKind::Http) => 80,
             ("", ProxyKind::Https) => HTTPS_PORT,
             ("", ProxyKind::Socks4 | ProxyKind::Socks5) => 1080,
-            (port, _) => port.strip_prefix(':')?.parse().ok().filter(|port| *port != 0)?,
+            (port, _) => port.strip_prefix(':')?.parse().ok()?,
         };
-        Some(Self { kind, host: host.to_owned(), port })
+        Some(Self { kind, host: host.to_owned(), port, login: None })
     }
 
-    /// The server a variable names. What the browser engine did not take for one is none: an address with a
-    /// name and a password, or with a path.
-    fn of_url(url: &str) -> Option<Self> {
-        let (scheme, place) = url.split_once("://").unwrap_or(("http", url));
+    /// The server a variable names, as the programs of the user read it: with the name and the password in its
+    /// address, whatever is in them, and without the path nobody asks a proxy for.
+    pub(crate) fn of_url(url: &str) -> Option<Self> {
+        let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+        let (login, place) = rest.rsplit_once('@').map_or((None, rest), |(login, place)| (Some(login), place));
+        let place = place.split(['/', '?', '#']).next().unwrap_or_default();
         let kind = match scheme.to_ascii_lowercase().as_str() {
             "http" => ProxyKind::Http,
             "https" => ProxyKind::Https,
             "socks4" => ProxyKind::Socks4,
-            "socks" | "socks5" => ProxyKind::Socks5,
+            // The proxy looks the names up either way.
+            "socks" | "socks5" | "socks5h" => ProxyKind::Socks5,
             _ => return None,
         };
-        Self::at(kind, place)
+        Some(Self { login: login.map(ProxyLogin::of), ..Self::at(kind, place)? })
     }
 
-    /// Its address for a program that speaks HTTP with it.
+    /// Its address for a program that speaks HTTP with it. The settings it is from hold no login.
     fn url(&self) -> Option<String> {
         let scheme = match self.kind {
             ProxyKind::Http => "http",
@@ -161,14 +183,14 @@ impl ProxyServer {
     }
 }
 
-/// What a script returned, in the words the browser engine takes. Those it does not know are passed over;
-/// where nothing is left, the destination is reached directly.
+/// What a script returned, in the words the browser engine takes and `HTTP`, which others take as well. Those it
+/// does not know are passed over; where nothing is left, the destination is reached directly.
 pub(super) fn routes_of_script(said: &str) -> Vec<Route> {
     let route = |entry: &str| {
         let (word, place) = entry.trim().split_once(' ').unwrap_or((entry.trim(), ""));
         let kind = match word.to_ascii_uppercase().as_str() {
             "DIRECT" => return Some(Route::Direct),
-            "PROXY" => ProxyKind::Http,
+            "PROXY" | "HTTP" => ProxyKind::Http,
             "HTTPS" => ProxyKind::Https,
             "SOCKS" | "SOCKS4" => ProxyKind::Socks4,
             "SOCKS5" => ProxyKind::Socks5,
@@ -392,7 +414,8 @@ impl UserRoutes {
     }
 }
 
-/// The way to `target` with the proxy the variables name. One the browser engine did not take is none.
+/// The way to `target` with the proxy the variables name. What is no address of a proxy names none, as in the
+/// released client, whose browser engine answers `DIRECT` for it (`resolveEgressRoutes` over Electron 42.3.3).
 fn way_past(proxy: &UserProxy, target: &EgressTarget) -> Route {
     let mut excepted = proxy.bypass.iter().map(String::as_str).chain(["<local>"]);
     if excepted.any(|rule| excepts(rule, Naming::Domains, target)) {
@@ -442,7 +465,7 @@ mod tests {
     }
 
     fn through(kind: ProxyKind, host: &str, port: u16) -> Route {
-        Route::Through(ProxyServer { kind, host: host.to_owned(), port })
+        Route::Through(ProxyServer { kind, host: host.to_owned(), port, login: None })
     }
 
     /// Where the settings `printed` lead to `host`.
@@ -538,25 +561,49 @@ mod tests {
             ("proxy a.test:1;socks5 b.test:2", vec![http("a.test", 1), through(ProxyKind::Socks5, "b.test", 2)]),
             ("PROXY  a.test:3 ;", vec![http("a.test", 3)]),
             ("QUIC a.test:3; DIRECT", vec![Route::Direct]),
+            ("HTTP a.test:8080", vec![http("a.test", 8080)]),
+            ("PROXY a.test:0", vec![http("a.test", 0)]),
         ] {
             assert_eq!(routes_of_script(said), routes, "{said}");
         }
-        for said in ["", "nonsense", "null", "HTTP a.test:8080", "PROXY a.test:70000", "PROXY u:p@a.test:1"] {
+        for said in ["", "nonsense", "null", "PROXY a.test:70000", "PROXY u:p@a.test:1"] {
             assert_eq!(routes_of_script(said), [Route::Direct], "{said}");
         }
-        let past = |url: &str| {
-            way_past(
-                &UserProxy { url: Redacted::new(url.to_owned()), bypass: Vec::new() },
-                &target("a.example.com", 443),
-            )
-        };
         for url in ["p.test:1", "http://p.test:1"] {
             assert_eq!(past(url), http("p.test", 1));
         }
         assert_eq!(past("socks5://p.test:1"), through(ProxyKind::Socks5, "p.test", 1));
         assert_eq!(past("socks4://p.test:1"), through(ProxyKind::Socks4, "p.test", 1));
-        for url in ["socks5h://p.test:1", "http://u:w@p.test:1", "http://p.test:1/", "nonsense://p.test:1"] {
+        // Nobody can have such a name or such a port: the proxy is not reached, and is not gone around.
+        assert_eq!(past("a b:80"), http("a b", 80));
+        assert_eq!(past("p.test:0"), http("p.test", 0));
+        for url in ["nonsense://p.test:1", "http://p.test:70000", "http://p.test:abc", "http://:80", "direct://"] {
             assert_eq!(past(url), Route::Direct, "{url}");
+        }
+    }
+
+    fn past(url: &str) -> Route {
+        let proxy = UserProxy { url: Redacted::new(url.to_owned()), bypass: Vec::new() };
+        way_past(&proxy, &target("a.example.com", 443))
+    }
+
+    /// The browser engine of the released client passed these over and went directly, past the proxy the user
+    /// had set up. Every other program of the user understands them.
+    #[test]
+    fn a_proxy_is_understood_however_its_address_is_written() {
+        for (url, kind, host) in [
+            ("http://p.test:1/", ProxyKind::Http, "p.test"),
+            ("p.test:1/", ProxyKind::Http, "p.test"),
+            ("socks5h://p.test:1", ProxyKind::Socks5, "p.test"),
+            ("SOCKS5H://p.test:1/", ProxyKind::Socks5, "p.test"),
+            ("http://u:w@p.test:1", ProxyKind::Http, "p.test"),
+            ("u:w@p.test:1", ProxyKind::Http, "p.test"),
+            ("https://u@[::1]:1/", ProxyKind::Https, "::1"),
+            ("http://u:a/b#c@p.test:1/", ProxyKind::Http, "p.test"),
+        ] {
+            let Route::Through(server) = past(url) else { panic!("{url} is gone around") };
+            assert_eq!((server.kind, server.host.as_str(), server.port), (kind, host, 1), "{url}");
+            assert!(!format!("{server:?}").contains("a/b"), "{server:?}");
         }
     }
 

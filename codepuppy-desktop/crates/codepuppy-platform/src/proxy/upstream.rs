@@ -10,7 +10,8 @@ use super::{
     DialFailure, DialScope, DirectDialer, EgressDialer, EgressHost, EgressTarget, MAX_REQUEST_HEAD_BYTES, addresses_of,
     connect_any, is_fake_ip, is_own_port, resolve, timed_out,
 };
-use crate::network::user_proxy::{ProxyKind, ProxyServer, Route, UserRoutes};
+use crate::crypto::encode_base64;
+use crate::network::user_proxy::{ProxyKind, ProxyLogin, ProxyServer, Route, UserRoutes};
 
 /// Reaches a destination the way the user has set up on this computer. A proxy that is set up and does not
 /// answer is not gone around.
@@ -81,7 +82,7 @@ fn through(
     let mut failure = DialFailure::ProxyUnreachable;
     for target in asked {
         let stream = reach(server, until)?;
-        match ask(&stream, server.kind, &target, until) {
+        match ask(&stream, server, &target, until) {
             Ok(()) => {
                 let unlimited = stream.set_read_timeout(None).and_then(|()| stream.set_write_timeout(None));
                 return unlimited.map(|()| stream).map_err(|_| DialFailure::ProxyUnreachable);
@@ -106,20 +107,26 @@ fn reach(server: &ProxyServer, until: Instant) -> Result<TcpStream, DialFailure>
     connect_any(&addresses, until).map_err(unreachable)
 }
 
-fn ask(stream: &TcpStream, kind: ProxyKind, target: &EgressTarget, until: Instant) -> Result<(), DialFailure> {
-    let link = Link { stream, until };
-    match kind {
-        ProxyKind::Http => ask_http(&link, target),
+fn ask(stream: &TcpStream, server: &ProxyServer, target: &EgressTarget, until: Instant) -> Result<(), DialFailure> {
+    let (link, login) = (Link { stream, until }, server.login.as_ref());
+    match server.kind {
+        ProxyKind::Http => ask_http(&link, login, target),
         ProxyKind::Https => Err(DialFailure::ProxyUnsupported),
-        ProxyKind::Socks4 => ask_socks4(&link, target),
-        ProxyKind::Socks5 => ask_socks5(&link, target),
+        ProxyKind::Socks4 => ask_socks4(&link, login, target),
+        ProxyKind::Socks5 => ask_socks5(&link, login, target),
     }
 }
 
-/// `CONNECT` of RFC 9110, section 9.3.6. What comes after the answer's head is the destination's.
-fn ask_http(link: &Link<'_>, target: &EgressTarget) -> Result<(), DialFailure> {
+/// `CONNECT` of RFC 9110, section 9.3.6, with the login as Basic. What comes after the answer's head is the
+/// destination's.
+fn ask_http(link: &Link<'_>, login: Option<&ProxyLogin>, target: &EgressTarget) -> Result<(), DialFailure> {
     let authority = target.authority();
-    link.send(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())?;
+    let shown = login.map(|ProxyLogin { name, password }| {
+        let both = format!("{}:{}", name.expose_secret(), password.expose_secret());
+        format!("Proxy-Authorization: Basic {}\r\n", encode_base64(both.as_bytes()))
+    });
+    let shown = shown.unwrap_or_default();
+    link.send(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{shown}\r\n").as_bytes())?;
     let head = link.head()?;
     let status = head.split(|byte| *byte == b' ').nth(1).unwrap_or_default();
     match status.get(..3) {
@@ -129,8 +136,8 @@ fn ask_http(link: &Link<'_>, target: &EgressTarget) -> Result<(), DialFailure> {
     }
 }
 
-/// SOCKS 4, which knows addresses of IPv4 alone: a name is looked up here.
-fn ask_socks4(link: &Link<'_>, target: &EgressTarget) -> Result<(), DialFailure> {
+/// SOCKS 4, which knows addresses of IPv4 alone: a name is looked up here. Of a login it has the name.
+fn ask_socks4(link: &Link<'_>, login: Option<&ProxyLogin>, target: &EgressTarget) -> Result<(), DialFailure> {
     let address = match &target.host {
         EgressHost::Ipv4(address) => *address,
         EgressHost::Ipv6(_) => return Err(DialFailure::ProxyRefused),
@@ -145,7 +152,8 @@ fn ask_socks4(link: &Link<'_>, target: &EgressTarget) -> Result<(), DialFailure>
     };
     let [high, low] = target.port.to_be_bytes();
     let [a, b, c, d] = address.octets();
-    link.send(&[4, 1, high, low, a, b, c, d, 0])?;
+    let name = login.map(|login| login.name.expose_secret().replace('\0', "")).unwrap_or_default();
+    link.send(&[&[4, 1, high, low, a, b, c, d][..], name.as_bytes(), &[0]].concat())?;
     match link.receive::<8>()? {
         [0, 90, ..] => Ok(()),
         [0, 93, ..] => Err(DialFailure::ProxyLogin),
@@ -153,11 +161,26 @@ fn ask_socks4(link: &Link<'_>, target: &EgressTarget) -> Result<(), DialFailure>
     }
 }
 
-/// SOCKS 5 (RFC 1928) without a login. The proxy looks the name up.
-fn ask_socks5(link: &Link<'_>, target: &EgressTarget) -> Result<(), DialFailure> {
-    link.send(&[5, 1, 0])?;
-    if link.receive()? != [5, 0] {
-        return Err(DialFailure::ProxyLogin);
+/// SOCKS 5 (RFC 1928), with a name and a password where the proxy wants them (RFC 1929). The proxy looks the name
+/// of the destination up.
+fn ask_socks5(link: &Link<'_>, login: Option<&ProxyLogin>, target: &EgressTarget) -> Result<(), DialFailure> {
+    link.send(if login.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] })?;
+    match (link.receive()?, login) {
+        ([5, 0], _) => {}
+        ([5, 2], Some(login)) => {
+            let mut shown = vec![1];
+            for text in [&login.name, &login.password] {
+                let text = text.expose_secret();
+                shown.push(u8::try_from(text.len()).map_err(|_| DialFailure::ProxyLogin)?);
+                shown.extend(text.as_bytes());
+            }
+            link.send(&shown)?;
+            let [_, refused] = link.receive()?;
+            if refused != 0 {
+                return Err(DialFailure::ProxyLogin);
+            }
+        }
+        _ => return Err(DialFailure::ProxyLogin),
     }
     let mut request = vec![5, 1, 0];
     match &target.host {
@@ -363,7 +386,7 @@ mod tests {
     }
 
     fn at(kind: ProxyKind, port: u16) -> ProxyServer {
-        ProxyServer { kind, host: String::from("127.0.0.1"), port }
+        ProxyServer { kind, host: String::from("127.0.0.1"), port, login: None }
     }
 
     #[test]
@@ -392,6 +415,55 @@ mod tests {
         let v6 = through(&at(ProxyKind::Socks5, socks5.port), &target("[2606:4700::1]"), None, until()).unwrap();
         assert!(carries(&v6));
         assert_eq!(socks5.asked.recv_timeout(LONG).unwrap(), "2606:4700::1:443");
+    }
+
+    /// `me:p@ss word` as Basic, and as a proxy of SOCKS 5 is told it (RFC 1929).
+    #[test]
+    fn a_name_and_a_password_in_the_address_of_a_proxy_open_it() {
+        let server = |url: String| ProxyServer::of_url(&url).expect("it is understood");
+        let until = || Instant::now() + LONG;
+        let http = UserProxyServer::start(ProxyKind::Http, LET_THROUGH);
+        let known = server(format!("http://me:p%40ss%20word@127.0.0.1:{}/", http.port));
+        assert!(carries(&through(&known, &target("git.invalid"), None, until()).unwrap()));
+        let asked = http.asked.recv_timeout(LONG).unwrap();
+        assert!(asked.ends_with(" | Proxy-Authorization: Basic bWU6cEBzcyB3b3Jk"), "{asked}");
+
+        // It lets in whoever says the name and the password, and hears nothing else of a program without them.
+        let socks5 = |login: bool| {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let served = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let link = Link { stream: &stream, until: Instant::now() + LONG };
+                let [5, count] = link.receive().unwrap() else { panic!("no greeting of SOCKS 5") };
+                let ways: Vec<_> = (0..count).map(|_| link.receive::<1>().unwrap()[0]).collect();
+                if !login {
+                    link.send(&[5, 255]).unwrap();
+                    return (ways, String::new());
+                }
+                link.send(&[5, 2]).unwrap();
+                let text = || {
+                    let [length] = link.receive().unwrap();
+                    (0..length).map(|_| char::from(link.receive::<1>().unwrap()[0])).collect::<String>()
+                };
+                assert_eq!(link.receive().unwrap(), [1]);
+                let said = format!("{}:{}", text(), text());
+                link.send(&[1, 0]).unwrap();
+                assert_eq!(link.receive().unwrap(), [5, 1, 0, 1, 8, 8, 8, 8, 1, 187]);
+                link.send(&[&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0][..], GREETING].concat()).unwrap();
+                link.send(&link.receive::<4>().unwrap()).unwrap();
+                (ways, said)
+            });
+            (port, served)
+        };
+        let (port, served) = socks5(true);
+        let known = server(format!("socks5h://me:p%40ss%20word@127.0.0.1:{port}"));
+        assert!(carries(&through(&known, &target("8.8.8.8"), None, until()).unwrap()));
+        assert_eq!(served.join().unwrap(), (vec![0, 2], String::from("me:p@ss word")));
+        let (port, served) = socks5(false);
+        let unknown = server(format!("socks5://127.0.0.1:{port}"));
+        let refused = through(&unknown, &target("8.8.8.8"), None, until()).unwrap_err();
+        assert_eq!((refused, served.join().unwrap().0), (DialFailure::ProxyLogin, vec![0]));
     }
 
     #[test]

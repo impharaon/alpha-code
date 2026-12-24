@@ -14,8 +14,9 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_platform::{
-    DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, RootOwnership, RootPreparationError, RunningInstance,
-    claim_instance, claim_root, directory_identity, host_target, prepare_channel_root,
+    ArrivedLaunch, DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, LaunchReceipt, RootOwnership,
+    RootPreparationError, RunningInstance, claim_instance, claim_root, directory_identity, host_target,
+    prepare_channel_root,
 };
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{App, Env, single_instance, url_schemes};
@@ -228,17 +229,25 @@ pub fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<La
 }
 
 /// What a later launch of this application asks of the process that runs already.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct LaterLaunch {
     pub(crate) workspace: Option<CanonicalDirectory>,
     pub(crate) links: Vec<String>,
+    /// For whoever acts on it, once that is done.
+    pub(crate) receipt: Option<LaunchReceipt>,
+}
+
+impl From<ArrivedLaunch> for LaterLaunch {
+    fn from(ArrivedLaunch { launch, receipt }: ArrivedLaunch) -> Self {
+        Self { receipt: Some(receipt), ..Self::from(launch) }
+    }
 }
 
 impl From<HandedLaunch> for LaterLaunch {
     /// A folder that cannot be opened here is not asked for.
     fn from(launch: HandedLaunch) -> Self {
         let workspace = launch.workspace.and_then(|path| chosen_folder(Path::new(&path)).ok());
-        Self { workspace, links: launch.deep_links }
+        Self { workspace, links: launch.deep_links, receipt: None }
     }
 }
 
@@ -589,16 +598,17 @@ mod tests {
     fn a_later_launch_asks_for_its_folder_and_links_and_an_unusable_folder_for_nothing() {
         let folder = std::env::temp_dir().join("cp-later-folder");
         let text = folder.to_string_lossy().into_owned();
-        let asked = |arguments: &[&str]| LaterLaunch::from(handed_launch(&parse(arguments).unwrap()));
+        let asks = |launch| {
+            let LaterLaunch { workspace, links, .. } = LaterLaunch::from(launch);
+            (workspace, links)
+        };
+        let asked = |arguments: &[&str]| asks(handed_launch(&parse(arguments).unwrap()));
         let links = vec![String::from("codepuppy://chat?prompt=hi")];
-        assert_eq!(
-            asked(&["--workspace", &text, &links[0]]),
-            LaterLaunch { workspace: Some(chosen_folder(&folder).unwrap()), links: links.clone() }
-        );
-        assert_eq!(asked(&[&links[0]]), LaterLaunch { workspace: None, links });
-        assert_eq!(asked(&[]), LaterLaunch::default());
+        assert_eq!(asked(&["--workspace", &text, &links[0]]), (Some(chosen_folder(&folder).unwrap()), links.clone()));
+        assert_eq!(asked(&[&links[0]]), (None, links));
+        assert_eq!(asked(&[]), (None, Vec::new()));
         let unusable = HandedLaunch { workspace: Some(String::from("beside/me")), deep_links: Vec::new() };
-        assert_eq!(LaterLaunch::from(unusable), LaterLaunch::default());
+        assert_eq!(asks(unusable), (None, Vec::new()));
     }
 
     #[test]

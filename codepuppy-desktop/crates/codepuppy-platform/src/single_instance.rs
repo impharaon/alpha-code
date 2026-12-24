@@ -7,10 +7,10 @@
 //! locks the open door is what tells the place is taken, for a process with a window as for one without.
 //!
 //! A later process finds the lock held, brings its launch through a door only this user can open, and
-//! waits until the first has taken it. A launch that arrives while the first one quits is not lost with
+//! waits until the first has acted on it. A launch that arrives while the first one quits is not lost with
 //! it: it waits until the place is free and is the first process then. One the first process does not
 //! answer in time stays with whoever brought it ([`PendingLaunch`]), under the id it had from the start:
-//! it is acted on once, however late the answer comes.
+//! it is acted on once, however late the answer comes, and not at all once whoever brought it has gone.
 //!
 //! The door is a socket in a folder of this user, outside the data root: clearing the data empties the
 //! root, and a socket's path is short. Systems without such sockets have one on the loopback interface,
@@ -22,8 +22,7 @@ use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -47,13 +46,13 @@ use unix_socket::UnixSocketDoor as SystemDoor;
 /// What a launch starts with: the application, and the version of what follows.
 const GREETING: &[u8; 8] = b"cp-inst2";
 
-/// The first process acts on the launch.
+/// The first process has acted on the launch.
 const TAKEN: u8 = b'T';
 
 /// The most a launch may take: more than a command line can hold.
 const MAX_LAUNCH_BYTES: u32 = 8 * 1024 * 1024;
 
-/// How long the first process waits for a launch to say what it wants, and to hear the answer.
+/// How long the first process waits for a launch to say what it wants.
 const SPEAKS_WITHIN: Duration = Duration::from_secs(2);
 
 /// How long a launch waits before it looks again whether the place is free, at first and at most.
@@ -64,7 +63,7 @@ const LOOK_AGAIN_AT_MOST: Duration = Duration::from_millis(400);
 /// unless one that process started has it open too.
 const LISTENS_FOR: Duration = Duration::from_secs(1);
 
-/// How many launches the first process remembers to have taken.
+/// How many launches the first process remembers to have acted on.
 const REMEMBERED: usize = 256;
 
 /// What a later launch asks of the process that runs already.
@@ -96,7 +95,7 @@ fn launch_id() -> String {
 pub enum InstanceClaim {
     /// No other process runs on the data root.
     First(RunningInstance),
-    /// The process that runs on it acts on the launch.
+    /// The process that runs on it has acted on the launch.
     HandedOver,
     /// One runs on it and has not said yet that it acts on the launch.
     Unanswered(PendingLaunch),
@@ -159,6 +158,8 @@ trait Door: Send + Sync + 'static {
     fn knock(&self) -> io::Result<(Self::Stream, Vec<u8>)>;
     /// How long one read or write of `stream` may take.
     fn limit(stream: &Self::Stream, within: Duration) -> io::Result<()>;
+    /// From now on no read or write of `stream` waits.
+    fn never_wait(stream: &Self::Stream) -> io::Result<()>;
     /// Takes the door away.
     fn remove(&self);
     /// Where the first process notes what it starts, a file only this user reads.
@@ -446,20 +447,21 @@ impl RunningInstance {
         }
     }
 
-    /// The launches that arrived since, in order. Whoever brought one hears that it was taken. It never
-    /// waits for a launch.
-    pub fn take_launches(&self) -> Vec<HandedLaunch> {
+    /// The launches that arrived since, in order, except those whose bringer has gone: it gave up on them.
+    /// It never waits for a launch.
+    pub fn take_launches(&self) -> Vec<ArrivedLaunch> {
         let mut inbox = self.inbox.lock();
         let waiting = std::mem::take(&mut inbox.waiting);
-        let took = waiting.into_iter().map(|Waiting { id, launch, bringers }| {
-            inbox.answering += bringers.len();
-            bringers.iter().for_each(|bringer| {
-                bringer.send(()).ok();
-            });
-            inbox.remember(id);
-            launch
-        });
-        took.collect()
+        let mut arrived = Vec::new();
+        for Waiting { id, launch, mut bringers } in waiting {
+            bringers.retain_mut(|bringer| !bringer.has_gone());
+            if !bringers.is_empty() {
+                inbox.acting.push((id.clone(), bringers));
+                let receipt = LaunchReceipt { id: Some(id), inbox: Arc::clone(&self.inbox) };
+                arrived.push(ArrivedLaunch { launch, receipt });
+            }
+        }
+        arrived
     }
 
     /// Takes no launch from now on. The place stays held, and with it the door where nothing else tells so: a
@@ -517,20 +519,78 @@ impl Drop for OpenDoor {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// A launch nobody acted on yet, and how to tell the threads that answer for it.
+/// A launch the first process took.
+#[derive(Debug)]
+pub struct ArrivedLaunch {
+    pub launch: HandedLaunch,
+    pub receipt: LaunchReceipt,
+}
+
+/// What whoever brought a launch waits for. It hears nothing when this goes unused, as with a process that
+/// dies: the launch is still its own then.
+pub struct LaunchReceipt {
+    id: Option<String>,
+    inbox: Arc<Inbox>,
+}
+
+impl std::fmt::Debug for LaunchReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LaunchReceipt")
+    }
+}
+
+impl LaunchReceipt {
+    /// The launch was acted on.
+    pub fn acted(mut self) {
+        if let Some(id) = self.id.take() {
+            self.inbox.acted(id);
+        }
+    }
+}
+
+impl Drop for LaunchReceipt {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            self.inbox.lock().acting.retain(|(acting, _)| acting != id);
+        }
+    }
+}
+
+/// Whoever brought a launch, at the other end of the door. It says nothing after its launch.
+trait Bringer: Send {
+    fn has_gone(&mut self) -> bool;
+    fn hears_that_it_was_acted_on(&mut self);
+}
+
+impl<S: Read + Write + Send> Bringer for S {
+    fn has_gone(&mut self) -> bool {
+        match self.read(&mut [0]) {
+            Ok(said) => said == 0,
+            Err(error) => !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+        }
+    }
+
+    fn hears_that_it_was_acted_on(&mut self) {
+        self.write_all(&[TAKEN]).ok();
+    }
+}
+
+type Bringers = Vec<Box<dyn Bringer>>;
+
+/// A launch nobody took yet.
 struct Waiting {
     id: String,
     launch: HandedLaunch,
-    bringers: Vec<Sender<()>>,
+    bringers: Bringers,
 }
 
 #[derive(Default)]
 struct Launches {
     waiting: VecDeque<Waiting>,
-    /// The ids of the launches that were taken last, oldest first.
-    taken: VecDeque<String>,
-    /// Launches that were taken and whose bringer does not know yet.
-    answering: usize,
+    /// The launches somebody acts on right now.
+    acting: Vec<(String, Bringers)>,
+    /// The ids of the launches that were acted on last, oldest first.
+    acted: VecDeque<String>,
     /// None is taken any more.
     closed: bool,
     /// The door is on its way out as well.
@@ -538,61 +598,54 @@ struct Launches {
     wake: Option<Wake>,
 }
 
-impl Launches {
-    fn remember(&mut self, id: String) {
-        if self.taken.len() == REMEMBERED {
-            self.taken.pop_front();
-        }
-        self.taken.push_back(id);
-    }
-}
-
 /// Where launches wait between the threads that receive them and the one that acts on them.
 #[derive(Default)]
-struct Inbox {
-    launches: Mutex<Launches>,
-    answered: Condvar,
-}
+struct Inbox(Mutex<Launches>);
 
 impl Inbox {
     fn lock(&self) -> MutexGuard<'_, Launches> {
-        lock(&self.launches)
+        lock(&self.0)
     }
 
-    /// Leaves a launch here unless it is here already or was taken, and returns what hears that it was.
-    /// `None`: none is taken here any more.
-    fn offer(&self, Brought { id, launch }: Brought) -> Option<(Receiver<()>, Option<Wake>)> {
+    /// Leaves a launch here unless it is here already or was acted on. Returns what wakes whoever takes it.
+    /// None is taken here any more once this is closed.
+    fn offer(&self, Brought { id, launch }: Brought, mut bringer: Box<dyn Bringer>) -> Option<Wake> {
         let mut launches = self.lock();
-        if launches.closed {
+        if launches.acted.contains(&id) {
+            bringer.hears_that_it_was_acted_on();
             return None;
         }
-        let (bringer, told) = mpsc::channel();
-        if launches.taken.contains(&id) {
-            launches.answering += 1;
-            bringer.send(()).ok()?;
-            return Some((told, None));
+        if let Some((_, bringers)) = launches.acting.iter_mut().find(|(acting, _)| *acting == id) {
+            bringers.push(bringer);
+            return None;
+        }
+        if launches.closed {
+            return None;
         }
         match launches.waiting.iter_mut().find(|waiting| waiting.id == id) {
             Some(waiting) => waiting.bringers.push(bringer),
             None => launches.waiting.push_back(Waiting { id, launch, bringers: vec![bringer] }),
         }
-        Some((told, launches.wake.clone()))
+        launches.wake.clone()
     }
 
-    fn answered(&self) {
+    fn acted(&self, id: String) {
         let mut launches = self.lock();
-        launches.answering = launches.answering.saturating_sub(1);
-        self.answered.notify_all();
+        for (_, mut bringers) in launches.acting.extract_if(.., |(acting, _)| *acting == id) {
+            bringers.iter_mut().for_each(|bringer| bringer.hears_that_it_was_acted_on());
+        }
+        if launches.acted.len() == REMEMBERED {
+            launches.acted.pop_front();
+        }
+        launches.acted.push_back(id);
     }
 
-    /// Gives back what waits, and lets the ones that were taken hear so before the process ends.
+    /// Gives back what waits.
     fn close(&self) {
         let mut launches = self.lock();
         launches.closed = true;
         launches.wake = None;
         launches.waiting.clear();
-        let unheard = |launches: &mut Launches| launches.answering > 0;
-        drop(self.answered.wait_timeout_while(launches, SPEAKS_WITHIN, unheard));
     }
 }
 
@@ -623,13 +676,9 @@ fn answer_launch<D: Door>(mut stream: D::Stream, secret: &[u8], inbox: &Inbox) -
     // does not wait.
     D::limit(&stream, SPEAKS_WITHIN).ok();
     let brought = read_launch(&mut stream, secret).ok()?;
-    let (told, wake) = inbox.offer(brought)?;
-    if let Some(wake) = wake {
-        wake();
-    }
-    told.recv().ok()?;
-    stream.write_all(&[TAKEN]).ok();
-    inbox.answered();
+    D::never_wait(&stream).ok()?;
+    let wake = inbox.offer(brought, Box::new(stream))?;
+    wake();
     Some(())
 }
 

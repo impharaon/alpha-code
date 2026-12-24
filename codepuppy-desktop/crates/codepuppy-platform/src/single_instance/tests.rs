@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use super::loopback::LoopbackDoor;
 use super::*;
@@ -56,11 +57,20 @@ fn unanswered(claim: InstanceClaim) -> PendingLaunch {
     }
 }
 
-/// What arrives next.
+/// Acts on what has arrived.
+fn act(instance: &RunningInstance) -> Vec<HandedLaunch> {
+    let acts = |ArrivedLaunch { launch, receipt }| {
+        receipt.acted();
+        launch
+    };
+    instance.take_launches().into_iter().map(acts).collect()
+}
+
+/// Acts on what arrives next.
 fn next(instance: &RunningInstance) -> Vec<HandedLaunch> {
     let deadline = Instant::now() + LONG;
     loop {
-        let launches = instance.take_launches();
+        let launches = act(instance);
         if !launches.is_empty() {
             return launches;
         }
@@ -122,17 +132,33 @@ fn holds_for<D: Door>(door: impl Fn() -> D + Sync, left_behind: impl Fn(&D)) {
     left_behind(&door());
     let instance = first(claim(&HandedLaunch::default(), LONG));
 
-    // The bringer hears that its launch was taken, not that it arrived.
+    // The bringer hears that its launch was acted on, not that it arrived and not that it was taken. One that
+    // was taken for nothing is brought again.
     let (woken, wakes) = mpsc::channel();
     instance.on_launch(move || woken.send(()).unwrap());
+    let pending = unanswered(claim(&link("codepuppy://one"), SHORT));
+    wakes.recv_timeout(LONG).expect("nobody is told that a launch waits");
+    let taken = instance.take_launches();
+    assert_eq!(taken.iter().map(|taken| &taken.launch).collect::<Vec<_>>(), [&link("codepuppy://one")]);
+    let pending = unanswered(pending.go_on(SHORT).unwrap());
+    drop(taken);
     std::thread::scope(|scope| {
-        let second = scope.spawn(|| claim(&link("codepuppy://one"), LONG));
-        wakes.recv_timeout(LONG).expect("nobody is told that a launch waits");
-        std::thread::sleep(SHORT);
-        assert!(!second.is_finished(), "nobody has acted on it yet");
-        assert_eq!(instance.take_launches(), [link("codepuppy://one")]);
+        let second = scope.spawn(|| pending.go_on(LONG).unwrap());
+        assert_eq!(next(&instance), [link("codepuppy://one")]);
         assert!(matches!(second.join().unwrap(), InstanceClaim::HandedOver));
     });
+
+    // Whoever gave up on a launch takes it along.
+    let given_up = unanswered(claim(&link("codepuppy://given-up"), SHORT));
+    drop(given_up);
+    let gone = || instance.inbox.lock().waiting.iter_mut().all(|waiting| waiting.bringers[0].has_gone());
+    let deadline = Instant::now() + LONG;
+    while !gone() {
+        assert!(Instant::now() < deadline, "it is still there");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!instance.inbox.lock().waiting.is_empty() && act(&instance).is_empty(), "nobody wants it any more");
+    while wakes.try_recv().is_ok() {}
 
     // One that is busy has the launch and is told of it again when it can be. Its bringer does not count on
     // it before it acts, and hears of it whenever that is.
@@ -141,7 +167,7 @@ fn holds_for<D: Door>(door: impl Fn() -> D + Sync, left_behind: impl Fn(&D)) {
     instance.on_launch(move || woken.send(()).unwrap());
     wakes.try_recv().expect("a launch that waited already is told as well");
     let pending = unanswered(pending.go_on(SHORT).unwrap());
-    assert_eq!(instance.take_launches(), [link("codepuppy://busy")]);
+    assert_eq!(act(&instance), [link("codepuppy://busy")]);
     assert!(matches!(pending.go_on(LONG).unwrap(), InstanceClaim::HandedOver));
 
     // The same launch on another way is the same launch, before it is taken and after.
@@ -160,7 +186,7 @@ fn holds_for<D: Door>(door: impl Fn() -> D + Sync, left_behind: impl Fn(&D)) {
         assert!(Instant::now() < deadline, "the launch did not arrive on both ways");
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(instance.take_launches(), [link("codepuppy://again")], "it acts once");
+    assert_eq!(act(&instance), [link("codepuppy://again")], "it acts once");
     for way in &mut ways {
         assert_eq!(answer(way).unwrap(), TAKEN);
     }
@@ -293,6 +319,9 @@ impl<D: Door> Door for Lockless<D> {
     }
     fn limit(stream: &Self::Stream, within: Duration) -> io::Result<()> {
         D::limit(stream, within)
+    }
+    fn never_wait(stream: &Self::Stream) -> io::Result<()> {
+        D::never_wait(stream)
     }
     fn remove(&self) {
         self.0.remove();
@@ -509,7 +538,7 @@ fn a_launch_acts_once_though_the_process_that_runs_answers_late() {
         let instance = first(claim(Path::new(&root), &HandedLaunch::default(), LONG));
         println!("{}", Owner::RUNS);
         loop {
-            for launch in instance.take_launches() {
+            for launch in act(&instance) {
                 println!("took {}", launch.deep_links.concat().len());
             }
             std::thread::sleep(Duration::from_millis(5));

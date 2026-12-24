@@ -30,10 +30,13 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::{AccountEpoch, AutomationId, EngineGeneration, EnginePurpose};
+use codepuppy_contracts::entities::{
+    AccountEpoch, AutomationId, EngineGeneration, EnginePurpose, IdError, MessageId, PartId, RequestId, SessionId,
+    WindowId,
+};
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
-use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::ports::{ClockPort, IdMintPort};
+use codepuppy_contracts::primitives::{LeaseId, Sha256Digest};
 use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineStart};
 use codepuppy_desktop::composition::managed_engine::{ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
@@ -75,6 +78,8 @@ const LINK: &str = "CODEPUPPY_OWNERSHIP_LINK";
 const TASK: &str = "CODEPUPPY_OWNERSHIP_TASK";
 /// It runs an engine.
 const ENGINE: &str = "CODEPUPPY_OWNERSHIP_ENGINE";
+/// While this file is there it stands still where it opens a window, and says so beside it.
+const GATE: &str = "CODEPUPPY_OWNERSHIP_GATE";
 
 /// Before each line it says.
 const SAYS: &str = "says ";
@@ -91,6 +96,39 @@ fn plays() -> bool {
     };
     Played::new(options).run();
     true
+}
+
+/// Names what it is asked to, once nobody shuts the gate.
+struct Gated {
+    names: Arc<dyn IdMintPort>,
+    gate: PathBuf,
+}
+
+impl IdMintPort for Gated {
+    fn mint_window_id(&self) -> WindowId {
+        if self.gate.exists() {
+            std::fs::write(self.gate.with_extension("reached"), "").unwrap();
+        }
+        while self.gate.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.names.mint_window_id()
+    }
+    fn mint_session_id(&self) -> Result<SessionId, IdError> {
+        self.names.mint_session_id()
+    }
+    fn mint_message_id(&self) -> Result<MessageId, IdError> {
+        self.names.mint_message_id()
+    }
+    fn mint_part_id(&self) -> Result<PartId, IdError> {
+        self.names.mint_part_id()
+    }
+    fn mint_request_id(&self) -> Result<RequestId, IdError> {
+        self.names.mint_request_id()
+    }
+    fn mint_lease_id(&self) -> LeaseId {
+        self.names.mint_lease_id()
+    }
 }
 
 /// The application of a test and what is around it.
@@ -156,7 +194,11 @@ impl Played {
     /// Makes the application out of `instance`, as `launch` does.
     fn opens(&self) -> impl FnOnce(RunningInstance, HandedLaunch, Vec<String>) -> App<WindowShell> + 'static {
         let layout = self.root.layout();
-        let seams = HostSeams { ids: HostEnvironment::system(|_| None).ids, ..self.outside.seams() };
+        let mut ids = HostEnvironment::system(|_| None).ids;
+        if let Some(gate) = std::env::var_os(GATE) {
+            ids = Arc::new(Gated { names: ids, gate: gate.into() });
+        }
+        let seams = HostSeams { ids, ..self.outside.seams() };
         let (hosts, host) = (Rc::clone(&self.hosts), Rc::clone(&self.host));
         let signed_out = self.outside.config();
         move |instance, launch, later| {
@@ -349,6 +391,12 @@ impl Player {
     fn dies(&mut self) {
         self.process.0.kill().unwrap();
         self.process.0.wait().unwrap();
+    }
+
+    /// The user gives up in the window that says so.
+    fn gives_up(&mut self) {
+        drop(self.process.0.stdin.take());
+        assert!(self.process.ended(ENDS_WITHIN, || {}).unwrap().success());
     }
 
     fn quits(&mut self) {
@@ -563,8 +611,9 @@ fn a_waiting_launch_that_takes_the_place_acts_on_what_was_not_taken_yet() {
     next.until("the window that says so", |said| said["waits"] == true);
     arrived.recv_timeout(PATIENCE).expect("its folder is on its way");
     next.opens(MEMORY);
-    let taken: Vec<_> = owner.take_launches().into_iter().map(|launch| (launch.workspace, launch.deep_links)).collect();
-    assert_eq!(taken, [(Some(asked.clone()), Vec::new())]);
+    let taken = owner.take_launches().pop().expect("it arrived");
+    assert_eq!(taken.launch, HandedLaunch { workspace: Some(asked.clone()), deep_links: Vec::new() });
+    taken.receipt.acted();
 
     arrived.recv_timeout(PATIENCE).expect("its link is on its way");
     drop(owner);
@@ -573,6 +622,61 @@ fn a_waiting_launch_that_takes_the_place_acts_on_what_was_not_taken_yet() {
     assert!(shows_memory(&state), "the link nobody took is lost: {state}");
     assert_eq!(opened_on(&state, &asked), 0, "the folder that was opened already opens again: {state}");
     next.quits();
+}
+
+/// Whoever brought a launch hears that it was taken once it was acted on, and not before: with the process that
+/// dies in between it is not lost, and the next one acts on it.
+#[test]
+fn a_launch_is_on_its_way_until_it_was_acted_on() {
+    if plays() {
+        return;
+    }
+    let (root, (_folder, asked)) = (TempRoot::new("ownership-between", BuildChannel::Dev), folder("ownership-asked"));
+    let (_gates, gates) = folder("ownership-gate");
+    let gate = Path::new(&gates).join("window");
+    let test = "a_launch_is_on_its_way_until_it_was_acted_on";
+    let mut owner = Player::start(test, &root, &[(GATE, gate.to_str().unwrap())]);
+    owner.until("the first host", |said| said["hosts"] == 1);
+    std::fs::write(&gate, "").unwrap();
+    let mut next = Player::start(test, &root, &[(FOLDER, &asked), (LINK, MEMORY)]);
+    let deadline = Instant::now() + PATIENCE;
+    while !gate.with_extension("reached").exists() {
+        assert!(Instant::now() < deadline, "the launch was not taken");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ended = next.process.ended(Duration::from_secs(2), || {});
+    assert_eq!(ended, None, "it was told that its launch was acted on, and nothing was opened yet");
+    owner.dies();
+    next.until("the application in its place", |said| {
+        said["hosts"] == 1 && opened_on(said, &asked) == 1 && shows_memory(said)
+    });
+    assert_eq!(next.settled()["windows"].as_array().unwrap().len(), 1);
+    next.quits();
+}
+
+/// Who gives up on a launch does not want it any more: the process that stood still goes on without it, and
+/// takes the one after it.
+#[test]
+fn a_launch_somebody_gave_up_on_is_not_acted_on() {
+    if plays() {
+        return;
+    }
+    let test = "a_launch_somebody_gave_up_on_is_not_acted_on";
+    let root = TempRoot::new("ownership-gave-up", BuildChannel::Dev);
+    let ((_one, given_up), (_other, after)) = (folder("ownership-given-up"), folder("ownership-after"));
+    let mut owner = Player::start(test, &root, &[]);
+    owner.until("the first host", |said| said["hosts"] == 1);
+    owner.signal("-STOP");
+    let mut waits = Player::start(test, &root, &[(FOLDER, &given_up), (LINK, MEMORY)]);
+    waits.until("the window that says so", |said| said["waits"] == true);
+    waits.gives_up();
+    owner.signal("-CONT");
+    let mut next = open_application(Path::new(PROGRAM), root.path.to_str().unwrap(), &["--workspace", &after]);
+    assert!(next.ended(ENDS_WITHIN, || {}).is_some_and(|status| status.success()), "it reaches the one that runs");
+    owner.until("the launch after it", |said| opened_on(said, &after) == 1);
+    let state = owner.settled();
+    assert_eq!((opened_on(&state, &given_up), shows_memory(&state)), (0, false), "{state}");
+    owner.quits();
 }
 
 /// The real program, from its window that says so to the application: it opens once the process that stood
@@ -659,19 +763,12 @@ fn a_run_without_a_window_leaves_the_data_root_of_another_process_alone() {
     assert_eq!(starts(&engines).len(), 1);
 }
 
-/// The engine of a process that died may stay, as one that hangs does. It has ended before the next process starts one.
-#[test]
-fn the_engine_of_a_process_that_died_ends_before_another_starts() {
-    if plays() {
-        return;
-    }
-    let root = TempRoot::new("ownership-engine", BuildChannel::Dev);
-    let engines = install_engine(&root);
+/// A process that runs an engine on `root` has died, and the engine hangs and does not find out. Returns its
+/// process.
+fn leaves_an_engine(test: &str, root: &TempRoot, engines: &Path) -> u64 {
     std::fs::write(engines.with_file_name("hang"), "").unwrap();
-    let test = "the_engine_of_a_process_that_died_ends_before_another_starts";
-    let mut owner = Player::start(test, &root, &[(ENGINE, "real")]);
+    let mut owner = Player::start(test, root, &[(ENGINE, "real")]);
     let left = owner.until("its engine", |said| said["engine"].is_u64())["engine"].as_u64().unwrap();
-    // It does not find out that nobody runs it any more.
     let deadline = Instant::now() + PATIENCE;
     while !engines.with_file_name("hangs").exists() {
         assert!(Instant::now() < deadline, "the engine does not hang");
@@ -679,16 +776,32 @@ fn the_engine_of_a_process_that_died_ends_before_another_starts() {
     }
     std::fs::remove_file(engines.with_file_name("hang")).unwrap();
     owner.dies();
-    std::thread::sleep(Duration::from_millis(500));
     assert!(runs(left), "the engine ended by itself and this test shows nothing");
+    left
+}
 
+/// Starts an engine on `root`, and none runs beside it.
+fn starts_the_only_engine(root: &TempRoot, engines: &Path, left: u64) {
     let run = without_a_window(&root.path, "--engine-smoke");
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     assert!(!runs(left), "the engine of the process that died still runs");
-    let started = starts(&engines);
+    let started = starts(engines);
     assert_eq!(started.len(), 2);
     assert_eq!((started[0].0, &started[1].1), (left, &Vec::new()), "two engines ran on one data root");
     assert!(!runs(started[1].0));
+}
+
+/// The engine of a process that died may stay, as one that hangs does. It has ended before the next process
+/// starts one.
+#[test]
+fn the_engine_of_a_process_that_died_ends_before_another_starts() {
+    if plays() {
+        return;
+    }
+    let root = TempRoot::new("ownership-engine", BuildChannel::Dev);
+    let engines = install_engine(&root);
+    let left = leaves_an_engine("the_engine_of_a_process_that_died_ends_before_another_starts", &root, &engines);
+    starts_the_only_engine(&root, &engines, left);
 }
 
 /// The data of the released client is not this application's. It is refused with a window and without one, by

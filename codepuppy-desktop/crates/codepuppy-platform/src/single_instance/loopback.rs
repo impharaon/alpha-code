@@ -89,6 +89,10 @@ impl Door for LoopbackDoor {
         stream.set_write_timeout(Some(within))
     }
 
+    fn never_wait(stream: &TcpStream) -> io::Result<()> {
+        stream.set_nonblocking(true)
+    }
+
     fn remove(&self) {
         std::fs::remove_file(self.note()).ok();
     }

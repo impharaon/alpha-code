@@ -189,7 +189,7 @@ mod tests {
     use std::time::Instant;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
-    use codepuppy_platform::{RootOwnership, claim_root, prepare_channel_root};
+    use codepuppy_platform::{ArrivedLaunch, RootOwnership, claim_root, prepare_channel_root};
     use codepuppy_ui::host::{Env, Runtime};
 
     use super::*;
@@ -225,6 +225,15 @@ mod tests {
     /// What the window was opened for.
     fn first() -> HandedLaunch {
         HandedLaunch { workspace: Some(String::from("/asked")), deep_links: vec![String::from("codepuppy://chat")] }
+    }
+
+    /// What reached `running`, which acts on it.
+    fn act(running: &RunningInstance) -> Vec<HandedLaunch> {
+        let acts = |ArrivedLaunch { launch, receipt }| {
+            receipt.acted();
+            launch
+        };
+        running.take_launches().into_iter().map(acts).collect()
     }
 
     /// What the application is opened with, once it is. It fails here: a real one is `bootstrap`'s.
@@ -317,7 +326,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !shown.rt.state.over {
             assert!(Instant::now() < deadline, "{taken:?}");
-            taken.extend(running.take_launches().into_iter().map(|launch| launch.deep_links));
+            taken.extend(act(&running).into_iter().map(|launch| launch.deep_links));
             shown.rt.frame(0.1);
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -343,7 +352,7 @@ mod tests {
         let link = shown.link;
         shown.rt.update(|waiting, tx| link(waiting, LINK, tx));
         wakes.recv_timeout(Duration::from_secs(20)).unwrap();
-        assert_eq!(running.take_launches().len(), 1);
+        assert_eq!(act(&running), [first()]);
         shown.drawn_until("the second way", |waiting| waiting.links.is_empty());
         wakes.recv_timeout(Duration::from_secs(20)).expect("the link is on its way");
         shown.rt.update(|waiting, tx| link(waiting, AFTER, tx));

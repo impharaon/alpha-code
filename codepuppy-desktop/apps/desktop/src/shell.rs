@@ -456,8 +456,8 @@ impl WindowShell {
     }
 
     /// The application was started again: the folder that launch names opens in a window of its own,
-    /// its links land, and without either the application comes forward.
-    fn take_launch(&self, LaterLaunch { workspace, links }: LaterLaunch) {
+    /// its links land, and without either the application comes forward. Whoever started it hears so then.
+    fn take_launch(&self, LaterLaunch { workspace, links, receipt }: LaterLaunch) {
         let nothing_asked = workspace.is_none() && links.is_empty();
         if let Some(folder) = workspace {
             self.host.open_window_in(folder);
@@ -468,6 +468,9 @@ impl WindowShell {
         }
         if nothing_asked && let Some(screen) = &self.screen {
             screen.bring_forward(screen.front().unwrap_or(self.window));
+        }
+        if let Some(receipt) = receipt {
+            receipt.acted();
         }
     }
 

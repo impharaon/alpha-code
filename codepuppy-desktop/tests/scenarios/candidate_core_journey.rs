@@ -90,11 +90,11 @@ const DEEPSEEK: (&str, &str) = ("api.deepseek.com", "sk-t22-own");
 
 /// The shipped catalog and the one package the journey installs, a document and a picture other programs
 /// made: in the program itself, which runs where there is no repository.
-const CATALOG: &[u8] = include_bytes!("../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
+const CATALOG: &[u8] = include_bytes!("../samples/catalog-v2/snapshot.json");
 const DEV_KIT: (&str, &[u8]) = (
     "packages/package.dev-kit-d7fc23731ae5b15f137a8b6edafb2962a3eb51b925c6dc094e3af39f560c6447.zip",
     include_bytes!(
-        "../../../packages/ui-mac/resources/catalog-v2/packages/package.dev-kit-d7fc23731ae5b15f137a8b6edafb2962a3eb51b925c6dc094e3af39f560c6447.zip"
+        "../samples/catalog-v2/packages/package.dev-kit-d7fc23731ae5b15f137a8b6edafb2962a3eb51b925c6dc094e3af39f560c6447.zip"
     ),
 );
 const DOCUMENT: &[u8] = include_bytes!("../../crates/codepuppy-preview/samples/python-docx.docx");

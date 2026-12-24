@@ -116,8 +116,8 @@ fn the_published_catalog_documents_verify_under_their_keys() {
         ($($name:literal),+ $(,)?) => {
             [$((
                 $name,
-                include_str!(concat!("../../../../../packages/ui-mac/src/main/testvectors/catalog-channels/", $name)),
-                include_str!(concat!("../../../../../packages/ui-mac/src/main/testvectors/catalog-channels/", $name, ".sig")),
+                include_str!(concat!("../../../../tests/samples/catalog-channels/", $name)),
+                include_str!(concat!("../../../../tests/samples/catalog-channels/", $name, ".sig")),
             )),+]
         };
     }
@@ -136,15 +136,13 @@ fn the_published_catalog_documents_verify_under_their_keys() {
         let signature = encode_hex(&decode_base64(signature.trim()).unwrap());
         catalog.verify_ed25519(key, body.as_bytes(), &signature)
     };
-    let key =
-        raw(include_str!("../../../../../packages/ui-mac/src/main/testvectors/catalog-channels/signing-key.pub.b64"));
+    let key = raw(include_str!("../../../../tests/samples/catalog-channels/signing-key.pub.b64"));
     for (name, body, signature) in vectors {
         assert_eq!(signed(&key, body, signature), name != "stable.tampered.json", "{name}");
     }
 
     let bundle: Value =
-        serde_json::from_str(include_str!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json"))
-            .unwrap();
+        serde_json::from_str(include_str!("../../../../tests/samples/catalog-v2/snapshot.json")).unwrap();
     let stable = &bundle["channels"]["stable"];
     let documents = [&bundle["trust"], &bundle["advisories"], &stable["snapshot"], &stable["doc"], &stable["payload"]];
     let production = raw(BUILTIN_CATALOG_KEY);

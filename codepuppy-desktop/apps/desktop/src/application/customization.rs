@@ -1141,7 +1141,7 @@ mod tests {
     //! host that runs local connectors.
     //!
     //! Fixtures are published files: packages and their ZIPs of the preinstall seed, the sign-in
-    //! connector of `package:supabase` (`packages/ui-mac/resources/catalog-v2/`) and the kernel's own
+    //! connector of `package:supabase` (`codepuppy-desktop/tests/samples/catalog-v2/`) and the kernel's own
     //! conversion of `obra/superpowers` (`crates/codepuppy-extensions/testdata/`).
 
     use std::collections::HashMap;
@@ -1193,7 +1193,7 @@ mod tests {
     const NOW: i64 = 1_765_000_000_000;
     const DAY: i64 = 86_400_000;
     const ORIGIN: &str = "https://codepuppy.cn";
-    const SEED: &str = "packages/ui-mac/resources/catalog-v2";
+    const SEED: &str = "codepuppy-desktop/tests/samples/catalog-v2";
     const SERVER: &str = "https://mcp.supabase.com/mcp";
     const TOKEN: &str = "held-by-the-authorizer";
     const GENERATION: EngineGeneration = EngineGeneration::new(1);

@@ -468,7 +468,7 @@ fn an_approval_carries_the_engines_facts_and_the_hosts_directory() {
 /// The questions a connector asked through the in-tree engine, as it stated them (recorded with
 /// `packages/ui-mac/src/main/unattended-run.engine.cases.ts`).
 fn recorded_forms() -> Vec<Value> {
-    let recorded = include_str!("../../../../../packages/ui-mac/src/main/unattended-run.messages.fixture.json");
+    let recorded = include_str!("../../../../tests/samples/connector-questions.json");
     let mut recorded: Value = serde_json::from_str(recorded).unwrap();
     recorded["forms"].as_array_mut().map(std::mem::take).unwrap()
 }

@@ -2498,7 +2498,7 @@ mod tests {
     // ── questions about a clip ──────────────────────────────────────────────────────────────
 
     /// A real clip of 40 ms (`platform-sample.provenance.json`).
-    const CLIP: &[u8] = include_bytes!("../../../../../packages/ui-mac/src/main/fixtures/video/platform-sample.mp4");
+    const CLIP: &[u8] = include_bytes!("../../../../tests/samples/platform-sample.mp4");
     /// `VideoJobResultV1` as the platform's own serializer writes it.
     const CLIP_ANSWER: &str = include_str!(
         "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/video-understanding/job-inline.json"

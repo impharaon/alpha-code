@@ -1325,7 +1325,7 @@ pub fn repository(folder: &Path, files: &[(&str, &str)]) {
 
 // ── 5. customization ────────────────────────────────────────────────────────────────────────
 
-pub const SEED: &str = "packages/ui-mac/resources/catalog-v2";
+pub const SEED: &str = "codepuppy-desktop/tests/samples/catalog-v2";
 
 /// The catalog this build ships, as it is published: the documents with their real signatures and the
 /// packages it has the ZIP of. Its payload.

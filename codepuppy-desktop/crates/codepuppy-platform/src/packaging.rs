@@ -11,8 +11,10 @@
 
 use std::path::{Path, PathBuf};
 
-use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::layout::{BuildChannel, DataRootLayout};
 use serde::Deserialize;
+
+use crate::data_root::default_data_root;
 
 /// Where the application around `executable` carries its resources; `None` for a program that is part of no
 /// application. The program is taken where it really is, so a link to it leads to the same place.
@@ -25,6 +27,16 @@ pub fn packaged_resources(executable: &Path) -> Option<PathBuf> {
         Some(contents) => Some(contents.join("Resources")),
         None => folder.join(WINDOWS_LAUNCHER_DESCRIPTOR).is_file().then(|| folder.to_path_buf()),
     }
+}
+
+/// `program` as that of the installed application of the user, for their own data of `layout`: only that one
+/// has the system do something for it by itself. `None` for one that lies in no application, for other data,
+/// and for one the system runs from a place it made up for this once.
+pub fn installed_program(program: PathBuf, layout: &DataRootLayout) -> Option<PathBuf> {
+    packaged_resources(&program)?;
+    let is_the_users = default_data_root(layout.channel).is_ok_and(|own| own.root == layout.root);
+    let stays = !program.components().any(|part| part.as_os_str() == "AppTranslocation");
+    (is_the_users && stays).then_some(program)
 }
 
 /// The identifier of the application of `channel`, under which macOS knows what the user granted it. The
@@ -157,6 +169,22 @@ mod tests {
         std::os::unix::fs::symlink(&bundled, &link).unwrap();
         assert_eq!(packaged_resources(&link), Some(base.0.join("App.app/Contents/Resources")));
         assert_eq!(packaged_resources(&base.0.join("missing")), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_installed_application_with_the_data_of_the_user_has_the_system_do_something_for_it() {
+        let base = scratch("installed");
+        let own = default_data_root(BuildChannel::Prod).unwrap();
+        // This program lies in no application, whatever data it uses.
+        assert_eq!(installed_program(own_executable().unwrap(), &own), None);
+        let lies = |place: &str| program(&base.0.join(place).join("Check.app/Contents/MacOS/Check"));
+        let installed = lies("Applications");
+        assert_eq!(installed_program(installed.clone(), &own), Some(installed.clone()));
+        assert_eq!(installed_program(lies("AppTranslocation/1234/d"), &own), None, "gone with this start");
+        let root = codepuppy_contracts::layout::DataRoot::new(base.0.join("data")).unwrap();
+        let other = DataRootLayout { channel: BuildChannel::Prod, root };
+        assert_eq!(installed_program(installed, &other), None, "a check on data of its own");
     }
 
     fn descriptor(library: &str, entry_point: &str) -> Result<WindowsLauncherDescriptor, LauncherDescriptorError> {

@@ -63,7 +63,8 @@ pub use network::{
     SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort,
 };
 pub use packaging::{
-    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, own_executable, packaged_resources,
+    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, installed_program, own_executable,
+    packaged_resources,
 };
 pub use process::{
     ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,

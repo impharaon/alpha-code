@@ -12,12 +12,14 @@
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
 //! - [`widgets`]: accessible keyed Rune controls; [`render`] turns [`Node`] trees into them.
 //! - [`native_slot`]: where a window has the views the operating system draws.
+//! - [`system`]: starting at login.
 #![forbid(unsafe_code)]
 
 pub mod commands;
 pub mod i18n;
 pub mod native_slot;
 pub mod render;
+pub mod system;
 pub mod theme;
 pub mod timeline;
 pub mod widgets;

@@ -126,6 +126,10 @@ path = "../../tests/integration/native_app_update.rs"
 harness = false
 
 [[test]]
+name = "native_system"
+path = "../../tests/integration/native_system.rs"
+
+[[test]]
 name = "candidate_packaging_and_backup"
 path = "../../tests/integration/candidate_packaging_and_backup.rs"
 

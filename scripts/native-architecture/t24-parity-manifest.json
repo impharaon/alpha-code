@@ -2510,8 +2510,8 @@
       ],
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "不能设置登录时启动，所以重启电脑后要先打开应用，定时任务才会继续。",
-      "absentInNative": ["SMAppService", "login_item"]
+      "gap": "不能设置登录时启动，所以重启电脑后要先打开应用，定时任务才会继续。`codepuppy-ui` 的 `system.rs` 能读取、打开和关闭，设置页没有这个开关。",
+      "absentInNative": ["SMAppService"]
     },
     {
       "id": "updater",

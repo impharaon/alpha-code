@@ -688,5 +688,8 @@ fn a_process_in_another_home_names_no_storage_of_the_account() {
     assert_eq!(said(other.env_remove("CFFIXED_USER_HOME")), "None Err(NotFound) false");
     // Where the system goes by the same home, the folder there is named, and nothing is in it.
     let named = said(other.env("CFFIXED_USER_HOME", &root.0));
-    assert!(named.starts_with("Some(") && named.contains("/Library/WebKit/") && named.ends_with("Ok([]) true"), "{named}");
+    assert!(
+        named.starts_with("Some(") && named.contains("/Library/WebKit/") && named.ends_with("Ok([]) true"),
+        "{named}"
+    );
 }
